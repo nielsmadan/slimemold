@@ -1,0 +1,77 @@
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+
+
+@dataclass(frozen=True)
+class Agent:
+    name: str
+    harness: str
+    model: str
+    effort: str
+    cwd: str | None
+    prompt: str
+
+
+def required_string(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{key}: expected a non-empty printable string")
+    return value
+
+
+def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Agent:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name):
+        raise ValueError(f"invalid agent name: {name!r}")
+    data = tomllib.loads(manifest)
+    if unknown := data.keys() - {"harness", "model", "effort", "cwd", "restart"}:
+        raise ValueError(f"unknown agent keys: {', '.join(sorted(unknown))}")
+    harness = required_string(data, "harness")
+    if harness not in HOME_KEYS:
+        raise ValueError(f"unknown harness: {harness!r}")
+    model = required_string(data, "model")
+    if harness == "pi" and not re.fullmatch(r"[^/\s]+/\S+", model):
+        raise ValueError("Pi model must include provider/model")
+    effort = required_string(data, "effort")
+    if "restart" in data and not re.fullmatch(
+        r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", required_string(data, "restart")
+    ):
+        raise ValueError("restart: expected HH:MM")
+    cwd = required_string(data, "cwd") if "cwd" in data else None
+    prompt = "\n\n".join(f"# {path.as_posix()}\n\n{body.rstrip()}" for path, body in layers)
+    return Agent(name, harness, model, effort, cwd, prompt + "\n" if layers else "")
+
+
+def read_source(path: Path) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular file: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def load_agents(root: Path) -> list[Agent]:
+    agents: dict[str, Agent] = {}
+    for folder, dirs, files in root.walk(on_error=raise_walk_error):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        if "agent.toml" not in files:
+            continue
+        manifest = folder / "agent.toml"
+        if folder.name in agents:
+            raise ValueError(f"{manifest}: duplicate agent name {folder.name!r}")
+        rel = folder.relative_to(root)
+        paths = [parent / "AGENTS.md" for parent in [*reversed(rel.parents), rel]]
+        layers = [
+            (p, read_source(root / p)) for p in paths if (root / p).exists(follow_symlinks=False)
+        ]
+        try:
+            agents[folder.name] = parse_agent(folder.name, read_source(manifest), layers)
+        except ValueError as exc:
+            raise ValueError(f"{manifest}: {exc}") from exc
+    return sorted(agents.values(), key=lambda a: a.name)

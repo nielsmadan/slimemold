@@ -1,0 +1,147 @@
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from slimemold.cli import main
+from slimemold.layout import load_agents, parse_agent
+from slimemold.sync import BEGIN, merge_config
+
+MANIFEST = 'harness = "pi"\nmodel = "provider/model"\neffort = "high"\n'
+
+
+def save(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Path:
+    path = tmp_path / "config.toml"
+    save(
+        path,
+        """agents_dir = "agents"
+prompt_dir = "prompt files"
+wrapper_dir = "wrap"
+bellhop_config = "bellhop.toml"
+default_cwd = "work"
+[homes]
+claude = "harness/claude"
+codex = "harness/codex"
+pi = "harness/pi"
+""",
+    )
+    return path
+
+
+def test_sync_materializes_prompts_and_launch_commands(config: Path) -> None:
+    base = config.parent
+    root = base / "agents"
+    save(root / "AGENTS.md", "First")
+    save(root / "team/AGENTS.md", "Second")
+    save(root / "team/reviewer/AGENTS.md", "Third")
+    save(root / "team/reviewer/agent.toml", MANIFEST)
+    save(root / "tools/author/agent.toml", MANIFEST.replace('"pi"', '"codex"') + 'cwd = "~/dev"')
+    save(root / "scout/agent.toml", MANIFEST.replace('"pi"', '"claude"'))
+    original = 'tmux_socket = "custom"\n[agents.handmade]\nharness = "pi"\n'
+    path = base / "bellhop.toml"
+    save(path, original)
+    args = ["sync", "--config", str(config)]
+
+    assert main(args) == 0
+    rendered = path.read_text()
+    assert rendered.startswith(original)
+    agents = tomllib.loads(rendered)["agents"]
+    assert set(agents) == {"author", "reviewer", "scout", "handmade"}
+    prompts = base / "prompt files"
+    cmd = [str(base / "wrap/fleet-codex"), "provider/model", "high", str(prompts / "author.md")]
+    assert agents["author"] == {
+        "command": cmd,
+        "server_command": [*cmd, "app-server"],
+        "cwd": "~/dev",
+        "harness": "codex",
+        "env": {"CODEX_HOME": str(base / "harness/codex")},
+    }
+    assert agents["scout"]["env"] == {"CLAUDE_CONFIG_DIR": str(base / "harness/claude")}
+    assert agents["reviewer"]["env"] == {"PI_CODING_AGENT_DIR": str(base / "harness/pi")}
+    assert agents["reviewer"]["cwd"] == str(base / "work")
+    prompt = prompts / "reviewer.md"
+    assert prompt.read_text() == (
+        "# AGENTS.md\n\nFirst\n\n# team/AGENTS.md\n\nSecond\n\n# team/reviewer/AGENTS.md\n\nThird\n"
+    )
+    assert prompt.stat().st_mode & 0o777 == 0o600
+    assert (prompts / "author.md").read_text() == "# AGENTS.md\n\nFirst\n"
+    assert main(args) == 0
+    assert path.read_text() == rendered
+
+    (root / "scout/agent.toml").unlink()
+    save(path, rendered + "[extra]\nvalue = 2\n")
+    assert main(args) == 0
+    synced = tomllib.loads(path.read_text())
+    assert set(synced["agents"]) == {"author", "reviewer", "handmade"}
+    assert synced["extra"] == {"value": 2}
+
+
+@pytest.mark.parametrize(
+    ("name", "manifest", "error"),
+    [
+        ("_invalid", MANIFEST, "name"),
+        ("a" * 65, MANIFEST, "name"),
+        ("a", MANIFEST + "skip = true", "unknown agent keys"),
+        ("a", MANIFEST.replace('"pi"', '"other"'), "harness"),
+        ("a", MANIFEST.replace('"provider/model"', '"local"'), "provider/model"),
+        ("a", MANIFEST.replace('"high"', "1"), "effort"),
+        ("a", MANIFEST + 'restart = "24:59"', "HH:MM"),
+        ("a", MANIFEST + 'cwd = ""', "cwd"),
+    ],
+)
+def test_bad_agent_definition(name: str, manifest: str, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        parse_agent(name, manifest, [])
+
+
+def test_unknown_key_does_not_partially_sync(config: Path) -> None:
+    root = config.parent / "agents"
+    save(root / "a/agent.toml", MANIFEST)
+    save(root / "b/agent.toml", MANIFEST + 'effrot = "low"')
+    assert main(["sync", "--config", str(config)]) == 1
+    assert not (config.parent / "prompt files").exists()
+    assert not (config.parent / "bellhop.toml").exists()
+
+
+def test_refuses_manual_name_collision(config: Path) -> None:
+    original = '[agents.name]\nharness = "codex"\n'
+    path = config.parent / "bellhop.toml"
+    save(path, original)
+    save(config.parent / "agents/name/agent.toml", MANIFEST)
+    assert main(["sync", "--config", str(config)]) == 1
+    assert path.read_text() == original
+
+
+def test_refuses_partial_managed_block() -> None:
+    with pytest.raises(ValueError, match="markers"):
+        merge_config(BEGIN + "\n", [])
+
+
+def test_refuses_duplicate_names(tmp_path: Path) -> None:
+    for group in ("first", "second"):
+        save(tmp_path / group / "same/agent.toml", MANIFEST)
+    with pytest.raises(ValueError, match="duplicate agent"):
+        load_agents(tmp_path)
+
+
+def test_refuses_external_prompt_layer(tmp_path: Path) -> None:
+    root = tmp_path / "agents"
+    save(root / "sample/agent.toml", MANIFEST)
+    save(tmp_path / "outside.md", "out of scope")
+    (root / "AGENTS.md").symlink_to(tmp_path / "outside.md")
+    with pytest.raises(ValueError, match="regular file"):
+        load_agents(root)
+
+
+def test_missing_checkout_does_not_remove_registered_agents(config: Path) -> None:
+    path = config.parent / "bellhop.toml"
+    original = merge_config("", ['[agents.example]\nharness = "pi"'])
+    save(path, original)
+    assert main(["sync", "--config", str(config)]) == 1
+    assert path.read_text() == original
