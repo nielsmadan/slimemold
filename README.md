@@ -21,9 +21,28 @@ pi = "~/example/harness/pi"
 
 Paths in this config can also be relative to its directory. Use a private directory for generated prompts. Point `bellhop_config` at the config the intended bellhop instance reads.
 
-A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd` and `restart` (24-hour `HH:MM`, reserved for scheduling). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt.
+A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd` and `restart` (daily, local 24-hour `HH:MM`). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt.
 
 Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk.
+
+## Scheduler
+
+To publish restart times, add `schedule_file = "schedule.jsonl"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.
+
+```sh
+slimemold tick                     # preview: no writes or service calls
+slimemold tick --help
+```
+
+By default the tick reads `schedule_file` from the same config as sync; both commands accept `--config FILE`. For an isolated clock test, `--schedule FILE` selects a standalone schedule and `--state-dir DIR` separates its lock and records. An explicit `--apply` dispatches work. Run it against the intended Bellhop/Callboard instance: when using the sync config, apply rejects a mismatched `$XDG_CONFIG_HOME/bellhop/config.toml`.
+
+A schedule contains one JSON object per line, one job per agent. For example, `{"agent":"example","action":"launch","cron":"10 9 * * 1-5"}`. Actions are `launch` (skip while already running) and `restart`; no prompt files or shell commands are evaluated. The five numeric cron fields support wildcards, lists, ranges, and steps on wildcards/ranges. Sunday is 0. Day of month and day of week are ORed when neither starts with a wildcard. Bad rows are reported without suppressing valid jobs; a missing or unreadable schedule fails the tick.
+
+Every five-minute tick looks at **local target minutes from −5 to +5 inclusive**, so a job can start early. It handles the first unfired minute per job per tick; there is no replay outside that window. The slot key contains the agent and local date/minute, so the repeated autumn hour doesn't repeat a completed slot. State defaults to `$XDG_STATE_HOME/slimemold/clock` (or `~/.local/state/slimemold/clock`). Each apply tick prunes slot files older than 24 hours. An advisory file lock holds the tick PID; a dead holder releases it automatically. Each tick has a 30-minute self-deadline. An overlapping tick reports a busy or overdue lock rather than killing a PID from a file.
+
+For a running agent, the clock records the old session ID **before** asking it to save and exit. It stores a no-ping Callboard DM, then rings only that session ID with a keyed, non-waking Bellhop pointer. The steward checks the pending record in its configured state directory, saves `memory.md` and `state/current.md`, and exits when safe. The clock waits up to two minutes, never kills the session, and defers if it is still running. A DM or acknowledgment is not proof of exit. A later overlapping tick reconciles the journal with Bellhop; only a fresh, reachable binding earns a fired marker. Don't delete pending records to retry an ambiguous start.
+
+Interactive restarts use the caller's own joined Callboard identity. For a service tick, `--as-clock` uses only the operator-provisioned, route-less `slimemold-clock` handle for the fixed restart notice, and requires a top-level `clock_recipients = ["example"]` allowlist. It cannot be combined with a standalone schedule. Agents must be joined on Callboard under their configured names. No tokens or SSH agent are passed by the clock. The Studio LaunchAgent template is maintained separately in rc, disabled and preview-only until an operator approves deployment and activation.
 
 ## Development
 

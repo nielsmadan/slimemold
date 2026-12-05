@@ -1,0 +1,88 @@
+from datetime import UTC, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from slimemold.cli import main
+from slimemold.schedule import Cron, Job, candidates, parse_schedule
+
+
+@pytest.mark.parametrize(
+    ("cron", "target", "other"),
+    [
+        ("*/5 2-8/3 * 1,3 0-5", "2026-03-01T05:10", "2026-03-01T05:14"),
+        ("1,9-20/4 * * * 0", "2026-03-01T12:13", "2026-03-02T12:13"),
+        ("0 4 2 * 0", "2026-03-01T04:00", "2026-03-03T04:00"),
+        ("0 4 2 * 0", "2026-03-02T04:00", "2026-03-04T04:00"),
+        ("0 4 2 * *", "2026-03-02T04:00", "2026-03-01T04:00"),
+        ("0 4 */1 * 1", "2026-03-02T04:00", "2026-03-01T04:00"),
+    ],
+)
+def test_cron_matches_local_minute(cron: str, target: str, other: str) -> None:
+    schedule = Cron.parse(cron)
+    assert schedule.matches(datetime.fromisoformat(target))
+    assert not schedule.matches(datetime.fromisoformat(other))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "0 4 * *",
+        "0 24 * * *",
+        "0 2 * */0 *",
+        "0 2 * 4-2 *",
+        "0 1 * * 7",
+        "0 * *,oops * *",
+        "0 * 0 * *",
+        "-1 2 * * *",
+        "0 1 * * 3/2",
+    ],
+)
+def test_malformed_fields_are_rejected_eagerly(expr: str) -> None:
+    with pytest.raises(ValueError):
+        Cron.parse(expr)
+
+
+def test_closed_window_and_no_catchup() -> None:
+    job = Job("clock-test", "launch", Cron.parse("0,10 4 * * *"))
+    now = datetime(2026, 1, 1, 4, 5, 59, tzinfo=UTC)
+
+    def utc(t: float) -> datetime:
+        return datetime.fromtimestamp(t, UTC)
+
+    assert [s.key for s in candidates(job, now.timestamp(), utc)] == [
+        "clock-test__20260101-0400",
+        "clock-test__20260101-0410",
+    ]
+    assert list(candidates(job, now.timestamp() + 11 * 60, utc)) == []
+
+
+def test_repeated_local_minute_has_one_slot_key() -> None:
+    zone = ZoneInfo("Europe/Berlin")
+
+    def local(t: float) -> datetime:
+        return datetime.fromtimestamp(t, zone)
+
+    job = Job("clock", "restart", Cron.parse("30 2 * * *"))
+    stamps = [datetime(2026, 10, 25, 2, 30, tzinfo=zone, fold=fold).timestamp() for fold in (0, 1)]
+    slots = [next(candidates(job, t, local)) for t in stamps]
+    assert slots[0].minute != slots[1].minute
+    assert slots[0].key == slots[1].key
+
+
+def test_invalid_and_duplicate_rows_do_not_shadow_good_job() -> None:
+    dupe = '{"agent":"x","action":"launch","cron":"* * * * *"}'
+    valid = '{"agent":"good","action":"restart","cron":"0 4 * * *"}'
+    jobs, errors = parse_schedule(f'# fixture\n{dupe}\nbad\n{valid}\n{dupe}\n{{"cron":"oops"}}')
+    assert [j.agent for j in jobs] == ["good"]
+    assert [e.split(":")[0] for e in errors] == ["line 3", "line 5", "line 6"]
+
+
+def test_cli_preview_has_no_external_calls_or_state(tmp_path: Path) -> None:
+    schedule = tmp_path / "jobs"
+    state = tmp_path / "state"
+    schedule.write_text('{"agent":"test","cron":"* * * * *","action":"launch"}\n')
+    assert main(["tick", "--schedule", str(schedule), "--state-dir", str(state)]) == 0
+    assert not state.exists()
+    assert main(["tick", "--schedule", str(tmp_path / "missing")]) == 1
