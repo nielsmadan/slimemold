@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -79,10 +80,19 @@ def test_invalid_and_duplicate_rows_do_not_shadow_good_job() -> None:
     assert [e.split(":")[0] for e in errors] == ["line 3", "line 5", "line 6"]
 
 
-def test_cli_preview_has_no_external_calls_or_state(tmp_path: Path) -> None:
+def test_cli_preview_has_no_external_calls_or_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_call(*args: object, **kwargs: object) -> None:
+        pytest.fail("service called in preview")
+
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", no_call)
     schedule = tmp_path / "jobs"
     state = tmp_path / "state"
     schedule.write_text('{"agent":"test","cron":"* * * * *","action":"launch"}\n')
     assert main(["tick", "--schedule", str(schedule), "--state-dir", str(state)]) == 0
+    slot, summary = map(json.loads, capsys.readouterr().out.splitlines())
+    assert slot["status"] == "preview" and slot["key"].startswith("test__")
+    assert summary == {"event": "tick", "apply": False, "due": 1, "errors": 0}
     assert not state.exists()
     assert main(["tick", "--schedule", str(tmp_path / "missing")]) == 1

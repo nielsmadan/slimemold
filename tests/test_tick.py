@@ -4,15 +4,15 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
+from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, notice
 from slimemold.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.schedule import Cron, Job, Slot
-from slimemold.tick import Dispatch, Wait, tick
+from slimemold.tick import Dispatch, TickClock, Wait, tick
 
 OLD = "old-session"
 NEW = "new-session"
@@ -31,23 +31,25 @@ class Fake:
         self.failed_notice = False
         self.unknown_reply = False
 
+    def check_recipient(self, agent: str) -> None:
+        if agent == "not-allowed":
+            raise ValueError("not allowed")
+
     def inspect(self, agent: str) -> Snapshot:
         return self.view
 
-    def present(self, sid: str, timeout: float) -> bool:
+    def listed(self, timeout: float) -> frozenset[str]:
         if self.exits:
             self.view = EMPTY
-        return sid in self.view.seen
+        return self.view.seen
 
-    def post(
-        self, slot: Slot, old: str, body: str, recovering: bool, before_write: Callable[[], None]
-    ) -> str:
+    def post(self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]) -> str:
         if not recovering:
             before_write()
-            self.posts.append(body)
+            self.posts.append(notice(slot, old))
         if self.unknown_reply:
             raise TimeoutError("outcome unknown")
-        return "cb_test"
+        return "cb_0123456789ab"
 
     def notify(self, old: str, key: str, message: str) -> None:
         self.notices.append((old, key, message))
@@ -96,15 +98,18 @@ class TickCase:
         )
 
     def tick(self, offset: int = 0) -> int:
+        start = self.clock.now
         return tick(
-            self.path, self.dispatch, self.now + offset * 60, apply=True, emit=self.output.append
+            self.path,
+            self.dispatch,
+            TickClock(lambda: self.now + offset * 60 + self.clock.now - start),
+            apply=True,
+            emit=self.output.append,
         )
 
     @property
     def slot(self) -> Slot:
-        return Slot(
-            Job("test", "restart", Cron.parse("30 10 * * *")), int(self.now // 60), self.date
-        )
+        return Slot(Job("test", "restart", Cron.parse("30 10 * * *")), int(self.now // 60))
 
 
 @pytest.fixture
@@ -156,7 +161,7 @@ def test_timeout_never_kills_or_starts_and_later_recovers(case: TickCase) -> Non
     case.backend.view = LIVE
     assert case.tick(-4) == 1
     assert case.clock.now == 120
-    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_test")]
+    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
     assert "memory.md and state/current.md" in case.backend.posts[0]
     assert case.backend.view == LIVE
     assert case.backend.launches == []
@@ -170,7 +175,7 @@ def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
     case.backend.view = LIVE
     case.backend.exits = True
     assert case.tick() == 0
-    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_test")]
+    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
     assert len(case.backend.launches) == 1
 
 
@@ -182,8 +187,8 @@ def test_confirmed_notice_failure_retries_without_reposting_dm(case: TickCase) -
     case.backend.exits = True
     assert case.tick(1) == 0
     assert case.backend.notices == [
-        (OLD, case.slot.key + ":notice:0", "cb_test"),
-        (OLD, case.slot.key + ":notice:1", "cb_test"),
+        (OLD, case.slot.key + ":notice:0", "cb_0123456789ab"),
+        (OLD, case.slot.key + ":notice:1", "cb_0123456789ab"),
     ]
     assert len(case.backend.posts) == 1
 
@@ -273,13 +278,136 @@ except TickExpired:
     assert case.journal.fired(case.slot)
 
 
-def test_prune_only_old_slot_files(case: TickCase) -> None:
-    case.journal.finish(case.slot, NEW)
-    path = case.journal.file("fired", case.slot)
-    other = path.with_name("operator-note")
-    other.write_text("keep")
-    for p in (path, other):
-        os.utime(p, (case.now - DAY - 1, case.now - DAY - 1))
-    case.journal.prune(case.now)
-    assert not path.exists()
-    assert other.read_text() == "keep"
+def test_apply_prunes_both_record_types_but_preserves_retention_boundary(case: TickCase) -> None:
+    case.path.write_text("")
+    for kind in ("fired", "pending"):
+        d = case.journal.root / kind
+        d.mkdir(parents=True)
+        for name, age in [
+            ("early__20260101-0000.json", DAY + 1),
+            ("edge__20260101-0000.json", DAY),
+            ("note", DAY + 10),
+        ]:
+            p = d / name
+            p.write_text(name)
+            os.utime(p, (case.now - age, case.now - age))
+    assert case.tick() == 0
+    for kind in ("fired", "pending"):
+        assert sorted(p.name for p in (case.journal.root / kind).iterdir()) == [
+            "edge__20260101-0000.json",
+            "note",
+        ]
+
+
+def test_prune_error_is_reported_without_starving_due_job(case: TickCase) -> None:
+    p = case.journal.root / "pending" / "stale__20260101-0000.json"
+    p.mkdir(parents=True)
+    os.utime(p, (case.now - DAY - 1, case.now - DAY - 1))
+    assert case.tick() == 1
+    assert case.journal.fired(case.slot)
+    assert json.loads(case.output[0])["event"] == "prune-error"
+
+
+def test_reconcile_previously_issued_restart_after_window(case: TickCase) -> None:
+    case.backend.view = LIVE
+    assert case.tick(1) == 1
+    assert case.tick(6) == 0
+    assert len(case.backend.notices) == 1
+    case.backend.view = EMPTY
+    assert case.tick(11) == 0
+    assert len(case.backend.launches) == 1 and case.journal.fired(case.slot)
+    assert len(case.backend.posts) == 1
+
+
+def test_late_recovery_is_bounded_and_needs_issued_dm(case: TickCase) -> None:
+    case.journal.save(case.slot, Intent("restart", OLD, sending=True))
+    assert case.tick(7) == 0
+    case.journal.save(case.slot, Intent("restart", OLD, True, "cb_0123456789ab"))
+    assert case.tick(36) == 0
+    assert case.backend.launches == []
+
+
+def test_multiple_busy_sessions_share_poll_and_deadline(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents = ("first", "second", "third")
+    case.path.write_text(
+        "\n".join(
+            json.dumps({"agent": a, "cron": "30 10 * * *", "action": "restart"}) for a in agents
+        )
+    )
+    polls = []
+
+    def inspect(a: str) -> Snapshot:
+        return Snapshot(a, frozenset(agents))
+
+    def listed(timeout: float) -> frozenset[str]:
+        polls.append(case.clock.now)
+        assert [n[0] for n in case.backend.notices] == list(agents)
+        return frozenset(agents)
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    assert case.tick() == 1
+    assert case.clock.now == 120 and len(polls) < 20
+    assert json.loads(case.output[-1])["errors"] == 3
+
+
+def test_slow_inspection_cannot_send_expired_notice(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def inspect(agent: str) -> Snapshot:
+        case.clock.sleep(70)
+        return LIVE
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    assert case.tick(5) == 0
+    assert case.backend.posts == [] and case.backend.launches == []
+    assert json.loads(case.output[0])["status"] == "deferred"
+
+
+def test_accepted_but_unconfirmed_start_recovers_without_second_launch(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = case.backend.launch
+
+    def starting(slot: Slot, intent: Intent) -> None:
+        real(slot, intent)
+        case.backend.view = Snapshot(None, frozenset(), blocked="starting")
+
+    monkeypatch.setattr(case.backend, "launch", starting)
+    assert case.tick() == 0
+    assert not case.journal.fired(case.slot) and case.journal.pending(case.slot) is not None
+    cause = case.backend.launches[0]
+    case.backend.view = Snapshot(NEW, frozenset({NEW}), cause)
+    assert case.tick(1) == 0
+    assert case.backend.launches == [cause]
+    assert json.loads(case.output[-2]) == {
+        "event": "slot",
+        "key": case.slot.key,
+        "action": "restart",
+        "status": "fired",
+        "session_id": NEW,
+    }
+
+
+def test_recovered_message_id_must_be_valid(case: TickCase) -> None:
+    case.journal.save(case.slot, Intent("restart", OLD, True, "bad-id"))
+    case.backend.view = LIVE
+    assert case.tick() == 1
+    assert case.backend.notices == []
+    assert "Callboard message ID" in json.loads(case.output[0])["reason"]
+
+
+def test_tick_uses_injected_timezone_through_slot_logging(case: TickCase) -> None:
+    when = datetime(2026, 1, 1, 7, 30, tzinfo=UTC).timestamp()
+    clock = TickClock(
+        lambda: when, lambda t: datetime.fromtimestamp(t, timezone(timedelta(hours=3)))
+    )
+    assert tick(case.path, case.dispatch, clock, apply=False, emit=case.output.append) == 0
+    assert json.loads(case.output[0]) == {
+        "event": "slot",
+        "key": "test__20260101-1030",
+        "action": "restart",
+        "status": "preview",
+    }

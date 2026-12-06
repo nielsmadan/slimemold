@@ -5,20 +5,29 @@ import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Self
 
+from slimemold.layout import valid_name
 from slimemold.schedule import Slot
 from slimemold.sync import replace_file
 
 DAY = 24 * 60 * 60
 MAX_TICK = 30 * 60
-MARKER = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}__[0-9]{8}-[0-9]{4}\.json")
+STAMP = re.compile(r"[0-9]{8}-[0-9]{4}\.json")
+
+
+def message_id(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"cb_[0-9a-f]{12}", value):
+        raise ValueError("invalid Callboard message ID")
+    return value
 
 
 class BusyError(RuntimeError):
-    pass
+    def __init__(self, *, overdue: bool):
+        self.overdue = overdue
+        super().__init__("tick lock overdue" if overdue else "tick already running")
 
 
 @contextmanager
@@ -30,9 +39,7 @@ def tick_lock(root: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             age = time.time() - os.fstat(stream.fileno()).st_mtime
-            raise BusyError(
-                "tick lock overdue" if age > MAX_TICK else "tick already running"
-            ) from exc
+            raise BusyError(overdue=age > MAX_TICK) from exc
         stream.seek(0)
         stream.write(f"{os.getpid()}\n")
         stream.truncate()
@@ -52,14 +59,7 @@ class Intent:
     @classmethod
     def load(cls, path: Path) -> Self:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or set(raw) != {
-            "action",
-            "old",
-            "sending",
-            "message",
-            "attempt",
-            "notice_attempt",
-        }:
+        if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)}:
             raise ValueError(f"invalid pending slot: {path}")
         intent = cls(**raw)
         if (
@@ -75,6 +75,8 @@ class Intent:
             )
         ):
             raise ValueError(f"invalid pending slot: {path}")
+        if intent.message is not None:
+            message_id(intent.message)
         return intent
 
 
@@ -103,9 +105,18 @@ class Journal:
         )
         self.file("pending", slot).unlink(missing_ok=True)
 
-    def prune(self, now: float) -> None:
+    def prune(self, now: float) -> list[str]:
+        errors = []
         for directory in (self.root / "fired", self.root / "pending"):
             if directory.exists():
                 for path in directory.iterdir():
-                    if MARKER.fullmatch(path.name) and path.lstat().st_mtime < now - DAY:
-                        path.unlink()
+                    agent, _, stamp = path.name.rpartition("__")
+                    if valid_name(agent) and STAMP.fullmatch(stamp):
+                        try:
+                            if path.lstat().st_mtime < now - DAY:
+                                path.unlink()
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            errors.append(f"{path}: {exc.strerror}")
+        return errors

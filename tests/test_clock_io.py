@@ -1,24 +1,39 @@
+import json
+import os
+import sqlite3
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 from slimemold.clock_io import (
+    CLOCK,
+    HISTORY_LIMIT,
     JSON,
-    NoConversation,
+    START_PROMPT,
+    DeliveryFailed,
     ServiceError,
     Services,
     child_environment,
+    launch_cause,
+    notice,
     request,
     snapshot,
 )
+from slimemold.codex_exit import server_gone
 from slimemold.journal import Intent
 from slimemold.schedule import Cron, Job, Slot
 
+SLOT = Slot(Job("test", "restart", Cron.parse("30 10 * * *")), 12345678)
+MSG = "cb_0123456789ab"
 
-def listing(binding: JSON | None) -> JSON:
-    return {"agents": [{"agent": "test", "configured": True, "binding": binding}]}
+
+def listing(binding: JSON | None, harness: str = "pi") -> JSON:
+    return {
+        "agents": [{"agent": "test", "configured": True, "harness": harness, "binding": binding}]
+    }
 
 
 def test_live_view_needs_both_session_id_and_reachable_route() -> None:
@@ -35,23 +50,73 @@ def test_live_view_needs_both_session_id_and_reachable_route() -> None:
 
 
 @pytest.mark.parametrize(
-    ("detail", "blocked", "retryable"),
+    ("harness", "detail", "gone", "blocked", "retryable"),
     [
-        ("process exited", False, False),
-        ("start failed: the agent's tmux pane closed before it was ready", False, True),
-        ("start failed: stopped at a login screen", True, False),
+        ("pi", "process exited", False, False, False),
+        (
+            "pi",
+            "start failed: the agent's tmux pane closed before it was ready",
+            False,
+            False,
+            True,
+        ),
+        ("pi", "start failed: stopped at a login screen", False, True, False),
+        ("codex", "app server exited", False, False, False),
+        ("codex", "thread no longer listed", False, True, False),
+        ("codex", "thread no longer listed", True, False, False),
     ],
 )
-def test_failed_pane_outcomes(detail: str, blocked: bool, retryable: bool) -> None:
+def test_failed_pane_outcomes(
+    harness: str, detail: str, gone: bool, blocked: bool, retryable: bool
+) -> None:
     view = snapshot(
         "test",
-        listing({"state": "failed", "session_id": "old", "detail": detail}),
+        listing({"state": "failed", "session_id": "old", "detail": detail}, harness),
         {"sessions": []},
+        lambda _: gone,
     )
     assert (bool(view.blocked), view.failed_before_ready) == (blocked, retryable)
 
 
-def test_child_env_keeps_service_routes_and_omits_injected_credentials() -> None:
+def test_codex_probe_needs_matching_server_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path)}
+    d = tmp_path / "bellhop"
+    d.mkdir()
+    p = d / "bellhop.sqlite"
+    assert not server_gone(env, "test", "old") and not p.exists()
+    conn = sqlite3.connect(p)
+    conn.executescript(
+        "CREATE TABLE meta (key,value);INSERT INTO meta VALUES('schema_version','3');CREATE TABLE bindings (app_server_pid,agent,session_id,harness,state,detail); INSERT INTO bindings VALUES(6789,'test','old','codex','failed','thread no longer listed');"
+    )
+    conn.close()
+
+    def gone(pid: int, sig: int) -> None:
+        assert (pid, sig) == (6789, 0)
+        raise ProcessLookupError
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "kill", gone)
+        assert server_gone(env, "test", "old")
+        assert not server_gone(env, "test", "different")
+    monkeypatch.setattr(os, "kill", lambda *_: None)
+    assert not server_gone(env, "test", "old")
+
+
+def test_partial_inventory_is_not_proof_of_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    incomplete = {
+        "sessions": [],
+        "warnings": ["skipped an unrecognized hooklinesinker record: ..."],
+    }
+    with pytest.raises(ServiceError, match="complete bellhop inventory"):
+        snapshot("test", listing(None), incomplete)
+    monkeypatch.setattr(Services, "call", lambda *_a, **_k: incomplete)
+    with pytest.raises(ServiceError, match="complete bellhop inventory"):
+        Services({}).listed(1)
+
+
+def test_child_env_keeps_service_routes_and_omits_injected_credentials_and_caller_claims() -> None:
     env = child_environment(
         {
             "PATH": "/bin",
@@ -59,14 +124,26 @@ def test_child_env_keeps_service_routes_and_omits_injected_credentials() -> None
             "GH_TOKEN": "fixture",
             "SSH_AUTH_SOCK": "/fixture",
             "SOPS_SECRETS": "dummy",
+            "CLAUDE_CODE_SESSION_ID": "other",
+            "CODEX_THREAD_ID": "other",
+            "PI_SESSION_ID": "other",
+            "CALLBOARD_AS": "other",
         }
     )
     assert env == {"PATH": "/bin", "BELLHOP_RUNTIME_DIR": "/private/runtime"}
 
 
-def test_request_rejects_failed_json_and_timeout() -> None:
+def test_request_requires_json_flag_and_rejects_bad_envelopes_or_timeout() -> None:
     assert (
-        request([sys.executable, "-c", 'print(\'{"status":"ok","answer":123}\')'], {}, 3)["answer"]
+        request(
+            [
+                sys.executable,
+                "-c",
+                'import sys; assert sys.argv[1:]==["--json"]; print(\'{"status":"ok","answer":123}\')',
+            ],
+            {},
+            3,
+        )["answer"]
         == 123
     )
     with pytest.raises(ServiceError, match="expected JSON object"):
@@ -81,120 +158,191 @@ def test_request_rejects_failed_json_and_timeout() -> None:
         request([sys.executable, "-c", "import time; time.sleep(20)"], {}, 0.05)
 
 
-def test_restart_posts_a_dm_but_only_rings_the_old_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    commands: list[list[str]] = []
-    slot = Slot(Job("test", "restart", Cron.parse("30 10 * * *")), 0, datetime(2026, 1, 1, 10, 30))
+class Wire:
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+        self.who: JSON = {"you": "operator", "participants": [{"handle": "test", "route": "old"}]}
+        self.history: list[JSON] = []
 
-    def respond(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON:
-        commands.append(list(args))
-        responses: dict[tuple[str, ...], JSON] = {
-            ("callboard", "who"): {
-                "you": "operator",
-                "participants": [{"handle": "test", "route": "old"}],
-            },
-            ("callboard", "history"): {
-                "messages": [{"id": "cb_1", "body": "save and exit", "sender": "operator"}]
-            },
-            ("callboard", "dm"): {"message": {"id": "cb_1"}},
-            ("bellhop", "send"): {"message": {"state": "sent"}},
-            ("bellhop", "launch"): {"agent": {}},
-            ("bellhop", "agents"): listing(None),
-            ("bellhop", "sessions"): {"sessions": []},
+    def request(self, args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON:
+        self.commands.append(list(args))
+        cmd = list(args)
+        op = cmd[3] if cmd[1] == "--as" else cmd[1]
+        responses: dict[str, JSON] = {
+            "who": self.who,
+            "history": {"messages": self.history},
+            "dm": {"message": {"id": MSG}},
+            "send": {"message": {"state": "sent"}},
+            "launch": {"agent": {}},
+            "agents": listing(None),
+            "sessions": {"sessions": []},
         }
-        return responses[tuple(args[:2])]
+        return responses[op]
 
-    monkeypatch.setattr("slimemold.clock_io.request", respond)
+
+@pytest.fixture
+def wire(monkeypatch: pytest.MonkeyPatch) -> Wire:
+    result = Wire()
+    monkeypatch.setattr("slimemold.clock_io.request", result.request)
+    return result
+
+
+def test_restart_posts_a_fixed_dm_and_only_rings_old_session(wire: Wire) -> None:
     service = Services({})
     seen: list[str] = []
 
     def record() -> None:
         seen.append("posting")
 
-    for recovery in (False, True):
-        assert service.post(slot, "old", "save and exit", recovery, record) == "cb_1"
+    body = notice(SLOT, "old")
+    assert SLOT.key in body and "old" in body and f"{SLOT.expires}" in body
+    assert service.post(SLOT, "old", False, record) == MSG
+    wire.history = [{"id": MSG, "body": body, "sender": "operator"}]
+    assert service.post(SLOT, "old", True, record) == MSG
     assert seen == ["posting"]
-    service.notify("old", slot.key + ":notice:0", "cb_1")
-    service.launch(slot, Intent("restart", "old"))
-    assert [cmd for cmd in commands if cmd[:2] == ["callboard", "dm"]] == [
-        ["callboard", "dm", "test", "save and exit", "--no-ping"]
+    key = SLOT.key + ":notice:0"
+    service.notify("old", key, MSG)
+    intent = Intent("restart", "old")
+    service.launch(SLOT, intent)
+    assert [c for c in wire.commands if c[:2] == ["callboard", "dm"]] == [
+        ["callboard", "dm", "test", body, "--no-ping"]
     ]
-    assert [cmd for cmd in commands if cmd[:2] == ["bellhop", "send"]] == [
-        [
-            "bellhop",
-            "send",
-            "old",
-            "Scheduled restart notice; read: callboard read cb_1",
-            "--key",
-            slot.key + ":notice:0",
-            "--from",
-            "slimemold-clock",
-        ]
+    assert wire.commands[-2] == [
+        "bellhop",
+        "send",
+        "old",
+        f"Scheduled restart notice; read: callboard read {MSG}",
+        "--key",
+        key,
     ]
-    launch = commands[-1]
-    assert launch[:3] == ["bellhop", "launch", "test"]
-    assert launch[launch.index("--key") + 1] == f"schedule {slot.key}:0"
-    assert service.inspect("test").seen == frozenset()
-    assert not service.present("old", 5)
+    cause = launch_cause(SLOT, intent)
+    assert wire.commands[-1] == [
+        "bellhop",
+        "launch",
+        "test",
+        "--cause",
+        cause,
+        "--key",
+        cause,
+        "--prompt",
+        START_PROMPT,
+    ]
+    assert service.inspect("test").seen == frozenset() and not service.listed(5)
 
 
-def test_clock_sender_limited_to_configured_targets_and_fixed_handle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[tuple[str, ...]] = []
-
-    def respond(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON:
-        seen.append(tuple(args))
-        if list(args) == ["callboard", "--as", "slimemold-clock", "who"]:
-            return {
-                "you": "slimemold-clock",
-                "participants": [
-                    {"handle": "slimemold-clock", "kind": "human", "route": None},
-                    {"handle": "allowed", "kind": "agent", "route": "old"},
-                ],
-            }
-        if list(args) == [
-            "callboard",
-            "--as",
-            "slimemold-clock",
-            "dm",
-            "allowed",
-            "save",
-            "--no-ping",
-        ]:
-            return {"message": {"id": "cb_test"}}
-        raise AssertionError(args)
-
-    monkeypatch.setattr("slimemold.clock_io.request", respond)
-    service = Services({}, frozenset({"allowed"}))
+def test_clock_sender_limited_to_configured_targets_and_fixed_handle(wire: Wire) -> None:
+    wire.who["you"] = CLOCK
+    wire.who["participants"].append({"handle": CLOCK, "kind": "human", "route": None})
+    service = Services({}, frozenset({"test"}))
     with pytest.raises(ValueError, match="not in clock_recipients"):
         service.inspect("other")
-    assert seen == []
-    slot = Slot(Job("allowed", "restart", Cron.parse("* * * * *")), 0, datetime.now())
-    assert service.post(slot, "old", "save", False, lambda: None) == "cb_test"
+    assert wire.commands == []
+    service.post(SLOT, "old", False, lambda: None)
+    assert wire.commands[-1] == [
+        "callboard",
+        "--as",
+        CLOCK,
+        "dm",
+        "test",
+        notice(SLOT, "old"),
+        "--no-ping",
+    ]
+    service.notify("old", "key", MSG)
+    service.launch(SLOT, Intent("restart", "old"))
+    for cmd in wire.commands[-2:]:
+        assert cmd[cmd.index("--from") + 1] == CLOCK
 
 
-def test_interrupted_before_first_post_can_recover(monkeypatch: pytest.MonkeyPatch) -> None:
-    def respond(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON:
-        if args[1] == "who":
-            return {"you": "operator", "participants": [{"handle": "test", "route": "old"}]}
-        if args[1] == "history":
-            raise NoConversation("no prior conversation")
-        assert args == ("callboard", "dm", "test", "save", "--no-ping")
-        return {"message": {"id": "cb_recovered"}}
+@pytest.mark.parametrize(
+    ("you", "kind", "route"),
+    [("different", "human", None), (CLOCK, "agent", None), (CLOCK, "human", "live")],
+)
+def test_bad_clock_identity_stops_before_writing(
+    wire: Wire, you: str, kind: str, route: str | None
+) -> None:
+    wire.who["you"] = you
+    wire.who["participants"].append({"handle": CLOCK, "kind": kind, "route": route})
+    with pytest.raises(ValueError, match="route-less"):
+        Services({}, frozenset({"test"})).post(
+            SLOT, "old", False, lambda: pytest.fail("unexpected before_write")
+        )
+    assert wire.commands == [["callboard", "--as", CLOCK, "who"]]
 
-    monkeypatch.setattr("slimemold.clock_io.request", respond)
-    slot = Slot(Job("test", "restart", Cron.parse("* * * * *")), 0, datetime.now())
-    assert Services({}).post(slot, "old", "save", True, lambda: None) == "cb_recovered"
 
-
-def test_missing_route_does_not_consume_notice_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    def respond(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON:
-        return {"you": "operator", "participants": [{"handle": "test", "route": "different"}]}
-
-    def no_write() -> None:
-        pytest.fail("must validate recipient before recording a send")
-
-    monkeypatch.setattr("slimemold.clock_io.request", respond)
-    slot = Slot(Job("test", "restart", Cron.parse("* * * * *")), 0, datetime.now())
+def test_missing_route_does_not_consume_notice_attempt(wire: Wire) -> None:
+    wire.who["participants"][0]["route"] = "different"
     with pytest.raises(ValueError, match="no matching"):
-        Services({}).post(slot, "old", "save", False, no_write)
+        Services({}).post(SLOT, "old", False, lambda: pytest.fail("unexpected before_write"))
+
+
+def test_unconfirmed_full_history_never_reposts(wire: Wire) -> None:
+    wire.history = [{"sender": "other", "body": "else"}] * HISTORY_LIMIT
+    with pytest.raises(ServiceError, match="prior save request not confirmed"):
+        Services({}).post(SLOT, "old", True, lambda: pytest.fail("ambiguous write"))
+    assert [c[1] for c in wire.commands] == ["who", "history"]
+
+
+@pytest.mark.parametrize(
+    ("code", "posted"), [("conversation_not_found", True), ("not_a_member", False)]
+)
+def test_real_history_error_envelope(
+    monkeypatch: pytest.MonkeyPatch, code: str, posted: bool
+) -> None:
+    commands = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(argv[1])
+        assert argv[-1] == "--json"
+        payload = (
+            {"status": "error", "error": {"code": code}}
+            if argv[1] == "history"
+            else {
+                "status": "ok",
+                "message": {"id": MSG},
+                "you": "operator",
+                "participants": [{"handle": "test", "route": "old"}],
+            }
+        )
+        return subprocess.CompletedProcess(argv, int(argv[1] == "history"), json.dumps(payload))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if posted:
+        assert Services({}).post(SLOT, "old", True, lambda: None) == MSG
+    else:
+        with pytest.raises(ServiceError):
+            Services({}).post(SLOT, "old", True, lambda: None)
+    assert ("dm" in commands) == posted
+
+
+@pytest.mark.parametrize(
+    ("actual_key", "state", "expected"),
+    [
+        ("slot", "failed", DeliveryFailed),
+        ("wrong", "failed", ServiceError),
+        ("slot", "sending", ServiceError),
+    ],
+)
+def test_nonzero_bellhop_rejection_must_match_notice(
+    monkeypatch: pytest.MonkeyPatch, actual_key: str, state: str, expected: type[ServiceError]
+) -> None:
+    msg = {"key": actual_key, "state": state, "target": {"kind": "session", "session_id": "old"}}
+    payload = {"error": {"code": "push_rejected"}, "status": "error", "message": msg}
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, json.dumps(payload))
+    )
+    with pytest.raises(expected) as info:
+        Services({}).notify("old", "slot", MSG)
+    assert type(info.value) is expected
+
+
+def test_bad_message_ids_are_refused_on_response_and_before_notification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = Services({})
+    monkeypatch.setattr(Services, "call", lambda *a, **k: {"message": {"id": "cb_wrong"}})
+    monkeypatch.setattr(Services, "participants", lambda *a: "operator")
+    with pytest.raises(ValueError, match="Callboard message ID"):
+        service.post(SLOT, "old", False, lambda: None)
+    monkeypatch.setattr(Services, "call", lambda *a, **k: pytest.fail("unexpected notification"))
+    with pytest.raises(ValueError, match="Callboard message ID"):
+        service.notify("old", "key", "cb_wrong")

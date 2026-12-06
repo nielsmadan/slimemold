@@ -71,7 +71,15 @@ class Job:
 class Slot:
     job: Job
     minute: int
-    local: datetime
+    localtime: Callable[[float], datetime] = datetime.fromtimestamp
+
+    @property
+    def local(self) -> datetime:
+        return self.localtime(self.minute * 60)
+
+    @property
+    def expires(self) -> int:
+        return (self.minute + WINDOW + 1) * 60
 
     @property
     def key(self) -> str:
@@ -109,10 +117,15 @@ def parse_schedule(text: str) -> tuple[list[Job], list[str]]:
 
 
 def candidates(
-    job: Job, now: float, localtime: Callable[[float], datetime] = datetime.fromtimestamp
+    job: Job,
+    now: float,
+    localtime: Callable[[float], datetime] = datetime.fromtimestamp,
+    *,
+    past: int = WINDOW,
+    through: int = WINDOW,
 ) -> Iterator[Slot]:
     minute = int(now // 60)
-    for target in range(minute - WINDOW, minute + WINDOW + 1):
-        local = localtime(target * 60)
-        if job.cron.matches(local):
-            yield Slot(job, target, local)
+    for target in range(minute - past, minute + through + 1):
+        slot = Slot(job, target, localtime)
+        if job.cron.matches(slot.local):
+            yield slot

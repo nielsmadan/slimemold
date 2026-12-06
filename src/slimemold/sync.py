@@ -24,7 +24,7 @@ class Settings:
     clock_recipients: frozenset[str] = frozenset()
 
 
-def load_settings(path: Path) -> Settings:
+def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     fields = ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
     if unknown := data.keys() - {*fields, "homes", "schedule_file", "clock_recipients"}:
@@ -33,13 +33,15 @@ def load_settings(path: Path) -> Settings:
     if not isinstance(homes, dict) or homes.keys() - HOME_KEYS.keys():
         raise ValueError("homes: expected a table keyed by harness")
     base = path.absolute().parent
-    paths = {key: base / Path(required_string(data, key)).expanduser() for key in fields}
-    resolved_homes = {key: base / Path(required_string(homes, key)).expanduser() for key in homes}
-    schedule = (
-        base / Path(required_string(data, "schedule_file")).expanduser()
-        if "schedule_file" in data
-        else None
-    )
+
+    def resolve(value: str) -> Path:
+        if account_home is not None and (value == "~" or value.startswith("~/")):
+            return account_home / value[1:].lstrip("/")
+        return base / Path(value).expanduser()
+
+    paths = {key: resolve(required_string(data, key)) for key in fields}
+    resolved_homes = {key: resolve(required_string(homes, key)) for key in homes}
+    schedule = resolve(required_string(data, "schedule_file")) if "schedule_file" in data else None
     recipients = data.get("clock_recipients", [])
     if not isinstance(recipients, list) or not all(
         isinstance(s, str) and valid_name(s) for s in recipients
@@ -57,6 +59,10 @@ def quoted(value: str | Path) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
+def prompt_path(settings: Settings, agent: Agent) -> Path:
+    return settings.prompt_dir / f"{agent.name}.md"
+
+
 def render_agent(agent: Agent, settings: Settings) -> str:
     home = settings.homes.get(agent.harness)
     if home is None:
@@ -65,7 +71,7 @@ def render_agent(agent: Agent, settings: Settings) -> str:
         str(settings.wrapper_dir / f"fleet-{agent.harness}"),
         agent.model,
         agent.effort,
-        str(settings.prompt_dir / f"{agent.name}.md"),
+        str(prompt_path(settings, agent)),
     ]
     lines = [
         f"[agents.{agent.name}]",
@@ -121,17 +127,15 @@ def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def restart_row(name: str, restart: str) -> str:
+    hour, minute = map(int, restart.split(":"))
+    return json.dumps({"agent": name, "action": "restart", "cron": f"{minute} {hour} * * *"}) + "\n"
+
+
 def render_schedule(agents: list[Agent]) -> str:
-    rows = []
-    for agent in agents:
-        if agent.restart is not None:
-            hour, minute = map(int, agent.restart.split(":"))
-            rows.append(
-                json.dumps(
-                    {"agent": agent.name, "action": "restart", "cron": f"{minute} {hour} * * *"}
-                )
-            )
-    return SCHEDULE_HEADER + "".join(row + "\n" for row in rows)
+    return SCHEDULE_HEADER + "".join(
+        restart_row(a.name, a.restart) for a in agents if a.restart is not None
+    )
 
 
 def synchronize(settings: Settings) -> list[str]:
@@ -145,7 +149,7 @@ def synchronize(settings: Settings) -> list[str]:
     if schedule is not None and (
         schedule.is_symlink()
         or schedule.resolve()
-        in {path.resolve(), *((settings.prompt_dir / f"{a.name}.md").resolve() for a in agents)}
+        in {path.resolve(), *(prompt_path(settings, a).resolve() for a in agents)}
         or (
             schedule.exists()
             and (
@@ -156,7 +160,7 @@ def synchronize(settings: Settings) -> list[str]:
     ):
         raise ValueError(f"refusing to overwrite unmanaged schedule: {schedule}")
     for agent in agents:
-        replace_file(settings.prompt_dir / f"{agent.name}.md", agent.prompt)
+        replace_file(prompt_path(settings, agent), agent.prompt)
     if merged != existing:
         replace_file(path, merged)
     if schedule is not None:

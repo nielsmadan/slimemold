@@ -1,16 +1,21 @@
 import json
+import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from slimemold.journal import Intent
+from slimemold.codex_exit import server_gone
+from slimemold.journal import Intent, message_id
+from slimemold.layout import valid_name
 from slimemold.schedule import Slot
 
 JSON = dict[str, Any]
 START_PROMPT = (
     "Scheduled start. Consult your standing instructions. No task is assigned by this notification."
 )
+HISTORY_LIMIT = 100
+CLOCK = "slimemold-clock"
 
 
 def child_environment(parent: Mapping[str, str]) -> dict[str, str]:
@@ -29,18 +34,14 @@ def child_environment(parent: Mapping[str, str]) -> dict[str, str]:
         "XDG_CACHE_HOME",
         "BELLHOP_HOOKLINESINKER",
         "BELLHOP_RUNTIME_DIR",
-        "PI_SESSION_ID",
-        "CLAUDE_CODE_SESSION_ID",
-        "CODEX_THREAD_ID",
     }
     return {k: v for k, v in parent.items() if k in keys or k.startswith("LC_")}
 
 
 class ServiceError(RuntimeError):
-    pass
-
-
-HISTORY_LIMIT = 100
+    def __init__(self, detail: str, payload: JSON | None = None):
+        super().__init__(detail)
+        self.payload = payload or {}
 
 
 class NoConversation(ServiceError):
@@ -63,7 +64,7 @@ def request(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"{args[0]} {args[1]} timed out; outcome unknown") from exc
+        raise ServiceError(f"{args[0]} {args[1]} timed out; outcome unknown") from exc
     payload = json.loads(p.stdout)
     if not isinstance(payload, dict):
         raise ServiceError(f"{args[0]}: expected JSON object")
@@ -76,7 +77,7 @@ def request(args: Sequence[str], env: Mapping[str, str], timeout: float) -> JSON
             and error.get("code") == "conversation_not_found"
         ):
             raise NoConversation("no existing Callboard conversation")
-        raise RuntimeError(f"{args[0]} {args[1]}: {detail or 'failed'}")
+        raise ServiceError(f"{args[0]} {args[1]}: {detail or 'failed'}", payload)
     return payload
 
 
@@ -87,6 +88,18 @@ def rows(obj: JSON, key: str) -> list[JSON]:
     return items
 
 
+def inventory(obj: JSON, key: str) -> list[JSON]:
+    warnings = obj.get("warnings", [])
+    if not isinstance(warnings, list):
+        raise ServiceError("invalid bellhop inventory warnings")
+    for warning in warnings:
+        if not isinstance(warning, str) or not warning.startswith(
+            ("hooklinesinker reports: sink ", "stopped checking routes after ")
+        ):
+            raise ServiceError(f"cannot establish a complete bellhop inventory: {warning}")
+    return rows(obj, key)
+
+
 def message_object(obj: JSON) -> JSON:
     message = obj.get("message")
     if isinstance(message, dict):
@@ -95,7 +108,7 @@ def message_object(obj: JSON) -> JSON:
 
 
 def identifier(value: object) -> str:
-    if not isinstance(value, str) or not value or value.startswith("-") or not value.isprintable():
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", value):
         raise ValueError("invalid service identifier")
     return value
 
@@ -109,10 +122,22 @@ class Snapshot:
     failed_before_ready: bool = False
 
 
-def snapshot(agent: str, agents: JSON, sessions: JSON) -> Snapshot:
-    listed = rows(sessions, "sessions")
+def confirmed_exit(
+    harness: object, reason: object, sid: str | None, gone: Callable[[str], bool] | None
+) -> bool:
+    if harness != "codex":
+        return reason == "process exited"
+    return reason == "app server exited" or (
+        reason == "thread no longer listed" and sid is not None and gone is not None and gone(sid)
+    )
+
+
+def snapshot(
+    agent: str, agents: JSON, sessions: JSON, codex_gone: Callable[[str], bool] | None = None
+) -> Snapshot:
+    listed = inventory(sessions, "sessions")
     seen = frozenset(identifier(s.get("session_id")) for s in listed)
-    row = next((a for a in rows(agents, "agents") if a.get("agent") == agent), None)
+    row = next((a for a in inventory(agents, "agents") if a.get("agent") == agent), None)
     if row is None or row.get("configured") is not True:
         raise ValueError(f"agent is not configured in bellhop: {agent}")
     bound = row["binding"]
@@ -127,8 +152,7 @@ def snapshot(agent: str, agents: JSON, sessions: JSON) -> Snapshot:
     if sid is not None:
         sid = identifier(sid)
     if state == "live":
-        sid = identifier(sid)
-        if any(
+        if sid and any(
             s["session_id"] == sid and s.get("agent") == agent and s.get("reachable") is True
             for s in listed
         ):
@@ -136,7 +160,7 @@ def snapshot(agent: str, agents: JSON, sessions: JSON) -> Snapshot:
         return Snapshot(None, seen, cause, "live binding not confirmed reachable")
     if state == "failed" and sid not in seen and not any(s.get("agent") == agent for s in listed):
         reason = bound.get("detail")
-        if reason == "process exited":
+        if confirmed_exit(row.get("harness"), reason, sid, codex_gone):
             return Snapshot(None, seen, cause)
         if isinstance(reason, str) and (
             reason == "start failed: the agent's tmux pane closed before it was ready"
@@ -147,6 +171,30 @@ def snapshot(agent: str, agents: JSON, sessions: JSON) -> Snapshot:
             return Snapshot(None, seen, cause, failed_before_ready=True)
     return Snapshot(
         None, seen, cause, f"unresolved bellhop binding ({state}: {bound.get('detail')})"
+    )
+
+
+def notice(slot: Slot, old: str) -> str:
+    if not valid_name(slot.job.agent) or slot.job.action != "restart":
+        raise ValueError("restart notice requires a valid restart job")
+    return (
+        f"Scheduled restart {slot.key} for session {identifier(old)}. Verify pending/{slot.key}.json under your configured scheduler state directory. "
+        f"Do not act if the record is missing, names a different session, or Unix time has reached {slot.expires}. "
+        "At a safe stopping point save memory.md and state/current.md, then exit this session. "
+        "If busy, defer. Do not launch a replacement."
+    )
+
+
+def failed_notice(msg: object, sid: str, key: str) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    target = msg.get("target")
+    return (
+        msg.get("state") == "failed"
+        and msg.get("key") == key
+        and isinstance(target, dict)
+        and target.get("kind") == "session"
+        and target.get("session_id") == sid
     )
 
 
@@ -164,77 +212,94 @@ class Services:
 
     def inspect(self, agent: str) -> Snapshot:
         self.check_recipient(agent)
-        return snapshot(agent, self.call("bellhop", "agents"), self.call("bellhop", "sessions"))
-
-    def present(self, sid: str, timeout: float) -> bool:
-        return any(
-            identifier(s.get("session_id")) == sid
-            for s in rows(self.call("bellhop", "sessions", timeout=timeout), "sessions")
+        return snapshot(
+            agent,
+            self.call("bellhop", "agents"),
+            self.call("bellhop", "sessions"),
+            lambda sid: server_gone(self.env, agent, sid),
         )
 
-    def post(
-        self, slot: Slot, old: str, body: str, recovering: bool, before_write: Callable[[], None]
-    ) -> str:
-        self.check_recipient(slot.job.agent)
-        as_clock = ("--as", "slimemold-clock") if self.clock_recipients is not None else ()
-        who = self.call("callboard", *as_clock, "who")
+    def listed(self, timeout: float) -> frozenset[str]:
+        return frozenset(
+            identifier(s.get("session_id"))
+            for s in inventory(self.call("bellhop", "sessions", timeout=timeout), "sessions")
+        )
+
+    def board(self, *args: str) -> JSON:
+        sender = ("--as", CLOCK) if self.clock_recipients is not None else ()
+        return self.call("callboard", *sender, *args)
+
+    def participants(self, agent: str, old: str) -> str:
+        who = self.board("who")
         if not who.get("you"):
             raise ServiceError("no joined Callboard sender for the restart notice")
         sender = identifier(who["you"])
-        if as_clock and (
-            sender != "slimemold-clock"
+        people = rows(who, "participants")
+        if self.clock_recipients is not None and (
+            sender != CLOCK
             or not any(
-                p.get("handle") == sender and p.get("kind") == "human" and p.get("route") is None
-                for p in rows(who, "participants")
+                p.get("handle") == CLOCK and p.get("kind") == "human" and p.get("route") is None
+                for p in people
             )
         ):
             raise ValueError("slimemold-clock must be a provisioned route-less participant")
-        if not any(
-            p.get("handle") == slot.job.agent and p.get("route") in (slot.job.agent, old)
-            for p in rows(who, "participants")
-        ):
+        if not any(p.get("handle") == agent and p.get("route") in (agent, old) for p in people):
             raise ValueError("no matching Callboard participant for the bound agent")
-        if recovering:
-            try:
-                messages = rows(
-                    self.call(
-                        "callboard",
-                        *as_clock,
-                        "history",
-                        "@" + slot.job.agent,
-                        "--limit",
-                        str(HISTORY_LIMIT),
-                    ),
-                    "messages",
-                )
-            except NoConversation:
-                messages = []
-            previous = next(
-                (m for m in messages if m.get("sender") == sender and m.get("body") == body), None
+        return sender
+
+    def previous(self, agent: str, sender: str, body: str) -> str | None:
+        try:
+            messages = rows(
+                self.board("history", "@" + agent, "--limit", str(HISTORY_LIMIT)), "messages"
             )
-            if previous:
-                return identifier(previous.get("id"))
-            if len(messages) >= HISTORY_LIMIT:
-                raise ServiceError("prior save request not confirmed; refusing to duplicate it")
+        except NoConversation:
+            return None
+        for m in messages:
+            if m.get("sender") == sender and m.get("body") == body:
+                return message_id(m.get("id"))
+        if len(messages) >= HISTORY_LIMIT:
+            raise ServiceError("prior save request not confirmed; refusing to duplicate it")
+        return None
+
+    def post(self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]) -> str:
+        self.check_recipient(slot.job.agent)
+        body = notice(slot, old)
+        sender = self.participants(slot.job.agent, old)
+        if recovering and (previous := self.previous(slot.job.agent, sender, body)):
+            return previous
         before_write()
-        response = self.call("callboard", *as_clock, "dm", slot.job.agent, body, "--no-ping")
-        return identifier(message_object(response).get("id"))
+        return message_id(
+            message_object(self.board("dm", slot.job.agent, body, "--no-ping")).get("id")
+        )
+
+    @property
+    def sender(self) -> tuple[str, ...]:
+        return ("--from", CLOCK) if self.clock_recipients is not None else ()
 
     def notify(self, old: str, key: str, message: str) -> None:
-        response = self.call(
-            "bellhop",
-            "send",
-            old,
-            f"Scheduled restart notice; read: callboard read {message}",
-            "--key",
-            key,
-            "--from",
-            "slimemold-clock",
-        )
-        state = message_object(response).get("state")
-        if state == "failed":
+        try:
+            response = self.call(
+                "bellhop",
+                "send",
+                identifier(old),
+                f"Scheduled restart notice; read: callboard read {message_id(message)}",
+                "--key",
+                key,
+                *self.sender,
+            )
+        except ServiceError as exc:
+            error = exc.payload.get("error")
+            if (
+                isinstance(error, dict)
+                and error.get("code") == "push_rejected"
+                and failed_notice(exc.payload.get("message"), old, key)
+            ):
+                raise DeliveryFailed("restart notice delivery failed") from exc
+            raise
+        stored = message_object(response)
+        if failed_notice(stored, old, key):
             raise DeliveryFailed("restart notice delivery failed")
-        if state not in ("pending", "sent", "confirmed"):
+        if stored.get("state") not in ("pending", "sent", "confirmed", "sending"):
             raise ServiceError("unrecognized restart notice state")
 
     def launch(self, slot: Slot, intent: Intent) -> None:
@@ -246,8 +311,7 @@ class Services:
             slot.job.agent,
             "--cause",
             cause,
-            "--from",
-            "slimemold-clock",
+            *self.sender,
             "--key",
             cause,
             "--prompt",
