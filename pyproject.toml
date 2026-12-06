@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "slimemold"
-version = "0.0.0"
+version = "0.1.0"
 description = "Run a fleet of coding agents on one machine."
 readme = "README.md"
 requires-python = ">=3.13"
