@@ -53,7 +53,10 @@ The separate rc LaunchAgent is disabled and preview-only; neither installation n
 ```
 just setup   # install dependencies and git hooks
 just check   # lint, format check, type check, tests with coverage
+just release # cut a signed release tag with curtains; GitHub Actions publishes it
 ```
+
+`just release --dry-run` previews the version and changelog entry. The tag push runs `.github/workflows/release.yml`, which checks the tagged source and publishes the wheel, the sdist (with `uv.lock`) and `SHA256SUMS` as a GitHub release.
 
 ## License
 
