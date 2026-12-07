@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "version": "0.2.0",
+  "generated_at": 1800000900,
+  "jobs": [{"name":"clock-tick","expected_interval_secs":300,"last_run_at":1800000600,"last_success_at":1800000000,"last_error":null,"launchd_last_exit":0,"missed_slots":[],"healthy":true,"reason":null}]
+}

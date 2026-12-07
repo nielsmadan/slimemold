@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "version": "0.2.0",
+  "generated_at": 1800000060,
+  "checks": [
+    {"name": "binary_starts", "pass": true, "message": "slimemold 0.2.0"},
+    {"name": "config_parses", "pass": true, "message": "config ok"},
+    {"name": "store_opens", "pass": true, "message": "job-run store opened"},
+    {"name": "jobs_loaded", "pass": true, "message": "launchd has loaded 1 of 1 jobs"}
+  ]
+}

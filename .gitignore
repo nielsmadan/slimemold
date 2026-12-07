@@ -11,3 +11,4 @@ htmlcov/
 coverage.xml
 dist/
 build/
+watchdog/target/

@@ -1,2 +1,5 @@
 /.github/CODEOWNERS @nielsmadan
 /.github/workflows/ @nielsmadan
+/watchdog/ @nielsmadan
+/Justfile @nielsmadan
+/docs/health-contract.md @nielsmadan

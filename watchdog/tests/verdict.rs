@@ -1,0 +1,791 @@
+mod common;
+
+use common::{DAY, DEPLOYED, fixture};
+use watchdog::contract::Pause;
+use watchdog::verdict::{
+    Action, Alert, AlertEvent, Deploy, HealthResult, Outcome, Pin, Progress, RECORD_LIMIT,
+    SelfCheckResult, Span, Stage, State, Verdict, Window, after_rollback, decide, observe_pause,
+    observe_version, progress, read_health, read_selfcheck, record_health, record_selfcheck,
+    recover, settle, unreadable_version,
+};
+
+const HOUR: i64 = 3_600;
+
+const WINDOW: Window = Window {
+    window_secs: 86_400,
+    failed_runs_for_rollback: 1,
+    missed_slots_for_rollback: 1,
+};
+
+fn selfcheck(name: &str, version: &str) -> SelfCheckResult {
+    let code = i32::from(name == "selfcheck_fail");
+    read_selfcheck(Some(code), &fixture(name), version)
+}
+
+fn doc(version: &str, last_run_at: i64, exit: i64, missed: &[i64]) -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "version": version,
+        "generated_at": last_run_at,
+        "jobs": [{
+            "name": "clock-tick",
+            "last_run_at": last_run_at,
+            "launchd_last_exit": exit,
+            "missed_slots": missed,
+            "healthy": true
+        }]
+    })
+    .to_string()
+}
+
+fn observed(version: &str) -> State {
+    State {
+        last_good: Some("0.1.0".into()),
+        ..observe_version(&State::default(), version, DEPLOYED)
+    }
+}
+
+fn fold(state: &State, window: &Window, docs: &[String]) -> State {
+    docs.iter()
+        .zip(1..)
+        .fold(state.clone(), |state, (text, i)| {
+            record_health(
+                &state,
+                &read_health(Some(0), text),
+                window,
+                DEPLOYED + 600 * i,
+            )
+        })
+}
+
+fn passing_with(window: &Window, docs: &[String]) -> State {
+    fold(
+        &record_selfcheck(&observed("0.2.0"), SelfCheckResult::Passed),
+        window,
+        docs,
+    )
+}
+
+fn fixtures(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| fixture(name)).collect()
+}
+
+fn passing(names: &[&str]) -> State {
+    passing_with(&WINDOW, &fixtures(names))
+}
+
+fn pinned(version: &str, names: &[&str]) -> State {
+    let state = State {
+        pin: Some(Pin {
+            good: "0.1.0".into(),
+            rejected: "0.2.0".into(),
+            at: DEPLOYED - HOUR,
+        }),
+        ..record_selfcheck(&observed(version), SelfCheckResult::Passed)
+    };
+    fold(&state, &WINDOW, &fixtures(names))
+}
+
+fn paused(state: &State, start: i64, end: Option<i64>) -> State {
+    State {
+        pauses: vec![Span {
+            start,
+            seen: end.unwrap_or(start),
+            end,
+        }],
+        ..state.clone()
+    }
+}
+
+fn rollback_to(to: &str) -> impl Fn(&Verdict) -> bool + '_ {
+    move |verdict| matches!(verdict, Verdict::RollBack { to: target, .. } if target == to)
+}
+
+fn cant_judge_containing(text: &str) -> impl Fn(&Verdict) -> bool + '_ {
+    move |verdict| matches!(verdict, Verdict::CantJudge { reason } if reason.contains(text))
+}
+
+fn events(actions: &[Action]) -> Vec<AlertEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Alert(Alert { event, .. }) => Some(*event),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn healthy_so_far_while_waiting_for_the_self_check() {
+    assert_eq!(
+        decide(&observed("0.2.0"), &WINDOW, DEPLOYED + 60),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn a_failed_self_check_rolls_back_to_the_last_good_version() {
+    let state = record_selfcheck(&observed("0.2.0"), selfcheck("selfcheck_fail", "0.2.0"));
+    assert_eq!(
+        decide(&state, &WINDOW, DEPLOYED + 60),
+        Verdict::RollBack {
+            to: "0.1.0".into(),
+            reason: "self-check failed: store_opens: database disk image is malformed".into()
+        }
+    );
+}
+
+#[test]
+fn an_unknown_self_check_schema_cannot_be_judged() {
+    let state = record_selfcheck(
+        &observed("0.2.0"),
+        selfcheck("selfcheck_unknown_schema", "0.2.0"),
+    );
+    let verdict = decide(&state, &WINDOW, DEPLOYED + 60);
+    assert!(
+        cant_judge_containing("unknown schema_version 2")(&verdict),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn healthy_so_far_inside_the_window() {
+    assert_eq!(
+        decide(&passing(&["health_ok"]), &WINDOW, DEPLOYED + HOUR),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn passes_once_the_window_ends_cleanly_and_promotes_the_version() {
+    let state = passing(&["health_ok", "health_ok"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + DAY);
+    assert_eq!(verdict, Verdict::Passed);
+    let (settled, actions) = settle(&state, &verdict, DEPLOYED + DAY);
+    assert_eq!(settled.last_good.as_deref(), Some("0.2.0"));
+    assert_eq!(
+        settled.deploy.as_ref().unwrap().outcome,
+        Some(Outcome::Passed { at: DEPLOYED + DAY })
+    );
+    assert_eq!(
+        actions,
+        vec![Action::Info {
+            message: "0.2.0 passed its health window".into()
+        }]
+    );
+    assert_eq!(settle(&settled, &verdict, DEPLOYED + DAY + 300).1, vec![]);
+}
+
+#[test]
+fn a_launchd_job_failure_in_the_window_rolls_back_and_pins() {
+    let state = passing(&["health_ok", "health_launchd_failure"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + 2 * HOUR);
+    assert_eq!(
+        verdict,
+        Verdict::RollBack {
+            to: "0.1.0".into(),
+            reason: "failed job runs: clock-tick exited 78 at 1800001200".into()
+        }
+    );
+    let (settled, actions) = settle(&state, &verdict, DEPLOYED + 2 * HOUR);
+    assert_eq!(
+        settled.pin,
+        Some(Pin {
+            good: "0.1.0".into(),
+            rejected: "0.2.0".into(),
+            at: DEPLOYED + 2 * HOUR
+        })
+    );
+    assert_eq!(
+        actions,
+        vec![
+            Action::Alert(Alert {
+                event: AlertEvent::Rollback,
+                version: Some("0.2.0".into()),
+                target: Some("0.1.0".into()),
+                message: "rolling back 0.2.0 to 0.1.0: failed job runs: clock-tick exited 78 at 1800001200".into(),
+            }),
+            Action::RollBack {
+                from: "0.2.0".into(),
+                to: "0.1.0".into()
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_failure_gone_by_the_next_poll_still_rolls_back() {
+    let state = passing(&["health_launchd_failure", "health_ok"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + 2 * HOUR);
+    assert!(rollback_to("0.1.0")(&verdict), "{verdict:?}");
+}
+
+#[test]
+fn a_failed_run_slimemold_recorded_between_polls_rolls_back() {
+    let text = doc("0.2.0", DEPLOYED + 1_200, 0, &[]).replace(
+        "\"healthy\":true",
+        "\"healthy\":true,\"failed_runs\":[{\"started_at\":1800000900,\"exit\":1}]",
+    );
+    let verdict = decide(&passing_with(&WINDOW, &[text]), &WINDOW, DEPLOYED + HOUR);
+    assert_eq!(
+        verdict,
+        Verdict::RollBack {
+            to: "0.1.0".into(),
+            reason: "failed job runs: clock-tick exited 1 at 1800000900".into()
+        }
+    );
+}
+
+#[test]
+fn health_exiting_1_is_still_a_result() {
+    let result = read_health(Some(1), &fixture("health_launchd_failure"));
+    assert!(
+        matches!(result, HealthResult::Snapshot { .. }),
+        "{result:?}"
+    );
+    let state = record_health(
+        &record_selfcheck(&observed("0.2.0"), SelfCheckResult::Passed),
+        &result,
+        &WINDOW,
+        DEPLOYED + HOUR,
+    );
+    assert!(rollback_to("0.1.0")(&decide(
+        &state,
+        &WINDOW,
+        DEPLOYED + HOUR
+    )));
+}
+
+#[test]
+fn a_missed_slot_in_the_window_rolls_back() {
+    let verdict = decide(&passing(&["health_missed_slot"]), &WINDOW, DEPLOYED + HOUR);
+    assert_eq!(
+        verdict,
+        Verdict::RollBack {
+            to: "0.1.0".into(),
+            reason: "missed scheduler slots: clock-tick due 1800001500".into()
+        }
+    );
+}
+
+#[test]
+fn failures_from_before_the_deploy_do_not_count() {
+    assert_eq!(
+        decide(
+            &passing(&["health_failures_before_deploy"]),
+            &WINDOW,
+            DEPLOYED + HOUR
+        ),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn a_failure_at_the_last_second_of_the_window_counts() {
+    let end = DEPLOYED + DAY;
+    let at_end = passing_with(&WINDOW, &[doc("0.2.0", end, 1, &[])]);
+    assert!(rollback_to("0.1.0")(&decide(&at_end, &WINDOW, end)));
+    let after = passing_with(&WINDOW, &[doc("0.2.0", end + 1, 1, &[])]);
+    assert_eq!(decide(&after, &WINDOW, end + 1), Verdict::Passed);
+}
+
+#[test]
+fn a_slot_due_at_the_last_second_of_the_window_counts() {
+    let end = DEPLOYED + DAY;
+    let at_end = passing_with(&WINDOW, &[doc("0.2.0", end, 0, &[end])]);
+    assert!(rollback_to("0.1.0")(&decide(&at_end, &WINDOW, end)));
+    let after = passing_with(&WINDOW, &[doc("0.2.0", end + 1, 0, &[end + 1])]);
+    assert_eq!(decide(&after, &WINDOW, end + 1), Verdict::Passed);
+}
+
+#[test]
+fn one_run_reported_by_launchd_and_slimemold_counts_once() {
+    let window = Window {
+        failed_runs_for_rollback: 2,
+        ..WINDOW
+    };
+    let text = doc("0.2.0", DEPLOYED + 900, 143, &[]).replace(
+        "\"healthy\":true",
+        "\"healthy\":true,\"failed_runs\":[{\"started_at\":1800000900,\"exit\":1}]",
+    );
+    let state = passing_with(&window, &[text]);
+    assert_eq!(state.deploy.as_ref().unwrap().failures.len(), 1);
+    assert_eq!(
+        decide(&state, &window, DEPLOYED + HOUR),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn an_unhealthy_job_explained_by_a_failure_below_the_threshold_is_not_a_mystery() {
+    let window = Window {
+        failed_runs_for_rollback: 2,
+        ..WINDOW
+    };
+    let text = doc("0.2.0", DEPLOYED + 900, 1, &[]).replace(
+        "\"healthy\":true",
+        "\"healthy\":false,\"reason\":\"last run exited 1\"",
+    );
+    assert_eq!(
+        decide(&passing_with(&window, &[text]), &window, DEPLOYED + HOUR),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn the_failure_threshold_counts_distinct_runs() {
+    let window = Window {
+        failed_runs_for_rollback: 2,
+        ..WINDOW
+    };
+    let once = doc("0.2.0", DEPLOYED + 600, 1, &[]);
+    let repeated = passing_with(&window, &[once.clone(), once.clone()]);
+    assert_eq!(
+        decide(&repeated, &window, DEPLOYED + HOUR),
+        Verdict::HealthySoFar
+    );
+    let twice = passing_with(&window, &[once, doc("0.2.0", DEPLOYED + 900, 1, &[])]);
+    assert!(rollback_to("0.1.0")(&decide(
+        &twice,
+        &window,
+        DEPLOYED + HOUR
+    )));
+}
+
+#[test]
+fn the_missed_slot_threshold_counts_distinct_slots() {
+    let window = Window {
+        missed_slots_for_rollback: 2,
+        ..WINDOW
+    };
+    let one = doc("0.2.0", DEPLOYED + 900, 0, &[DEPLOYED + 600]);
+    let same = passing_with(&window, &[one.clone(), one.clone()]);
+    assert_eq!(
+        decide(&same, &window, DEPLOYED + HOUR),
+        Verdict::HealthySoFar
+    );
+    let two = passing_with(
+        &window,
+        &[one, doc("0.2.0", DEPLOYED + 1_500, 0, &[DEPLOYED + 1_200])],
+    );
+    assert!(rollback_to("0.1.0")(&decide(
+        &two,
+        &window,
+        DEPLOYED + HOUR
+    )));
+}
+
+#[test]
+fn an_unhealthy_job_alerts_once_and_again_after_it_recovers() {
+    let state = passing(&["health_unhealthy"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    assert_eq!(
+        verdict,
+        Verdict::CantJudge {
+            reason: "job clock-tick is unhealthy: job-run store is 2 days behind".into()
+        }
+    );
+    let (alerted, actions) = settle(&state, &verdict, DEPLOYED + HOUR);
+    assert_eq!(events(&actions), vec![AlertEvent::CantJudge]);
+    assert_eq!(settle(&alerted, &verdict, DEPLOYED + HOUR + 300).1, vec![]);
+    let (recovered, _) = settle(&alerted, &Verdict::HealthySoFar, DEPLOYED + HOUR + 600);
+    assert_eq!(
+        recovered.last_alert.as_ref().map(|noted| noted.at),
+        Some(DEPLOYED + HOUR)
+    );
+    assert_eq!(
+        events(&settle(&recovered, &verdict, DEPLOYED + HOUR + 900).1),
+        vec![AlertEvent::CantJudge]
+    );
+}
+
+#[test]
+fn an_unknown_health_schema_cannot_be_judged_and_never_rolls_back() {
+    let state = passing(&["health_ok", "health_unknown_schema"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + DAY);
+    assert!(
+        cant_judge_containing("health: unknown schema_version 2")(&verdict),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn health_from_another_version_cannot_be_judged() {
+    let verdict = decide(
+        &passing(&["health_other_version"]),
+        &WINDOW,
+        DEPLOYED + HOUR,
+    );
+    assert!(
+        cant_judge_containing("health reports version 0.1.0, deployed 0.2.0")(&verdict),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn health_listing_no_jobs_cannot_pass() {
+    let empty = format!(
+        r#"{{"schema_version": 1, "version": "0.2.0", "generated_at": {DEPLOYED}, "jobs": []}}"#
+    );
+    let verdict = decide(&passing_with(&WINDOW, &[empty]), &WINDOW, DEPLOYED + DAY);
+    assert_eq!(
+        verdict,
+        Verdict::CantJudge {
+            reason: "health lists no jobs".into()
+        }
+    );
+}
+
+#[test]
+fn health_that_exits_unexpectedly_cannot_be_judged() {
+    assert_eq!(
+        read_health(Some(2), &fixture("health_ok")),
+        HealthResult::CantJudge {
+            reason: "unexpected exit 2".into()
+        }
+    );
+}
+
+#[test]
+fn a_failure_without_a_last_good_version_alerts() {
+    let state = State {
+        last_good: None,
+        ..passing(&["health_launchd_failure"])
+    };
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    assert!(
+        cant_judge_containing("no last good version to roll back to")(&verdict),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn a_rollback_is_withheld_while_paused() {
+    let state = paused(
+        &passing(&["health_launchd_failure"]),
+        DEPLOYED + 1_500,
+        None,
+    );
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    assert!(
+        matches!(&verdict, Verdict::Withheld { to, .. } if to == "0.1.0"),
+        "{verdict:?}"
+    );
+    let (_, actions) = settle(&state, &verdict, DEPLOYED + HOUR);
+    assert_eq!(events(&actions), vec![AlertEvent::RollbackWithheld]);
+}
+
+#[test]
+fn a_pause_does_not_count_its_missed_slots_and_extends_the_window() {
+    let missed = doc("0.2.0", DEPLOYED + 1_200, 0, &[DEPLOYED + 1_500]);
+    let state = paused(
+        &passing_with(&WINDOW, &[missed]),
+        DEPLOYED + 1_000,
+        Some(DEPLOYED + 2_000),
+    );
+    assert_eq!(
+        decide(&state, &WINDOW, DEPLOYED + DAY),
+        Verdict::HealthySoFar
+    );
+    assert_eq!(
+        decide(&state, &WINDOW, DEPLOYED + DAY + 1_000),
+        Verdict::Passed
+    );
+}
+
+#[test]
+fn no_version_passes_while_paused() {
+    let state = paused(&passing(&["health_ok"]), DEPLOYED + HOUR, None);
+    assert_eq!(
+        decide(&state, &WINDOW, DEPLOYED + 2 * DAY),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn the_pause_marker_opens_and_closes_a_pause() {
+    let marker = Pause {
+        by: "niels".into(),
+        at: DEPLOYED + 100,
+        reason: None,
+    };
+    let opened = observe_pause(&observed("0.2.0"), Some(&marker), DEPLOYED + 300);
+    assert_eq!(
+        opened.pauses,
+        vec![Span {
+            start: DEPLOYED + 100,
+            seen: DEPLOYED + 300,
+            end: None
+        }]
+    );
+    let seen_again = observe_pause(&opened, Some(&marker), DEPLOYED + 600);
+    assert_eq!(
+        observe_pause(&seen_again, None, DEPLOYED + 900).pauses,
+        vec![Span {
+            start: DEPLOYED + 100,
+            seen: DEPLOYED + 600,
+            end: Some(DEPLOYED + 600)
+        }]
+    );
+}
+
+#[test]
+fn a_failure_between_resume_and_the_next_poll_counts() {
+    let marker = Pause {
+        by: "niels".into(),
+        at: DEPLOYED + 100,
+        reason: None,
+    };
+    let start = record_selfcheck(&observed("0.2.0"), SelfCheckResult::Passed);
+    let paused = observe_pause(&start, Some(&marker), DEPLOYED + 200);
+    let resumed = observe_pause(&paused, None, DEPLOYED + 1_000);
+    let state = fold(&resumed, &WINDOW, &[doc("0.2.0", DEPLOYED + 800, 1, &[])]);
+    assert!(rollback_to("0.1.0")(&decide(
+        &state,
+        &WINDOW,
+        DEPLOYED + 1_000
+    )));
+}
+
+#[test]
+fn a_second_failure_after_the_rollback_alerts_instead_of_rolling_back() {
+    let state = pinned("0.1.0", &["health_pinned_failure"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    assert!(
+        matches!(&verdict, Verdict::PinnedFailure { reason } if reason.contains("no second rollback")),
+        "{verdict:?}"
+    );
+    let (_, actions) = settle(&state, &verdict, DEPLOYED + HOUR);
+    assert_eq!(events(&actions), vec![AlertEvent::PinnedFailure]);
+    assert_eq!(actions.len(), 1);
+}
+
+#[test]
+fn the_rolled_back_version_running_healthy_is_pinned() {
+    let state = pinned("0.1.0", &[]);
+    assert_eq!(decide(&state, &WINDOW, DEPLOYED + HOUR), Verdict::Pinned);
+}
+
+#[test]
+fn a_version_older_than_the_pin_stays_pinned() {
+    let state = observe_version(&pinned("0.1.0", &[]), "0.0.9", DEPLOYED);
+    assert_eq!(
+        state.pin,
+        Some(Pin {
+            good: "0.1.0".into(),
+            rejected: "0.2.0".into(),
+            at: DEPLOYED - HOUR
+        })
+    );
+    let failed = record_selfcheck(
+        &state,
+        SelfCheckResult::Failed {
+            reason: "store_opens: no store".into(),
+        },
+    );
+    let verdict = decide(&failed, &WINDOW, DEPLOYED + 60);
+    assert!(
+        matches!(&verdict, Verdict::PinnedFailure { reason } if reason.contains("no second rollback")),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn redeploying_the_rejected_version_stays_pinned() {
+    let state = pinned("0.2.0", &["health_ok"]);
+    assert_eq!(decide(&state, &WINDOW, DEPLOYED + HOUR), Verdict::Pinned);
+}
+
+#[test]
+fn a_newer_release_clears_the_pin_and_is_judged_normally() {
+    let state = observe_version(&pinned("0.1.0", &[]), "0.2.1", DEPLOYED);
+    assert_eq!(state.pin, None);
+    let failed = record_selfcheck(
+        &state,
+        SelfCheckResult::Failed {
+            reason: "jobs_loaded: none".into(),
+        },
+    );
+    let verdict = decide(&failed, &WINDOW, DEPLOYED + 60);
+    assert!(rollback_to("0.1.0")(&verdict), "{verdict:?}");
+}
+
+#[test]
+fn observing_the_same_version_keeps_the_deploy() {
+    let state = passing(&["health_ok"]);
+    assert_eq!(observe_version(&state, "0.2.0", DEPLOYED + DAY), state);
+}
+
+#[test]
+fn a_failed_rollback_is_recorded_and_alerted() {
+    let state = passing(&["health_launchd_failure"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    let (rolling, _) = settle(&state, &verdict, DEPLOYED + HOUR);
+    let (failed, actions) = after_rollback(
+        &rolling,
+        "0.2.0",
+        "0.1.0",
+        Err("exit 1: no such version".into()),
+        DEPLOYED + HOUR,
+    );
+    assert_eq!(
+        failed.deploy.as_ref().unwrap().outcome,
+        Some(Outcome::RollbackFailed {
+            to: "0.1.0".into(),
+            at: DEPLOYED + HOUR,
+            error: "exit 1: no such version".into()
+        })
+    );
+    assert_eq!(events(&actions), vec![AlertEvent::RollbackFailed]);
+    assert_eq!(
+        decide(
+            &State {
+                pin: None,
+                ..failed
+            },
+            &WINDOW,
+            DEPLOYED + 2 * HOUR
+        ),
+        Verdict::AfterRollback
+    );
+    let (done, actions) = after_rollback(&rolling, "0.2.0", "0.1.0", Ok(()), DEPLOYED + HOUR);
+    assert_eq!(
+        done.deploy.unwrap().outcome,
+        Some(Outcome::RolledBack {
+            to: "0.1.0".into(),
+            at: DEPLOYED + HOUR
+        })
+    );
+    assert_eq!(done.last_alert.unwrap().alert.event, AlertEvent::RolledBack);
+    assert_eq!(events(&actions), vec![AlertEvent::RolledBack]);
+}
+
+#[test]
+fn a_rollback_interrupted_by_a_restart_is_recorded_as_failed() {
+    let state = passing(&["health_launchd_failure"]);
+    let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
+    let (rolling, _) = settle(&state, &verdict, DEPLOYED + HOUR);
+    let (recovered, actions) = recover(&rolling, DEPLOYED + HOUR + 300);
+    assert!(matches!(
+        recovered.deploy.unwrap().outcome,
+        Some(Outcome::RollbackFailed { ref error, .. }) if error.contains("stopped while the rollback ran")
+    ));
+    assert_eq!(events(&actions), vec![AlertEvent::RollbackFailed]);
+    assert_eq!(recover(&state, DEPLOYED + HOUR), (state, vec![]));
+}
+
+#[test]
+fn a_self_check_with_an_unlisted_exit_code_fails() {
+    let result = read_selfcheck(Some(2), &fixture("selfcheck_pass"), "0.2.0");
+    assert_eq!(
+        result,
+        SelfCheckResult::Failed {
+            reason: "unexpected exit 2".into()
+        }
+    );
+}
+
+#[test]
+fn an_unreadable_version_alerts_once_naming_no_version() {
+    let (alerted, actions) = unreadable_version(&passing(&["health_ok"]), "exit 1", DEPLOYED);
+    assert_eq!(
+        actions,
+        vec![Action::Alert(Alert {
+            event: AlertEvent::CantJudge,
+            version: None,
+            target: None,
+            message: "cannot read the installed version: exit 1".into()
+        })]
+    );
+    assert_eq!(
+        unreadable_version(
+            &alerted,
+            "exit 1, output \"lock held by 4242\"",
+            DEPLOYED + 300
+        )
+        .1,
+        vec![]
+    );
+}
+
+#[test]
+fn progress_names_each_stage() {
+    let stage = |state: &State, now: i64| progress(state, &WINDOW, now).stage;
+    assert_eq!(
+        progress(&State::default(), &WINDOW, DEPLOYED),
+        Progress {
+            stage: Stage::NoDeploy,
+            detail: None,
+            window_ends_at: None
+        }
+    );
+    assert_eq!(
+        stage(&observed("0.2.0"), DEPLOYED),
+        Stage::AwaitingSelfcheck
+    );
+    assert_eq!(
+        progress(&passing(&["health_ok"]), &WINDOW, DEPLOYED + HOUR),
+        Progress {
+            stage: Stage::InWindow,
+            detail: None,
+            window_ends_at: Some(DEPLOYED + DAY)
+        }
+    );
+    assert_eq!(
+        progress(&passing(&["health_ok"]), &WINDOW, DEPLOYED + DAY),
+        Progress {
+            stage: Stage::Passed,
+            detail: None,
+            window_ends_at: None
+        }
+    );
+    assert_eq!(
+        stage(&passing(&["health_launchd_failure"]), DEPLOYED + HOUR),
+        Stage::RollbackDue
+    );
+    assert_eq!(
+        stage(&passing(&["health_unhealthy"]), DEPLOYED + HOUR),
+        Stage::CantJudge
+    );
+    assert_eq!(stage(&pinned("0.1.0", &[]), DEPLOYED + HOUR), Stage::Pinned);
+    let rolled = settle(
+        &passing(&["health_launchd_failure"]),
+        &decide(
+            &passing(&["health_launchd_failure"]),
+            &WINDOW,
+            DEPLOYED + HOUR,
+        ),
+        DEPLOYED + HOUR,
+    )
+    .0;
+    assert_eq!(stage(&rolled, DEPLOYED + HOUR), Stage::RollingBack);
+    let done = after_rollback(&rolled, "0.2.0", "0.1.0", Ok(()), DEPLOYED).0;
+    assert_eq!(stage(&done, DEPLOYED + HOUR), Stage::RolledBack);
+    let failed = after_rollback(&rolled, "0.2.0", "0.1.0", Err("exit 1".into()), DEPLOYED).0;
+    assert_eq!(
+        progress(&failed, &WINDOW, DEPLOYED + HOUR)
+            .detail
+            .as_deref(),
+        Some("to 0.1.0: exit 1")
+    );
+    let withheld = paused(
+        &passing(&["health_launchd_failure"]),
+        DEPLOYED + 1_500,
+        None,
+    );
+    assert_eq!(stage(&withheld, DEPLOYED + HOUR), Stage::RollbackWithheld);
+}
+
+#[test]
+fn deploys_keep_a_bounded_record_of_failures() {
+    let docs: Vec<String> = (0..150)
+        .map(|i| doc("0.2.0", DEPLOYED + 10 * i, 1, &[DEPLOYED + 10 * i + 5]))
+        .collect();
+    let state = passing_with(&WINDOW, &docs);
+    let deploy: &Deploy = state.deploy.as_ref().unwrap();
+    assert_eq!(
+        (deploy.failures.len(), deploy.missed.len()),
+        (RECORD_LIMIT, RECORD_LIMIT)
+    );
+    assert_eq!(deploy.latest.as_ref().unwrap().at, DEPLOYED + 600 * 150);
+}

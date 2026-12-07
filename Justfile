@@ -14,13 +14,23 @@ coverage:
 
 format:
     @uv run --locked ruff format
+    @cd watchdog && cargo fmt
 
 check-static:
     @uv run --locked ruff check
     @uv run --locked ruff format --check
     @uv run --locked mypy
 
-check: check-static coverage
+check-python: check-static coverage
+
+check: check-python check-watchdog
+
+# Format check, clippy with warnings as errors, and tests for the deploy watchdog.
+[working-directory: 'watchdog']
+check-watchdog:
+    @cargo fmt --check
+    @cargo clippy --locked --all-targets -- -D warnings
+    @cargo test --locked --quiet
 
 build:
     @rm -rf dist build
