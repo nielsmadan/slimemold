@@ -15,7 +15,7 @@ from slimemold.layout import read_source
 from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
 
 RECOVERY_MINUTES = 30
-EXIT_WAIT = 120
+EXIT_WAIT = 270
 POLL_CAP = 12
 JOB_ERRORS = (ValueError, KeyError, OSError, RuntimeError)
 LocalTime = Callable[[float], datetime]
@@ -67,7 +67,7 @@ class Wait:
 
 @dataclass(frozen=True)
 class Outcome:
-    status: Literal["start", "deferred", "fired", "error", "preview"]
+    status: Literal["start", "deferred", "awaiting_exit", "fired", "error", "preview"]
     reason: str | None = None
     session_id: str | None = None
 
@@ -181,16 +181,21 @@ class Dispatch:
             self.journal.save(slot, intent)
         if slot.job.action == "restart" and intent.old and intent.old == view.live:
             if not available:
-                return Outcome("deferred", "expired notice; old session still listed")
+                return Outcome("awaiting_exit", "expired notice; old session still listed")
             return self.notify(slot, intent, intent.old, now)
         return Work(slot, intent)
 
     def reconcile(self, work: Work, now: Callable[[], float]) -> Outcome:
         slot, intent = work.slot, work.intent
         view = self.inspect(slot, intent)
+        pending: Literal["awaiting_exit", "deferred"] = (
+            "awaiting_exit" if issued(intent) else "deferred"
+        )
         if intent.generation and not self.backend.gone(intent.generation):
-            return Outcome("deferred", "old Codex server or terminal not confirmed gone")
+            return Outcome(pending, "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
+        if decision.reason == "old session still listed":
+            return Outcome(pending, decision.reason)
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
@@ -221,8 +226,8 @@ class Dispatch:
                     report(
                         w.slot,
                         Outcome(
-                            "error",
-                            "old session teardown not confirmed after two minutes; left untouched",
+                            "awaiting_exit",
+                            f"old session still listed after {EXIT_WAIT} seconds; left untouched",
                         ),
                     )
                     del waiting[k]
