@@ -2,6 +2,21 @@
 
 Run a fleet of coding agents on one machine: long-lived agents with their own memory, a task queue, messaging between agents, and limits and recovery so the fleet can work while nobody watches.
 
+## Scope and goal
+
+Slime Mold is the code that wires separate tools into a working fleet. Each of those tools does one job and is usable on its own; this repo connects them and adds what a fleet needs on top: rendering agent definitions into launch entries, a scheduler clock that restarts long-lived agents, and a deploy watchdog with a kill switch.
+
+**Long-term goal:** someone can install Slime Mold on their own machine and have a working fleet within a few hours. It isn't there yet. It runs on one Mac, version 0.x, and parts still assume that machine: the watchdog's example config and install steps, and the launchers, LaunchAgent and deploy tooling it relies on, which live outside this repo.
+
+**In this repo:** the `slimemold` CLI (sync and the scheduler), the watchdog in [`watchdog/`](watchdog/), and the [health contract](docs/health-contract.md) between them.
+
+**Not in this repo:**
+
+- **Your agents.** What each agent is (instructions, model, schedule) and what the long-lived agents remember belong in your own repos, kept private if they say anything about you or your work. `sync` reads a local checkout of the definitions.
+- **The tools it builds on:** the harness CLIs (Claude Code, Codex, Pi), [bellhop](https://github.com/nielsmadan/bellhop) to start agents and deliver messages into their sessions, and [callboard](https://github.com/nielsmadan/callboard) for messages between agents.
+- **Machine setup:** users, the wrappers that start each harness, and deployment. The sections below say what each command expects you to supply.
+- **Anything private.** No hostnames, personal paths, account names or client details; examples use made-up names.
+
 ## Sync agent definitions
 
 `slimemold sync` reads a local definitions checkout and renders launch entries for bellhop. It does not start a session. Put the machine-specific paths in `$XDG_CONFIG_HOME/slimemold/config.toml` (default: `~/.config/slimemold/config.toml`), or pass `sync --config FILE`:
