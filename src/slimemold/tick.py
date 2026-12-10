@@ -15,7 +15,7 @@ from slimemold.layout import read_source
 from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
 
 RECOVERY_MINUTES = 30
-EXIT_WAIT = 120
+EXIT_WAIT = 270
 POLL_CAP = 12
 JOB_ERRORS = (ValueError, KeyError, OSError, RuntimeError)
 LocalTime = Callable[[float], datetime]
@@ -67,7 +67,7 @@ class Wait:
 
 @dataclass(frozen=True)
 class Outcome:
-    status: Literal["start", "deferred", "fired", "error", "preview"]
+    status: Literal["start", "deferred", "awaiting_exit", "fired", "error", "preview"]
     reason: str | None = None
     session_id: str | None = None
 
@@ -84,7 +84,7 @@ def classify(slot: Slot, intent: Intent, view: Snapshot) -> Outcome:
     if view.blocked:
         return Outcome("deferred", view.blocked)
     if intent.old is not None and (intent.old in view.seen or intent.old == view.live):
-        return Outcome("deferred", "old session still listed")
+        return Outcome(unconfirmed(intent), "old session still listed")
     if view.live is None:
         return Outcome("start")
     if intent.old is None and view.cause != launch_cause(slot, intent):
@@ -99,6 +99,10 @@ def issued(intent: Intent | None) -> bool:
         and intent.old is not None
         and intent.message is not None
     )
+
+
+def unconfirmed(intent: Intent) -> Literal["awaiting_exit", "deferred"]:
+    return "awaiting_exit" if issued(intent) else "deferred"
 
 
 def choose(job: Job, journal: Journal, now: float, localtime: LocalTime) -> Slot | None:
@@ -181,7 +185,7 @@ class Dispatch:
             self.journal.save(slot, intent)
         if slot.job.action == "restart" and intent.old and intent.old == view.live:
             if not available:
-                return Outcome("deferred", "expired notice; old session still listed")
+                return Outcome("awaiting_exit", "expired notice; old session still listed")
             return self.notify(slot, intent, intent.old, now)
         return Work(slot, intent)
 
@@ -189,7 +193,7 @@ class Dispatch:
         slot, intent = work.slot, work.intent
         view = self.inspect(slot, intent)
         if intent.generation and not self.backend.gone(intent.generation):
-            return Outcome("deferred", "old Codex server or terminal not confirmed gone")
+            return Outcome(unconfirmed(intent), "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
         if decision.status == "start":
             instant = now()
@@ -210,8 +214,8 @@ class Dispatch:
 
     def wait_for_exits(
         self, work: list[Work], report: Callable[[Slot, Outcome], None]
-    ) -> list[Work]:
-        ready = [w for w in work if w.deadline is None]
+    ) -> Iterator[Work]:
+        yield from (w for w in work if w.deadline is None)
         waiting = {w.slot.key: w for w in work if w.deadline is not None}
         delay = 1.0
         while waiting:
@@ -221,8 +225,8 @@ class Dispatch:
                     report(
                         w.slot,
                         Outcome(
-                            "error",
-                            "old session teardown not confirmed after two minutes; left untouched",
+                            "awaiting_exit",
+                            f"old session teardown not confirmed after {EXIT_WAIT} seconds; left untouched",
                         ),
                     )
                     del waiting[k]
@@ -241,16 +245,18 @@ class Dispatch:
                 if w.intent.old not in listed and w.intent.generation is not None
             }
             gone = self.backend.gone_in_round(generations) if generations else set()
-            for k, w in list(waiting.items()):
-                if w.intent.old not in listed and (
-                    w.intent.generation is None or w.intent.generation in gone
-                ):
-                    ready.append(w)
-                    del waiting[k]
+            exited = [
+                w
+                for w in waiting.values()
+                if w.intent.old not in listed
+                and (w.intent.generation is None or w.intent.generation in gone)
+            ]
+            for w in exited:
+                del waiting[w.slot.key]
+            yield from exited
             if waiting:
                 self.wait.sleep(max(0, min(delay, deadline - self.wait.clock())))
                 delay = min(delay * 2, POLL_CAP)
-        return ready
 
 
 @dataclass

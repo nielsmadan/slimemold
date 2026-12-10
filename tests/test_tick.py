@@ -13,7 +13,7 @@ from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, notice, s
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.schedule import Cron, Job, Slot
-from slimemold.tick import Dispatch, TickClock, Wait, tick
+from slimemold.tick import EXIT_WAIT, Dispatch, TickClock, Wait, tick
 
 OLD = "old-session"
 NEW = "new-session"
@@ -169,8 +169,9 @@ def test_failed_before_ready_retries_with_new_attempt(case: TickCase) -> None:
 
 def test_timeout_never_kills_or_starts_and_later_recovers(case: TickCase) -> None:
     case.backend.view = LIVE
-    assert case.tick(-4) == 1
-    assert case.clock.now == 120
+    assert case.tick(-4) == 0
+    assert case.clock.now == EXIT_WAIT
+    assert [json.loads(line).get("status") for line in case.output] == ["awaiting_exit", None]
     assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
     assert "memory.md and state/current.md" in case.backend.posts[0]
     assert case.backend.view == LIVE
@@ -237,16 +238,109 @@ def test_teardown_can_follow_inventory_disappearance_in_same_tick(
 
 def test_replacement_does_not_hide_unfinished_codex_teardown(case: TickCase) -> None:
     case.backend.view = codex_view(OLD)
-    assert case.tick() == 1
+    assert case.tick() == 0
     pending = case.journal.pending(case.slot)
     assert pending and pending.generation == case.backend.generation("test", OLD)
     case.backend.view = Snapshot(NEW, frozenset({NEW}), codex=True)
     assert case.tick() == 0
     assert "not confirmed gone" in case.output[-2]
+    assert json.loads(case.output[-2])["status"] == "awaiting_exit"
     assert not case.journal.fired(case.slot)
     case.backend.exits = True
     assert case.tick() == 0
     assert json.loads(case.journal.file("fired", case.slot).read_text())["session_id"] == NEW
+
+
+def test_unlisted_codex_session_awaits_unconfirmed_teardown(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = codex_view(OLD)
+    monkeypatch.setattr(case.backend, "listed", lambda timeout: frozenset())
+    assert case.tick() == 0
+    event = json.loads(case.output[0])
+    assert event["status"] == "awaiting_exit"
+    assert event["reason"].startswith("old session teardown not confirmed")
+    assert case.clock.now == EXIT_WAIT and case.backend.launches == []
+
+
+def test_old_session_listed_after_launch_awaits_exit(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = LIVE
+    assert case.tick() == 0
+    case.backend.view = EMPTY
+
+    def launch(slot: Slot, intent: Intent) -> None:
+        case.backend.launches.append(launch_cause(slot, intent))
+        case.backend.view = Snapshot(NEW, frozenset({OLD, NEW}), launch_cause(slot, intent))
+
+    monkeypatch.setattr(case.backend, "launch", launch)
+    assert case.tick(1) == 0
+    assert json.loads(case.output[-2])["status"] == "awaiting_exit"
+    assert len(case.backend.launches) == 1 and not case.journal.fired(case.slot)
+
+
+def test_ready_launch_is_not_held_by_a_slow_restart(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        json.dumps({"agent": "starter", "action": "launch", "cron": "27 10 * * *"})
+        + "\n"
+        + json.dumps({"agent": "busy", "action": "restart", "cron": "30 10 * * *"})
+    )
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        return LIVE if agent == "busy" else case.backend.view
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "listed", lambda timeout: LIVE.seen)
+    assert case.tick() == 0
+    events = [json.loads(line) for line in case.output]
+    assert [(e["key"].split("__")[0], e["status"]) for e in events[:-1]] == [
+        ("starter", "fired"),
+        ("busy", "awaiting_exit"),
+    ]
+    assert len(case.backend.launches) == 1 and case.clock.now == EXIT_WAIT
+    assert case.tick(5) == 0
+    assert len(case.backend.launches) == 1
+
+
+def test_exited_restart_is_replaced_while_another_still_waits(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        "\n".join(
+            json.dumps({"agent": a, "action": "restart", "cron": "30 10 * * *"})
+            for a in ("quick", "slow")
+        )
+    )
+    launched_at: list[float] = []
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        if agent == "slow":
+            return Snapshot("slow-old", frozenset({"slow-old"}), "manual")
+        if launched_at:
+            return case.backend.view
+        return EMPTY if case.clock.now >= 60 else Snapshot("quick-old", frozenset({"quick-old"}))
+
+    def listed(timeout: float) -> frozenset[str]:
+        return frozenset({"slow-old"} if case.clock.now >= 60 else {"slow-old", "quick-old"})
+
+    launch = case.backend.launch
+
+    def timed_launch(slot: Slot, intent: Intent) -> None:
+        launched_at.append(case.clock.now)
+        launch(slot, intent)
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    monkeypatch.setattr(case.backend, "launch", timed_launch)
+    assert case.tick() == 0
+    assert len(launched_at) == 1 and 60 <= launched_at[0] < EXIT_WAIT
+    assert [json.loads(line).get("status") for line in case.output[:-1]] == [
+        "fired",
+        "awaiting_exit",
+    ]
 
 
 def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
@@ -255,6 +349,36 @@ def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
     assert case.tick() == 0
     assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
     assert len(case.backend.launches) == 1
+
+
+def test_exit_later_in_wait_restarts_in_same_tick(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = LIVE
+
+    def listed(timeout: float) -> frozenset[str]:
+        if case.clock.now >= 200:
+            case.backend.view = EMPTY
+        return case.backend.view.seen
+
+    monkeypatch.setattr(case.backend, "listed", listed)
+    assert case.tick() == 0
+    assert 200 <= case.clock.now < EXIT_WAIT
+    assert len(case.backend.launches) == 1 and case.journal.fired(case.slot)
+
+
+def test_inventory_failure_during_wait_is_an_error(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = LIVE
+
+    def listed(timeout: float) -> frozenset[str]:
+        raise OSError("inventory unavailable")
+
+    monkeypatch.setattr(case.backend, "listed", listed)
+    assert case.tick() == 1
+    assert json.loads(case.output[0])["status"] == "error"
+    assert case.backend.launches == []
 
 
 def test_confirmed_notice_failure_retries_without_reposting_dm(case: TickCase) -> None:
@@ -284,7 +408,7 @@ def test_lost_dm_reply_recovers_existing_notice(case: TickCase) -> None:
 
 def test_manual_replacement_is_never_restarted_again(case: TickCase) -> None:
     case.backend.view = LIVE
-    assert case.tick() == 1
+    assert case.tick() == 0
     case.backend.view = Snapshot(NEW, frozenset({OLD, NEW}), "manual")
     assert case.tick(1) == 0
     assert not case.journal.fired(case.slot)
@@ -388,8 +512,9 @@ def test_prune_error_is_reported_without_starving_due_job(case: TickCase) -> Non
 
 def test_reconcile_previously_issued_restart_after_window(case: TickCase) -> None:
     case.backend.view = LIVE
-    assert case.tick(1) == 1
+    assert case.tick(1) == 0
     assert case.tick(6) == 0
+    assert json.loads(case.output[-2])["status"] == "awaiting_exit"
     assert len(case.backend.notices) == 1
     case.backend.view = EMPTY
     assert case.tick(11) == 0
@@ -426,9 +551,9 @@ def test_multiple_busy_sessions_share_poll_and_deadline(
 
     monkeypatch.setattr(case.backend, "inspect", inspect)
     monkeypatch.setattr(case.backend, "listed", listed)
-    assert case.tick() == 1
-    assert case.clock.now == 120 and len(polls) < 20
-    assert json.loads(case.output[-1])["errors"] == 3
+    assert case.tick() == 0
+    assert case.clock.now == EXIT_WAIT and len(polls) < 30
+    assert [json.loads(line).get("status") for line in case.output[:-1]] == ["awaiting_exit"] * 3
 
 
 def test_slow_inspection_cannot_send_expired_notice(
