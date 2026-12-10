@@ -251,6 +251,18 @@ def test_replacement_does_not_hide_unfinished_codex_teardown(case: TickCase) -> 
     assert json.loads(case.journal.file("fired", case.slot).read_text())["session_id"] == NEW
 
 
+def test_unlisted_codex_session_awaits_unconfirmed_teardown(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = codex_view(OLD)
+    monkeypatch.setattr(case.backend, "listed", lambda timeout: frozenset())
+    assert case.tick() == 0
+    event = json.loads(case.output[0])
+    assert event["status"] == "awaiting_exit"
+    assert event["reason"].startswith("old session teardown not confirmed")
+    assert case.clock.now == EXIT_WAIT and case.backend.launches == []
+
+
 def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
     case.backend.view = LIVE
     case.backend.exits = True

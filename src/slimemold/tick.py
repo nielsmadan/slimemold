@@ -227,7 +227,7 @@ class Dispatch:
                         w.slot,
                         Outcome(
                             "awaiting_exit",
-                            f"old session still listed after {EXIT_WAIT} seconds; left untouched",
+                            f"old session teardown not confirmed after {EXIT_WAIT} seconds; left untouched",
                         ),
                     )
                     del waiting[k]
