@@ -214,8 +214,8 @@ class Dispatch:
 
     def wait_for_exits(
         self, work: list[Work], report: Callable[[Slot, Outcome], None]
-    ) -> list[Work]:
-        ready = [w for w in work if w.deadline is None]
+    ) -> Iterator[Work]:
+        yield from (w for w in work if w.deadline is None)
         waiting = {w.slot.key: w for w in work if w.deadline is not None}
         delay = 1.0
         while waiting:
@@ -245,16 +245,18 @@ class Dispatch:
                 if w.intent.old not in listed and w.intent.generation is not None
             }
             gone = self.backend.gone_in_round(generations) if generations else set()
-            for k, w in list(waiting.items()):
-                if w.intent.old not in listed and (
-                    w.intent.generation is None or w.intent.generation in gone
-                ):
-                    ready.append(w)
-                    del waiting[k]
+            exited = [
+                w
+                for w in waiting.values()
+                if w.intent.old not in listed
+                and (w.intent.generation is None or w.intent.generation in gone)
+            ]
+            for w in exited:
+                del waiting[w.slot.key]
+            yield from exited
             if waiting:
                 self.wait.sleep(max(0, min(delay, deadline - self.wait.clock())))
                 delay = min(delay * 2, POLL_CAP)
-        return ready
 
 
 @dataclass

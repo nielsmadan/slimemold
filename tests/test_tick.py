@@ -280,6 +280,69 @@ def test_old_session_listed_after_launch_awaits_exit(
     assert len(case.backend.launches) == 1 and not case.journal.fired(case.slot)
 
 
+def test_ready_launch_is_not_held_by_a_slow_restart(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        json.dumps({"agent": "starter", "action": "launch", "cron": "27 10 * * *"})
+        + "\n"
+        + json.dumps({"agent": "busy", "action": "restart", "cron": "30 10 * * *"})
+    )
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        return LIVE if agent == "busy" else case.backend.view
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "listed", lambda timeout: LIVE.seen)
+    assert case.tick() == 0
+    events = [json.loads(line) for line in case.output]
+    assert [(e["key"].split("__")[0], e["status"]) for e in events[:-1]] == [
+        ("starter", "fired"),
+        ("busy", "awaiting_exit"),
+    ]
+    assert len(case.backend.launches) == 1 and case.clock.now == EXIT_WAIT
+    assert case.tick(5) == 0
+    assert len(case.backend.launches) == 1
+
+
+def test_exited_restart_is_replaced_while_another_still_waits(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        "\n".join(
+            json.dumps({"agent": a, "action": "restart", "cron": "30 10 * * *"})
+            for a in ("quick", "slow")
+        )
+    )
+    launched_at: list[float] = []
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        if agent == "slow":
+            return Snapshot("slow-old", frozenset({"slow-old"}), "manual")
+        if launched_at:
+            return case.backend.view
+        return EMPTY if case.clock.now >= 60 else Snapshot("quick-old", frozenset({"quick-old"}))
+
+    def listed(timeout: float) -> frozenset[str]:
+        return frozenset({"slow-old"} if case.clock.now >= 60 else {"slow-old", "quick-old"})
+
+    launch = case.backend.launch
+
+    def timed_launch(slot: Slot, intent: Intent) -> None:
+        launched_at.append(case.clock.now)
+        launch(slot, intent)
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    monkeypatch.setattr(case.backend, "launch", timed_launch)
+    assert case.tick() == 0
+    assert len(launched_at) == 1 and 60 <= launched_at[0] < EXIT_WAIT
+    assert [json.loads(line).get("status") for line in case.output[:-1]] == [
+        "fired",
+        "awaiting_exit",
+    ]
+
+
 def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
     case.backend.view = LIVE
     case.backend.exits = True
