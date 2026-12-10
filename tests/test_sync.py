@@ -81,6 +81,7 @@ def test_sync_materializes_prompts_and_launch_commands(config: Path) -> None:
     synced = tomllib.loads(path.read_text())
     assert set(synced["agents"]) == {"author", "reviewer", "handmade"}
     assert synced["extra"] == {"value": 2}
+    assert (prompts / "scout.md").read_text() == "# AGENTS.md\n\nFirst\n"
 
 
 @pytest.mark.parametrize(
