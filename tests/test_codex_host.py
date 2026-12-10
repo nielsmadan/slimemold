@@ -1,0 +1,412 @@
+import json
+import os
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Thread
+from unittest.mock import Mock
+
+import pytest
+
+from slimemold import codex_host as host
+from slimemold import codex_tool
+from slimemold.codex_exit import CodexGeneration, capture, teardown_complete
+from slimemold.codex_pane import pane_root
+from slimemold.codex_tool import respond
+from slimemold.codex_transport import control_path, native_tool, paired_pipes
+from slimemold.self_exit import Process
+
+STAMP = datetime(2026, 1, 1, tzinfo=UTC)
+REMOTE = Path("/fixture/codex-a-42.sock")
+TARGET = "-S /fixture/tmux a:%3"
+
+
+@pytest.fixture
+def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> host.Launch:
+    db = tmp_path / "bellhop/bellhop.sqlite"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE meta(key,value);INSERT INTO meta VALUES('schema_version','3');"
+            "CREATE TABLE bindings(agent,harness,state,session_id,pid,app_server_pid,app_server_socket,process_started_at,tmux_target,detail);"
+        )
+        conn.execute(
+            "INSERT INTO bindings VALUES('a','codex','live','root',NULL,42,?,?,?,NULL)",
+            (str(REMOTE), STAMP.isoformat(), TARGET),
+        )
+    table = {
+        p: Process(parent, STAMP, exe)
+        for p, parent, exe in [
+            (1, 0, "init"),
+            (10, 1, "pane"),
+            (os.getpid(), 10, "server host"),
+            (42, os.getpid(), "codex"),
+            (50, 42, "tool"),
+            (20, 10, "terminal host"),
+            (21, 20, "codex"),
+            (60, 1, "unrelated"),
+        ]
+    }
+    child = Mock(spec=subprocess.Popen, pid=42, returncode=None)
+    child.poll.return_value = None
+    monkeypatch.setattr(host, "processes", lambda: table)
+    monkeypatch.setattr("slimemold.codex_exit.processes", lambda: table)
+    monkeypatch.setattr(host, "pane_root", lambda *_: 10)
+    monkeypatch.setattr(host, "connected_terminal", lambda p, s: p == 21 and s == 42)
+    monkeypatch.setattr(host, "readable", lambda child, *streams: list(streams))
+    monkeypatch.setattr("slimemold.codex_exit.paired_terminal", lambda *_: 21)
+    monkeypatch.setattr(host, "native_tool", lambda p, s: p == 50 and s == 42)
+    return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)})
+
+
+@contextmanager
+def registered(launch: host.Launch, patch: pytest.MonkeyPatch) -> Iterator[socket.socket]:
+    ui, peer = socket.socketpair()
+    with ui, peer:
+        ui.settimeout(2)
+        patch.setattr(host, "peer_pid", lambda _: 20)
+        launch.register(peer, 21)
+        assert ui.recv(128) == b"paired\n"
+        patch.setattr(host, "peer_pid", lambda _: 50)
+        yield ui
+
+
+def test_owned_root_can_drain_once(launch: host.Launch, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool, peer = socket.socketpair()
+    with tool, peer, registered(launch, monkeypatch):
+        tool.settimeout(2)
+        for _ in range(2):
+            launch.request(peer, "root")
+            assert json.loads(tool.recv(128)) == {"status": "requested"}
+        assert isinstance(launch.child, Mock)
+        launch.child.send_signal.assert_called_once_with(signal.SIGHUP)
+
+
+@pytest.mark.parametrize(
+    "changed", ["thread", "receiver", "binding", "worker", "terminal", "disconnected"]
+)
+def test_uncertain_generation_does_not_signal(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    client, peer = socket.socketpair()
+    with client, peer, registered(launch, monkeypatch) as ui:
+        thread = "different" if changed == "thread" else "root"
+        if changed == "binding":
+            with closing(sqlite3.connect(launch.db)) as db, db:
+                db.execute("UPDATE bindings SET app_server_socket='/another.sock'")
+        if changed == "receiver":
+            monkeypatch.setattr(host, "native_tool", lambda *_: False)
+        if changed == "worker":
+            monkeypatch.setattr(host, "peer_pid", lambda _: 60)
+        if changed == "terminal":
+            monkeypatch.setattr(host, "pane_root", lambda *_: 60)
+        if changed == "disconnected":
+            ui.close()
+        with pytest.raises(ValueError):
+            launch.request(peer, thread)
+        assert isinstance(launch.child, Mock)
+        launch.child.send_signal.assert_not_called()
+
+
+def test_server_child_cannot_pose_as_terminal(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = socket.socketpair()
+    with a, b:
+        monkeypatch.setattr(host, "peer_pid", lambda _: 42)
+        with pytest.raises(ValueError, match="does not belong"):
+            launch.register(a, 50)
+        assert launch.terminal is None
+
+
+@pytest.mark.parametrize(
+    ("code", "requested", "expected"), [(0, True, b"drained\n"), (1, True, b""), (0, False, b"")]
+)
+def test_terminal_notification_requires_requested_clean_exit(
+    launch: host.Launch,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    requested: bool,
+    expected: bytes,
+) -> None:
+    assert isinstance(launch.child, Mock)
+    with socket.socket(socket.AF_UNIX) as listener, registered(launch, monkeypatch) as ui:
+        if requested:
+            a, b = socket.socketpair()
+            with a, b:
+                launch.request(a, "root")
+        launch.child.poll.return_value = code
+        launch.child.returncode = code
+        assert launch.serve(listener) == code
+        assert ui.recv(128) == expected
+
+
+@pytest.mark.parametrize("thread", ["root", "foreign"])
+def test_owner_protocol_acks_only_the_bound_native_request(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, thread: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    channel = Path("control")
+    assert isinstance(launch.child, Mock)
+    launch.child.poll.side_effect = [None, None, 0] if thread == "root" else [None, 0]
+    launch.child.returncode = 0
+    with (
+        host.control_listener(channel) as listener,
+        registered(launch, monkeypatch) as ui,
+        socket.socket(socket.AF_UNIX) as client,
+    ):
+        client.settimeout(2)
+        client.connect(str(channel))
+        client.sendall(json.dumps({"op": "exit", "thread": thread}).encode() + b"\n")
+        assert launch.serve(listener) == 0
+        if thread == "root":
+            assert json.loads(client.recv(128)) == {"status": "requested"}
+            assert ui.recv(128) == b"drained\n"
+        else:
+            launch.child.send_signal.assert_not_called()
+            assert json.loads(client.recv(128)) == {"status": "refused"}
+            assert ui.recv(128) == b""
+    assert not channel.exists()
+
+
+def test_channel_cleanup_preserves_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    channel = Path("control")
+    with host.control_listener(channel):
+        channel.rename("first")
+        channel.write_text("replacement")
+    assert channel.read_text() == "replacement"
+
+
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_pair_checks_owner_and_preserves_coalesced_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_owner: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(host, "parent_pid", lambda _: os.getpid() if same_owner else 17)
+    monkeypatch.setattr(host, "peer_pid", lambda _: os.getpid())
+    received: list[bytes] = []
+    with socket.socket(socket.AF_UNIX) as probe, socket.socket(socket.AF_UNIX) as control:
+        probe.bind("server")
+        probe.listen()
+        control.bind("control")
+        control.listen()
+        control.settimeout(3)
+
+        def answer() -> None:
+            conn, _ = control.accept()
+            with conn, conn.makefile("rb") as reader:
+                conn.settimeout(2)
+                received.append(reader.readline(256))
+                if received[-1]:
+                    conn.sendall(b"paired\ndrained\n")
+
+        worker = Thread(target=answer)
+        worker.start()
+        try:
+            if same_owner:
+                with (
+                    host.pair(Mock(pid=42), Path("server"), Path("control")) as stream,
+                    stream.makefile("rb") as reader,
+                ):
+                    assert reader.readline(128) == b"drained\n"
+            else:
+                with pytest.raises(ValueError, match="different launch owners"):
+                    host.pair(Mock(pid=42), Path("server"), Path("control"))
+        finally:
+            worker.join(4)
+    if same_owner:
+        assert json.loads(received[0]) == {"op": "terminal", "child": 42}
+    else:
+        assert received == [b""]
+
+
+def test_transport_requires_both_distinct_pipe_peers() -> None:
+    worker = [{"t": "PIPE", "f": "0", "n": "->0xaa"}, {"t": "PIPE", "f": "1", "n": "->0xbb"}]
+    server = [{"t": "PIPE", "d": "0xaa"}, {"t": "PIPE", "d": "0xbb"}]
+    assert paired_pipes(worker, server)
+    assert not paired_pipes(worker, server[:1])
+    assert not paired_pipes([worker[0], {**worker[1], "n": "->0xaa"}], server)
+    assert not paired_pipes([{**worker[0], "t": "REG"}, worker[1]], server)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin pipe endpoints")
+def test_native_tool_requires_real_pipes_to_expected_parent(tmp_path: Path) -> None:
+    cmd = [sys.executable, "-I", "-m", "slimemold.codex_tool"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tool:
+        assert tool.stdin
+        try:
+            assert native_tool(tool.pid, os.getpid())
+        finally:
+            tool.stdin.close()
+    with (
+        (tmp_path / "file").open("w") as file,
+        subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=file) as tool,
+    ):
+        assert tool.stdin
+        try:
+            assert not native_tool(tool.pid, os.getpid())
+        finally:
+            tool.stdin.close()
+
+
+def test_tool_negotiates_and_only_accepts_native_thread_metadata() -> None:
+    deliver = Mock(return_value="requested")
+    hello = respond(
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}, deliver
+    )
+    assert hello and hello["result"]["protocolVersion"] == "2025-03-26"
+    listed = respond({"id": 2, "method": "tools/list"}, deliver)
+    assert listed and [t["name"] for t in listed["result"]["tools"]] == ["exit"]
+    assert respond({"method": "notifications/initialized"}, deliver) is None
+    for args, meta, failed in [
+        ({}, {}, True),
+        ({"target": "root"}, {"threadId": "root"}, True),
+        ({}, {"threadId": "root"}, False),
+    ]:
+        reply = respond(
+            {
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "exit", "arguments": args, "_meta": meta},
+            },
+            deliver,
+        )
+        assert reply and reply["result"]["isError"] == failed
+    deliver.assert_called_once_with("root")
+
+
+@pytest.mark.parametrize("same_owner", [True, False])
+def test_native_tool_checks_owner_before_sending_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_owner: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SLIMEMOLD_CODEX_CHANNEL", "request.sock")
+    monkeypatch.setattr(codex_tool, "parent_pid", lambda _: 17)
+    received: list[bytes] = []
+    monkeypatch.setattr(codex_tool, "peer_pid", lambda _: 17 if same_owner else 19)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind("request.sock")
+        listener.listen(1)
+        listener.settimeout(3)
+
+        def answer() -> None:
+            conn, _ = listener.accept()
+            with conn, conn.makefile("rb") as stream:
+                request = stream.readline(1024)
+                received.append(request)
+                if request and json.loads(request) == {"op": "exit", "thread": "root"}:
+                    conn.sendall(b'{"status":"requested"}\n')
+
+        worker = Thread(target=answer)
+        worker.start()
+        try:
+            if same_owner:
+                assert codex_tool.request("root") == "slimemold exit: requested"
+            else:
+                with pytest.raises(ValueError, match="launcher"):
+                    codex_tool.request("root")
+        finally:
+            worker.join(4)
+    if not same_owner:
+        assert received == [b""]
+
+
+def test_generation_requires_both_processes_and_original_pane_gone(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("slimemold.codex_exit.pane_root", lambda *_: 10)
+    generation = capture(launch.env, "a", "root")
+    stamp = STAMP.isoformat()
+    monkeypatch.setattr("slimemold.codex_exit.pid_gone", lambda _: True)
+    assert generation == CodexGeneration(42, TARGET, 10, 21, stamp, stamp, stamp)
+    monkeypatch.setattr("slimemold.codex_exit.inventory", lambda *_: {"%3": 10})
+    monkeypatch.setattr("slimemold.codex_exit.processes", lambda: {21: Process(1, STAMP, "codex")})
+    assert not teardown_complete(launch.env, generation)
+    monkeypatch.setattr("slimemold.codex_exit.processes", dict)
+    assert not teardown_complete(launch.env, generation)
+    monkeypatch.setattr("slimemold.codex_exit.inventory", lambda *_: {})
+    assert teardown_complete(launch.env, generation)
+    monkeypatch.setattr("slimemold.codex_exit.inventory", lambda *_: {"%3": 10})
+    monkeypatch.setattr(
+        "slimemold.codex_exit.processes",
+        lambda: {p: Process(1, STAMP.replace(year=2027), "new") for p in (10, 21, 42)},
+    )
+    assert teardown_complete(launch.env, generation)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "err", "code", "answer"),
+    [
+        ("%3 91\n%8 200\n", "", 0, 91),
+        ("%2 12\n", "", 0, None),
+        ("", "no server running on /fixture/tmux\n", 1, None),
+    ],
+)
+def test_exact_tmux_server_and_pane(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, err: str, code: int, answer: int | None
+) -> None:
+    mock = Mock(return_value=subprocess.CompletedProcess([], code, stdout, err))
+    monkeypatch.setattr(subprocess, "run", mock)
+    assert pane_root(TARGET, {}) == answer
+    assert mock.call_args.args[0][:3] == ["tmux", "-S", "/fixture/tmux"]
+
+
+@pytest.mark.parametrize(
+    "target", ["-S /fixture/tmux test:1", "-S relative a:%3", "test:%3", "-S /t a:%2 extra"]
+)
+def test_uncertain_pane_target_is_not_absence(target: str) -> None:
+    with pytest.raises(ValueError):
+        pane_root(target, {})
+
+
+def test_server_launch_keeps_original_codex_args_and_scopes_tool_to_channel(tmp_path: Path) -> None:
+    args = ["-c", "model=example", "app-server", "--listen", f"unix://{tmp_path}/fixture.sock"]
+    role, path = host.endpoint(args)
+    assert role == "server" and path == tmp_path / "fixture.sock"
+    channel = control_path(tmp_path / "codex-a.sock")
+    assert channel != control_path(tmp_path / "codex-b.sock")
+    built = host.server_args(args, channel)
+    assert built[:3] == ["codex", "-c", "model=example"] and built[-3:] == args[-3:]
+    assert "mcp_servers.slimemold.env.SLIMEMOLD_CODEX_CHANNEL=" + json.dumps(str(channel)) in built
+    assert host.endpoint(["--remote", args[-1], "hello"]) == ("terminal", path)
+    assert host.endpoint(["-c", "model=example", "--remote", args[-1], "hello"]) == (
+        "terminal",
+        path,
+    )
+    with pytest.raises(ValueError):
+        host.endpoint(["--remote", "tcp://localhost:80"])
+
+
+@pytest.mark.parametrize(
+    ("message", "stops"), [(b"drained\n", True), (b"", False), (b"anything else\n", False)]
+)
+def test_terminal_owner_acts_on_paired_clean_exit_only(
+    monkeypatch: pytest.MonkeyPatch, message: bytes, stops: bool
+) -> None:
+    a, b = socket.socketpair()
+    child = Mock()
+    child.poll.return_value = None
+    child.wait.return_value = 0
+    popen = Mock()
+    popen.__enter__ = Mock(return_value=child)
+    popen.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(subprocess, "Popen", lambda *_, **__: popen)
+    monkeypatch.setattr(host, "pair", lambda *_: a)
+    monkeypatch.setattr(host, "readable", lambda child, *streams: list(streams))
+    with b:
+        b.sendall(message)
+        b.shutdown(socket.SHUT_WR)
+        assert host.run_terminal("codex", ["--remote", "unix:///a"], Path("/a"), Path("/b")) == 0
+    if stops:
+        child.terminate.assert_called_once_with()
+    else:
+        child.terminate.assert_not_called()

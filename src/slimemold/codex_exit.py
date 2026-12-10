@@ -1,31 +1,174 @@
 import os
 import sqlite3
+import subprocess
 from collections.abc import Mapping
-from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from functools import cache
 from pathlib import Path
 
+from slimemold.bindings import binding_db, binding_store
+from slimemold.codex_pane import inventory, pane_location, pane_root
+from slimemold.codex_transport import paired_terminal
+from slimemold.self_exit import Process, ancestors, processes
 
-def server_gone(env: Mapping[str, str], agent: str, sid: str) -> bool:
-    # Bellhop 0.1.1 omits the tracked app-server PID from its public binding JSON.
-    state = Path(env.get("XDG_STATE_HOME") or Path(env["HOME"]) / ".local/state")
-    db = (state / "bellhop/bellhop.sqlite").absolute().as_uri() + "?mode=ro"
+
+class UncertainGeneration(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class CodexGeneration:
+    server: int
+    pane: str
+    pane_pid: int
+    terminal: int
+    server_start: str | None = None
+    pane_start: str | None = None
+    terminal_start: str | None = None
+
+    def __post_init__(self) -> None:
+        if any(
+            type(p) is not int or p <= 0 for p in (self.server, self.pane_pid, self.terminal)
+        ) or not isinstance(self.pane, str):
+            raise ValueError("invalid Codex launch generation")
+        stamps = (self.server_start, self.pane_start, self.terminal_start)
+        if any(s is not None for s in stamps) and not all(
+            isinstance(s, str) and datetime.fromisoformat(s).tzinfo is not None for s in stamps
+        ):
+            raise ValueError("invalid Codex process start times")
+
+
+def recorded(
+    env: Mapping[str, str], agent: str, sid: str, state: str
+) -> tuple[int, str, str | None, str | None]:
+    with binding_db(binding_store(env)) as conn:
+        row = conn.execute(
+            "SELECT app_server_pid, tmux_target, detail, process_started_at, app_server_socket FROM bindings WHERE agent=? AND session_id=? AND harness='codex' AND state=?",
+            (agent, sid, state),
+        ).fetchone()
+    if (
+        row is None
+        or type(row[0]) is not int
+        or row[0] <= 0
+        or not isinstance(row[1], str)
+        or (state == "failed" and row[2] not in {"thread no longer listed", "app server exited"})
+    ):
+        raise UncertainGeneration("cannot confirm Codex binding")
+    return row[0], row[1], row[3], row[4]
+
+
+def terminal_pid(table: Mapping[int, Process], server: int, root: int) -> int:
+    server_chain = ancestors(server, table)
+    if root not in server_chain:
+        raise UncertainGeneration("Codex server is not in its bound pane")
+    executable = Path(table[server].executable).name
+    candidates = [
+        chain[0]
+        for pid, proc in table.items()
+        if pid not in server_chain
+        and Path(proc.executable).name == executable
+        and root in (chain := ancestors(pid, table))
+        and server not in chain
+    ]
+    if len(candidates) != 1:
+        raise UncertainGeneration("cannot identify one Codex terminal in the bound pane")
+    return candidates[0]
+
+
+def capture(env: Mapping[str, str], agent: str, sid: str) -> CodexGeneration:
     try:
-        with closing(sqlite3.connect(db, uri=True, timeout=1)) as conn:
-            version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-            if not version or str(version[0]) != "3":
-                return False
-            row = conn.execute(
-                "SELECT app_server_pid FROM bindings WHERE agent=? AND session_id=? AND harness='codex' AND state='failed' AND detail='thread no longer listed'",
-                (agent, sid),
-            ).fetchone()
-    except sqlite3.Error:
-        return False
-    if row is None or type(row[0]) is not int or row[0] <= 0:
-        return False
+        pid, target, started, endpoint = recorded(env, agent, sid, "live")
+        root = pane_root(target, env)
+        if root is None:
+            raise UncertainGeneration("bound Codex pane is gone")
+        table = processes()
+        if pid not in table or not started or datetime.fromisoformat(started) != table[pid].start:
+            raise UncertainGeneration("Codex process generation changed")
+        try:
+            registered = paired_terminal(Path(endpoint), table[pid].parent) if endpoint else None
+        except (ValueError, OSError) as exc:
+            raise UncertainGeneration("cannot verify paired Codex terminal") from exc
+        try:
+            terminal = registered if registered is not None else terminal_pid(table, pid, root)
+            ui_chain = ancestors(terminal, table)
+            server_chain = ancestors(pid, table)
+        except ValueError as exc:
+            raise UncertainGeneration("cannot establish the Codex launch ancestry") from exc
+        if (
+            root not in server_chain
+            or root not in ui_chain
+            or pid in ui_chain
+            or Path(table[terminal].executable).name != Path(table[pid].executable).name
+        ):
+            raise UncertainGeneration("paired Codex terminal changed")
+        return CodexGeneration(
+            pid,
+            target,
+            root,
+            terminal,
+            table[pid].start.isoformat(),
+            table[root].start.isoformat(),
+            table[terminal].start.isoformat(),
+        )
+    except (sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot capture the old Codex launch") from exc
+
+
+def pid_gone(pid: int) -> bool:
     try:
-        os.kill(row[0], 0)
+        os.kill(pid, 0)
     except ProcessLookupError:
         return True
     except (OSError, OverflowError):
         return False
     return False
+
+
+def teardown_complete(env: Mapping[str, str], generation: CodexGeneration) -> bool:
+    return generation in gone_in_round(env, {generation})
+
+
+def gone_in_round(
+    env: Mapping[str, str], generations: set[CodexGeneration]
+) -> set[CodexGeneration]:
+    @cache
+    def table() -> dict[int, Process]:
+        return processes()
+
+    @cache
+    def panes(socket: str) -> dict[str, int]:
+        return inventory(socket, env)
+
+    def gone(pid: int, stamp: str | None) -> bool:
+        if stamp is None:
+            return pid_gone(pid)
+        proc = table().get(pid)
+        return pid_gone(pid) if proc is None else proc.start != datetime.fromisoformat(stamp)
+
+    def finished(g: CodexGeneration) -> bool:
+        try:
+            if not (
+                gone(g.server, g.server_start)
+                and gone(g.terminal, g.terminal_start)
+                and gone(g.pane_pid, g.pane_start)
+            ):
+                return False
+            socket, pane = pane_location(g.pane)
+            current = panes(socket).get(pane)
+            return current is None or (
+                g.pane_start is not None
+                and (current != g.pane_pid or (current in table() and gone(current, g.pane_start)))
+            )
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return False
+
+    return {g for g in generations if finished(g)}
+
+
+def server_gone(env: Mapping[str, str], agent: str, sid: str) -> bool:
+    try:
+        pid, target, _, _ = recorded(env, agent, sid, "failed")
+        return pid_gone(pid) and pane_root(target, env) is None
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
+        return False

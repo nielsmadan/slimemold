@@ -5,7 +5,13 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from slimemold.codex_exit import server_gone
+from slimemold.codex_exit import (
+    CodexGeneration,
+    capture,
+    gone_in_round,
+    server_gone,
+    teardown_complete,
+)
 from slimemold.journal import Intent, message_id
 from slimemold.layout import valid_name
 from slimemold.schedule import Slot
@@ -16,6 +22,14 @@ START_PROMPT = (
 )
 HISTORY_LIMIT = 100
 CLOCK = "slimemold-clock"
+EXIT_STEP = (
+    "in Codex call the no-argument slimemold.exit tool; otherwise run `slimemold exit` "
+    "as a standalone Bash tool call. If unavailable or refused, defer."
+)
+PREVIOUS_STEPS = (
+    "exit this session.",
+    "run `slimemold exit` as a standalone Bash tool call. If unavailable or refused, defer.",
+)
 
 
 def child_environment(parent: Mapping[str, str]) -> dict[str, str]:
@@ -120,6 +134,7 @@ class Snapshot:
     cause: str | None = None
     blocked: str | None = None
     failed_before_ready: bool = False
+    codex: bool = False
 
 
 def confirmed_exit(
@@ -127,8 +142,11 @@ def confirmed_exit(
 ) -> bool:
     if harness != "codex":
         return reason == "process exited"
-    return reason == "app server exited" or (
-        reason == "thread no longer listed" and sid is not None and gone is not None and gone(sid)
+    return (
+        reason in ("app server exited", "thread no longer listed")
+        and sid is not None
+        and gone is not None
+        and gone(sid)
     )
 
 
@@ -140,12 +158,13 @@ def snapshot(
     row = next((a for a in inventory(agents, "agents") if a.get("agent") == agent), None)
     if row is None or row.get("configured") is not True:
         raise ValueError(f"agent is not configured in bellhop: {agent}")
+    codex = row.get("harness") == "codex"
     bound = row["binding"]
     if bound is None:
         blocked = (
             "inconsistent session binding" if any(s.get("agent") == agent for s in listed) else None
         )
-        return Snapshot(None, seen, blocked=blocked)
+        return Snapshot(None, seen, blocked=blocked, codex=codex)
     if not isinstance(bound, dict):
         raise ServiceError("invalid bellhop binding")
     sid, state, cause = bound.get("session_id"), bound.get("state"), bound.get("cause")
@@ -156,21 +175,25 @@ def snapshot(
             s["session_id"] == sid and s.get("agent") == agent and s.get("reachable") is True
             for s in listed
         ):
-            return Snapshot(sid, seen, cause)
-        return Snapshot(None, seen, cause, "live binding not confirmed reachable")
+            return Snapshot(sid, seen, cause, codex=codex)
+        return Snapshot(None, seen, cause, "live binding not confirmed reachable", codex=codex)
     if state == "failed" and sid not in seen and not any(s.get("agent") == agent for s in listed):
         reason = bound.get("detail")
         if confirmed_exit(row.get("harness"), reason, sid, codex_gone):
-            return Snapshot(None, seen, cause)
+            return Snapshot(None, seen, cause, codex=codex)
         if isinstance(reason, str) and (
             reason == "start failed: the agent's tmux pane closed before it was ready"
             or reason.startswith(
                 ("start failed: tmux did not run:", "start failed: tmux new-session failed:")
             )
         ):
-            return Snapshot(None, seen, cause, failed_before_ready=True)
+            return Snapshot(None, seen, cause, failed_before_ready=True, codex=codex)
     return Snapshot(
-        None, seen, cause, f"unresolved bellhop binding ({state}: {bound.get('detail')})"
+        None,
+        seen,
+        cause,
+        f"unresolved bellhop binding ({state}: {bound.get('detail')})",
+        codex=codex,
     )
 
 
@@ -180,7 +203,7 @@ def notice(slot: Slot, old: str) -> str:
     return (
         f"Scheduled restart {slot.key} for session {identifier(old)}. Verify pending/{slot.key}.json under your configured scheduler state directory. "
         f"Do not act if the record is missing, names a different session, or Unix time has reached {slot.expires}. "
-        "At a safe stopping point save memory.md and state/current.md, then exit this session. "
+        f"At a safe stopping point save memory.md and state/current.md, then {EXIT_STEP} "
         "If busy, defer. Do not launch a replacement."
     )
 
@@ -210,14 +233,28 @@ class Services:
         if self.clock_recipients is not None and agent not in self.clock_recipients:
             raise ValueError(f"{agent} is not in clock_recipients")
 
-    def inspect(self, agent: str) -> Snapshot:
+    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
         self.check_recipient(agent)
         return snapshot(
             agent,
             self.call("bellhop", "agents"),
             self.call("bellhop", "sessions"),
-            lambda sid: server_gone(self.env, agent, sid),
+            lambda sid: (
+                self.gone(prior.generation)
+                if prior and prior.old == sid and prior.generation
+                else server_gone(self.env, agent, sid)
+            ),
         )
+
+    def generation(self, agent: str, sid: str) -> CodexGeneration:
+        self.check_recipient(agent)
+        return capture(self.env, agent, sid)
+
+    def gone(self, generation: CodexGeneration) -> bool:
+        return teardown_complete(self.env, generation)
+
+    def gone_in_round(self, generations: set[CodexGeneration]) -> set[CodexGeneration]:
+        return gone_in_round(self.env, generations)
 
     def listed(self, timeout: float) -> frozenset[str]:
         return frozenset(
@@ -254,8 +291,11 @@ class Services:
             )
         except NoConversation:
             return None
+        prior_bodies = {body, *(body.replace(EXIT_STEP, step) for step in PREVIOUS_STEPS)}
         for m in messages:
-            if m.get("sender") == sender and m.get("body") == body:
+            if m.get("sender") == sender and not isinstance(m.get("body"), str):
+                raise ServiceError("invalid Callboard message body")
+            if m.get("sender") == sender and m.get("body") in prior_bodies:
                 return message_id(m.get("id"))
         if len(messages) >= HISTORY_LIMIT:
             raise ServiceError("prior save request not confirmed; refusing to duplicate it")

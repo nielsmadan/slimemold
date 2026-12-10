@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, notice
+from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, notice, snapshot
+from slimemold.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.schedule import Cron, Job, Slot
 from slimemold.tick import Dispatch, TickClock, Wait, tick
@@ -35,8 +36,17 @@ class Fake:
         if agent == "not-allowed":
             raise ValueError("not allowed")
 
-    def inspect(self, agent: str) -> Snapshot:
+    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
         return self.view
+
+    def generation(self, agent: str, sid: str) -> CodexGeneration:
+        return CodexGeneration(42, "-S /test/tmux test:%3", 40, 43)
+
+    def gone(self, generation: CodexGeneration) -> bool:
+        return self.exits
+
+    def gone_in_round(self, generations: set[CodexGeneration]) -> set[CodexGeneration]:
+        return {g for g in generations if self.gone(g)}
 
     def listed(self, timeout: float) -> frozenset[str]:
         if self.exits:
@@ -169,6 +179,74 @@ def test_timeout_never_kills_or_starts_and_later_recovers(case: TickCase) -> Non
     assert case.tick() == 0
     assert case.journal.fired(case.slot)
     assert len(case.backend.posts) == 1
+
+
+def codex_view(live: str | None) -> Snapshot:
+    row = {
+        "agent": "test",
+        "configured": True,
+        "harness": "codex",
+        "binding": {"state": "live", "session_id": live} if live else None,
+    }
+    sessions = [{"session_id": live, "agent": "test", "reachable": True}] if live else []
+    return snapshot("test", {"agents": [row]}, {"sessions": sessions})
+
+
+def test_uncertain_capture_defers_without_an_error_or_notice(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = codex_view(OLD)
+
+    def uncertain(agent: str, sid: str) -> CodexGeneration:
+        raise UncertainGeneration("ambiguous terminal")
+
+    monkeypatch.setattr(case.backend, "generation", uncertain)
+    assert case.tick() == 0
+    assert json.loads(case.output[0])["status"] == "deferred" and case.backend.notices == []
+
+
+def test_legacy_codex_record_without_teardown_evidence_defers(case: TickCase) -> None:
+    case.journal.save(case.slot, Intent("restart", OLD, True, "cb_0123456789ab"))
+    case.backend.view = codex_view(None)
+    assert case.tick() == 0
+    assert json.loads(case.output[0])["status"] == "deferred"
+    assert case.backend.launches == []
+
+
+def test_teardown_can_follow_inventory_disappearance_in_same_tick(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = codex_view(OLD)
+    original = case.backend.notify
+
+    def notify(old: str, key: str, message: str) -> None:
+        pending = case.journal.pending(case.slot)
+        assert pending and pending.generation == case.backend.generation("test", old)
+        original(old, key, message)
+
+    def listed(_: float) -> frozenset[str]:
+        case.backend.view = EMPTY
+        return frozenset()
+
+    monkeypatch.setattr(case.backend, "notify", notify)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    monkeypatch.setattr(case.backend, "gone", lambda _: case.clock.now >= 3)
+    assert case.tick() == 0 and case.clock.now >= 3
+    assert len(case.backend.launches) == 1 and case.journal.fired(case.slot)
+
+
+def test_replacement_does_not_hide_unfinished_codex_teardown(case: TickCase) -> None:
+    case.backend.view = codex_view(OLD)
+    assert case.tick() == 1
+    pending = case.journal.pending(case.slot)
+    assert pending and pending.generation == case.backend.generation("test", OLD)
+    case.backend.view = Snapshot(NEW, frozenset({NEW}), codex=True)
+    assert case.tick() == 0
+    assert "not confirmed gone" in case.output[-2]
+    assert not case.journal.fired(case.slot)
+    case.backend.exits = True
+    assert case.tick() == 0
+    assert json.loads(case.journal.file("fired", case.slot).read_text())["session_id"] == NEW
 
 
 def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:

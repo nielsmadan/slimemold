@@ -1,0 +1,104 @@
+import hashlib
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+from slimemold.self_exit import peer_pid
+
+
+def control_path(endpoint: Path) -> Path:
+    info = endpoint.parent.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Codex runtime directory is not private")
+    digest = hashlib.sha256(os.fsencode(endpoint)).hexdigest()[:16]
+    return endpoint.parent / f".sm-{digest}.sock"
+
+
+def paired_terminal(endpoint: Path, parent: int) -> int | None:
+    channel = control_path(endpoint)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(2)
+        try:
+            conn.connect(str(channel))
+        except FileNotFoundError:
+            return None
+        if peer_pid(conn) != parent:
+            raise ValueError("Codex control socket owner changed")
+        conn.sendall(b'{"op":"inspect"}\n')
+        with conn.makefile("rb") as stream:
+            reply = json.loads(stream.readline(128))
+    pid = reply.get("terminal") if isinstance(reply, dict) else None
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("Codex terminal not paired")
+    return pid
+
+
+def tool_command() -> list[str]:
+    return [sys.executable, "-I", "-m", "slimemold.codex_tool"]
+
+
+def parent_pid(pid: int) -> int:
+    result = subprocess.run(
+        ["/bin/ps", "-p", str(pid), "-o", "ppid="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=2,
+    )
+    return int(result.stdout.strip())
+
+
+def connected_terminal(pid: int, server: int) -> bool:
+    peers = {
+        r.get("n", "").removeprefix("->")
+        for r in files(pid, "ftn", "-U")
+        if r.get("t") == "unix" and re.fullmatch(r"->0x[0-9a-fA-F]+", r.get("n", ""))
+    }
+    return bool(
+        peers.intersection(r.get("d") for r in files(server, "ftd", "-U") if r.get("t") == "unix")
+    )
+
+
+def files(pid: int, fields: str, *selection: str) -> list[dict[str, str]]:
+    report = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), *selection, "-F" + fields],
+        env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=True,
+    )
+    rows: list[dict[str, str]] = []
+    for line in report.stdout.splitlines():
+        if line.startswith("f"):
+            rows.append({"f": line[1:]})
+        elif rows and line:
+            rows[-1][line[0]] = line[1:]
+    return rows
+
+
+def paired_pipes(worker: list[dict[str, str]], server: list[dict[str, str]]) -> bool:
+    peers = {
+        row.get("f"): row.get("n", "").removeprefix("->")
+        for row in worker
+        if row.get("t") == "PIPE" and re.fullmatch(r"->0x[0-9a-fA-F]+", row.get("n", ""))
+    }
+    ends = {row.get("d") for row in server if row.get("t") == "PIPE"}
+    return set(peers) == {"0", "1"} and peers["0"] != peers["1"] and set(peers.values()) <= ends
+
+
+def native_tool(worker: int, server: int) -> bool:
+    name = subprocess.run(
+        ["/bin/ps", "-ww", "-p", str(worker), "-o", "command="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=2,
+    ).stdout.strip()
+    return name == " ".join(tool_command()) and paired_pipes(
+        files(worker, "ftn", "-d", "0,1"), files(server, "ftd")
+    )

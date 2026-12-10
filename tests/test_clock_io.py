@@ -61,7 +61,8 @@ def test_live_view_needs_both_session_id_and_reachable_route() -> None:
             True,
         ),
         ("pi", "start failed: stopped at a login screen", False, True, False),
-        ("codex", "app server exited", False, False, False),
+        ("codex", "app server exited", False, True, False),
+        ("codex", "app server exited", True, False, False),
         ("codex", "thread no longer listed", False, True, False),
         ("codex", "thread no longer listed", True, False, False),
     ],
@@ -88,7 +89,7 @@ def test_codex_probe_needs_matching_server_proof(
     assert not server_gone(env, "test", "old") and not p.exists()
     conn = sqlite3.connect(p)
     conn.executescript(
-        "CREATE TABLE meta (key,value);INSERT INTO meta VALUES('schema_version','3');CREATE TABLE bindings (app_server_pid,agent,session_id,harness,state,detail); INSERT INTO bindings VALUES(6789,'test','old','codex','failed','thread no longer listed');"
+        "CREATE TABLE meta (key,value);INSERT INTO meta VALUES('schema_version','3');CREATE TABLE bindings (app_server_pid,agent,session_id,harness,state,detail,tmux_target,process_started_at,app_server_socket); INSERT INTO bindings VALUES(6789,'test','old','codex','failed','thread no longer listed','-S /test/tmux test:%1',NULL,NULL);"
     )
     conn.close()
 
@@ -98,6 +99,9 @@ def test_codex_probe_needs_matching_server_proof(
 
     with monkeypatch.context() as m:
         m.setattr(os, "kill", gone)
+        m.setattr("slimemold.codex_exit.pane_root", lambda *_: 44)
+        assert not server_gone(env, "test", "old")
+        m.setattr("slimemold.codex_exit.pane_root", lambda *_: None)
         assert server_gone(env, "test", "old")
         assert not server_gone(env, "test", "different")
     monkeypatch.setattr(os, "kill", lambda *_: None)
@@ -187,6 +191,23 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Wire:
     return result
 
 
+def test_recover_notice_posted_by_previous_version(wire: Wire) -> None:
+    body = (
+        f"Scheduled restart {SLOT.key} for session old. Verify pending/{SLOT.key}.json under your configured scheduler state directory. "
+        f"Do not act if the record is missing, names a different session, or Unix time has reached {SLOT.expires}. "
+        "At a safe stopping point save memory.md and state/current.md, then exit this session. "
+        "If busy, defer. Do not launch a replacement."
+    )
+    wire.history = [{"id": MSG, "body": body, "sender": "operator"}]
+    assert Services({}).post(SLOT, "old", True, lambda: pytest.fail("duplicate notice")) == MSG
+
+
+def test_invalid_history_body_does_not_authorize_another_notice(wire: Wire) -> None:
+    wire.history = [{"sender": "operator", "body": []}]
+    with pytest.raises(ServiceError, match="message body"):
+        Services({}).post(SLOT, "old", True, lambda: pytest.fail("unexpected notice"))
+
+
 def test_restart_posts_a_fixed_dm_and_only_rings_old_session(wire: Wire) -> None:
     service = Services({})
     seen: list[str] = []
@@ -196,6 +217,8 @@ def test_restart_posts_a_fixed_dm_and_only_rings_old_session(wire: Wire) -> None
 
     body = notice(SLOT, "old")
     assert SLOT.key in body and "old" in body and f"{SLOT.expires}" in body
+    assert "in Codex call the no-argument slimemold.exit tool" in body
+    assert "run `slimemold exit` as a standalone Bash tool call" in body
     assert service.post(SLOT, "old", False, record) == MSG
     wire.history = [{"id": MSG, "body": body, "sender": "operator"}]
     assert service.post(SLOT, "old", True, record) == MSG

@@ -1,0 +1,42 @@
+# Codex restart isolation
+
+**Restart one steward launch, not one conversation thread.** In Bellhop 0.1.1, a new Codex launch constructs `codex-{agent.name}-{token()}.sock`. The server receives `--listen` and the terminal receives `--remote` with that same endpoint. An already-live named agent is reused rather than launched again. Slime Mold's generated Codex entry supplies a companion `server_command`; the fleet launcher passes the endpoint through rather than selecting a shared server. These are normal-launch guarantees, not access control against a client explicitly pointed at someone else's socket.
+
+## Enable the adapter at launch
+
+At the point where a launcher would execute `codex`, execute the Slime Mold interpreter with `-I -m slimemold.codex_host` followed by the same arguments. Do this after applying the launch environment and model settings, for **both** Bellhop roles. A bare private-board definition, for example, can use:
+
+```toml
+[agents.example]
+harness = "codex"
+command = ["/path/to/slimemold-env/bin/python", "-I", "-m", "slimemold.codex_host"]
+server_command = ["/path/to/slimemold-env/bin/python", "-I", "-m", "slimemold.codex_host", "app-server"]
+```
+
+Keep the real `codex` on the launcher's PATH. A running session does not acquire the adapter retroactively. The adapter is verified for `codex-cli 0.172.0` on macOS; other Codex versions launch without it. It expects a private Bellhop runtime directory and an absolute tmux socket in the schema-3 binding.
+
+The app-server registers a stdio MCP server named `slimemold`, with one tool, `exit`, and no target argument. Codex supplies the calling thread ID on its native tool transport. The owner checks the transport process's ancestry and pipe endpoints, its bound PID and start time, the matching root thread and socket in Bellhop, and the paired terminal under the same pane. A different thread on the same server cannot initiate shutdown. A repeated accepted request does not send another signal.
+
+Use the native tool, **not an escalated shell command**. Normal Codex tool approvals apply. For unattended restarts, the operator must authorize this specific tool (for example **Always allow** on the `slimemold` server's `exit` prompt). The launcher does not grant that approval or weaken shell sandboxing. If unapproved, unavailable or refused, defer. `requested` is an acknowledgment, not proof of exit.
+
+## Private-board check (Codex 0.172.0)
+
+| What was checked | Server drain only | Drain, then close that launch's terminal |
+| --- | --- | --- |
+| A and B launched independently with the same Codex home | Distinct server PIDs, sockets and loaded thread sets | Same |
+| A had an active turn when its server received the graceful drain request | Server waited, persisted the final assistant reply and exited with status 0 | Same |
+| Replacement of A | One fresh binding and a fired record, but **the old terminal remained open**, displaying “Reconnecting to server…” | Old pane and socket gone; one replacement pane and one fired record |
+| B after replacement | Same thread ID, server PID and socket; answered a new prompt | Same |
+| Overlapping scheduler tick | Zero due | Zero due |
+
+The check used real Codex servers and terminals, Bellhop, Callboard, tmux and an applying Slime Mold tick. Model responses were scripted over loopback. A fixture reported session inventory from the private servers' actual loaded threads in place of HooklineSinker. The initial drain-only comparison used a fixture trigger. In the adapter acceptance run, an actual model tool call checked the pending record and saved both state files, then another native tool call requested exit. The old server waited for the held final response. A secondary thread's real call to `exit` was refused before the successful restart. The clock recorded one replacement and the original witness answered a new prompt.
+
+## Repeating the check
+
+1. Isolate the home, board, tmux socket, runtime, schedule and journal. Launch two differently named stewards with a shared test `CODEX_HOME`. Record each binding, verify the peer PID at each socket, and compare the loaded thread sets. Expect disjoint sets, not necessarily a single thread on each server.
+2. Schedule a restart of A. Have A save state and call `slimemold.exit` through Codex. Hold its final model response open. Wait for the server to report that it is waiting for the active turn before releasing the response.
+3. Check A's old transcript for the actual final assistant message. Compare the old and new server PID, socket, thread ID and terminal pane. Record pane inventory even if the scheduler reports `fired`: the binding alone cannot reveal an abandoned terminal.
+4. On a fresh board, repeat with an owner for A's terminal too. Only after A's server exits cleanly, have that owner send one `SIGTERM` to its own old terminal child. No pane input or force escalation. Require exactly one A pane and the original B pane after replacement.
+5. Send B a new challenge and verify its answer on the **original B thread**, not just a successful delivery. Run an overlapping tick and verify no duplicate launch. Tear down only the private board.
+
+Before issuing the notice, the clock queries the paired host for A's terminal, checks the process tree independently, and journals the server, terminal and pane process IDs and start times along with the pane target. Unmanaged launches require an unambiguous terminal in the pane. Polling shares one tmux inventory per socket per round; final reconciliation checks afresh. On the first tick and on recovery it verifies that the old processes and pane have disappeared; a changed Bellhop binding cannot substitute for that evidence. The clock never signals the steward.

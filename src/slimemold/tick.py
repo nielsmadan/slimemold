@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
+from slimemold.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, tick_lock
 from slimemold.layout import read_source
 from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
@@ -22,7 +23,10 @@ LocalTime = Callable[[float], datetime]
 
 class Backend(Protocol):
     def check_recipient(self, agent: str) -> None: ...
-    def inspect(self, agent: str) -> Snapshot: ...
+    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot: ...
+    def generation(self, agent: str, sid: str) -> CodexGeneration: ...
+    def gone(self, generation: CodexGeneration) -> bool: ...
+    def gone_in_round(self, generations: set[CodexGeneration]) -> set[CodexGeneration]: ...
     def listed(self, timeout: float) -> frozenset[str]: ...
     def post(
         self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]
@@ -146,11 +150,16 @@ class Dispatch:
             raise
         return Work(slot, intent, self.wait.clock() + EXIT_WAIT)
 
+    def inspect(self, slot: Slot, intent: Intent | None) -> Snapshot:
+        if intent and intent.generation:
+            return self.backend.inspect(slot.job.agent, intent)
+        return self.backend.inspect(slot.job.agent)
+
     def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
         intent = self.journal.pending(slot)
         if intent and intent.action != slot.job.action:
             raise ValueError("schedule action changed during a pending slot")
-        view = self.backend.inspect(slot.job.agent)
+        view = self.inspect(slot, intent)
         if view.blocked:
             return Outcome("deferred", view.blocked)
         available = in_window(slot, now())
@@ -160,6 +169,15 @@ class Dispatch:
             if slot.job.action == "launch" and view.live:
                 return Outcome("deferred", "previous run still active")
             intent = Intent(slot.job.action, view.live)
+            if view.codex and view.live:
+                intent = replace(
+                    intent, generation=self.backend.generation(slot.job.agent, view.live)
+                )
+            self.journal.save(slot, intent)
+        elif intent.old and view.codex and intent.generation is None:
+            if intent.old != view.live:
+                raise UncertainGeneration("cannot establish previous Codex launch generation")
+            intent = replace(intent, generation=self.backend.generation(slot.job.agent, intent.old))
             self.journal.save(slot, intent)
         if slot.job.action == "restart" and intent.old and intent.old == view.live:
             if not available:
@@ -169,7 +187,9 @@ class Dispatch:
 
     def reconcile(self, work: Work, now: Callable[[], float]) -> Outcome:
         slot, intent = work.slot, work.intent
-        view = self.backend.inspect(slot.job.agent)
+        view = self.inspect(slot, intent)
+        if intent.generation and not self.backend.gone(intent.generation):
+            return Outcome("deferred", "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
         if decision.status == "start":
             instant = now()
@@ -181,7 +201,7 @@ class Dispatch:
                 intent = replace(intent, attempt=intent.attempt + 1)
                 self.journal.save(slot, intent)
             self.backend.launch(slot, intent)
-            decision = classify(slot, intent, self.backend.inspect(slot.job.agent))
+            decision = classify(slot, intent, self.inspect(slot, intent))
             if decision.status == "start":
                 return Outcome("deferred", "fresh live session not confirmed")
         if decision.session_id is not None:
@@ -201,7 +221,8 @@ class Dispatch:
                     report(
                         w.slot,
                         Outcome(
-                            "error", "old session still running after two minutes; left untouched"
+                            "error",
+                            "old session teardown not confirmed after two minutes; left untouched",
                         ),
                     )
                     del waiting[k]
@@ -214,8 +235,16 @@ class Dispatch:
                 for w in waiting.values():
                     report(w.slot, Outcome("error", str(exc)))
                 break
+            generations = {
+                w.intent.generation
+                for w in waiting.values()
+                if w.intent.old not in listed and w.intent.generation is not None
+            }
+            gone = self.backend.gone_in_round(generations) if generations else set()
             for k, w in list(waiting.items()):
-                if w.intent.old not in listed:
+                if w.intent.old not in listed and (
+                    w.intent.generation is None or w.intent.generation in gone
+                ):
                     ready.append(w)
                     del waiting[k]
             if waiting:
@@ -267,6 +296,8 @@ def plan_tick(
         try:
             dispatch.backend.check_recipient(job.agent)
             result = dispatch.begin(slot, clock.now) if apply else Outcome("preview")
+        except UncertainGeneration as exc:
+            result = Outcome("deferred", str(exc))
         except JOB_ERRORS as exc:
             result = Outcome("error", str(exc))
         if isinstance(result, Work):

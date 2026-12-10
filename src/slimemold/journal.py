@@ -3,12 +3,13 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Self
 
+from slimemold.codex_exit import CodexGeneration, teardown_complete
 from slimemold.layout import valid_name
 from slimemold.schedule import Slot
 from slimemold.sync import replace_file
@@ -55,12 +56,29 @@ class Intent:
     message: str | None = None
     attempt: int = 0
     notice_attempt: int = 0
+    generation: CodexGeneration | None = None
+
+    def encode(self) -> str:
+        data = asdict(self)
+        if self.generation is None:
+            del data["generation"]
+        return json.dumps(data) + "\n"
 
     @classmethod
     def load(cls, path: Path) -> Self:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            raw.setdefault("generation", None)
         if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)}:
             raise ValueError(f"invalid pending slot: {path}")
+        if raw["generation"] is not None:
+            value = raw["generation"]
+            if not isinstance(value, dict) or not raw["old"]:
+                raise ValueError(f"invalid Codex generation: {path}")
+            try:
+                raw["generation"] = CodexGeneration(**value)
+            except TypeError as exc:
+                raise ValueError(f"invalid Codex generation: {path}") from exc
         intent = cls(**raw)
         if (
             intent.action not in ("launch", "restart")
@@ -95,7 +113,7 @@ class Journal:
         return Intent.load(path) if path.exists() else None
 
     def save(self, slot: Slot, intent: Intent) -> None:
-        replace_file(self.file("pending", slot), json.dumps(asdict(intent)) + "\n", durable=True)
+        replace_file(self.file("pending", slot), intent.encode(), durable=True)
 
     def finish(self, slot: Slot, sid: str) -> None:
         replace_file(
@@ -104,6 +122,22 @@ class Journal:
             durable=True,
         )
         self.file("pending", slot).unlink(missing_ok=True)
+
+    def prepare_rollback(self, env: Mapping[str, str]) -> int:
+        with tick_lock(self.root):
+            pending = [(p, Intent.load(p)) for p in (self.root / "pending").glob("*.json")]
+            conversions = []
+            for path, intent in pending:
+                if intent.generation is None:
+                    continue
+                if not teardown_complete(env, intent.generation):
+                    raise ValueError(
+                        f"{path.name}: old Codex teardown not confirmed; rollback not prepared"
+                    )
+                conversions.append((path, replace(intent, generation=None)))
+            for path, intent in conversions:
+                replace_file(path, intent.encode(), durable=True)
+            return len(conversions)
 
     def prune(self, now: float) -> list[str]:
         errors = []
