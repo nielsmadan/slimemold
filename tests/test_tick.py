@@ -263,6 +263,23 @@ def test_unlisted_codex_session_awaits_unconfirmed_teardown(
     assert case.clock.now == EXIT_WAIT and case.backend.launches == []
 
 
+def test_old_session_listed_after_launch_awaits_exit(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.backend.view = LIVE
+    assert case.tick() == 0
+    case.backend.view = EMPTY
+
+    def launch(slot: Slot, intent: Intent) -> None:
+        case.backend.launches.append(launch_cause(slot, intent))
+        case.backend.view = Snapshot(NEW, frozenset({OLD, NEW}), launch_cause(slot, intent))
+
+    monkeypatch.setattr(case.backend, "launch", launch)
+    assert case.tick(1) == 0
+    assert json.loads(case.output[-2])["status"] == "awaiting_exit"
+    assert len(case.backend.launches) == 1 and not case.journal.fired(case.slot)
+
+
 def test_exit_during_wait_restarts_in_same_tick(case: TickCase) -> None:
     case.backend.view = LIVE
     case.backend.exits = True

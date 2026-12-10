@@ -84,7 +84,7 @@ def classify(slot: Slot, intent: Intent, view: Snapshot) -> Outcome:
     if view.blocked:
         return Outcome("deferred", view.blocked)
     if intent.old is not None and (intent.old in view.seen or intent.old == view.live):
-        return Outcome("deferred", "old session still listed")
+        return Outcome(unconfirmed(intent), "old session still listed")
     if view.live is None:
         return Outcome("start")
     if intent.old is None and view.cause != launch_cause(slot, intent):
@@ -99,6 +99,10 @@ def issued(intent: Intent | None) -> bool:
         and intent.old is not None
         and intent.message is not None
     )
+
+
+def unconfirmed(intent: Intent) -> Literal["awaiting_exit", "deferred"]:
+    return "awaiting_exit" if issued(intent) else "deferred"
 
 
 def choose(job: Job, journal: Journal, now: float, localtime: LocalTime) -> Slot | None:
@@ -188,14 +192,9 @@ class Dispatch:
     def reconcile(self, work: Work, now: Callable[[], float]) -> Outcome:
         slot, intent = work.slot, work.intent
         view = self.inspect(slot, intent)
-        pending: Literal["awaiting_exit", "deferred"] = (
-            "awaiting_exit" if issued(intent) else "deferred"
-        )
         if intent.generation and not self.backend.gone(intent.generation):
-            return Outcome(pending, "old Codex server or terminal not confirmed gone")
+            return Outcome(unconfirmed(intent), "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
-        if decision.reason == "old session still listed":
-            return Outcome(pending, decision.reason)
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
