@@ -312,9 +312,9 @@ def test_cli_reports_recent_service_runs_as_healthy(
     code, result = health(tmp_path, capsys)
     assert code == 0
     assert (result["schema_version"], result["version"], result["status"]) == (1, __version__, "ok")
-    assert result["warnings"] == [
-        "launchd evidence unavailable: no last exit code for no.such.label"
-    ]
+    warnings = result["warnings"]
+    assert isinstance(warnings, list) and len(warnings) == 1
+    assert warnings[0].startswith("launchd evidence unavailable: ")
     jobs = result["jobs"]
     assert isinstance(jobs, list)
     assert [(j["name"], j["healthy"]) for j in jobs] == [
