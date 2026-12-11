@@ -131,6 +131,49 @@ def test_a_paused_tick_does_not_replace_the_last_run_or_lend_it_launchd_exit() -
     ]
 
 
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [("paused", "paused"), ("unavailable", "unavailable"), (None, "unavailable")],
+)
+def test_cli_reports_the_latest_applied_hold_without_counting_a_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    decision: str | None,
+    expected: str,
+) -> None:
+    now = int(time.time())
+    at = now - 60
+    record_service_runs(tmp_path / NAME)
+    earlier = {"event": "tick", "at": at, "status": "paused", "apply": True, "decision": "paused"}
+    latest = {**earlier, "event": "nudge", "reason": "observed hold"}
+    if decision is None:
+        del latest["decision"]
+    else:
+        latest["decision"] = decision
+    preview = {**earlier, "at": at + 1, "apply": False}
+    save(
+        tmp_path / NAME,
+        [
+            Entry(at, "earlier", None, "event", earlier),
+            Entry(at, "latest", None, "event", latest),
+            Entry(at + 1, "preview", None, "event", preview),
+        ],
+    )
+    before = (tmp_path / NAME).read_bytes()
+    code, result = health(tmp_path, capsys)
+    assert (code, result["latest_pause"]) == (
+        0,
+        {"at": at, "job": "clock-nudge", "decision": expected, "reason": "observed hold"},
+    )
+    jobs = result["jobs"]
+    assert isinstance(jobs, list)
+    assert [(entry["name"], entry["failed_runs"], entry["missed_slots"]) for entry in jobs] == [
+        ("clock-tick", [], []),
+        ("clock-nudge", [], []),
+    ]
+    assert (tmp_path / NAME).read_bytes() == before
+
+
 def test_a_long_run_overlapped_by_a_later_one_still_counts_its_recent_success() -> None:
     long_run = [
         Entry(NOW - 900, "run_long", None, "run-start", {"job": "clock-tick", "service": True}),
@@ -355,6 +398,7 @@ def test_cli_reports_recent_service_runs_as_healthy(
     code, result = health(tmp_path, capsys)
     assert code == 0
     assert (result["schema_version"], result["version"], result["status"]) == (1, __version__, "ok")
+    assert result["latest_pause"] is None
     warnings = result["warnings"]
     assert isinstance(warnings, list) and len(warnings) == 1
     assert warnings[0].startswith("launchd evidence unavailable: ")

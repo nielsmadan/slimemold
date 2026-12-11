@@ -8,7 +8,30 @@ pub const SELFCHECK_SCHEMA: u64 = 1;
 pub struct Health {
     pub version: String,
     pub generated_at: i64,
+    #[serde(default)]
+    pub status: Option<HealthStatus>,
     pub jobs: Vec<Job>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    Ok,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HealthError {
+    pub version: String,
+    pub generated_at: i64,
+    pub status: HealthStatus,
+    pub error: HealthProblem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct HealthProblem {
+    pub code: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

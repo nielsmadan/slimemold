@@ -437,11 +437,69 @@ fn health_listing_no_jobs_cannot_pass() {
 }
 
 #[test]
-fn health_that_exits_unexpectedly_cannot_be_judged() {
+fn a_health_error_document_cannot_pass_and_reports_the_error_message() {
+    let output = serde_json::json!({
+        "schema_version": 1,
+        "version": "0.2.0",
+        "generated_at": DEPLOYED + HOUR,
+        "status": "error",
+        "warnings": [],
+        "error": {"code": "store_unreadable", "message": "database is locked"}
+    })
+    .to_string();
+    let state = record_health(
+        &passing(&["health_ok"]),
+        &read_health(Some(2), &output),
+        &WINDOW,
+        DEPLOYED + HOUR,
+    );
+    let verdict = decide(&state, &WINDOW, DEPLOYED + DAY);
     assert_eq!(
-        read_health(Some(2), &fixture("health_ok")),
+        verdict,
+        Verdict::CantJudge {
+            reason: "health: store_unreadable: database is locked".into()
+        }
+    );
+    let (_, actions) = settle(&state, &verdict, DEPLOYED + DAY);
+    assert_eq!(events(&actions), [AlertEvent::CantJudge]);
+}
+
+#[test]
+fn unobserved_slots_and_the_latest_hold_are_not_misses_or_failures() {
+    let mut health: serde_json::Value = serde_json::from_str(&fixture("health_ok")).unwrap();
+    health["status"] = "ok".into();
+    health["warnings"] = serde_json::json!(["launchd evidence unavailable"]);
+    health["latest_pause"] = serde_json::json!({
+        "at": DEPLOYED + 300,
+        "job": "clock-tick",
+        "decision": "unavailable",
+        "reason": "cannot check pause marker"
+    });
+    health["jobs"][0]["unobserved_slots"] = serde_json::json!([DEPLOYED + 600]);
+
+    let state = passing_with(&WINDOW, &[health.to_string()]);
+    assert_eq!(decide(&state, &WINDOW, DEPLOYED + DAY), Verdict::Passed);
+}
+
+#[test]
+fn incompatible_health_status_and_exit_are_not_a_successful_snapshot() {
+    let healthy = fixture("health_ok");
+    assert!(
+        matches!(read_health(Some(2), &healthy), HealthResult::CantJudge { reason }
+            if reason.starts_with("no health error document:"))
+    );
+    let mut invalid: serde_json::Value = serde_json::from_str(&healthy).unwrap();
+    invalid["status"] = "error".into();
+    assert_eq!(
+        read_health(Some(0), &invalid.to_string()),
         HealthResult::CantJudge {
-            reason: "unexpected exit 2".into()
+            reason: "health status error requires exit 2".into()
+        }
+    );
+    assert_eq!(
+        read_health(Some(3), &healthy),
+        HealthResult::CantJudge {
+            reason: "unexpected exit 3".into()
         }
     );
 }

@@ -9,7 +9,7 @@ The watchdog runs each command as an argv list from its own config, with a timeo
 | Command | Exit codes | Standard output | No result means |
 |---|---|---|---|
 | `slimemold --version` | 0 | One line: `slimemold X.Y.Z` | The watchdog cannot judge, and alerts |
-| `slimemold health --json` | 0 every job healthy, 1 at least one job unhealthy | One health document | The watchdog cannot judge, and alerts |
+| `slimemold health --json` | 0 every job healthy, 1 at least one job unhealthy, 2 health unavailable | One health document for 0 or 1, one error document for 2 | The watchdog cannot judge, and alerts |
 | `slimemold selfcheck --json` | 0 every check passed, 1 at least one check failed | One self-check document | The self-check failed |
 
 `X.Y.Z` is exactly three non-negative decimal integers separated by dots, with no leading zeros, prefix or suffix: `0.2.0` and `1.10.3`, never `v0.2.0`, `0.2.0rc1` or `01.2.0`. Every `version` field below holds the same string `--version` prints.
@@ -33,6 +33,9 @@ Exit code 1 is still a result: the document on standard output says what is wron
   "schema_version": 1,
   "version": "0.2.0",
   "generated_at": 1800000900,
+  "status": "ok",
+  "warnings": [],
+  "latest_pause": null,
   "jobs": [
     {
       "name": "clock-tick",
@@ -43,6 +46,7 @@ Exit code 1 is still a result: the document on standard output says what is wron
       "launchd_last_exit": 0,
       "failed_runs": [],
       "missed_slots": [],
+      "unobserved_slots": [],
       "healthy": true,
       "reason": null
     }
@@ -54,6 +58,9 @@ Exit code 1 is still a result: the document on standard output says what is wron
 |---|---|---|
 | `version` | string | The Slime Mold version that produced the document, as `--version` prints it |
 | `generated_at` | integer | When the document was produced |
+| `status` | string, optional | `ok` means the report was produced, not that every job is healthy. Older version-1 documents may omit it |
+| `warnings` | array of strings, optional | Evidence that was missing, withheld or unreadable. An unfinished run has no observed finish, not a guessed exit status |
+| `latest_pause` | object, optional | The latest applied clock hold observed in the last 24 hours, or null. Contains `at` (integer), `job` (`clock-tick` or `clock-nudge`), `decision` (`paused` for a confirmed marker or `unavailable` when the marker could not be verified), and `reason` (string or null). This describes an observation, not the current marker or a pause interval |
 | `jobs` | array | One entry per scheduled job; never empty |
 | `jobs[].name` | string | The job's name, unique in the document |
 | `jobs[].expected_interval_secs` | integer, optional | How often the job is meant to run |
@@ -62,9 +69,14 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | `jobs[].last_error` | object, optional | The latest failure Slime Mold recorded: `at` (integer) and `message` (string) |
 | `jobs[].launchd_last_exit` | integer, optional | The last exit status launchd reports for the job's LaunchAgent; 0 is success. It belongs to the run that started at `last_run_at` |
 | `jobs[].failed_runs` | array, optional | Every run in the 24 hours before `generated_at` that ended with a non-zero exit status, from Slime Mold's own job-run records: `started_at` (integer) and `exit` (integer). It catches a failure that a later successful run hides from `launchd_last_exit` |
-| `jobs[].missed_slots` | array of integers | Due times, in the 24 hours before `generated_at`, of scheduler slots that never started: a slot is missed once the next slot came due without it having started. Slots that fell due while the pause marker existed are left out. Empty when none |
+| `jobs[].missed_slots` | array of integers | Due times of confirmed misses. Always empty for `clock-tick` and `clock-nudge`: a history gap cannot establish a miss |
+| `jobs[].unobserved_slots` | array of integers, optional | Times in the last 24 hours with neither a recorded start nor a recorded hold. A hold covers its own observation only. The watchdog does not count these gaps as misses |
 | `jobs[].healthy` | boolean | Slime Mold's own judgement of the job |
 | `jobs[].reason` | string, optional | Why the job is unhealthy; set whenever `healthy` is false |
+
+### Health error document
+
+On exit 2, the health command returns `schema_version`, `version` and `generated_at` as above, `status: "error"`, `warnings`, and an `error` object with string fields `code` and `message`. It cannot report `jobs`. An inaccessible, unreadable or unsupported history has code `store_unreadable`. A history that is confirmed absent still returns an unhealthy report with a warning and exit 1.
 
 ## Self-check document
 
@@ -106,7 +118,7 @@ The checks in version 1:
 
 - **The deploy.** A deploy starts when the watchdog first reads a version from `--version` that differs from the last one it saw. Its window starts then, which can be up to one poll interval after the install; a failure between the install and that first poll is not counted.
 - **Self-check.** It runs at the first poll that sees the version, within `selfcheck_deadline_secs`. A self-check passes only when the document's `schema_version` is known, its `version` equals the one `--version` printed, every check passes and the command exited 0. A self-check that cannot start, times out, exits with a code other than 0 or 1, prints no valid document, reports no checks or reports a failed check is a failure. A schema version the watchdog does not know, or a `version` that differs from `--version`, means it cannot judge; it runs the self-check again at the next poll.
-- **Health.** In the health window after a deploy, the watchdog counts two kinds of failure from the health documents it collects: a run that started after the deploy and ended non-zero, from `launchd_last_exit` or `failed_runs`, and a missed slot due after the deploy. A run counts once by its job and `started_at`, however many documents or sources report it, and each slot counts once. A health document from another version than the one being judged, one with no jobs, or one it cannot read means it cannot judge. A job reported unhealthy for any other reason raises an alert, not a rollback.
+- **Health.** In the health window after a deploy, the watchdog counts two kinds of failure from the health documents it collects: a run that started after the deploy and ended non-zero, from `launchd_last_exit` or `failed_runs`, and a missed slot due after the deploy. A run counts once by its job and `started_at`, however many documents or sources report it, and each slot counts once. A health document from another version than the one being judged, one with no jobs, or one it cannot read means it cannot judge. An exit-2 error document from this version tells the watchdog why it cannot judge; it provides no run or slot evidence. A job reported unhealthy for any other reason raises an alert, not a rollback.
 - **Pauses.** While the pause marker exists the watchdog runs neither command. Runs that started and slots that fell due while it existed do not count, and the window is extended by the time it existed.
 
 ## Pause marker

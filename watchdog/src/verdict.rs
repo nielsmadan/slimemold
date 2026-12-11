@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    self, HEALTH_SCHEMA, Health, Parsed, Pause, SELFCHECK_SCHEMA, SelfCheck, Version,
+    self, HEALTH_SCHEMA, Health, HealthError, HealthStatus, Parsed, Pause, SELFCHECK_SCHEMA,
+    SelfCheck, Version,
 };
 
 pub const RECORD_LIMIT: usize = 100;
@@ -92,6 +93,7 @@ pub enum Reading {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthResult {
     Snapshot { health: Health },
+    Error { report: HealthError },
     CantJudge { reason: String },
 }
 
@@ -238,13 +240,25 @@ pub fn read_selfcheck(code: Option<i32>, stdout: &str, version: &str) -> SelfChe
 #[must_use]
 pub fn read_health(code: Option<i32>, stdout: &str) -> HealthResult {
     let cant = |reason: String| HealthResult::CantJudge { reason };
-    if !matches!(code, Some(0 | 1)) {
-        return cant(format!("unexpected {}", contract::exit_text(code)));
-    }
-    match contract::parse::<Health>(stdout, HEALTH_SCHEMA) {
-        Parsed::Known(health) => HealthResult::Snapshot { health },
-        Parsed::UnknownSchema(found) => cant(format!("unknown schema_version {found}")),
-        Parsed::Invalid(err) => cant(format!("no health document: {err}")),
+    let unknown = |found| cant(format!("unknown schema_version {found}"));
+    match code {
+        Some(0 | 1) => match contract::parse::<Health>(stdout, HEALTH_SCHEMA) {
+            Parsed::Known(health) if health.status == Some(HealthStatus::Error) => {
+                cant("health status error requires exit 2".into())
+            }
+            Parsed::Known(health) => HealthResult::Snapshot { health },
+            Parsed::UnknownSchema(found) => unknown(found),
+            Parsed::Invalid(err) => cant(format!("no health document: {err}")),
+        },
+        Some(2) => match contract::parse::<HealthError>(stdout, HEALTH_SCHEMA) {
+            Parsed::Known(report) if report.status == HealthStatus::Error => {
+                HealthResult::Error { report }
+            }
+            Parsed::Known(_) => cant("exit 2 requires health status error".into()),
+            Parsed::UnknownSchema(found) => unknown(found),
+            Parsed::Invalid(err) => cant(format!("no health error document: {err}")),
+        },
+        _ => cant(format!("unexpected {}", contract::exit_text(code))),
     }
 }
 
@@ -775,6 +789,14 @@ fn reading(version: &str, result: &HealthResult) -> Reading {
     let cant = |reason: String| Reading::CantJudge { reason };
     match result {
         HealthResult::CantJudge { reason } => cant(format!("health: {reason}")),
+        HealthResult::Error { report } if report.version != version => cant(format!(
+            "health reports version {}, deployed {version}",
+            report.version
+        )),
+        HealthResult::Error { report } => cant(format!(
+            "health: {}: {}",
+            report.error.code, report.error.message
+        )),
         HealthResult::Snapshot { health } if health.version != version => cant(format!(
             "health reports version {}, deployed {version}",
             health.version
