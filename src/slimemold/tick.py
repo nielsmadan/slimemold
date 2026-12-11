@@ -131,11 +131,19 @@ class Work:
     deadline: float | None = None
 
 
+Observe = Callable[[Slot, dict[str, object]], None]
+
+
+def unobserved(slot: Slot, phase: dict[str, object]) -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class Dispatch:
     journal: Journal
     backend: Backend
     wait: Wait = Wait()
+    observe: Observe = unobserved
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -150,13 +158,17 @@ class Dispatch:
             message = self.backend.post(slot, old, intent.sending, sending)
             intent = replace(intent, sending=True, message=message)
             self.journal.save(slot, intent)
+            self.observe(slot, {"phase": "notice-stored", "message": message})
         if not in_window(slot, now()):
             return Outcome("deferred", "slot expired before notification")
+        ring = {"message": message, "attempt": intent.notice_attempt}
         try:
             self.backend.notify(old, f"{slot.key}:notice:{intent.notice_attempt}", message)
         except DeliveryFailed:
             self.journal.save(slot, replace(intent, notice_attempt=intent.notice_attempt + 1))
+            self.observe(slot, {"phase": "ring-failed", **ring})
             raise
+        self.observe(slot, {"phase": "ring-accepted", **ring})
         return Work(slot, intent, self.wait.clock() + EXIT_WAIT)
 
     def inspect(self, slot: Slot, intent: Intent | None) -> Snapshot:
@@ -192,6 +204,8 @@ class Dispatch:
             if not available:
                 return Outcome("awaiting_exit", "expired notice; old session still listed")
             return self.notify(slot, intent, intent.old, now)
+        if intent.old and intent.message and not view.live:
+            self.observe(slot, {"phase": "old-gone"})
         return Work(slot, intent)
 
     def reconcile(self, work: Work, now: Callable[[], float]) -> Outcome:
@@ -209,6 +223,8 @@ class Dispatch:
             if view.failed_before_ready and view.cause == launch_cause(slot, intent):
                 intent = replace(intent, attempt=intent.attempt + 1)
                 self.journal.save(slot, intent)
+            cause = launch_cause(slot, intent)
+            self.observe(slot, {"phase": "launch-requested", "cause": cause})
             self.backend.launch(slot, intent)
             decision = classify(slot, intent, self.inspect(slot, intent))
             if decision.status == "start":
@@ -258,6 +274,7 @@ class Dispatch:
             ]
             for w in exited:
                 del waiting[w.slot.key]
+                self.observe(w.slot, {"phase": "old-gone"})
             yield from exited
             if waiting:
                 self.wait.sleep(max(0, min(delay, deadline - self.wait.clock())))
@@ -281,6 +298,9 @@ class Log:
     def slot(self, slot: Slot, result: Outcome) -> None:
         self.errors += int(result.status == "error")
         self.write(result.event(slot), slot.trigger_id)
+
+    def phase(self, slot: Slot, phase: dict[str, object]) -> None:
+        self.write({"event": "phase", "key": slot.key, **phase}, slot.trigger_id)
 
 
 @dataclass(frozen=True)
@@ -331,6 +351,7 @@ def tick(
     sink: Sink = STDOUT,
 ) -> int:
     log = Log(sink, clock.now)
+    dispatch = replace(dispatch, observe=log.phase)
     try:
         with guarded_tick(dispatch.journal) if apply else nullcontext():
             jobs, invalid = parse_schedule(read_source(schedule))
