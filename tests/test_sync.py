@@ -6,6 +6,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.layout import load_agents, parse_agent
+from slimemold.service_policy import ClockPolicy
 from slimemold.store import NAME, read
 from slimemold.sync import BEGIN, merge_config
 
@@ -149,8 +150,10 @@ def test_clock_cli_uses_only_installed_policy_and_default_locations(
         pytest.fail("unexpected service call")
 
     monkeypatch.setattr("slimemold.clock_io.subprocess.run", no_call)
-    monkeypatch.setattr("slimemold.cli.service_home", lambda: tmp_path)
-    monkeypatch.setattr("slimemold.cli.installed_recipients", lambda: frozenset({"sample"}))
+    monkeypatch.setattr("slimemold.service_policy.service_home", lambda: tmp_path)
+    monkeypatch.setattr(
+        "slimemold.service_policy.installed_policy", lambda: ClockPolicy(frozenset({"sample"}))
+    )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "alternate"))
     monkeypatch.setenv("HOME", str(tmp_path / "untrusted-home"))
     args = ["tick", "--as-clock"]

@@ -60,10 +60,21 @@ def absorb(run: Run, entry: Entry) -> None:
         run.exit = code
 
 
-def unobserved(starts: Sequence[int], now: int) -> list[int]:
+def observed_pauses(records: Sequence[Record], job: str) -> list[int]:
+    return [
+        entry.at
+        for entry in (record.entry for record in records)
+        if entry.kind == "event"
+        and entry.body.get("event") == job.removeprefix("clock-")
+        and entry.body.get("status") == "paused"
+        and entry.body.get("apply") is True
+    ]
+
+
+def unobserved(observed: Sequence[int], now: int) -> list[int]:
     edge = now - DAY
-    earlier = [edge] if any(start < edge for start in starts) else []
-    recent = [start for start in starts if start >= edge]
+    earlier = [edge] if any(at < edge for at in observed) else []
+    recent = [at for at in observed if edge <= at <= now]
     return [
         due
         for begin, end in pairwise([*earlier, *recent, now])
@@ -100,7 +111,7 @@ def verdict(runs: Sequence[Run], now: int, launchd_exit: int | None) -> str | No
 
 
 def job_health(
-    job: str, runs: Sequence[Run], now: int, launchd_exit: int | None
+    job: str, runs: Sequence[Run], pauses: Sequence[int], now: int, launchd_exit: int | None
 ) -> dict[str, object]:
     failed = sorted(
         (run for run in runs if run.exit not in (None, 0) and run.finished_at is not None),
@@ -122,7 +133,7 @@ def job_health(
             if (run.finished_at or 0) >= now - DAY
         ],
         "missed_slots": [],
-        "unobserved_slots": unobserved([run.started_at for run in runs], now),
+        "unobserved_slots": unobserved(sorted([*(run.started_at for run in runs), *pauses]), now),
         "healthy": reason is None,
         "reason": reason,
     }
@@ -153,10 +164,17 @@ def launchd_state(label: str, uid: int) -> Launchd:
     return Launchd(int(found.group(1)), state.group(1) if state else None)
 
 
-def correlated(launchd: Launchd, runs: dict[str, list[Run]]) -> tuple[int | None, str | None]:
+def correlated(
+    launchd: Launchd, runs: dict[str, list[Run]], last_pause: int | None
+) -> tuple[int | None, str | None]:
     if launchd.warning is not None or launchd.exit is None:
         return None, launchd.warning
     ticks = runs["clock-tick"]
+    if ticks and last_pause is not None and last_pause >= ticks[-1].started_at:
+        return (
+            None,
+            "launchd evidence withheld: a pause was observed since the latest clock-tick run",
+        )
     recorded = [run for group in runs.values() for run in group]
     settled = (
         all(run.exit is not None for run in recorded if run.started_at >= ticks[-1].started_at)
@@ -177,12 +195,16 @@ def document(
     records: Sequence[Record], now: int, version: str, launchd: Launchd, noted: Sequence[str]
 ) -> dict[str, object]:
     runs = {job: service_runs(records, job) for job in JOBS}
-    evidence, withheld = correlated(launchd, runs)
+    pauses = {job: observed_pauses(records, job) for job in JOBS}
+    last_pause = max((at for times in pauses.values() for at in times if at <= now), default=None)
+    evidence, withheld = correlated(launchd, runs, last_pause)
     warnings = [*noted, *([withheld] if withheld else [])]
     jobs = []
     for job in JOBS:
         warnings.extend(unfinished(job, runs[job], now))
-        jobs.append(job_health(job, runs[job], now, evidence if job == "clock-tick" else None))
+        jobs.append(
+            job_health(job, runs[job], pauses[job], now, evidence if job == "clock-tick" else None)
+        )
     return {
         "schema_version": SCHEMA,
         "version": version,

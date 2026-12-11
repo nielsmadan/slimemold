@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.service_policy import read_policy
+from slimemold import service_policy
+from slimemold.service_policy import ClockPolicy, pause_decision, read_policy
 
 
 def test_installed_policy_checks_file_and_directory_before_accepting_recipients(
@@ -13,7 +14,7 @@ def test_installed_policy_checks_file_and_directory_before_accepting_recipients(
     directory.mkdir(mode=0o700)
     path = directory / "clock.toml"
     path.write_text('clock_recipients=["example"]')
-    assert read_policy(tmp_path, os.getuid()) == frozenset({"example"})
+    assert read_policy(tmp_path, os.getuid()) == ClockPolicy(frozenset({"example"}))
     with pytest.raises(ValueError, match="protected"):
         read_policy(tmp_path, os.getuid() + 1)
     directory.chmod(0o777)
@@ -31,3 +32,76 @@ def test_installed_policy_checks_file_and_directory_before_accepting_recipients(
     path.symlink_to(directory / "other")
     with pytest.raises(OSError):
         read_policy(tmp_path, os.getuid())
+
+
+@pytest.mark.parametrize("setting", ['"relative"', '"/"', '"/absolute/.."', "true", '"\\u0000"'])
+def test_invalid_marker_paths_are_refused(tmp_path: Path, setting: str) -> None:
+    directory = tmp_path / "slimemold"
+    directory.mkdir(mode=0o700)
+    (directory / "clock.toml").write_text(
+        f'clock_recipients = ["example"]\npause_marker = {setting}'
+    )
+    with pytest.raises(ValueError, match="absolute file path"):
+        read_policy(tmp_path, os.getuid())
+
+
+def test_unknown_policy_keys_are_refused(tmp_path: Path) -> None:
+    directory = tmp_path / "slimemold"
+    directory.mkdir(mode=0o700)
+    (directory / "clock.toml").write_text('clock_recipients = ["example"]\nmarker = "/ignored"')
+    with pytest.raises(ValueError, match="unknown clock policy keys: marker"):
+        read_policy(tmp_path, os.getuid())
+
+
+def test_a_marker_need_not_be_a_readable_regular_file(marker_dir: Path) -> None:
+    marker = marker_dir / "paused"
+    os.mkfifo(marker, mode=0)
+    outcome = pause_decision(marker)
+    assert (outcome.decision, outcome.marker_present) == ("paused", True)
+
+
+def test_a_nondirectory_marker_parent_holds_work(marker_dir: Path) -> None:
+    (marker_dir / "file").touch()
+    outcome = pause_decision(marker_dir / "file/paused")
+    assert (outcome.decision, outcome.marker_present) == ("paused", False)
+    assert "is not a directory" in outcome.reason
+
+
+def test_a_marker_under_a_shared_writable_ancestor_holds_work(marker_dir: Path) -> None:
+    unsafe = marker_dir / "unsafe"
+    protected = unsafe / "protected"
+    protected.mkdir(parents=True)
+    unsafe.chmod(0o777)
+    outcome = pause_decision(protected / "paused")
+    assert outcome.decision == "paused"
+    assert f"{unsafe} is not protected" in outcome.reason
+
+
+def test_a_directory_owned_by_the_shared_user_is_not_trusted_even_if_read_only(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_policy, "getuid", os.getuid)
+    marker_dir.chmod(0o500)
+    try:
+        outcome = pause_decision(marker_dir / "paused")
+    finally:
+        marker_dir.chmod(0o755)
+    assert outcome.decision == "paused"
+    assert f"{marker_dir} is not protected from writes" in outcome.reason
+
+
+def test_a_trusted_system_alias_can_route_to_the_marker_directory(marker_dir: Path) -> None:
+    alias = marker_dir.parent / "alias"
+    alias.symlink_to(marker_dir.name, target_is_directory=True)
+    marker = marker_dir / "paused"
+    marker.touch()
+    result = pause_decision(alias / marker.name)
+    assert (result.decision, result.marker_present) == ("paused", True)
+
+
+def test_a_directory_alias_loop_holds_work(marker_dir: Path) -> None:
+    alias = marker_dir / "loop"
+    alias.symlink_to(alias, target_is_directory=True)
+    result = pause_decision(alias / "paused")
+    assert result.decision == "paused"
+    assert "too many directory symlinks" in result.reason
