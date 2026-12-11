@@ -489,26 +489,50 @@ def test_a_failed_run_with_a_damaged_start_is_alerted_as_an_unreadable_row(
     assert len(alerting.keys()) == 2
 
 
-def test_an_alert_stagedoor_refuses_for_good_is_reported_and_later_ones_go_out(
-    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("code", "status"), [("send_failed", "undeliverable"), ("send_uncertain", "uncertain")]
+)
+def test_an_outcome_stagedoor_keeps_for_a_key_is_reported_and_later_alerts_go_out(
+    code: str, status: str, alerting: Alerting, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(NUDGE) == 0
-    refused = alerting.failed_tick()
-    refusal = {"code": "unknown_room", "message": "no such room", "permanent": True}
+    kept = alerting.failed_tick()
+    refusal = {"code": code, "message": "telegram said no", "permanent": True}
     alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
     capsys.readouterr()
     assert main(NUDGE) == 0
-    dropped = json.loads(capsys.readouterr().err)
-    assert {k: dropped[k] for k in ("event", "status", "key", "error")} == {
+    reported = json.loads(capsys.readouterr().err)
+    assert {k: reported[k] for k in ("event", "status", "key", "error")} == {
         "event": "alert",
-        "status": "undeliverable",
-        "key": f"slimemold-run-{refused}",
-        "error": "unknown_room: no such room",
+        "status": status,
+        "key": f"slimemold-run-{kept}",
+        "error": f"{code}: telegram said no",
     }
     alerting.sender(alerting.record)
     later = alerting.failed_tick()
     assert main(NUDGE) == 0
     assert alerting.keys() == [f"slimemold-run-{later}"]
+
+
+def test_an_alert_for_an_unknown_room_stays_pending_until_the_room_is_corrected(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_text()
+    pending = alerting.failed_tick()
+    refusal = {"code": "unknown_room", "message": "no such room", "permanent": True}
+    alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["status"], error["error"]) == (
+        "error",
+        f"{alerting.script} send exited 3: unknown_room",
+    )
+    assert alerting.position.read_text() == before
+    alerting.sender(alerting.record)
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{pending}"]
 
 
 def test_a_failed_finish_whose_start_became_unreadable_earlier_is_alerted_once(

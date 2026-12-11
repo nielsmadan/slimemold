@@ -110,8 +110,13 @@ def alerts(page: Page, after: int) -> list[Alert]:
     return sorted([*failures, *unreadable], key=lambda alert: alert.through)
 
 
-class Undeliverable(Exception):
-    pass
+RETAINED = {"send_failed": "undeliverable", "send_uncertain": "uncertain"}
+
+
+class Retained(Exception):
+    def __init__(self, status: str, message: str):
+        super().__init__(message)
+        self.status = status
 
 
 def lock(path: Path) -> AbstractContextManager[IO[str]]:
@@ -132,15 +137,15 @@ def outcome(code: int, printed: str, problem: str) -> None:
     error = reply.get("error") if isinstance(reply, dict) else None
     if code == 0 and isinstance(reply, dict) and reply.get("ok") is True:
         return
-    if isinstance(error, dict) and error.get("permanent") is True:
-        raise Undeliverable(f"{error.get('code')}: {str(error.get('message'))[:TEXT_LIMIT]}")
-    detail = error.get("code") if isinstance(error, dict) else problem.strip()[:TEXT_LIMIT]
-    raise RuntimeError(f"{SENDER} send exited {code}: {detail}")
+    name = error.get("code") if isinstance(error, dict) else None
+    if isinstance(error, dict) and isinstance(name, str) and name in RETAINED:
+        raise Retained(RETAINED[name], f"{name}: {str(error.get('message'))[:TEXT_LIMIT]}")
+    raise RuntimeError(f"{SENDER} send exited {code}: {name or problem.strip()[:TEXT_LIMIT]}")
 
 
 def send(room: str, alert: Alert, env: Mapping[str, str]) -> None:
     argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
-    with subprocess.Popen(
+    child = subprocess.Popen(
         argv,
         env=env,
         stdin=subprocess.PIPE,
@@ -148,15 +153,15 @@ def send(room: str, alert: Alert, env: Mapping[str, str]) -> None:
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-    ) as child:
-        try:
-            printed, problem = child.communicate(alert.text, timeout=SEND_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            for stream in (child.stdin, child.stdout, child.stderr):
-                if stream is not None:
-                    stream.close()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(CLEANUP_TIMEOUT)
-            raise RuntimeError(f"{SENDER} send timed out after {SEND_TIMEOUT} seconds") from None
+    )
+    try:
+        printed, problem = child.communicate(alert.text, timeout=SEND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        for stream in (child.stdin, child.stdout, child.stderr):
+            if stream is not None:
+                stream.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(CLEANUP_TIMEOUT)
+        raise RuntimeError(f"{SENDER} send timed out after {SEND_TIMEOUT} seconds") from None
     outcome(child.returncode, printed, problem)

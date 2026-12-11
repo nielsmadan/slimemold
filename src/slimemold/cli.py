@@ -16,7 +16,7 @@ from slimemold import __version__, queries, service_policy, trace_links, trigger
 from slimemold._build import ARCHIVED, Build, commit_of
 from slimemold.alerts import (
     BATCH,
-    Undeliverable,
+    Retained,
     alerts,
     load_position,
     load_room,
@@ -452,9 +452,9 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
     for alert in due[:BATCH]:
         try:
             send(room, alert, paths.env)
-        except Undeliverable as exc:
-            dropped = {"event": "alert", "status": "undeliverable", "key": alert.key}
-            to_stderr(render({**dropped, "error": str(exc)}, time.time()))
+        except Retained as exc:
+            kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
+            to_stderr(render(kept, time.time()))
         save_position(position, alert.through)
     seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
     end = max([after, *seen, *(alert.through for alert in due)])

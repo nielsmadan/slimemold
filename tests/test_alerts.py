@@ -1,15 +1,20 @@
+import json
+import signal
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from slimemold.alerts import (
+    CLEANUP_TIMEOUT,
     Alert,
-    Undeliverable,
+    Retained,
     alerts,
     load_position,
     load_room,
     outcome,
     save_position,
+    send,
 )
 from slimemold.store import Entry, Page, Problem, Record
 
@@ -127,14 +132,53 @@ def test_only_an_ok_reply_with_exit_zero_counts_as_sent() -> None:
             outcome(0, printed, "")
 
 
-def test_a_permanent_refusal_is_undeliverable_and_any_other_failure_is_retried() -> None:
-    permanent = (
-        '{"ok": false, "error": {"code": "unknown_room", "message": "m", "permanent": true}}'
-    )
-    transient = '{"ok": false, "error": {"code": "busy", "message": "m", "permanent": false}}'
-    with pytest.raises(Undeliverable, match="unknown_room: m"):
-        outcome(3, permanent, "")
-    with pytest.raises(RuntimeError, match="send exited 3: busy"):
-        outcome(3, transient, "")
+def reply(code: str) -> str:
+    return json.dumps({"ok": False, "error": {"code": code, "message": "m", "permanent": True}})
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [("send_failed", "undeliverable"), ("send_uncertain", "uncertain")]
+)
+def test_an_outcome_stagedoor_keeps_against_the_key_is_final(code: str, status: str) -> None:
+    with pytest.raises(Retained, match=f"{code}: m") as caught:
+        outcome(3, reply(code), "")
+    assert caught.value.status == status
+
+
+def test_any_other_failure_is_retried_even_when_called_permanent() -> None:
+    with pytest.raises(RuntimeError, match="send exited 3: unknown_room"):
+        outcome(3, reply("unknown_room"), "")
     with pytest.raises(RuntimeError, match="send exited 1: no socket"):
         outcome(1, "", "no socket\n")
+
+
+class Stuck:
+    pid = 4242
+    stdin = stdout = stderr = None
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.waits: list[float | None] = []
+
+    def communicate(self, text: str, timeout: float) -> tuple[str, str]:
+        raise subprocess.TimeoutExpired("stagedoor", timeout)
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        raise subprocess.TimeoutExpired("stagedoor", timeout or 0)
+
+
+def test_a_sender_that_survives_being_killed_is_waited_for_once_with_a_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started: list[Stuck] = []
+    killed: list[tuple[int, int]] = []
+
+    def start(*args: object, **kwargs: object) -> Stuck:
+        started.append(Stuck())
+        return started[-1]
+
+    monkeypatch.setattr("slimemold.alerts.subprocess.Popen", start)
+    monkeypatch.setattr("slimemold.alerts.os.killpg", lambda pid, sig: killed.append((pid, sig)))
+    with pytest.raises(RuntimeError, match="timed out after 10 seconds"):
+        send("room", Alert("key", "text", 1), {})
+    assert (started[0].waits, killed) == ([CLEANUP_TIMEOUT], [(4242, signal.SIGKILL)])
