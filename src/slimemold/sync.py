@@ -130,15 +130,18 @@ def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
-def restart_row(name: str, restart: str) -> str:
-    hour, minute = map(int, restart.split(":"))
-    return json.dumps({"agent": name, "action": "restart", "cron": f"{minute} {hour} * * *"}) + "\n"
+def schedule_rows(agent: Agent) -> list[str]:
+    rows = []
+    if agent.restart is not None:
+        hour, minute = map(int, agent.restart.split(":"))
+        rows.append({"agent": agent.name, "action": "restart", "cron": f"{minute} {hour} * * *"})
+    if agent.keepalive:
+        rows.append({"agent": agent.name, "action": "launch", "cron": "*/30 * * * *"})
+    return [json.dumps(row) + "\n" for row in rows]
 
 
 def render_schedule(agents: list[Agent]) -> str:
-    return SCHEDULE_HEADER + "".join(
-        restart_row(a.name, a.restart) for a in agents if a.restart is not None
-    )
+    return SCHEDULE_HEADER + "".join(row for agent in agents for row in schedule_rows(agent))
 
 
 def synchronize(settings: Settings) -> list[str]:

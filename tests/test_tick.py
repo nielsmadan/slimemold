@@ -148,6 +148,66 @@ def test_overlapping_ticks_launch_one_fresh_session(case: TickCase) -> None:
     assert case.journal.pending(case.slot) is None
 
 
+@pytest.mark.parametrize("restart_first", [False, True])
+def test_keepalive_and_restart_share_an_agent(case: TickCase, restart_first: bool) -> None:
+    restart = case.path.read_text().strip()
+    keepalive = json.dumps({"agent": "test", "action": "launch", "cron": "*/30 * * * *"})
+    rows = (restart, keepalive) if restart_first else (keepalive, restart)
+    case.path.write_text("\n".join(rows))
+    case.backend.view = LIVE
+    assert case.tick(-30) == 0
+    assert "previous run still active" in case.output[-2]
+    case.backend.view = EMPTY
+    assert case.tick(-28) == 0
+    assert len(case.backend.launches) == 1
+    assert case.tick() == 0
+    assert case.backend.notices == [(NEW, case.slot.key + ":notice:0", "cb_0123456789ab")]
+    assert len(case.backend.launches) == 1
+    assert case.tick(30) == 0
+    assert "awaiting_exit" in case.output[-2]
+    case.backend.view = EMPTY
+    assert case.tick(60) == 0
+    assert len(case.backend.launches) == 2
+    assert json.loads(case.output[-2])["action"] == "launch"
+
+
+def test_restart_recovery_launches_once_when_the_next_keepalive_is_due(case: TickCase) -> None:
+    keepalive = json.dumps({"agent": "test", "action": "launch", "cron": "*/30 * * * *"})
+    case.path.write_text(keepalive + "\n" + case.path.read_text())
+    case.backend.view = LIVE
+    assert case.tick() == 0
+    case.backend.view = EMPTY
+    assert case.tick(30) == 0
+    assert case.journal.fired(case.slot)
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert case.tick(31) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+
+
+def test_removing_restart_row_does_not_bypass_pending_restart(case: TickCase) -> None:
+    case.backend.view = codex_view(OLD)
+    assert case.tick() == 0
+    case.path.write_text(json.dumps({"agent": "test", "action": "launch", "cron": "*/30 * * * *"}))
+    case.backend.view = EMPTY
+    assert case.tick(30) == 0
+    assert "previous restart teardown not confirmed" in case.output[-2]
+    assert case.backend.launches == []
+    case.backend.exits = True
+    assert case.tick(31) == 0
+    assert json.loads(case.output[-2])["session_id"] == NEW
+
+
+def test_failed_restart_of_an_absent_agent_allows_next_keepalive(case: TickCase) -> None:
+    keepalive = json.dumps({"agent": "test", "action": "launch", "cron": "*/30 * * * *"})
+    case.path.write_text(case.path.read_text() + keepalive)
+    case.backend.failed_start = True
+    assert case.tick() == 1
+    case.backend.failed_start = False
+    assert case.tick(30) == 0
+    assert json.loads(case.output[-2])["session_id"] == NEW
+    assert len(case.backend.launches) == 2
+
+
 def test_previous_run_skipped_then_retried_in_window(case: TickCase) -> None:
     case.schedule("launch")
     case.backend.view = LIVE

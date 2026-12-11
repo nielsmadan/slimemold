@@ -110,14 +110,31 @@ def unconfirmed(intent: Intent) -> Literal["awaiting_exit", "deferred"]:
     return "awaiting_exit" if issued(intent) else "deferred"
 
 
-def choose(job: Job, journal: Journal, now: float, localtime: LocalTime) -> Slot | None:
-    if job.action == "restart":
-        for slot in candidates(
-            job, now, localtime, past=WINDOW + RECOVERY_MINUTES, through=-WINDOW - 1
-        ):
-            if not journal.fired(slot) and issued(journal.pending(slot)):
-                return slot
-    return next((s for s in candidates(job, now, localtime) if not journal.fired(s)), None)
+def recovering(job: Job, journal: Journal, now: float, localtime: LocalTime) -> Slot | None:
+    for slot in candidates(
+        job, now, localtime, past=WINDOW + RECOVERY_MINUTES, through=-WINDOW - 1
+    ):
+        if not journal.fired(slot) and issued(journal.pending(slot)):
+            return slot
+    return None
+
+
+def choose(
+    job: Job, journal: Journal, now: float, localtime: LocalTime, restart: Job | None = None
+) -> Slot | None:
+    if job.action == "restart" and (pending := recovering(job, journal, now, localtime)):
+        return pending
+    slot = next((s for s in candidates(job, now, localtime) if not journal.fired(s)), None)
+    if (
+        slot is not None
+        and job.action == "launch"
+        and restart is not None
+        and (
+            any(candidates(restart, now, localtime)) or recovering(restart, journal, now, localtime)
+        )
+    ):
+        return None
+    return slot
 
 
 def in_window(slot: Slot, now: float) -> bool:
@@ -173,9 +190,21 @@ class Dispatch:
         return Work(slot, intent, self.wait.clock() + EXIT_WAIT)
 
     def inspect(self, slot: Slot, intent: Intent | None) -> Snapshot:
-        if intent and intent.generation:
-            return self.backend.inspect(slot.job.agent, intent)
-        return self.backend.inspect(slot.job.agent)
+        agent = slot.job.agent
+        view = (
+            self.backend.inspect(agent, intent)
+            if intent and intent.generation
+            else self.backend.inspect(agent)
+        )
+        if slot.job.action == "launch" and not view.blocked and view.live is None:
+            for prior in self.journal.pending_restarts(agent):
+                if (
+                    prior.old in view.seen
+                    or (prior.generation is not None and not self.backend.gone(prior.generation))
+                    or (view.codex and prior.generation is None)
+                ):
+                    return replace(view, blocked="previous restart teardown not confirmed")
+        return view
 
     def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
         intent = self.journal.pending(slot)
@@ -337,9 +366,10 @@ def plan_tick(
 ) -> list[Work]:
     started = clock.now()
     work = []
+    restarts = {job.agent: job for job in jobs if job.action == "restart"}
     for job in jobs:
         try:
-            slot = choose(job, dispatch.journal, started, clock.localtime)
+            slot = choose(job, dispatch.journal, started, clock.localtime, restarts.get(job.agent))
         except JOB_ERRORS as exc:
             log.problem("bad-slot", f"{job.agent}: {exc}")
             continue
