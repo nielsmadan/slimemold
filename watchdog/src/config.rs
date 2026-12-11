@@ -7,6 +7,7 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use serde::Deserialize;
 
+use crate::contract;
 use crate::verdict::{RECORD_LIMIT, Window};
 
 const VERSION_PLACEHOLDER: &str = "{version}";
@@ -198,7 +199,7 @@ fn trusted(path: &Path, meta: &fs::Metadata, uid: u32) -> Result<(), String> {
 pub fn rollback_argv(template: &[String], version: &str) -> Vec<String> {
     template
         .iter()
-        .map(|arg| arg.replace(VERSION_PLACEHOLDER, version))
+        .map(|arg| arg.replace(VERSION_PLACEHOLDER, &contract::install_name(version)))
         .collect()
 }
 
@@ -285,7 +286,7 @@ clock_policy = "/etc/slimemold/clock.toml"
 version = ["/opt/bin/slimemold", "--version"]
 health = ["/opt/bin/slimemold", "health", "--json"]
 selfcheck = ["/opt/bin/slimemold", "selfcheck", "--json"]
-rollback = ["/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
+rollback = ["/opt/rc/bin/studio-tool", "activate", "slimemold", "{version}"]
 "#;
 
     fn write(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
@@ -467,13 +468,17 @@ rollback = ["/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
             .map(String::from)
             .into();
         assert_eq!(rollback_argv(&template, "0.3.1")[3], "0.3.1");
+        assert_eq!(
+            rollback_argv(&template, "0.3.1+af23184a7120")[3],
+            "main-af23184a7120"
+        );
     }
 
     #[test]
     fn the_example_config_parses() {
         let config = parse(include_str!("../config.example.toml")).unwrap();
         let argv = rollback_argv(&config.commands.rollback, "0.3.1");
-        assert_eq!(argv[argv.len() - 3..], ["install", "slimemold", "0.3.1"]);
+        assert_eq!(argv[argv.len() - 3..], ["activate", "slimemold", "0.3.1"]);
         assert_eq!(
             config.clock_policy,
             PathBuf::from("/etc/slimemold/clock.toml")

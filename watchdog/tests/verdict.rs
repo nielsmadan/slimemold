@@ -611,6 +611,36 @@ fn a_newer_release_clears_the_pin_and_is_judged_normally() {
 }
 
 #[test]
+fn another_commit_build_of_the_rejected_release_stays_pinned() {
+    let pin = Pin {
+        good: "0.2.0+aaaaaaaaaaaa".into(),
+        rejected: "0.2.0+bbbbbbbbbbbb".into(),
+        at: DEPLOYED - HOUR,
+    };
+    let state = State {
+        pin: Some(pin.clone()),
+        ..observed("0.2.0+aaaaaaaaaaaa")
+    };
+    let later = observe_version(&state, "0.2.0+cccccccccccc", DEPLOYED);
+    assert_eq!(later.pin, Some(pin));
+    assert_eq!(observe_version(&state, "0.2.0", DEPLOYED).pin, later.pin);
+}
+
+#[test]
+fn a_commit_build_of_a_newer_release_clears_the_pin() {
+    let state = State {
+        pin: Some(Pin {
+            good: "0.2.0+aaaaaaaaaaaa".into(),
+            rejected: "0.2.0+bbbbbbbbbbbb".into(),
+            at: DEPLOYED - HOUR,
+        }),
+        ..observed("0.2.0+aaaaaaaaaaaa")
+    };
+    let newer = observe_version(&state, "0.2.1+cccccccccccc", DEPLOYED);
+    assert_eq!(newer.pin, None);
+}
+
+#[test]
 fn observing_the_same_version_keeps_the_deploy() {
     let state = passing(&["health_ok"]);
     assert_eq!(observe_version(&state, "0.2.0", DEPLOYED + DAY), state);

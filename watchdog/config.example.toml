@@ -15,7 +15,7 @@ missed_slots_for_rollback = 1
 version = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "--version"]
 health = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "health", "--json"]
 selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "selfcheck", "--json"]
-rollback = ["/usr/bin/sudo", "-n", "-H", "-u", "deploy", "/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
+rollback = ["/usr/bin/sudo", "-n", "-H", "-u", "deploy", "/opt/rc/bin/studio-tool", "activate", "slimemold", "{version}"]
 # Receives one JSON object on stdin; see "Alerts" in README.md.
 # alert = ["/usr/local/libexec/watchdog/alert"]
 pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/com.nielsmadan.slimemold-tick"]]

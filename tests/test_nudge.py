@@ -7,8 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import __version__
-from slimemold.cli import main
+from slimemold.cli import BUILD, main
 from slimemold.nudge import (
     Member,
     NudgeSettings,
@@ -270,7 +269,7 @@ def test_an_applied_nudge_is_recorded_as_one_run(
     assert start.kind == "run-start"
     assert {k: start.body[k] for k in ("job", "version", "service")} == {
         "job": "clock-nudge",
-        "version": __version__,
+        "version": BUILD.version,
         "service": False,
     }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])

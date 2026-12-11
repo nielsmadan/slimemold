@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    self, HEALTH_SCHEMA, Health, Parsed, Pause, SELFCHECK_SCHEMA, SelfCheck, Version,
+    self, Build, HEALTH_SCHEMA, Health, Parsed, Pause, SELFCHECK_SCHEMA, SelfCheck,
 };
 
 pub const RECORD_LIMIT: usize = 100;
@@ -732,8 +732,8 @@ fn with_deploy(state: &State, change: impl FnOnce(&Deploy) -> Deploy) -> State {
 }
 
 fn holds(pin: &Pin, version: &str) -> bool {
-    match (Version::parse(version), Version::parse(&pin.rejected)) {
-        (Some(version), Some(rejected)) => version <= rejected,
+    match (Build::parse(version), Build::parse(&pin.rejected)) {
+        (Some(version), Some(rejected)) => version.release <= rejected.release,
         _ => true,
     }
 }

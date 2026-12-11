@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import __version__
 from slimemold._build import Build
+from slimemold.cli import BUILD as INSTALLED
 from slimemold.cli import main
 from slimemold.health import JOBS, Launchd, document, launchd_state
 from slimemold.store import NAME, Entry, Record, append, connect, window
@@ -354,7 +354,11 @@ def test_cli_reports_recent_service_runs_as_healthy(
     before = (tmp_path / NAME).read_bytes()
     code, result = health(tmp_path, capsys)
     assert code == 0
-    assert (result["schema_version"], result["version"], result["status"]) == (1, __version__, "ok")
+    assert (result["schema_version"], result["version"], result["status"]) == (
+        1,
+        INSTALLED.version,
+        "ok",
+    )
     warnings = result["warnings"]
     assert isinstance(warnings, list) and len(warnings) == 1
     assert warnings[0].startswith("launchd evidence unavailable: ")
