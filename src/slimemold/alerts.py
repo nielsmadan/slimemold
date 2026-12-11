@@ -138,7 +138,8 @@ def outcome(code: int, printed: str, problem: str) -> None:
     if code == 0 and isinstance(reply, dict) and reply.get("ok") is True:
         return
     name = error.get("code") if isinstance(error, dict) else None
-    if isinstance(error, dict) and isinstance(name, str) and name in RETAINED:
+    final = isinstance(error, dict) and error.get("permanent") is True
+    if isinstance(error, dict) and final and isinstance(name, str) and name in RETAINED:
         raise Retained(RETAINED[name], f"{name}: {str(error.get('message'))[:TEXT_LIMIT]}")
     raise RuntimeError(f"{SENDER} send exited {code}: {name or problem.strip()[:TEXT_LIMIT]}")
 

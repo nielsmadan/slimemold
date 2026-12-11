@@ -145,9 +145,12 @@ def test_an_outcome_stagedoor_keeps_against_the_key_is_final(code: str, status: 
     assert caught.value.status == status
 
 
-def test_any_other_failure_is_retried_even_when_called_permanent() -> None:
+def test_any_other_failure_is_retried() -> None:
     with pytest.raises(RuntimeError, match="send exited 3: unknown_room"):
         outcome(3, reply("unknown_room"), "")
+    for code in ("send_failed", "send_uncertain"):
+        with pytest.raises(RuntimeError, match=f"send exited 3: {code}"):
+            outcome(3, reply(code).replace('"permanent": true', '"permanent": false'), "")
     with pytest.raises(RuntimeError, match="send exited 1: no socket"):
         outcome(1, "", "no socket\n")
 
