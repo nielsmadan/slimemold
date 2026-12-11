@@ -6,7 +6,18 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.store import NAME, Entry, Page, Problem, Record, Run, connect, read, recording
+from slimemold.store import (
+    NAME,
+    Clock,
+    Entry,
+    Page,
+    Problem,
+    Record,
+    Run,
+    connect,
+    read,
+    recording,
+)
 
 START = {"job": "clock-tick", "version": "1.2.3", "service": True, "pid": 7}
 
@@ -16,9 +27,12 @@ class Case:
         self.path = path
         self.failed: list[Run] = []
 
-    def run(self, *times: float) -> AbstractContextManager[Run]:
-        clock = iter(times)
-        return recording(self.path, START, "run_a", lambda: next(clock), self.failed.append)
+    def run(
+        self, *times: float, elapsed: tuple[float, float] = (0, 0)
+    ) -> AbstractContextManager[Run]:
+        wall, monotonic = iter(times), iter(elapsed)
+        clock = Clock(lambda: next(wall), lambda: next(monotonic))
+        return recording(self.path, START, "run_a", clock, self.failed.append)
 
 
 @pytest.fixture
@@ -27,7 +41,7 @@ def case(tmp_path: Path) -> Case:
 
 
 def test_a_run_is_stored_before_its_work_and_closed_after(case: Case) -> None:
-    with case.run(100.9, 160.2) as run:
+    with case.run(100.9, 160.2, elapsed=(5.0, 6.2504)) as run:
         started = read(case.path)
         assert [r.entry.kind for r in started.records] == ["run-start"]
         run.record({"event": "slot", "status": "fired", "at": 130}, "slot:test__20260101-1030")
@@ -43,17 +57,17 @@ def test_a_run_is_stored_before_its_work_and_closed_after(case: Case) -> None:
             "event",
             {"event": "slot", "status": "fired", "at": 130},
         ),
-        Entry(160, "run_a", None, "run-finish", {"exit": 1}),
+        Entry(160, "run_a", None, "run-finish", {"exit": 1, "duration_ms": 1250}),
     ]
     assert stat.S_IMODE(case.path.stat().st_mode) == 0o600
     assert case.failed == []
 
 
 def test_a_run_that_raises_is_finished_as_failed(case: Case) -> None:
-    with pytest.raises(RuntimeError, match="deadline"), case.run(1, 2):
+    with pytest.raises(RuntimeError, match="deadline"), case.run(1, 2, elapsed=(7, 10)):
         raise RuntimeError("deadline passed")
     assert read(case.path).records[-1].entry == Entry(
-        2, "run_a", None, "run-finish", {"exit": 1, "error": "deadline passed"}
+        2, "run_a", None, "run-finish", {"exit": 1, "error": "deadline passed", "duration_ms": 3000}
     )
 
 
@@ -87,6 +101,19 @@ def test_read_reports_bad_records_beside_good_ones(case: Case) -> None:
     good = Record(9, Entry(9, "run_b", None, "event", {"event": "tick", "at": 9}))
     assert read(case.path, after=4) == Page([good], problems[2:], 9)
     assert read(case.path, after=9) == Page([], [], 9)
+
+
+def test_a_finish_with_a_duration_that_is_not_an_integer_is_a_bad_record(case: Case) -> None:
+    connect(case.path).close()
+    insert = "INSERT INTO events (at, run_id, trigger_id, kind, body) VALUES (?, ?, ?, ?, ?)"
+    with closing(sqlite3.connect(case.path)) as connection, connection:
+        connection.execute(insert, (1, "run_b", None, "run-finish", '{"exit": 0}'))
+        connection.execute(
+            insert, (2, "run_b", None, "run-finish", '{"exit": 0, "duration_ms": 1.5}')
+        )
+    page = read(case.path)
+    assert [r.entry.body for r in page.records] == [{"exit": 0}]
+    assert page.problems == [Problem(2, "invalid run-finish body")]
 
 
 def test_a_newer_store_schema_is_refused_unchanged(case: Case) -> None:

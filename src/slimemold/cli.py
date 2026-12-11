@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from slimemold import __version__, service_policy
+from slimemold import __version__, queries, service_policy
 from slimemold._build import ARCHIVED, build_of
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
@@ -26,6 +26,7 @@ from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
     NAME,
     STORE_ERRORS,
+    Clock,
     Page,
     Run,
     new_run_id,
@@ -100,6 +101,14 @@ def build_parser() -> argparse.ArgumentParser:
     selfcheck.add_argument(
         "--launchd-label", default=LABEL, help="LaunchAgent that should be loaded"
     )
+    log = commands.add_parser("log", help="page through observed clock history, newest first")
+    log.add_argument("--json", action="store_true", help="print one JSON document (always on)")
+    log.add_argument("--state-dir", type=Path, help="clock state directory to read")
+    log.add_argument(
+        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="entries per page (1-200)"
+    )
+    log.add_argument("--since", type=int, help="include observations from this Unix second onward")
+    log.add_argument("--before", help="exclusive event ID from the previous page")
     return parser
 
 
@@ -153,6 +162,29 @@ def run_tick(
             raise ValueError("bellhop_config does not match the current bellhop instance")
     dispatch = Dispatch(Journal(paths.state_dir), Services(paths.env, recipients))
     return tick(schedule, dispatch, apply=args.apply, sink=sink)
+
+
+def run_query(args: argparse.Namespace) -> int:
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    path = (args.state_dir or state_home / "slimemold/clock") / NAME
+    try:
+        with queries.history(path) as db:
+            report = queries.log_page(db, args.limit, args.since, args.before)
+    except STORE_ERRORS as exc:
+        code = exc.code if isinstance(exc, queries.QueryError) else "store_unreadable"
+        print(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": "error",
+                    "warnings": [],
+                    "error": {"code": code, "message": str(exc)},
+                }
+            )
+        )
+        return 2
+    print(json.dumps({"schema_version": 1, "status": "ok", **report}))
+    return 0
 
 
 def run_health(args: argparse.Namespace) -> int:
@@ -226,7 +258,7 @@ def failing(run: Run) -> Iterator[None]:
 
 def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
     start = {"job": job, "version": BUILD.version, "service": service, "pid": os.getpid()}
-    return recording(path, start, new_run_id(), time.time, report_store)
+    return recording(path, start, new_run_id(), Clock(), report_store)
 
 
 def run_nudge(
@@ -384,6 +416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return clock_command(args)
     queries: dict[str, Callable[[], int]] = {
         "health": partial(run_health, args),
+        "log": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
     }

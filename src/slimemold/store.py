@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
@@ -66,8 +67,12 @@ def valid_body(kind: str, at: int, body: Mapping[str, object]) -> bool:
     if kind == "run-start":
         return typed(body, {"job": str, "version": str, "service": bool, "pid": int})
     if kind == "run-finish":
-        return typed(body, {"exit": int}, "error")
+        return typed(body, {"exit": int}, "error") and type(body.get("duration_ms", 0)) is int
     return typed(body, {"event": str}) and body.get("at") == at and type(body["at"]) is int
+
+
+def invalid_constant(value: str) -> object:
+    raise ValueError(f"{value} is not JSON")
 
 
 def decode(row: tuple[object, ...]) -> Entry:
@@ -82,8 +87,8 @@ def decode(row: tuple[object, ...]) -> Entry:
     ):
         raise ValueError("invalid columns")
     try:
-        parsed = json.loads(body)
-    except ValueError as exc:
+        parsed = json.loads(body, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("body is not JSON") from exc
     if type(parsed) is not dict:
         raise ValueError("body is not an object")
@@ -253,23 +258,35 @@ class Run:
             self.fail(ValueError("event has no integer at"))
 
 
+@dataclass(frozen=True)
+class Clock:
+    wall: Callable[[], float] = time.time
+    elapsed: Callable[[], float] = time.monotonic
+
+
 @contextmanager
 def recording(
     path: Path,
     start: Mapping[str, object],
     run_id: str,
-    now: Callable[[], float],
+    clock: Clock,
     report: Callable[[Run], None],
 ) -> Iterator[Run]:
     run = Run(run_id, path, str(start.get("job", "")))
-    run.append("run-start", start, int(now()))
+    began = clock.elapsed()
+    run.append("run-start", start, int(clock.wall()))
+
+    def finish(body: Mapping[str, object]) -> None:
+        duration = int((clock.elapsed() - began) * 1000)
+        run.append("run-finish", {**body, "duration_ms": duration}, int(clock.wall()))
+
     try:
         yield run
     except Exception as exc:
-        run.append("run-finish", {"exit": 1, "error": str(exc)}, int(now()))
+        finish({"exit": 1, "error": str(exc)})
         raise
     else:
-        run.append("run-finish", {"exit": run.exit}, int(now()))
+        finish({"exit": run.exit})
     finally:
         run.flush(FINISH_WAIT)
         run.close()

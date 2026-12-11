@@ -117,6 +117,12 @@ One table, `events`, is only ever appended to:
 
 `PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, bodies included, and a row that does not hold the shape above is reported with its `seq` rather than skipped or passed on. A page of rows says how far it read, so a reader continues past a page that held only bad rows. A reader refuses a store whose schema version it does not know.
 
+### Querying the log
+
+`slimemold log --json` returns the 50 newest observations. Each entry has an event ID, observation time in Unix seconds, run ID, optional trigger and target, action, raw outcome, outcome class and optional detail. A start records only that the run began. A finish carries its recorded exit code. A paused event carries the original decision. Classes are `ok`, `pending`, `error` and `skipped`. Unrecognized outcomes keep their spelling and default to `pending`.
+
+Use `--since <unix-second>` for an inclusive lower bound and `--limit 1..200` for the page size. Pass the returned `next_before` ID to `--before` with the same lower bound to continue. Records are ordered by observation time, then insertion sequence, both descending. The last page returns a null cursor. Malformed rows produce warnings while paging continues. The command opens history read-only, supports `--state-dir`, and returns a versioned JSON error with exit 2 if the store or cursor cannot be read.
+
 ## Health
 
 `slimemold health --json` prints the health document described in the [health contract](docs/health-contract.md), judged from the run history. It only reads.

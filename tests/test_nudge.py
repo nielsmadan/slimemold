@@ -273,7 +273,7 @@ def test_an_applied_nudge_is_recorded_as_one_run(
         "service": False,
     }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
-    assert (finish.kind, finish.body) == ("run-finish", {"exit": 0})
+    assert (finish.kind, finish.body["exit"]) == ("run-finish", 0)
 
 
 def test_a_preview_writes_no_store(board: Path, tmp_path: Path) -> None:
@@ -306,7 +306,7 @@ def test_an_applied_nudge_that_cannot_load_its_config_is_a_failed_run(
     assert main([*args, "--apply"]) == 1
     error = json.loads(capsys.readouterr().err)
     start, event, finish = (r.entry for r in read(state / NAME).records)
-    assert (start.body["job"], event.body, finish.body) == ("clock-nudge", error, {"exit": 1})
+    assert (start.body["job"], event.body, finish.body["exit"]) == ("clock-nudge", error, 1)
     assert (error["event"], error["status"]) == ("nudge", "error")
 
 
@@ -323,4 +323,4 @@ def test_an_applied_nudge_that_is_switched_off_is_still_a_run(
     printed = json.loads(capsys.readouterr().out)
     start, event, finish = (r.entry for r in read(state / NAME).records)
     assert printed["status"] == "disabled"
-    assert (start.kind, event.body, finish.body) == ("run-start", printed, {"exit": 0})
+    assert (start.kind, event.body, finish.body["exit"]) == ("run-start", printed, 0)
