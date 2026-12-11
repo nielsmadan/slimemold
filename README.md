@@ -174,6 +174,22 @@ max_backoff_minutes = 240
 
 When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
 
+## Alerts
+
+The clock can tell a person when one of its own runs fails. It is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
+
+```toml
+command = ["/opt/bin/stagedoor", "send", "alerts", "--from", "slimemold", "--key", "{key}"]
+```
+
+`command` is an argv list with an absolute program path, never a shell string. Exactly one argument contains `{key}`, which is replaced by a key that names the failed run, so a channel that drops repeated keys shows each failure once. The message text arrives on standard input.
+
+After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on, and runs the command once per failed run: the job, its exit status, when it finished and the error it recorded. More than three failures at once are three messages and one that counts the rest. The first run after the file appears only notes where the history ends, so turning alerts on never reports old failures.
+
+The command runs with the clock's own environment and is stopped, with everything it started, after 10 seconds. A command that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run; it never changes the exit status of the `nudge`. How far it got is kept in `alerts.json` in the clock's state directory.
+
+The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
+
 ## Development
 
 ```

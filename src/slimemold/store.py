@@ -175,6 +175,19 @@ LATEST_FAILURE = """SELECT run_id FROM events WHERE seq = (
 LATEST = (LATEST_START, LATEST_SUCCESS, LATEST_FAILURE)
 
 
+FINISHED_AFTER = (
+    "run_id IN (SELECT run_id FROM events WHERE seq > ? AND kind = 'run-finish') ORDER BY seq"
+)
+
+
+def finished_after(path: Path, after: int) -> Page:
+    return scan(path, FINISHED_AFTER, (after,), after)
+
+
+def latest_seq(path: Path) -> int:
+    return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
+
+
 def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
     pages = [
         scan(path, IN_WINDOW, (since,), 0),
