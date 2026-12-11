@@ -109,7 +109,7 @@ One table, `events`, is only ever appended to:
 | `seq` | Insertion order |
 | `at` | UTC Unix second the row was observed |
 | `run_id` | One ID per command invocation, `run_` and 16 hex digits |
-| `trigger_id` | What caused the event, when it has a cause. A scheduled slot is `slot:` and the slot key, the same on every tick that works on that slot. A nudge that was sent is `nudge:`, the nudged agent and the Unix second it was sent, as in `nudge:sample__1800000000` |
+| `trigger_id` | What caused the event, when it has a cause. A scheduled slot is `slot:` and the slot key, the same on every tick that works on that slot. A nudge that was sent is `nudge:`, the nudged agent, the Unix second it was sent and eight random hex digits, as in `nudge:sample__1800000000-1a2b3c4d`, so no two sends share one |
 | `kind` | `run-start`, `event` or `run-finish` |
 | `body` | A JSON object: for `event`, exactly the line the command printed |
 

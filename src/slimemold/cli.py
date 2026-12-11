@@ -291,10 +291,10 @@ def run_nudge(
     path = paths.state_dir / "nudge.json"
     try:
         with tick_lock(paths.state_dir) if args.apply else contextlib.nullcontext():
-            event, trigger, state = nudge_once(
+            event, state = nudge_once(
                 settings.nudge, jobs, services, State.load(path), apply=args.apply
             )
-            sink.write(event, trigger)
+            sink.write(event, trigger_id(event, os.urandom(4).hex()))
             if args.apply:
                 state.save(path)
     except BusyError as exc:
@@ -318,7 +318,7 @@ def nudge_once(
     state: State,
     *,
     apply: bool,
-) -> tuple[dict[str, object], str | None, State]:
+) -> tuple[dict[str, object], State]:
     now = time.time()
     sessions = inventory(services.call("bellhop", "sessions"), "sessions")
     decision = decide(
@@ -330,11 +330,9 @@ def nudge_once(
     )
     event = {"event": "nudge", "status": decision.status, "target": decision.target, "apply": apply}
     if not apply or decision.target is None:
-        return stamp(event, time.time()), None, decision.state
+        return stamp(event, time.time()), decision.state
     reply = services.board("dm", decision.target, message(nudge))
-    at = int(time.time())
-    sent = stamp({**event, "message": receipt(reply)}, at)
-    return sent, trigger_id(decision.target, at), decision.state
+    return stamp({**event, "message": receipt(reply)}, time.time()), decision.state
 
 
 def report_pause(

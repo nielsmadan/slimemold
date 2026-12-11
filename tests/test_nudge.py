@@ -1,10 +1,10 @@
 import json
 import os
+import re
 import stat
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -279,7 +279,7 @@ def test_an_applied_nudge_is_recorded_as_one_run(
     }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
     assert (printed["status"], printed["message"]) == ("sent", "cb_0123456789ab")
-    assert event.trigger_id == f"nudge:enki__{printed['at']}"
+    assert re.fullmatch(f"nudge:enki__{printed['at']}-[0-9a-f]{{8}}", str(event.trigger_id))
     assert (start.trigger_id, finish.trigger_id) == (None, None)
     assert (finish.kind, finish.body["exit"]) == ("run-finish", 0)
 
@@ -307,7 +307,8 @@ def test_a_nudge_whose_reply_names_no_valid_message_is_still_sent_and_recorded(
     printed = json.loads(capsys.readouterr().out)
     assert (printed["status"], printed["message"]) == ("sent", None)
     event = read(state / NAME).records[1].entry
-    assert (event.body, event.trigger_id) == (printed, f"nudge:enki__{printed['at']}")
+    assert event.body == printed
+    assert re.fullmatch(f"nudge:enki__{printed['at']}-[0-9a-f]{{8}}", str(event.trigger_id))
     assert json.loads((state / "nudge.json").read_text())["nudged"] == "enki"
 
 
@@ -323,21 +324,34 @@ def test_a_sent_nudge_is_recorded_even_when_its_state_cannot_be_saved(
     assert (error["event"], error["status"]) == ("nudge", "error")
     assert len((tmp_path / "sent").read_text().splitlines()) == 1
     start, sent, failed, finish = (r.entry for r in read(state / NAME).records)
-    assert (sent.body, sent.trigger_id) == (printed, f"nudge:enki__{printed['at']}")
+    assert sent.body == printed
+    assert re.fullmatch(f"nudge:enki__{printed['at']}-[0-9a-f]{{8}}", str(sent.trigger_id))
     assert (failed.body, failed.trigger_id) == (error, None)
     assert (start.kind, finish.kind, finish.body["exit"]) == ("run-start", "run-finish", 1)
 
 
-def test_nudges_an_hour_apart_in_a_repeated_local_hour_have_different_triggers() -> None:
-    berlin = ZoneInfo("Europe/Berlin")
-    first = datetime(2026, 10, 25, 2, 30, tzinfo=berlin)
-    second = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=berlin)
-    assert (second - first.astimezone(UTC)).total_seconds() == 3600
-    assert f"{first:%Y%m%d-%H%M}" == f"{second:%Y%m%d-%H%M}"
-    assert [trigger_id("sample", int(at.timestamp())) for at in (first, second)] == [
-        "nudge:sample__1792888200",
-        "nudge:sample__1792891800",
-    ]
+def test_two_sends_in_one_second_have_different_triggers(
+    board: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    (state / "nudge.tmp").mkdir(parents=True)
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.5)
+    args = ["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]
+    assert (main(args), main(args)) == (1, 1)
+    sent = [r.entry for r in read(state / NAME).records if r.entry.trigger_id]
+    assert [(e.at, e.body["status"]) for e in sent] == [(1_800_000_000, "sent")] * 2
+    assert len({e.trigger_id for e in sent}) == 2
+
+
+def test_a_nudge_trigger_names_the_agent_the_second_and_a_nonce() -> None:
+    sent = {"event": "nudge", "target": "sample", "at": 1_800_000_000, "message": None}
+    assert trigger_id(sent, "1a2b3c4d") == "nudge:sample__1800000000-1a2b3c4d"
+
+
+def test_a_nudge_that_sent_nothing_has_no_trigger() -> None:
+    waiting = {"event": "nudge", "status": "waiting", "target": None, "at": 1_800_000_000}
+    preview = {"event": "nudge", "status": "sent", "target": "sample", "at": 1_800_000_000}
+    assert (trigger_id(waiting, "1a2b3c4d"), trigger_id(preview, "1a2b3c4d")) == (None, None)
 
 
 def test_a_preview_writes_no_store(board: Path, tmp_path: Path) -> None:
