@@ -19,6 +19,8 @@ from slimemold.journal import BusyError, Journal, tick_lock
 from slimemold.nudge import NudgeSettings, State, decide, members_from, message, restart_near
 from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
+from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
+from slimemold.selfcheck import document as selfcheck_document
 from slimemold.service_policy import installed_recipients, service_home
 from slimemold.store import NAME, STORE_ERRORS, Page, Run, new_run_id, recording, window
 from slimemold.sync import load_settings, synchronize
@@ -71,6 +73,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--launchd-label",
         default=LABEL,
         help="LaunchAgent that runs the clock, for its last exit status",
+    )
+    selfcheck = commands.add_parser(
+        "selfcheck", help="check that this install can do its work, changing nothing"
+    )
+    selfcheck.add_argument(
+        "--json", action="store_true", help="print one JSON document (always on)"
+    )
+    selfcheck.add_argument("--config", type=Path, help="sync config to load")
+    selfcheck.add_argument("--state-dir", type=Path, help="clock state directory to open")
+    selfcheck.add_argument(
+        "--launchd-label", default=LABEL, help="LaunchAgent that should be loaded"
     )
     return parser
 
@@ -142,6 +155,22 @@ def run_health(args: argparse.Namespace) -> int:
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1
+
+
+def run_selfcheck(args: argparse.Namespace) -> int:
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
+    config = args.config or config_home / "slimemold/config.toml"
+    store = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
+    checks = [
+        attempt("binary_starts", lambda: f"slimemold {__version__}"),
+        attempt("config_parses", partial(config_parses, config, home)),
+        attempt("store_opens", partial(store_opens, store)),
+        attempt("jobs_loaded", partial(jobs_loaded, args.launchd_label, os.getuid())),
+    ]
+    print(json.dumps(selfcheck_document(checks, int(time.time()), __version__)))
+    return int(not all(check["pass"] for check in checks))
 
 
 def history_exists(path: Path) -> bool:
@@ -289,8 +318,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
     if args.command in ("tick", "nudge"):
         return clock_command(args)
-    if args.command == "health":
-        return run_health(args)
+    reports = {"health": run_health, "selfcheck": run_selfcheck}
+    if args.command in reports:
+        return reports[args.command](args)
     if args.command == "sync":
         try:
             names = synchronize(load_settings(args.config))

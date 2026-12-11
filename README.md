@@ -124,6 +124,19 @@ Two fields are added to the contract's document: `status`, `"ok"` whenever the r
 
 Not yet reported: restarts that were due and never completed, and intervals when the clock was paused.
 
+## Self-check
+
+`slimemold selfcheck --json` prints the self-check document from the [health contract](docs/health-contract.md): whether this install can do its work. It runs in seconds, changes nothing, and sends no message. It exits 0 when every check passes and 1 when one fails; a check that could not be carried out fails, with the reason in its `message`.
+
+| Check | Passes when |
+|---|---|
+| `binary_starts` | The command started |
+| `config_parses` | The sync config and the service policy in `/etc/slimemold/clock.toml` both load |
+| `store_opens` | The run history can be opened for reading and writing and has a schema this build knows. It takes and releases the write lock without writing. With no history yet, it passes when the state directory, or the nearest directory that exists above it, lets one be created |
+| `jobs_loaded` | launchd has the clock's LaunchAgent loaded (`--launchd-label`, by default the label this repo's watchdog config uses) |
+
+A listed agent or a loaded LaunchAgent is not proof that a message reaches anyone; nothing here tests delivery. A LaunchAgent the kill switch booted out is reported as not loaded, since the pause marker is not read yet.
+
 ## Nudge
 
 Between scheduled events a team of agents can go quiet with work left: a pull request merged, a check finished, and nobody was told. `slimemold nudge` covers that. Run it after each tick, with the same `--as-clock` and `--apply` flags. It reads `[nudge]` from the sync config:
