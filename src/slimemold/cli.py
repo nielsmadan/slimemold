@@ -27,7 +27,17 @@ from slimemold.alerts import (
 )
 from slimemold.alerts import lock as alerts_lock
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
-from slimemold.digest import Progress, added, compose, due, listing, load_progress, save_progress
+from slimemold.digest import (
+    Pending,
+    Progress,
+    added,
+    compose,
+    due,
+    known,
+    listing,
+    load_progress,
+    save_progress,
+)
 from slimemold.digest import load_settings as load_digest
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -51,13 +61,13 @@ from slimemold.store import (
     Clock,
     Page,
     Run,
+    between,
     connect,
     contended,
     finished_after,
     latest_seq,
     new_run_id,
     prune,
-    recent,
     record_observation,
     recording,
     window,
@@ -429,7 +439,8 @@ def run_clock(args: argparse.Namespace) -> int:
     if args.as_clock and args.command == "nudge" and not run.failure:
         prune_history(store, int(time.time()) - RETENTION)
         alert_failures(paths, store)
-        send_digest(paths, store, datetime.now())
+        if policy_error is None:
+            send_digest(paths, store, datetime.now())
     return 1 if run.failure else run.exit
 
 
@@ -450,21 +461,25 @@ def deliver_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
         state.unlink(missing_ok=True)
         return
     found = listing(settings.watch)
-    saved = load_progress(state)
-    progress = saved or Progress(None, found)
-    if not due(settings, progress, now):
-        if saved is None:
-            save_progress(state, progress)
+    progress = load_progress(state)
+    if progress is None:
+        progress = Progress(None, found)
+        save_progress(state, progress)
+    pending = progress.pending
+    if pending is None and due(settings, progress, now):
+        until = int(now.timestamp())
+        text = compose(between(store, until - DAY, until), added(progress.seen, found), now)
+        pending = Pending(f"{now:%Y-%m-%d}", settings.room, text, known(progress.seen, found))
+        save_progress(state, Progress(progress.sent, progress.seen, pending))
+    if pending is None:
         return
-    today = f"{now:%Y-%m-%d}"
-    page = recent(store, int(now.timestamp()) - DAY)
-    text = compose(page, added(progress.seen, found), now)
+    key = f"slimemold-digest-{pending.date}"
     try:
-        send(settings.room, Alert(f"slimemold-digest-{today}", text, 0), paths.env)
+        send(pending.room, Alert(key, pending.text, 0), paths.env)
     except Retained as exc:
-        kept = {"event": "digest", "status": exc.status, "key": f"slimemold-digest-{today}"}
-        to_stderr(render({**kept, "error": str(exc)}, time.time()))
-    save_progress(state, Progress(today, found))
+        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
+        to_stderr(render(kept, time.time()))
+    save_progress(state, Progress(pending.date, pending.seen))
 
 
 def alert_failures(paths: ClockPaths, store: Path) -> None:

@@ -2,7 +2,7 @@ import json
 import tomllib
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, time
 from pathlib import Path
 
@@ -22,9 +22,18 @@ class DigestSettings:
 
 
 @dataclass(frozen=True)
+class Pending:
+    date: str
+    room: str
+    text: str
+    seen: Mapping[str, Sequence[str]]
+
+
+@dataclass(frozen=True)
 class Progress:
     sent: str | None
     seen: Mapping[str, Sequence[str]]
+    pending: Pending | None = None
 
 
 def load_settings(path: Path, home: Path) -> DigestSettings | None:
@@ -52,6 +61,28 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     )
 
 
+def names_by_directory(value: object) -> bool:
+    return isinstance(value, dict) and all(
+        isinstance(directory, str)
+        and isinstance(names, list)
+        and all(isinstance(name, str) for name in names)
+        for directory, names in value.items()
+    )
+
+
+def pending_from(value: object) -> Pending | None:
+    if value is None:
+        return None
+    texts = ("date", "room", "text")
+    if (
+        not isinstance(value, dict)
+        or not all(isinstance(value.get(key), str) for key in texts)
+        or not names_by_directory(value.get("seen"))
+    ):
+        raise ValueError("invalid pending digest")
+    return Pending(value["date"], value["room"], value["text"], value["seen"])
+
+
 def load_progress(path: Path) -> Progress | None:
     try:
         text = path.read_text()
@@ -60,25 +91,27 @@ def load_progress(path: Path) -> Progress | None:
     try:
         data = json.loads(text)
         sent, seen = data["sent"], data["seen"]
-    except (ValueError, KeyError, TypeError):
-        sent, seen = 0, {}
-    readable = (
-        (sent is None or isinstance(sent, str))
-        and isinstance(seen, dict)
-        and all(
-            isinstance(names, list) and all(isinstance(n, str) for n in names)
-            for names in seen.values()
-        )
-    )
-    if not readable:
-        raise ValueError(f"{path}: unreadable digest state; nothing sent and the file left alone")
-    return Progress(sent, seen)
+        if not (sent is None or isinstance(sent, str)) or not names_by_directory(seen):
+            raise ValueError("invalid digest state")
+        return Progress(sent, seen, pending_from(data.get("pending")))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ValueError(
+            f"{path}: unreadable digest state; nothing sent and the file left alone"
+        ) from exc
 
 
 def save_progress(path: Path, progress: Progress) -> None:
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"sent": progress.sent, "seen": progress.seen}) + "\n")
+    temporary.write_text(json.dumps(asdict(progress)) + "\n")
     temporary.replace(path)
+
+
+def known(
+    seen: Mapping[str, Sequence[str]], found: Mapping[str, Sequence[str]]
+) -> dict[str, list[str]]:
+    return {
+        directory: sorted({*seen.get(directory, []), *names}) for directory, names in found.items()
+    }
 
 
 def listing(directories: Sequence[Path]) -> dict[str, list[str]]:
@@ -109,12 +142,12 @@ def counted(counts: Mapping[str, int]) -> str:
 
 
 def history_lines(page: Page) -> list[str]:
-    bodies = [r.entry.body for r in page.records]
     starts = {
         r.entry.run_id: r.entry.body
         for r in page.records
         if r.entry.kind == "run-start" and r.entry.body.get("service") is True
     }
+    events = [r.entry.body for r in page.records if r.entry.run_id in starts]
     failed = Counter(
         str(starts[r.entry.run_id]["job"])
         for r in page.records
@@ -122,20 +155,27 @@ def history_lines(page: Page) -> list[str]:
     )
     runs = Counter(str(body["job"]) for body in starts.values())
     slots = {
-        str(b["key"]): str(b.get("status"))
-        for b in bodies
-        if b.get("event") == "slot" and "key" in b
+        action: {
+            str(b["key"]): str(b.get("status"))
+            for b in events
+            if b.get("event") == "slot" and "key" in b and b.get("action") == action
+        }
+        for action in ("restart", "launch")
     }
-    unfinished = sorted(key for key, status in slots.items() if status != "fired")
     nudged = Counter(
-        str(b.get("target")) for b in bodies if b.get("event") == "nudge" and "message" in b
+        str(b.get("target")) for b in events if b.get("event") == "nudge" and "message" in b
     )
-    holds = sum(b.get("status") == "paused" for b in bodies)
+    holds = sum(
+        r.entry.body.get("status") == "paused" for r in page.records if r.entry.kind == "event"
+    )
     versions = sorted({str(body["version"]) for body in starts.values()})
     lines = [
         f"Clock runs: {counted(runs)}; failed: {counted(failed)}",
-        f"Restarts: {counted(Counter(slots.values()))}"
-        + (f" (not fired: {', '.join(unfinished[:NAMES])})" if unfinished else ""),
+        *(
+            f"{label}: {counted(Counter(slots[action].values()))}{not_fired(slots[action])}"
+            for action, label in (("restart", "Restarts"), ("launch", "Launches"))
+            if slots[action] or action == "restart"
+        ),
         f"Nudges sent: {counted(nudged)}",
         f"Builds that ran: {', '.join(versions) or 'none'}",
     ]
@@ -144,6 +184,11 @@ def history_lines(page: Page) -> list[str]:
     if page.problems:
         lines.append(f"Unreadable history rows: {len(page.problems)}")
     return lines
+
+
+def not_fired(outcomes: Mapping[str, str]) -> str:
+    waiting = sorted(key for key, status in outcomes.items() if status != "fired")
+    return f" (not fired: {', '.join(waiting[:NAMES])})" if waiting else ""
 
 
 def compose(page: Page, new_files: Sequence[str], now: datetime) -> str:

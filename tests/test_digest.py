@@ -5,10 +5,12 @@ import pytest
 
 from slimemold.digest import (
     DigestSettings,
+    Pending,
     Progress,
     added,
     compose,
     due,
+    known,
     listing,
     load_progress,
     load_settings,
@@ -62,12 +64,15 @@ def test_the_digest_sums_up_runs_restarts_nudges_builds_and_holds() -> None:
             event(
                 "b", event="slot", key="other__20270115-0420", action="restart", status="deferred"
             ),
+            event("b", event="slot", key="new__20270115-0500", action="launch", status="fired"),
             finish("b", 0),
             start("c", "clock-nudge"),
             event("c", event="nudge", status="sent", target="sample", message="cb_0123456789ab"),
             event("c", event="nudge", status="sent", target="preview"),
             finish("c", 0),
-            start("manual", "clock-tick", service=False, version="9.9.9"),
+            start("manual", "clock-nudge", service=False, version="9.9.9"),
+            event("manual", event="nudge", status="sent", target="byhand", message="cb_1"),
+            event("manual", event="slot", key="byhand__1", action="restart", status="fired"),
             finish("manual", 1),
             event("hold", event="tick", status="paused"),
         ),
@@ -78,6 +83,7 @@ def test_the_digest_sums_up_runs_restarts_nudges_builds_and_holds() -> None:
         "Slime Mold, the 24 hours to 2027-01-15 08:05",
         "Clock runs: 1 clock-nudge, 2 clock-tick; failed: 1 clock-tick",
         "Restarts: 1 deferred, 1 fired (not fired: other__20270115-0420)",
+        "Launches: 1 fired",
         "Nudges sent: 1 sample",
         "Builds that ran: 1.2.3, 1.2.3+0123456789ab",
         "Pause holds: 1",
@@ -107,6 +113,11 @@ def test_only_names_not_reported_before_are_new_and_long_lists_are_counted() -> 
         "New in incidents: b.md",
         "New in proposals: p0.md, p1.md, p2.md, p3.md, p4.md and 2 more",
     ]
+
+
+def test_a_name_reported_once_stays_known_after_it_disappears() -> None:
+    seen = {"/s/incidents": ["a.md", "b.md"], "/s/dropped": ["x.md"]}
+    assert known(seen, {"/s/incidents": ["c.md"]}) == {"/s/incidents": ["a.md", "b.md", "c.md"]}
 
 
 def test_listing_names_the_files_of_each_directory_and_none_for_a_missing_one(
@@ -151,9 +162,18 @@ def test_malformed_settings_are_refused(text: str, tmp_path: Path) -> None:
 def test_progress_is_read_back_and_damaged_progress_is_left_alone(tmp_path: Path) -> None:
     path = tmp_path / "digest.json"
     assert load_progress(path) is None
-    save_progress(path, Progress("2027-01-15", {"/s": ["a.md"]}))
-    assert load_progress(path) == Progress("2027-01-15", {"/s": ["a.md"]})
-    for text in ["", "[]", '{"sent": 5, "seen": {}}', '{"sent": null, "seen": {"/s": "a"}}']:
+    waiting = Progress("2027-01-14", {"/s": ["a.md"]}, Pending("2027-01-15", "room", "text", {}))
+    for progress in (Progress("2027-01-15", {"/s": ["a.md"]}), waiting):
+        save_progress(path, progress)
+        assert load_progress(path) == progress
+    damaged = [
+        "",
+        "[]",
+        '{"sent": 5, "seen": {}}',
+        '{"sent": null, "seen": {"/s": "a"}}',
+        '{"sent": null, "seen": {}, "pending": {"date": "2027-01-15"}}',
+    ]
+    for text in damaged:
         path.write_text(text)
         with pytest.raises(ValueError, match="unreadable digest state"):
             load_progress(path)

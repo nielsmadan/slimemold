@@ -184,8 +184,8 @@ def finished_after(path: Path, after: int) -> Page:
     return scan(path, FINISHED_AFTER, (after,), after)
 
 
-def recent(path: Path, since: int) -> Page:
-    return scan(path, "at >= ? ORDER BY seq", (since,), 0)
+def between(path: Path, since: int, until: int) -> Page:
+    return scan(path, "at >= ? AND at <= ? ORDER BY seq", (since, until), 0)
 
 
 def latest_seq(path: Path) -> int:

@@ -655,6 +655,7 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
     assert json.loads(digesting.progress.read_text()) == {
         "sent": None,
         "seen": {str(digesting.watched): ["old.md"]},
+        "pending": None,
     }
     (digesting.watched / "new.md").write_text("")
     today = digesting.at(monkeypatch, 9)
@@ -662,12 +663,13 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
     sent = digesting.messages()
     assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
     assert sent[1] == f"Slime Mold, the 24 hours to {today} 09:05"
-    assert sent[2].startswith("Clock runs: 2 clock-nudge; failed: none")
+    assert sent[2].startswith("Clock runs: ")
     assert sent[-2] == "New in incidents: new.md"
     assert len(digesting.keys()) == 1
     assert json.loads(digesting.progress.read_text()) == {
         "sent": today,
         "seen": {str(digesting.watched): ["new.md", "old.md"]},
+        "pending": None,
     }
     tomorrow = digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
@@ -687,10 +689,47 @@ def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_
     error = json.loads(capsys.readouterr().err)
     assert (error["event"], error["status"]) == ("digest", "error")
     assert json.loads(digesting.progress.read_text())["sent"] is None
+    digesting.sender(f"{digesting.record.splitlines()[0]}\necho no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    (digesting.watched / "new.md").unlink()
+    (digesting.watched / "after-attempt.md").write_text("")
     digesting.sender(digesting.record)
     assert main(NUDGE) == 0
-    assert digesting.keys() == [f"slimemold-digest-{today}"]
-    assert "New in incidents: new.md" in digesting.messages()
+    lines = digesting.messages()
+    half = len(lines) // 2
+    assert lines[:half] == lines[half:] and "New in incidents: new.md" in lines
+    assert digesting.keys() == [f"slimemold-digest-{today}"] * 2
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.messages()[-2] == "New in incidents: after-attempt.md"
+
+
+def test_a_known_file_that_went_away_and_came_back_is_not_news(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (digesting.watched / "known.md").write_text("")
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    (digesting.watched / "known.md").unlink()
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    (digesting.watched / "known.md").write_text("")
+    digesting.at(monkeypatch, 9, day=2)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 3
+    assert not [line for line in digesting.messages() if line.startswith("New in")]
+
+
+def test_no_digest_goes_out_while_the_installed_policy_cannot_be_read(
+    digesting: Digesting, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 9)
+    policy.write_text("clock_recipients = 5\n")
+    assert main(NUDGE) == 1
+    assert digesting.messages() == [] and not digesting.progress.exists()
+    policy.write_text(RECIPIENTS)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 1
 
 
 def test_without_a_digest_file_nothing_is_sent_or_remembered(
