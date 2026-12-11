@@ -1,15 +1,19 @@
 import argparse
+import contextlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from slimemold import __version__
-from slimemold.clock_io import Services, child_environment
-from slimemold.journal import Journal
+from slimemold.clock_io import ServiceError, Services, child_environment, inventory
+from slimemold.journal import BusyError, Journal, tick_lock
+from slimemold.nudge import State, decide, members_from, message, restart_near
+from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.service_policy import installed_recipients, service_home
 from slimemold.sync import load_settings, synchronize
@@ -41,6 +45,17 @@ def build_parser() -> argparse.ArgumentParser:
     clock.add_argument(
         "--apply", action="store_true", help="perform due operations; default is read-only"
     )
+    nudge = commands.add_parser(
+        "nudge", help="nudge one steward when every configured member has gone idle"
+    )
+    nudge.add_argument("--config", type=Path, help="sync config (interactive only)")
+    nudge.add_argument(
+        "--as-clock",
+        action="store_true",
+        help="use the provisioned scheduler sender and configured recipient allowlist",
+    )
+    nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
+    nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     return parser
 
 
@@ -81,6 +96,75 @@ def run_tick(args: argparse.Namespace) -> int:
     return tick(schedule, dispatch, apply=args.apply)
 
 
+def run_nudge(args: argparse.Namespace) -> int:
+    env = child_environment(os.environ)
+    home = service_home() if args.as_clock else Path.home()
+    recipients = None
+    if args.as_clock:
+        if args.config is not None or args.state_dir is not None:
+            raise ValueError("--as-clock uses installed policy and fixed config/state locations")
+        env = {
+            "HOME": str(home),
+            "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
+            "LANG": "en_US.UTF-8",
+        }
+        recipients = installed_recipients()
+    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+    state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
+    state_dir = (args.state_dir or state_home / "slimemold/clock").absolute()
+    settings = load_settings(
+        args.config or config_home / "slimemold/config.toml", account_home=home
+    )
+    if settings.nudge is None:
+        print(json.dumps({"event": "nudge", "status": "disabled"}))
+        return 0
+    if recipients is not None:
+        recipients = recipients & settings.clock_recipients
+    services = Services(env, recipients)
+    for member in settings.nudge.members:
+        services.check_recipient(member)
+    jobs = parse_schedule(settings.schedule_file.read_text())[0] if settings.schedule_file else []
+    path = state_dir / "nudge.json"
+    now = time.time()
+    try:
+        with tick_lock(state_dir) if args.apply else contextlib.nullcontext():
+            sessions = inventory(services.call("bellhop", "sessions"), "sessions")
+            decision = decide(
+                settings.nudge,
+                State.load(path),
+                members_from(sessions, settings.nudge.members),
+                now,
+                restarting=restart_near(jobs, settings.nudge.members, now),
+            )
+            if args.apply and decision.target is not None:
+                services.board("dm", decision.target, message(settings.nudge))
+            if args.apply:
+                decision.state.save(path)
+    except BusyError as exc:
+        print(json.dumps({"event": "nudge", "status": "busy-lock", "reason": str(exc)}))
+        return 0
+    print(
+        json.dumps(
+            {
+                "event": "nudge",
+                "status": decision.status,
+                "target": decision.target,
+                "apply": args.apply,
+            }
+        )
+    )
+    return 0
+
+
+def clock_command(args: argparse.Namespace) -> int:
+    try:
+        return run_tick(args) if args.command == "tick" else run_nudge(args)
+    except (ValueError, OSError, TickExpired, ServiceError) as exc:
+        event = {"event": args.command, "status": "error", "error": str(exc)}
+        print(json.dumps(event), file=sys.stderr)
+        return 1
+
+
 def prepare_rollback(directory: Path) -> int:
     try:
         count = Journal(directory).prepare_rollback(os.environ)
@@ -101,14 +185,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             print(f"slimemold exit: refused: {exc}", file=sys.stderr)
             return 1
-    if args.command == "tick":
-        try:
-            return run_tick(args)
-        except (ValueError, OSError, TickExpired) as exc:
-            print(
-                json.dumps({"event": "tick", "status": "error", "error": str(exc)}), file=sys.stderr
-            )
-            return 1
+    if args.command in ("tick", "nudge"):
+        return clock_command(args)
     if args.command == "sync":
         try:
             names = synchronize(load_settings(args.config))

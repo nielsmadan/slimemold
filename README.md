@@ -77,6 +77,19 @@ Service ticks (`--as-clock`) require a root-owned `/etc/slimemold/clock.toml` co
 
 The separate rc LaunchAgent is disabled and preview-only; neither installation nor activation is performed by sync. Its log rolls at 1 MiB at the start of a tick, retaining three backups.
 
+## Nudge
+
+Between scheduled events a team of agents can go quiet with work left: a pull request merged, a check finished, and nobody was told. `slimemold nudge` covers that. Run it after each tick, with the same `--as-clock` and `--apply` flags. It reads `[nudge]` from the sync config:
+
+```toml
+[nudge]
+members = ["example", "other"]
+idle_minutes = 15
+max_backoff_minutes = 240
+```
+
+When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. Without a `[nudge]` table it does nothing.
+
 ## Development
 
 ```

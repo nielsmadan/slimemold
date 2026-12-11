@@ -1,0 +1,219 @@
+import json
+import os
+import stat
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from slimemold.cli import main
+from slimemold.nudge import (
+    Member,
+    NudgeSettings,
+    State,
+    decide,
+    members_from,
+    parse_nudge,
+    restart_near,
+)
+from slimemold.schedule import Cron, Job
+
+SETTINGS = NudgeSettings(("enki", "brigid", "lu-ban"), idle_minutes=15, max_backoff_minutes=60)
+NOW = 1_000_000.0
+MINUTE = 60
+
+
+def idle(name: str, minutes_ago: float) -> Member:
+    return Member(name, working=False, active_at=NOW - minutes_ago * MINUTE)
+
+
+def team(minutes_ago: float) -> list[Member]:
+    return [idle(n, minutes_ago) for n in SETTINGS.members]
+
+
+def test_nudges_the_first_member_once_everyone_has_been_idle_long_enough() -> None:
+    decision = decide(SETTINGS, State(), team(20), NOW, restarting=False)
+    assert (decision.status, decision.target) == ("sent", "enki")
+    assert decision.state == State(
+        last_nudge=NOW, nudged="enki", backoff_minutes=30, turn=1, quiet_since=NOW
+    )
+
+
+def test_waits_while_the_team_has_been_idle_for_less_than_the_threshold() -> None:
+    decision = decide(SETTINGS, State(), team(5), NOW, restarting=False)
+    assert (decision.status, decision.target) == ("waiting", None)
+
+
+def test_holds_off_while_any_member_is_working() -> None:
+    members = [*team(30)[:2], Member("lu-ban", working=True, active_at=NOW)]
+    decision = decide(SETTINGS, State(backoff_minutes=60), members, NOW, restarting=False)
+    assert decision.status == "busy"
+    assert decision.state.backoff_minutes is None
+
+
+def test_the_nudged_member_answering_keeps_the_backoff() -> None:
+    state = State(last_nudge=NOW - 2 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
+    members = [Member("enki", working=True, active_at=NOW), idle("brigid", 40), idle("lu-ban", 40)]
+    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    assert decision.status == "busy"
+    assert decision.state.backoff_minutes == 30
+
+
+def test_rotates_and_doubles_the_wait_up_to_the_ceiling_when_nothing_happens() -> None:
+    state = State(last_nudge=NOW - 31 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
+    members = [idle("enki", 29), idle("brigid", 120), idle("lu-ban", 120)]
+    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    assert (decision.status, decision.target) == ("sent", "brigid")
+    assert decision.state.backoff_minutes == 60
+    later = decide(
+        SETTINGS, replace_nudge(decision.state, NOW - 61 * MINUTE), team(70), NOW, restarting=False
+    )
+    assert (later.target, later.state.backoff_minutes) == ("lu-ban", 60)
+
+
+def replace_nudge(state: State, when: float) -> State:
+    return State(when, state.nudged, state.backoff_minutes, state.turn)
+
+
+def test_waits_out_the_backoff_after_a_nudge_that_led_nowhere() -> None:
+    state = State(last_nudge=NOW - 20 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
+    members = [idle("enki", 18), idle("brigid", 120), idle("lu-ban", 120)]
+    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    assert decision.status == "waiting"
+
+
+def test_work_by_another_member_resets_the_backoff() -> None:
+    state = State(last_nudge=NOW - 40 * MINUTE, nudged="enki", backoff_minutes=60, turn=1)
+    members = [idle("enki", 39), idle("brigid", 20), idle("lu-ban", 120)]
+    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    assert (decision.status, decision.target) == ("sent", "brigid")
+    assert decision.state.backoff_minutes == 30
+
+
+def test_never_nudges_near_a_restart() -> None:
+    decision = decide(SETTINGS, State(), team(120), NOW, restarting=True)
+    assert decision.status == "restart-window"
+
+
+def test_counts_idle_time_from_its_own_first_sighting_without_session_times() -> None:
+    members = [Member(n, working=False, active_at=None) for n in SETTINGS.members]
+    first = decide(SETTINGS, State(), members, NOW, restarting=False)
+    assert (first.status, first.state.quiet_since) == ("waiting", NOW)
+    later = decide(SETTINGS, first.state, members, NOW + 16 * MINUTE, restarting=False)
+    assert later.status == "sent"
+
+
+def test_reads_phase_and_last_activity_per_member() -> None:
+    sessions: list[dict[str, object]] = [
+        {"agent": "enki", "phase": "idle", "observed_at": "1970-01-12T13:46:40Z"},
+        {"agent": "brigid", "phase": "working", "observed_at": "1970-01-12T13:40:00Z"},
+        {"agent": None, "phase": "working"},
+    ]
+    members = members_from(sessions, ("enki", "brigid", "lu-ban"))
+    assert members == [
+        Member("enki", False, NOW),
+        Member("brigid", True, NOW - 400),
+        Member("lu-ban", False, None),
+    ]
+
+
+def test_finds_a_restart_slot_in_its_window_or_recovery_time() -> None:
+    utc = lambda t: datetime.fromtimestamp(t, UTC)  # noqa: E731
+    job = Job("enki", "restart", Cron.parse("0 4 * * *"))
+    four = datetime(2026, 12, 11, 4, 0, tzinfo=UTC).timestamp()
+    assert restart_near([job], ("enki",), four + 20 * MINUTE, utc)
+    assert not restart_near([job], ("enki",), four + 40 * MINUTE, utc)
+    assert not restart_near([job], ("brigid",), four, utc)
+
+
+@pytest.mark.parametrize(
+    ("table", "error"),
+    [
+        ([], "expected a table"),
+        ({"members": ["enki"], "extra": 1}, "expected a table"),
+        ({"members": []}, "distinct agent names"),
+        ({"members": ["enki", "enki"]}, "distinct agent names"),
+        ({"members": ["enki"], "idle_minutes": 0}, "positive integer"),
+        ({"members": ["enki"], "idle_minutes": 30, "max_backoff_minutes": 10}, "at least"),
+    ],
+)
+def test_rejects_invalid_nudge_settings(table: object, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        parse_nudge(table)
+
+
+def test_reads_nudge_settings_with_defaults() -> None:
+    assert parse_nudge({"members": ["enki", "lu-ban"]}) == NudgeSettings(("enki", "lu-ban"))
+
+
+def executable(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.fixture
+def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sessions = [
+        {"agent": n, "phase": "idle", "observed_at": "2000-01-01T00:00:00Z"}
+        for n in ("enki", "brigid")
+    ]
+    executable(
+        bin_dir / "bellhop",
+        "#!/bin/sh\necho '"
+        + json.dumps({"schema_version": 1, "status": "ok", "warnings": [], "sessions": sessions})
+        + "'\n",
+    )
+    executable(
+        bin_dir / "callboard",
+        f'#!/bin/sh\necho "$@" >> {tmp_path}/sent\n'
+        'echo \'{"schema_version": 1, "status": "ok", "message": {"id": "cb_1"}}\'\n',
+    )
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
+        'default_cwd = "c"\n[homes]\n[nudge]\nmembers = ["enki", "brigid"]\n'
+    )
+    return config
+
+
+def test_nudge_sends_one_dm_and_remembers_it(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    args = ["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["target"] == "enki"
+    assert (tmp_path / "sent").read_text().startswith("dm enki Nudge from the clock")
+    assert json.loads((state / "nudge.json").read_text())["nudged"] == "enki"
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "waiting"
+    assert len((tmp_path / "sent").read_text().splitlines()) == 1
+
+
+def test_nudge_preview_sends_nothing(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["nudge", "--config", str(board), "--state-dir", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "nudge",
+        "status": "sent",
+        "target": "enki",
+        "apply": False,
+    }
+    assert not (tmp_path / "sent").exists()
+
+
+def test_nudge_is_off_without_a_nudge_table(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
+        'default_cwd = "c"\n[homes]\n'
+    )
+    assert main(["nudge", "--config", str(config), "--state-dir", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "disabled"

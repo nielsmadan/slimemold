@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.layout import HOME_KEYS, Agent, load_agents, required_string, valid_name
+from slimemold.nudge import NudgeSettings, parse_nudge
 
 BEGIN = "# BEGIN slimemold managed agents"
 END = "# END slimemold managed agents"
@@ -22,12 +23,13 @@ class Settings:
     homes: dict[str, Path]
     schedule_file: Path | None = None
     clock_recipients: frozenset[str] = frozenset()
+    nudge: NudgeSettings | None = None
 
 
 def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     fields = ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
-    if unknown := data.keys() - {*fields, "homes", "schedule_file", "clock_recipients"}:
+    if unknown := data.keys() - {*fields, "homes", "schedule_file", "clock_recipients", "nudge"}:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
     homes = data.get("homes")
     if not isinstance(homes, dict) or homes.keys() - HOME_KEYS.keys():
@@ -51,6 +53,7 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
         homes=resolved_homes,
         schedule_file=schedule,
         clock_recipients=frozenset(recipients),
+        nudge=parse_nudge(data["nudge"]) if "nudge" in data else None,
         **paths,
     )
 
