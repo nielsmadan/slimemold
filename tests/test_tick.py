@@ -197,6 +197,40 @@ def test_removing_restart_row_does_not_bypass_pending_restart(case: TickCase) ->
     assert json.loads(case.output[-2])["session_id"] == NEW
 
 
+@pytest.mark.parametrize(
+    "view",
+    [Snapshot(None, frozenset({OLD})), Snapshot(None, frozenset(), codex=True)],
+    ids=["old-session-still-listed", "codex-generation-unavailable"],
+)
+def test_keepalive_waits_for_evidence_from_an_unfinished_restart(
+    case: TickCase, view: Snapshot
+) -> None:
+    restart = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.save(restart, Intent("restart", OLD))
+    case.schedule("launch")
+    case.backend.view = view
+    assert case.tick() == 0
+    event = json.loads(case.output[-2])
+    assert (event["status"], event["reason"]) == (
+        "deferred",
+        "previous restart teardown not confirmed",
+    )
+    assert case.backend.launches == []
+
+
+def test_pending_restarts_selects_only_unfinished_restarts_for_the_agent(case: TickCase) -> None:
+    wanted = Intent("restart", "unfinished-session")
+    case.journal.save(case.slot, wanted)
+    completed = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.finish(completed, NEW)
+    case.journal.save(completed, Intent("restart", "completed-session"))
+    launch = Slot(Job("test", "launch", case.slot.job.cron), case.slot.minute - 30)
+    case.journal.save(launch, Intent("launch", "launch-session"))
+    other = Slot(Job("test__other", "restart", case.slot.job.cron), case.slot.minute)
+    case.journal.save(other, Intent("restart", "other-session"))
+    assert list(case.journal.pending_restarts("test")) == [wanted]
+
+
 def test_failed_restart_of_an_absent_agent_allows_next_keepalive(case: TickCase) -> None:
     keepalive = json.dumps({"agent": "test", "action": "launch", "cron": "*/30 * * * *"})
     case.path.write_text(case.path.read_text() + keepalive)
