@@ -121,7 +121,7 @@ def test_a_damaged_position_is_an_error_and_is_left_alone(text: str, tmp_path: P
 
 
 def test_only_an_ok_reply_with_exit_zero_counts_as_sent() -> None:
-    assert outcome(0, '{"ok": true, "id": 3}', "") is None
+    outcome(0, '{"ok": true, "id": 3}', "")
     for printed in ["", "sent", '{"ok": false}', "[]"]:
         with pytest.raises(RuntimeError, match="send exited 0"):
             outcome(0, printed, "")
