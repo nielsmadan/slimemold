@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from slimemold import __version__, queries, service_policy
+from slimemold import __version__, queries, service_policy, trace_links, triggers
 from slimemold._build import ARCHIVED, Build, commit_of
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
@@ -110,8 +110,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--launchd-label", default=LABEL, help="LaunchAgent that should be loaded"
     )
     log = commands.add_parser("log", help="page through observed clock history, newest first")
-    log.add_argument("--json", action="store_true", help="print one JSON document (always on)")
-    log.add_argument("--state-dir", type=Path, help="clock state directory to read")
+    status = commands.add_parser(
+        "status", help="show recent triggers and the latest trigger per agent"
+    )
+    trace = commands.add_parser("trace", help="follow a trigger through its recorded actions")
+    trace.add_argument("id", help="trigger ID from status or log")
+    for query in (status, trace, log):
+        query.add_argument(
+            "--json", action="store_true", help="print one JSON document (always on)"
+        )
+        query.add_argument("--state-dir", type=Path, help="clock state directory to read")
+    status.add_argument(
+        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="recent triggers (1-200)"
+    )
     log.add_argument(
         "--limit", type=int, default=queries.DEFAULT_LIMIT, help="entries per page (1-200)"
     )
@@ -177,7 +188,15 @@ def run_query(args: argparse.Namespace) -> int:
     path = (args.state_dir or state_home / "slimemold/clock") / NAME
     try:
         with queries.history(path) as db:
-            report = queries.log_page(db, args.limit, args.since, args.before)
+            if args.command == "status":
+                report = triggers.status(db, args.limit)
+            elif args.command == "trace":
+                report, observed = triggers.trace(db, args.id)
+            else:
+                report = queries.log_page(db, args.limit, args.since, args.before)
+        if args.command == "trace":
+            data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+            report = trace_links.join(state_home, data_home, observed, report)
     except STORE_ERRORS as exc:
         code = exc.code if isinstance(exc, queries.QueryError) else "store_unreadable"
         print(
@@ -429,6 +448,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     queries: dict[str, Callable[[], int]] = {
         "health": partial(run_health, args),
         "log": partial(run_query, args),
+        "status": partial(run_query, args),
+        "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
     }

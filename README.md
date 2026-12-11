@@ -119,9 +119,17 @@ One table, `events`, is only ever appended to:
 
 ### Querying the log
 
-`slimemold log --json` returns the 50 newest observations. Each entry has an event ID, observation time in Unix seconds, run ID, optional trigger and target, action, raw outcome, outcome class and optional detail. A start records only that the run began. A finish carries its recorded exit code. A paused event carries the original decision. Classes are `ok`, `pending`, `error` and `skipped`. Unrecognized outcomes keep their spelling and default to `pending`.
+`slimemold log --json` returns the 50 newest observations. Each entry has an event ID, observation time in Unix seconds, run ID, optional trigger and target, action, raw outcome, outcome class and optional detail. A start records only that the run began. A finish carries its recorded exit code and, when available, its duration in milliseconds. A paused event carries the original decision. Classes are `ok`, `pending`, `error` and `skipped`. Unrecognized outcomes keep their spelling and default to `pending`.
 
 Use `--since <unix-second>` for an inclusive lower bound and `--limit 1..200` for the page size. Pass the returned `next_before` ID to `--before` with the same lower bound to continue. Records are ordered by observation time, then insertion sequence, both descending. The last page returns a null cursor. Malformed rows produce warnings while paging continues. The command opens history read-only, supports `--state-dir`, and returns a versioned JSON error with exit 2 if the store or cursor cannot be read.
+
+### Status and trigger traces
+
+`slimemold status --json` lists the 50 most recently active triggers, their first observation times and action IDs. Use `--limit 1..200` to change the number of triggers. The agent list covers targets observed in history and includes the latest action time and most recent known trigger for each. Live session and activity fields are null with a warning while Bellhop lacks a side-effect-free inventory command.
+
+`slimemold trace <trigger-id> --json` shows that trigger's observations oldest first across all runs. The IDs match the log. Scheduled slots report kind `schedule` and source `clock`. An unrecognized trigger type has null kind and source. An unknown ID returns `trigger_not_found` with exit 2. If its only rows are damaged, the code is `trigger_unreadable`.
+
+Trace looks up exact message IDs and request keys in the current and previous Bellhop and Callboard JSONL traces. It uses Bellhop's state under `XDG_STATE_HOME` and Callboard's data under `XDG_DATA_HOME`, with their usual home-directory defaults. The `--state-dir` option selects Slime Mold history only. The session list retains IDs confirmed by the clock or a matched ring even when the launch prompt ID is unavailable. The warning identifies incomplete evidence. A missing file, or evidence that has fallen outside the retained traces, can leave a link list null with a warning. A successful result with no recorded references has an empty list. A launch request can carry a cause even when no keyed Bellhop message appears in its retained trace.
 
 ## Health
 
