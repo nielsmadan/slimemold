@@ -3,10 +3,10 @@ mod common;
 use common::{DAY, DEPLOYED, fixture};
 use watchdog::contract::Pause;
 use watchdog::verdict::{
-    Action, Alert, AlertEvent, Deploy, HealthResult, Outcome, Pin, Progress, RECORD_LIMIT,
-    SelfCheckResult, Span, Stage, State, Verdict, Window, after_rollback, decide, observe_pause,
-    observe_version, progress, read_health, read_selfcheck, record_health, record_selfcheck,
-    recover, settle, unreadable_version,
+    Action, Alert, AlertEvent, Deploy, HealthResult, NEEDS_APPROVAL, Outcome, Pin, Progress,
+    RECORD_LIMIT, SelfCheckResult, Span, Stage, State, Verdict, WHILE_PAUSED, Window,
+    after_rollback, decide, observe_pause, observe_version, progress, read_health, read_selfcheck,
+    record_health, record_selfcheck, recover, settle, unreadable_version,
 };
 
 const HOUR: i64 = 3_600;
@@ -468,7 +468,7 @@ fn a_rollback_is_withheld_while_paused() {
     );
     let verdict = decide(&state, &WINDOW, DEPLOYED + HOUR);
     assert!(
-        matches!(&verdict, Verdict::Withheld { to, .. } if to == "0.1.0"),
+        matches!(&verdict, Verdict::Withheld { to, why, .. } if to == "0.1.0" && *why == WHILE_PAUSED),
         "{verdict:?}"
     );
     let (_, actions) = settle(&state, &verdict, DEPLOYED + HOUR);
@@ -611,33 +611,40 @@ fn a_newer_release_clears_the_pin_and_is_judged_normally() {
 }
 
 #[test]
-fn another_commit_build_of_the_rejected_release_stays_pinned() {
-    let pin = Pin {
-        good: "0.2.0+aaaaaaaaaaaa".into(),
-        rejected: "0.2.0+bbbbbbbbbbbb".into(),
-        at: DEPLOYED - HOUR,
-    };
-    let state = State {
-        pin: Some(pin.clone()),
-        ..observed("0.2.0+aaaaaaaaaaaa")
-    };
+fn a_commit_build_of_the_rejected_release_stays_pinned() {
+    let state = pinned("0.1.0", &[]);
     let later = observe_version(&state, "0.2.0+cccccccccccc", DEPLOYED);
-    assert_eq!(later.pin, Some(pin));
-    assert_eq!(observe_version(&state, "0.2.0", DEPLOYED).pin, later.pin);
+    assert_eq!(later.pin, state.pin);
+    assert!(later.pin.is_some());
 }
 
 #[test]
 fn a_commit_build_of_a_newer_release_clears_the_pin() {
-    let state = State {
-        pin: Some(Pin {
-            good: "0.2.0+aaaaaaaaaaaa".into(),
-            rejected: "0.2.0+bbbbbbbbbbbb".into(),
-            at: DEPLOYED - HOUR,
-        }),
-        ..observed("0.2.0+aaaaaaaaaaaa")
-    };
-    let newer = observe_version(&state, "0.2.1+cccccccccccc", DEPLOYED);
+    let newer = observe_version(&pinned("0.1.0", &[]), "0.2.1+cccccccccccc", DEPLOYED);
     assert_eq!(newer.pin, None);
+}
+
+#[test]
+fn a_failed_commit_build_is_withheld_whether_or_not_the_clock_is_paused() {
+    let failed = record_selfcheck(
+        &observed("0.2.0+bbbbbbbbbbbb"),
+        SelfCheckResult::Failed {
+            reason: "store_opens: no store".into(),
+        },
+    );
+    for state in [failed.clone(), paused(&failed, DEPLOYED, None)] {
+        let verdict = decide(&state, &WINDOW, DEPLOYED + 60);
+        assert_eq!(
+            verdict,
+            Verdict::Withheld {
+                to: "0.1.0".into(),
+                reason: "self-check failed: store_opens: no store".into(),
+                why: NEEDS_APPROVAL
+            }
+        );
+        let (_, actions) = settle(&state, &verdict, DEPLOYED + 60);
+        assert_eq!(events(&actions), vec![AlertEvent::RollbackWithheld]);
+    }
 }
 
 #[test]

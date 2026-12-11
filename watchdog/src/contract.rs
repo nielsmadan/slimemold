@@ -181,17 +181,6 @@ impl Build {
     }
 }
 
-#[must_use]
-pub fn install_name(version: &str) -> String {
-    match Build::parse(version) {
-        Some(Build {
-            commit: Some(commit),
-            ..
-        }) => format!("main-{commit}"),
-        _ => version.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,12 +260,6 @@ mod tests {
         ] {
             assert_eq!(Build::parse(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn a_commit_build_is_installed_under_its_commit() {
-        assert_eq!(install_name("0.2.0+af23184a7120"), "main-af23184a7120");
-        assert_eq!(install_name("0.2.0"), "0.2.0");
     }
 
     #[test]

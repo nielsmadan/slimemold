@@ -7,6 +7,8 @@ use crate::contract::{
 };
 
 pub const RECORD_LIMIT: usize = 100;
+pub const WHILE_PAUSED: &str = "while paused";
+pub const NEEDS_APPROVAL: &str = "because a build from a commit is only rolled back by hand";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -115,10 +117,21 @@ pub struct Window {
 pub enum Verdict {
     HealthySoFar,
     Passed,
-    RollBack { to: String, reason: String },
-    Withheld { to: String, reason: String },
-    PinnedFailure { reason: String },
-    CantJudge { reason: String },
+    RollBack {
+        to: String,
+        reason: String,
+    },
+    Withheld {
+        to: String,
+        reason: String,
+        why: &'static str,
+    },
+    PinnedFailure {
+        reason: String,
+    },
+    CantJudge {
+        reason: String,
+    },
     Pinned,
     AfterRollback,
 }
@@ -419,9 +432,15 @@ pub fn decide(state: &State, window: &Window, now: i64) -> Verdict {
             Some(good) if *good == deploy.version => Verdict::CantJudge {
                 reason: format!("{reason}; {good} is already the last good version"),
             },
+            Some(good) if from_commit(good) || from_commit(&deploy.version) => Verdict::Withheld {
+                to: good.clone(),
+                reason,
+                why: NEEDS_APPROVAL,
+            },
             Some(good) if is_paused(state) => Verdict::Withheld {
                 to: good.clone(),
                 reason,
+                why: WHILE_PAUSED,
             },
             Some(good) => Verdict::RollBack {
                 to: good.clone(),
@@ -491,13 +510,13 @@ pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>
                 ],
             )
         }
-        (Verdict::Withheld { to, reason }, _) => raise(
+        (Verdict::Withheld { to, reason, why }, _) => raise(
             state,
             Alert {
                 event: AlertEvent::RollbackWithheld,
                 version: version.clone(),
                 target: Some(to.clone()),
-                message: named(&format!("{reason}; rollback to {to} withheld while paused")),
+                message: named(&format!("{reason}; rollback to {to} withheld {why}")),
             },
             now,
         ),
@@ -637,9 +656,10 @@ pub fn progress(state: &State, window: &Window, now: i64) -> Progress {
         (_, Verdict::RollBack { to, reason }) => {
             (Stage::RollbackDue, Some(format!("to {to}: {reason}")))
         }
-        (_, Verdict::Withheld { to, reason }) => {
-            (Stage::RollbackWithheld, Some(format!("to {to}: {reason}")))
-        }
+        (_, Verdict::Withheld { to, reason, why }) => (
+            Stage::RollbackWithheld,
+            Some(format!("to {to}, {why}: {reason}")),
+        ),
         (_, Verdict::PinnedFailure { reason }) => (Stage::PinnedFailure, Some(reason)),
         (_, Verdict::CantJudge { reason }) => (Stage::CantJudge, Some(reason)),
         (_, Verdict::Pinned | Verdict::AfterRollback) => (Stage::Pinned, None),
@@ -658,8 +678,8 @@ pub fn summary(verdict: &Verdict) -> String {
         Verdict::HealthySoFar => "healthy so far".into(),
         Verdict::Passed => "passed".into(),
         Verdict::RollBack { to, reason } => format!("roll back to {to}: {reason}"),
-        Verdict::Withheld { to, reason } => {
-            format!("rollback to {to} withheld while paused: {reason}")
+        Verdict::Withheld { to, reason, why } => {
+            format!("rollback to {to} withheld {why}: {reason}")
         }
         Verdict::PinnedFailure { reason } => format!("failing while pinned: {reason}"),
         Verdict::CantJudge { reason } => format!("can't judge: {reason}"),
@@ -729,6 +749,10 @@ fn with_deploy(state: &State, change: impl FnOnce(&Deploy) -> Deploy) -> State {
         deploy: state.deploy.as_ref().map(change),
         ..state.clone()
     }
+}
+
+fn from_commit(version: &str) -> bool {
+    Build::parse(version).is_some_and(|build| build.commit.is_some())
 }
 
 fn holds(pin: &Pin, version: &str) -> bool {
