@@ -112,6 +112,23 @@ class Journal:
         path = self.file("pending", slot)
         return Intent.load(path) if path.exists() else None
 
+    def pending_restarts(self, agent: str) -> Iterator[Intent]:
+        directory = self.root / "pending"
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            return
+        for path in paths:
+            name, _, stamp = path.name.rpartition("__")
+            if (
+                name == agent
+                and STAMP.fullmatch(stamp)
+                and not (self.root / "fired" / path.name).is_file()
+            ):
+                intent = Intent.load(path)
+                if intent.action == "restart" and intent.old is not None:
+                    yield intent
+
     def save(self, slot: Slot, intent: Intent) -> None:
         replace_file(self.file("pending", slot), intent.encode(), durable=True)
 
