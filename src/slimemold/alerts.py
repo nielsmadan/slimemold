@@ -1,12 +1,16 @@
+import contextlib
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import tomllib
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 from slimemold.health import reported_error
 from slimemold.layout import valid_name
@@ -16,6 +20,7 @@ SENDER = "stagedoor"
 LABEL = "slimemold"
 BATCH = 3
 SEND_TIMEOUT = 10
+CLEANUP_TIMEOUT = 2
 TEXT_LIMIT = 300
 
 
@@ -76,16 +81,20 @@ def alerts(page: Page, after: int) -> list[Alert]:
         for r in records
         if (error := reported_error(r.entry.body)) is not None
     }
+    starts = {r.entry.run_id for r in records if r.entry.kind == "run-start"}
     failures = [
         Alert(
             f"slimemold-run-{r.entry.run_id}",
-            failed_run(jobs[r.entry.run_id], r.entry.at, exit, errors.get(r.entry.run_id)),
+            failed_run(jobs[r.entry.run_id], r.entry.at, exit, errors.get(r.entry.run_id))
+            if r.entry.run_id in jobs
+            else f"a clock run failed with exit {exit} and its start row is unreadable or missing"
+            f" ({r.entry.run_id})",
             r.seq,
         )
         for r in records
         if r.entry.kind == "run-finish"
         and r.seq > after
-        and r.entry.run_id in jobs
+        and (r.entry.run_id in jobs or r.entry.run_id not in starts)
         and isinstance(exit := r.entry.body.get("exit"), int)
         and exit != 0
     ]
@@ -101,24 +110,53 @@ def alerts(page: Page, after: int) -> list[Alert]:
     return sorted([*failures, *unreadable], key=lambda alert: alert.through)
 
 
+class Undeliverable(Exception):
+    pass
+
+
+def lock(path: Path) -> AbstractContextManager[IO[str]]:
+    stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        stream.close()
+        raise
+    return stream
+
+
+def outcome(code: int, printed: str, problem: str) -> None:
+    try:
+        reply = json.loads(printed)
+    except ValueError:
+        reply = None
+    error = reply.get("error") if isinstance(reply, dict) else None
+    if code == 0 and isinstance(reply, dict) and reply.get("ok") is True:
+        return
+    if isinstance(error, dict) and error.get("permanent") is True:
+        raise Undeliverable(f"{error.get('code')}: {str(error.get('message'))[:TEXT_LIMIT]}")
+    detail = error.get("code") if isinstance(error, dict) else problem.strip()[:TEXT_LIMIT]
+    raise RuntimeError(f"{SENDER} send exited {code}: {detail}")
+
+
 def send(room: str, alert: Alert, env: Mapping[str, str]) -> None:
-    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key]
+    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
     with subprocess.Popen(
         argv,
         env=env,
         stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     ) as child:
         try:
-            _, problem = child.communicate(alert.text, timeout=SEND_TIMEOUT)
+            printed, problem = child.communicate(alert.text, timeout=SEND_TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(child.pid, signal.SIGKILL)
-            child.communicate()
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    stream.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(CLEANUP_TIMEOUT)
             raise RuntimeError(f"{SENDER} send timed out after {SEND_TIMEOUT} seconds") from None
-    if child.returncode != 0:
-        raise RuntimeError(
-            f"{SENDER} send exited {child.returncode}: {problem.strip()[:TEXT_LIMIT]}"
-        )
+    outcome(child.returncode, printed, problem)

@@ -1,7 +1,9 @@
+import fcntl
 import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
 from pathlib import Path
@@ -341,7 +343,10 @@ class Alerting:
         self.sent = tmp_path / "alerts-sent"
         self.script = tmp_path / "stagedoor"
         self.store = clock_home / NAME
-        self.record = f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {self.sent}'
+        self.record = (
+            f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {self.sent}\n'
+            """echo '{"ok": true, "id": 1}'"""
+        )
         without_nudges(clock_home)
         self.sender(self.record)
         monkeypatch.setattr("slimemold.alerts.SENDER", str(self.script))
@@ -365,7 +370,7 @@ class Alerting:
         return self.sent.read_text().splitlines() if self.sent.exists() else []
 
     def keys(self) -> list[str]:
-        return [line.rsplit(" ", 1)[1] for line in self.messages()[::3]]
+        return [line.split()[-2] for line in self.messages()[::3]]
 
 
 @pytest.fixture
@@ -401,7 +406,7 @@ def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
     failed = alerting.failed_tick()
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
     arguments, text, home = alerting.messages()
-    assert arguments == f"send sample-room --from slimemold --key slimemold-run-{failed}"
+    assert arguments == f"send sample-room --from slimemold --key slimemold-run-{failed} --json"
     assert text.startswith("clock-tick failed with exit 1 at ") and text.endswith(
         " UTC: line 1: Expecting value: line 1 column 1 (char 0)"
     )
@@ -433,7 +438,8 @@ def test_a_send_whose_acknowledgement_is_lost_is_retried_under_the_same_key(
 ) -> None:
     assert main(NUDGE) == 0
     failed = [alerting.failed_tick() for _ in range(5)]
-    alerting.sender(f"{alerting.record}\nexit 3")
+    refusal = """echo '{"ok": false, "error": {"code": "busy", "permanent": false}}'"""
+    alerting.sender(f"{alerting.record.splitlines()[0]}\n{refusal}\nexit 3")
     assert main(NUDGE) == 0
     alerting.sender(alerting.record)
     assert (main(NUDGE), main(NUDGE), main(NUDGE)) == (0, 0, 0)
@@ -475,11 +481,81 @@ def test_a_failed_run_with_a_damaged_start_is_alerted_as_an_unreadable_row(
             "SELECT max(seq) FROM events WHERE kind = 'run-start'"
         ).fetchone()
         connection.execute("UPDATE events SET body = '{}' WHERE seq = ?", (start,))
+    damaged = read(alerting.store).records[-1].entry.run_id
     assert (main(TICK), main(NUDGE)) == (0, 0)
-    assert alerting.keys() == [f"slimemold-history-row-{start}"]
+    assert alerting.keys() == [f"slimemold-history-row-{start}", f"slimemold-run-{damaged}"]
     assert "unreadable (invalid run-start body)" in alerting.messages()[1]
     assert main(NUDGE) == 0
-    assert len(alerting.keys()) == 1
+    assert len(alerting.keys()) == 2
+
+
+def test_an_alert_stagedoor_refuses_for_good_is_reported_and_later_ones_go_out(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    refused = alerting.failed_tick()
+    refusal = {"code": "unknown_room", "message": "no such room", "permanent": True}
+    alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    dropped = json.loads(capsys.readouterr().err)
+    assert {k: dropped[k] for k in ("event", "status", "key", "error")} == {
+        "event": "alert",
+        "status": "undeliverable",
+        "key": f"slimemold-run-{refused}",
+        "error": "unknown_room: no such room",
+    }
+    alerting.sender(alerting.record)
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{later}"]
+
+
+def test_a_failed_finish_whose_start_became_unreadable_earlier_is_alerted_once(
+    alerting: Alerting,
+) -> None:
+    insert = "INSERT INTO events (at, run_id, trigger_id, kind, body) VALUES (?, ?, NULL, ?, ?)"
+    assert main(NUDGE) == 0
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        connection.execute(insert, (int(time.time()), "run_open", "run-start", "{}"))
+    assert main(NUDGE) == 0
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        connection.execute(insert, (int(time.time()), "run_open", "run-finish", '{"exit": 1}'))
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    assert alerting.keys()[-1:] == ["slimemold-run-run_open"]
+    assert alerting.keys().count("slimemold-run-run_open") == 1
+    assert "start row is unreadable or missing" in alerting.messages()[-2]
+
+
+def test_alerting_that_is_already_under_way_is_left_to_the_next_nudge(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_text()
+    failed = alerting.failed_tick()
+    capsys.readouterr()
+    with (alerting.position.parent / "alerts.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert main(NUDGE) == 0
+    assert (capsys.readouterr().err, alerting.messages()) == ("", [])
+    assert alerting.position.read_text() == before
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_a_timed_out_sender_is_given_up_on_even_if_a_helper_keeps_its_output_open(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    helper = "import os, time; os.setsid(); time.sleep(20)"
+    alerting.sender(f'{sys.executable} -c "{helper}" &\nsleep 30')
+    monkeypatch.setattr("slimemold.alerts.SEND_TIMEOUT", 0.5)
+    capsys.readouterr()
+    began = time.monotonic()
+    assert main(NUDGE) == 0
+    assert time.monotonic() - began < 10
+    assert "timed out" in json.loads(capsys.readouterr().err)["error"]
 
 
 def test_a_hung_sender_is_stopped_with_everything_it_started(

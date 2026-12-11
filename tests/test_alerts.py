@@ -2,7 +2,15 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.alerts import Alert, alerts, load_position, load_room, save_position
+from slimemold.alerts import (
+    Alert,
+    Undeliverable,
+    alerts,
+    load_position,
+    load_room,
+    outcome,
+    save_position,
+)
 from slimemold.store import Entry, Page, Problem, Record
 
 
@@ -57,6 +65,18 @@ def test_an_unreadable_row_after_the_position_is_an_alert_in_row_order() -> None
     ]
 
 
+def test_a_failed_finish_without_a_readable_start_is_an_alert() -> None:
+    orphan = Record(9, Entry(1_800_000_060, "run_open", None, "run-finish", {"exit": 1}))
+    manual = run("run_manual", 5, 1, service=False)
+    assert alerts(Page([*manual, orphan], [Problem(2, "invalid run-start body")], 9), 3) == [
+        Alert(
+            "slimemold-run-run_open",
+            "a clock run failed with exit 1 and its start row is unreadable or missing (run_open)",
+            9,
+        )
+    ]
+
+
 def test_no_alerts_file_means_alerting_is_off(tmp_path: Path) -> None:
     assert load_room(tmp_path / "alerts.toml") is None
 
@@ -98,3 +118,23 @@ def test_a_damaged_position_is_an_error_and_is_left_alone(text: str, tmp_path: P
     with pytest.raises(ValueError, match="unreadable alert position"):
         load_position(path)
     assert path.read_text() == text
+
+
+def test_only_an_ok_reply_with_exit_zero_counts_as_sent() -> None:
+    assert outcome(0, '{"ok": true, "id": 3}', "") is None
+    for printed in ["", "sent", '{"ok": false}', "[]"]:
+        with pytest.raises(RuntimeError, match="send exited 0"):
+            outcome(0, printed, "")
+
+
+def test_a_permanent_refusal_is_undeliverable_and_any_other_failure_is_retried() -> None:
+    permanent = (
+        '{"ok": false, "error": {"code": "unknown_room", "message": "m", "permanent": true}}'
+    )
+    transient = '{"ok": false, "error": {"code": "busy", "message": "m", "permanent": false}}'
+    with pytest.raises(Undeliverable, match="unknown_room: m"):
+        outcome(3, permanent, "")
+    with pytest.raises(RuntimeError, match="send exited 3: busy"):
+        outcome(3, transient, "")
+    with pytest.raises(RuntimeError, match="send exited 1: no socket"):
+        outcome(1, "", "no socket\n")
