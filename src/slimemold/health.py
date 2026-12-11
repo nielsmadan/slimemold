@@ -1,0 +1,204 @@
+import re
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
+
+from slimemold.store import Entry, Record
+
+SCHEMA = 1
+DAY = 24 * 60 * 60
+INTERVAL = 300
+MAX_RUN = 30 * 60
+JOBS = ("clock-tick", "clock-nudge")
+LABEL = "com.nielsmadan.slimemold-tick"
+LAST_EXIT = re.compile(r"^\s*last exit code = (-?\d+)\s*$", re.MULTILINE)
+STATE = re.compile(r"^\s*state = (.+?)\s*$", re.MULTILINE)
+IDLE = "not running"
+
+
+@dataclass
+class Run:
+    started_at: int
+    finished_at: int | None = None
+    exit: int | None = None
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def message(self) -> str:
+        return self.errors[0] if self.errors else f"exit {self.exit}"
+
+
+def reported_error(body: object) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    if isinstance(body.get("error"), str):
+        return str(body["error"])
+    if body.get("status") == "error" and isinstance(body.get("reason"), str):
+        return str(body["reason"])
+    return None
+
+
+def service_runs(records: Sequence[Record], job: str) -> list[Run]:
+    runs: dict[str, Run] = {}
+    for entry in (r.entry for r in records):
+        if entry.kind == "run-start":
+            if entry.body.get("job") == job and entry.body.get("service") is True:
+                runs[entry.run_id] = Run(entry.at)
+        elif (run := runs.get(entry.run_id)) is not None:
+            absorb(run, entry)
+    return sorted(runs.values(), key=lambda run: run.started_at)
+
+
+def absorb(run: Run, entry: Entry) -> None:
+    error = reported_error(entry.body)
+    if error is not None:
+        run.errors.append(error)
+    code = entry.body.get("exit")
+    if entry.kind == "run-finish" and isinstance(code, int):
+        run.finished_at = entry.at
+        run.exit = code
+
+
+def unobserved(starts: Sequence[int], now: int) -> list[int]:
+    edge = now - DAY
+    earlier = [edge] if any(start < edge for start in starts) else []
+    recent = [start for start in starts if start >= edge]
+    return [
+        due
+        for begin, end in pairwise([*earlier, *recent, now])
+        for due in range(begin + INTERVAL, end - INTERVAL + 1, INTERVAL)
+    ]
+
+
+def unfinished(job: str, runs: Sequence[Run], now: int) -> list[str]:
+    return [
+        f"{job}: run started at {run.started_at}: no finish observed"
+        for index, run in enumerate(runs)
+        if run.exit is None and (index < len(runs) - 1 or now - run.started_at > MAX_RUN)
+    ]
+
+
+def last_success(runs: Sequence[Run]) -> int | None:
+    return max(
+        (run.finished_at for run in runs if run.exit == 0 and run.finished_at is not None),
+        default=None,
+    )
+
+
+def verdict(runs: Sequence[Run], now: int, launchd_exit: int | None) -> str | None:
+    if not runs:
+        return "no run recorded"
+    success = last_success(runs)
+    if success is None:
+        return "no successful run recorded"
+    if now - success > 2 * INTERVAL:
+        return f"no successful run for {now - success} seconds"
+    if launchd_exit not in (None, 0):
+        return f"launchd reports exit {launchd_exit}"
+    return None
+
+
+def job_health(
+    job: str, runs: Sequence[Run], now: int, launchd_exit: int | None
+) -> dict[str, object]:
+    failed = sorted(
+        (run for run in runs if run.exit not in (None, 0) and run.finished_at is not None),
+        key=lambda run: run.finished_at or 0,
+    )
+    reason = verdict(runs, now, launchd_exit)
+    return {
+        "name": job,
+        "expected_interval_secs": INTERVAL,
+        "last_run_at": runs[-1].started_at if runs else None,
+        "last_success_at": last_success(runs),
+        "last_error": {"at": failed[-1].finished_at, "message": failed[-1].message}
+        if failed
+        else None,
+        "launchd_last_exit": launchd_exit,
+        "failed_runs": [
+            {"started_at": run.started_at, "exit": run.exit}
+            for run in failed
+            if (run.finished_at or 0) >= now - DAY
+        ],
+        "missed_slots": [],
+        "unobserved_slots": unobserved([run.started_at for run in runs], now),
+        "healthy": reason is None,
+        "reason": reason,
+    }
+
+
+@dataclass(frozen=True)
+class Launchd:
+    exit: int | None
+    state: str | None = IDLE
+    warning: str | None = None
+
+
+def launchd_state(label: str, uid: int) -> Launchd:
+    try:
+        result = subprocess.run(
+            ["/bin/launchctl", "print", f"gui/{uid}/{label}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Launchd(None, warning=f"launchd evidence unavailable: {exc}")
+    found = LAST_EXIT.search(result.stdout)
+    if result.returncode != 0 or found is None:
+        return Launchd(None, warning=f"launchd evidence unavailable: no last exit code for {label}")
+    state = STATE.search(result.stdout)
+    return Launchd(int(found.group(1)), state.group(1) if state else None)
+
+
+def correlated(launchd: Launchd, runs: dict[str, list[Run]]) -> tuple[int | None, str | None]:
+    if launchd.warning is not None or launchd.exit is None:
+        return None, launchd.warning
+    ticks = runs["clock-tick"]
+    recorded = [run for group in runs.values() for run in group]
+    settled = (
+        all(run.exit is not None for run in recorded if run.started_at >= ticks[-1].started_at)
+        if ticks
+        else False
+    )
+    if launchd.state != IDLE or not settled:
+        return None, "launchd evidence withheld: it cannot be matched to the latest clock-tick run"
+    if launchd.exit != ticks[-1].exit:
+        return None, (
+            f"launchd evidence withheld: exit {launchd.exit} does not match the latest"
+            f" clock-tick run (exit {ticks[-1].exit})"
+        )
+    return launchd.exit, None
+
+
+def document(
+    records: Sequence[Record], now: int, version: str, launchd: Launchd, noted: Sequence[str]
+) -> dict[str, object]:
+    runs = {job: service_runs(records, job) for job in JOBS}
+    evidence, withheld = correlated(launchd, runs)
+    warnings = [*noted, *([withheld] if withheld else [])]
+    jobs = []
+    for job in JOBS:
+        warnings.extend(unfinished(job, runs[job], now))
+        jobs.append(job_health(job, runs[job], now, evidence if job == "clock-tick" else None))
+    return {
+        "schema_version": SCHEMA,
+        "version": version,
+        "generated_at": now,
+        "status": "ok",
+        "warnings": warnings,
+        "jobs": jobs,
+    }
+
+
+def unreadable(now: int, version: str, message: str) -> dict[str, object]:
+    return {
+        "schema_version": SCHEMA,
+        "version": version,
+        "generated_at": now,
+        "status": "error",
+        "warnings": [],
+        "error": {"code": "store_unreadable", "message": message},
+    }

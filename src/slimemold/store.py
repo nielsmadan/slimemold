@@ -1,7 +1,7 @@
 import json
 import os
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -120,25 +120,74 @@ def append(connection: sqlite3.Connection, entry: Entry) -> None:
     )
 
 
-def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
-    page = Page([], [], after)
+SELECT = "SELECT seq, at, run_id, trigger_id, kind, body FROM events"
+
+
+def scan(path: Path, where: str, values: tuple[int | str, ...], start: int) -> Page:
+    page = Page([], [], start)
     source = f"{path.absolute().as_uri()}?mode=ro"
     with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version != SCHEMA:
             raise ValueError(f"{path}: store schema {version} is not supported")
-        rows = connection.execute(
-            "SELECT seq, at, run_id, trigger_id, kind, body FROM events"
-            " WHERE seq > ? ORDER BY seq LIMIT ?",
-            (after, limit),
-        )
-        for row in rows:
+        for row in connection.execute(f"{SELECT} WHERE {where}", values):
             page = replace(page, last=row[0])
             try:
                 page.records.append(Record(row[0], decode(row)))
             except ValueError as exc:
                 page.problems.append(Problem(row[0], str(exc)))
     return page
+
+
+def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
+    return scan(path, "seq > ? ORDER BY seq LIMIT ?", (after, limit), after)
+
+
+IN_WINDOW = "run_id IN (SELECT run_id FROM events WHERE at >= ?) ORDER BY seq"
+LATEST_START = """run_id IN (
+    SELECT run_id FROM events WHERE seq = (
+        SELECT s.seq FROM events s
+        WHERE s.kind = 'run-start'
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY s.at DESC, s.seq DESC LIMIT 1
+    )
+) ORDER BY seq"""
+LATEST_SUCCESS = """run_id IN (
+    SELECT run_id FROM events WHERE seq = (
+        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY f.at DESC, f.seq DESC LIMIT 1
+    )
+) ORDER BY seq"""
+LATEST_FAILURE = """run_id IN (
+    SELECT run_id FROM events WHERE seq = (
+        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY f.at DESC, f.seq DESC LIMIT 1
+    )
+) ORDER BY seq"""
+LATEST = (LATEST_START, LATEST_SUCCESS, LATEST_FAILURE)
+
+
+def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
+    pages = [
+        scan(path, IN_WINDOW, (since,), 0),
+        *(scan(path, where, (job,), 0) for job in jobs for where in LATEST),
+    ]
+    records = {r.seq: r for page in pages for r in page.records}
+    problems = {p.seq: p for page in pages for p in page.problems}
+    return Page(
+        [records[seq] for seq in sorted(records)],
+        [problems[seq] for seq in sorted(problems)],
+        max((page.last for page in pages), default=0),
+    )
 
 
 def new_run_id() -> str:
