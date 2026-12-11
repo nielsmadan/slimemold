@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -611,3 +612,93 @@ def test_without_an_alerts_file_nothing_is_sent_or_remembered(
     assert main(NUDGE) == 0
     assert capsys.readouterr().err == ""
     assert not alerting.position.exists() and alerting.messages() == []
+
+
+class Digesting(Alerting):
+    def enable(self) -> None:
+        self.watched = self.config.parents[1] / "state/incidents"
+        self.watched.mkdir(parents=True, exist_ok=True)
+        (self.config / "digest.toml").write_text(
+            'room = "sample-room"\nat = "08:00"\nwatch = ["~/state/incidents"]\n'
+        )
+        self.progress = self.position.with_name("digest.json")
+
+    def keys(self) -> list[str]:
+        return [line.split()[-2] for line in self.messages() if line.startswith("send ")]
+
+    def at(self, monkeypatch: pytest.MonkeyPatch, hour: int, day: int = 0) -> str:
+        moment = datetime.now().replace(hour=hour, minute=5) + timedelta(days=day)
+
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> "Fixed":
+                return cls.fromtimestamp(moment.timestamp())
+
+        monkeypatch.setattr("slimemold.cli.datetime", Fixed)
+        return f"{moment:%Y-%m-%d}"
+
+
+@pytest.fixture
+def digesting(
+    clock_home: Path, policy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Digesting:
+    return Digesting(clock_home, tmp_path, monkeypatch)
+
+
+def test_the_digest_goes_out_once_a_day_after_its_time(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (digesting.watched / "old.md").write_text("")
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    assert digesting.messages() == []
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": None,
+        "seen": {str(digesting.watched): ["old.md"]},
+    }
+    (digesting.watched / "new.md").write_text("")
+    today = digesting.at(monkeypatch, 9)
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    sent = digesting.messages()
+    assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
+    assert sent[1] == f"Slime Mold, the 24 hours to {today} 09:05"
+    assert sent[2].startswith("Clock runs: 2 clock-nudge; failed: none")
+    assert sent[-2] == "New in incidents: new.md"
+    assert len(digesting.keys()) == 1
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": today,
+        "seen": {str(digesting.watched): ["new.md", "old.md"]},
+    }
+    tomorrow = digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{today}", f"slimemold-digest-{tomorrow}"]
+
+
+def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_news(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    (digesting.watched / "new.md").write_text("")
+    today = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("digest", "error")
+    assert json.loads(digesting.progress.read_text())["sent"] is None
+    digesting.sender(digesting.record)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{today}"]
+    assert "New in incidents: new.md" in digesting.messages()
+
+
+def test_without_a_digest_file_nothing_is_sent_or_remembered(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    (digesting.config / "digest.toml").unlink()
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 1 and not digesting.progress.exists()

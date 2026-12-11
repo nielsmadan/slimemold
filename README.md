@@ -192,6 +192,22 @@ A send is stopped, with everything it started, after 10 seconds. A send that fai
 
 The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
 
+## Daily digest
+
+The clock can send one summary a day through stagedoor. It is off until `digest.toml` exists beside the sync config:
+
+```toml
+room = "digest"
+at = "08:00"
+watch = ["~/fleet/state/incidents", "~/fleet/state/proposals", "~/fleet/state/deploys"]
+```
+
+`room` is the stagedoor room, `at` the local time from which the day's digest may go out, and `watch` a list of directories, absolute or under `~/`. The command is fixed, as for alerts: `stagedoor send <room> --from slimemold --key slimemold-digest-<date>`, with the text on standard input.
+
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message covering the 24 hours before it, and says so in its first line: service runs and failed runs per job, restarts by outcome with the slots that did not fire, nudges sent per agent, the builds that ran, pause holds, unreadable history rows, and the files that appeared in each watched directory. A clock that was down at `at` sends at its first run afterwards. File lists name five files and count the rest, and the whole message is cut at 3,500 characters.
+
+A file counts as new by its name: the names already reported are kept in `digest.json` in the clock's state directory, with the date of the last digest. The first run after `digest.toml` appears takes the files that are there as known. A digest that cannot be sent is reported as a `digest` error event on stderr and tried again at the next run under the same key, with the same news; it never changes the exit status of the `nudge`. Removing `digest.toml` removes `digest.json`.
+
 ## Development
 
 ```

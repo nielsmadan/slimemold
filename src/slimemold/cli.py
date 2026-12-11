@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from slimemold import __version__, queries, service_policy, trace_links, trigger
 from slimemold._build import ARCHIVED, Build, commit_of
 from slimemold.alerts import (
     BATCH,
+    Alert,
     Retained,
     alerts,
     load_position,
@@ -25,6 +27,8 @@ from slimemold.alerts import (
 )
 from slimemold.alerts import lock as alerts_lock
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
+from slimemold.digest import Progress, added, compose, due, listing, load_progress, save_progress
+from slimemold.digest import load_settings as load_digest
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
@@ -53,6 +57,7 @@ from slimemold.store import (
     latest_seq,
     new_run_id,
     prune,
+    recent,
     record_observation,
     recording,
     window,
@@ -424,7 +429,42 @@ def run_clock(args: argparse.Namespace) -> int:
     if args.as_clock and args.command == "nudge" and not run.failure:
         prune_history(store, int(time.time()) - RETENTION)
         alert_failures(paths, store)
+        send_digest(paths, store, datetime.now())
     return 1 if run.failure else run.exit
+
+
+def send_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
+    try:
+        with alerts_lock(paths.state_dir / "digest.lock"):
+            deliver_digest(paths, store, now)
+    except BlockingIOError:
+        return
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("digest", exc)))
+
+
+def deliver_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
+    state = paths.state_dir / "digest.json"
+    settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
+    if settings is None:
+        state.unlink(missing_ok=True)
+        return
+    found = listing(settings.watch)
+    saved = load_progress(state)
+    progress = saved or Progress(None, found)
+    if not due(settings, progress, now):
+        if saved is None:
+            save_progress(state, progress)
+        return
+    today = f"{now:%Y-%m-%d}"
+    page = recent(store, int(now.timestamp()) - DAY)
+    text = compose(page, added(progress.seen, found), now)
+    try:
+        send(settings.room, Alert(f"slimemold-digest-{today}", text, 0), paths.env)
+    except Retained as exc:
+        kept = {"event": "digest", "status": exc.status, "key": f"slimemold-digest-{today}"}
+        to_stderr(render({**kept, "error": str(exc)}, time.time()))
+    save_progress(state, Progress(today, found))
 
 
 def alert_failures(paths: ClockPaths, store: Path) -> None:

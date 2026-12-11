@@ -184,6 +184,10 @@ def finished_after(path: Path, after: int) -> Page:
     return scan(path, FINISHED_AFTER, (after,), after)
 
 
+def recent(path: Path, since: int) -> Page:
+    return scan(path, "at >= ? ORDER BY seq", (since,), 0)
+
+
 def latest_seq(path: Path) -> int:
     return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
 
