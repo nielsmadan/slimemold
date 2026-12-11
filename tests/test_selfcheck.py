@@ -1,0 +1,239 @@
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from slimemold import __version__
+from slimemold.cli import main
+from slimemold.store import NAME, connect
+
+NAMES = ["binary_starts", "config_parses", "store_opens", "jobs_loaded"]
+
+
+class Machine:
+    def __init__(self, base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.config = base / "config.toml"
+        self.state = base / "state"
+        self.loaded = 0
+        self.config.write_text(
+            'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
+            'default_cwd = "c"\n[homes]\n'
+        )
+        monkeypatch.setattr("slimemold.selfcheck.installed_recipients", self.policy)
+        monkeypatch.setattr("slimemold.selfcheck.subprocess.run", self.launchctl)
+
+    def policy(self) -> frozenset[str]:
+        return frozenset({"sample"})
+
+    def launchctl(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith("/sample.clock")
+        return subprocess.CompletedProcess(argv, self.loaded, "", "")
+
+    def check(self, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, tuple[bool, str]]]:
+        code = main(
+            [
+                "selfcheck",
+                "--json",
+                "--config",
+                str(self.config),
+                "--state-dir",
+                str(self.state),
+                "--launchd-label",
+                "sample.clock",
+            ]
+        )
+        report = json.loads(capsys.readouterr().out)
+        assert (report["schema_version"], report["version"]) == (1, __version__)
+        assert isinstance(report["generated_at"], int)
+        assert [c["name"] for c in report["checks"]] == NAMES
+        return code, {c["name"]: (c["pass"], c["message"]) for c in report["checks"]}
+
+
+@pytest.fixture
+def machine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Machine:
+    return Machine(tmp_path, monkeypatch)
+
+
+def test_a_working_install_passes_every_check_and_creates_nothing(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert machine.check(capsys) == (
+        0,
+        {
+            "binary_starts": (True, f"slimemold {__version__}"),
+            "config_parses": (True, "config and service policy loaded"),
+            "store_opens": (True, "no run history yet; it can be created"),
+            "jobs_loaded": (True, "launchd has loaded 1 of 1 jobs"),
+        },
+    )
+    assert not machine.state.exists()
+
+
+def test_an_existing_history_is_opened_for_writing_and_left_unchanged(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect(machine.state / NAME).close()
+    before = (machine.state / NAME).read_bytes()
+    code, checks = machine.check(capsys)
+    assert (code, checks["store_opens"]) == (
+        0,
+        (True, "run history is readable and writable by this user"),
+    )
+    assert (machine.state / NAME).read_bytes() == before
+
+
+def failed(machine: Machine, capsys: pytest.CaptureFixture[str], name: str) -> str:
+    code, checks = machine.check(capsys)
+    assert code == 1
+    assert [n for n in NAMES if not checks[n][0]] == [name]
+    return checks[name][1]
+
+
+def test_a_missing_config_fails_only_its_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.config.unlink()
+    assert "FileNotFoundError" in failed(machine, capsys, "config_parses")
+
+
+def test_a_refused_service_policy_fails_the_config_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused() -> frozenset[str]:
+        raise ValueError("clock policy must be an administrator-owned regular file")
+
+    monkeypatch.setattr("slimemold.selfcheck.installed_recipients", refused)
+    assert "administrator-owned" in failed(machine, capsys, "config_parses")
+
+
+def test_a_history_that_is_not_a_database_fails_the_store_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.state.mkdir()
+    (machine.state / NAME).write_text("not a database")
+    assert "not a rollback-journal SQLite database" in failed(machine, capsys, "store_opens")
+    assert (machine.state / NAME).read_text() == "not a database"
+
+
+def test_a_history_with_an_unknown_schema_fails_the_store_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect(machine.state / NAME).close()
+    with closing(sqlite3.connect(machine.state / NAME)) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    assert "store schema 2 is not supported" in failed(machine, capsys, "store_opens")
+
+
+def test_a_history_that_cannot_be_written_fails_the_store_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    connect(machine.state / NAME).close()
+    (machine.state / NAME).chmod(0o400)
+    assert "run history is not writable" in failed(machine, capsys, "store_opens")
+
+
+def test_a_state_directory_that_cannot_hold_a_history_fails_the_store_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.state.mkdir()
+    machine.state.chmod(0o500)
+    try:
+        message = failed(machine, capsys, "store_opens")
+    finally:
+        machine.state.chmod(0o700)
+    assert "cannot be created" in message
+
+
+INTERRUPT = """
+import os, sqlite3, sys
+database = sqlite3.connect(sys.argv[1], isolation_level=None)
+database.execute("PRAGMA cache_size=2")
+database.execute("BEGIN IMMEDIATE")
+database.executemany(
+    "INSERT INTO events(at, run_id, kind, body) VALUES (0, ?, 'event', ?)",
+    [(f"sample-{n}", "x" * 24000) for n in range(32)],
+)
+os._exit(0)
+"""
+
+
+def test_an_interrupted_write_is_reported_and_not_recovered(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    journal = Path(f"{store}-journal")
+    connect(store).close()
+    subprocess.check_call([sys.executable, "-c", INTERRUPT, str(store)], timeout=30)
+    before = (store.read_bytes(), journal.read_bytes())
+    assert len(before[1]) > 512
+    assert "unfinished write" in failed(machine, capsys, "store_opens")
+    assert (store.read_bytes(), journal.read_bytes()) == before
+
+
+def test_a_write_in_progress_is_not_mistaken_for_an_unfinished_one(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    journal = Path(f"{store}-journal")
+    with closing(connect(store)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(
+            "INSERT INTO events (at, run_id, kind, body) VALUES (0, 'run_a', 'event', '{}')"
+        )
+        assert journal.exists()
+        before = (store.read_bytes(), journal.read_bytes())
+        code, checks = machine.check(capsys)
+        assert (code, checks["store_opens"][0]) == (0, True)
+        assert (store.read_bytes(), journal.read_bytes()) == before
+        writer.execute("COMMIT")
+
+
+def test_a_history_in_wal_mode_is_refused_before_it_is_opened(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    connect(store).close()
+    with closing(sqlite3.connect(store)) as connection:
+        assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    assert "not a rollback-journal SQLite database" in failed(machine, capsys, "store_opens")
+    assert sorted(p.name for p in machine.state.iterdir()) == [NAME]
+
+
+def test_a_symlinked_history_fails_the_store_check_as_the_writer_refuses_it(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = machine.state / "elsewhere.sqlite3"
+    connect(real).close()
+    (machine.state / NAME).symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        connect(machine.state / NAME)
+    assert "not a regular file" in failed(machine, capsys, "store_opens")
+
+
+def test_a_launchctl_that_gives_no_answer_is_not_called_unloaded(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = -15
+    message = failed(machine, capsys, "jobs_loaded")
+    assert message == "ValueError: could not ask launchd about sample.clock: launchctl exited -15"
+
+
+def test_an_unloaded_launch_agent_fails_the_jobs_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = 113
+    assert "0 of 1 jobs: sample.clock is not loaded" in failed(machine, capsys, "jobs_loaded")
+
+
+def test_a_launchctl_that_cannot_run_fails_the_jobs_check(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("/bin/launchctl")
+
+    monkeypatch.setattr("slimemold.selfcheck.subprocess.run", missing)
+    assert "FileNotFoundError" in failed(machine, capsys, "jobs_loaded")
