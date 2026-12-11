@@ -128,7 +128,11 @@ def test_only_failures_are_unhealthy_without_any_success() -> None:
 
 
 def test_a_failed_launchd_exit_makes_the_tick_unhealthy_and_only_the_tick() -> None:
-    entries = [*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    entries = [
+        *run("run_a", NOW - 600),
+        *run("run_b", NOW - 300, 78),
+        *run("run_n", NOW - 290, job="clock-nudge"),
+    ]
     tick = job(entries, Launchd(78))
     assert (tick["launchd_last_exit"], tick["healthy"], tick["reason"]) == (
         78,
@@ -140,15 +144,40 @@ def test_a_failed_launchd_exit_makes_the_tick_unhealthy_and_only_the_tick() -> N
     assert report(entries, Launchd(78))["warnings"] == []
 
 
+def test_a_launchd_exit_that_contradicts_the_latest_tick_is_withheld_by_name() -> None:
+    entries = [*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    assert job(entries, Launchd(78))["launchd_last_exit"] is None
+    assert report(entries, Launchd(78))["warnings"] == [
+        "launchd evidence withheld: exit 78 does not match the latest clock-tick run (exit 0)"
+    ]
+
+
 @pytest.mark.parametrize(
     ("entries", "launchd"),
     [
-        ([*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")], Launchd(1, True)),
-        ([*run("run_a", NOW - 300), *run("run_b", NOW - 20, None)], Launchd(1)),
-        ([*run("run_a", NOW - 20), *run("run_n", NOW - 10, None, job="clock-nudge")], Launchd(1)),
-        (run("run_n", NOW - 290, job="clock-nudge"), Launchd(1)),
+        (
+            [*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")],
+            Launchd(0, "running"),
+        ),
+        (
+            [*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")],
+            Launchd(0, "spawn scheduled"),
+        ),
+        ([*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")], Launchd(0, None)),
+        ([*run("run_a", NOW - 300), *run("run_b", NOW - 20, None)], Launchd(0)),
+        ([*run("run_b", NOW - 20, None), *run("run_n", NOW - 10, job="clock-nudge")], Launchd(78)),
+        ([*run("run_a", NOW - 20), *run("run_n", NOW - 10, None, job="clock-nudge")], Launchd(0)),
+        (run("run_n", NOW - 290, job="clock-nudge"), Launchd(0)),
     ],
-    ids=["wrapper running", "tick unfinished", "nudge unfinished", "no tick run"],
+    ids=[
+        "wrapper running",
+        "unrecognised state",
+        "no state",
+        "tick unfinished",
+        "tick unfinished, later nudge finished",
+        "nudge unfinished",
+        "no tick run",
+    ],
 )
 def test_launchd_evidence_is_withheld_unless_it_matches_the_latest_tick(
     entries: list[Entry], launchd: Launchd
@@ -161,7 +190,8 @@ def test_launchd_evidence_is_withheld_unless_it_matches_the_latest_tick(
     ("code", "output", "expected"),
     [
         (0, "\tstate = not running\n\tlast exit code = 78\n", Launchd(78)),
-        (0, "\tstate = running\n\tlast exit code = 0\n", Launchd(0, True)),
+        (0, "\tstate = running\n\tlast exit code = 0\n", Launchd(0, "running")),
+        (0, "\tlast exit code = 0\n", Launchd(0, None)),
         (0, "\tstate = running\n", Launchd(None, warning=UNAVAILABLE)),
         (113, "", Launchd(None, warning=UNAVAILABLE)),
     ],
@@ -229,6 +259,37 @@ def test_the_window_keeps_a_run_that_crosses_its_edge_and_the_latest_older_runs(
     gaps = tick["unobserved_slots"]
     assert (len(gaps), gaps[0], gaps[-1]) == (287, NOW - day + 300, NOW - 300)
     assert nudge["failed_runs"] == [{"started_at": NOW - day - 100, "exit": 1}]
+
+
+def test_the_latest_failure_is_kept_when_it_is_older_than_the_window(tmp_path: Path) -> None:
+    day = 24 * 60 * 60
+    save(
+        tmp_path / NAME,
+        [
+            *stored("run_failed", "clock-tick", NOW - 2 * day, NOW - 2 * day + 2, 1),
+            *stored("run_between", "clock-tick", NOW - 2 * day + 300, NOW - 2 * day + 302, 0),
+            *stored("run_recent", "clock-tick", NOW - 300, NOW - 298, 0),
+        ],
+    )
+    page = window(tmp_path / NAME, NOW - day, JOBS)
+    assert {r.entry.run_id for r in page.records} == {"run_failed", "run_recent"}
+    jobs = document(page.records, NOW, "1.2.3", NO_LAUNCHD, [])["jobs"]
+    assert isinstance(jobs, list)
+    assert jobs[0]["last_error"] == {"at": NOW - 2 * day + 2, "message": "exit 1"}
+    assert (jobs[0]["failed_runs"], jobs[0]["healthy"]) == ([], True)
+
+
+def test_latest_runs_are_chosen_by_observed_time_not_insertion_order(tmp_path: Path) -> None:
+    day = 24 * 60 * 60
+    save(
+        tmp_path / NAME,
+        [
+            *stored("run_newer", "clock-tick", NOW - 2 * day, NOW - 2 * day + 2, 0),
+            *stored("run_older", "clock-tick", NOW - 3 * day, NOW - 3 * day + 2, 0),
+        ],
+    )
+    page = window(tmp_path / NAME, NOW - day, JOBS)
+    assert {r.entry.run_id for r in page.records} == {"run_newer"}
 
 
 def record_service_runs(path: Path) -> None:

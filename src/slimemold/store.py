@@ -146,27 +146,40 @@ def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
 IN_WINDOW = "run_id IN (SELECT run_id FROM events WHERE at >= ?) ORDER BY seq"
 LATEST_START = """run_id IN (
     SELECT run_id FROM events WHERE seq = (
-        SELECT max(s.seq) FROM events s
+        SELECT s.seq FROM events s
         WHERE s.kind = 'run-start'
         AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
         AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY s.at DESC, s.seq DESC LIMIT 1
     )
 ) ORDER BY seq"""
 LATEST_SUCCESS = """run_id IN (
     SELECT run_id FROM events WHERE seq = (
-        SELECT max(f.seq) FROM events f JOIN events s ON s.run_id = f.run_id
+        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
         WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
         AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
         AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
         AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY f.at DESC, f.seq DESC LIMIT 1
     )
 ) ORDER BY seq"""
+LATEST_FAILURE = """run_id IN (
+    SELECT run_id FROM events WHERE seq = (
+        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+        ORDER BY f.at DESC, f.seq DESC LIMIT 1
+    )
+) ORDER BY seq"""
+LATEST = (LATEST_START, LATEST_SUCCESS, LATEST_FAILURE)
 
 
 def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
     pages = [
         scan(path, IN_WINDOW, (since,), 0),
-        *(scan(path, where, (job,), 0) for job in jobs for where in (LATEST_START, LATEST_SUCCESS)),
+        *(scan(path, where, (job,), 0) for job in jobs for where in LATEST),
     ]
     records = {r.seq: r for page in pages for r in page.records}
     problems = {p.seq: p for page in pages for p in page.problems}

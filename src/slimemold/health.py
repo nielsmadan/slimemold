@@ -13,7 +13,8 @@ MAX_RUN = 30 * 60
 JOBS = ("clock-tick", "clock-nudge")
 LABEL = "com.nielsmadan.slimemold-tick"
 LAST_EXIT = re.compile(r"^\s*last exit code = (-?\d+)\s*$", re.MULTILINE)
-RUNNING = re.compile(r"^\s*state = running\s*$", re.MULTILINE)
+STATE = re.compile(r"^\s*state = (.+?)\s*$", re.MULTILINE)
+IDLE = "not running"
 
 
 @dataclass
@@ -130,7 +131,7 @@ def job_health(
 @dataclass(frozen=True)
 class Launchd:
     exit: int | None
-    running: bool = False
+    state: str | None = IDLE
     warning: str | None = None
 
 
@@ -148,18 +149,27 @@ def launchd_state(label: str, uid: int) -> Launchd:
     found = LAST_EXIT.search(result.stdout)
     if result.returncode != 0 or found is None:
         return Launchd(None, warning=f"launchd evidence unavailable: no last exit code for {label}")
-    return Launchd(int(found.group(1)), RUNNING.search(result.stdout) is not None)
+    state = STATE.search(result.stdout)
+    return Launchd(int(found.group(1)), state.group(1) if state else None)
 
 
 def correlated(launchd: Launchd, runs: dict[str, list[Run]]) -> tuple[int | None, str | None]:
     if launchd.warning is not None or launchd.exit is None:
         return None, launchd.warning
     ticks = runs["clock-tick"]
-    newest = max(
-        (run for group in runs.values() for run in group), key=lambda r: r.started_at, default=None
+    recorded = [run for group in runs.values() for run in group]
+    settled = (
+        all(run.exit is not None for run in recorded if run.started_at >= ticks[-1].started_at)
+        if ticks
+        else False
     )
-    if launchd.running or not ticks or newest is None or newest.exit is None:
+    if launchd.state != IDLE or not settled:
         return None, "launchd evidence withheld: it cannot be matched to the latest clock-tick run"
+    if launchd.exit != ticks[-1].exit:
+        return None, (
+            f"launchd evidence withheld: exit {launchd.exit} does not match the latest"
+            f" clock-tick run (exit {ticks[-1].exit})"
+        )
     return launchd.exit, None
 
 
