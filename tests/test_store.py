@@ -16,6 +16,7 @@ from slimemold.store import (
     Run,
     append,
     connect,
+    contended,
     prune,
     read,
     recording,
@@ -238,6 +239,61 @@ def test_prune_keeps_the_latest_start_success_and_failure_of_each_job(case: Case
         4,
         ["ok", "ok", "failed", "failed", "unfinished", "nudge_ok", "nudge_ok"],
     )
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        Entry(31, "damaged", None, "run-finish", {"exit": 0, "duration_ms": "unknown"}),
+        Entry(31, "damaged", None, "run-finish", {"exit": 1, "error": 5}),
+    ],
+)
+def test_prune_deletes_nothing_when_a_run_it_would_keep_is_unreadable(
+    damaged: Entry, case: Case
+) -> None:
+    entries = [
+        *service_run("readable", "clock-tick", 10, 11),
+        *service_run("readable_failed", "clock-tick", 20, 21, 1),
+        service_run("damaged", "clock-tick", 30, 31)[0],
+        damaged,
+    ]
+    with closing(connect(case.path)) as connection:
+        for entry in entries:
+            append(connection, entry)
+        with pytest.raises(ValueError, match="history row 6: invalid run-finish body; nothing"):
+            prune(connection, 1000, JOBS, 100)
+        assert not connection.in_transaction
+    page = read(case.path)
+    assert ([r.seq for r in page.records], [p.seq for p in page.problems]) == ([1, 2, 3, 4, 5], [6])
+
+
+def test_prune_deletes_nothing_when_a_latest_start_is_unreadable(case: Case) -> None:
+    damaged_start = {"job": "clock-tick", "version": 5, "service": True, "pid": 1}
+    entries = [
+        *service_run("readable", "clock-tick", 10, 11),
+        Entry(30, "damaged", None, "run-start", damaged_start),
+        Entry(31, "damaged", None, "run-finish", {"exit": 0}),
+    ]
+    with closing(connect(case.path)) as connection:
+        for entry in entries:
+            append(connection, entry)
+        with pytest.raises(ValueError, match="history row 3: invalid run-start body"):
+            prune(connection, 1000, JOBS, 100)
+    assert len(read(case.path).records) + len(read(case.path).problems) == 4
+
+
+@pytest.mark.parametrize("held", ["BEGIN EXCLUSIVE", "BEGIN IMMEDIATE"])
+def test_prune_on_a_store_another_writer_holds_is_a_contention_error(held: str, case: Case) -> None:
+    connect(case.path).close()
+    with closing(sqlite3.connect(case.path, isolation_level=None)) as other:
+        other.execute(held)
+        with (
+            pytest.raises(sqlite3.OperationalError) as caught,
+            closing(connect(case.path)) as connection,
+        ):
+            prune(connection, 1000, JOBS, 100)
+        assert contended(caught.value)
+        other.execute("ROLLBACK")
 
 
 def test_prune_deletes_at_most_the_given_number_of_runs(case: Case) -> None:

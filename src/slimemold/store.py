@@ -200,11 +200,28 @@ DELETE_RUNS = "DELETE FROM events WHERE run_id IN ({runs} LIMIT ?)"
 
 
 def prune(connection: sqlite3.Connection, before: int, jobs: Sequence[str], runs: int) -> int:
-    kept = "".join(f" EXCEPT {latest}" for _ in jobs for latest in LATEST)
-    latest_of = [job for job in jobs for _ in LATEST]
-    return connection.execute(
-        DELETE_RUNS.format(runs=ENDED_BEFORE + kept), (before, before, *latest_of, runs)
-    ).rowcount
+    kept = [(latest, job) for job in jobs for latest in LATEST]
+    old = ENDED_BEFORE + "".join(f" EXCEPT {latest}" for latest, _ in kept)
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        for latest, job in kept:
+            for row in connection.execute(f"{SELECT} WHERE run_id IN ({latest})", (job,)):
+                check_kept(row)
+        deleted = connection.execute(
+            DELETE_RUNS.format(runs=old), (before, before, *(job for _, job in kept), runs)
+        ).rowcount
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    return deleted
+
+
+def check_kept(row: tuple[object, ...]) -> None:
+    try:
+        decode(row)
+    except ValueError as exc:
+        raise ValueError(f"history row {row[0]}: {exc}; nothing pruned") from exc
 
 
 def new_run_id() -> str:
