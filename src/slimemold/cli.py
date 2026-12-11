@@ -1,6 +1,5 @@
 import argparse
 import contextlib
-import json
 import os
 import sqlite3
 import subprocess
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from slimemold import __version__
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
+from slimemold.events import render
 from slimemold.journal import BusyError, Journal, tick_lock
 from slimemold.nudge import State, decide, members_from, message, restart_near
 from slimemold.schedule import parse_schedule
@@ -116,7 +116,7 @@ def run_nudge(args: argparse.Namespace) -> int:
         args.config or config_home / "slimemold/config.toml", account_home=home
     )
     if settings.nudge is None:
-        print(json.dumps({"event": "nudge", "status": "disabled"}))
+        print(render({"event": "nudge", "status": "disabled"}, time.time()))
         return 0
     if recipients is not None:
         recipients = recipients & settings.clock_recipients
@@ -145,16 +145,17 @@ def run_nudge(args: argparse.Namespace) -> int:
             if args.apply:
                 decision.state.save(path)
     except BusyError as exc:
-        print(json.dumps({"event": "nudge", "status": "busy-lock", "reason": str(exc)}))
+        print(render({"event": "nudge", "status": "busy-lock", "reason": str(exc)}, time.time()))
         return 0
     print(
-        json.dumps(
+        render(
             {
                 "event": "nudge",
                 "status": decision.status,
                 "target": decision.target,
                 "apply": args.apply,
-            }
+            },
+            time.time(),
         )
     )
     return 0
@@ -165,7 +166,7 @@ def clock_command(args: argparse.Namespace) -> int:
         return run_tick(args) if args.command == "tick" else run_nudge(args)
     except (ValueError, OSError, TickExpired, ServiceError) as exc:
         event = {"event": args.command, "status": "error", "error": str(exc)}
-        print(json.dumps(event), file=sys.stderr)
+        print(render(event, time.time()), file=sys.stderr)
         return 1
 
 

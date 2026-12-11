@@ -172,6 +172,8 @@ def test_timeout_never_kills_or_starts_and_later_recovers(case: TickCase) -> Non
     assert case.tick(-4) == 0
     assert case.clock.now == EXIT_WAIT
     assert [json.loads(line).get("status") for line in case.output] == ["awaiting_exit", None]
+    observed = int(case.now) - 4 * 60 + EXIT_WAIT
+    assert [json.loads(line)["at"] for line in case.output] == [observed, observed]
     assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
     assert "memory.md and state/current.md" in case.backend.posts[0]
     assert case.backend.view == LIVE
@@ -591,6 +593,7 @@ def test_accepted_but_unconfirmed_start_recovers_without_second_launch(
         "action": "restart",
         "status": "fired",
         "session_id": NEW,
+        "at": int(case.now) + 60,
     }
 
 
@@ -613,4 +616,5 @@ def test_tick_uses_injected_timezone_through_slot_logging(case: TickCase) -> Non
         "key": "test__20260101-1030",
         "action": "restart",
         "status": "preview",
+        "at": int(when),
     }
