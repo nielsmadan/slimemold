@@ -4,6 +4,7 @@ import stat
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -172,7 +173,7 @@ def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     executable(
         bin_dir / "callboard",
         f'#!/bin/sh\necho "$@" >> {tmp_path}/sent\n'
-        'echo \'{"schema_version": 1, "status": "ok", "message": {"id": "cb_1"}}\'\n',
+        'echo \'{"schema_version": 1, "status": "ok", "message": {"id": "cb_0123456789ab"}}\'\n',
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     config = tmp_path / "config.toml"
@@ -277,31 +278,66 @@ def test_an_applied_nudge_is_recorded_as_one_run(
         "service": False,
     }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
-    assert (printed["status"], printed["message"]) == ("sent", "cb_1")
-    minutes = [datetime.fromtimestamp(printed["at"] - back) for back in (0, 60)]
-    assert event.trigger_id in [trigger_id("enki", minute) for minute in minutes]
+    assert (printed["status"], printed["message"]) == ("sent", "cb_0123456789ab")
+    assert event.trigger_id == f"nudge:enki__{printed['at']}"
     assert (start.trigger_id, finish.trigger_id) == (None, None)
     assert (finish.kind, finish.body["exit"]) == ("run-finish", 0)
 
 
-def test_a_nudge_whose_reply_names_no_message_is_still_sent_and_recorded(
-    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {},
+        {"message": "cb_0123456789ab"},
+        {"message": {"id": 7}},
+        {"message": {"id": {"id": "cb_0123456789ab"}}},
+        {"message": {"id": "cb_1"}},
+    ],
+)
+def test_a_nudge_whose_reply_names_no_valid_message_is_still_sent_and_recorded(
+    reply: dict[str, object], board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    answer = json.dumps({"schema_version": 1, "status": "ok", **reply})
     executable(
         tmp_path / "bin/callboard",
-        f'#!/bin/sh\necho "$@" >> {tmp_path}/sent\necho \'{{"schema_version": 1, "status": "ok"}}\'\n',
+        f"#!/bin/sh\necho \"$@\" >> {tmp_path}/sent\necho '{answer}'\n",
     )
     state = tmp_path / "state"
     assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert (printed["status"], printed["message"]) == ("sent", None)
     event = read(state / NAME).records[1].entry
-    assert (event.body, str(event.trigger_id)[:11]) == (printed, "nudge:enki_")
+    assert (event.body, event.trigger_id) == (printed, f"nudge:enki__{printed['at']}")
     assert json.loads((state / "nudge.json").read_text())["nudged"] == "enki"
 
 
-def test_a_nudge_trigger_names_the_agent_and_the_local_minute() -> None:
-    assert trigger_id("sample", datetime(2027, 1, 15, 8, 0, 59)) == "nudge:sample__20270115-0800"
+def test_a_sent_nudge_is_recorded_even_when_its_state_cannot_be_saved(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    (state / "nudge.tmp").mkdir(parents=True)
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 1
+    captured = capsys.readouterr()
+    printed, error = json.loads(captured.out), json.loads(captured.err)
+    assert (printed["status"], printed["message"]) == ("sent", "cb_0123456789ab")
+    assert (error["event"], error["status"]) == ("nudge", "error")
+    assert len((tmp_path / "sent").read_text().splitlines()) == 1
+    start, sent, failed, finish = (r.entry for r in read(state / NAME).records)
+    assert (sent.body, sent.trigger_id) == (printed, f"nudge:enki__{printed['at']}")
+    assert (failed.body, failed.trigger_id) == (error, None)
+    assert (start.kind, finish.kind, finish.body["exit"]) == ("run-start", "run-finish", 1)
+
+
+def test_nudges_an_hour_apart_in_a_repeated_local_hour_have_different_triggers() -> None:
+    berlin = ZoneInfo("Europe/Berlin")
+    first = datetime(2026, 10, 25, 2, 30, tzinfo=berlin)
+    second = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=berlin)
+    assert (second - first.astimezone(UTC)).total_seconds() == 3600
+    assert f"{first:%Y%m%d-%H%M}" == f"{second:%Y%m%d-%H%M}"
+    assert [trigger_id("sample", int(at.timestamp())) for at in (first, second)] == [
+        "nudge:sample__1792888200",
+        "nudge:sample__1792891800",
+    ]
 
 
 def test_a_preview_writes_no_store(board: Path, tmp_path: Path) -> None:
