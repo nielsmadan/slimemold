@@ -129,12 +129,13 @@ class Work:
     slot: Slot
     intent: Intent
     deadline: float | None = None
+    gone_at: float | None = None
 
 
-Observe = Callable[[Slot, dict[str, object]], None]
+Observe = Callable[[Slot, dict[str, object], float | None], None]
 
 
-def unobserved(slot: Slot, phase: dict[str, object]) -> None:
+def unobserved(slot: Slot, phase: dict[str, object], at: float | None) -> None:
     return None
 
 
@@ -158,7 +159,7 @@ class Dispatch:
             message = self.backend.post(slot, old, intent.sending, sending)
             intent = replace(intent, sending=True, message=message)
             self.journal.save(slot, intent)
-            self.observe(slot, {"phase": "notice-stored", "message": message})
+            self.observe(slot, {"phase": "notice-stored", "message": message}, None)
         if not in_window(slot, now()):
             return Outcome("deferred", "slot expired before notification")
         ring = {"message": message, "attempt": intent.notice_attempt}
@@ -166,9 +167,9 @@ class Dispatch:
             self.backend.notify(old, f"{slot.key}:notice:{intent.notice_attempt}", message)
         except DeliveryFailed:
             self.journal.save(slot, replace(intent, notice_attempt=intent.notice_attempt + 1))
-            self.observe(slot, {"phase": "ring-failed", **ring})
+            self.observe(slot, {"phase": "ring-failed", **ring}, None)
             raise
-        self.observe(slot, {"phase": "ring-accepted", **ring})
+        self.observe(slot, {"phase": "ring-accepted", **ring}, None)
         return Work(slot, intent, self.wait.clock() + EXIT_WAIT)
 
     def inspect(self, slot: Slot, intent: Intent | None) -> Snapshot:
@@ -213,7 +214,7 @@ class Dispatch:
             return Outcome(unconfirmed(intent), "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
         if intent.old is not None and decision.status in ("start", "fired"):
-            self.observe(slot, {"phase": "old-gone"})
+            self.observe(slot, {"phase": "old-gone"}, work.gone_at)
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
@@ -224,7 +225,7 @@ class Dispatch:
                 intent = replace(intent, attempt=intent.attempt + 1)
                 self.journal.save(slot, intent)
             cause = launch_cause(slot, intent)
-            self.observe(slot, {"phase": "launch-requested", "cause": cause})
+            self.observe(slot, {"phase": "launch-requested", "cause": cause}, None)
             self.backend.launch(slot, intent)
             decision = classify(slot, intent, self.inspect(slot, intent))
             if decision.status == "start":
@@ -234,7 +235,7 @@ class Dispatch:
         return decision
 
     def wait_for_exits(
-        self, work: list[Work], report: Callable[[Slot, Outcome], None]
+        self, work: list[Work], report: Callable[[Slot, Outcome], None], now: Callable[[], float]
     ) -> Iterator[Work]:
         yield from (w for w in work if w.deadline is None)
         waiting = {w.slot.key: w for w in work if w.deadline is not None}
@@ -266,8 +267,9 @@ class Dispatch:
                 if w.intent.old not in listed and w.intent.generation is not None
             }
             gone = self.backend.gone_in_round(generations) if generations else set()
+            observed = now()
             exited = [
-                w
+                replace(w, gone_at=observed)
                 for w in waiting.values()
                 if w.intent.old not in listed
                 and (w.intent.generation is None or w.intent.generation in gone)
@@ -290,7 +292,6 @@ class Log:
     held: list[tuple[dict[str, object], str]] = field(default_factory=list)
 
     def write(self, event: dict[str, object], trigger_id: str | None = None) -> None:
-        self.publish()
         self.sink.write(stamp(event, self.now()), trigger_id)
 
     def publish(self) -> None:
@@ -309,8 +310,10 @@ class Log:
         self.errors += int(result.status == "error")
         self.write(result.event(slot), slot.trigger_id)
 
-    def phase(self, slot: Slot, phase: dict[str, object]) -> None:
-        event = stamp({"event": "phase", "key": slot.key, **phase}, self.now())
+    def phase(self, slot: Slot, phase: dict[str, object], at: float | None) -> None:
+        event = stamp(
+            {"event": "phase", "key": slot.key, **phase}, self.now() if at is None else at
+        )
         self.held.append((event, slot.trigger_id))
 
     def summary(self, *, apply: bool) -> dict[str, object]:
@@ -352,7 +355,6 @@ def plan_tick(
             result = Outcome("error", str(exc))
         if isinstance(result, Work):
             work.append(result)
-            log.publish()
         else:
             log.slot(slot, result)
     return work
@@ -377,7 +379,7 @@ def tick(
             for problem in invalid:
                 log.problem("bad-row", problem)
             work = plan_tick(jobs, dispatch, clock, log, apply=apply)
-            for pending in dispatch.wait_for_exits(work, log.slot):
+            for pending in dispatch.wait_for_exits(work, log.slot, clock.now):
                 try:
                     result = dispatch.reconcile(pending, clock.now)
                 except JOB_ERRORS as exc:
@@ -392,6 +394,7 @@ def tick(
             }
         )
         return int(exc.overdue)
-    log.publish()
+    finally:
+        log.publish()
     log.write(log.summary(apply=apply))
     return int(bool(log.errors))

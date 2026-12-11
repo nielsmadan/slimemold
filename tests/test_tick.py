@@ -455,11 +455,12 @@ def test_recovery_tick_records_the_same_slot_trigger(case: TickCase) -> None:
 
 def seen(case: TickCase) -> list[tuple[object, ...]]:
     events = [json.loads(line) for line in case.lines]
+    ordered = sorted(events, key=lambda e: e["event"] != "phase")
     return [
         (e["phase"], e.get("message", e.get("cause")), e.get("attempt"))
         if e["event"] == "phase"
         else (e["event"], e.get("status"))
-        for e in events
+        for e in ordered
     ]
 
 
@@ -588,22 +589,65 @@ def test_a_sink_that_fails_on_phases_does_not_stop_the_restart(case: TickCase) -
     ]
 
 
-def test_a_slow_sink_does_not_move_phase_times_or_the_exit_wait(case: TickCase) -> None:
+def test_a_slow_sink_cannot_use_up_the_exit_wait(case: TickCase) -> None:
     def emit(line: str) -> None:
         case.emit(line)
         if json.loads(line)["event"] == "phase":
-            case.clock.sleep(100)
+            case.clock.sleep(140)
 
     start = case.clock.now
     clock = TickClock(lambda: case.now + case.clock.now - start)
     case.backend.view = LIVE
+    case.backend.exits = True
     assert tick(case.path, case.dispatch, clock, apply=True, sink=Sink(emit)) == 0
+    assert json.loads(case.output[0])["status"] == "fired"
     assert [(e["phase"], e["at"]) for e in case.phases] == [
         ("notice-stored", int(case.now)),
         ("ring-accepted", int(case.now)),
+        ("old-gone", int(case.now)),
+        ("launch-requested", int(case.now)),
     ]
-    assert case.clock.now == EXIT_WAIT
-    assert json.loads(case.output[0])["status"] == "awaiting_exit"
+    assert [json.loads(line)["event"] for line in case.lines] == ["slot", *["phase"] * 4, "tick"]
+
+
+def test_teardown_time_is_the_shared_poll_not_a_delayed_reconcile(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        "\n".join(
+            json.dumps({"agent": a, "action": "restart", "cron": "30 10 * * *"})
+            for a in ("first", "second")
+        )
+    )
+    launched: list[str] = []
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        if agent in launched:
+            return Snapshot(f"{agent}-new", frozenset({f"{agent}-new"}), launch_cause_for[agent])
+        if case.clock.now >= 30:
+            return EMPTY
+        return Snapshot(f"{agent}-old", frozenset({f"{agent}-old"}), "manual")
+
+    launch_cause_for: dict[str, str] = {}
+
+    def slow_launch(slot: Slot, intent: Intent) -> None:
+        launch_cause_for[slot.job.agent] = launch_cause(slot, intent)
+        launched.append(slot.job.agent)
+        case.clock.sleep(50)
+
+    def listed(timeout: float) -> frozenset[str]:
+        case.clock.sleep(30)
+        return frozenset()
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "launch", slow_launch)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    assert case.tick() == 0
+    assert launched == ["first", "second"]
+    gone = {str(e["key"]).split("__")[0]: e["at"] for e in case.phases if e["phase"] == "old-gone"}
+    assert gone == {"first": int(case.now) + 30, "second": int(case.now) + 30}
+    requested = [e["at"] for e in case.phases if e["phase"] == "launch-requested"]
+    assert requested == [int(case.now) + 30, int(case.now) + 80]
 
 
 def test_bad_row_reported_while_good_row_fires(case: TickCase) -> None:
