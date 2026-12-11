@@ -297,3 +297,31 @@ def test_an_unusable_store_fails_the_command_after_its_work(
     assert (error["event"], error["status"]) == ("store", "error")
     assert "DatabaseError" in error["error"]
     assert (state / NAME).read_text() == "not a database"
+
+
+def test_an_applied_nudge_that_cannot_load_its_config_is_a_failed_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    args = ["nudge", "--config", str(tmp_path / "missing.toml"), "--state-dir", str(state)]
+    assert main([*args, "--apply"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    start, event, finish = (r.entry for r in read(state / NAME).records)
+    assert (start.body["job"], event.body, finish.body) == ("clock-nudge", error, {"exit": 1})
+    assert (error["event"], error["status"]) == ("nudge", "error")
+
+
+def test_an_applied_nudge_that_is_switched_off_is_still_a_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
+        'default_cwd = "c"\n[homes]\n'
+    )
+    state = tmp_path / "state"
+    assert main(["nudge", "--config", str(config), "--state-dir", str(state), "--apply"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    start, event, finish = (r.entry for r in read(state / NAME).records)
+    assert printed["status"] == "disabled"
+    assert (start.kind, event.body, finish.body) == ("run-start", printed, {"exit": 0})

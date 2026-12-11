@@ -156,6 +156,7 @@ def contended(exc: BaseException) -> bool:
 class Run:
     run_id: str
     path: Path
+    job: str
     connection: sqlite3.Connection | None = None
     failure: str | None = None
     exit: int = 0
@@ -206,7 +207,7 @@ def recording(
     now: Callable[[], float],
     report: Callable[[Run], None],
 ) -> Iterator[Run]:
-    run = Run(run_id, path)
+    run = Run(run_id, path, str(start.get("job", "")))
     run.append("run-start", start, int(now()))
     try:
         yield run

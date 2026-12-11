@@ -132,8 +132,9 @@ def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
     args = ["tick", "--config", str(tmp_path / "missing.toml"), "--state-dir", str(state)]
     assert main([*args, "--apply"]) == 1
     error = json.loads(capsys.readouterr().err)
-    kinds = [(r.entry.kind, r.entry.body.get("exit")) for r in read(state / NAME).records]
-    assert kinds == [("run-start", None), ("run-finish", 1)]
-    assert read(state / NAME).records[1].entry.body["error"] == error["error"]
+    start, event, finish = (r.entry for r in read(state / NAME).records)
+    assert (start.kind, event.kind, event.body) == ("run-start", "event", error)
+    assert (error["event"], error["status"]) == ("tick", "error")
+    assert (finish.kind, finish.body) == ("run-finish", {"exit": 1})
     assert main(args) == 1
-    assert len(read(state / NAME).records) == 2
+    assert len(read(state / NAME).records) == 3

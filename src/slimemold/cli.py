@@ -1,12 +1,13 @@
 import argparse
 import contextlib
+import json
 import os
 import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
-from contextlib import AbstractContextManager
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from slimemold.service_policy import installed_recipients, service_home
 from slimemold.store import NAME, Run, new_run_id, recording
 from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
+
+CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,7 +81,7 @@ def run_tick(args: argparse.Namespace) -> int:
     plan = partial(tick_plan, args, env, home, state_dir)
     if not args.apply:
         return tick(*plan(), apply=False)
-    with recorded(state_dir / NAME, "clock-tick", service=args.as_clock) as run:
+    with recorded(state_dir / NAME, "clock-tick", service=args.as_clock) as run, failing(run):
         schedule, dispatch = plan()
         run.exit = tick(schedule, dispatch, apply=True, sink=Sink(record=run.record))
     return 1 if run.failure else run.exit
@@ -114,6 +117,24 @@ def report_store(run: Run) -> None:
     print(render(event, time.time()), file=sys.stderr)
 
 
+def error_event(job: str, exc: Exception) -> dict[str, object]:
+    command = job.removeprefix("clock-")
+    return stamp({"event": command, "status": "error", "error": str(exc)}, time.time())
+
+
+def to_stderr(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
+@contextmanager
+def failing(run: Run) -> Iterator[None]:
+    try:
+        yield
+    except CLOCK_ERRORS as exc:
+        run.exit = 1
+        Sink(to_stderr, run.record).write(error_event(run.job, exc))
+
+
 def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
     start = {"job": job, "version": __version__, "service": service, "pid": os.getpid()}
     return recording(path, start, new_run_id(), time.time, report_store)
@@ -122,7 +143,6 @@ def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[R
 def run_nudge(args: argparse.Namespace) -> int:
     env = child_environment(os.environ)
     home = service_home() if args.as_clock else Path.home()
-    recipients = None
     if args.as_clock:
         if args.config is not None or args.state_dir is not None:
             raise ValueError("--as-clock uses installed policy and fixed config/state locations")
@@ -131,30 +151,32 @@ def run_nudge(args: argparse.Namespace) -> int:
             "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
             "LANG": "en_US.UTF-8",
         }
-        recipients = installed_recipients()
-    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
     state_dir = (args.state_dir or state_home / "slimemold/clock").absolute()
+    if not args.apply:
+        STDOUT.write(nudge_command(args, env, home, state_dir))
+        return 0
+    with recorded(state_dir / NAME, "clock-nudge", service=args.as_clock) as run, failing(run):
+        Sink(record=run.record).write(nudge_command(args, env, home, state_dir))
+    return 1 if run.failure else run.exit
+
+
+def nudge_command(
+    args: argparse.Namespace, env: dict[str, str], home: Path, state_dir: Path
+) -> dict[str, object]:
+    recipients = installed_recipients() if args.as_clock else None
+    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     settings = load_settings(
         args.config or config_home / "slimemold/config.toml", account_home=home
     )
     if settings.nudge is None:
-        print(render({"event": "nudge", "status": "disabled"}, time.time()))
-        return 0
+        return stamp({"event": "nudge", "status": "disabled"}, time.time())
     if recipients is not None:
         recipients = recipients & settings.clock_recipients
     services = Services(env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    schedule = settings.schedule_file
-    if not args.apply:
-        STDOUT.write(nudge_once(settings.nudge, schedule, services, state_dir, apply=False))
-        return 0
-    with recorded(state_dir / NAME, "clock-nudge", service=args.as_clock) as run:
-        Sink(record=run.record).write(
-            nudge_once(settings.nudge, schedule, services, state_dir, apply=True)
-        )
-    return int(run.failure is not None)
+    return nudge_once(settings.nudge, settings.schedule_file, services, state_dir, apply=args.apply)
 
 
 def nudge_once(
@@ -200,9 +222,8 @@ def nudge_once(
 def clock_command(args: argparse.Namespace) -> int:
     try:
         return run_tick(args) if args.command == "tick" else run_nudge(args)
-    except (ValueError, OSError, TickExpired, ServiceError) as exc:
-        event = {"event": args.command, "status": "error", "error": str(exc)}
-        print(render(event, time.time()), file=sys.stderr)
+    except CLOCK_ERRORS as exc:
+        to_stderr(json.dumps(error_event(args.command, exc)))
         return 1
 
 
