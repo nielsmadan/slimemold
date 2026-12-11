@@ -192,6 +192,24 @@ A send is stopped, with everything it started, after 10 seconds. A send that fai
 
 The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
 
+## Daily digest
+
+The clock can send one summary a day through stagedoor. It is off until `digest.toml` exists beside the sync config:
+
+```toml
+room = "digest"
+at = "08:00"
+watch = ["~/fleet/state/incidents", "~/fleet/state/proposals", "~/fleet/state/deploys"]
+```
+
+`room` is the stagedoor room, `at` the local time from which the day's digest may go out, and `watch` a list of directories, absolute or under `~/`. The command is fixed, as for alerts: `stagedoor send <room> --from slimemold --key slimemold-digest-<date>`, with the text on standard input.
+
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message covering the 24 hours before it, and says so in its first line: service runs and failed runs per job, the service's restarts by final outcome with the slots that did not fire, its launches, the nudges it sent per agent, the builds that ran, pause holds, unreadable history rows, and the files that appeared in each watched directory. A clock that was down at `at` sends at its first run afterwards. File lists name five files and count the rest, and the whole message is cut at 3,500 characters.
+
+A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run after `digest.toml` appears takes the files that are there as known, and so does a directory newly added to `watch`.
+
+Before a digest is sent, its key, room, text and the names it accounts for are saved. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When stagedoor reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+
 ## Development
 
 ```
