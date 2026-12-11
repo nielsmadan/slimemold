@@ -115,7 +115,7 @@ def test_a_history_that_is_not_a_database_fails_the_store_check(
 ) -> None:
     machine.state.mkdir()
     (machine.state / NAME).write_text("not a database")
-    assert "DatabaseError" in failed(machine, capsys, "store_opens")
+    assert "not a rollback-journal SQLite database" in failed(machine, capsys, "store_opens")
     assert (machine.state / NAME).read_text() == "not a database"
 
 
@@ -172,6 +172,35 @@ def test_an_interrupted_write_is_reported_and_not_recovered(
     assert len(before[1]) > 512
     assert "unfinished write" in failed(machine, capsys, "store_opens")
     assert (store.read_bytes(), journal.read_bytes()) == before
+
+
+def test_a_write_in_progress_is_not_mistaken_for_an_unfinished_one(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    journal = Path(f"{store}-journal")
+    with closing(connect(store)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(
+            "INSERT INTO events (at, run_id, kind, body) VALUES (0, 'run_a', 'event', '{}')"
+        )
+        assert journal.exists()
+        before = (store.read_bytes(), journal.read_bytes())
+        code, checks = machine.check(capsys)
+        assert (code, checks["store_opens"][0]) == (0, True)
+        assert (store.read_bytes(), journal.read_bytes()) == before
+        writer.execute("COMMIT")
+
+
+def test_a_history_in_wal_mode_is_refused_before_it_is_opened(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    connect(store).close()
+    with closing(sqlite3.connect(store)) as connection:
+        assert connection.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    assert "not a rollback-journal SQLite database" in failed(machine, capsys, "store_opens")
+    assert sorted(p.name for p in machine.state.iterdir()) == [NAME]
 
 
 def test_a_symlinked_history_fails_the_store_check_as_the_writer_refuses_it(

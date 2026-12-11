@@ -12,6 +12,8 @@ from slimemold.sync import load_settings
 
 DOCUMENT_SCHEMA = 1
 NOT_FOUND = 113
+MAGIC = b"SQLite format 3\x00"
+WAL = b"\x02"
 PROBE_ERRORS = (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -40,14 +42,23 @@ def store_opens(path: Path) -> str:
         raise ValueError(f"run history is not a regular file: {path}")
     if not os.access(path, os.R_OK | os.W_OK) or not os.access(path.parent, os.W_OK | os.X_OK):
         raise PermissionError(f"run history is not writable: {path}")
-    if Path(f"{path}-journal").exists():
-        raise ValueError("run history has an unfinished write; the next clock run recovers it")
+    with path.open("rb") as stream:
+        header = stream.read(20)
+    if header and (not header.startswith(MAGIC) or WAL in header[18:20]):
+        raise ValueError("run history is not a rollback-journal SQLite database")
     source = f"{path.absolute().as_uri()}?mode=ro"
     with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, SCHEMA):
-            raise ValueError(f"store schema {version} is not supported")
-        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        try:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            raise ValueError(
+                "run history has an unfinished write; the next clock run recovers it"
+            ) from exc
+    if version not in (0, SCHEMA):
+        raise ValueError(f"store schema {version} is not supported")
     return "run history is readable and writable by this user"
 
 
