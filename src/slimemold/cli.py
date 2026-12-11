@@ -26,6 +26,7 @@ from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
     NAME,
     STORE_ERRORS,
+    Clock,
     Page,
     Run,
     new_run_id,
@@ -226,7 +227,7 @@ def failing(run: Run) -> Iterator[None]:
 
 def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
     start = {"job": job, "version": __version__, "service": service, "pid": os.getpid()}
-    return recording(path, start, new_run_id(), time.time, report_store)
+    return recording(path, start, new_run_id(), Clock(), report_store)
 
 
 def run_nudge(
