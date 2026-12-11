@@ -8,6 +8,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.schedule import Cron, Job, candidates, parse_schedule
+from slimemold.store import NAME, read
 
 
 @pytest.mark.parametrize(
@@ -98,3 +99,25 @@ def test_cli_preview_has_no_external_calls_or_state(
     assert summary == {"event": "tick", "apply": False, "due": 1, "errors": 0}
     assert not state.exists()
     assert main(["tick", "--schedule", str(tmp_path / "missing")]) == 1
+
+
+def test_cli_applied_tick_is_recorded_as_one_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schedule = tmp_path / "jobs"
+    state = tmp_path / "state"
+    schedule.write_text("# no jobs\n")
+    args = ["tick", "--schedule", str(schedule), "--state-dir", str(state), "--apply"]
+    assert main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    records, problems = read(state / NAME)
+    assert problems == []
+    assert [(r.entry.kind, r.entry.trigger_id) for r in records] == [
+        ("run-start", None),
+        ("event", None),
+        ("run-finish", None),
+    ]
+    assert len({r.entry.run_id for r in records}) == 1
+    assert records[0].entry.body["job"] == "clock-tick"
+    assert records[1].entry.body == summary
+    assert records[2].entry.body == {"exit": 0}

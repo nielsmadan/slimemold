@@ -1,0 +1,165 @@
+import json
+import os
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA = 1
+NAME = "history.sqlite3"
+KINDS = ("run-start", "event", "run-finish")
+TABLE = """
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    trigger_id TEXT,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL
+)
+"""
+INDEXES = (
+    "CREATE INDEX IF NOT EXISTS events_run ON events (run_id)",
+    "CREATE INDEX IF NOT EXISTS events_trigger ON events (trigger_id)",
+    "CREATE INDEX IF NOT EXISTS events_at ON events (at)",
+)
+STORE_ERRORS = (sqlite3.Error, OSError, ValueError)
+
+
+@dataclass(frozen=True)
+class Entry:
+    at: int
+    run_id: str
+    trigger_id: str | None
+    kind: str
+    body: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class Record:
+    seq: int
+    entry: Entry
+
+
+def decode(row: tuple[object, ...]) -> Record:
+    seq, at, run_id, trigger_id, kind, body = row
+    if (
+        type(seq) is not int
+        or type(at) is not int
+        or not isinstance(run_id, str)
+        or not run_id
+        or not (trigger_id is None or (isinstance(trigger_id, str) and trigger_id))
+        or kind not in KINDS
+        or not isinstance(body, str)
+    ):
+        raise ValueError(f"record {seq!r}: invalid columns")
+    try:
+        parsed = json.loads(body)
+    except ValueError as exc:
+        raise ValueError(f"record {seq}: body is not JSON") from exc
+    if type(parsed) is not dict:
+        raise ValueError(f"record {seq}: body is not an object")
+    return Record(seq, Entry(at, run_id, trigger_id, str(kind), parsed))
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    if path.is_symlink():
+        raise ValueError(f"refusing to open symlink: {path}")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    connection = sqlite3.connect(path, timeout=5, isolation_level=None)
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA):
+            raise ValueError(f"{path}: store schema {version} is not supported")
+        connection.execute(TABLE)
+        for index in INDEXES:
+            connection.execute(index)
+        connection.execute(f"PRAGMA user_version = {SCHEMA}")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def append(connection: sqlite3.Connection, entry: Entry) -> None:
+    connection.execute(
+        "INSERT INTO events (at, run_id, trigger_id, kind, body) VALUES (?, ?, ?, ?, ?)",
+        (entry.at, entry.run_id, entry.trigger_id, entry.kind, json.dumps(entry.body)),
+    )
+
+
+def read(path: Path, *, after: int = 0, limit: int = 1000) -> tuple[list[Record], list[str]]:
+    records: list[Record] = []
+    problems: list[str] = []
+    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as connection:
+        rows = connection.execute(
+            "SELECT seq, at, run_id, trigger_id, kind, body FROM events"
+            " WHERE seq > ? ORDER BY seq LIMIT ?",
+            (after, limit),
+        )
+        for row in rows:
+            try:
+                records.append(decode(row))
+            except ValueError as exc:
+                problems.append(str(exc))
+    return records, problems
+
+
+def new_run_id() -> str:
+    return f"run_{os.urandom(8).hex()}"
+
+
+@dataclass
+class Run:
+    run_id: str
+    job: str
+    connection: sqlite3.Connection | None
+    failure: str | None = None
+    exit: int = 0
+
+    def append(
+        self, kind: str, body: Mapping[str, object], at: int, trigger_id: str | None = None
+    ) -> None:
+        if self.connection is None:
+            return
+        try:
+            append(self.connection, Entry(at, self.run_id, trigger_id, kind, body))
+        except STORE_ERRORS as exc:
+            self.fail(exc)
+
+    def fail(self, exc: BaseException) -> None:
+        self.failure = self.failure or f"{type(exc).__name__}: {exc}"
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def record(self, event: Mapping[str, object], trigger_id: str | None = None) -> None:
+        at = event.get("at")
+        if type(at) is int:
+            self.append("event", event, at, trigger_id)
+        else:
+            self.fail(ValueError("event has no integer at"))
+
+
+@contextmanager
+def recording(
+    path: Path, job: str, version: str, run_id: str, now: Callable[[], float]
+) -> Iterator[Run]:
+    run = Run(run_id, job, None)
+    try:
+        run.connection = connect(path)
+    except STORE_ERRORS as exc:
+        run.fail(exc)
+    run.append("run-start", {"job": job, "version": version, "pid": os.getpid()}, int(now()))
+    try:
+        yield run
+    except Exception as exc:
+        run.append("run-finish", {"exit": 1, "error": str(exc)}, int(now()))
+        raise
+    else:
+        run.append("run-finish", {"exit": run.exit}, int(now()))
+    finally:
+        if run.connection is not None:
+            run.connection.close()

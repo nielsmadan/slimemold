@@ -77,6 +77,25 @@ Service ticks (`--as-clock`) require a root-owned `/etc/slimemold/clock.toml` co
 
 The separate rc LaunchAgent is disabled and preview-only; neither installation nor activation is performed by sync. Its log rolls at 1 MiB at the start of a tick, retaining three backups.
 
+## Run history
+
+Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory. It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
+
+One table, `events`, is only ever appended to:
+
+| Column | Meaning |
+|---|---|
+| `seq` | Insertion order |
+| `at` | UTC Unix second the row was observed |
+| `run_id` | One ID per command invocation, `run_` and 16 hex digits |
+| `trigger_id` | What caused the event, when it has a cause. A scheduled slot is `slot:` and the slot key, the same on every tick that works on that slot |
+| `kind` | `run-start`, `event` or `run-finish` |
+| `body` | A JSON object: for `event`, exactly the line the command printed |
+
+`run-start` (job name, version, process ID) is written before any work, and `run-finish` carries the exit status, with the error when the command raised one. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
+
+`PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, and a row that does not hold the shape above is reported rather than skipped.
+
 ## Nudge
 
 Between scheduled events a team of agents can go quiet with work left: a pull request merged, a check finished, and nobody was told. `slimemold nudge` covers that. Run it after each tick, with the same `--as-clock` and `--apply` flags. It reads `[nudge]` from the sync config:

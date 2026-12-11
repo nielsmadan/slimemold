@@ -10,12 +10,13 @@ from pathlib import Path
 
 from slimemold import __version__
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
-from slimemold.events import render
+from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.journal import BusyError, Journal, tick_lock
-from slimemold.nudge import State, decide, members_from, message, restart_near
+from slimemold.nudge import NudgeSettings, State, decide, members_from, message, restart_near
 from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.service_policy import installed_recipients, service_home
+from slimemold.store import NAME, Run, new_run_id, recording
 from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
@@ -93,7 +94,21 @@ def run_tick(args: argparse.Namespace) -> int:
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
     dispatch = Dispatch(Journal(state_dir.absolute()), Services(env, recipients))
-    return tick(schedule, dispatch, apply=args.apply)
+    if not args.apply:
+        return tick(schedule, dispatch, apply=False)
+    with recording(
+        state_dir.absolute() / NAME, "clock-tick", __version__, new_run_id(), time.time
+    ) as run:
+        run.exit = tick(schedule, dispatch, apply=True, sink=Sink(record=run.record))
+    return settled(run)
+
+
+def settled(run: Run) -> int:
+    if run.failure is None:
+        return run.exit
+    event = {"event": "store", "status": "error", "run_id": run.run_id, "error": run.failure}
+    print(render(event, time.time()), file=sys.stderr)
+    return 1
 
 
 def run_nudge(args: argparse.Namespace) -> int:
@@ -123,42 +138,55 @@ def run_nudge(args: argparse.Namespace) -> int:
     services = Services(env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    jobs, errors = parse_schedule(
-        settings.schedule_file.read_text() if settings.schedule_file else ""
-    )
+    schedule = settings.schedule_file
+    if not args.apply:
+        STDOUT.write(nudge_once(settings.nudge, schedule, services, state_dir, apply=False))
+        return 0
+    with recording(state_dir / NAME, "clock-nudge", __version__, new_run_id(), time.time) as run:
+        Sink(record=run.record).write(
+            nudge_once(settings.nudge, schedule, services, state_dir, apply=True)
+        )
+    return settled(run)
+
+
+def nudge_once(
+    nudge: NudgeSettings,
+    schedule: Path | None,
+    services: Services,
+    state_dir: Path,
+    *,
+    apply: bool,
+) -> dict[str, object]:
+    jobs, errors = parse_schedule(schedule.read_text() if schedule else "")
     if errors:
-        raise ValueError(f"{settings.schedule_file}: " + "; ".join(errors))
+        raise ValueError(f"{schedule}: " + "; ".join(errors))
     path = state_dir / "nudge.json"
     now = time.time()
     try:
-        with tick_lock(state_dir) if args.apply else contextlib.nullcontext():
+        with tick_lock(state_dir) if apply else contextlib.nullcontext():
             sessions = inventory(services.call("bellhop", "sessions"), "sessions")
             decision = decide(
-                settings.nudge,
+                nudge,
                 State.load(path),
-                members_from(sessions, settings.nudge.members),
+                members_from(sessions, nudge.members),
                 now,
-                restarting=restart_near(jobs, settings.nudge.members, now),
+                restarting=restart_near(jobs, nudge.members, now),
             )
-            if args.apply and decision.target is not None:
-                services.board("dm", decision.target, message(settings.nudge))
-            if args.apply:
+            if apply and decision.target is not None:
+                services.board("dm", decision.target, message(nudge))
+            if apply:
                 decision.state.save(path)
     except BusyError as exc:
-        print(render({"event": "nudge", "status": "busy-lock", "reason": str(exc)}, time.time()))
-        return 0
-    print(
-        render(
-            {
-                "event": "nudge",
-                "status": decision.status,
-                "target": decision.target,
-                "apply": args.apply,
-            },
-            time.time(),
-        )
+        return stamp({"event": "nudge", "status": "busy-lock", "reason": str(exc)}, time.time())
+    return stamp(
+        {
+            "event": "nudge",
+            "status": decision.status,
+            "target": decision.target,
+            "apply": apply,
+        },
+        time.time(),
     )
-    return 0
 
 
 def clock_command(args: argparse.Namespace) -> int:

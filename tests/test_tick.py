@@ -11,6 +11,7 @@ import pytest
 
 from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, notice, snapshot
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
+from slimemold.events import Sink
 from slimemold.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.schedule import Cron, Job, Slot
 from slimemold.tick import EXIT_WAIT, Dispatch, TickClock, Wait, tick
@@ -100,6 +101,7 @@ class TickCase:
             self.journal, self.backend, Wait(self.clock.read, self.clock.sleep)
         )
         self.output: list[str] = []
+        self.recorded: list[tuple[dict[str, object], str | None]] = []
         self.schedule("restart")
 
     def schedule(self, action: str) -> None:
@@ -114,7 +116,7 @@ class TickCase:
             self.dispatch,
             TickClock(lambda: self.now + offset * 60 + self.clock.now - start),
             apply=True,
-            emit=self.output.append,
+            sink=Sink(self.output.append, lambda e, t: self.recorded.append((dict(e), t))),
         )
 
     @property
@@ -428,6 +430,19 @@ def test_unresolved_session_and_expired_window_do_not_launch(case: TickCase) -> 
     assert case.backend.launches == []
 
 
+def test_recovery_tick_records_the_same_slot_trigger(case: TickCase) -> None:
+    case.backend.view = LIVE
+    assert case.tick(-4) == 0
+    case.backend.view = EMPTY
+    assert case.tick(1) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert [e for e, _ in case.recorded] == [json.loads(line) for line in case.output]
+    slots = [(e["status"], t) for e, t in case.recorded if e["event"] == "slot"]
+    trigger = f"slot:{case.slot.key}"
+    assert slots == [("awaiting_exit", trigger), ("fired", trigger)]
+    assert [t for e, t in case.recorded if e["event"] == "tick"] == [None, None]
+
+
 def test_bad_row_reported_while_good_row_fires(case: TickCase) -> None:
     case.path.write_text("invalid json\n" + case.path.read_text())
     assert case.tick() == 1
@@ -610,7 +625,7 @@ def test_tick_uses_injected_timezone_through_slot_logging(case: TickCase) -> Non
     clock = TickClock(
         lambda: when, lambda t: datetime.fromtimestamp(t, timezone(timedelta(hours=3)))
     )
-    assert tick(case.path, case.dispatch, clock, apply=False, emit=case.output.append) == 0
+    assert tick(case.path, case.dispatch, clock, apply=False, sink=Sink(case.output.append)) == 0
     assert json.loads(case.output[0]) == {
         "event": "slot",
         "key": "test__20260101-1030",

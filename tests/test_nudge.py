@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from slimemold import __version__
 from slimemold.cli import main
 from slimemold.nudge import (
     Member,
@@ -18,6 +19,7 @@ from slimemold.nudge import (
     restart_near,
 )
 from slimemold.schedule import Cron, Job
+from slimemold.store import NAME, read
 
 SETTINGS = NudgeSettings(("enki", "brigid", "lu-ban"), idle_minutes=15, max_backoff_minutes=60)
 NOW = 1_000_000.0
@@ -252,3 +254,44 @@ def test_nudge_is_off_without_a_nudge_table(
     )
     assert main(["nudge", "--config", str(config), "--state-dir", str(tmp_path)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "disabled"
+
+
+def test_an_applied_nudge_is_recorded_as_one_run(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    records, problems = read(state / NAME)
+    assert problems == []
+    start, event, finish = (r.entry for r in records)
+    assert {start.run_id, event.run_id, finish.run_id} == {start.run_id}
+    assert (start.kind, start.body["job"], start.body["version"]) == (
+        "run-start",
+        "clock-nudge",
+        __version__,
+    )
+    assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
+    assert (finish.kind, finish.body) == ("run-finish", {"exit": 0})
+
+
+def test_a_preview_writes_no_store(board: Path, tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state)]) == 0
+    assert not (state / NAME).exists()
+
+
+def test_an_unusable_store_fails_the_command_after_its_work(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / NAME).write_text("not a database")
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["target"] == "enki"
+    assert (tmp_path / "sent").read_text().startswith("dm enki")
+    error = json.loads(captured.err)
+    assert (error["event"], error["status"]) == ("store", "error")
+    assert "DatabaseError" in error["error"]
+    assert (state / NAME).read_text() == "not a database"

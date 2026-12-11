@@ -85,6 +85,10 @@ class Slot:
     def key(self) -> str:
         return f"{self.job.agent}__{self.local:%Y%m%d-%H%M}"
 
+    @property
+    def trigger_id(self) -> str:
+        return f"slot:{self.key}"
+
 
 def parse_row(line: str) -> Job:
     row = json.loads(line)
