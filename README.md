@@ -96,7 +96,7 @@ The clock reads `pause_marker` only from the administrator's clock policy. Witho
 
 `slimemold policy start-check --json` is a read-only check for the fleet launcher. It prints one object with integer `schema_version: 1`, a `decision` and a string `reason`. Continue only on exit 0 with `allowed`; exit 75 with `paused` is a hold. Any other reply, timeout, or exit/decision mismatch is unavailable and also holds the start. In particular, exit 69 with `unavailable` means the policy or marker location could not be verified. The check uses the installed policy with no caller override.
 
-Before enabling the switch, confirm the upgrade and rollback order with the administrator. The recipient-only policy works with the previous clock reader; a policy with `pause_marker` does not. Verify the service and launcher guards and a compatible rollback target before adding the key. Use the watchdog's authorized [resume operation](watchdog/README.md#kill-switch) to clear a pause. Check the launcher and Callboard logs for holds and retry only the intended wakes; resuming does not replay them.
+Before enabling the switch, confirm the upgrade and rollback order with the administrator. The recipient-only policy works with the previous clock reader; a policy with `pause_marker` does not. Before adding the key, verify the deployed checker, both guards, and a compatible rollback target. The protected marker directory must already exist and be readable by the shared user. Use the watchdog's authorized [resume operation](watchdog/README.md#kill-switch) to clear a pause. Check the launcher and Callboard logs for holds and retry only the intended wakes; resuming does not replay them.
 
 ## Run history
 

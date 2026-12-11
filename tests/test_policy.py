@@ -1,4 +1,5 @@
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,31 @@ def test_a_directory_owned_by_the_shared_user_is_not_trusted_even_if_read_only(
         marker_dir.chmod(0o755)
     assert outcome.decision == "unavailable"
     assert f"{marker_dir} is not protected from writes" in outcome.reason
+
+
+def test_a_directory_writable_by_acl_is_unavailable(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        service_policy, "access", lambda path, mode: path == marker_dir and mode == os.W_OK
+    )
+    decision = pause_decision(marker_dir / "paused")
+    assert decision.decision == "unavailable"
+    assert f"{marker_dir} is not protected from writes" in decision.reason
+
+
+def test_the_open_directory_is_rechecked_before_trusting_an_absent_marker(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def changed_permissions(fd: int) -> os.stat_result:
+        attrs = os.fstat(fd)
+        assert attrs.st_ino == marker_dir.stat().st_ino
+        return os.stat_result((attrs.st_mode | stat.S_IWGRP, *tuple(attrs)[1:]))
+
+    monkeypatch.setattr(service_policy, "fstat", changed_permissions)
+    decision = pause_decision(marker_dir / "paused")
+    assert decision.decision == "unavailable"
+    assert "cannot check pause marker" in decision.reason
 
 
 def test_a_trusted_system_alias_can_route_to_the_marker_directory(marker_dir: Path) -> None:

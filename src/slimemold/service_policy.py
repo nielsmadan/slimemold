@@ -4,7 +4,7 @@ import stat
 import tomllib
 from collections import deque
 from dataclasses import dataclass
-from os import access, getuid, lstat
+from os import access, fstat, getuid, lstat
 from pathlib import Path
 from typing import Literal
 
@@ -117,7 +117,7 @@ def pause_decision(marker: Path | None) -> StartDecision:
     except POLICY_ERRORS as exc:
         return StartDecision("unavailable", f"cannot trust pause marker directory: {exc}")
     try:
-        require_protected_directory(directory, os.fstat(fd), uid)
+        require_protected_directory(directory, fstat(fd), uid)
         return marker_status(fd, marker.name)
     except POLICY_ERRORS as exc:
         return StartDecision("unavailable", f"cannot check pause marker: {exc}")
