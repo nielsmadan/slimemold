@@ -109,6 +109,25 @@ One table, `events`, is only ever appended to:
 
 `PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, bodies included, and a row that does not hold the shape above is reported with its `seq` rather than skipped or passed on. A page of rows says how far it read, so a reader continues past a page that held only bad rows. A reader refuses a store whose schema version it does not know.
 
+## Health
+
+`slimemold health --json` prints the health document described in the [health contract](docs/health-contract.md), judged from the run history. It only reads.
+
+```sh
+slimemold health --json --launchd-label LABEL   # LABEL: the LaunchAgent that runs the clock
+```
+
+- **Jobs.** `clock-tick` and `clock-nudge`, each expected every 300 seconds. Only runs the clock service made count; a `tick` or `nudge` someone applied by hand is not the scheduled job.
+- **Healthy** means a run finished with exit 0 within the last two intervals and, for `clock-tick`, launchd's last exit status is 0 when it is known. `reason` says which of these failed.
+- **`failed_runs` and `last_error`** come from the last 24 hours of history, so a later success does not hide an earlier failure. The error text is the first error the run reported, or its exit status.
+- **`missed_slots`** lists, for each job, the times a run was due and none started: one for every interval that passed between two recorded starts, or since the last one, once the following run was also due. The history can miss a start (see Run history), so read a missed slot as "no run was observed".
+- **Unfinished runs** are never given an exit status. One that is older than a tick may take, or was followed by another run, appears in `warnings` as "no finish observed".
+- **launchd.** `launchd_last_exit` is filled only when `--launchd-label` is given and `launchctl` reports a last exit status, and only for `clock-tick`. It is left out, with a warning, when that evidence is unavailable or when the latest tick has not finished, because it would then belong to an earlier run.
+
+Two fields are added to the contract's document: `status`, `"ok"` whenever the report could be produced, and `warnings`, a list of strings about evidence that was missing or unreadable (a history row that failed its checks is named there). The exit status is 0 when every job is healthy and 1 when one is not; both come with a full document. When the history exists and cannot be read, or has a schema this build does not know, the command prints `status: "error"` with an `error` object (`code`, `message`) and no `jobs`, and exits 2. No history at all is not an error: both jobs are reported unhealthy, with a warning.
+
+Not yet reported: restarts that were due and never completed, and intervals when the clock was paused.
+
 ## Nudge
 
 Between scheduled events a team of agents can go quiet with work left: a pull request merged, a check finished, and nobody was told. `slimemold nudge` covers that. Run it after each tick, with the same `--as-clock` and `--apply` flags. It reads `[nudge]` from the sync config:
