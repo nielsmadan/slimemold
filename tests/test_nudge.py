@@ -194,6 +194,38 @@ def test_nudge_sends_one_dm_and_remembers_it(
     assert len((tmp_path / "sent").read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize("apply", [False, True])
+def test_nudge_preserves_rotation_until_the_schedule_is_valid(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], apply: bool
+) -> None:
+    board.write_text('schedule_file = "schedule.jsonl"\n' + board.read_text())
+    schedule = tmp_path / "schedule.jsonl"
+    restart = json.dumps({"agent": "enki", "action": "restart", "cron": "* * * * *"})
+    schedule.write_text(f"{restart}\n{restart}\n{{}}\n")
+    state = tmp_path / "nudge.json"
+    previous = State(last_nudge=NOW, nudged="enki", backoff_minutes=30, turn=1)
+    previous.save(state)
+    args = ["nudge", "--config", str(board), "--state-dir", str(tmp_path)]
+
+    assert main(args + (["--apply"] if apply else [])) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["status"] == "error"
+    assert "line 2: duplicate job for enki" in error["error"]
+    assert "line 3: expected agent, action and cron" in error["error"]
+    assert State.load(state) == previous
+    assert not (tmp_path / "sent").exists()
+
+    schedule.write_text(restart)
+    assert main([*args, "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "restart-window"
+    schedule.write_text("")
+    assert main([*args, "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["target"] == "brigid"
+    assert [line.split()[:2] for line in (tmp_path / "sent").read_text().splitlines()] == [
+        ["dm", "brigid"]
+    ]
+
+
 def test_nudge_preview_sends_nothing(
     board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -88,7 +88,7 @@ idle_minutes = 15
 max_backoff_minutes = 240
 ```
 
-When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. Without a `[nudge]` table it does nothing.
+When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
 
 ## Development
 

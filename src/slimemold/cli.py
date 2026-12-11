@@ -123,7 +123,11 @@ def run_nudge(args: argparse.Namespace) -> int:
     services = Services(env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    jobs = parse_schedule(settings.schedule_file.read_text())[0] if settings.schedule_file else []
+    jobs, errors = parse_schedule(
+        settings.schedule_file.read_text() if settings.schedule_file else ""
+    )
+    if errors:
+        raise ValueError(f"{settings.schedule_file}: " + "; ".join(errors))
     path = state_dir / "nudge.json"
     now = time.time()
     try:
