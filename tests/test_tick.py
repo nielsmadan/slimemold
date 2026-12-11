@@ -101,6 +101,8 @@ class TickCase:
             self.journal, self.backend, Wait(self.clock.read, self.clock.sleep)
         )
         self.output: list[str] = []
+        self.phases: list[dict[str, object]] = []
+        self.lines: list[str] = []
         self.recorded: list[tuple[dict[str, object], str | None]] = []
         self.schedule("restart")
 
@@ -116,8 +118,16 @@ class TickCase:
             self.dispatch,
             TickClock(lambda: self.now + offset * 60 + self.clock.now - start),
             apply=True,
-            sink=Sink(self.output.append, lambda e, t: self.recorded.append((dict(e), t))),
+            sink=Sink(self.emit, lambda e, t: self.recorded.append((dict(e), t))),
         )
+
+    def emit(self, line: str) -> None:
+        event = json.loads(line)
+        self.lines.append(line)
+        if event["event"] == "phase":
+            self.phases.append(event)
+        else:
+            self.output.append(line)
 
     @property
     def slot(self) -> Slot:
@@ -436,11 +446,208 @@ def test_recovery_tick_records_the_same_slot_trigger(case: TickCase) -> None:
     case.backend.view = EMPTY
     assert case.tick(1) == 0
     assert case.backend.launches == [f"schedule {case.slot.key}:0"]
-    assert [e for e, _ in case.recorded] == [json.loads(line) for line in case.output]
+    assert [e for e, _ in case.recorded] == [json.loads(line) for line in case.lines]
     slots = [(e["status"], t) for e, t in case.recorded if e["event"] == "slot"]
     trigger = f"slot:{case.slot.key}"
     assert slots == [("awaiting_exit", trigger), ("fired", trigger)]
     assert [t for e, t in case.recorded if e["event"] == "tick"] == [None, None]
+
+
+def seen(case: TickCase) -> list[tuple[object, ...]]:
+    events = [json.loads(line) for line in case.lines]
+    ordered = sorted(events, key=lambda e: e["event"] != "phase")
+    return [
+        (e["phase"], e.get("message", e.get("cause")), e.get("attempt"))
+        if e["event"] == "phase"
+        else (e["event"], e.get("status"))
+        for e in ordered
+    ]
+
+
+MESSAGE = "cb_0123456789ab"
+
+
+def test_restart_phases_are_observed_in_order_with_the_slot_trigger(case: TickCase) -> None:
+    case.backend.view = LIVE
+    case.backend.exits = True
+    assert case.tick() == 0
+    assert seen(case) == [
+        ("notice-stored", MESSAGE, None),
+        ("ring-accepted", MESSAGE, 0),
+        ("old-gone", None, None),
+        ("launch-requested", f"schedule {case.slot.key}:0", None),
+        ("slot", "fired"),
+        ("tick", None),
+    ]
+    assert {t for e, t in case.recorded if e["event"] == "phase"} == {f"slot:{case.slot.key}"}
+    assert {e["key"] for e in case.phases} == {case.slot.key}
+    assert {e["at"] for e in case.phases} == {int(case.now)}
+
+
+def test_an_unconfirmed_exit_reports_no_teardown_until_a_later_tick_sees_it(
+    case: TickCase,
+) -> None:
+    case.backend.view = LIVE
+    assert case.tick(-4) == 0
+    assert seen(case) == [
+        ("notice-stored", MESSAGE, None),
+        ("ring-accepted", MESSAGE, 0),
+        ("slot", "awaiting_exit"),
+        ("tick", None),
+    ]
+    case.lines.clear()
+    case.backend.view = EMPTY
+    assert case.tick(1) == 0
+    assert seen(case) == [
+        ("old-gone", None, None),
+        ("launch-requested", f"schedule {case.slot.key}:0", None),
+        ("slot", "fired"),
+        ("tick", None),
+    ]
+    assert [e["at"] for e in case.phases] == [
+        int(case.now) - 240,
+        int(case.now) - 240,
+        int(case.now) + 60,
+        int(case.now) + 60,
+    ]
+
+
+def test_a_failed_ring_is_observed_and_retried_without_a_second_notice(case: TickCase) -> None:
+    case.backend.view = LIVE
+    case.backend.failed_notice = True
+    assert case.tick(-1) == 1
+    assert seen(case) == [
+        ("notice-stored", MESSAGE, None),
+        ("ring-failed", MESSAGE, 0),
+        ("slot", "error"),
+        ("tick", None),
+    ]
+    case.lines.clear()
+    case.backend.failed_notice = False
+    case.backend.exits = True
+    assert case.tick() == 0
+    assert seen(case)[:2] == [("ring-accepted", MESSAGE, 1), ("old-gone", None, None)]
+    assert len(case.backend.posts) == 1
+
+
+def test_teardown_is_reported_only_with_the_proof_that_allows_a_start(case: TickCase) -> None:
+    case.backend.view = codex_view(OLD)
+    assert case.tick(-4) == 0
+    case.lines.clear()
+    case.backend.view = Snapshot(None, frozenset({OLD}), codex=True)
+    assert case.tick(-3) == 0
+    case.backend.view = Snapshot(NEW, frozenset({NEW}), codex=True)
+    assert case.tick(-2) == 0
+    assert seen(case) == [("slot", "awaiting_exit"), ("tick", None)] * 2
+    case.lines.clear()
+    case.backend.exits = True
+    assert case.tick(-1) == 0
+    assert seen(case) == [("old-gone", None, None), ("slot", "fired"), ("tick", None)]
+    assert case.backend.launches == []
+
+
+def test_a_session_still_in_the_inventory_is_not_reported_gone(case: TickCase) -> None:
+    case.backend.view = LIVE
+    assert case.tick(-4) == 0
+    case.lines.clear()
+    case.backend.view = Snapshot(None, frozenset({OLD}))
+    assert case.tick(1) == 0
+    assert seen(case) == [("slot", "awaiting_exit"), ("tick", None)]
+
+
+def test_a_sink_that_fails_on_phases_does_not_stop_the_restart(case: TickCase) -> None:
+    def emit(line: str) -> None:
+        if json.loads(line)["event"] == "phase":
+            raise OSError("log is full")
+        case.emit(line)
+
+    case.backend.view = LIVE
+    case.backend.exits = True
+    assert (
+        tick(case.path, case.dispatch, TickClock(lambda: case.now), apply=True, sink=Sink(emit))
+        == 0
+    )
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert case.journal.fired(case.slot)
+    assert [json.loads(line) for line in case.output] == [
+        {
+            "event": "slot",
+            "key": case.slot.key,
+            "action": "restart",
+            "status": "fired",
+            "session_id": NEW,
+            "at": int(case.now),
+        },
+        {
+            "event": "tick",
+            "apply": True,
+            "due": 1,
+            "errors": 0,
+            "unwritten_phases": 4,
+            "at": int(case.now),
+        },
+    ]
+
+
+def test_a_slow_sink_cannot_use_up_the_exit_wait(case: TickCase) -> None:
+    def emit(line: str) -> None:
+        case.emit(line)
+        if json.loads(line)["event"] == "phase":
+            case.clock.sleep(140)
+
+    start = case.clock.now
+    clock = TickClock(lambda: case.now + case.clock.now - start)
+    case.backend.view = LIVE
+    case.backend.exits = True
+    assert tick(case.path, case.dispatch, clock, apply=True, sink=Sink(emit)) == 0
+    assert json.loads(case.output[0])["status"] == "fired"
+    assert [(e["phase"], e["at"]) for e in case.phases] == [
+        ("notice-stored", int(case.now)),
+        ("ring-accepted", int(case.now)),
+        ("old-gone", int(case.now)),
+        ("launch-requested", int(case.now)),
+    ]
+    assert [json.loads(line)["event"] for line in case.lines] == ["slot", *["phase"] * 4, "tick"]
+
+
+def test_teardown_time_is_the_shared_poll_not_a_delayed_reconcile(
+    case: TickCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case.path.write_text(
+        "\n".join(
+            json.dumps({"agent": a, "action": "restart", "cron": "30 10 * * *"})
+            for a in ("first", "second")
+        )
+    )
+    launched: list[str] = []
+
+    def inspect(agent: str, prior: Intent | None = None) -> Snapshot:
+        if agent in launched:
+            return Snapshot(f"{agent}-new", frozenset({f"{agent}-new"}), launch_cause_for[agent])
+        if case.clock.now >= 30:
+            return EMPTY
+        return Snapshot(f"{agent}-old", frozenset({f"{agent}-old"}), "manual")
+
+    launch_cause_for: dict[str, str] = {}
+
+    def slow_launch(slot: Slot, intent: Intent) -> None:
+        launch_cause_for[slot.job.agent] = launch_cause(slot, intent)
+        launched.append(slot.job.agent)
+        case.clock.sleep(50)
+
+    def listed(timeout: float) -> frozenset[str]:
+        case.clock.sleep(30)
+        return frozenset()
+
+    monkeypatch.setattr(case.backend, "inspect", inspect)
+    monkeypatch.setattr(case.backend, "launch", slow_launch)
+    monkeypatch.setattr(case.backend, "listed", listed)
+    assert case.tick() == 0
+    assert launched == ["first", "second"]
+    gone = {str(e["key"]).split("__")[0]: e["at"] for e in case.phases if e["phase"] == "old-gone"}
+    assert gone == {"first": int(case.now) + 30, "second": int(case.now) + 30}
+    requested = [e["at"] for e in case.phases if e["phase"] == "launch-requested"]
+    assert requested == [int(case.now) + 30, int(case.now) + 80]
 
 
 def test_bad_row_reported_while_good_row_fires(case: TickCase) -> None:

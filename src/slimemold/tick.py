@@ -2,7 +2,7 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
@@ -129,6 +129,14 @@ class Work:
     slot: Slot
     intent: Intent
     deadline: float | None = None
+    gone_at: float | None = None
+
+
+Observe = Callable[[Slot, dict[str, object], float | None], None]
+
+
+def unobserved(slot: Slot, phase: dict[str, object], at: float | None) -> None:
+    return None
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,7 @@ class Dispatch:
     journal: Journal
     backend: Backend
     wait: Wait = Wait()
+    observe: Observe = unobserved
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -150,13 +159,17 @@ class Dispatch:
             message = self.backend.post(slot, old, intent.sending, sending)
             intent = replace(intent, sending=True, message=message)
             self.journal.save(slot, intent)
+            self.observe(slot, {"phase": "notice-stored", "message": message}, None)
         if not in_window(slot, now()):
             return Outcome("deferred", "slot expired before notification")
+        ring = {"message": message, "attempt": intent.notice_attempt}
         try:
             self.backend.notify(old, f"{slot.key}:notice:{intent.notice_attempt}", message)
         except DeliveryFailed:
             self.journal.save(slot, replace(intent, notice_attempt=intent.notice_attempt + 1))
+            self.observe(slot, {"phase": "ring-failed", **ring}, None)
             raise
+        self.observe(slot, {"phase": "ring-accepted", **ring}, None)
         return Work(slot, intent, self.wait.clock() + EXIT_WAIT)
 
     def inspect(self, slot: Slot, intent: Intent | None) -> Snapshot:
@@ -200,6 +213,8 @@ class Dispatch:
         if intent.generation and not self.backend.gone(intent.generation):
             return Outcome(unconfirmed(intent), "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
+        if intent.old is not None and decision.status in ("start", "fired"):
+            self.observe(slot, {"phase": "old-gone"}, work.gone_at)
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
@@ -209,6 +224,8 @@ class Dispatch:
             if view.failed_before_ready and view.cause == launch_cause(slot, intent):
                 intent = replace(intent, attempt=intent.attempt + 1)
                 self.journal.save(slot, intent)
+            cause = launch_cause(slot, intent)
+            self.observe(slot, {"phase": "launch-requested", "cause": cause}, None)
             self.backend.launch(slot, intent)
             decision = classify(slot, intent, self.inspect(slot, intent))
             if decision.status == "start":
@@ -218,7 +235,7 @@ class Dispatch:
         return decision
 
     def wait_for_exits(
-        self, work: list[Work], report: Callable[[Slot, Outcome], None]
+        self, work: list[Work], report: Callable[[Slot, Outcome], None], now: Callable[[], float]
     ) -> Iterator[Work]:
         yield from (w for w in work if w.deadline is None)
         waiting = {w.slot.key: w for w in work if w.deadline is not None}
@@ -250,8 +267,9 @@ class Dispatch:
                 if w.intent.old not in listed and w.intent.generation is not None
             }
             gone = self.backend.gone_in_round(generations) if generations else set()
+            observed = now()
             exited = [
-                w
+                replace(w, gone_at=observed)
                 for w in waiting.values()
                 if w.intent.old not in listed
                 and (w.intent.generation is None or w.intent.generation in gone)
@@ -270,9 +288,19 @@ class Log:
     now: Callable[[], float]
     errors: int = 0
     due: int = 0
+    unwritten: int = 0
+    held: list[tuple[dict[str, object], str]] = field(default_factory=list)
 
     def write(self, event: dict[str, object], trigger_id: str | None = None) -> None:
         self.sink.write(stamp(event, self.now()), trigger_id)
+
+    def publish(self) -> None:
+        held, self.held = self.held, []
+        for event, trigger_id in held:
+            try:
+                self.sink.write(event, trigger_id)
+            except (OSError, ValueError):
+                self.unwritten += 1
 
     def problem(self, event: str, reason: str) -> None:
         self.errors += 1
@@ -281,6 +309,16 @@ class Log:
     def slot(self, slot: Slot, result: Outcome) -> None:
         self.errors += int(result.status == "error")
         self.write(result.event(slot), slot.trigger_id)
+
+    def phase(self, slot: Slot, phase: dict[str, object], at: float | None) -> None:
+        event = stamp(
+            {"event": "phase", "key": slot.key, **phase}, self.now() if at is None else at
+        )
+        self.held.append((event, slot.trigger_id))
+
+    def summary(self, *, apply: bool) -> dict[str, object]:
+        lost = {"unwritten_phases": self.unwritten} if self.unwritten else {}
+        return {"event": "tick", "apply": apply, "due": self.due, "errors": self.errors, **lost}
 
 
 @dataclass(frozen=True)
@@ -331,6 +369,7 @@ def tick(
     sink: Sink = STDOUT,
 ) -> int:
     log = Log(sink, clock.now)
+    dispatch = replace(dispatch, observe=log.phase)
     try:
         with guarded_tick(dispatch.journal) if apply else nullcontext():
             jobs, invalid = parse_schedule(read_source(schedule))
@@ -340,7 +379,7 @@ def tick(
             for problem in invalid:
                 log.problem("bad-row", problem)
             work = plan_tick(jobs, dispatch, clock, log, apply=apply)
-            for pending in dispatch.wait_for_exits(work, log.slot):
+            for pending in dispatch.wait_for_exits(work, log.slot, clock.now):
                 try:
                     result = dispatch.reconcile(pending, clock.now)
                 except JOB_ERRORS as exc:
@@ -355,5 +394,7 @@ def tick(
             }
         )
         return int(exc.overdue)
-    log.write({"event": "tick", "apply": apply, "due": log.due, "errors": log.errors})
+    finally:
+        log.publish()
+    log.write(log.summary(apply=apply))
     return int(bool(log.errors))
