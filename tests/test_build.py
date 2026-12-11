@@ -15,6 +15,7 @@ from slimemold.store import NAME
 
 ROOT = Path(__file__).parent.parent
 SHA = "0123456789abcdef0123456789abcdef01234567"
+PLACEHOLDER = "$Format:%H$"
 
 
 def git(repo: Path, *args: str) -> bytes:
@@ -25,8 +26,8 @@ def git(repo: Path, *args: str) -> bytes:
     ).stdout
 
 
-def test_a_source_checkout_has_no_commit() -> None:
-    assert commit_of(ARCHIVED) is None
+def test_an_unexpanded_placeholder_is_no_commit() -> None:
+    assert commit_of(PLACEHOLDER) is None
 
 
 @pytest.mark.parametrize("commit", [SHA, SHA + "0" * 24])
@@ -40,6 +41,9 @@ def test_a_build_from_git_archive_reports_its_commit(tmp_path: Path) -> None:
         ROOT / "src/slimemold", repo / "src/slimemold", ignore=shutil.ignore_patterns("__pycache__")
     )
     shutil.copy(ROOT / ".gitattributes", repo / ".gitattributes")
+    if commit_of(ARCHIVED):
+        module = repo / "src/slimemold/_build.py"
+        module.write_text(module.read_text().replace(ARCHIVED, PLACEHOLDER))
     git(repo, "init", "--quiet")
     git(repo, "add", ".")
     git(repo, "commit", "--quiet", "-m", "sample")
