@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 
-from slimemold.service_policy import installed_recipients
+from slimemold import service_policy
 from slimemold.store import SCHEMA
 from slimemold.sync import load_settings
 
@@ -26,7 +26,7 @@ def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
 
 def config_parses(config: Path, home: Path) -> str:
     load_settings(config, account_home=home)
-    installed_recipients()
+    service_policy.installed_policy()
     return "config and service policy loaded"
 
 
@@ -71,6 +71,8 @@ def jobs_loaded(label: str, uid: int) -> str:
         check=False,
     )
     if result.returncode == NOT_FOUND:
+        if service_policy.installed_start_decision().decision == "paused":
+            return f"{label} is not loaded while the pause marker is present"
         raise ValueError(f"launchd has loaded 0 of 1 jobs: {label} is not loaded")
     if result.returncode != 0:
         raise ValueError(

@@ -194,6 +194,11 @@ def new_run_id() -> str:
     return f"run_{os.urandom(8).hex()}"
 
 
+def record_observation(path: Path, at: int, body: Mapping[str, object]) -> None:
+    with closing(connect(path)) as connection:
+        append(connection, Entry(at, new_run_id(), None, "event", body))
+
+
 def contended(exc: BaseException) -> bool:
     return isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode in (
         sqlite3.SQLITE_BUSY,

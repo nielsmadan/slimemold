@@ -9,6 +9,7 @@ import pytest
 
 from slimemold import __version__
 from slimemold.cli import main
+from slimemold.service_policy import ClockPolicy
 from slimemold.store import NAME, connect
 
 NAMES = ["binary_starts", "config_parses", "store_opens", "jobs_loaded"]
@@ -19,15 +20,16 @@ class Machine:
         self.config = base / "config.toml"
         self.state = base / "state"
         self.loaded = 0
+        self.pause_marker: Path | None = None
         self.config.write_text(
             'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
             'default_cwd = "c"\n[homes]\n'
         )
-        monkeypatch.setattr("slimemold.selfcheck.installed_recipients", self.policy)
+        monkeypatch.setattr("slimemold.service_policy.installed_policy", self.policy)
         monkeypatch.setattr("slimemold.selfcheck.subprocess.run", self.launchctl)
 
-    def policy(self) -> frozenset[str]:
-        return frozenset({"sample"})
+    def policy(self) -> ClockPolicy:
+        return ClockPolicy(frozenset({"sample"}), self.pause_marker)
 
     def launchctl(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith("/sample.clock")
@@ -103,10 +105,10 @@ def test_a_missing_config_fails_only_its_check(
 def test_a_refused_service_policy_fails_the_config_check(
     machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refused() -> frozenset[str]:
+    def refused() -> ClockPolicy:
         raise ValueError("clock policy must be an administrator-owned regular file")
 
-    monkeypatch.setattr("slimemold.selfcheck.installed_recipients", refused)
+    monkeypatch.setattr("slimemold.service_policy.installed_policy", refused)
     assert "administrator-owned" in failed(machine, capsys, "config_parses")
 
 
@@ -227,6 +229,36 @@ def test_an_unloaded_launch_agent_fails_the_jobs_check(
 ) -> None:
     machine.loaded = 113
     assert "0 of 1 jobs: sample.clock is not loaded" in failed(machine, capsys, "jobs_loaded")
+
+
+def test_an_unloaded_launch_agent_is_expected_with_a_confirmed_pause_marker(
+    machine: Machine, marker_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = 113
+    machine.pause_marker = marker_dir / "paused"
+    machine.pause_marker.write_text("held")
+    assert machine.check(capsys)[1]["jobs_loaded"] == (
+        True,
+        "sample.clock is not loaded while the pause marker is present",
+    )
+    assert machine.pause_marker.read_text() == "held"
+
+
+def test_an_unsafe_marker_directory_does_not_explain_an_unloaded_launch_agent(
+    machine: Machine, marker_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = 113
+    machine.pause_marker = marker_dir / "unavailable/paused"
+    assert "0 of 1 jobs" in failed(machine, capsys, "jobs_loaded")
+
+
+def test_a_pause_marker_does_not_explain_unavailable_launchd_evidence(
+    machine: Machine, marker_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = -15
+    machine.pause_marker = marker_dir / "paused"
+    machine.pause_marker.touch()
+    assert "could not ask launchd" in failed(machine, capsys, "jobs_loaded")
 
 
 def test_a_launchctl_that_cannot_run_fails_the_jobs_check(

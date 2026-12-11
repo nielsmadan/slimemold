@@ -88,6 +88,47 @@ def test_gaps_between_starts_are_unobserved_not_missed() -> None:
     assert job(run("run_a", NOW - 599))["unobserved_slots"] == []
 
 
+@pytest.mark.parametrize("name", ["clock-tick", "clock-nudge"])
+def test_observed_pauses_are_not_runs_and_do_not_hide_other_gaps(name: str) -> None:
+    before = NOW - 1800
+    after = NOW - 300
+    entries = [
+        *run("run_before", before, job=name),
+        Entry(
+            NOW - 1500,
+            "observed_pause",
+            None,
+            "event",
+            {"event": name.removeprefix("clock-"), "status": "paused", "apply": True},
+        ),
+        *run("run_after", after, job=name),
+    ]
+    result = job(entries, name=name)
+    assert result["last_run_at"] == after
+    assert result["unobserved_slots"] == [NOW - 1200, NOW - 900, NOW - 600]
+    assert (result["missed_slots"], result["failed_runs"]) == ([], [])
+
+
+def test_a_paused_tick_does_not_replace_the_last_run_or_lend_it_launchd_exit() -> None:
+    last_start = NOW - 600
+    entries = [
+        *run("run_before", last_start),
+        Entry(
+            NOW - 300,
+            "observed_pause",
+            None,
+            "event",
+            {"event": "tick", "status": "paused", "apply": True},
+        ),
+    ]
+    result = job(entries, Launchd(0))
+    assert (result["last_run_at"], result["last_success_at"]) == (last_start, last_start + 2)
+    assert result["launchd_last_exit"] is None
+    assert report(entries, Launchd(0))["warnings"] == [
+        "launchd evidence withheld: a pause was observed since the latest clock-tick run"
+    ]
+
+
 def test_a_long_run_overlapped_by_a_later_one_still_counts_its_recent_success() -> None:
     long_run = [
         Entry(NOW - 900, "run_long", None, "run-start", {"job": "clock-tick", "service": True}),

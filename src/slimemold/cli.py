@@ -6,12 +6,13 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from slimemold import __version__
+from slimemold import __version__, service_policy
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -21,8 +22,16 @@ from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
-from slimemold.service_policy import installed_recipients, service_home
-from slimemold.store import NAME, STORE_ERRORS, Page, Run, new_run_id, recording, window
+from slimemold.store import (
+    NAME,
+    STORE_ERRORS,
+    Page,
+    Run,
+    new_run_id,
+    record_observation,
+    recording,
+    window,
+)
 from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
@@ -66,6 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
+    policy = commands.add_parser("policy", help="inspect the installed clock policy")
+    policy_commands = policy.add_subparsers(dest="policy_command", required=True)
+    check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
+    check.add_argument("--json", action="store_true", help="print one JSON decision (always on)")
     health = commands.add_parser("health", help="report the health of the clock's jobs")
     health.add_argument("--json", action="store_true", help="print one JSON document (always on)")
     health.add_argument("--state-dir", type=Path, help="clock state directory to read")
@@ -88,37 +101,40 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def run_tick(args: argparse.Namespace) -> int:
-    env = child_environment(os.environ)
-    home = service_home() if args.as_clock else Path.home()
+@dataclass(frozen=True)
+class ClockPaths:
+    home: Path
+    config_home: Path
+    state_dir: Path
+    env: dict[str, str]
+
+
+def clock_paths(args: argparse.Namespace) -> ClockPaths:
     if args.as_clock:
-        if args.config is not None or args.schedule is not None or args.state_dir is not None:
+        if any((args.config, getattr(args, "schedule", None), args.state_dir)):
             raise ValueError("--as-clock uses installed policy and fixed config/state locations")
+        home = service_policy.service_home()
         env = {
             "HOME": str(home),
             "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
             "LANG": "en_US.UTF-8",
         }
-    state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
-    state_dir = (args.state_dir or state_home / "slimemold/clock").absolute()
-    plan = partial(tick_plan, args, env, home, state_dir)
-    if not args.apply:
-        return tick(*plan(), apply=False)
-    with recorded(state_dir / NAME, "clock-tick", service=args.as_clock) as run, failing(run):
-        schedule, dispatch = plan()
-        run.exit = tick(schedule, dispatch, apply=True, sink=Sink(record=run.record))
-    return 1 if run.failure else run.exit
-
-
-def tick_plan(
-    args: argparse.Namespace, env: dict[str, str], home: Path, state_dir: Path
-) -> tuple[Path, Dispatch]:
-    schedule: Path | None = args.schedule
-    recipients = installed_recipients() if args.as_clock else None
+    else:
+        home, env = Path.home(), child_environment(os.environ)
     config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+    state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
+    return ClockPaths(
+        home, config_home, (args.state_dir or state_home / "slimemold/clock").absolute(), env
+    )
+
+
+def run_tick(
+    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+) -> int:
+    schedule: Path | None = args.schedule
     if schedule is None:
         settings = load_settings(
-            args.config or config_home / "slimemold/config.toml", account_home=home
+            args.config or paths.config_home / "slimemold/config.toml", account_home=paths.home
         )
         schedule = settings.schedule_file
         if schedule is None:
@@ -129,10 +145,12 @@ def tick_plan(
                 raise ValueError("no configured clock_recipients allowed by installed policy")
         if (
             args.apply
-            and (config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve()
+            and (paths.config_home / "bellhop/config.toml").resolve()
+            != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
-    return schedule, Dispatch(Journal(state_dir), Services(env, recipients))
+    dispatch = Dispatch(Journal(paths.state_dir), Services(paths.env, recipients))
+    return tick(schedule, dispatch, apply=args.apply, sink=sink)
 
 
 def run_health(args: argparse.Namespace) -> int:
@@ -209,43 +227,26 @@ def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[R
     return recording(path, start, new_run_id(), time.time, report_store)
 
 
-def run_nudge(args: argparse.Namespace) -> int:
-    env = child_environment(os.environ)
-    home = service_home() if args.as_clock else Path.home()
-    if args.as_clock:
-        if args.config is not None or args.state_dir is not None:
-            raise ValueError("--as-clock uses installed policy and fixed config/state locations")
-        env = {
-            "HOME": str(home),
-            "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-        }
-    state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
-    state_dir = (args.state_dir or state_home / "slimemold/clock").absolute()
-    if not args.apply:
-        STDOUT.write(nudge_command(args, env, home, state_dir))
-        return 0
-    with recorded(state_dir / NAME, "clock-nudge", service=args.as_clock) as run, failing(run):
-        Sink(record=run.record).write(nudge_command(args, env, home, state_dir))
-    return 1 if run.failure else run.exit
-
-
-def nudge_command(
-    args: argparse.Namespace, env: dict[str, str], home: Path, state_dir: Path
-) -> dict[str, object]:
-    recipients = installed_recipients() if args.as_clock else None
-    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
+def run_nudge(
+    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+) -> int:
     settings = load_settings(
-        args.config or config_home / "slimemold/config.toml", account_home=home
+        args.config or paths.config_home / "slimemold/config.toml", account_home=paths.home
     )
     if settings.nudge is None:
-        return stamp({"event": "nudge", "status": "disabled"}, time.time())
+        sink.write(stamp({"event": "nudge", "status": "disabled"}, time.time()))
+        return 0
     if recipients is not None:
         recipients = recipients & settings.clock_recipients
-    services = Services(env, recipients)
+    services = Services(paths.env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    return nudge_once(settings.nudge, settings.schedule_file, services, state_dir, apply=args.apply)
+    sink.write(
+        nudge_once(
+            settings.nudge, settings.schedule_file, services, paths.state_dir, apply=args.apply
+        )
+    )
+    return 0
 
 
 def nudge_once(
@@ -288,12 +289,73 @@ def nudge_once(
     )
 
 
+def report_pause(
+    command: str, store: Path, decision: service_policy.StartDecision, *, apply: bool
+) -> None:
+    now = int(time.time())
+    event = stamp(
+        {
+            "event": command,
+            "status": "paused",
+            "decision": decision.decision,
+            "reason": decision.reason,
+            "apply": apply,
+        },
+        now,
+    )
+    STDOUT.write(event)
+    if apply:
+        try:
+            record_observation(store, now, event)
+        except STORE_ERRORS as exc:
+            to_stderr(json.dumps(error_event("pause-history", exc)))
+
+
+def run_clock(args: argparse.Namespace) -> int:
+    paths = clock_paths(args)
+    store = paths.state_dir / NAME
+    recipients = None
+    policy_error = None
+    if args.as_clock:
+        try:
+            policy = service_policy.installed_policy()
+        except service_policy.POLICY_ERRORS as exc:
+            policy_error = exc
+        else:
+            decision = service_policy.pause_decision(policy.pause_marker)
+            if decision.decision != "allowed":
+                report_pause(args.command, store, decision, apply=args.apply)
+                return 0
+            recipients = policy.recipients
+
+    command = run_tick if args.command == "tick" else run_nudge
+
+    def execute(sink: Sink) -> int:
+        if policy_error is not None:
+            raise policy_error
+        return command(args, paths, recipients, sink)
+
+    if not args.apply:
+        return execute(STDOUT)
+    with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
+        run.exit = execute(Sink(record=run.record))
+    return 1 if run.failure else run.exit
+
+
 def clock_command(args: argparse.Namespace) -> int:
     try:
-        return run_tick(args) if args.command == "tick" else run_nudge(args)
+        return run_clock(args)
     except CLOCK_ERRORS as exc:
         to_stderr(json.dumps(error_event(args.command, exc)))
         return 1
+
+
+def run_start_check() -> int:
+    decision = service_policy.installed_start_decision()
+    print(
+        json.dumps({"schema_version": 1, "decision": decision.decision, "reason": decision.reason})
+    )
+    return {"allowed": 0, "paused": 75, "unavailable": 69}[decision.decision]
 
 
 def prepare_rollback(directory: Path) -> int:
@@ -318,9 +380,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
     if args.command in ("tick", "nudge"):
         return clock_command(args)
-    reports = {"health": run_health, "selfcheck": run_selfcheck}
-    if args.command in reports:
-        return reports[args.command](args)
+    queries: dict[str, Callable[[], int]] = {
+        "health": partial(run_health, args),
+        "selfcheck": partial(run_selfcheck, args),
+        "policy": run_start_check,
+    }
+    if args.command in queries:
+        return queries[args.command]()
     if args.command == "sync":
         try:
             names = synchronize(load_settings(args.config))

@@ -2,16 +2,35 @@ import os
 import pwd
 import stat
 import tomllib
+from collections import deque
+from dataclasses import dataclass
+from os import access, fstat, getuid, lstat
 from pathlib import Path
+from typing import Literal
 
 from slimemold.layout import valid_name
+
+POLICY_ERRORS = (OSError, ValueError)
+MAX_DIRECTORY_LINKS = 40
+
+
+@dataclass(frozen=True)
+class ClockPolicy:
+    recipients: frozenset[str]
+    pause_marker: Path | None = None
+
+
+@dataclass(frozen=True)
+class StartDecision:
+    decision: Literal["allowed", "paused", "unavailable"]
+    reason: str
 
 
 def service_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
-def read_policy(anchor: Path, owner: int) -> frozenset[str]:
+def read_policy(anchor: Path, owner: int) -> ClockPolicy:
     directory = anchor / "slimemold"
     for parent in (anchor, directory):
         attrs = parent.lstat()
@@ -26,16 +45,97 @@ def read_policy(anchor: Path, owner: int) -> frozenset[str]:
         if attrs.st_uid != owner or attrs.st_mode & 0o022 or not stat.S_ISREG(attrs.st_mode):
             raise ValueError("clock policy must be an administrator-owned regular file")
         data = tomllib.load(stream)
+    unknown = data.keys() - {"clock_recipients", "pause_marker"}
+    if unknown:
+        raise ValueError(f"unknown clock policy keys: {', '.join(sorted(unknown))}")
     recipients = data.get("clock_recipients")
     if (
-        set(data) != {"clock_recipients"}
-        or not isinstance(recipients, list)
+        not isinstance(recipients, list)
         or not recipients
         or not all(isinstance(s, str) and valid_name(s) for s in recipients)
     ):
         raise ValueError("clock policy requires a nonempty clock_recipients list")
-    return frozenset(recipients)
+    marker = marker_path(data["pause_marker"]) if "pause_marker" in data else None
+    return ClockPolicy(frozenset(recipients), marker)
 
 
-def installed_recipients() -> frozenset[str]:
-    return read_policy(Path("/etc").resolve(), 0)
+def marker_path(value: object) -> Path:
+    if isinstance(value, str) and "\0" not in value and not value.endswith(("/", "/.")):
+        path = Path(value)
+        if path.is_absolute() and path.name and ".." not in path.parts:
+            return path
+    raise ValueError("pause_marker must be an absolute file path without '..'")
+
+
+def installed_policy() -> ClockPolicy:
+    return read_policy(Path("/etc").resolve(strict=True), 0)
+
+
+def require_protected_directory(directory: Path, attrs: os.stat_result, uid: int) -> None:
+    if not stat.S_ISDIR(attrs.st_mode):
+        raise ValueError(f"{directory} is not a directory")
+    if attrs.st_uid == uid or attrs.st_mode & 0o022 or access(directory, os.W_OK):
+        raise ValueError(f"{directory} is not protected from writes by the shared user or others")
+
+
+def protected_marker_directory(directory: Path, uid: int) -> Path:
+    root = Path(directory.anchor)
+    current = root
+    require_protected_directory(current, lstat(current), uid)
+    pending = deque(directory.parts[1:])
+    links = 0
+    while pending:
+        name = pending.popleft()
+        if name == "..":
+            current = current.parent
+            continue
+        candidate = current / name
+        attrs = lstat(candidate)
+        if not stat.S_ISLNK(attrs.st_mode):
+            require_protected_directory(candidate, attrs, uid)
+            current = candidate
+            continue
+        links += 1
+        if links > MAX_DIRECTORY_LINKS:
+            raise ValueError(f"too many directory symlinks for {directory}")
+        target = candidate.readlink()
+        if target.is_absolute():
+            current = root
+            pending.extendleft(reversed(target.parts[1:]))
+        else:
+            pending.extendleft(reversed(target.parts))
+    return current
+
+
+def pause_decision(marker: Path | None) -> StartDecision:
+    if marker is None:
+        return StartDecision("allowed", "pause marker not configured")
+    try:
+        uid = getuid()
+        directory = protected_marker_directory(marker.parent, uid)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except POLICY_ERRORS as exc:
+        return StartDecision("unavailable", f"cannot trust pause marker directory: {exc}")
+    try:
+        require_protected_directory(directory, fstat(fd), uid)
+        return marker_status(fd, marker.name)
+    except POLICY_ERRORS as exc:
+        return StartDecision("unavailable", f"cannot check pause marker: {exc}")
+    finally:
+        os.close(fd)
+
+
+def marker_status(directory: int, name: str) -> StartDecision:
+    try:
+        os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return StartDecision("allowed", "pause marker absent")
+    return StartDecision("paused", "pause marker present")
+
+
+def installed_start_decision() -> StartDecision:
+    try:
+        policy = installed_policy()
+    except POLICY_ERRORS as exc:
+        return StartDecision("unavailable", f"cannot read clock policy: {exc}")
+    return pause_decision(policy.pause_marker)
