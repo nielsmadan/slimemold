@@ -115,8 +115,13 @@ def action(record: Record) -> Document:
         result["job"] = string(body, "job")
     elif entry.kind == "run-finish":
         result["exit"] = body["exit"]
+        if "duration_ms" in body:
+            result["duration_ms"] = body["duration_ms"]
     elif "decision" in body:
         result["decision"] = string(body, "decision")
+    for field in ("message", "session_id", "cause"):
+        if (reference := string(body, field)) is not None:
+            result[field] = reference
     return result
 
 
