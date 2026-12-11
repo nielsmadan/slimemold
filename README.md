@@ -176,17 +176,19 @@ When every member has been idle for `idle_minutes`, it sends one Callboard DM to
 
 ## Alerts
 
-The clock can tell a person when one of its own runs fails. It is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
+The clock can tell a person when one of its own runs fails, through [stagedoor](https://github.com/nielsmadan/stagedoor). It is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
 
 ```toml
-command = ["/opt/bin/stagedoor", "send", "alerts", "--from", "slimemold", "--key", "{key}"]
+room = "alerts"
 ```
 
-`command` is an argv list with an absolute program path, never a shell string. Exactly one argument contains `{key}`, which is replaced by a key that names the failed run, so a channel that drops repeated keys shows each failure once. The message text arrives on standard input.
+`room` is the stagedoor room the messages go to. The command is fixed: the clock runs `stagedoor send <room> --from slimemold --key <key>` from its own `PATH`, with the message text on standard input. The file chooses a room and nothing else.
 
-After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on, and runs the command once per failed run: the job, its exit status, when it finished and the error it recorded. More than three failures at once are three messages and one that counts the rest. The first run after the file appears only notes where the history ends, so turning alerts on never reports old failures.
+After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on and sends one message per failed run: the job, its exit status, when it finished and the error it recorded. A history row it cannot read is reported the same way, since a failed run may be behind it. Each message has one key for good, `slimemold-run-<run id>` or `slimemold-history-row-<seq>`, so a send whose answer was lost is repeated under the same key and stagedoor shows it once. At most three messages go out per run of the clock; the rest follow at the next ones, in order.
 
-The command runs with the clock's own environment and is stopped, with everything it started, after 10 seconds. A command that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run; it never changes the exit status of the `nudge`. How far it got is kept in `alerts.json` in the clock's state directory.
+Turning alerts on never reports old failures: the first run after the file appears only notes where the history ends. Removing the file forgets that position, so what fails while alerts are off is not reported when they come back.
+
+A send is stopped, with everything it started, after 10 seconds. A send that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run; it never changes the exit status of the `nudge`. How far it got is kept in `alerts.json` in the clock's state directory. If that file is damaged, nothing is sent and it is left as it is for repair, with the same error event.
 
 The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
 

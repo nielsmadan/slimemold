@@ -335,17 +335,20 @@ NUDGE = ["nudge", "--as-clock", "--apply"]
 
 
 class Alerting:
-    def __init__(self, clock_home: Path, tmp_path: Path) -> None:
+    def __init__(self, clock_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.config = clock_home.parents[3] / ".config/slimemold"
         self.position = clock_home / "alerts.json"
         self.sent = tmp_path / "alerts-sent"
-        self.script = tmp_path / "send-alert"
+        self.script = tmp_path / "stagedoor"
         self.store = clock_home / NAME
+        self.record = f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {self.sent}'
         without_nudges(clock_home)
-        self.sender(f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {self.sent}')
-        (self.config / "alerts.toml").write_text(
-            f'command = ["{self.script}", "room", "--key", "{{key}}"]\n'
-        )
+        self.sender(self.record)
+        monkeypatch.setattr("slimemold.alerts.SENDER", str(self.script))
+        self.enable()
+
+    def enable(self) -> None:
+        (self.config / "alerts.toml").write_text('room = "sample-room"\n')
 
     def sender(self, body: str) -> None:
         self.script.write_text(f"#!/bin/sh\n{body}\n")
@@ -361,10 +364,15 @@ class Alerting:
     def messages(self) -> list[str]:
         return self.sent.read_text().splitlines() if self.sent.exists() else []
 
+    def keys(self) -> list[str]:
+        return [line.rsplit(" ", 1)[1] for line in self.messages()[::3]]
+
 
 @pytest.fixture
-def alerting(clock_home: Path, policy: Path, tmp_path: Path) -> Alerting:
-    return Alerting(clock_home, tmp_path)
+def alerting(
+    clock_home: Path, policy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Alerting:
+    return Alerting(clock_home, tmp_path, monkeypatch)
 
 
 def test_turning_alerts_on_sends_nothing_from_earlier_history(alerting: Alerting) -> None:
@@ -375,14 +383,25 @@ def test_turning_alerts_on_sends_nothing_from_earlier_history(alerting: Alerting
     assert json.loads(alerting.position.read_text()) == {"after": last}
 
 
-def test_a_failed_service_run_is_alerted_once(
-    alerting: Alerting, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_turning_alerts_off_and_on_again_skips_what_failed_in_between(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    (alerting.config / "alerts.toml").unlink()
+    alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert not alerting.position.exists()
+    alerting.enable()
+    assert main(NUDGE) == 0
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{later}"]
+
+
+def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
     assert main(NUDGE) == 0
     failed = alerting.failed_tick()
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
     arguments, text, home = alerting.messages()
-    assert arguments == f"room --key slimemold-run-{failed}"
+    assert arguments == f"send sample-room --from slimemold --key slimemold-run-{failed}"
     assert text.startswith("clock-tick failed with exit 1 at ") and text.endswith(
         " UTC: line 1: Expecting value: line 1 column 1 (char 0)"
     )
@@ -397,20 +416,73 @@ def test_an_alert_that_cannot_be_sent_is_reported_and_tried_again(
     assert main(NUDGE) == 0
     before = alerting.position.read_text()
     failed = alerting.failed_tick()
-    working = alerting.script.read_text()
     alerting.sender("echo no route >&2; exit 3")
     capsys.readouterr()
     assert main(NUDGE) == 0
     error = json.loads(capsys.readouterr().err)
     assert (error["event"], error["status"]) == ("alert", "error")
-    assert error["error"] == "alert command exited 3: no route"
+    assert error["error"] == f"{alerting.script} send exited 3: no route"
     assert alerting.position.read_text() == before
-    alerting.script.write_text(working)
+    alerting.sender(alerting.record)
     assert main(NUDGE) == 0
-    assert alerting.messages()[0] == f"room --key slimemold-run-{failed}"
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
 
 
-def test_a_hung_alert_command_is_stopped_with_everything_it_started(
+def test_a_send_whose_acknowledgement_is_lost_is_retried_under_the_same_key(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    failed = [alerting.failed_tick() for _ in range(5)]
+    alerting.sender(f"{alerting.record}\nexit 3")
+    assert main(NUDGE) == 0
+    alerting.sender(alerting.record)
+    assert (main(NUDGE), main(NUDGE), main(NUDGE)) == (0, 0, 0)
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in [failed[0], *failed]]
+
+
+def test_at_most_three_alerts_go_out_per_nudge_and_the_rest_follow(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    failed = [alerting.failed_tick() for _ in range(5)]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in failed[:3]]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in failed]
+
+
+def test_a_damaged_position_sends_nothing_and_is_kept_for_repair(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    good = alerting.position.read_text()
+    failed = alerting.failed_tick()
+    alerting.position.write_text(good[:5])
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert "unreadable alert position" in json.loads(capsys.readouterr().err)["error"]
+    assert (alerting.position.read_text(), alerting.messages()) == (good[:5], [])
+    alerting.position.write_text(good)
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_a_failed_run_with_a_damaged_start_is_alerted_as_an_unreadable_row(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        (start,) = connection.execute(
+            "SELECT max(seq) FROM events WHERE kind = 'run-start'"
+        ).fetchone()
+        connection.execute("UPDATE events SET body = '{}' WHERE seq = ?", (start,))
+    assert (main(TICK), main(NUDGE)) == (0, 0)
+    assert alerting.keys() == [f"slimemold-history-row-{start}"]
+    assert "unreadable (invalid run-start body)" in alerting.messages()[1]
+    assert main(NUDGE) == 0
+    assert len(alerting.keys()) == 1
+
+
+def test_a_hung_sender_is_stopped_with_everything_it_started(
     alerting: Alerting, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(NUDGE) == 0
@@ -433,19 +505,3 @@ def test_without_an_alerts_file_nothing_is_sent_or_remembered(
     assert main(NUDGE) == 0
     assert capsys.readouterr().err == ""
     assert not alerting.position.exists() and alerting.messages() == []
-
-
-def test_alerts_sent_before_a_failed_send_are_not_sent_again(
-    alerting: Alerting, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert main(NUDGE) == 0
-    first, second = alerting.failed_tick(), alerting.failed_tick()
-    calls = tmp_path / "calls"
-    record = f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {alerting.sent}'
-    alerting.sender(f'echo call >> {calls}\n[ "$(wc -l < {calls})" -eq 2 ] && exit 3\n{record}')
-    assert (main(NUDGE), main(NUDGE)) == (0, 0)
-    assert alerting.messages()[::3] == [
-        f"room --key slimemold-run-{first}",
-        f"room --key slimemold-run-{second}",
-    ]
-    assert len(calls.read_text().splitlines()) == 3

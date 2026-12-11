@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.alerts import Alert, Failure, alerts, failures, load_command, load_position
-from slimemold.store import Entry, Record
+from slimemold.alerts import Alert, alerts, load_position, load_room, save_position
+from slimemold.store import Entry, Page, Problem, Record
 
 
 def run(
@@ -19,7 +19,7 @@ def run(
     return [Record(first + offset, entry) for offset, entry in enumerate(entries)]
 
 
-def test_failed_service_runs_after_the_position_are_failures() -> None:
+def test_each_failed_service_run_after_the_position_is_one_alert_keyed_by_its_run() -> None:
     records = [
         *run("run_before", 1, 1),
         *run("run_ok", 3, 0),
@@ -27,68 +27,74 @@ def test_failed_service_runs_after_the_position_are_failures() -> None:
         *run("run_failed", 7, 1, error="schedule unreadable"),
         *run("run_silent", 10, 2),
     ]
-    assert failures(records, 2) == [
-        Failure(9, "run_failed", "clock-tick", 1_800_000_060, 1, "schedule unreadable"),
-        Failure(11, "run_silent", "clock-tick", 1_800_000_060, 2, None),
-    ]
-
-
-def test_each_failure_is_one_alert_keyed_by_its_run() -> None:
-    failed = [Failure(9, "run_failed", "clock-tick", 1_800_000_060, 1, "schedule unreadable")]
-    assert alerts(failed) == [
+    assert alerts(Page(records, [], 11), 2) == [
         Alert(
             "slimemold-run-run_failed",
             "clock-tick failed with exit 1 at 2027-01-15 08:01 UTC: schedule unreadable",
             9,
-        )
+        ),
+        Alert(
+            "slimemold-run-run_silent", "clock-tick failed with exit 2 at 2027-01-15 08:01 UTC", 11
+        ),
     ]
 
 
-def test_failures_beyond_the_batch_are_summed_up_in_one_alert() -> None:
-    failed = [Failure(n, f"run_{n}", "clock-nudge", 1_800_000_060, 1, None) for n in range(1, 6)]
-    sent = alerts(failed)
-    assert [(a.key, a.through) for a in sent] == [
-        ("slimemold-run-run_1", 1),
-        ("slimemold-run-run_2", 2),
-        ("slimemold-run-run_3", 3),
-        ("slimemold-runs-through-run_5", 5),
-    ]
-    assert sent[-1].text == (
-        "2 more clock runs failed since; the latest: "
-        "clock-nudge failed with exit 1 at 2027-01-15 08:01 UTC"
+def test_an_unreadable_row_after_the_position_is_an_alert_in_row_order() -> None:
+    page = Page(
+        [*run("run_failed", 5, 1)],
+        [Problem(2, "invalid run-start body"), Problem(4, "invalid run-start body")],
+        6,
     )
+    assert alerts(page, 3) == [
+        Alert(
+            "slimemold-history-row-4",
+            "clock history row 4 is unreadable (invalid run-start body); a failed run may be hidden",
+            4,
+        ),
+        Alert(
+            "slimemold-run-run_failed", "clock-tick failed with exit 1 at 2027-01-15 08:01 UTC", 6
+        ),
+    ]
 
 
 def test_no_alerts_file_means_alerting_is_off(tmp_path: Path) -> None:
-    assert load_command(tmp_path / "alerts.toml") is None
+    assert load_room(tmp_path / "alerts.toml") is None
 
 
-def test_the_alert_command_is_read_as_an_argv_list(tmp_path: Path) -> None:
+def test_the_room_is_read_from_the_alerts_file(tmp_path: Path) -> None:
     path = tmp_path / "alerts.toml"
-    path.write_text('command = ["/bin/send", "room", "--key", "{key}"]\n')
-    assert load_command(path) == ("/bin/send", "room", "--key", "{key}")
+    path.write_text('room = "alerts"\n')
+    assert load_room(path) == "alerts"
 
 
 @pytest.mark.parametrize(
     "text",
     [
-        'command = "/bin/send {key}"\n',
-        "command = []\n",
-        'command = ["send", "{key}"]\n',
-        'command = ["/bin/send"]\n',
-        'command = ["/bin/send", "{key}", "{key}"]\n',
-        'command = ["/bin/send", "{key}"]\nroom = "alerts"\n',
+        "",
+        "room = 5\n",
+        'room = "--help"\n',
+        'room = "alerts now"\n',
+        'room = "alerts"\ncommand = ["/bin/sh"]\n',
     ],
 )
-def test_a_malformed_alert_command_is_refused(text: str, tmp_path: Path) -> None:
+def test_a_malformed_alerts_file_is_refused(text: str, tmp_path: Path) -> None:
     path = tmp_path / "alerts.toml"
     path.write_text(text)
-    with pytest.raises(ValueError, match="expected command"):
-        load_command(path)
+    with pytest.raises(ValueError, match="expected only room"):
+        load_room(path)
 
 
-@pytest.mark.parametrize("text", ["", "not json", "[]", '{"after": "7"}', '{"after": true}'])
-def test_an_unreadable_position_counts_as_none(text: str, tmp_path: Path) -> None:
+def test_a_saved_position_is_read_back_and_a_missing_one_is_none(tmp_path: Path) -> None:
+    path = tmp_path / "alerts.json"
+    assert load_position(path) is None
+    save_position(path, 7)
+    assert load_position(path) == 7
+
+
+@pytest.mark.parametrize("text", ["", '{"after": 1', "[]", '{"after": "7"}', '{"after": true}'])
+def test_a_damaged_position_is_an_error_and_is_left_alone(text: str, tmp_path: Path) -> None:
     path = tmp_path / "alerts.json"
     path.write_text(text)
-    assert load_position(path) is None
+    with pytest.raises(ValueError, match="unreadable alert position"):
+        load_position(path)
+    assert path.read_text() == text

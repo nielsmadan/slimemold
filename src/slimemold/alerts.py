@@ -3,26 +3,46 @@ import os
 import signal
 import subprocess
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from slimemold.health import reported_error
-from slimemold.store import Record
+from slimemold.layout import valid_name
+from slimemold.store import Page
 
-KEY = "{key}"
+SENDER = "stagedoor"
+LABEL = "slimemold"
 BATCH = 3
 SEND_TIMEOUT = 10
 TEXT_LIMIT = 300
 
 
+def load_room(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    data = tomllib.loads(text)
+    room = data.get("room") if data.keys() == {"room"} else None
+    if not isinstance(room, str) or not valid_name(room):
+        raise ValueError(f"{path}: expected only room, the name of the room alerts go to")
+    return room
+
+
 def load_position(path: Path) -> int | None:
     try:
-        after = json.loads(path.read_text())["after"]
-    except (OSError, ValueError, KeyError, TypeError):
+        text = path.read_text()
+    except FileNotFoundError:
         return None
-    return after if type(after) is int else None
+    try:
+        after = json.loads(text)["after"]
+    except (ValueError, KeyError, TypeError):
+        after = None
+    if type(after) is not int:
+        raise ValueError(f"{path}: unreadable alert position; nothing sent and the file left alone")
+    return after
 
 
 def save_position(path: Path, after: int) -> None:
@@ -32,43 +52,20 @@ def save_position(path: Path, after: int) -> None:
 
 
 @dataclass(frozen=True)
-class Failure:
-    seq: int
-    run_id: str
-    job: str
-    at: int
-    exit: int
-    error: str | None
-
-
-@dataclass(frozen=True)
 class Alert:
     key: str
     text: str
     through: int
 
 
-def load_command(path: Path) -> tuple[str, ...] | None:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    data = tomllib.loads(text)
-    command = data.get("command") if data.keys() == {"command"} else None
-    if (
-        not isinstance(command, list)
-        or not command
-        or not all(isinstance(arg, str) for arg in command)
-        or not Path(command[0]).is_absolute()
-        or sum(KEY in arg for arg in command) != 1
-    ):
-        raise ValueError(
-            f"{path}: expected command, an argv list with an absolute program and one {KEY}"
-        )
-    return tuple(command)
+def failed_run(job: str, at: int, exit: int, error: str | None) -> str:
+    when = datetime.fromtimestamp(at, UTC)
+    reason = f": {error[:TEXT_LIMIT]}" if error else ""
+    return f"{job} failed with exit {exit} at {when:%Y-%m-%d %H:%M} UTC{reason}"
 
 
-def failures(records: Sequence[Record], after: int) -> list[Failure]:
+def alerts(page: Page, after: int) -> list[Alert]:
+    records = page.records
     jobs = {
         r.entry.run_id: str(r.entry.body["job"])
         for r in records
@@ -79,14 +76,11 @@ def failures(records: Sequence[Record], after: int) -> list[Failure]:
         for r in records
         if (error := reported_error(r.entry.body)) is not None
     }
-    return [
-        Failure(
+    failures = [
+        Alert(
+            f"slimemold-run-{r.entry.run_id}",
+            failed_run(jobs[r.entry.run_id], r.entry.at, exit, errors.get(r.entry.run_id)),
             r.seq,
-            r.entry.run_id,
-            jobs[r.entry.run_id],
-            r.entry.at,
-            exit,
-            errors.get(r.entry.run_id),
         )
         for r in records
         if r.entry.kind == "run-finish"
@@ -95,25 +89,20 @@ def failures(records: Sequence[Record], after: int) -> list[Failure]:
         and isinstance(exit := r.entry.body.get("exit"), int)
         and exit != 0
     ]
+    unreadable = [
+        Alert(
+            f"slimemold-history-row-{p.seq}",
+            f"clock history row {p.seq} is unreadable ({p.message}); a failed run may be hidden",
+            p.seq,
+        )
+        for p in page.problems
+        if p.seq > after
+    ]
+    return sorted([*failures, *unreadable], key=lambda alert: alert.through)
 
 
-def describe(failure: Failure) -> str:
-    when = datetime.fromtimestamp(failure.at, UTC)
-    reason = f": {failure.error[:TEXT_LIMIT]}" if failure.error else ""
-    return f"{failure.job} failed with exit {failure.exit} at {when:%Y-%m-%d %H:%M} UTC{reason}"
-
-
-def alerts(failed: Sequence[Failure]) -> list[Alert]:
-    first = [Alert(f"slimemold-run-{f.run_id}", describe(f), f.seq) for f in failed[:BATCH]]
-    rest = failed[BATCH:]
-    if not rest:
-        return first
-    more = f"{len(rest)} more clock runs failed since; the latest: {describe(rest[-1])}"
-    return [*first, Alert(f"slimemold-runs-through-{rest[-1].run_id}", more, rest[-1].seq)]
-
-
-def send(command: Sequence[str], alert: Alert, env: Mapping[str, str]) -> None:
-    argv = [arg.replace(KEY, alert.key) for arg in command]
+def send(room: str, alert: Alert, env: Mapping[str, str]) -> None:
+    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key]
     with subprocess.Popen(
         argv,
         env=env,
@@ -128,8 +117,8 @@ def send(command: Sequence[str], alert: Alert, env: Mapping[str, str]) -> None:
         except subprocess.TimeoutExpired:
             os.killpg(child.pid, signal.SIGKILL)
             child.communicate()
-            raise RuntimeError(f"alert command timed out after {SEND_TIMEOUT} seconds") from None
+            raise RuntimeError(f"{SENDER} send timed out after {SEND_TIMEOUT} seconds") from None
     if child.returncode != 0:
         raise RuntimeError(
-            f"alert command exited {child.returncode}: {problem.strip()[:TEXT_LIMIT]}"
+            f"{SENDER} send exited {child.returncode}: {problem.strip()[:TEXT_LIMIT]}"
         )

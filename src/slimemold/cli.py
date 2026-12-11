@@ -14,14 +14,7 @@ from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
 from slimemold._build import ARCHIVED, Build, commit_of
-from slimemold.alerts import (
-    alerts,
-    failures,
-    load_command,
-    load_position,
-    save_position,
-    send,
-)
+from slimemold.alerts import BATCH, alerts, load_position, load_room, save_position, send
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -428,20 +421,23 @@ def run_clock(args: argparse.Namespace) -> int:
 def alert_failures(paths: ClockPaths, store: Path) -> None:
     position = paths.state_dir / "alerts.json"
     try:
-        command = load_command(paths.config_home / "slimemold/alerts.toml")
-        if command is None:
+        room = load_room(paths.config_home / "slimemold/alerts.toml")
+        if room is None:
+            position.unlink(missing_ok=True)
             return
         after = load_position(position)
         if after is None:
             save_position(position, latest_seq(store))
             return
-        records = finished_after(store, after).records
-        for alert in alerts(failures(records, after)):
-            send(command, alert, paths.env)
+        page = finished_after(store, after)
+        due = alerts(page, after)
+        for alert in due[:BATCH]:
+            send(room, alert, paths.env)
             save_position(position, alert.through)
-        finished = [r.seq for r in records if r.entry.kind == "run-finish"]
-        if finished and max(finished) > after:
-            save_position(position, max(finished))
+        seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
+        end = max([after, *seen, *(alert.through for alert in due)])
+        if len(due) <= BATCH and end > after:
+            save_position(position, end)
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
         to_stderr(json.dumps(error_event("alert", exc)))
 
