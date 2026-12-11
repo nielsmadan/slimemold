@@ -1,5 +1,6 @@
 import sqlite3
 import stat
+import time
 from contextlib import AbstractContextManager, closing
 from pathlib import Path
 
@@ -114,6 +115,41 @@ def test_a_store_failure_is_reported_when_the_work_raises(case: Case) -> None:
     assert [r.run_id for r in case.failed] == ["run_a"]
     assert "DatabaseError" in str(case.failed[0].failure)
     assert case.path.read_text() == "not a database"
+
+
+def test_a_locked_store_does_not_delay_the_work(case: Case) -> None:
+    connect(case.path).close()
+    lock = sqlite3.connect(case.path, isolation_level=None)
+    lock.execute("BEGIN EXCLUSIVE")
+    began = time.monotonic()
+    with case.run(1, 3) as run:
+        run.record({"event": "slot", "at": 2}, "slot:test__20260101-1030")
+        assert time.monotonic() - began < 1
+        assert (run.failure, len(run.pending)) == (None, 2)
+        lock.execute("ROLLBACK")
+        lock.close()
+    assert case.failed == []
+    assert [(r.seq, r.entry.kind, r.entry.at) for r in read(case.path).records] == [
+        (1, "run-start", 1),
+        (2, "event", 2),
+        (3, "run-finish", 3),
+    ]
+
+
+def test_a_store_still_locked_at_the_end_is_reported(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("slimemold.store.FINISH_WAIT", 0.05)
+    connect(case.path).close()
+    worked = []
+    with closing(sqlite3.connect(case.path, isolation_level=None)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        with case.run(1, 2):
+            worked.append(True)
+        lock.execute("ROLLBACK")
+    assert worked == [True]
+    assert [r.failure for r in case.failed] == ["OperationalError: database is locked"]
+    assert read(case.path) == Page([], [], 0)
 
 
 def test_a_symlinked_store_is_not_opened(case: Case) -> None:

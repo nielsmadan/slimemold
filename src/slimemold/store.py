@@ -3,11 +3,12 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 SCHEMA = 1
 NAME = "history.sqlite3"
+FINISH_WAIT = 5.0
 KINDS = ("run-start", "event", "run-finish")
 TABLE = """
 CREATE TABLE IF NOT EXISTS events (
@@ -91,20 +92,21 @@ def decode(row: tuple[object, ...]) -> Entry:
     return Entry(at, run_id, trigger_id, str(kind), parsed)
 
 
-def connect(path: Path) -> sqlite3.Connection:
+def connect(path: Path, wait: float = 0) -> sqlite3.Connection:
     if path.is_symlink():
         raise ValueError(f"refusing to open symlink: {path}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
-    connection = sqlite3.connect(path, timeout=5, isolation_level=None)
+    connection = sqlite3.connect(path, timeout=wait, isolation_level=None)
     try:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, SCHEMA):
             raise ValueError(f"{path}: store schema {version} is not supported")
-        connection.execute(TABLE)
-        for index in INDEXES:
-            connection.execute(index)
-        connection.execute(f"PRAGMA user_version = {SCHEMA}")
+        if version == 0:
+            connection.execute(TABLE)
+            for index in INDEXES:
+                connection.execute(index)
+            connection.execute(f"PRAGMA user_version = {SCHEMA}")
     except BaseException:
         connection.close()
         raise
@@ -143,25 +145,47 @@ def new_run_id() -> str:
     return f"run_{os.urandom(8).hex()}"
 
 
+def contended(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 @dataclass
 class Run:
     run_id: str
-    connection: sqlite3.Connection | None
+    path: Path
+    connection: sqlite3.Connection | None = None
     failure: str | None = None
     exit: int = 0
+    pending: list[Entry] = field(default_factory=list)
 
     def append(
         self, kind: str, body: Mapping[str, object], at: int, trigger_id: str | None = None
     ) -> None:
-        if self.connection is None:
+        self.pending.append(Entry(at, self.run_id, trigger_id, kind, body))
+        self.flush(0)
+
+    def flush(self, wait: float) -> None:
+        if self.failure is not None:
             return
         try:
-            append(self.connection, Entry(at, self.run_id, trigger_id, kind, body))
+            if self.connection is None:
+                self.connection = connect(self.path, wait)
+            self.connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
+            while self.pending:
+                append(self.connection, self.pending[0])
+                del self.pending[0]
         except STORE_ERRORS as exc:
-            self.fail(exc)
+            if wait or not contended(exc):
+                self.fail(exc)
 
     def fail(self, exc: BaseException) -> None:
         self.failure = self.failure or f"{type(exc).__name__}: {exc}"
+        self.close()
+
+    def close(self) -> None:
         if self.connection is not None:
             self.connection.close()
             self.connection = None
@@ -182,11 +206,7 @@ def recording(
     now: Callable[[], float],
     report: Callable[[Run], None],
 ) -> Iterator[Run]:
-    run = Run(run_id, None)
-    try:
-        run.connection = connect(path)
-    except STORE_ERRORS as exc:
-        run.fail(exc)
+    run = Run(run_id, path)
     run.append("run-start", start, int(now()))
     try:
         yield run
@@ -196,7 +216,7 @@ def recording(
     else:
         run.append("run-finish", {"exit": run.exit}, int(now()))
     finally:
-        if run.connection is not None:
-            run.connection.close()
+        run.flush(FINISH_WAIT)
+        run.close()
         if run.failure is not None:
             report(run)
