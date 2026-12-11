@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from slimemold import __version__, service_policy
+from slimemold._build import ARCHIVED, Build, commit_of
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -36,6 +37,7 @@ from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
+BUILD = Build(__version__, commit_of(ARCHIVED))
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 
 
@@ -160,7 +162,7 @@ def run_health(args: argparse.Namespace) -> int:
     try:
         page = window(path, now - DAY, JOBS) if history_exists(path) else None
     except STORE_ERRORS as exc:
-        print(json.dumps(unreadable(now, __version__, f"{type(exc).__name__}: {exc}")))
+        print(json.dumps(unreadable(now, BUILD, f"{type(exc).__name__}: {exc}")))
         return 2
     if page is None:
         page, noted = Page([], [], 0), ["no run history yet"]
@@ -169,7 +171,7 @@ def run_health(args: argparse.Namespace) -> int:
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
     launchd = launchd_state(args.launchd_label, os.getuid())
-    report = document(page.records, now, __version__, launchd, noted)
+    report = document(page.records, now, BUILD, launchd, noted)
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1
@@ -187,7 +189,7 @@ def run_selfcheck(args: argparse.Namespace) -> int:
         attempt("store_opens", partial(store_opens, store)),
         attempt("jobs_loaded", partial(jobs_loaded, args.launchd_label, os.getuid())),
     ]
-    print(json.dumps(selfcheck_document(checks, int(time.time()), __version__)))
+    print(json.dumps(selfcheck_document(checks, int(time.time()), BUILD)))
     return int(not all(check["pass"] for check in checks))
 
 

@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from slimemold import service_policy
+from slimemold._build import Build
 from slimemold.store import SCHEMA
 from slimemold.sync import load_settings
 
@@ -81,10 +82,11 @@ def jobs_loaded(label: str, uid: int) -> str:
     return "launchd has loaded 1 of 1 jobs"
 
 
-def document(checks: Sequence[dict[str, object]], now: int, version: str) -> dict[str, object]:
+def document(checks: Sequence[dict[str, object]], now: int, build: Build) -> dict[str, object]:
     return {
         "schema_version": DOCUMENT_SCHEMA,
-        "version": version,
+        "version": build.version,
+        "commit": build.commit,
         "generated_at": now,
         "checks": list(checks),
     }

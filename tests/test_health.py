@@ -7,11 +7,13 @@ from pathlib import Path
 import pytest
 
 from slimemold import __version__
+from slimemold._build import Build
 from slimemold.cli import main
 from slimemold.health import JOBS, Launchd, document, launchd_state
 from slimemold.store import NAME, Entry, Record, append, connect, window
 
 NOW = 1_800_000_000
+BUILD = Build("1.2.3", None)
 NO_LAUNCHD = Launchd(None, warning="launchd evidence unavailable: test")
 UNAVAILABLE = "launchd evidence unavailable: no last exit code for sample"
 UNMATCHED = "launchd evidence withheld: it cannot be matched to the latest clock-tick run"
@@ -34,7 +36,7 @@ def run(
 
 
 def report(entries: list[Entry], launchd: Launchd = NO_LAUNCHD) -> dict[str, object]:
-    return document([Record(0, e) for e in entries], NOW, "1.2.3", launchd, [])
+    return document([Record(0, e) for e in entries], NOW, BUILD, launchd, [])
 
 
 def job(
@@ -287,7 +289,7 @@ def test_the_window_keeps_a_run_that_crosses_its_edge_and_the_latest_older_runs(
         "run_crossing",
         "run_crossing",
     ]
-    result = document(page.records, NOW, "1.2.3", NO_LAUNCHD, [])
+    result = document(page.records, NOW, BUILD, NO_LAUNCHD, [])
     jobs = result["jobs"]
     assert isinstance(jobs, list)
     tick, nudge = jobs
@@ -314,7 +316,7 @@ def test_the_latest_failure_is_kept_when_it_is_older_than_the_window(tmp_path: P
     )
     page = window(tmp_path / NAME, NOW - day, JOBS)
     assert {r.entry.run_id for r in page.records} == {"run_failed", "run_recent"}
-    jobs = document(page.records, NOW, "1.2.3", NO_LAUNCHD, [])["jobs"]
+    jobs = document(page.records, NOW, BUILD, NO_LAUNCHD, [])["jobs"]
     assert isinstance(jobs, list)
     assert jobs[0]["last_error"] == {"at": NOW - 2 * day + 2, "message": "exit 1"}
     assert (jobs[0]["failed_runs"], jobs[0]["healthy"]) == ([], True)
