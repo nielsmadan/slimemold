@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 
 from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
-from slimemold.events import render
+from slimemold.events import STDOUT, Sink, stamp
 from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, tick_lock
 from slimemold.layout import read_source
 from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
@@ -266,13 +266,13 @@ class Dispatch:
 
 @dataclass
 class Log:
-    emit: Callable[[str], None]
+    sink: Sink
     now: Callable[[], float]
     errors: int = 0
     due: int = 0
 
-    def write(self, event: dict[str, object]) -> None:
-        self.emit(render(event, self.now()))
+    def write(self, event: dict[str, object], trigger_id: str | None = None) -> None:
+        self.sink.write(stamp(event, self.now()), trigger_id)
 
     def problem(self, event: str, reason: str) -> None:
         self.errors += 1
@@ -280,7 +280,7 @@ class Log:
 
     def slot(self, slot: Slot, result: Outcome) -> None:
         self.errors += int(result.status == "error")
-        self.write(result.event(slot))
+        self.write(result.event(slot), slot.trigger_id)
 
 
 @dataclass(frozen=True)
@@ -328,9 +328,9 @@ def tick(
     clock: TickClock = TickClock(),
     *,
     apply: bool,
-    emit: Callable[[str], None] = print,
+    sink: Sink = STDOUT,
 ) -> int:
-    log = Log(emit, clock.now)
+    log = Log(sink, clock.now)
     try:
         with guarded_tick(dispatch.journal) if apply else nullcontext():
             jobs, invalid = parse_schedule(read_source(schedule))

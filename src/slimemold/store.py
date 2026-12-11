@@ -1,0 +1,223 @@
+import json
+import os
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+SCHEMA = 1
+NAME = "history.sqlite3"
+FINISH_WAIT = 5.0
+KINDS = ("run-start", "event", "run-finish")
+TABLE = """
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    at INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    trigger_id TEXT,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL
+)
+"""
+INDEXES = (
+    "CREATE INDEX IF NOT EXISTS events_run ON events (run_id)",
+    "CREATE INDEX IF NOT EXISTS events_trigger ON events (trigger_id)",
+    "CREATE INDEX IF NOT EXISTS events_at ON events (at)",
+)
+STORE_ERRORS = (sqlite3.Error, OSError, ValueError)
+
+
+@dataclass(frozen=True)
+class Entry:
+    at: int
+    run_id: str
+    trigger_id: str | None
+    kind: str
+    body: Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class Record:
+    seq: int
+    entry: Entry
+
+
+@dataclass(frozen=True)
+class Problem:
+    seq: int
+    message: str
+
+
+@dataclass(frozen=True)
+class Page:
+    records: list[Record]
+    problems: list[Problem]
+    last: int
+
+
+def typed(body: Mapping[str, object], required: Mapping[str, type], optional: str = "") -> bool:
+    return all(type(body.get(key)) is kind for key, kind in required.items()) and (
+        not optional or type(body.get(optional, "")) is str
+    )
+
+
+def valid_body(kind: str, at: int, body: Mapping[str, object]) -> bool:
+    if kind == "run-start":
+        return typed(body, {"job": str, "version": str, "service": bool, "pid": int})
+    if kind == "run-finish":
+        return typed(body, {"exit": int}, "error")
+    return typed(body, {"event": str}) and body.get("at") == at and type(body["at"]) is int
+
+
+def decode(row: tuple[object, ...]) -> Entry:
+    _, at, run_id, trigger_id, kind, body = row
+    if (
+        type(at) is not int
+        or not isinstance(run_id, str)
+        or not run_id
+        or not (trigger_id is None or (isinstance(trigger_id, str) and trigger_id))
+        or kind not in KINDS
+        or not isinstance(body, str)
+    ):
+        raise ValueError("invalid columns")
+    try:
+        parsed = json.loads(body)
+    except ValueError as exc:
+        raise ValueError("body is not JSON") from exc
+    if type(parsed) is not dict:
+        raise ValueError("body is not an object")
+    if not valid_body(str(kind), at, parsed):
+        raise ValueError(f"invalid {kind} body")
+    return Entry(at, run_id, trigger_id, str(kind), parsed)
+
+
+def connect(path: Path, wait: float = 0) -> sqlite3.Connection:
+    if path.is_symlink():
+        raise ValueError(f"refusing to open symlink: {path}")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    connection = sqlite3.connect(path, timeout=wait, isolation_level=None)
+    try:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA):
+            raise ValueError(f"{path}: store schema {version} is not supported")
+        if version == 0:
+            connection.execute(TABLE)
+            for index in INDEXES:
+                connection.execute(index)
+            connection.execute(f"PRAGMA user_version = {SCHEMA}")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def append(connection: sqlite3.Connection, entry: Entry) -> None:
+    connection.execute(
+        "INSERT INTO events (at, run_id, trigger_id, kind, body) VALUES (?, ?, ?, ?, ?)",
+        (entry.at, entry.run_id, entry.trigger_id, entry.kind, json.dumps(entry.body)),
+    )
+
+
+def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
+    page = Page([], [], after)
+    source = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA:
+            raise ValueError(f"{path}: store schema {version} is not supported")
+        rows = connection.execute(
+            "SELECT seq, at, run_id, trigger_id, kind, body FROM events"
+            " WHERE seq > ? ORDER BY seq LIMIT ?",
+            (after, limit),
+        )
+        for row in rows:
+            page = replace(page, last=row[0])
+            try:
+                page.records.append(Record(row[0], decode(row)))
+            except ValueError as exc:
+                page.problems.append(Problem(row[0], str(exc)))
+    return page
+
+
+def new_run_id() -> str:
+    return f"run_{os.urandom(8).hex()}"
+
+
+def contended(exc: BaseException) -> bool:
+    return isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
+@dataclass
+class Run:
+    run_id: str
+    path: Path
+    job: str
+    connection: sqlite3.Connection | None = None
+    failure: str | None = None
+    exit: int = 0
+    pending: list[Entry] = field(default_factory=list)
+
+    def append(
+        self, kind: str, body: Mapping[str, object], at: int, trigger_id: str | None = None
+    ) -> None:
+        self.pending.append(Entry(at, self.run_id, trigger_id, kind, body))
+        self.flush(0)
+
+    def flush(self, wait: float) -> None:
+        if self.failure is not None:
+            return
+        try:
+            if self.connection is None:
+                self.connection = connect(self.path, wait)
+            self.connection.execute(f"PRAGMA busy_timeout = {int(wait * 1000)}")
+            while self.pending:
+                append(self.connection, self.pending[0])
+                del self.pending[0]
+        except STORE_ERRORS as exc:
+            if wait or not contended(exc):
+                self.fail(exc)
+
+    def fail(self, exc: BaseException) -> None:
+        self.failure = self.failure or f"{type(exc).__name__}: {exc}"
+        self.close()
+
+    def close(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def record(self, event: Mapping[str, object], trigger_id: str | None = None) -> None:
+        at = event.get("at")
+        if type(at) is int:
+            self.append("event", event, at, trigger_id)
+        else:
+            self.fail(ValueError("event has no integer at"))
+
+
+@contextmanager
+def recording(
+    path: Path,
+    start: Mapping[str, object],
+    run_id: str,
+    now: Callable[[], float],
+    report: Callable[[Run], None],
+) -> Iterator[Run]:
+    run = Run(run_id, path, str(start.get("job", "")))
+    run.append("run-start", start, int(now()))
+    try:
+        yield run
+    except Exception as exc:
+        run.append("run-finish", {"exit": 1, "error": str(exc)}, int(now()))
+        raise
+    else:
+        run.append("run-finish", {"exit": run.exit}, int(now()))
+    finally:
+        run.flush(FINISH_WAIT)
+        run.close()
+        if run.failure is not None:
+            report(run)

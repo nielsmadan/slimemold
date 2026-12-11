@@ -8,6 +8,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.schedule import Cron, Job, candidates, parse_schedule
+from slimemold.store import NAME, read
 
 
 @pytest.mark.parametrize(
@@ -98,3 +99,42 @@ def test_cli_preview_has_no_external_calls_or_state(
     assert summary == {"event": "tick", "apply": False, "due": 1, "errors": 0}
     assert not state.exists()
     assert main(["tick", "--schedule", str(tmp_path / "missing")]) == 1
+
+
+def test_cli_applied_tick_is_recorded_as_one_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schedule = tmp_path / "jobs"
+    state = tmp_path / "state"
+    schedule.write_text("# no jobs\n")
+    args = ["tick", "--schedule", str(schedule), "--state-dir", str(state), "--apply"]
+    assert main(args) == 0
+    summary = json.loads(capsys.readouterr().out)
+    page = read(state / NAME)
+    records = page.records
+    assert page.problems == []
+    assert [(r.entry.kind, r.entry.trigger_id) for r in records] == [
+        ("run-start", None),
+        ("event", None),
+        ("run-finish", None),
+    ]
+    assert len({r.entry.run_id for r in records}) == 1
+    assert records[0].entry.body["job"] == "clock-tick"
+    assert records[0].entry.body["service"] is False
+    assert records[1].entry.body == summary
+    assert records[2].entry.body == {"exit": 0}
+
+
+def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    args = ["tick", "--config", str(tmp_path / "missing.toml"), "--state-dir", str(state)]
+    assert main([*args, "--apply"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    start, event, finish = (r.entry for r in read(state / NAME).records)
+    assert (start.kind, event.kind, event.body) == ("run-start", "event", error)
+    assert (error["event"], error["status"]) == ("tick", "error")
+    assert (finish.kind, finish.body) == ("run-finish", {"exit": 1})
+    assert main(args) == 1
+    assert len(read(state / NAME).records) == 3

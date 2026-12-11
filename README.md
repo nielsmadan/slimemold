@@ -77,6 +77,25 @@ Service ticks (`--as-clock`) require a root-owned `/etc/slimemold/clock.toml` co
 
 The separate rc LaunchAgent is disabled and preview-only; neither installation nor activation is performed by sync. Its log rolls at 1 MiB at the start of a tick, retaining three backups.
 
+## Run history
+
+Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory. It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
+
+One table, `events`, is only ever appended to:
+
+| Column | Meaning |
+|---|---|
+| `seq` | Insertion order |
+| `at` | UTC Unix second the row was observed |
+| `run_id` | One ID per command invocation, `run_` and 16 hex digits |
+| `trigger_id` | What caused the event, when it has a cause. A scheduled slot is `slot:` and the slot key, the same on every tick that works on that slot |
+| `kind` | `run-start`, `event` or `run-finish` |
+| `body` | A JSON object: for `event`, exactly the line the command printed |
+
+`run-start` (job name, version, process ID, and `service`: whether it ran as the clock service or was started by hand) is written before the command loads its policy, config or schedule, so an invocation that fails on those is a failed run, not a gap. History never holds up the schedule: when another process has the store locked, rows wait in memory and are written, in order, as soon as the store is free or when the command ends, where it waits up to five seconds before reporting a store error. The cost is a window: a process that dies while its start row is still waiting in memory leaves no row at all. So a gap in the history means only that no run was observed, and anything that classifies gaps must treat one as unknown, not as proof that nothing ran. An error the command reports on stderr is stored as the same event, and `run-finish` carries the exit status (with the error text only for a failure the command did not report as an event). An applied `nudge` is a run even when no `[nudge]` table is configured. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
+
+`PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, bodies included, and a row that does not hold the shape above is reported with its `seq` rather than skipped or passed on. A page of rows says how far it read, so a reader continues past a page that held only bad rows. A reader refuses a store whose schema version it does not know.
+
 ## Nudge
 
 Between scheduled events a team of agents can go quiet with work left: a pull request merged, a check finished, and nobody was told. `slimemold nudge` covers that. Run it after each tick, with the same `--as-clock` and `--apply` flags. It reads `[nudge]` from the sync config:
