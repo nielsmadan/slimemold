@@ -75,7 +75,7 @@ def test_log_preserves_partial_runs_and_failures(
         append(db, Entry(10, "run_one", None, "run-start", start))
         append(db, Entry(11, "run_two", None, "run-start", start))
         event(db, 12, {"event": "tick", "status": "overdue", "reason": "tick lock overdue"})
-        append(db, Entry(13, "run_one", None, "run-finish", {"exit": 1}))
+        append(db, Entry(13, "run_one", None, "run-finish", {"exit": 1, "duration_ms": 1250}))
     entries = query(tmp_path, capsys, "log")["entries"]
     assert [(e["run_id"], e["outcome"], e["outcome_class"]) for e in entries] == [
         ("run_one", "failed", "error"),
@@ -83,7 +83,7 @@ def test_log_preserves_partial_runs_and_failures(
         ("run_two", "started", "pending"),
         ("run_one", "started", "pending"),
     ]
-    assert entries[0]["exit"] == 1
+    assert (entries[0]["exit"], entries[0]["duration_ms"]) == (1, 1250)
     assert entries[2]["job"] == "clock-tick"
 
 
@@ -187,7 +187,9 @@ def test_trace_joins_exact_records_and_matches_status_and_log(
         json.dumps({"event": "sent", "message": "cb_123456789abc"})
     )
     key = trigger.removeprefix("slot:") + ":notice:0"
-    (state / "bellhop/trace.jsonl").write_text(json.dumps({"event": "command", "argv": [key]}))
+    (state / "bellhop/trace.jsonl").write_text(
+        json.dumps({"event": "command", "argv": [key]}) + "\n" + '{"argv":[' + json.dumps(key)
+    )
     (state / "bellhop/trace.jsonl.1").write_text(
         json.dumps(
             {

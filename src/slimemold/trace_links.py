@@ -11,7 +11,7 @@ TRACE_BYTES = 8 * 1024 * 1024
 
 
 def trace_rows(path: Path, needles: set[str]) -> Iterator[Document]:
-    terms = [v.encode() for v in needles if v]
+    terms = [json.dumps(value).encode() for value in needles if value]
     available = False
     for part in (path.with_suffix(".jsonl.1"), path):
         try:
@@ -27,10 +27,12 @@ def trace_rows(path: Path, needles: set[str]) -> Iterator[Document]:
             raise ValueError(f"{part.name} exceeds the retained trace size")
         for line in block.splitlines():
             if any(term in line for term in terms):
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError("invalid trace record")
-                yield row
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict):
+                    yield row
     if not available:
         raise FileNotFoundError(f"No retained trace under {path.parent}")
 

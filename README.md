@@ -119,7 +119,7 @@ One table, `events`, is only ever appended to:
 
 ### Querying the log
 
-`slimemold log --json` returns the 50 newest observations. Each entry has an event ID, observation time in Unix seconds, run ID, optional trigger and target, action, raw outcome, outcome class and optional detail. A start records only that the run began. A finish carries its recorded exit code. A paused event carries the original decision. Classes are `ok`, `pending`, `error` and `skipped`. Unrecognized outcomes keep their spelling and default to `pending`.
+`slimemold log --json` returns the 50 newest observations. Each entry has an event ID, observation time in Unix seconds, run ID, optional trigger and target, action, raw outcome, outcome class and optional detail. A start records only that the run began. A finish carries its recorded exit code and, when available, its duration in milliseconds. A paused event carries the original decision. Classes are `ok`, `pending`, `error` and `skipped`. Unrecognized outcomes keep their spelling and default to `pending`.
 
 Use `--since <unix-second>` for an inclusive lower bound and `--limit 1..200` for the page size. Pass the returned `next_before` ID to `--before` with the same lower bound to continue. Records are ordered by observation time, then insertion sequence, both descending. The last page returns a null cursor. Malformed rows produce warnings while paging continues. The command opens history read-only, supports `--state-dir`, and returns a versioned JSON error with exit 2 if the store or cursor cannot be read.
 
