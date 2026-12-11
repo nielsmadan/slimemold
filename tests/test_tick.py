@@ -529,6 +529,74 @@ def test_a_failed_ring_is_observed_and_retried_without_a_second_notice(case: Tic
     assert len(case.backend.posts) == 1
 
 
+def test_teardown_is_reported_only_with_the_proof_that_allows_a_start(case: TickCase) -> None:
+    case.backend.view = codex_view(OLD)
+    assert case.tick(-4) == 0
+    case.lines.clear()
+    case.backend.view = Snapshot(None, frozenset({OLD}), codex=True)
+    assert case.tick(-3) == 0
+    case.backend.view = Snapshot(NEW, frozenset({NEW}), codex=True)
+    assert case.tick(-2) == 0
+    assert seen(case) == [("slot", "awaiting_exit"), ("tick", None)] * 2
+    case.lines.clear()
+    case.backend.exits = True
+    assert case.tick(-1) == 0
+    assert seen(case) == [("old-gone", None, None), ("slot", "fired"), ("tick", None)]
+    assert case.backend.launches == []
+
+
+def test_a_sink_that_fails_on_phases_does_not_stop_the_restart(case: TickCase) -> None:
+    def emit(line: str) -> None:
+        if json.loads(line)["event"] == "phase":
+            raise OSError("log is full")
+        case.emit(line)
+
+    case.backend.view = LIVE
+    case.backend.exits = True
+    assert (
+        tick(case.path, case.dispatch, TickClock(lambda: case.now), apply=True, sink=Sink(emit))
+        == 0
+    )
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert case.journal.fired(case.slot)
+    assert [json.loads(line) for line in case.output] == [
+        {
+            "event": "slot",
+            "key": case.slot.key,
+            "action": "restart",
+            "status": "fired",
+            "session_id": NEW,
+            "at": int(case.now),
+        },
+        {
+            "event": "tick",
+            "apply": True,
+            "due": 1,
+            "errors": 0,
+            "unwritten_phases": 4,
+            "at": int(case.now),
+        },
+    ]
+
+
+def test_a_slow_sink_does_not_move_phase_times_or_the_exit_wait(case: TickCase) -> None:
+    def emit(line: str) -> None:
+        case.emit(line)
+        if json.loads(line)["event"] == "phase":
+            case.clock.sleep(100)
+
+    start = case.clock.now
+    clock = TickClock(lambda: case.now + case.clock.now - start)
+    case.backend.view = LIVE
+    assert tick(case.path, case.dispatch, clock, apply=True, sink=Sink(emit)) == 0
+    assert [(e["phase"], e["at"]) for e in case.phases] == [
+        ("notice-stored", int(case.now)),
+        ("ring-accepted", int(case.now)),
+    ]
+    assert case.clock.now == EXIT_WAIT
+    assert json.loads(case.output[0])["status"] == "awaiting_exit"
+
+
 def test_bad_row_reported_while_good_row_fires(case: TickCase) -> None:
     case.path.write_text("invalid json\n" + case.path.read_text())
     assert case.tick() == 1

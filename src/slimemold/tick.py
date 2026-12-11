@@ -2,7 +2,7 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
@@ -204,8 +204,6 @@ class Dispatch:
             if not available:
                 return Outcome("awaiting_exit", "expired notice; old session still listed")
             return self.notify(slot, intent, intent.old, now)
-        if intent.old and intent.message and not view.live:
-            self.observe(slot, {"phase": "old-gone"})
         return Work(slot, intent)
 
     def reconcile(self, work: Work, now: Callable[[], float]) -> Outcome:
@@ -214,6 +212,8 @@ class Dispatch:
         if intent.generation and not self.backend.gone(intent.generation):
             return Outcome(unconfirmed(intent), "old Codex server or terminal not confirmed gone")
         decision = classify(slot, intent, view)
+        if intent.old is not None and decision.status in ("start", "fired"):
+            self.observe(slot, {"phase": "old-gone"})
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
@@ -274,7 +274,6 @@ class Dispatch:
             ]
             for w in exited:
                 del waiting[w.slot.key]
-                self.observe(w.slot, {"phase": "old-gone"})
             yield from exited
             if waiting:
                 self.wait.sleep(max(0, min(delay, deadline - self.wait.clock())))
@@ -287,9 +286,20 @@ class Log:
     now: Callable[[], float]
     errors: int = 0
     due: int = 0
+    unwritten: int = 0
+    held: list[tuple[dict[str, object], str]] = field(default_factory=list)
 
     def write(self, event: dict[str, object], trigger_id: str | None = None) -> None:
+        self.publish()
         self.sink.write(stamp(event, self.now()), trigger_id)
+
+    def publish(self) -> None:
+        held, self.held = self.held, []
+        for event, trigger_id in held:
+            try:
+                self.sink.write(event, trigger_id)
+            except (OSError, ValueError):
+                self.unwritten += 1
 
     def problem(self, event: str, reason: str) -> None:
         self.errors += 1
@@ -300,7 +310,12 @@ class Log:
         self.write(result.event(slot), slot.trigger_id)
 
     def phase(self, slot: Slot, phase: dict[str, object]) -> None:
-        self.write({"event": "phase", "key": slot.key, **phase}, slot.trigger_id)
+        event = stamp({"event": "phase", "key": slot.key, **phase}, self.now())
+        self.held.append((event, slot.trigger_id))
+
+    def summary(self, *, apply: bool) -> dict[str, object]:
+        lost = {"unwritten_phases": self.unwritten} if self.unwritten else {}
+        return {"event": "tick", "apply": apply, "due": self.due, "errors": self.errors, **lost}
 
 
 @dataclass(frozen=True)
@@ -337,6 +352,7 @@ def plan_tick(
             result = Outcome("error", str(exc))
         if isinstance(result, Work):
             work.append(result)
+            log.publish()
         else:
             log.slot(slot, result)
     return work
@@ -376,5 +392,6 @@ def tick(
             }
         )
         return int(exc.overdue)
-    log.write({"event": "tick", "apply": apply, "due": log.due, "errors": log.errors})
+    log.publish()
+    log.write(log.summary(apply=apply))
     return int(bool(log.errors))

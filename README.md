@@ -74,11 +74,13 @@ While it works on a restart the clock also writes `phase` events, each with the 
 | `phase` | Written when | Carries |
 |---|---|---|
 | `notice-stored` | The save-and-exit notice was stored on Callboard | `message`, the Callboard message ID |
-| `ring-accepted`, `ring-failed` | Bellhop accepted, or refused, the request to ring the old session | `message`, and `attempt`, the notice attempt |
-| `old-gone` | The clock saw that the old session was no longer listed (and, for Codex, that its old processes were gone) | |
-| `launch-requested` | The clock asked Bellhop to start the replacement | `cause`, the launch cause given to Bellhop |
+| `ring-accepted`, `ring-failed` | Bellhop accepted the request to ring the old session, or reported that this ring failed. A request whose outcome is unknown has neither row | `message`, and `attempt`, the notice attempt |
+| `old-gone` | The clock had the full proof it needs before a replacement may count: the old session absent from a complete inventory and, for Codex, its old processes gone. Written whether the clock then starts the replacement or finds one already running | |
+| `launch-requested` | The clock asked Bellhop to start a session, for a restart's replacement or for a `launch` job | `cause`, the launch cause given to Bellhop |
 
-The replacement being confirmed is the slot's `fired` event. Each row is the time the clock observed something, not the time it happened: an accepted ring is not a delivered one, and `old-gone` is when a poll first found the session missing, which can be a later tick and up to a poll interval after the exit. A phase that was never observed has no row; `awaiting_exit` does not stand in for one. A slot recovered over several ticks can show `old-gone` more than once, and the earliest is the first confirmation. A later overlapping tick reconciles the journal with Bellhop; only a fresh, reachable binding earns a fired marker. Don't delete pending records to retry an ambiguous start.
+The replacement being confirmed is the slot's `fired` event. Each row is the time the clock observed something, not the time it happened: an accepted ring is not a delivered one, and `old-gone` is when the clock first had that proof, in the same tick or a later one, which says nothing about how long before that the session exited. A phase that was never observed has no row; `awaiting_exit` does not stand in for one. `old-gone` is written at most once per slot per tick; a slot recovered over several ticks can show it more than once, and the earliest is the first confirmation.
+
+Phase rows are held in memory and written after the step they describe, so writing them never delays or blocks a notice, a wait or a launch. If they cannot be written, the restart goes on and the tick's closing event counts them in `unwritten_phases`. A later overlapping tick reconciles the journal with Bellhop; only a fresh, reachable binding earns a fired marker. Don't delete pending records to retry an ambiguous start.
 
 **Downgrading the clock:** pause dispatch first. Ordinary pending files retain the previous on-disk format. Before rolling back with Codex generations pending, run the *new* binary's `slimemold prepare-rollback --state-dir /absolute/path/to/clock` in the same board environment. Under the tick lock it verifies every recorded teardown before converting those records for the previous reader. If proof is unavailable it refuses; finish recovery with the new version rather than removing fields or pending files by hand. Keep dispatch paused until the binary switch is complete.
 
