@@ -474,12 +474,14 @@ def deliver_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
     if pending is None:
         return
     key = f"slimemold-digest-{pending.date}"
+    reported = pending.seen
     try:
         send(pending.room, Alert(key, pending.text, 0), paths.env)
     except Retained as exc:
         kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
         to_stderr(render(kept, time.time()))
-    save_progress(state, Progress(pending.date, pending.seen))
+        reported = progress.seen if exc.status == "undeliverable" else pending.seen
+    save_progress(state, Progress(f"{now:%Y-%m-%d}", reported))
 
 
 def alert_failures(paths: ClockPaths, store: Path) -> None:

@@ -704,6 +704,47 @@ def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_
     assert digesting.messages()[-2] == "New in incidents: after-attempt.md"
 
 
+def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    (digesting.watched / "lost.md").write_text("")
+    today = digesting.at(monkeypatch, 9)
+    refusal = {"code": "send_failed", "message": "rejected", "permanent": True}
+    digesting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    reported = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(r["status"], r["key"]) for r in reported] == [
+        ("undeliverable", f"slimemold-digest-{today}")
+    ]
+    digesting.sender(digesting.record)
+    tomorrow = digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{tomorrow}"]
+    assert digesting.messages()[-2] == "New in incidents: lost.md"
+
+
+def test_a_digest_delivered_late_on_the_next_morning_is_that_day_s_only_digest(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    yesterday = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    digesting.sender(digesting.record)
+    digesting.at(monkeypatch, 7, day=1)
+    assert main(NUDGE) == 0
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{yesterday}"]
+    day_after = digesting.at(monkeypatch, 9, day=2)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{yesterday}", f"slimemold-digest-{day_after}"]
+
+
 def test_a_known_file_that_went_away_and_came_back_is_not_news(
     digesting: Digesting, monkeypatch: pytest.MonkeyPatch
 ) -> None:
