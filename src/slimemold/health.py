@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 
+from slimemold._build import Build
 from slimemold.store import Entry, Record
 
 SCHEMA = 1
@@ -192,7 +193,7 @@ def correlated(
 
 
 def document(
-    records: Sequence[Record], now: int, version: str, launchd: Launchd, noted: Sequence[str]
+    records: Sequence[Record], now: int, build: Build, launchd: Launchd, noted: Sequence[str]
 ) -> dict[str, object]:
     runs = {job: service_runs(records, job) for job in JOBS}
     pauses = {job: observed_pauses(records, job) for job in JOBS}
@@ -207,7 +208,8 @@ def document(
         )
     return {
         "schema_version": SCHEMA,
-        "version": version,
+        "version": build.version,
+        "commit": build.commit,
         "generated_at": now,
         "status": "ok",
         "warnings": warnings,
@@ -215,10 +217,11 @@ def document(
     }
 
 
-def unreadable(now: int, version: str, message: str) -> dict[str, object]:
+def unreadable(now: int, build: Build, message: str) -> dict[str, object]:
     return {
         "schema_version": SCHEMA,
-        "version": version,
+        "version": build.version,
+        "commit": build.commit,
         "generated_at": now,
         "status": "error",
         "warnings": [],
