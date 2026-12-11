@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -18,7 +19,15 @@ from slimemold.clock_io import ServiceError, Services, child_environment, invent
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, tick_lock
-from slimemold.nudge import NudgeSettings, State, decide, members_from, message, restart_near
+from slimemold.nudge import (
+    NudgeSettings,
+    State,
+    decide,
+    members_from,
+    message,
+    restart_near,
+    trigger_id,
+)
 from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -275,11 +284,10 @@ def run_nudge(
     services = Services(paths.env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    sink.write(
-        nudge_once(
-            settings.nudge, settings.schedule_file, services, paths.state_dir, apply=args.apply
-        )
+    event, trigger = nudge_once(
+        settings.nudge, settings.schedule_file, services, paths.state_dir, apply=args.apply
     )
+    sink.write(event, trigger)
     return 0
 
 
@@ -290,12 +298,14 @@ def nudge_once(
     state_dir: Path,
     *,
     apply: bool,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], str | None]:
     jobs, errors = parse_schedule(schedule.read_text() if schedule else "")
     if errors:
         raise ValueError(f"{schedule}: " + "; ".join(errors))
     path = state_dir / "nudge.json"
     now = time.time()
+    sent: dict[str, object] = {}
+    trigger = None
     try:
         with tick_lock(state_dir) if apply else contextlib.nullcontext():
             sessions = inventory(services.call("bellhop", "sessions"), "sessions")
@@ -307,20 +317,16 @@ def nudge_once(
                 restarting=restart_near(jobs, nudge.members, now),
             )
             if apply and decision.target is not None:
-                services.board("dm", decision.target, message(nudge))
+                reply = services.board("dm", decision.target, message(nudge)).get("message")
+                sent = {"message": reply.get("id") if isinstance(reply, dict) else None}
+                trigger = trigger_id(decision.target, datetime.fromtimestamp(now))
             if apply:
                 decision.state.save(path)
     except BusyError as exc:
-        return stamp({"event": "nudge", "status": "busy-lock", "reason": str(exc)}, time.time())
-    return stamp(
-        {
-            "event": "nudge",
-            "status": decision.status,
-            "target": decision.target,
-            "apply": apply,
-        },
-        time.time(),
-    )
+        busy = {"event": "nudge", "status": "busy-lock", "reason": str(exc)}
+        return stamp(busy, time.time()), None
+    event = {"event": "nudge", "status": decision.status, "target": decision.target, "apply": apply}
+    return stamp({**event, **sent}, time.time()), trigger
 
 
 def report_pause(

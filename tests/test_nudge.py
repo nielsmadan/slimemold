@@ -17,6 +17,7 @@ from slimemold.nudge import (
     members_from,
     parse_nudge,
     restart_near,
+    trigger_id,
 )
 from slimemold.schedule import Cron, Job
 from slimemold.store import NAME, read
@@ -195,6 +196,8 @@ def test_nudge_sends_one_dm_and_remembers_it(
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "waiting"
     assert len((tmp_path / "sent").read_text().splitlines()) == 1
+    waiting = read(state / NAME).records[-2].entry
+    assert (waiting.body["status"], waiting.trigger_id) == ("waiting", None)
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -274,7 +277,31 @@ def test_an_applied_nudge_is_recorded_as_one_run(
         "service": False,
     }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
+    assert (printed["status"], printed["message"]) == ("sent", "cb_1")
+    minutes = [datetime.fromtimestamp(printed["at"] - back) for back in (0, 60)]
+    assert event.trigger_id in [trigger_id("enki", minute) for minute in minutes]
+    assert (start.trigger_id, finish.trigger_id) == (None, None)
     assert (finish.kind, finish.body["exit"]) == ("run-finish", 0)
+
+
+def test_a_nudge_whose_reply_names_no_message_is_still_sent_and_recorded(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    executable(
+        tmp_path / "bin/callboard",
+        f'#!/bin/sh\necho "$@" >> {tmp_path}/sent\necho \'{{"schema_version": 1, "status": "ok"}}\'\n',
+    )
+    state = tmp_path / "state"
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert (printed["status"], printed["message"]) == ("sent", None)
+    event = read(state / NAME).records[1].entry
+    assert (event.body, str(event.trigger_id)[:11]) == (printed, "nudge:enki_")
+    assert json.loads((state / "nudge.json").read_text())["nudged"] == "enki"
+
+
+def test_a_nudge_trigger_names_the_agent_and_the_local_minute() -> None:
+    assert trigger_id("sample", datetime(2027, 1, 15, 8, 0, 59)) == "nudge:sample__20270115-0800"
 
 
 def test_a_preview_writes_no_store(board: Path, tmp_path: Path) -> None:

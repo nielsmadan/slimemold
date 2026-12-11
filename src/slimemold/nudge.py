@@ -163,3 +163,7 @@ def decide(
 
 def message(settings: NudgeSettings) -> str:
     return BODY.format(minutes=settings.idle_minutes)
+
+
+def trigger_id(target: str, local: datetime) -> str:
+    return f"nudge:{target}__{local:%Y%m%d-%H%M}"
