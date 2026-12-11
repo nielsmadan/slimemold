@@ -2,7 +2,7 @@ use std::thread;
 
 use serde_json::json;
 
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::contract;
 use crate::runner;
 use crate::store::{self, Locked, Store};
@@ -86,13 +86,12 @@ pub fn step(config: &Config, now: i64) -> Result<Report, String> {
         }
     };
     save(&locked, &locked.state, &state)?;
-    let mut current = state;
-    for action in recovery.iter().chain(&actions) {
-        let (next, lines) = perform(config, action, &current, now);
-        save(&locked, &current, &next)?;
-        log.extend(lines);
-        current = next;
-    }
+    log.extend(
+        recovery
+            .iter()
+            .chain(&actions)
+            .flat_map(|action| perform(config, action, now)),
+    );
     Ok(Report { verdict, log })
 }
 
@@ -146,31 +145,10 @@ fn health(config: &Config) -> HealthResult {
     }
 }
 
-fn perform(config: &Config, action: &Action, state: &State, now: i64) -> (State, Vec<String>) {
+fn perform(config: &Config, action: &Action, now: i64) -> Vec<String> {
     match action {
-        Action::Info { message } => (state.clone(), vec![message.clone()]),
-        Action::Alert(alert_) => (state.clone(), alert(config, alert_, now)),
-        Action::RollBack { from, to } => {
-            let argv = config::rollback_argv(&config.commands.rollback, to);
-            let result = match runner::run(&argv, None, config.rollback_timeout()) {
-                Ok(out) if out.code == Some(0) => Ok(()),
-                Ok(out) => Err(format!(
-                    "{}: {}",
-                    contract::exit_text(out.code),
-                    contract::clip(out.stderr.trim(), 500)
-                )),
-                Err(err) => Err(format!("did not run: {err}")),
-            };
-            let (after, actions) = verdict::after_rollback(state, from, to, result, now);
-            let lines = actions
-                .iter()
-                .flat_map(|action| match action {
-                    Action::Alert(alert_) => alert(config, alert_, now),
-                    _ => vec![],
-                })
-                .collect();
-            (after, lines)
-        }
+        Action::Info { message } => vec![message.clone()],
+        Action::Alert(alert_) => alert(config, alert_, now),
     }
 }
 

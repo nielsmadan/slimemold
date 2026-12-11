@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use common::{DAY, DEPLOYED, Fake, state};
 use watchdog::daemon::step;
 use watchdog::killswitch;
-use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Verdict};
+use watchdog::store::Store;
+use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Stage, Verdict};
 
 fn last_good_at_0_1_0(fake: &Fake) {
     let config = fake.config();
@@ -55,7 +56,7 @@ fn a_clean_deploy_is_promoted_after_its_window() {
 }
 
 #[test]
-fn a_failing_self_check_rolls_back_once_and_pins() {
+fn a_failed_self_check_alerts_without_running_the_legacy_rollback_command() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -63,17 +64,23 @@ fn a_failing_self_check_rolls_back_once_and_pins() {
     fake.selfcheck("0.2.0", "selfcheck_fail", 1);
 
     let report = step(&config, DEPLOYED).unwrap();
-    assert!(matches!(report.verdict, Verdict::RollBack { ref to, .. } if to == "0.1.0"));
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(fake.version(), "0.1.0");
-    assert_eq!(alert_events(&fake), ["rollback", "rolled_back"]);
-    let status = killswitch::status(&config, DEPLOYED + 10).unwrap();
+    assert!(matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == "0.1.0"));
     assert_eq!(
-        status
-            .last_alert
-            .map(|noted| (noted.alert.event.name(), noted.alert.message)),
-        Some(("rolled_back".into(), "rolled back 0.2.0 to 0.1.0".into()))
+        step(&config, DEPLOYED + 300).unwrap().verdict,
+        report.verdict
     );
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.version(), "0.2.0");
+    assert_eq!(fake.log("rollbacks.log"), "");
+    let status = killswitch::status(&config, DEPLOYED + 300).unwrap();
+    assert_eq!(status.stage, Stage::RollbackWithheld);
+    assert!(
+        status
+            .stage_detail
+            .unwrap()
+            .contains("operator approval required")
+    );
+    assert_eq!(status.pin, None);
     let alert: serde_json::Value =
         serde_json::from_str(fake.log("alerts.log").lines().next().unwrap()).unwrap();
     assert_eq!(
@@ -90,38 +97,24 @@ fn a_failing_self_check_rolls_back_once_and_pins() {
             &serde_json::json!(DEPLOYED)
         )
     );
-    assert_eq!(
-        state(&fake).pin,
-        Some(Pin {
-            good: "0.1.0".into(),
-            rejected: "0.2.0".into(),
-            at: DEPLOYED
-        })
-    );
-
-    fake.health("0.1.0", "health_pinned_failure", 120);
-    let after = step(&config, DEPLOYED + 60).unwrap();
-    assert!(after.log.contains(&"observed slimemold 0.1.0".to_string()));
-    let second = step(&config, DEPLOYED + 600).unwrap();
-    assert!(
-        matches!(second.verdict, Verdict::PinnedFailure { ref reason } if reason.contains("no second rollback")),
-        "{second:?}"
-    );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(
-        alert_events(&fake),
-        ["rollback", "rolled_back", "pinned_failure"]
-    );
 }
 
 #[test]
-fn the_pin_holds_until_a_newer_release() {
+fn a_legacy_pin_holds_until_a_newer_release() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
-    fake.set_version("0.2.0");
-    fake.selfcheck("0.2.0", "selfcheck_fail", 1);
-    step(&config, DEPLOYED).unwrap();
+    let mut existing = state(&fake);
+    existing.pin = Some(Pin {
+        good: "0.1.0".into(),
+        rejected: "0.2.0".into(),
+        at: DEPLOYED,
+    });
+    Store::new(&config.state_dir)
+        .lock()
+        .unwrap()
+        .save(&existing)
+        .unwrap();
 
     fake.health("0.1.0", "health_ok", 0);
     assert_eq!(
@@ -136,7 +129,7 @@ fn the_pin_holds_until_a_newer_release() {
         step(&config, DEPLOYED + 90).unwrap().verdict,
         Verdict::Pinned
     );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert_eq!(fake.log("rollbacks.log"), "");
 
     fake.set_version("0.2.1");
     fake.selfcheck("0.2.1", "selfcheck_pass", 0);
@@ -149,7 +142,7 @@ fn the_pin_holds_until_a_newer_release() {
 }
 
 #[test]
-fn a_launchd_failure_seen_once_rolls_back() {
+fn a_launchd_failure_seen_once_names_the_last_good_version() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -161,10 +154,11 @@ fn a_launchd_failure_seen_once_rolls_back() {
     fake.health_code("0.2.0", 1);
     let report = step(&config, DEPLOYED + 3_600).unwrap();
     assert!(
-        matches!(report.verdict, Verdict::RollBack { ref reason, .. } if reason.contains("clock-tick exited 78")),
+        matches!(report.verdict, Verdict::Withheld { ref to, ref reason } if to == "0.1.0" && reason.contains("clock-tick exited 78")),
         "{report:?}"
     );
-    assert_eq!(fake.version(), "0.1.0");
+    assert_eq!(fake.version(), "0.2.0");
+    assert_eq!(fake.log("rollbacks.log"), "");
 }
 
 #[test]
@@ -185,12 +179,13 @@ fn a_deploy_while_paused_is_checked_after_resume() {
 
     killswitch::resume(&config, DEPLOYED).unwrap();
     let resumed = step(&config, DEPLOYED + 300).unwrap();
-    assert!(matches!(resumed.verdict, Verdict::RollBack { .. }));
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert!(matches!(resumed.verdict, Verdict::Withheld { .. }));
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.log("rollbacks.log"), "");
 }
 
 #[test]
-fn a_pause_during_a_poll_withholds_its_rollback() {
+fn a_pause_during_a_poll_does_not_change_the_manual_rollback_requirement() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -227,41 +222,41 @@ fn a_pause_during_a_poll_withholds_its_rollback() {
 
     killswitch::resume(&config, DEPLOYED + 3_700).unwrap();
     let resumed = step(&fake.config(), DEPLOYED + 3_900).unwrap();
-    assert!(
-        matches!(resumed.verdict, Verdict::RollBack { ref to, .. } if to == "0.1.0"),
-        "{resumed:?}"
-    );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(
-        alert_events(&fake),
-        ["rollback_withheld", "rollback", "rolled_back"]
-    );
+    assert_eq!(resumed.verdict, report.verdict);
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.log("rollbacks.log"), "");
+    assert_eq!(fake.version(), "0.2.0");
 }
 
 #[test]
-fn a_failed_rollback_is_recorded_alerted_and_not_retried() {
-    let fake = Fake::new("0.1.0");
-    last_good_at_0_1_0(&fake);
+fn an_interrupted_legacy_rollback_is_reported_once_and_never_resumed() {
+    let fake = Fake::new("0.2.0");
     let config = fake.config();
-    fake.set_version("0.2.0");
-    fake.selfcheck("0.2.0", "selfcheck_fail", 1);
-    fs::write(fake.path("rollback.fail"), "").unwrap();
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "last_good": "0.1.0",
+        "pin": {"good": "0.1.0", "rejected": "0.2.0", "at": DEPLOYED},
+        "deploy": {
+            "version": "0.2.0",
+            "detected_at": DEPLOYED - 60,
+            "outcome": {"outcome": "rolling_back", "to": "0.1.0", "at": DEPLOYED}
+        }
+    });
+    fs::create_dir_all(&config.state_dir).unwrap();
+    fs::write(config.state_dir.join("state.json"), legacy.to_string()).unwrap();
 
-    let report = step(&config, DEPLOYED).unwrap();
-    assert!(
-        report
-            .log
-            .iter()
-            .any(|line| line.starts_with("ALERT rollback_failed")),
-        "{report:?}"
+    assert_eq!(
+        step(&config, DEPLOYED + 60).unwrap().verdict,
+        Verdict::AfterRollback
     );
-    assert_eq!(alert_events(&fake), ["rollback", "rollback_failed"]);
+    step(&config, DEPLOYED + 300).unwrap();
+    assert_eq!(alert_events(&fake), ["rollback_failed"]);
     assert!(matches!(
         state(&fake).deploy.unwrap().outcome,
         Some(Outcome::RollbackFailed { ref to, .. }) if to == "0.1.0"
     ));
-    step(&config, DEPLOYED + 300).unwrap();
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert_eq!(fake.log("rollbacks.log"), "");
+    assert_eq!(fake.version(), "0.2.0");
 }
 
 #[test]

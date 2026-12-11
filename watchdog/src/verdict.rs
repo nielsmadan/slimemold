@@ -117,7 +117,6 @@ pub struct Window {
 pub enum Verdict {
     HealthySoFar,
     Passed,
-    RollBack { to: String, reason: String },
     Withheld { to: String, reason: String },
     PinnedFailure { reason: String },
     CantJudge { reason: String },
@@ -163,7 +162,6 @@ pub struct RecordedAlert {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    RollBack { from: String, to: String },
     Alert(Alert),
     Info { message: String },
 }
@@ -175,7 +173,6 @@ pub enum Stage {
     AwaitingSelfcheck,
     InWindow,
     Passed,
-    RollbackDue,
     RollingBack,
     RolledBack,
     RollbackFailed,
@@ -433,11 +430,7 @@ pub fn decide(state: &State, window: &Window, now: i64) -> Verdict {
             Some(good) if *good == deploy.version => Verdict::CantJudge {
                 reason: format!("{reason}; {good} is already the last good version"),
             },
-            Some(good) if is_paused(state) => Verdict::Withheld {
-                to: good.clone(),
-                reason,
-            },
-            Some(good) => Verdict::RollBack {
+            Some(good) => Verdict::Withheld {
                 to: good.clone(),
                 reason,
             },
@@ -468,50 +461,13 @@ pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>
                 message: format!("{} passed its health window", deploy.version),
             }],
         ),
-        (Verdict::RollBack { to, reason }, Some(deploy)) => {
-            let alert = Alert {
-                event: AlertEvent::Rollback,
-                version: version.clone(),
-                target: Some(to.clone()),
-                message: format!("rolling back {} to {to}: {reason}", deploy.version),
-            };
-            (
-                State {
-                    pin: Some(Pin {
-                        good: to.clone(),
-                        rejected: deploy.version.clone(),
-                        at: now,
-                    }),
-                    deploy: Some(Deploy {
-                        outcome: Some(Outcome::RollingBack {
-                            to: to.clone(),
-                            at: now,
-                        }),
-                        ..deploy.clone()
-                    }),
-                    alert_key: None,
-                    last_alert: Some(RecordedAlert {
-                        alert: alert.clone(),
-                        at: now,
-                    }),
-                    ..state.clone()
-                },
-                vec![
-                    Action::Alert(alert),
-                    Action::RollBack {
-                        from: deploy.version.clone(),
-                        to: to.clone(),
-                    },
-                ],
-            )
-        }
         (Verdict::Withheld { to, reason }, _) => raise(
             state,
             Alert {
                 event: AlertEvent::RollbackWithheld,
                 version: version.clone(),
                 target: Some(to.clone()),
-                message: named(&format!("{reason}; rollback to {to} withheld while paused")),
+                message: named(&withheld_detail(to, reason)),
             },
             now,
         ),
@@ -562,54 +518,18 @@ pub fn unreadable_version(state: &State, reason: &str, now: i64) -> (State, Vec<
 
 #[must_use]
 pub fn recover(state: &State, now: i64) -> (State, Vec<Action>) {
-    match &state.deploy {
-        Some(Deploy {
-            version,
-            outcome: Some(Outcome::RollingBack { to, .. }),
-            ..
-        }) => after_rollback(
-            state,
-            version,
-            to,
-            Err("the watchdog stopped while the rollback ran; check the installed version".into()),
-            now,
-        ),
-        _ => (state.clone(), vec![]),
-    }
-}
-
-#[must_use]
-pub fn after_rollback(
-    state: &State,
-    from: &str,
-    to: &str,
-    result: Result<(), String>,
-    now: i64,
-) -> (State, Vec<Action>) {
-    let (outcome, event, message) = match result {
-        Ok(()) => (
-            Outcome::RolledBack {
-                to: to.to_string(),
-                at: now,
-            },
-            AlertEvent::RolledBack,
-            format!("rolled back {from} to {to}"),
-        ),
-        Err(error) => (
-            Outcome::RollbackFailed {
-                to: to.to_string(),
-                at: now,
-                error: error.clone(),
-            },
-            AlertEvent::RollbackFailed,
-            format!("rollback of {from} to {to} failed: {error}"),
-        ),
+    let Some(deploy) = &state.deploy else {
+        return (state.clone(), vec![]);
     };
+    let Some(Outcome::RollingBack { to, .. }) = &deploy.outcome else {
+        return (state.clone(), vec![]);
+    };
+    let error = "the watchdog stopped while the rollback ran; check the installed version";
     let alert = Alert {
-        event,
-        version: Some(from.to_string()),
-        target: Some(to.to_string()),
-        message,
+        event: AlertEvent::RollbackFailed,
+        version: Some(deploy.version.clone()),
+        target: Some(to.clone()),
+        message: format!("rollback of {} to {to} failed: {error}", deploy.version),
     };
     (
         State {
@@ -617,10 +537,15 @@ pub fn after_rollback(
                 alert: alert.clone(),
                 at: now,
             }),
-            ..with_deploy(state, |deploy| Deploy {
-                outcome: Some(outcome),
+            deploy: Some(Deploy {
+                outcome: Some(Outcome::RollbackFailed {
+                    to: to.clone(),
+                    at: now,
+                    error: error.into(),
+                }),
                 ..deploy.clone()
-            })
+            }),
+            ..state.clone()
         },
         vec![Action::Alert(alert)],
     )
@@ -648,11 +573,8 @@ pub fn progress(state: &State, window: &Window, now: i64) -> Progress {
             (Stage::AwaitingSelfcheck, None)
         }
         (_, Verdict::HealthySoFar) => (Stage::InWindow, None),
-        (_, Verdict::RollBack { to, reason }) => {
-            (Stage::RollbackDue, Some(format!("to {to}: {reason}")))
-        }
         (_, Verdict::Withheld { to, reason }) => {
-            (Stage::RollbackWithheld, Some(format!("to {to}: {reason}")))
+            (Stage::RollbackWithheld, Some(withheld_detail(&to, &reason)))
         }
         (_, Verdict::PinnedFailure { reason }) => (Stage::PinnedFailure, Some(reason)),
         (_, Verdict::CantJudge { reason }) => (Stage::CantJudge, Some(reason)),
@@ -671,15 +593,18 @@ pub fn summary(verdict: &Verdict) -> String {
     match verdict {
         Verdict::HealthySoFar => "healthy so far".into(),
         Verdict::Passed => "passed".into(),
-        Verdict::RollBack { to, reason } => format!("roll back to {to}: {reason}"),
-        Verdict::Withheld { to, reason } => {
-            format!("rollback to {to} withheld while paused: {reason}")
-        }
+        Verdict::Withheld { to, reason } => withheld_detail(to, reason),
         Verdict::PinnedFailure { reason } => format!("failing while pinned: {reason}"),
         Verdict::CantJudge { reason } => format!("can't judge: {reason}"),
         Verdict::Pinned => "pinned".into(),
         Verdict::AfterRollback => "rollback already attempted; waiting for a new version".into(),
     }
+}
+
+fn withheld_detail(to: &str, reason: &str) -> String {
+    format!(
+        "{reason}; rollback to {to} withheld: diagnose and repair first; operator approval required"
+    )
 }
 
 fn window_end(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64) -> i64 {
