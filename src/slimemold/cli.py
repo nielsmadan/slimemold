@@ -14,13 +14,13 @@ from pathlib import Path
 from slimemold import __version__
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
-from slimemold.health import DAY, document, launchd_exit, unreadable
+from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, tick_lock
 from slimemold.nudge import NudgeSettings, State, decide, members_from, message, restart_near
 from slimemold.schedule import parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.service_policy import installed_recipients, service_home
-from slimemold.store import NAME, STORE_ERRORS, Page, Run, new_run_id, recording, since
+from slimemold.store import NAME, STORE_ERRORS, Page, Run, new_run_id, recording, window
 from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
@@ -68,7 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
     health.add_argument("--json", action="store_true", help="print one JSON document (always on)")
     health.add_argument("--state-dir", type=Path, help="clock state directory to read")
     health.add_argument(
-        "--launchd-label", help="LaunchAgent label whose last exit status to include"
+        "--launchd-label",
+        default=LABEL,
+        help="LaunchAgent that runs the clock, for its last exit status",
     )
     return parser
 
@@ -124,24 +126,30 @@ def run_health(args: argparse.Namespace) -> int:
     now = int(time.time())
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     path = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
-    noted = []
-    page = Page([], [], 0)
-    if path.exists():
-        try:
-            page = since(path, now - DAY)
-        except STORE_ERRORS as exc:
-            print(json.dumps(unreadable(now, __version__, f"{type(exc).__name__}: {exc}")))
-            return 2
+    try:
+        page = window(path, now - DAY, JOBS) if history_exists(path) else None
+    except STORE_ERRORS as exc:
+        print(json.dumps(unreadable(now, __version__, f"{type(exc).__name__}: {exc}")))
+        return 2
+    if page is None:
+        page, noted = Page([], [], 0), ["no run history yet"]
+    else:
         noted = [f"history row {p.seq}: {p.message}" for p in page.problems[:PROBLEM_LIMIT]]
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
-    else:
-        noted = ["no run history yet"]
-    launchd = launchd_exit(args.launchd_label, os.getuid())
+    launchd = launchd_state(args.launchd_label, os.getuid())
     report = document(page.records, now, __version__, launchd, noted)
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1
+
+
+def history_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def report_store(run: Run) -> None:

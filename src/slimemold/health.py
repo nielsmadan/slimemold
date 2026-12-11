@@ -11,7 +11,9 @@ DAY = 24 * 60 * 60
 INTERVAL = 300
 MAX_RUN = 30 * 60
 JOBS = ("clock-tick", "clock-nudge")
+LABEL = "com.nielsmadan.slimemold-tick"
 LAST_EXIT = re.compile(r"^\s*last exit code = (-?\d+)\s*$", re.MULTILINE)
+RUNNING = re.compile(r"^\s*state = running\s*$", re.MULTILINE)
 
 
 @dataclass
@@ -57,10 +59,13 @@ def absorb(run: Run, entry: Entry) -> None:
         run.exit = code
 
 
-def missed(starts: Sequence[int], now: int) -> list[int]:
+def unobserved(starts: Sequence[int], now: int) -> list[int]:
+    edge = now - DAY
+    earlier = [edge] if any(start < edge for start in starts) else []
+    recent = [start for start in starts if start >= edge]
     return [
         due
-        for begin, end in pairwise([*starts, now])
+        for begin, end in pairwise([*earlier, *recent, now])
         for due in range(begin + INTERVAL, end - INTERVAL + 1, INTERVAL)
     ]
 
@@ -73,14 +78,21 @@ def unfinished(job: str, runs: Sequence[Run], now: int) -> list[str]:
     ]
 
 
+def last_success(runs: Sequence[Run]) -> int | None:
+    return max(
+        (run.finished_at for run in runs if run.exit == 0 and run.finished_at is not None),
+        default=None,
+    )
+
+
 def verdict(runs: Sequence[Run], now: int, launchd_exit: int | None) -> str | None:
     if not runs:
-        return "no run recorded in the last 24 hours"
-    successes = [run.finished_at for run in runs if run.exit == 0 and run.finished_at is not None]
-    if not successes:
-        return "no successful run in the last 24 hours"
-    if now - successes[-1] > 2 * INTERVAL:
-        return f"no successful run for {now - successes[-1]} seconds"
+        return "no run recorded"
+    success = last_success(runs)
+    if success is None:
+        return "no successful run recorded"
+    if now - success > 2 * INTERVAL:
+        return f"no successful run for {now - success} seconds"
     if launchd_exit not in (None, 0):
         return f"launchd reports exit {launchd_exit}"
     return None
@@ -89,20 +101,27 @@ def verdict(runs: Sequence[Run], now: int, launchd_exit: int | None) -> str | No
 def job_health(
     job: str, runs: Sequence[Run], now: int, launchd_exit: int | None
 ) -> dict[str, object]:
-    failed = [run for run in runs if run.exit not in (None, 0)]
-    successes = [run.finished_at for run in runs if run.exit == 0]
+    failed = sorted(
+        (run for run in runs if run.exit not in (None, 0) and run.finished_at is not None),
+        key=lambda run: run.finished_at or 0,
+    )
     reason = verdict(runs, now, launchd_exit)
     return {
         "name": job,
         "expected_interval_secs": INTERVAL,
         "last_run_at": runs[-1].started_at if runs else None,
-        "last_success_at": successes[-1] if successes else None,
+        "last_success_at": last_success(runs),
         "last_error": {"at": failed[-1].finished_at, "message": failed[-1].message}
         if failed
         else None,
         "launchd_last_exit": launchd_exit,
-        "failed_runs": [{"started_at": run.started_at, "exit": run.exit} for run in failed],
-        "missed_slots": missed([run.started_at for run in runs], now) if runs else [],
+        "failed_runs": [
+            {"started_at": run.started_at, "exit": run.exit}
+            for run in failed
+            if (run.finished_at or 0) >= now - DAY
+        ],
+        "missed_slots": [],
+        "unobserved_slots": unobserved([run.started_at for run in runs], now),
         "healthy": reason is None,
         "reason": reason,
     }
@@ -111,12 +130,11 @@ def job_health(
 @dataclass(frozen=True)
 class Launchd:
     exit: int | None
+    running: bool = False
     warning: str | None = None
 
 
-def launchd_exit(label: str | None, uid: int) -> Launchd:
-    if label is None:
-        return Launchd(None, "launchd evidence unavailable: no --launchd-label given")
+def launchd_state(label: str, uid: int) -> Launchd:
     try:
         result = subprocess.run(
             ["/bin/launchctl", "print", f"gui/{uid}/{label}"],
@@ -126,26 +144,35 @@ def launchd_exit(label: str | None, uid: int) -> Launchd:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return Launchd(None, f"launchd evidence unavailable: {exc}")
+        return Launchd(None, warning=f"launchd evidence unavailable: {exc}")
     found = LAST_EXIT.search(result.stdout)
     if result.returncode != 0 or found is None:
-        return Launchd(None, f"launchd evidence unavailable: no last exit code for {label}")
-    return Launchd(int(found.group(1)))
+        return Launchd(None, warning=f"launchd evidence unavailable: no last exit code for {label}")
+    return Launchd(int(found.group(1)), RUNNING.search(result.stdout) is not None)
+
+
+def correlated(launchd: Launchd, runs: dict[str, list[Run]]) -> tuple[int | None, str | None]:
+    if launchd.warning is not None or launchd.exit is None:
+        return None, launchd.warning
+    ticks = runs["clock-tick"]
+    newest = max(
+        (run for group in runs.values() for run in group), key=lambda r: r.started_at, default=None
+    )
+    if launchd.running or not ticks or newest is None or newest.exit is None:
+        return None, "launchd evidence withheld: it cannot be matched to the latest clock-tick run"
+    return launchd.exit, None
 
 
 def document(
     records: Sequence[Record], now: int, version: str, launchd: Launchd, noted: Sequence[str]
 ) -> dict[str, object]:
-    warnings = [*noted, *([launchd.warning] if launchd.warning else [])]
+    runs = {job: service_runs(records, job) for job in JOBS}
+    evidence, withheld = correlated(launchd, runs)
+    warnings = [*noted, *([withheld] if withheld else [])]
     jobs = []
     for job in JOBS:
-        runs = service_runs(records, job)
-        evidence = launchd.exit if job == "clock-tick" else None
-        if evidence is not None and runs and runs[-1].exit is None:
-            evidence = None
-            warnings.append("launchd evidence withheld: the latest clock-tick run has not finished")
-        warnings.extend(unfinished(job, runs, now))
-        jobs.append(job_health(job, runs, now, evidence))
+        warnings.extend(unfinished(job, runs[job], now))
+        jobs.append(job_health(job, runs[job], now, evidence if job == "clock-tick" else None))
     return {
         "schema_version": SCHEMA,
         "version": version,
