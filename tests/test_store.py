@@ -14,7 +14,10 @@ from slimemold.store import (
     Problem,
     Record,
     Run,
+    append,
     connect,
+    contended,
+    prune,
     read,
     recording,
 )
@@ -187,3 +190,129 @@ def test_a_symlinked_store_is_not_opened(case: Case) -> None:
         pass
     assert "symlink" in str(case.failed[0].failure)
     assert not target.exists()
+
+
+JOBS = ("clock-tick", "clock-nudge")
+
+
+def service_run(name: str, job: str, begin: int, end: int, exit: int = 0) -> list[Entry]:
+    start = {"job": job, "version": "1.2.3", "service": True, "pid": 1}
+    return [
+        Entry(begin, name, None, "run-start", start),
+        Entry(end, name, None, "run-finish", {"exit": exit}),
+    ]
+
+
+def pruned(path: Path, entries: list[Entry], before: int, runs: int = 100) -> tuple[int, list[str]]:
+    with closing(connect(path)) as connection:
+        for entry in entries:
+            append(connection, entry)
+        deleted = prune(connection, before, JOBS, runs)
+    return deleted, [r.entry.run_id for r in read(path).records]
+
+
+def test_prune_deletes_whole_runs_that_ended_before_the_cutoff(case: Case) -> None:
+    entries = [
+        *service_run("old", "clock-tick", 10, 20),
+        Entry(30, "hold", None, "event", {"event": "tick", "status": "paused", "at": 30}),
+        *service_run("crossing", "clock-tick", 90, 110),
+        *service_run("recent", "clock-tick", 120, 130),
+        *service_run("old_nudge", "clock-nudge", 15, 16),
+        *service_run("nudge", "clock-nudge", 140, 150),
+    ]
+    assert pruned(case.path, entries, 100) == (
+        5,
+        ["crossing", "crossing", "recent", "recent", "nudge", "nudge"],
+    )
+
+
+def test_prune_keeps_the_latest_start_success_and_failure_of_each_job(case: Case) -> None:
+    entries = [
+        *service_run("older_ok", "clock-tick", 10, 11),
+        *service_run("ok", "clock-tick", 20, 21),
+        *service_run("older_failed", "clock-tick", 30, 31, 1),
+        *service_run("failed", "clock-tick", 40, 41, 1),
+        Entry(50, "unfinished", None, "run-start", service_run("", "clock-tick", 0, 0)[0].body),
+        *service_run("nudge_ok", "clock-nudge", 60, 61),
+    ]
+    assert pruned(case.path, entries, 1000) == (
+        4,
+        ["ok", "ok", "failed", "failed", "unfinished", "nudge_ok", "nudge_ok"],
+    )
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        Entry(31, "damaged", None, "run-finish", {"exit": 0, "duration_ms": "unknown"}),
+        Entry(31, "damaged", None, "run-finish", {"exit": 1, "error": 5}),
+    ],
+)
+def test_prune_deletes_nothing_when_a_run_it_would_keep_is_unreadable(
+    damaged: Entry, case: Case
+) -> None:
+    entries = [
+        *service_run("readable", "clock-tick", 10, 11),
+        *service_run("readable_failed", "clock-tick", 20, 21, 1),
+        service_run("damaged", "clock-tick", 30, 31)[0],
+        damaged,
+    ]
+    with closing(connect(case.path)) as connection:
+        for entry in entries:
+            append(connection, entry)
+        with pytest.raises(ValueError, match="history row 6: invalid run-finish body; nothing"):
+            prune(connection, 1000, JOBS, 100)
+        assert not connection.in_transaction
+    page = read(case.path)
+    assert ([r.seq for r in page.records], [p.seq for p in page.problems]) == ([1, 2, 3, 4, 5], [6])
+
+
+def test_prune_deletes_nothing_when_a_latest_start_is_unreadable(case: Case) -> None:
+    damaged_start = {"job": "clock-tick", "version": 5, "service": True, "pid": 1}
+    entries = [
+        *service_run("readable", "clock-tick", 10, 11),
+        Entry(30, "damaged", None, "run-start", damaged_start),
+        Entry(31, "damaged", None, "run-finish", {"exit": 0}),
+    ]
+    with closing(connect(case.path)) as connection:
+        for entry in entries:
+            append(connection, entry)
+        with pytest.raises(ValueError, match="history row 3: invalid run-start body"):
+            prune(connection, 1000, JOBS, 100)
+    assert len(read(case.path).records) + len(read(case.path).problems) == 4
+
+
+@pytest.mark.parametrize("held", ["BEGIN EXCLUSIVE", "BEGIN IMMEDIATE"])
+def test_prune_on_a_store_another_writer_holds_is_a_contention_error(held: str, case: Case) -> None:
+    connect(case.path).close()
+    with closing(sqlite3.connect(case.path, isolation_level=None)) as other:
+        other.execute(held)
+        with (
+            pytest.raises(sqlite3.OperationalError) as caught,
+            closing(connect(case.path)) as connection,
+        ):
+            prune(connection, 1000, JOBS, 100)
+        assert contended(caught.value)
+        other.execute("ROLLBACK")
+
+
+def test_prune_deletes_at_most_the_given_number_of_runs(case: Case) -> None:
+    entries = [
+        entry for n in range(5) for entry in service_run(f"old_{n}", "clock-tick", n, n)
+    ] + service_run("latest", "clock-tick", 50, 51)
+    deleted, left = pruned(case.path, entries, 100, runs=2)
+    assert (deleted, len(left)) == (4, 8)
+    assert left[-2:] == ["latest", "latest"]
+
+
+def test_a_row_written_after_pruning_does_not_reuse_a_deleted_seq(case: Case) -> None:
+    manual = {"job": "clock-tick", "version": "1.2.3", "service": False, "pid": 1}
+    entries = [
+        *service_run("latest", "clock-tick", 50, 51),
+        Entry(1, "manual", None, "run-start", manual),
+        Entry(2, "manual", None, "run-finish", {"exit": 0}),
+    ]
+    assert pruned(case.path, entries, 100) == (2, ["latest", "latest"])
+    with closing(connect(case.path)) as connection:
+        append(connection, Entry(200, "next", None, "run-start", manual))
+    assert [(r.seq, r.entry.run_id) for r in read(case.path).records][-1] == (5, "next")

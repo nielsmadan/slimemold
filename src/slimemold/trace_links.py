@@ -88,6 +88,13 @@ def join(state_home: Path, data_home: Path, rows: Sequence[Record], report: Docu
     keys = {key for row in rows if (key := message_key(row))}
     fired = {sid for row in rows if (sid := string(row.entry.body, "session_id"))}
     try:
+        if any(
+            row.entry.body.get("event") == "nudge"
+            and row.entry.body.get("status") == "sent"
+            and not string(row.entry.body, "message")
+            for row in rows
+        ):
+            raise ValueError("the sent nudge has no recorded Callboard message ID")
         board = callboard_links(data_home, ids) if ids else []
     except (OSError, ValueError, RecursionError) as exc:
         warnings.append(f"Callboard lookup unavailable: {exc}")

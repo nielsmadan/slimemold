@@ -102,7 +102,7 @@ Before enabling the switch, confirm the upgrade and rollback order with the admi
 
 Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory. It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
 
-One table, `events`, is only ever appended to:
+One table, `events`, holds the rows. A command only appends to it; old runs are removed by pruning, described below:
 
 | Column | Meaning |
 |---|---|
@@ -114,6 +114,8 @@ One table, `events`, is only ever appended to:
 | `body` | A JSON object: for `event`, exactly the line the command printed |
 
 `run-start` (job name, version, process ID, and `service`: whether it ran as the clock service or was started by hand) is written after the pause check and before loading the sync config or schedule. An unreadable policy is still recorded as a failed applied invocation. A held service apply writes a standalone `event` with its observation time, but no start or finish; a preview writes nothing. If the pause observation cannot be saved, it is still printed and the store error is reported separately, without changing the held command's exit status. History never holds up the schedule: when another process has the store locked, rows wait in memory and are written, in order, as soon as the store is free or when the command ends, where it waits up to five seconds before reporting a store error. The cost is a window: a process that dies while its start row is still waiting in memory leaves no row at all. So a gap in the history means only that no run was observed, and anything that classifies gaps must treat one as unknown, not as proof that nothing ran. An error the command reports on stderr is stored as the same event, and `run-finish` carries the exit status (with the error text only for a failure the command did not report as an event) and, in rows written since the field was added, `duration_ms`: how long the run took in whole milliseconds, on the monotonic clock. The event of a nudge that was sent also carries `message`, the Callboard ID of the message it sent, or `null` when Callboard's reply named none. It is stored before the nudge's own state is saved, so a send is on record even when that save fails. An applied `nudge` is a run even when no `[nudge]` table is configured. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
+
+History is kept for 30 days. After each `nudge` the clock service runs, it deletes up to 200 runs whose every row is older than that, whole runs only. The latest start, the latest success and the latest failure of each service job are kept however old they are, because health reads them. If a row of one of those kept runs cannot be read, nothing is deleted at all and the prune is reported as failed, since the readable run it would have fallen back on may be among the old ones. A `seq` is never used again, so an event ID from before a prune never names a different row. A store that is busy at that moment is left for the next run, and a prune that fails is reported as a `prune-history` error event on stderr without changing the command's exit status.
 
 `PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, bodies included, and a row that does not hold the shape above is reported with its `seq` rather than skipped or passed on. A page of rows says how far it read, so a reader continues past a page that held only bad rows. A reader refuses a store whose schema version it does not know.
 
@@ -127,7 +129,7 @@ Use `--since <unix-second>` for an inclusive lower bound and `--limit 1..200` fo
 
 `slimemold status --json` lists the 50 most recently active triggers, their first observation times and action IDs. Use `--limit 1..200` to change the number of triggers. The agent list covers targets observed in history and includes the latest action time and most recent known trigger for each. Live session and activity fields are null with a warning while Bellhop lacks a side-effect-free inventory command.
 
-`slimemold trace <trigger-id> --json` shows that trigger's observations oldest first across all runs. The IDs match the log. Scheduled slots report kind `schedule` and source `clock`. An unrecognized trigger type has null kind and source. An unknown ID returns `trigger_not_found` with exit 2. If its only rows are damaged, the code is `trigger_unreadable`.
+`slimemold trace <trigger-id> --json` shows that trigger's observations oldest first across all runs. The IDs match the log. Scheduled slots report kind `schedule` and sent nudges report kind `idle`, both with source `clock`. A sent nudge with no recorded receipt returns a null Callboard link list and a warning. An unrecognized trigger type has null kind and source. An unknown ID returns `trigger_not_found` with exit 2. If its only rows are damaged, the code is `trigger_unreadable`.
 
 Trace looks up exact message IDs and request keys in the current and previous Bellhop and Callboard JSONL traces. It uses Bellhop's state under `XDG_STATE_HOME` and Callboard's data under `XDG_DATA_HOME`, with their usual home-directory defaults. The `--state-dir` option selects Slime Mold history only. The session list retains IDs confirmed by the clock or a matched ring even when the launch prompt ID is unavailable. The warning identifies incomplete evidence. A missing file, or evidence that has fallen outside the retained traces, can leave a link list null with a warning. A successful result with no recorded references has an empty list. A launch request can carry a cause even when no keyed Bellhop message appears in its retained trace.
 
@@ -171,6 +173,24 @@ max_backoff_minutes = 240
 ```
 
 When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
+
+## Alerts
+
+The clock can tell a person when one of its own runs fails, through [stagedoor](https://github.com/nielsmadan/stagedoor). It is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
+
+```toml
+room = "alerts"
+```
+
+`room` is the stagedoor room the messages go to. The command is fixed: the clock runs `stagedoor send <room> --from slimemold --key <key>` from its own `PATH`, with the message text on standard input. The file chooses a room and nothing else.
+
+After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on and sends one message per failed run: the job, its exit status, when it finished and the error it recorded. A history row it cannot read is reported the same way, since a failed run may be behind it, and so is a failed finish whose start row is unreadable or gone. Each message has one key for good, `slimemold-run-<run id>` or `slimemold-history-row-<seq>`, so a send whose answer was lost is repeated under the same key and stagedoor shows it once. At most three messages go out per run of the clock; the rest follow at the next ones, in order.
+
+Turning alerts on never reports old failures: the first run after the file appears only notes where the history ends. Removing the file forgets that position, so what fails while alerts are off is not reported when they come back.
+
+A send is stopped, with everything it started, after 10 seconds. A send that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run under the same key; it never changes the exit status of the `nudge`. Two answers are final when stagedoor marks them `permanent`, because it then keeps them against the key and would only repeat them: `send_failed` is reported once as an `alert` event with status `undeliverable`, and `send_uncertain`, where the message may or may not have arrived, with status `uncertain`; each names its key, and the clock goes on to the next. Every other failure leaves the alert waiting: an unknown room, so correcting the room delivers it, and a `send_failed` that is not permanent, such as a rate limit. Only one run of the clock sends alerts at a time; a second one leaves them to the next run. How far it got is kept in `alerts.json` in the clock's state directory. If that file is damaged, nothing is sent and it is left as it is for repair, with the same error event.
+
+The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
 
 ## Development
 

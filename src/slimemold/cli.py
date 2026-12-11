@@ -7,13 +7,23 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
 from slimemold._build import ARCHIVED, build_of
+from slimemold.alerts import (
+    BATCH,
+    Retained,
+    alerts,
+    load_position,
+    load_room,
+    save_position,
+    send,
+)
+from slimemold.alerts import lock as alerts_lock
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -37,7 +47,12 @@ from slimemold.store import (
     Clock,
     Page,
     Run,
+    connect,
+    contended,
+    finished_after,
+    latest_seq,
     new_run_id,
+    prune,
     record_observation,
     recording,
     window,
@@ -46,6 +61,8 @@ from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
+RETENTION = 30 * DAY
+PRUNE_RUNS = 200
 BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 
@@ -404,7 +421,54 @@ def run_clock(args: argparse.Namespace) -> int:
         return execute(STDOUT)
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
+    if args.as_clock and args.command == "nudge" and not run.failure:
+        prune_history(store, int(time.time()) - RETENTION)
+        alert_failures(paths, store)
     return 1 if run.failure else run.exit
+
+
+def alert_failures(paths: ClockPaths, store: Path) -> None:
+    try:
+        with alerts_lock(paths.state_dir / "alerts.lock"):
+            deliver_alerts(paths, store)
+    except BlockingIOError:
+        return
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("alert", exc)))
+
+
+def deliver_alerts(paths: ClockPaths, store: Path) -> None:
+    position = paths.state_dir / "alerts.json"
+    room = load_room(paths.config_home / "slimemold/alerts.toml")
+    if room is None:
+        position.unlink(missing_ok=True)
+        return
+    after = load_position(position)
+    if after is None:
+        save_position(position, latest_seq(store))
+        return
+    page = finished_after(store, after)
+    due = alerts(page, after)
+    for alert in due[:BATCH]:
+        try:
+            send(room, alert, paths.env)
+        except Retained as exc:
+            kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
+            to_stderr(render(kept, time.time()))
+        save_position(position, alert.through)
+    seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
+    end = max([after, *seen, *(alert.through for alert in due)])
+    if len(due) <= BATCH and end > after:
+        save_position(position, end)
+
+
+def prune_history(store: Path, before: int) -> None:
+    try:
+        with closing(connect(store)) as connection:
+            prune(connection, before, JOBS, PRUNE_RUNS)
+    except STORE_ERRORS as exc:
+        if not contended(exc):
+            to_stderr(json.dumps(error_event("prune-history", exc)))
 
 
 def clock_command(args: argparse.Namespace) -> int:

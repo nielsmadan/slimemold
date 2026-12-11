@@ -149,42 +149,53 @@ def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
 
 
 IN_WINDOW = "run_id IN (SELECT run_id FROM events WHERE at >= ?) ORDER BY seq"
-LATEST_START = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT s.seq FROM events s
-        WHERE s.kind = 'run-start'
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY s.at DESC, s.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
-LATEST_SUCCESS = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
-        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
-        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY f.at DESC, f.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
-LATEST_FAILURE = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
-        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
-        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY f.at DESC, f.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
+LATEST_START = """SELECT run_id FROM events WHERE seq = (
+    SELECT s.seq FROM events s
+    WHERE s.kind = 'run-start'
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY s.at DESC, s.seq DESC LIMIT 1
+)"""
+LATEST_SUCCESS = """SELECT run_id FROM events WHERE seq = (
+    SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+    WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+    AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY f.at DESC, f.seq DESC LIMIT 1
+)"""
+LATEST_FAILURE = """SELECT run_id FROM events WHERE seq = (
+    SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+    WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+    AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY f.at DESC, f.seq DESC LIMIT 1
+)"""
 LATEST = (LATEST_START, LATEST_SUCCESS, LATEST_FAILURE)
+
+
+FINISHED_AFTER = (
+    "run_id IN (SELECT run_id FROM events WHERE seq > ? AND kind = 'run-finish') ORDER BY seq"
+)
+
+
+def finished_after(path: Path, after: int) -> Page:
+    return scan(path, FINISHED_AFTER, (after,), after)
+
+
+def latest_seq(path: Path) -> int:
+    return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
 
 
 def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
     pages = [
         scan(path, IN_WINDOW, (since,), 0),
-        *(scan(path, where, (job,), 0) for job in jobs for where in LATEST),
+        *(
+            scan(path, f"run_id IN ({latest}) ORDER BY seq", (job,), 0)
+            for job in jobs
+            for latest in LATEST
+        ),
     ]
     records = {r.seq: r for page in pages for r in page.records}
     problems = {p.seq: p for page in pages for p in page.problems}
@@ -193,6 +204,37 @@ def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
         [problems[seq] for seq in sorted(problems)],
         max((page.last for page in pages), default=0),
     )
+
+
+ENDED_BEFORE = (
+    "SELECT run_id FROM events WHERE at < ? EXCEPT SELECT run_id FROM events WHERE at >= ?"
+)
+DELETE_RUNS = "DELETE FROM events WHERE run_id IN ({runs} LIMIT ?)"
+
+
+def prune(connection: sqlite3.Connection, before: int, jobs: Sequence[str], runs: int) -> int:
+    kept = [(latest, job) for job in jobs for latest in LATEST]
+    old = ENDED_BEFORE + "".join(f" EXCEPT {latest}" for latest, _ in kept)
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        for latest, job in kept:
+            for row in connection.execute(f"{SELECT} WHERE run_id IN ({latest})", (job,)):
+                check_kept(row)
+        deleted = connection.execute(
+            DELETE_RUNS.format(runs=old), (before, before, *(job for _, job in kept), runs)
+        ).rowcount
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    return deleted
+
+
+def check_kept(row: tuple[object, ...]) -> None:
+    try:
+        decode(row)
+    except ValueError as exc:
+        raise ValueError(f"history row {row[0]}: {exc}; nothing pruned") from exc
 
 
 def new_run_id() -> str:
