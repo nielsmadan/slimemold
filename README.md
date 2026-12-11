@@ -132,8 +132,8 @@ Not yet reported: restarts that were due and never completed, and intervals when
 |---|---|
 | `binary_starts` | The command started |
 | `config_parses` | The sync config and the service policy in `/etc/slimemold/clock.toml` both load |
-| `store_opens` | The run history can be opened for reading and writing and has a schema this build knows. It takes and releases the write lock without writing. With no history yet, it passes when the state directory, or the nearest directory that exists above it, lets one be created |
-| `jobs_loaded` | launchd has the clock's LaunchAgent loaded (`--launchd-label`, by default the label this repo's watchdog config uses) |
+| `store_opens` | The run history is a regular file (not a symlink, which the writer refuses too) that this user can read and write, in a directory it can write, and it opens read-only with a schema this build knows. The check never opens it for writing: a history left with an unfinished write fails the check and is left exactly as found, for the next clock run to recover. With no history yet, it passes when the state directory, or the nearest directory that exists above it, lets one be created |
+| `jobs_loaded` | launchd has the clock's LaunchAgent loaded (`--launchd-label`, by default the label this repo's watchdog config uses). The message says whether launchd reported the job missing or could not be asked |
 
 A listed agent or a loaded LaunchAgent is not proof that a message reaches anyone; nothing here tests delivery. A LaunchAgent the kill switch booted out is reported as not loaded, since the pause marker is not read yet.
 

@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import stat
 import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -10,6 +11,7 @@ from slimemold.store import SCHEMA
 from slimemold.sync import load_settings
 
 DOCUMENT_SCHEMA = 1
+NOT_FOUND = 113
 PROBE_ERRORS = (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError)
 
 
@@ -28,22 +30,25 @@ def config_parses(config: Path, home: Path) -> str:
 
 def store_opens(path: Path) -> str:
     try:
-        path.lstat()
+        attrs = path.lstat()
     except FileNotFoundError:
         parent = next(p for p in path.parents if p.exists())
         if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
             raise PermissionError(f"run history cannot be created under {parent}") from None
         return "no run history yet; it can be created"
+    if not stat.S_ISREG(attrs.st_mode):
+        raise ValueError(f"run history is not a regular file: {path}")
     if not os.access(path, os.R_OK | os.W_OK) or not os.access(path.parent, os.W_OK | os.X_OK):
         raise PermissionError(f"run history is not writable: {path}")
-    source = f"{path.absolute().as_uri()}?mode=rw"
-    with closing(sqlite3.connect(source, uri=True, timeout=5, isolation_level=None)) as connection:
+    if Path(f"{path}-journal").exists():
+        raise ValueError("run history has an unfinished write; the next clock run recovers it")
+    source = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, SCHEMA):
             raise ValueError(f"store schema {version} is not supported")
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute("ROLLBACK")
-    return "run history opened for reading and writing"
+        connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    return "run history is readable and writable by this user"
 
 
 def jobs_loaded(label: str, uid: int) -> str:
@@ -54,8 +59,12 @@ def jobs_loaded(label: str, uid: int) -> str:
         timeout=5,
         check=False,
     )
-    if result.returncode != 0:
+    if result.returncode == NOT_FOUND:
         raise ValueError(f"launchd has loaded 0 of 1 jobs: {label} is not loaded")
+    if result.returncode != 0:
+        raise ValueError(
+            f"could not ask launchd about {label}: launchctl exited {result.returncode}"
+        )
     return "launchd has loaded 1 of 1 jobs"
 
 

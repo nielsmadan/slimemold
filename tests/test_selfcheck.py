@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -80,7 +81,7 @@ def test_an_existing_history_is_opened_for_writing_and_left_unchanged(
     code, checks = machine.check(capsys)
     assert (code, checks["store_opens"]) == (
         0,
-        (True, "run history opened for reading and writing"),
+        (True, "run history is readable and writable by this user"),
     )
     assert (machine.state / NAME).read_bytes() == before
 
@@ -145,6 +146,51 @@ def test_a_state_directory_that_cannot_hold_a_history_fails_the_store_check(
     finally:
         machine.state.chmod(0o700)
     assert "cannot be created" in message
+
+
+INTERRUPT = """
+import os, sqlite3, sys
+database = sqlite3.connect(sys.argv[1], isolation_level=None)
+database.execute("PRAGMA cache_size=2")
+database.execute("BEGIN IMMEDIATE")
+database.executemany(
+    "INSERT INTO events(at, run_id, kind, body) VALUES (0, ?, 'event', ?)",
+    [(f"sample-{n}", "x" * 24000) for n in range(32)],
+)
+os._exit(0)
+"""
+
+
+def test_an_interrupted_write_is_reported_and_not_recovered(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = machine.state / NAME
+    journal = Path(f"{store}-journal")
+    connect(store).close()
+    subprocess.check_call([sys.executable, "-c", INTERRUPT, str(store)], timeout=30)
+    before = (store.read_bytes(), journal.read_bytes())
+    assert len(before[1]) > 512
+    assert "unfinished write" in failed(machine, capsys, "store_opens")
+    assert (store.read_bytes(), journal.read_bytes()) == before
+
+
+def test_a_symlinked_history_fails_the_store_check_as_the_writer_refuses_it(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real = machine.state / "elsewhere.sqlite3"
+    connect(real).close()
+    (machine.state / NAME).symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        connect(machine.state / NAME)
+    assert "not a regular file" in failed(machine, capsys, "store_opens")
+
+
+def test_a_launchctl_that_gives_no_answer_is_not_called_unloaded(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.loaded = -15
+    message = failed(machine, capsys, "jobs_loaded")
+    assert message == "ValueError: could not ask launchd about sample.clock: launchctl exited -15"
 
 
 def test_an_unloaded_launch_agent_fails_the_jobs_check(
