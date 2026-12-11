@@ -14,6 +14,16 @@ from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
 from slimemold._build import ARCHIVED, Build, commit_of
+from slimemold.alerts import (
+    BATCH,
+    Retained,
+    alerts,
+    load_position,
+    load_room,
+    save_position,
+    send,
+)
+from slimemold.alerts import lock as alerts_lock
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
@@ -39,6 +49,8 @@ from slimemold.store import (
     Run,
     connect,
     contended,
+    finished_after,
+    latest_seq,
     new_run_id,
     prune,
     record_observation,
@@ -411,7 +423,43 @@ def run_clock(args: argparse.Namespace) -> int:
         run.exit = execute(Sink(record=run.record))
     if args.as_clock and args.command == "nudge" and not run.failure:
         prune_history(store, int(time.time()) - RETENTION)
+        alert_failures(paths, store)
     return 1 if run.failure else run.exit
+
+
+def alert_failures(paths: ClockPaths, store: Path) -> None:
+    try:
+        with alerts_lock(paths.state_dir / "alerts.lock"):
+            deliver_alerts(paths, store)
+    except BlockingIOError:
+        return
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("alert", exc)))
+
+
+def deliver_alerts(paths: ClockPaths, store: Path) -> None:
+    position = paths.state_dir / "alerts.json"
+    room = load_room(paths.config_home / "slimemold/alerts.toml")
+    if room is None:
+        position.unlink(missing_ok=True)
+        return
+    after = load_position(position)
+    if after is None:
+        save_position(position, latest_seq(store))
+        return
+    page = finished_after(store, after)
+    due = alerts(page, after)
+    for alert in due[:BATCH]:
+        try:
+            send(room, alert, paths.env)
+        except Retained as exc:
+            kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
+            to_stderr(render(kept, time.time()))
+        save_position(position, alert.through)
+    seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
+    end = max([after, *seen, *(alert.through for alert in due)])
+    if len(due) <= BATCH and end > after:
+        save_position(position, end)
 
 
 def prune_history(store: Path, before: int) -> None:
