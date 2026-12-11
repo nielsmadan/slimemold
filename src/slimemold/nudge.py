@@ -163,3 +163,10 @@ def decide(
 
 def message(settings: NudgeSettings) -> str:
     return BODY.format(minutes=settings.idle_minutes)
+
+
+def trigger_id(sent: Mapping[str, object], nonce: str) -> str | None:
+    target, at = sent.get("target"), sent.get("at")
+    if "message" in sent and isinstance(target, str) and isinstance(at, int):
+        return f"nudge:{target}__{at}-{nonce}"
+    return None
