@@ -117,6 +117,9 @@ def action(record: Record) -> Document:
         result["exit"] = body["exit"]
     elif "decision" in body:
         result["decision"] = string(body, "decision")
+    for field in ("message", "session_id", "cause"):
+        if (reference := string(body, field)) is not None:
+            result[field] = reference
     return result
 
 

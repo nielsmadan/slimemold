@@ -129,3 +129,193 @@ def test_invalid_text_and_nonstandard_json_leave_valid_history_visible(
     page = query(tmp_path, capsys, "log")
     assert [entry["id"] for entry in page["entries"]] == ["event:1"]
     assert page["warnings"] == ["history row 3: body is not JSON", "history row 2: invalid columns"]
+
+
+def trigger_rows(directory: Path) -> str:
+    trigger = "slot:sample__20260101-0001"
+    key = trigger.removeprefix("slot:")
+    with closing(connect(directory / NAME)) as db:
+        event(db, 101, {"event": "slot", "action": "restart", "status": "awaiting_exit"}, trigger)
+        event(
+            db,
+            100,
+            {"event": "phase", "phase": "notice-stored", "message": "cb_123456789abc"},
+            trigger,
+        )
+        event(
+            db,
+            100,
+            {
+                "event": "phase",
+                "phase": "ring-accepted",
+                "key": key,
+                "attempt": 0,
+                "message": "cb_123456789abc",
+            },
+            trigger,
+        )
+        append(
+            db,
+            Entry(
+                120,
+                "run_later",
+                trigger,
+                "event",
+                {
+                    "at": 120,
+                    "event": "slot",
+                    "action": "restart",
+                    "status": "fired",
+                    "session_id": "new",
+                },
+            ),
+        )
+        event(db, 130, {"event": "nudge", "target": "sample", "status": "sent"})
+    return trigger
+
+
+def test_trace_joins_exact_records_and_matches_status_and_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trigger = trigger_rows(tmp_path)
+    state, data = tmp_path / "state", tmp_path / "data"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    (data / "callboard").mkdir(parents=True)
+    (state / "bellhop").mkdir(parents=True)
+    (data / "callboard/trace.jsonl").write_text(
+        json.dumps({"event": "sent", "message": "cb_123456789abc"})
+    )
+    key = trigger.removeprefix("slot:") + ":notice:0"
+    (state / "bellhop/trace.jsonl").write_text(json.dumps({"event": "command", "argv": [key]}))
+    (state / "bellhop/trace.jsonl.1").write_text(
+        json.dumps(
+            {
+                "event": "message",
+                "key": key,
+                "id": "bh_0123456789ab",
+                "target": {"session_id": "old"},
+            }
+        )
+    )
+    trace = query(tmp_path, capsys, "trace", trigger)
+    assert trace["links"] == {
+        "bellhop_session_ids": ["new", "old"],
+        "bellhop_message_ids": ["bh_0123456789ab"],
+        "callboard_message_ids": ["cb_123456789abc"],
+    }
+    assert trace["warnings"] == []
+    ids = ["event:2", "event:3", "event:1", "event:4"]
+    assert trace["trigger"] == {
+        "id": trigger,
+        "kind": "schedule",
+        "source": "clock",
+        "at": 100,
+        "target": "sample",
+        "actions": ids,
+    }
+    assert [a["id"] for a in trace["actions"]] == ids
+    log = query(tmp_path, capsys, "log")
+    assert [a["id"] for a in reversed(log["entries"]) if a["trigger_id"]] == ids
+    assert trace["actions"][1]["bellhop_message_id"] == "bh_0123456789ab"
+    status = query(tmp_path, capsys, "status", "--limit", "1")
+    assert status["triggers"] == [trace["trigger"]]
+    assert status["agents"] == [
+        {
+            "agent": "sample",
+            "phase": None,
+            "session_id": None,
+            "last_trigger_id": trigger,
+            "last_action_at": 130,
+        }
+    ]
+    assert "inventory unavailable" in status["warnings"][0]
+
+
+def test_trace_distinguishes_unavailable_and_empty_links(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "missing-state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "missing-data"))
+    trigger = trigger_rows(tmp_path)
+    report = query(tmp_path, capsys, "trace", trigger)
+    assert report["links"] == dict.fromkeys(
+        ["bellhop_session_ids", "bellhop_message_ids", "callboard_message_ids"]
+    )
+    assert len(report["warnings"]) == 2
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 5, {"event": "slot", "status": "deferred"}, "other")
+        db.execute("INSERT INTO events VALUES (NULL, 5, 'run', 'damaged', 'event', 'bad')")
+    other = query(tmp_path, capsys, "trace", "other")
+    assert other["links"] == {
+        "bellhop_session_ids": [],
+        "bellhop_message_ids": [],
+        "callboard_message_ids": [],
+    }
+    assert other["trigger"]["source"] is None
+    status = query(tmp_path, capsys, "status", "--limit", "1")
+    assert [group["id"] for group in status["triggers"]] == [trigger]
+    assert any("row 7" in warning for warning in status["warnings"])
+    for key, code in [("missing", "trigger_not_found"), ("damaged", "trigger_unreadable")]:
+        assert query(tmp_path, capsys, "trace", key, exit_code=2)["error"]["code"] == code
+
+
+def test_wal_store_and_deep_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 1, {"event": "tick", "errors": 0})
+        db.execute(
+            "INSERT INTO events VALUES (NULL, 2, 'run', NULL, 'event', ?)",
+            ("[" * 50000 + "]" * 50000,),
+        )
+    assert query(tmp_path, capsys, "log")["warnings"] == ["history row 2: body is not JSON"]
+    with closing(connect(tmp_path / NAME)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+    assert query(tmp_path, capsys, "log", exit_code=2)["error"]["code"] == "store_unreadable"
+    assert [p.name for p in tmp_path.iterdir()] == [NAME]
+
+
+def test_unresolved_launch_keys_and_exact_match(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    trigger = "slot:sample__20260101-0001"
+    cause = "schedule sample__20260101-0001:1"
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 100, {"event": "phase", "phase": "launch-requested", "cause": cause}, trigger)
+    directory = tmp_path / "bellhop"
+    directory.mkdir()
+    path = directory / "trace.jsonl"
+    row = {
+        "event": "message",
+        "key": cause + "0",
+        "id": "bh_0123456789ab",
+        "target": {"session_id": "new"},
+    }
+    path.write_text(json.dumps(row))
+    report = query(tmp_path, capsys, "trace", trigger)
+    assert report["links"]["bellhop_message_ids"] is None
+    assert report["actions"][0]["cause"] == cause
+    assert report["warnings"] == [
+        "Bellhop lookup unavailable: some keyed messages are absent from the retained trace"
+    ]
+    path.write_text(json.dumps({**row, "key": cause}))
+    report = query(tmp_path, capsys, "trace", trigger)
+    assert report["links"] == {
+        "bellhop_session_ids": ["new"],
+        "bellhop_message_ids": ["bh_0123456789ab"],
+        "callboard_message_ids": [],
+    }
+
+
+def test_trace_can_resolve_a_rotated_only_notice(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trigger = trigger_rows(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    (tmp_path / "callboard").mkdir()
+    rotated = tmp_path / "callboard/trace.jsonl.1"
+    rotated.write_text(json.dumps({"event": "sent", "message": "cb_123456789abc"}))
+    assert query(tmp_path, capsys, "trace", trigger)["links"]["callboard_message_ids"] == [
+        "cb_123456789abc"
+    ]
