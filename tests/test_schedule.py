@@ -122,7 +122,8 @@ def test_cli_applied_tick_is_recorded_as_one_run(
     assert records[0].entry.body["job"] == "clock-tick"
     assert records[0].entry.body["service"] is False
     assert records[1].entry.body == summary
-    assert records[2].entry.body == {"exit": 0}
+    assert records[2].entry.body["exit"] == 0
+    assert type(records[2].entry.body["duration_ms"]) is int
 
 
 def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
@@ -135,6 +136,6 @@ def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
     start, event, finish = (r.entry for r in read(state / NAME).records)
     assert (start.kind, event.kind, event.body) == ("run-start", "event", error)
     assert (error["event"], error["status"]) == ("tick", "error")
-    assert (finish.kind, finish.body) == ("run-finish", {"exit": 1})
+    assert (finish.kind, finish.body["exit"]) == ("run-finish", 1)
     assert main(args) == 1
     assert len(read(state / NAME).records) == 3

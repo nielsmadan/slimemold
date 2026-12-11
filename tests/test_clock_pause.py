@@ -188,11 +188,11 @@ def test_unreadable_policy_is_still_counted_as_a_failed_run(
     error = json.loads(capsys.readouterr().err)
     start, event, finish = (record.entry for record in read(clock_home / NAME).records)
     assert error["status"] == "error"
-    assert (start.kind, start.body["service"], event.body, finish.body) == (
+    assert (start.kind, start.body["service"], event.body, finish.body["exit"]) == (
         "run-start",
         True,
         error,
-        {"exit": 1},
+        1,
     )
 
 
@@ -210,7 +210,7 @@ def test_removing_the_marker_allows_the_next_service_tick(
     assert json.loads(capsys.readouterr().out)["due"] == 0
     entries = [r.entry for r in read(clock_home / NAME).records]
     assert [entry.kind for entry in entries] == ["event", "run-start", "event", "run-finish"]
-    assert entries[-1].body == {"exit": 0}
+    assert entries[-1].body["exit"] == 0
 
 
 def test_interactive_tick_remains_available_during_a_service_pause(
