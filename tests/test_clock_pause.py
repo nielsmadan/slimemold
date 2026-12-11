@@ -90,12 +90,12 @@ def test_invalid_policy_is_unavailable_not_an_intentional_pause(
     assert "absolute file path" in str(report["reason"])
 
 
-def test_start_check_holds_when_the_marker_directory_is_missing(
+def test_start_check_reports_unavailable_when_the_marker_directory_is_missing(
     policy: Path, marker_dir: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     set_marker(policy, marker_dir / "missing/paused")
     code, report = check(capsys)
-    assert (code, report["decision"]) == (75, "paused")
+    assert (code, report["decision"]) == (69, "unavailable")
     assert "cannot trust pause marker directory" in str(report["reason"])
 
 
@@ -118,8 +118,9 @@ def test_a_paused_service_records_an_observation_but_not_a_run_or_rotation(
     assert main([command, "--as-clock", "--apply"]) == 0
 
     result = json.loads(capsys.readouterr().out)
-    assert (result["event"], result["status"], result["reason"]) == (
+    assert (result["event"], result["status"], result["decision"], result["reason"]) == (
         command,
+        "paused",
         "paused",
         "pause marker present",
     )
@@ -130,6 +131,27 @@ def test_a_paused_service_records_an_observation_but_not_a_run_or_rotation(
     assert sorted(p.name for p in clock_home.iterdir()) == [NAME, "nudge.json"]
     assert rotation.read_bytes() == before
     assert marker.read_text() == "held"
+
+
+@pytest.mark.parametrize("command", ["tick", "nudge"])
+def test_an_unavailable_marker_is_a_service_hold_not_a_failed_run(
+    command: str,
+    clock_home: Path,
+    policy: Path,
+    marker_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    set_marker(policy, marker_dir / "missing/paused")
+    assert main([command, "--as-clock", "--apply"]) == 0
+    event = json.loads(capsys.readouterr().out)
+    assert (event["event"], event["status"], event["decision"]) == (
+        command,
+        "paused",
+        "unavailable",
+    )
+    assert "cannot trust pause marker directory" in event["reason"]
+    (record,) = read(clock_home / NAME).records
+    assert (record.entry.kind, record.entry.body) == ("event", event)
 
 
 def test_paused_preview_does_not_create_history(

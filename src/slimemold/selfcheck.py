@@ -71,7 +71,7 @@ def jobs_loaded(label: str, uid: int) -> str:
         check=False,
     )
     if result.returncode == NOT_FOUND:
-        if service_policy.installed_start_decision().marker_present:
+        if service_policy.installed_start_decision().decision == "paused":
             return f"{label} is not loaded while the pause marker is present"
         raise ValueError(f"launchd has loaded 0 of 1 jobs: {label} is not loaded")
     if result.returncode != 0:

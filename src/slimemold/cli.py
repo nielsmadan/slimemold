@@ -289,9 +289,20 @@ def nudge_once(
     )
 
 
-def report_pause(command: str, store: Path, reason: str, *, apply: bool) -> None:
+def report_pause(
+    command: str, store: Path, decision: service_policy.StartDecision, *, apply: bool
+) -> None:
     now = int(time.time())
-    event = stamp({"event": command, "status": "paused", "reason": reason, "apply": apply}, now)
+    event = stamp(
+        {
+            "event": command,
+            "status": "paused",
+            "decision": decision.decision,
+            "reason": decision.reason,
+            "apply": apply,
+        },
+        now,
+    )
     STDOUT.write(event)
     if apply:
         try:
@@ -312,8 +323,8 @@ def run_clock(args: argparse.Namespace) -> int:
             policy_error = exc
         else:
             decision = service_policy.pause_decision(policy.pause_marker)
-            if decision.decision == "paused":
-                report_pause(args.command, store, decision.reason, apply=args.apply)
+            if decision.decision != "allowed":
+                report_pause(args.command, store, decision, apply=args.apply)
                 return 0
             recipients = policy.recipients
 

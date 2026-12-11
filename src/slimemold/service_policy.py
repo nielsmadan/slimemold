@@ -24,7 +24,6 @@ class ClockPolicy:
 class StartDecision:
     decision: Literal["allowed", "paused", "unavailable"]
     reason: str
-    marker_present: bool = False
 
 
 def service_home() -> Path:
@@ -116,12 +115,12 @@ def pause_decision(marker: Path | None) -> StartDecision:
         directory = protected_marker_directory(marker.parent, uid)
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except POLICY_ERRORS as exc:
-        return StartDecision("paused", f"cannot trust pause marker directory: {exc}")
+        return StartDecision("unavailable", f"cannot trust pause marker directory: {exc}")
     try:
         require_protected_directory(directory, os.fstat(fd), uid)
         return marker_status(fd, marker.name)
     except POLICY_ERRORS as exc:
-        return StartDecision("paused", f"cannot check pause marker: {exc}")
+        return StartDecision("unavailable", f"cannot check pause marker: {exc}")
     finally:
         os.close(fd)
 
@@ -131,7 +130,7 @@ def marker_status(directory: int, name: str) -> StartDecision:
         os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return StartDecision("allowed", "pause marker absent")
-    return StartDecision("paused", "pause marker present", marker_present=True)
+    return StartDecision("paused", "pause marker present")
 
 
 def installed_start_decision() -> StartDecision:

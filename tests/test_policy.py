@@ -57,13 +57,13 @@ def test_a_marker_need_not_be_a_readable_regular_file(marker_dir: Path) -> None:
     marker = marker_dir / "paused"
     os.mkfifo(marker, mode=0)
     outcome = pause_decision(marker)
-    assert (outcome.decision, outcome.marker_present) == ("paused", True)
+    assert (outcome.decision, outcome.reason) == ("paused", "pause marker present")
 
 
 def test_a_nondirectory_marker_parent_holds_work(marker_dir: Path) -> None:
     (marker_dir / "file").touch()
     outcome = pause_decision(marker_dir / "file/paused")
-    assert (outcome.decision, outcome.marker_present) == ("paused", False)
+    assert outcome.decision == "unavailable"
     assert "is not a directory" in outcome.reason
 
 
@@ -73,7 +73,7 @@ def test_a_marker_under_a_shared_writable_ancestor_holds_work(marker_dir: Path) 
     protected.mkdir(parents=True)
     unsafe.chmod(0o777)
     outcome = pause_decision(protected / "paused")
-    assert outcome.decision == "paused"
+    assert outcome.decision == "unavailable"
     assert f"{unsafe} is not protected" in outcome.reason
 
 
@@ -86,7 +86,7 @@ def test_a_directory_owned_by_the_shared_user_is_not_trusted_even_if_read_only(
         outcome = pause_decision(marker_dir / "paused")
     finally:
         marker_dir.chmod(0o755)
-    assert outcome.decision == "paused"
+    assert outcome.decision == "unavailable"
     assert f"{marker_dir} is not protected from writes" in outcome.reason
 
 
@@ -96,12 +96,12 @@ def test_a_trusted_system_alias_can_route_to_the_marker_directory(marker_dir: Pa
     marker = marker_dir / "paused"
     marker.touch()
     result = pause_decision(alias / marker.name)
-    assert (result.decision, result.marker_present) == ("paused", True)
+    assert result.decision == "paused"
 
 
 def test_a_directory_alias_loop_holds_work(marker_dir: Path) -> None:
     alias = marker_dir / "loop"
     alias.symlink_to(alias, target_is_directory=True)
     result = pause_decision(alias / "paused")
-    assert result.decision == "paused"
+    assert result.decision == "unavailable"
     assert "too many directory symlinks" in result.reason
