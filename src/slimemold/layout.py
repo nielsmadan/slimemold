@@ -16,6 +16,7 @@ class Agent:
     cwd: str | None
     prompt: str
     restart: str | None = None
+    keepalive: bool = False
 
 
 def valid_name(name: str) -> bool:
@@ -33,7 +34,7 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
     if not valid_name(name):
         raise ValueError(f"invalid agent name: {name!r}")
     data = tomllib.loads(manifest)
-    if unknown := data.keys() - {"harness", "model", "effort", "cwd", "restart"}:
+    if unknown := data.keys() - {"harness", "model", "effort", "cwd", "restart", "keepalive"}:
         raise ValueError(f"unknown agent keys: {', '.join(sorted(unknown))}")
     harness = required_string(data, "harness")
     if harness not in HOME_KEYS:
@@ -45,9 +46,14 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
     restart = required_string(data, "restart") if "restart" in data else None
     if restart is not None and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", restart):
         raise ValueError("restart: expected HH:MM")
+    keepalive = data.get("keepalive", False)
+    if keepalive is not True and keepalive is not False:
+        raise ValueError("keepalive: expected a boolean")
     cwd = required_string(data, "cwd") if "cwd" in data else None
     prompt = "\n\n".join(f"# {path.as_posix()}\n\n{body.rstrip()}" for path, body in layers)
-    return Agent(name, harness, model, effort, cwd, prompt + "\n" if layers else "", restart)
+    return Agent(
+        name, harness, model, effort, cwd, prompt + "\n" if layers else "", restart, keepalive
+    )
 
 
 def read_source(path: Path) -> str:

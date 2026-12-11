@@ -103,7 +103,7 @@ def parse_row(line: str) -> Job:
 
 
 def parse_schedule(text: str) -> tuple[list[Job], list[str]]:
-    jobs: dict[str, Job] = {}
+    jobs: dict[tuple[str, Action], Job] = {}
     duplicates = set()
     errors = []
     for number, line in enumerate(text.splitlines(), start=1):
@@ -111,10 +111,11 @@ def parse_schedule(text: str) -> tuple[list[Job], list[str]]:
             continue
         try:
             job = parse_row(line)
-            if job.agent in jobs:
+            key = (job.agent, job.action)
+            if key in jobs:
                 duplicates.add(job.agent)
-                raise ValueError(f"duplicate job for {job.agent}")
-            jobs[job.agent] = job
+                raise ValueError(f"duplicate job for {job.agent}: {job.action}")
+            jobs[key] = job
         except ValueError as exc:
             errors.append(f"line {number}: {exc}")
     return [j for j in jobs.values() if j.agent not in duplicates], errors
