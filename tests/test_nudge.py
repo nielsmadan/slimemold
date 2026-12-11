@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -230,7 +231,9 @@ def test_nudge_preview_sends_nothing(
     board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["nudge", "--config", str(board), "--state-dir", str(tmp_path)]) == 0
-    assert json.loads(capsys.readouterr().out) == {
+    event = json.loads(capsys.readouterr().out)
+    assert event.pop("at") == pytest.approx(time.time(), abs=60)
+    assert event == {
         "event": "nudge",
         "status": "sent",
         "target": "enki",

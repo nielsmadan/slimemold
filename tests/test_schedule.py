@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -93,6 +94,7 @@ def test_cli_preview_has_no_external_calls_or_state(
     assert main(["tick", "--schedule", str(schedule), "--state-dir", str(state)]) == 0
     slot, summary = map(json.loads, capsys.readouterr().out.splitlines())
     assert slot["status"] == "preview" and slot["key"].startswith("test__")
+    assert summary.pop("at") == pytest.approx(time.time(), abs=60)
     assert summary == {"event": "tick", "apply": False, "due": 1, "errors": 0}
     assert not state.exists()
     assert main(["tick", "--schedule", str(tmp_path / "missing")]) == 1

@@ -1,4 +1,3 @@
-import json
 import signal
 import time
 from collections.abc import Callable, Iterator
@@ -10,6 +9,7 @@ from typing import Literal, Protocol
 
 from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
+from slimemold.events import render
 from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, tick_lock
 from slimemold.layout import read_source
 from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
@@ -71,13 +71,18 @@ class Outcome:
     reason: str | None = None
     session_id: str | None = None
 
-    def event(self, slot: Slot) -> str:
-        data = {"event": "slot", "key": slot.key, "action": slot.job.action, "status": self.status}
+    def event(self, slot: Slot) -> dict[str, object]:
+        data: dict[str, object] = {
+            "event": "slot",
+            "key": slot.key,
+            "action": slot.job.action,
+            "status": self.status,
+        }
         if self.reason is not None:
             data["reason"] = self.reason
         if self.session_id is not None:
             data["session_id"] = self.session_id
-        return json.dumps(data)
+        return data
 
 
 def classify(slot: Slot, intent: Intent, view: Snapshot) -> Outcome:
@@ -262,16 +267,20 @@ class Dispatch:
 @dataclass
 class Log:
     emit: Callable[[str], None]
+    now: Callable[[], float]
     errors: int = 0
     due: int = 0
 
+    def write(self, event: dict[str, object]) -> None:
+        self.emit(render(event, self.now()))
+
     def problem(self, event: str, reason: str) -> None:
         self.errors += 1
-        self.emit(json.dumps({"event": event, "error": reason}))
+        self.write({"event": event, "error": reason})
 
     def slot(self, slot: Slot, result: Outcome) -> None:
         self.errors += int(result.status == "error")
-        self.emit(result.event(slot))
+        self.write(result.event(slot))
 
 
 @dataclass(frozen=True)
@@ -321,7 +330,7 @@ def tick(
     apply: bool,
     emit: Callable[[str], None] = print,
 ) -> int:
-    log = Log(emit)
+    log = Log(emit, clock.now)
     try:
         with guarded_tick(dispatch.journal) if apply else nullcontext():
             jobs, invalid = parse_schedule(read_source(schedule))
@@ -338,15 +347,13 @@ def tick(
                     result = Outcome("error", str(exc))
                 log.slot(pending.slot, result)
     except BusyError as exc:
-        emit(
-            json.dumps(
-                {
-                    "event": "tick",
-                    "status": "overdue" if exc.overdue else "busy",
-                    "reason": str(exc),
-                }
-            )
+        log.write(
+            {
+                "event": "tick",
+                "status": "overdue" if exc.overdue else "busy",
+                "reason": str(exc),
+            }
         )
         return int(exc.overdue)
-    emit(json.dumps({"event": "tick", "apply": apply, "due": log.due, "errors": log.errors}))
+    log.write({"event": "tick", "apply": apply, "due": log.due, "errors": log.errors})
     return int(bool(log.errors))
