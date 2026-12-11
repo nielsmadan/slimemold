@@ -1,6 +1,9 @@
 import json
 import os
+import sqlite3
 import subprocess
+import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -8,7 +11,7 @@ import pytest
 from slimemold import service_policy
 from slimemold.cli import main
 from slimemold.nudge import State
-from slimemold.store import NAME, read
+from slimemold.store import NAME, Entry, append, connect, read
 
 RECIPIENTS = 'clock_recipients = ["sample"]\n'
 START = ["policy", "start-check", "--json"]
@@ -226,3 +229,102 @@ def test_interactive_tick_remains_available_during_a_service_pause(
     assert json.loads(capsys.readouterr().out)["due"] == 0
     run = read(state / NAME).records[0].entry
     assert (run.kind, run.body["service"]) == ("run-start", False)
+
+
+def old_run(name: str, at: int = 100, *, service: bool = True) -> list[Entry]:
+    start = {"job": "clock-nudge", "version": "1.2.3", "service": service, "pid": 1}
+    return [
+        Entry(at, name, None, "run-start", start),
+        Entry(at + 1, name, None, "run-finish", {"exit": 0}),
+    ]
+
+
+def seed_old_history(clock_home: Path) -> None:
+    with closing(connect(clock_home / NAME)) as connection:
+        day = 24 * 60 * 60
+        last_month = old_run("last_month", int(time.time()) - 29 * day, service=False)
+        for entry in [*old_run("old"), *old_run("old_manual", service=False), *last_month]:
+            append(connection, entry)
+
+
+def run_ids(clock_home: Path) -> list[str]:
+    return [r.entry.run_id for r in read(clock_home / NAME).records]
+
+
+def without_nudges(clock_home: Path) -> None:
+    config = clock_home.parents[3] / ".config/slimemold/config.toml"
+    config.write_text(config.read_text().replace('[nudge]\nmembers = ["sample"]\n', ""))
+
+
+def test_a_service_nudge_prunes_runs_older_than_the_retention(
+    clock_home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    without_nudges(clock_home)
+    seed_old_history(clock_home)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "disabled"
+    assert run_ids(clock_home)[:2] == ["last_month", "last_month"]
+    assert len(set(run_ids(clock_home))) == 2
+
+
+@pytest.mark.parametrize("args", [["tick", "--as-clock", "--apply"], ["nudge", "--apply"]])
+def test_only_the_service_nudge_prunes(
+    args: list[str], clock_home: Path, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without_nudges(clock_home)
+    seed_old_history(clock_home)
+    monkeypatch.setenv("HOME", str(clock_home.parents[3]))
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.delenv("XDG_STATE_HOME")
+    assert main(args) == 0
+    assert run_ids(clock_home)[:4] == ["old", "old", "old_manual", "old_manual"]
+
+
+def test_a_store_that_is_busy_after_the_nudge_is_left_for_the_next_run(
+    clock_home: Path,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    seed_old_history(clock_home)
+
+    def busy(*args: object) -> int:
+        error = sqlite3.OperationalError("database is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise error
+
+    monkeypatch.setattr("slimemold.cli.prune", busy)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert capsys.readouterr().err == ""
+    assert run_ids(clock_home)[:2] == ["old", "old"]
+
+
+def test_a_failed_prune_is_reported_without_failing_the_nudge(
+    clock_home: Path,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    seed_old_history(clock_home)
+
+    def broken(*args: object) -> int:
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr("slimemold.cli.prune", broken)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("prune-history", "error")
+    assert "malformed" in error["error"]
+
+
+def test_a_store_the_run_could_not_write_is_not_pruned(
+    clock_home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    without_nudges(clock_home)
+    with closing(connect(clock_home / NAME)) as connection:
+        connection.execute("PRAGMA user_version = 2")
+    assert main(["nudge", "--as-clock", "--apply"]) == 1
+    reported = [json.loads(line)["event"] for line in capsys.readouterr().err.splitlines()]
+    assert reported == ["store"]
