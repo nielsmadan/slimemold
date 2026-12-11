@@ -356,3 +356,43 @@ def test_status_warns_when_a_newer_unkeyed_event_is_unreadable(
     report = query(tmp_path, capsys, "status")
     assert report["agents"][0]["last_action_at"] == 100
     assert "history row 2: body is not JSON" in report["warnings"]
+
+
+@pytest.mark.parametrize("receipt", [None, "cb_123456789abc"])
+def test_sent_nudge_trigger_and_receipt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    receipt: str | None,
+) -> None:
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    trigger = "nudge:sample__100-12abcd34"
+    with closing(connect(tmp_path / NAME)) as db:
+        event(
+            db,
+            100,
+            {"event": "nudge", "status": "sent", "target": "sample", "message": receipt},
+            trigger,
+        )
+    if receipt:
+        directory = tmp_path / "callboard"
+        directory.mkdir()
+        (directory / "trace.jsonl").write_text(json.dumps({"event": "sent", "message": receipt}))
+    status = query(tmp_path, capsys, "status")
+    report = query(tmp_path, capsys, "trace", trigger)
+    assert status["triggers"] == [report["trigger"]]
+    assert report["trigger"] == {
+        "id": trigger,
+        "kind": "idle",
+        "source": "clock",
+        "target": "sample",
+        "at": 100,
+        "actions": ["event:1"],
+    }
+    assert report["links"]["callboard_message_ids"] == ([receipt] if receipt else None)
+    if receipt:
+        assert report["warnings"] == []
+    else:
+        assert report["warnings"] == [
+            "Callboard lookup unavailable: the sent nudge has no recorded Callboard message ID"
+        ]

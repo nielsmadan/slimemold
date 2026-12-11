@@ -8,11 +8,19 @@ from slimemold.store import SELECT, Record
 def describe(rows: Sequence[Record]) -> Document:
     first = rows[0].entry
     target = slot_target(first.trigger_id)
+    kind = "schedule" if target else None
+    if (
+        first.trigger_id
+        and first.trigger_id.startswith("nudge:")
+        and first.body.get("event") == "nudge"
+        and first.body.get("status") == "sent"
+    ):
+        kind = "idle"
     return {
         "id": first.trigger_id,
         "at": first.at,
-        "kind": "schedule" if target else None,
-        "source": "clock" if target else None,
+        "kind": kind,
+        "source": "clock" if kind else None,
         "target": target or action(rows[-1])["target"],
         "actions": [f"event:{row.seq}" for row in rows],
     }
