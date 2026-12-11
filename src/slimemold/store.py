@@ -149,42 +149,40 @@ def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
 
 
 IN_WINDOW = "run_id IN (SELECT run_id FROM events WHERE at >= ?) ORDER BY seq"
-LATEST_START = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT s.seq FROM events s
-        WHERE s.kind = 'run-start'
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY s.at DESC, s.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
-LATEST_SUCCESS = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
-        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
-        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY f.at DESC, f.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
-LATEST_FAILURE = """run_id IN (
-    SELECT run_id FROM events WHERE seq = (
-        SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
-        WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
-        AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
-        AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
-        ORDER BY f.at DESC, f.seq DESC LIMIT 1
-    )
-) ORDER BY seq"""
+LATEST_START = """SELECT run_id FROM events WHERE seq = (
+    SELECT s.seq FROM events s
+    WHERE s.kind = 'run-start'
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY s.at DESC, s.seq DESC LIMIT 1
+)"""
+LATEST_SUCCESS = """SELECT run_id FROM events WHERE seq = (
+    SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+    WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+    AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END = 0
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY f.at DESC, f.seq DESC LIMIT 1
+)"""
+LATEST_FAILURE = """SELECT run_id FROM events WHERE seq = (
+    SELECT f.seq FROM events f JOIN events s ON s.run_id = f.run_id
+    WHERE f.kind = 'run-finish' AND s.kind = 'run-start'
+    AND CASE WHEN json_valid(f.body) THEN json_extract(f.body, '$.exit') END != 0
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.job') END = ?
+    AND CASE WHEN json_valid(s.body) THEN json_extract(s.body, '$.service') END = 1
+    ORDER BY f.at DESC, f.seq DESC LIMIT 1
+)"""
 LATEST = (LATEST_START, LATEST_SUCCESS, LATEST_FAILURE)
 
 
 def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
     pages = [
         scan(path, IN_WINDOW, (since,), 0),
-        *(scan(path, where, (job,), 0) for job in jobs for where in LATEST),
+        *(
+            scan(path, f"run_id IN ({latest}) ORDER BY seq", (job,), 0)
+            for job in jobs
+            for latest in LATEST
+        ),
     ]
     records = {r.seq: r for page in pages for r in page.records}
     problems = {p.seq: p for page in pages for p in page.problems}
@@ -193,6 +191,20 @@ def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
         [problems[seq] for seq in sorted(problems)],
         max((page.last for page in pages), default=0),
     )
+
+
+ENDED_BEFORE = (
+    "SELECT run_id FROM events WHERE at < ? EXCEPT SELECT run_id FROM events WHERE at >= ?"
+)
+DELETE_RUNS = "DELETE FROM events WHERE run_id IN ({runs} LIMIT ?)"
+
+
+def prune(connection: sqlite3.Connection, before: int, jobs: Sequence[str], runs: int) -> int:
+    kept = "".join(f" EXCEPT {latest}" for _ in jobs for latest in LATEST)
+    latest_of = [job for job in jobs for _ in LATEST]
+    return connection.execute(
+        DELETE_RUNS.format(runs=ENDED_BEFORE + kept), (before, before, *latest_of, runs)
+    ).rowcount
 
 
 def new_run_id() -> str:

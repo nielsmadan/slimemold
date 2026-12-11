@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -29,7 +29,10 @@ from slimemold.store import (
     Clock,
     Page,
     Run,
+    connect,
+    contended,
     new_run_id,
+    prune,
     record_observation,
     recording,
     window,
@@ -38,6 +41,8 @@ from slimemold.sync import load_settings, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
+RETENTION = 30 * DAY
+PRUNE_RUNS = 200
 BUILD = Build(__version__, commit_of(ARCHIVED))
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 
@@ -373,7 +378,18 @@ def run_clock(args: argparse.Namespace) -> int:
         return execute(STDOUT)
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
+    if args.as_clock and args.command == "nudge" and not run.failure:
+        prune_history(store, int(time.time()) - RETENTION)
     return 1 if run.failure else run.exit
+
+
+def prune_history(store: Path, before: int) -> None:
+    try:
+        with closing(connect(store)) as connection:
+            prune(connection, before, JOBS, PRUNE_RUNS)
+    except STORE_ERRORS as exc:
+        if not contended(exc):
+            to_stderr(json.dumps(error_event("prune-history", exc)))
 
 
 def clock_command(args: argparse.Namespace) -> int:
