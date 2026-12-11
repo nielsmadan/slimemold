@@ -3,7 +3,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 SCHEMA = 1
@@ -42,25 +42,53 @@ class Record:
     entry: Entry
 
 
-def decode(row: tuple[object, ...]) -> Record:
-    seq, at, run_id, trigger_id, kind, body = row
+@dataclass(frozen=True)
+class Problem:
+    seq: int
+    message: str
+
+
+@dataclass(frozen=True)
+class Page:
+    records: list[Record]
+    problems: list[Problem]
+    last: int
+
+
+def typed(body: Mapping[str, object], required: Mapping[str, type], optional: str = "") -> bool:
+    return all(type(body.get(key)) is kind for key, kind in required.items()) and (
+        not optional or type(body.get(optional, "")) is str
+    )
+
+
+def valid_body(kind: str, at: int, body: Mapping[str, object]) -> bool:
+    if kind == "run-start":
+        return typed(body, {"job": str, "version": str, "service": bool, "pid": int})
+    if kind == "run-finish":
+        return typed(body, {"exit": int}, "error")
+    return typed(body, {"event": str}) and body.get("at") == at and type(body["at"]) is int
+
+
+def decode(row: tuple[object, ...]) -> Entry:
+    _, at, run_id, trigger_id, kind, body = row
     if (
-        type(seq) is not int
-        or type(at) is not int
+        type(at) is not int
         or not isinstance(run_id, str)
         or not run_id
         or not (trigger_id is None or (isinstance(trigger_id, str) and trigger_id))
         or kind not in KINDS
         or not isinstance(body, str)
     ):
-        raise ValueError(f"record {seq!r}: invalid columns")
+        raise ValueError("invalid columns")
     try:
         parsed = json.loads(body)
     except ValueError as exc:
-        raise ValueError(f"record {seq}: body is not JSON") from exc
+        raise ValueError("body is not JSON") from exc
     if type(parsed) is not dict:
-        raise ValueError(f"record {seq}: body is not an object")
-    return Record(seq, Entry(at, run_id, trigger_id, str(kind), parsed))
+        raise ValueError("body is not an object")
+    if not valid_body(str(kind), at, parsed):
+        raise ValueError(f"invalid {kind} body")
+    return Entry(at, run_id, trigger_id, str(kind), parsed)
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -90,21 +118,25 @@ def append(connection: sqlite3.Connection, entry: Entry) -> None:
     )
 
 
-def read(path: Path, *, after: int = 0, limit: int = 1000) -> tuple[list[Record], list[str]]:
-    records: list[Record] = []
-    problems: list[str] = []
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as connection:
+def read(path: Path, *, after: int = 0, limit: int = 1000) -> Page:
+    page = Page([], [], after)
+    source = f"{path.absolute().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(source, uri=True, timeout=5)) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA:
+            raise ValueError(f"{path}: store schema {version} is not supported")
         rows = connection.execute(
             "SELECT seq, at, run_id, trigger_id, kind, body FROM events"
             " WHERE seq > ? ORDER BY seq LIMIT ?",
             (after, limit),
         )
         for row in rows:
+            page = replace(page, last=row[0])
             try:
-                records.append(decode(row))
+                page.records.append(Record(row[0], decode(row)))
             except ValueError as exc:
-                problems.append(str(exc))
-    return records, problems
+                page.problems.append(Problem(row[0], str(exc)))
+    return page
 
 
 def new_run_id() -> str:
@@ -114,7 +146,6 @@ def new_run_id() -> str:
 @dataclass
 class Run:
     run_id: str
-    job: str
     connection: sqlite3.Connection | None
     failure: str | None = None
     exit: int = 0
@@ -145,14 +176,18 @@ class Run:
 
 @contextmanager
 def recording(
-    path: Path, job: str, version: str, run_id: str, now: Callable[[], float]
+    path: Path,
+    start: Mapping[str, object],
+    run_id: str,
+    now: Callable[[], float],
+    report: Callable[[Run], None],
 ) -> Iterator[Run]:
-    run = Run(run_id, job, None)
+    run = Run(run_id, None)
     try:
         run.connection = connect(path)
     except STORE_ERRORS as exc:
         run.fail(exc)
-    run.append("run-start", {"job": job, "version": version, "pid": os.getpid()}, int(now()))
+    run.append("run-start", start, int(now()))
     try:
         yield run
     except Exception as exc:
@@ -163,3 +198,5 @@ def recording(
     finally:
         if run.connection is not None:
             run.connection.close()
+        if run.failure is not None:
+            report(run)

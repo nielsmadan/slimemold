@@ -6,6 +6,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.layout import load_agents, parse_agent
+from slimemold.store import NAME, read
 from slimemold.sync import BEGIN, merge_config
 
 MANIFEST = 'harness = "pi"\nmodel = "provider/model"\neffort = "high"\n'
@@ -171,7 +172,10 @@ def test_clock_cli_uses_only_installed_policy_and_default_locations(
     assert json.loads(capsys.readouterr().err)["event"] == "tick"
     for flag in ("--schedule", "--state-dir", "--config"):
         assert main([*args, flag, str(config)]) == 1
-    assert not (tmp_path / ".local/state/slimemold/clock").exists()
+    clock = tmp_path / ".local/state/slimemold/clock"
+    assert [p.name for p in clock.iterdir()] == [NAME]
+    finish = read(clock / NAME).records[-1].entry
+    assert (finish.kind, finish.body["exit"]) == ("run-finish", 1)
 
 
 def test_explicit_config_and_schedule_are_incompatible(config: Path) -> None:

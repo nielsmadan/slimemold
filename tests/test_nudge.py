@@ -262,15 +262,17 @@ def test_an_applied_nudge_is_recorded_as_one_run(
     state = tmp_path / "state"
     assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
     printed = json.loads(capsys.readouterr().out)
-    records, problems = read(state / NAME)
-    assert problems == []
+    page = read(state / NAME)
+    records = page.records
+    assert page.problems == []
     start, event, finish = (r.entry for r in records)
     assert {start.run_id, event.run_id, finish.run_id} == {start.run_id}
-    assert (start.kind, start.body["job"], start.body["version"]) == (
-        "run-start",
-        "clock-nudge",
-        __version__,
-    )
+    assert start.kind == "run-start"
+    assert {k: start.body[k] for k in ("job", "version", "service")} == {
+        "job": "clock-nudge",
+        "version": __version__,
+        "service": False,
+    }
     assert (event.kind, event.body, event.at) == ("event", printed, printed["at"])
     assert (finish.kind, finish.body) == ("run-finish", {"exit": 0})
 

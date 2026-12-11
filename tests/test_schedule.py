@@ -110,8 +110,9 @@ def test_cli_applied_tick_is_recorded_as_one_run(
     args = ["tick", "--schedule", str(schedule), "--state-dir", str(state), "--apply"]
     assert main(args) == 0
     summary = json.loads(capsys.readouterr().out)
-    records, problems = read(state / NAME)
-    assert problems == []
+    page = read(state / NAME)
+    records = page.records
+    assert page.problems == []
     assert [(r.entry.kind, r.entry.trigger_id) for r in records] == [
         ("run-start", None),
         ("event", None),
@@ -119,5 +120,20 @@ def test_cli_applied_tick_is_recorded_as_one_run(
     ]
     assert len({r.entry.run_id for r in records}) == 1
     assert records[0].entry.body["job"] == "clock-tick"
+    assert records[0].entry.body["service"] is False
     assert records[1].entry.body == summary
     assert records[2].entry.body == {"exit": 0}
+
+
+def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    args = ["tick", "--config", str(tmp_path / "missing.toml"), "--state-dir", str(state)]
+    assert main([*args, "--apply"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    kinds = [(r.entry.kind, r.entry.body.get("exit")) for r in read(state / NAME).records]
+    assert kinds == [("run-start", None), ("run-finish", 1)]
+    assert read(state / NAME).records[1].entry.body["error"] == error["error"]
+    assert main(args) == 1
+    assert len(read(state / NAME).records) == 2

@@ -6,6 +6,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from functools import partial
 from pathlib import Path
 
 from slimemold import __version__
@@ -61,22 +63,33 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def run_tick(args: argparse.Namespace) -> int:
-    schedule: Path | None = args.schedule
     env = child_environment(os.environ)
-    recipients = None
     home = service_home() if args.as_clock else Path.home()
     if args.as_clock:
-        if args.config is not None or schedule is not None or args.state_dir is not None:
+        if args.config is not None or args.schedule is not None or args.state_dir is not None:
             raise ValueError("--as-clock uses installed policy and fixed config/state locations")
         env = {
             "HOME": str(home),
             "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
             "LANG": "en_US.UTF-8",
         }
-        recipients = installed_recipients()
-    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
-    state_dir = args.state_dir or state_home / "slimemold/clock"
+    state_dir = (args.state_dir or state_home / "slimemold/clock").absolute()
+    plan = partial(tick_plan, args, env, home, state_dir)
+    if not args.apply:
+        return tick(*plan(), apply=False)
+    with recorded(state_dir / NAME, "clock-tick", service=args.as_clock) as run:
+        schedule, dispatch = plan()
+        run.exit = tick(schedule, dispatch, apply=True, sink=Sink(record=run.record))
+    return 1 if run.failure else run.exit
+
+
+def tick_plan(
+    args: argparse.Namespace, env: dict[str, str], home: Path, state_dir: Path
+) -> tuple[Path, Dispatch]:
+    schedule: Path | None = args.schedule
+    recipients = installed_recipients() if args.as_clock else None
+    config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     if schedule is None:
         settings = load_settings(
             args.config or config_home / "slimemold/config.toml", account_home=home
@@ -93,22 +106,17 @@ def run_tick(args: argparse.Namespace) -> int:
             and (config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
-    dispatch = Dispatch(Journal(state_dir.absolute()), Services(env, recipients))
-    if not args.apply:
-        return tick(schedule, dispatch, apply=False)
-    with recording(
-        state_dir.absolute() / NAME, "clock-tick", __version__, new_run_id(), time.time
-    ) as run:
-        run.exit = tick(schedule, dispatch, apply=True, sink=Sink(record=run.record))
-    return settled(run)
+    return schedule, Dispatch(Journal(state_dir), Services(env, recipients))
 
 
-def settled(run: Run) -> int:
-    if run.failure is None:
-        return run.exit
+def report_store(run: Run) -> None:
     event = {"event": "store", "status": "error", "run_id": run.run_id, "error": run.failure}
     print(render(event, time.time()), file=sys.stderr)
-    return 1
+
+
+def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
+    start = {"job": job, "version": __version__, "service": service, "pid": os.getpid()}
+    return recording(path, start, new_run_id(), time.time, report_store)
 
 
 def run_nudge(args: argparse.Namespace) -> int:
@@ -142,11 +150,11 @@ def run_nudge(args: argparse.Namespace) -> int:
     if not args.apply:
         STDOUT.write(nudge_once(settings.nudge, schedule, services, state_dir, apply=False))
         return 0
-    with recording(state_dir / NAME, "clock-nudge", __version__, new_run_id(), time.time) as run:
+    with recorded(state_dir / NAME, "clock-nudge", service=args.as_clock) as run:
         Sink(record=run.record).write(
             nudge_once(settings.nudge, schedule, services, state_dir, apply=True)
         )
-    return settled(run)
+    return int(run.failure is not None)
 
 
 def nudge_once(

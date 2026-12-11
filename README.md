@@ -92,9 +92,9 @@ One table, `events`, is only ever appended to:
 | `kind` | `run-start`, `event` or `run-finish` |
 | `body` | A JSON object: for `event`, exactly the line the command printed |
 
-`run-start` (job name, version, process ID) is written before any work, and `run-finish` carries the exit status, with the error when the command raised one. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
+`run-start` (job name, version, process ID, and `service`: whether it ran as the clock service or was started by hand) is written before the command loads its policy, config or schedule, so an invocation that fails on those is a failed run, not a gap. `run-finish` carries the exit status, with the error when the command raised one. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
 
-`PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, and a row that does not hold the shape above is reported rather than skipped.
+`PRAGMA user_version` holds the schema version, 1. A store with a version this build does not know, or one that cannot be opened or written, is left untouched: the command still does its work, then reports a `store` error event on stderr and exits 1. Rows are checked when read, bodies included, and a row that does not hold the shape above is reported with its `seq` rather than skipped or passed on. A page of rows says how far it read, so a reader continues past a page that held only bad rows. A reader refuses a store whose schema version it does not know.
 
 ## Nudge
 
