@@ -241,9 +241,11 @@ def test_trace_distinguishes_unavailable_and_empty_links(
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "missing-data"))
     trigger = trigger_rows(tmp_path)
     report = query(tmp_path, capsys, "trace", trigger)
-    assert report["links"] == dict.fromkeys(
-        ["bellhop_session_ids", "bellhop_message_ids", "callboard_message_ids"]
-    )
+    assert report["links"] == {
+        "bellhop_session_ids": ["new"],
+        "bellhop_message_ids": None,
+        "callboard_message_ids": None,
+    }
     assert len(report["warnings"]) == 2
     with closing(connect(tmp_path / NAME)) as db:
         event(db, 5, {"event": "slot", "status": "deferred"}, "other")
@@ -300,13 +302,33 @@ def test_unresolved_launch_keys_and_exact_match(
     assert report["warnings"] == [
         "Bellhop lookup unavailable: some keyed messages are absent from the retained trace"
     ]
-    path.write_text(json.dumps({**row, "key": cause}))
+    ring_key = "sample__20260101-0001:notice:0"
+    with closing(connect(tmp_path / NAME)) as db:
+        event(
+            db,
+            101,
+            {
+                "event": "phase",
+                "phase": "ring-accepted",
+                "key": "sample__20260101-0001",
+                "attempt": 0,
+            },
+            trigger,
+        )
+        event(db, 102, {"event": "slot", "status": "fired", "session_id": "new"}, trigger)
+    ring = {**row, "key": ring_key, "target": {"session_id": "old"}}
+    launch = {"event": "command", "argv": ["launch", "sample", "--cause", cause, "--key", cause]}
+    path.write_text(json.dumps(ring) + "\n" + json.dumps(launch))
     report = query(tmp_path, capsys, "trace", trigger)
     assert report["links"] == {
-        "bellhop_session_ids": ["new"],
-        "bellhop_message_ids": ["bh_0123456789ab"],
+        "bellhop_session_ids": ["new", "old"],
+        "bellhop_message_ids": None,
         "callboard_message_ids": [],
     }
+    assert report["actions"][1]["bellhop_message_id"] == row["id"]
+    assert report["warnings"] == [
+        "Bellhop lookup unavailable: some keyed messages are absent from the retained trace"
+    ]
 
 
 def test_trace_can_resolve_a_rotated_only_notice(
@@ -321,3 +343,16 @@ def test_trace_can_resolve_a_rotated_only_notice(
     assert query(tmp_path, capsys, "trace", trigger)["links"]["callboard_message_ids"] == [
         "cb_123456789abc"
     ]
+
+
+def test_status_warns_when_a_newer_unkeyed_event_is_unreadable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 100, {"event": "nudge", "status": "sent", "target": "sample"})
+        db.execute(
+            """INSERT INTO events VALUES (NULL, 200, 'run', NULL, 'event', '{"event":"nudge"')"""
+        )
+    report = query(tmp_path, capsys, "status")
+    assert report["agents"][0]["last_action_at"] == 100
+    assert "history row 2: body is not JSON" in report["warnings"]

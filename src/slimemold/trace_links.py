@@ -93,18 +93,18 @@ def join(state_home: Path, data_home: Path, rows: Sequence[Record], report: Docu
         warnings.append(f"Callboard lookup unavailable: {exc}")
         board = None
     matched: dict[str, tuple[str, str | None]] = {}
-    sessions: list[str] | None
     messages: list[str] | None
     try:
         if keys:
             matched = keyed_messages(state_home, keys)
         if matched.keys() != keys:
             raise ValueError("some keyed messages are absent from the retained trace")
-        sessions = sorted(fired | {sid for _, sid in matched.values() if sid is not None})
         messages = sorted({mid for mid, _ in matched.values()})
     except (OSError, ValueError, RecursionError) as exc:
         warnings.append(f"Bellhop lookup unavailable: {exc}")
-        sessions, messages = None, None
+        messages = None
+    known_sessions = sorted(fired | {sid for _, sid in matched.values() if sid is not None})
+    sessions = known_sessions if known_sessions or messages is not None else None
     actions = [
         {**action, "bellhop_message_id": matched[key][0]}
         if (key := message_key(row)) is not None and key in matched

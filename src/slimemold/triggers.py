@@ -1,7 +1,7 @@
 import sqlite3
 from collections.abc import Sequence
 
-from slimemold.queries import MAX_LIMIT, Document, QueryError, action, records, slot_target
+from slimemold.queries import MAX_LIMIT, Document, QueryError, action, records, slot_target, string
 from slimemold.store import SELECT, Record
 
 
@@ -47,14 +47,11 @@ def status(db: sqlite3.Connection, limit: int) -> Document:
     latest: dict[str, Document] = {}
     seen: set[str] = set()
     cursor = db.execute(
-        SELECT
-        + """ WHERE trigger_id IS NOT NULL OR
-        (kind = 'event' AND CASE WHEN json_valid(body) THEN json_type(body, '$.target') END = 'text')
-        ORDER BY at DESC, seq DESC"""
+        SELECT + " WHERE trigger_id IS NOT NULL OR kind = 'event' ORDER BY at DESC, seq DESC"
     )
     for record in records(cursor, warnings):
         key = record.entry.trigger_id
-        target = action(record)["target"]
+        target = string(record.entry.body, "target") or slot_target(key)
         if target and target not in latest:
             latest[target] = {
                 "agent": target,
