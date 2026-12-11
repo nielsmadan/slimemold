@@ -113,3 +113,19 @@ def test_unreadable_history_does_not_create_state(
     with closing(connect(tmp_path / NAME)) as db:
         db.execute("PRAGMA user_version=9")
     assert "schema 9" in query(tmp_path, capsys, "log", exit_code=2)["error"]["message"]
+
+
+def test_invalid_text_and_nonstandard_json_leave_valid_history_visible(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 100, {"event": "tick", "errors": 0})
+        db.execute(
+            "INSERT INTO events VALUES (NULL, 101, 'run', NULL, 'event', CAST(x'80' AS TEXT))"
+        )
+        db.execute(
+            """INSERT INTO events VALUES (NULL, 102, 'run', NULL, 'event', '{"event":"tick","at":102,"decision":NaN}')"""
+        )
+    page = query(tmp_path, capsys, "log")
+    assert [entry["id"] for entry in page["entries"]] == ["event:1"]
+    assert page["warnings"] == ["history row 3: body is not JSON", "history row 2: invalid columns"]

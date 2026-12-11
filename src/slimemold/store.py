@@ -70,6 +70,10 @@ def valid_body(kind: str, at: int, body: Mapping[str, object]) -> bool:
     return typed(body, {"event": str}) and body.get("at") == at and type(body["at"]) is int
 
 
+def invalid_constant(value: str) -> object:
+    raise ValueError(f"{value} is not JSON")
+
+
 def decode(row: tuple[object, ...]) -> Entry:
     _, at, run_id, trigger_id, kind, body = row
     if (
@@ -82,8 +86,8 @@ def decode(row: tuple[object, ...]) -> Entry:
     ):
         raise ValueError("invalid columns")
     try:
-        parsed = json.loads(body)
-    except ValueError as exc:
+        parsed = json.loads(body, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("body is not JSON") from exc
     if type(parsed) is not dict:
         raise ValueError("body is not an object")

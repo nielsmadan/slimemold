@@ -23,6 +23,13 @@ class QueryError(ValueError):
         self.code = code
 
 
+def text_column(raw: bytes) -> str | bytes:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw
+
+
 @contextmanager
 def history(path: Path) -> Iterator[sqlite3.Connection]:
     if not stat.S_ISREG(path.lstat().st_mode):
@@ -34,6 +41,7 @@ def history(path: Path) -> Iterator[sqlite3.Connection]:
     with closing(
         sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=0.25)
     ) as db:
+        db.text_factory = text_column
         db.execute("BEGIN")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version != SCHEMA:
@@ -92,7 +100,7 @@ def action(record: Record) -> Document:
     entry = record.entry
     body = entry.body
     raw, category = outcome(record)
-    result = {
+    result: Document = {
         "id": f"event:{record.seq}",
         "at": entry.at,
         "run_id": entry.run_id,
@@ -103,7 +111,13 @@ def action(record: Record) -> Document:
         "outcome_class": category,
         "detail": string(body, "reason") or string(body, "error"),
     }
-    return {**result, **{k: body[k] for k in ("job", "exit", "decision") if k in body}}
+    if entry.kind == "run-start":
+        result["job"] = string(body, "job")
+    elif entry.kind == "run-finish":
+        result["exit"] = body["exit"]
+    elif "decision" in body:
+        result["decision"] = string(body, "decision")
+    return result
 
 
 def log_page(db: sqlite3.Connection, limit: int, since: int | None, before: str | None) -> Document:
