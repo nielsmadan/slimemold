@@ -6,9 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 from slimemold.layout import valid_name
-from slimemold.schedule import WINDOW, Job, candidates
+from slimemold.schedule import RECOVERY_MINUTES, WINDOW, Job, candidates
 
-RECOVERY_MINUTES = 30
 BODY = (
     "Nudge from the clock: every steward has been idle for {minutes} minutes. Check the goal, "
     "your work in flight, open PRs and CI. If there is work, do it or pull in the others in "

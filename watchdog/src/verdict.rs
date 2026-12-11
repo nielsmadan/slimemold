@@ -382,7 +382,7 @@ pub fn record_health(state: &State, result: &HealthResult, window: &Window, now:
             missed,
             latest: Some(Observation {
                 at: now,
-                reading: reading(&deploy.version, result),
+                reading: reading(&deploy.version, result, |at| at <= now && counts(at)),
             }),
             ..deploy.clone()
         }
@@ -785,7 +785,7 @@ fn missed_slots(health: &Health) -> impl Iterator<Item = Missed> + '_ {
     })
 }
 
-fn reading(version: &str, result: &HealthResult) -> Reading {
+fn reading(version: &str, result: &HealthResult, counts_restart: impl Fn(i64) -> bool) -> Reading {
     let cant = |reason: String| Reading::CantJudge { reason };
     match result {
         HealthResult::CantJudge { reason } => cant(format!("health: {reason}")),
@@ -813,13 +813,44 @@ fn reading(version: &str, result: &HealthResult) -> Reading {
                     || !job.missed_slots.is_empty();
                 !job.healthy && !explained
             })
-            .map_or(Reading::Fine, |job| {
-                cant(format!(
-                    "job {} is unhealthy: {}",
-                    job.name,
-                    job.reason.as_deref().unwrap_or("no reason given")
-                ))
-            }),
+            .map_or_else(
+                || restart_reading(health, counts_restart),
+                |job| {
+                    cant(format!(
+                        "job {} is unhealthy: {}",
+                        job.name,
+                        job.reason.as_deref().unwrap_or("no reason given")
+                    ))
+                },
+            ),
+    }
+}
+
+fn restart_reading(health: &Health, counts: impl Fn(i64) -> bool) -> Reading {
+    let overdue: BTreeSet<_> = health
+        .restart_misses
+        .iter()
+        .flatten()
+        .filter(|miss| {
+            (miss.due_at..=health.generated_at).contains(&miss.deadline_at)
+                && counts(miss.deadline_at)
+        })
+        .map(|miss| {
+            format!(
+                "{} due {} (recovery ended {})",
+                miss.agent, miss.due_at, miss.deadline_at
+            )
+        })
+        .collect();
+    if overdue.is_empty() {
+        Reading::Fine
+    } else {
+        Reading::CantJudge {
+            reason: format!(
+                "missed steward restarts: {}",
+                overdue.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        }
     }
 }
 

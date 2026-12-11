@@ -66,7 +66,11 @@ class Intent:
 
     @classmethod
     def load(cls, path: Path) -> Self:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        return cls.decode(path.read_text(encoding="utf-8"), path)
+
+    @classmethod
+    def decode(cls, text: str, path: Path) -> Self:
+        raw = json.loads(text)
         if isinstance(raw, dict):
             raw.setdefault("generation", None)
         if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)}:
@@ -96,6 +100,15 @@ class Intent:
         if intent.message is not None:
             message_id(intent.message)
         return intent
+
+
+def issued(intent: Intent | None) -> bool:
+    return (
+        intent is not None
+        and intent.action == "restart"
+        and intent.old is not None
+        and intent.message is not None
+    )
 
 
 @dataclass(frozen=True)

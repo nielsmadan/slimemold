@@ -14,6 +14,8 @@ After a rollback the watchdog is **pinned** to the good version: it never rolls 
 
 A document whose `schema_version` the watchdog does not know, health from another version, health that lists no jobs, or a job reported unhealthy without a failed run or missed slot in the same document means it cannot judge: it alerts and does nothing else.
 
+A steward restart still pending at its recovery deadline can raise `cant_judge`, naming the steward and scheduled time. It does not add a failed clock run or missed scheduler slot. The watchdog excludes deadlines in confirmed pauses.
+
 The state file keeps what the verdict needs: the failed runs and missed slots seen in the window and the latest reading, not every health document.
 
 **Limits.** The watchdog trusts what Slime Mold reports, and Slime Mold runs as the shared user, so an agent that forges its output can force one rollback, hide failures or promote a version. A deploy that breaks `slimemold --version` is not detected as a deploy: the watchdog alerts `cant_judge` once and acts on nothing until a version reads again.

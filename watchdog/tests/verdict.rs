@@ -464,6 +464,76 @@ fn a_health_error_document_cannot_pass_and_reports_the_error_message() {
     assert_eq!(events(&actions), [AlertEvent::CantJudge]);
 }
 
+fn with_restart_miss(due_at: i64, deadline_at: i64) -> HealthResult {
+    let mut health: serde_json::Value = serde_json::from_str(&fixture("health_ok")).unwrap();
+    health["generated_at"] = deadline_at.into();
+    health["restart_misses"] = serde_json::json!([{
+        "agent": "sample",
+        "due_at": due_at,
+        "deadline_at": deadline_at
+    }]);
+    read_health(Some(0), &health.to_string())
+}
+
+#[test]
+fn a_stewards_missed_restart_alerts_without_becoming_a_deploy_failure() {
+    let now = DEPLOYED + HOUR;
+    let due = now - 36 * 60;
+    let state = passing(&["health_ok"]);
+    let result = record_health(&state, &with_restart_miss(due, now), &WINDOW, now);
+    let deploy = result.deploy.as_ref().unwrap();
+    let baseline = state.deploy.as_ref().unwrap();
+    assert_eq!(
+        (&deploy.failures, &deploy.missed),
+        (&baseline.failures, &baseline.missed)
+    );
+    let verdict = decide(&result, &WINDOW, now);
+    assert_eq!(
+        verdict,
+        Verdict::CantJudge {
+            reason: format!("missed steward restarts: sample due {due} (recovery ended {now})")
+        }
+    );
+    let (settled, actions) = settle(&result, &verdict, now);
+    assert_eq!(
+        actions,
+        [Action::Alert(Alert {
+            event: AlertEvent::CantJudge,
+            version: Some("0.2.0".into()),
+            target: None,
+            message: format!(
+                "0.2.0: missed steward restarts: sample due {due} (recovery ended {now})"
+            ),
+        })]
+    );
+    assert_eq!(settle(&settled, &verdict, now + 1).1, vec![]);
+
+    let recovered = record_health(
+        &settled,
+        &read_health(Some(0), &fixture("health_ok")),
+        &WINDOW,
+        now + 300,
+    );
+    assert_eq!(
+        decide(&recovered, &WINDOW, now + 300),
+        Verdict::HealthySoFar
+    );
+}
+
+#[test]
+fn a_restart_whose_recovery_deadline_fell_during_a_confirmed_pause_is_not_a_miss() {
+    let deadline = DEPLOYED + HOUR;
+    let now = deadline + 90;
+    let state = paused(&passing(&["health_ok"]), deadline - 30, Some(deadline + 30));
+    let result = record_health(
+        &state,
+        &with_restart_miss(deadline - 36 * 60, deadline),
+        &WINDOW,
+        now,
+    );
+    assert_eq!(decide(&result, &WINDOW, now), Verdict::HealthySoFar);
+}
+
 #[test]
 fn unobserved_slots_and_the_latest_hold_are_not_misses_or_failures() {
     let mut health: serde_json::Value = serde_json::from_str(&fixture("health_ok")).unwrap();

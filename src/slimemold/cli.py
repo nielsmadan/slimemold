@@ -16,7 +16,7 @@ from slimemold import __version__, queries, service_policy, trace_links, trigger
 from slimemold._build import ARCHIVED, Build, commit_of
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.events import STDOUT, Sink, render, stamp
-from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
+from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.nudge import (
     NudgeSettings,
@@ -27,6 +27,7 @@ from slimemold.nudge import (
     restart_near,
     trigger_id,
 )
+from slimemold.restart_health import read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -235,7 +236,9 @@ def run_health(args: argparse.Namespace) -> int:
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
     launchd = launchd_state(args.launchd_label, os.getuid())
-    report = document(page.records, now, BUILD, launchd, noted)
+    restarts = read_restart_evidence(path.parent, now)
+    decision = service_policy.installed_start_decision() if restarts.misses else None
+    report = document(Observations(page.records, launchd, noted, restarts, decision), now, BUILD)
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1

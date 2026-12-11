@@ -26,7 +26,7 @@ Exit code 1 is still a result: the document on standard output says what is wron
 
 ## Health document
 
-`slimemold health --json` reports every scheduled job from the job-run records in Slime Mold's state directory.
+`slimemold health --json` reports clock jobs from Slime Mold's run history, and restart deadlines from its pending and fired journal.
 
 ```json
 {
@@ -36,6 +36,7 @@ Exit code 1 is still a result: the document on standard output says what is wron
   "status": "ok",
   "warnings": [],
   "latest_pause": null,
+  "restart_misses": [],
   "jobs": [
     {
       "name": "clock-tick",
@@ -61,7 +62,8 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | `status` | string, optional | `ok` means the report was produced, not that every job is healthy. Older version-1 documents may omit it |
 | `warnings` | array of strings, optional | Evidence that was missing, withheld or unreadable. An unfinished run has no observed finish, not a guessed exit status |
 | `latest_pause` | object, optional | The latest applied clock hold observed in the last 24 hours, or null. Contains `at` (integer), `job` (`clock-tick` or `clock-nudge`), `decision` (`paused` for a confirmed marker or `unavailable` when the marker could not be verified), and `reason` (string or null). This describes an observation, not the current marker or a pause interval |
-| `jobs` | array | One entry per scheduled job; never empty |
+| `restart_misses` | array, optional | Confirmed overdue pending restarts, separately from clock jobs. Each entry has `agent` (string), `due_at` (scheduled Unix second) and `deadline_at` (Unix second when recovery ended). Empty when none are confirmed, null if the whole observation was unavailable or withheld. Warnings name incomplete evidence |
+| `jobs` | array | One entry per clock job; never empty |
 | `jobs[].name` | string | The job's name, unique in the document |
 | `jobs[].expected_interval_secs` | integer, optional | How often the job is meant to run |
 | `jobs[].last_run_at` | integer, optional | When the job last started |
@@ -73,6 +75,14 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | `jobs[].unobserved_slots` | array of integers, optional | Times in the last 24 hours with neither a recorded start nor a recorded hold. A hold covers its own observation only. The watchdog does not count these gaps as misses |
 | `jobs[].healthy` | boolean | Slime Mold's own judgement of the job |
 | `jobs[].reason` | string, optional | Why the job is unhealthy; set whenever `healthy` is false |
+
+### Restart deadlines
+
+A restart is issued when its journal names the old session and a stored notice. It counts as missed while that record still has no matching fired entry at or after the recovery deadline: 30 minutes after the slot window closes. Only retained journal entries with a deadline in the last 24 hours count. A pending launch, an unissued restart or a gap alone provides no such evidence. Ambiguous local times and unreadable records produce warnings rather than inferred misses.
+
+An applied clock hold observed during the slot or its recovery window withholds that restart's evidence. If the installed start check holds work now, the report withholds all current restart misses. A hold does not establish a pause interval; the watchdog uses its own observed pause spans when judging.
+
+This field is diagnostic. It does not populate any clock job's `missed_slots`, change health's exit code or enter the watchdog's deploy failure counters. Older version-1 readers can ignore it.
 
 ### Health error document
 
@@ -119,6 +129,7 @@ The checks in version 1:
 - **The deploy.** A deploy starts when the watchdog first reads a version from `--version` that differs from the last one it saw. Its window starts then, which can be up to one poll interval after the install; a failure between the install and that first poll is not counted.
 - **Self-check.** It runs at the first poll that sees the version, within `selfcheck_deadline_secs`. A self-check passes only when the document's `schema_version` is known, its `version` equals the one `--version` printed, every check passes and the command exited 0. A self-check that cannot start, times out, exits with a code other than 0 or 1, prints no valid document, reports no checks or reports a failed check is a failure. A schema version the watchdog does not know, or a `version` that differs from `--version`, means it cannot judge; it runs the self-check again at the next poll.
 - **Health.** In the health window after a deploy, the watchdog counts two kinds of failure from the health documents it collects: a run that started after the deploy and ended non-zero, from `launchd_last_exit` or `failed_runs`, and a missed slot due after the deploy. A run counts once by its job and `started_at`, however many documents or sources report it, and each slot counts once. A health document from another version than the one being judged, one with no jobs, or one it cannot read means it cannot judge. An exit-2 error document from this version tells the watchdog why it cannot judge; it provides no run or slot evidence. A job reported unhealthy for any other reason raises an alert, not a rollback.
+- **Restart misses.** An overdue steward restart whose recovery deadline falls in the observation window and outside a known pause is an alert, not evidence that the deploy failed. It does not select or run a rollback.
 - **Pauses.** While the pause marker exists the watchdog runs neither command. Runs that started and slots that fell due while it existed do not count, and the window is extended by the time it existed.
 
 ## Pause marker

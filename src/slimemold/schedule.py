@@ -9,6 +9,7 @@ from slimemold.layout import valid_name
 
 Action = Literal["launch", "restart"]
 WINDOW = 5
+RECOVERY_MINUTES = 30
 BOUNDS = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 6))
 
 
@@ -67,6 +68,14 @@ class Job:
     cron: Cron
 
 
+def slot_end(minute: int) -> int:
+    return (minute + WINDOW + 1) * 60
+
+
+def recovery_deadline(minute: int) -> int:
+    return slot_end(minute) + RECOVERY_MINUTES * 60
+
+
 @dataclass(frozen=True)
 class Slot:
     job: Job
@@ -79,7 +88,7 @@ class Slot:
 
     @property
     def expires(self) -> int:
-        return (self.minute + WINDOW + 1) * 60
+        return slot_end(self.minute)
 
     @property
     def key(self) -> str:

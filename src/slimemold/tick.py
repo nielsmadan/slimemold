@@ -10,11 +10,18 @@ from typing import Literal, Protocol
 from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.events import STDOUT, Sink, stamp
-from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, tick_lock
+from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, issued, tick_lock
 from slimemold.layout import read_source
-from slimemold.schedule import WINDOW, Job, Slot, candidates, parse_schedule
+from slimemold.schedule import (
+    RECOVERY_MINUTES,
+    WINDOW,
+    Job,
+    Slot,
+    candidates,
+    parse_schedule,
+    recovery_deadline,
+)
 
-RECOVERY_MINUTES = 30
 EXIT_WAIT = 270
 POLL_CAP = 12
 JOB_ERRORS = (ValueError, KeyError, OSError, RuntimeError)
@@ -95,15 +102,6 @@ def classify(slot: Slot, intent: Intent, view: Snapshot) -> Outcome:
     if intent.old is None and view.cause != launch_cause(slot, intent):
         return Outcome("deferred", "another session is running")
     return Outcome("fired", session_id=view.live)
-
-
-def issued(intent: Intent | None) -> bool:
-    return (
-        intent is not None
-        and intent.action == "restart"
-        and intent.old is not None
-        and intent.message is not None
-    )
 
 
 def unconfirmed(intent: Intent) -> Literal["awaiting_exit", "deferred"]:
@@ -218,7 +216,7 @@ class Dispatch:
         if decision.status == "start":
             instant = now()
             if not in_window(slot, instant) and not (
-                issued(intent) and slot.expires <= instant < slot.expires + RECOVERY_MINUTES * 60
+                issued(intent) and slot.expires <= instant < recovery_deadline(slot.minute)
             ):
                 return Outcome("deferred", "outside the slot or recovery window")
             if view.failed_before_ready and view.cause == launch_cause(slot, intent):

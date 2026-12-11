@@ -11,6 +11,15 @@ pub struct Health {
     #[serde(default)]
     pub status: Option<HealthStatus>,
     pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub restart_misses: Option<Vec<RestartMiss>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartMiss {
+    pub agent: String,
+    pub due_at: i64,
+    pub deadline_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
