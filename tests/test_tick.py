@@ -545,6 +545,15 @@ def test_teardown_is_reported_only_with_the_proof_that_allows_a_start(case: Tick
     assert case.backend.launches == []
 
 
+def test_a_session_still_in_the_inventory_is_not_reported_gone(case: TickCase) -> None:
+    case.backend.view = LIVE
+    assert case.tick(-4) == 0
+    case.lines.clear()
+    case.backend.view = Snapshot(None, frozenset({OLD}))
+    assert case.tick(1) == 0
+    assert seen(case) == [("slot", "awaiting_exit"), ("tick", None)]
+
+
 def test_a_sink_that_fails_on_phases_does_not_stop_the_restart(case: TickCase) -> None:
     def emit(line: str) -> None:
         if json.loads(line)["event"] == "phase":
