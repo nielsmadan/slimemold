@@ -11,13 +11,13 @@ from slimemold.digest import (
     Sources,
     added,
     backlog_of,
-    compose,
     draft,
     due,
     listing,
     load_progress,
     load_settings,
     next_steps,
+    part,
     read,
     save_progress,
     section,
@@ -89,6 +89,9 @@ def test_a_section_ends_at_the_next_heading_and_ignores_fenced_examples() -> Non
     )
     assert section(notes, "Next") == ["Write the guide.", "### Detail", "## Later", "- Then ask."]
     assert section("## Next\n\nOne.\n\n# Other\n\nTwo.\n", "Next") == ["One."]
+    nested = "```markdown\n~~~\n## Next\n\nExample.\n~~~\n```\n````\n```\n## Next\n````\n\n## Next\n\nReal.\n"
+    assert section(nested, "Next") == ["Real."]
+    assert section("```\n``` python\n## Next\n```\n## Next\nReal.\n", "Next") == ["Real."]
     assert section("# Next\n\nOne.\n", "Next") is None
 
 
@@ -156,7 +159,6 @@ def test_a_quiet_day_still_says_so_and_a_digest_without_a_backlog_has_no_plan() 
     ]
     bare = draft(SETTINGS, Progress(None, {}), Sources({}, None, {}), NOW).pending
     assert bare is not None and bare.text == "Slime Mold, Friday 2027-01-15"
-    assert len(compose([["x" * 5000]], NOW)) == 3500
 
 
 def test_two_finished_items_that_start_alike_are_both_reported() -> None:
@@ -208,36 +210,56 @@ def test_finished_items_that_do_not_fit_wait_for_the_next_digest() -> None:
 
 
 def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
+    directories = {
+        f"/s/{'d' * 250}{n}": ["n" * 250 + f"{m}.md" for m in range(9)] for n in range(9)
+    }
     drafted = draft(
         DigestSettings("digest", time(8, 0), (), Path(BOARD)),
-        Progress(None, {BOARD: [], **{f"/s/d{n}": [] for n in range(9)}}),
+        Progress(None, {BOARD: [], **{key: [] for key in directories}}),
         Sources(
-            {f"/s/d{n}": ["n" * 60 + f"{m}.md" for m in range(9)] for n in range(9)},
+            directories,
             Backlog(
                 tuple(f"Done {n} " + "d" * 300 for n in range(40)),
                 tuple(f"{n}. " + "o" * 300 for n in range(40)),
             ),
-            {f"agent{n}": "## Next\n" + "w" * 900 for n in range(20)},
+            {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
         ),
         NOW,
     )
     assert drafted.pending is not None
-    text = drafted.pending.text
-    lines = text.splitlines()
-    assert len(text) < 3500
-    assert [
-        line for line in lines if line.endswith((":", "digest.")) or line.startswith("and ")
-    ] == [
-        "Finished since the last digest:",
-        "37 more follow in the next digest.",
-        "The plan, in order:",
-        "and 36 more open items",
-        "Next:",
-        "and 8 more",
-        "and new files in 8 more directories",
+    parts = [part.splitlines() for part in drafted.pending.text.split("\n\n")]
+    assert [(part[0][:12], len(part), part[-1]) for part in parts[1:]] == [
+        ("Finished sin", 5, "37 more follow in the next digest."),
+        ("The plan, in", 6, "and 36 more open items"),
+        ("Next:", 14, "and 8 more"),
+        (f"New in {'d' * 5}", 5, "and new files in 5 more directories"),
     ]
-    assert len([line for line in lines if line.startswith("agent")]) == 12
-    assert all(len(line) <= 202 for line in lines)
+    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 279]
+    assert parts[4][0] == f"New in {'d' * 39}…: 9 new files"
+    assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
+    assert drafted.pending.seen[BOARD] == sorted(f"Done {n} " + "d" * 300 for n in range(3))
+    assert len(drafted.pending.text) < 3500
+
+
+def test_a_part_keeps_room_for_its_heading_and_its_count_of_what_is_left_out() -> None:
+    lines = ["x" * 9] * 20
+    assert part("H:", lines, 100, "and {count} more") == (["H:", *lines[:4], "and 16 more"], 4)
+    assert part("", lines[:4], 91, "and {count} more") == (lines[:4], 4)
+    assert part("", lines[:4], 90, "{count} more") == ([*lines[:3], "1 more"], 3)
+
+
+def test_names_that_do_not_fit_on_the_line_are_counted() -> None:
+    names = [f"{letter}-{'a' * 106}.md" for letter in "abc"]
+    assert added({"/s/incidents": []}, {"/s/incidents": names}) == [
+        f"New in incidents: {names[0]} and 2 more"
+    ]
+    assert added({"/s/incidents": []}, {"/s/incidents": ["a" * 250]}) == [
+        "New in incidents: 1 new files"
+    ]
+    short = [f"{n}.md" for n in range(7)]
+    assert added({"/s/i": []}, {"/s/i": short}) == [
+        "New in i: 0.md, 1.md, 2.md, 3.md, 4.md and 2 more"
+    ]
 
 
 def test_only_names_not_reported_before_are_new_and_long_lists_are_counted() -> None:

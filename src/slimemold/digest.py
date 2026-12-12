@@ -8,17 +8,18 @@ from pathlib import Path
 
 from slimemold.layout import valid_name
 
-LIMIT = 3500
 NAMES = 5
 LINE = 200
+DIRECTORY = 40
 NEXT = 400
-SHORTEST_NEXT = 80
+SHORTEST_NEXT = 95
+MORE = 50
 DONE_ROOM = 700
 OPEN_ROOM = 1000
-NEXT_ROOM = 1000
+NEXT_ROOM = 1200
 FILES_ROOM = 300
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
-FENCE = re.compile(r" {0,3}(```|~~~)")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
 OPEN_ITEM = re.compile(r"(\d+)\. \*\*(.+?)\*\*(?: (\([^)]*\)))?")
 
@@ -166,14 +167,22 @@ def fresh(reported: Sequence[str], names: Sequence[str]) -> list[str]:
     return [name for name in names if name not in set(reported)]
 
 
+def file_line(directory: str, new: Sequence[str]) -> str:
+    label = f"New in {cut(Path(directory).name, DIRECTORY)}: "
+
+    def naming(count: int) -> str:
+        rest = len(new) - count
+        return f"{label}{', '.join(new[:count])}{f' and {rest} more' if rest else ''}"
+
+    lines = (naming(count) for count in range(min(len(new), NAMES), 0, -1))
+    return next((line for line in lines if len(line) <= LINE), f"{label}{len(new)} new files")
+
+
 def added(seen: Mapping[str, Sequence[str]], found: Mapping[str, Sequence[str]]) -> list[str]:
-    lines = []
-    for directory, names in found.items():
-        new = fresh(seen.get(directory, names), names)
-        if new:
-            more = f" and {len(new) - NAMES} more" if len(new) > NAMES else ""
-            lines.append(f"New in {Path(directory).name}: {', '.join(new[:NAMES])}{more}")
-    return lines
+    news = (
+        (directory, fresh(seen.get(directory, names), names)) for directory, names in found.items()
+    )
+    return [file_line(directory, new) for directory, new in news if new]
 
 
 def read(path: Path) -> str | None:
@@ -183,18 +192,24 @@ def read(path: Path) -> str | None:
         return None
 
 
+def closes(mark: re.Match[str], fence: str) -> bool:
+    return mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not mark[2].strip()
+
+
 def section(text: str, heading: str) -> list[str] | None:
     body: list[str] | None = None
-    fenced = False
+    fence: str | None = None
     for line in text.splitlines():
-        fence = FENCE.match(line) is not None
-        fenced = fenced != fence
-        found = None if fenced or fence else HEADING.match(line)
+        mark = FENCE.match(line)
+        if mark and (fence is None or closes(mark, fence)):
+            fence = mark[1] if fence is None else None
+            continue
+        found = None if fence else HEADING.match(line)
         if found and body is not None:
             break
         if found and (found[1], found[2]) == ("##", heading):
             body = []
-        elif body is not None and line.strip() and not fence:
+        elif body is not None and line.strip():
             body.append(line.strip())
     return body
 
@@ -229,51 +244,55 @@ def next_steps(notes: str | None, room: int) -> str:
     return cut("\n".join(section(notes, "Next") or []), room) or "nothing written yet"
 
 
-def fit(lines: Sequence[str], room: int) -> tuple[list[str], list[str]]:
-    used, kept = 0, 0
+def part(heading: str, lines: Sequence[str], room: int, more: str) -> tuple[list[str], int]:
+    left, kept = room - len(heading) - 1 - MORE, 0
     for line in lines:
-        used += min(len(line), LINE) + 1
-        if used > room:
+        left -= len(line) + 1
+        if left < 0:
             break
         kept += 1
-    return list(lines[:kept]), list(lines[kept:])
+    rest = [more.format(count=len(lines) - kept)] if kept < len(lines) else []
+    return [*([heading] if heading else []), *lines[:kept], *rest], kept
 
 
 def done_part(titles: Sequence[str]) -> tuple[list[str], list[str]]:
     if not titles:
         return ["Nothing was finished since the last digest."], []
-    shown, held = fit(titles, DONE_ROOM)
-    more = [f"{len(held)} more follow in the next digest."] if held else []
-    lines = (f"- {cut(name, LINE)}" for name in shown)
-    return ["Finished since the last digest:", *lines, *more], held
+    lines, kept = part(
+        "Finished since the last digest:",
+        [f"- {cut(name, LINE)}" for name in titles],
+        DONE_ROOM,
+        "{count} more follow in the next digest.",
+    )
+    return lines, list(titles[kept:])
 
 
 def plan_part(items: Sequence[str]) -> list[str]:
     if not items:
         return ["Nothing is open in the plan."]
-    shown, held = fit(items, OPEN_ROOM)
-    more = [f"and {len(held)} more open items"] if held else []
-    return ["The plan, in order:", *(cut(item, LINE) for item in shown), *more]
+    lines = [cut(item, LINE) for item in items]
+    return part("The plan, in order:", lines, OPEN_ROOM, "and {count} more open items")[0]
 
 
 def next_part(notes: Mapping[str, str | None]) -> list[str]:
     if not notes:
         return []
-    shown = list(notes.items())[: NEXT_ROOM // SHORTEST_NEXT]
-    room = min(NEXT, NEXT_ROOM // len(shown))
+    heading = "Next:"
+    room = NEXT_ROOM - len(heading) - 1 - MORE
+    shown = list(notes.items())[: room // SHORTEST_NEXT]
+    each = min(NEXT, room // len(shown) - 1)
     more = [f"and {len(notes) - len(shown)} more"] if len(notes) > len(shown) else []
-    return ["Next:", *(f"{name}: {next_steps(text, room)}" for name, text in shown), *more]
+    lines = (f"{name}: {next_steps(text, each - len(name) - 2)}" for name, text in shown)
+    return [heading, *lines, *more]
 
 
 def files_part(lines: Sequence[str]) -> list[str]:
-    shown, held = fit(lines, FILES_ROOM)
-    more = [f"and new files in {len(held)} more directories"] if held else []
-    return [*(cut(line, LINE) for line in shown), *more]
+    return part("", lines, FILES_ROOM, "and new files in {count} more directories")[0]
 
 
 def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
     title = [f"Slime Mold, {now:%A %Y-%m-%d}"]
-    return "\n\n".join("\n".join(part) for part in (title, *parts) if part)[:LIMIT]
+    return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
 
 
 def draft(
