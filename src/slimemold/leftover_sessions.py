@@ -91,7 +91,6 @@ class Launch:
             and self.key[1] == binding.harness
             and binding.session is not None
             and self.primary.harness_process == binding.generation
-            and self.primary.harness_process in self.live
         )
 
     def ended(self) -> bool:

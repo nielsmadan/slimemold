@@ -265,9 +265,16 @@ def run_health(args: argparse.Namespace) -> int:
     launchd = launchd_state(args.launchd_label, os.getuid())
     report = document(page.records, now, BUILD, launchd, noted)
     if path.parent == clock:
-        report["leftover_sessions"] = leftover_sessions(
-            clock / "launches", state_home / BINDINGS_FILE, now
-        )
+        try:
+            report["leftover_sessions"] = leftover_sessions(
+                clock / "launches", state_home / BINDINGS_FILE, now
+            )
+        except Exception:  # noqa: BLE001
+            report["leftover_sessions"] = {
+                "status": "unavailable",
+                "issues": ["observation_failed"],
+                "findings": [],
+            }
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1
