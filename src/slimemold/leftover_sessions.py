@@ -1,0 +1,436 @@
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import tempfile
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import islice
+from pathlib import Path
+from typing import Literal, NamedTuple
+
+from slimemold.launch_records import Kind, check_directory, read_member, session_id
+from slimemold.layout import valid_name
+from slimemold.self_exit import Process, processes
+
+MEMBER_LIMIT = 4096
+BINDING_LIMIT = 2048
+FINDING_LIMIT = 100
+STORE_LIMIT = 64 * 1024 * 1024
+COPY_CHUNK = 1024 * 1024
+STARTUP_GRACE = 120
+EXIT_GRACE = 5
+HARNESSES = frozenset(kind.harness for kind in Kind)
+
+
+type LaunchKey = tuple[str, str, str]
+type StoreVersion = tuple[FileVersion, FileVersion | None, FileVersion | None]
+type Status = Literal["ok", "partial", "unavailable"]
+type Reason = Literal["duplicate", "unbound", "ended"]
+
+
+class FileVersion(NamedTuple):
+    device: int
+    inode: int
+    size: int
+    modified: int
+    changed: int
+
+
+@dataclass(frozen=True, order=True)
+class Generation:
+    pid: int
+    started_at: int
+
+    def live(self, table: Mapping[int, Process]) -> bool:
+        item = table.get(self.pid)
+        return item is not None and item.start.timestamp() == self.started_at
+
+    def wire(self) -> dict[str, int]:
+        return {"pid": self.pid, "started_at": self.started_at}
+
+
+@dataclass(frozen=True)
+class Member:
+    key: LaunchKey
+    kind: Kind
+    nonce: str
+    owner: Generation
+    harness_process: Generation
+    session: str | None
+    ended_at: int | None
+
+    @property
+    def generations(self) -> frozenset[Generation]:
+        return frozenset({self.owner, self.harness_process})
+
+
+@dataclass(frozen=True)
+class Binding:
+    harness: str
+    state: str
+    session: str | None
+    generation: Generation | None
+
+
+@dataclass(frozen=True)
+class Launch:
+    key: LaunchKey
+    primary: Member
+    live: tuple[Generation, ...]
+    latest_start: int
+    latest_end: int | None
+
+    def matches(self, binding: Binding) -> bool:
+        return (
+            self.primary.kind is not Kind.CODEX_TERMINAL
+            and self.key[1] == binding.harness
+            and binding.session is not None
+            and self.primary.harness_process == binding.generation
+            and self.primary.harness_process in self.live
+        )
+
+    def ended(self) -> bool:
+        return (
+            self.primary.kind is not Kind.CODEX_TERMINAL
+            and self.primary.ended_at is not None
+            and self.primary.harness_process not in self.live
+        )
+
+    def finding(self, reason: Reason) -> dict[str, object]:
+        agent, harness, launch_id = self.key
+        return {
+            "id": f"{agent}.{harness}.{self.primary.nonce}",
+            "agent": agent,
+            "harness": harness,
+            "launch_id": launch_id,
+            "session_id": self.primary.session,
+            "reason": reason,
+            "processes": [generation.wire() for generation in self.live],
+        }
+
+
+def positive_int(value: object) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError("expected a positive integer")
+    return value
+
+
+def generation(value: object) -> Generation:
+    if not isinstance(value, dict):
+        raise TypeError("invalid process generation")
+    return Generation(positive_int(value.get("pid")), positive_int(value.get("started_at")))
+
+
+def native_session(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or session_id(value) is None:
+        raise ValueError("invalid native session ID")
+    return value
+
+
+def member(path: Path) -> Member:
+    row = read_member(path)
+    if type(row.get("schema_version")) is not int or row["schema_version"] != 1:
+        raise ValueError("unknown launch record schema")
+    role = row.get("member")
+    if not isinstance(role, str):
+        raise TypeError("invalid launch member role")
+    kind = Kind(role)
+    agent, launch_id, member_id = (row.get(key) for key in ("agent", "launch_id", "member_id"))
+    width = 8 if kind.harness == "codex" else 32
+    if (
+        not isinstance(agent, str)
+        or not valid_name(agent)
+        or not isinstance(launch_id, str)
+        or not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch_id)
+        or not isinstance(member_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", member_id)
+        or row.get("harness") != kind.harness
+        or path.name != f"{agent}.{launch_id}.{kind}.{member_id}.json"
+    ):
+        raise ValueError("invalid launch record identity")
+    owner = generation(row.get("owner"))
+    child = row.get("child")
+    if kind is Kind.PI:
+        if child is not None:
+            raise ValueError("Pi launch has a child")
+        runtime = owner
+    else:
+        runtime = generation(child)
+        if owner.pid == runtime.pid or owner.started_at > runtime.started_at:
+            raise ValueError("inconsistent launch process generation")
+    ended = None if row.get("ended_at") is None else positive_int(row["ended_at"])
+    if ended is not None and ended < runtime.started_at:
+        raise ValueError("launch end precedes its start")
+    return Member(
+        (agent, kind.harness, launch_id),
+        kind,
+        member_id,
+        owner,
+        runtime,
+        native_session(row.get("session_id")),
+        ended,
+    )
+
+
+def version(info: os.stat_result) -> FileVersion:
+    return FileVersion(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def member_files(directory: Path) -> dict[Path, FileVersion]:
+    check_directory(directory)
+    with os.scandir(directory) as entries:
+        selected = list(islice(entries, MEMBER_LIMIT + 1))
+    if len(selected) > MEMBER_LIMIT:
+        raise ValueError("launch record limit reached")
+    return {
+        Path(entry.path): version(entry.stat(follow_symlinks=False))
+        for entry in selected
+        if entry.name.endswith(".json")
+    }
+
+
+def database_file(path: Path) -> FileVersion | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o077
+    ):
+        raise ValueError("unexpected Bellhop database file")
+    return version(info)
+
+
+def companion(path: Path, suffix: str) -> Path:
+    return path.with_name(path.name + suffix)
+
+
+def store_version(path: Path) -> StoreVersion:
+    database = database_file(path)
+    wal = database_file(companion(path, "-wal"))
+    journal = database_file(companion(path, "-journal"))
+    if database is None or (journal is not None and journal.size):
+        raise ValueError("Bellhop database is missing or needs journal recovery")
+    if database.size + (wal.size if wal is not None else 0) > STORE_LIMIT:
+        raise ValueError("Bellhop database snapshot exceeds size limit")
+    return database, wal, journal
+
+
+def copy_snapshot_file(path: Path, target: Path, source: FileVersion) -> None:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as reader:
+        if version(os.fstat(reader.fileno())) != source:
+            raise ValueError("Bellhop database changed before copy")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        with os.fdopen(os.open(target, flags, 0o600), "wb") as writer:
+            remaining = source.size
+            while remaining:
+                chunk = reader.read(min(remaining, COPY_CHUNK))
+                if not chunk:
+                    raise ValueError("Bellhop database shrank during copy")
+                writer.write(chunk)
+                remaining -= len(chunk)
+        if version(os.fstat(reader.fileno())) != source:
+            raise ValueError("Bellhop database changed during copy")
+
+
+def binding_generation(pid: object, stamp: object) -> Generation | None:
+    if pid is None or stamp is None:
+        return None
+    if not isinstance(stamp, str):
+        raise TypeError("invalid Bellhop start time")
+    started = datetime.fromisoformat(stamp)
+    if started.tzinfo is None or started.microsecond:
+        raise ValueError("Bellhop start time is not a UTC second")
+    return Generation(positive_int(pid), positive_int(int(started.timestamp())))
+
+
+def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
+    uri = path.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        db.execute("PRAGMA query_only = ON")
+        db.execute("PRAGMA trusted_schema = OFF")
+        db.execute("PRAGMA temp_store = MEMORY")
+        if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != ("3",):
+            raise ValueError("unsupported Bellhop binding schema")
+        rows = db.execute(
+            "SELECT agent, harness, state, session_id, "
+            "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at "
+            "FROM bindings ORDER BY agent LIMIT ?",
+            (BINDING_LIMIT + 1,),
+        ).fetchall()
+    if len(rows) > BINDING_LIMIT:
+        raise ValueError("Bellhop binding limit reached")
+    current = {}
+    for agent, harness, state, session, pid, stamp in rows:
+        if (
+            not isinstance(agent, str)
+            or not valid_name(agent)
+            or agent in current
+            or harness not in HARNESSES
+            or state not in ("starting", "live", "failed")
+        ):
+            raise ValueError("unexpected Bellhop binding")
+        current[agent] = Binding(
+            harness, state, native_session(session), binding_generation(pid, stamp)
+        )
+    return current
+
+
+def snapshot_bindings(path: Path) -> tuple[StoreVersion, dict[str, Binding]]:
+    source = store_version(path)
+    database, wal, _ = source
+    # SQLite's ordinary read-only open can write WAL sidecars.
+    if wal is None or not wal.size:
+        return source, read_bindings(path, immutable=True)
+    with tempfile.TemporaryDirectory(prefix="slimemold-health-", dir="/tmp") as directory:
+        snapshot = Path(directory) / path.name
+        copy_snapshot_file(path, snapshot, database)
+        copy_snapshot_file(companion(path, "-wal"), companion(snapshot, "-wal"), wal)
+        if source != store_version(path):
+            raise ValueError("Bellhop database changed while taking snapshot")
+        return source, read_bindings(snapshot, immutable=False)
+
+
+def consistent_pair(cohort: Sequence[Member]) -> bool:
+    first = min(item.owner.started_at for item in cohort)
+    last = max(item.owner.started_at for item in cohort)
+    return last - first <= STARTUP_GRACE and all(
+        item.ended_at is None or last <= item.ended_at for item in cohort
+    )
+
+
+def observed_launches(
+    members: Sequence[Member], table: Mapping[int, Process]
+) -> tuple[list[Launch], set[str]]:
+    cohorts: dict[LaunchKey, list[Member]] = defaultdict(list)
+    for item in members:
+        cohorts[item.key].append(item)
+    issues: set[str] = set()
+    launches = []
+    claims: Counter[Generation] = Counter()
+    for key, cohort in sorted(cohorts.items()):
+        generations = frozenset(g for item in cohort for g in item.generations)
+        live = tuple(sorted(g for g in generations if g.live(table)))
+        if not live:
+            continue
+        claims.update(live)
+        roles = {item.kind: item for item in cohort}
+        primary = roles.get(Kind.CODEX_SERVER, cohort[0])
+        overlaps = len(generations) != sum(len(item.generations) for item in cohort)
+        if overlaps or len(roles) != len(cohort) or not consistent_pair(cohort):
+            issues.add("ambiguous_launch")
+            continue
+        if key[1] == "codex" and roles.keys() != {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}:
+            issues.add("incomplete_codex_launch")
+        latest_end = max(
+            (item.ended_at for item in cohort if item.ended_at is not None), default=None
+        )
+        launches.append(
+            Launch(key, primary, live, max(g.started_at for g in generations), latest_end)
+        )
+    distinct = [launch for launch in launches if all(claims[g] == 1 for g in launch.live)]
+    if len(distinct) != len(launches):
+        issues.add("ambiguous_process")
+    return distinct, issues
+
+
+def reconcile(
+    launches: Sequence[Launch], current: Mapping[str, Binding]
+) -> tuple[list[Launch], dict[str, Launch], set[str]]:
+    holders: dict[Generation, list[str]] = defaultdict(list)
+    for agent, binding in current.items():
+        if binding.state == "live" and binding.generation is not None:
+            holders[binding.generation].append(agent)
+    distinct, matched, issues = [], {}, set()
+    for launch in launches:
+        agent = launch.key[0]
+        bound = [name for process in launch.live for name in holders[process]]
+        if bound:
+            if bound != [agent] or not launch.matches(current[agent]):
+                issues.add("binding_conflict")
+                continue
+            matched[agent] = launch
+        distinct.append(launch)
+    if any(binding.state == "starting" for binding in current.values()):
+        issues.add("launch_in_progress")
+    if any(binding.state == "live" and agent not in matched for agent, binding in current.items()):
+        issues.add("unmatched_live_binding")
+    return distinct, matched, issues
+
+
+def report(
+    status: Status, issues: set[str], findings: Sequence[dict[str, object]] = ()
+) -> dict[str, object]:
+    return {"status": status, "issues": sorted(issues), "findings": list(findings)}
+
+
+def classify(
+    members: Sequence[Member],
+    current: Mapping[str, Binding],
+    table: Mapping[int, Process],
+    now: int,
+) -> dict[str, object]:
+    launches, issues = observed_launches(members, table)
+    launches, matched, coverage = reconcile(launches, current)
+    issues.update(coverage)
+    findings = []
+    for launch in launches:
+        agent = launch.key[0]
+        binding = current.get(agent)
+        active = matched.get(agent)
+        if active == launch or (binding is not None and binding.state == "starting"):
+            continue
+        if now - launch.latest_start < STARTUP_GRACE or (
+            launch.latest_end is not None and now - launch.latest_end < EXIT_GRACE
+        ):
+            issues.add("launch_settling")
+            continue
+        if launch.ended():
+            findings.append(launch.finding("ended"))
+        elif active is not None:
+            findings.append(launch.finding("duplicate"))
+        elif binding is None or binding.state == "failed":
+            findings.append(launch.finding("unbound"))
+    if len(findings) > FINDING_LIMIT:
+        issues.add("finding_limit")
+    return report("partial" if issues else "ok", issues, findings[:FINDING_LIMIT])
+
+
+def inspect(directory: Path, store: Path, now: int) -> dict[str, object]:
+    try:
+        files = member_files(directory)
+        if not files:
+            raise ValueError("no launch records")
+    except (OSError, ValueError):
+        return report("unavailable", {"launch_records_unavailable"})
+    try:
+        members = [member(path) for path in files]
+    except (OSError, TypeError, ValueError, RecursionError):
+        return report("partial", {"unreadable_launch_record"})
+    try:
+        source, current = snapshot_bindings(store)
+    except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        return report("unavailable", {"binding_snapshot_unavailable"})
+    try:
+        table = processes()
+        if os.getpid() not in table:
+            raise ValueError("incomplete process snapshot")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return report("unavailable", {"process_snapshot_unavailable"})
+    try:
+        stable = source == store_version(store) and files == member_files(directory)
+    except (OSError, ValueError):
+        stable = False
+    if not stable:
+        return report("partial", {"inventory_changed"})
+    return classify(members, current, table, now)
