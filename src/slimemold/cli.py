@@ -26,6 +26,7 @@ from slimemold.alerts import (
     send,
 )
 from slimemold.alerts import lock as alerts_lock
+from slimemold.bindings import BINDINGS_FILE
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     Progress,
@@ -41,6 +42,7 @@ from slimemold.digest import read as read_notes
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
+from slimemold.leftover_sessions import inspect as leftover_sessions
 from slimemold.nudge import (
     NudgeSettings,
     State,
@@ -247,7 +249,8 @@ def run_query(args: argparse.Namespace) -> int:
 def run_health(args: argparse.Namespace) -> int:
     now = int(time.time())
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    path = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
+    clock = (state_home / "slimemold/clock").absolute()
+    path = (args.state_dir or clock).absolute() / NAME
     try:
         page = window(path, now - DAY, JOBS) if history_exists(path) else None
     except STORE_ERRORS as exc:
@@ -261,6 +264,17 @@ def run_health(args: argparse.Namespace) -> int:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
     launchd = launchd_state(args.launchd_label, os.getuid())
     report = document(page.records, now, BUILD, launchd, noted)
+    if path.parent == clock:
+        try:
+            report["leftover_sessions"] = leftover_sessions(
+                clock / "launches", state_home / BINDINGS_FILE, now
+            )
+        except Exception:  # noqa: BLE001
+            report["leftover_sessions"] = {
+                "status": "unavailable",
+                "issues": ["observation_failed"],
+                "findings": [],
+            }
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1

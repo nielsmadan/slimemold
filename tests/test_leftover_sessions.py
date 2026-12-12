@@ -1,0 +1,914 @@
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from slimemold import cli, launch_records, leftover_sessions, store
+from slimemold.health import JOBS
+from slimemold.launch_records import Kind
+from slimemold.self_exit import Process
+
+NOW = 1_800_000_900
+START = NOW - 400
+OLD = "f0a00001"
+NEW = "f0a00002"
+PI = "a" * 32
+AGENT = "example"
+SCHEMA = """
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+INSERT INTO meta VALUES ('schema_version', '3');
+CREATE TABLE bindings (
+    agent TEXT PRIMARY KEY,
+    harness TEXT,
+    state TEXT,
+    session_id TEXT,
+    pid INTEGER,
+    app_server_pid INTEGER,
+    process_started_at TEXT
+);
+"""
+BIND = "INSERT OR REPLACE INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+
+def process(pid: int, started: int, parent: int = 1) -> Process:
+    return Process(parent, datetime.fromtimestamp(started, UTC), f"fixture-{pid}")
+
+
+def identities(*pids: int, started: int = START) -> list[dict[str, int]]:
+    return [{"pid": pid, "started_at": started} for pid in pids]
+
+
+def finding_id(harness: str, owner: int) -> str:
+    return f"{AGENT}.{harness}.{owner:032x}"
+
+
+def binding(
+    harness: str, state: str, pid: int | None, session: str | None, *, agent: str = AGENT
+) -> tuple[object, ...]:
+    stamp = (
+        datetime.fromtimestamp(START, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if pid is not None
+        else None
+    )
+    return (
+        agent,
+        harness,
+        state,
+        session,
+        None if harness == "codex" else pid,
+        pid if harness == "codex" else None,
+        stamp,
+    )
+
+
+@dataclass
+class Fleet:
+    root: Path
+    table: dict[int, Process] = field(default_factory=dict)
+
+    @property
+    def clock(self) -> Path:
+        return self.root / "slimemold/clock"
+
+    @property
+    def directory(self) -> Path:
+        return self.clock / "launches"
+
+    @property
+    def database(self) -> Path:
+        return self.root / "bellhop/bellhop.sqlite"
+
+    def bind(
+        self,
+        harness: str,
+        state: str,
+        pid: int | None = None,
+        session: str | None = None,
+        *,
+        agent: str = AGENT,
+    ) -> None:
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(BIND, binding(harness, state, pid, session, agent=agent))
+
+    def member(
+        self,
+        launch_id: str,
+        kind: Kind,
+        owner: int,
+        *,
+        started: int = START,
+        session: str | None = None,
+    ) -> tuple[launch_records.Launch, launch_records.Member]:
+        child = owner if kind is Kind.PI else owner + 1
+        self.table[owner] = process(owner, started)
+        if child != owner:
+            self.table[child] = process(child, started, owner)
+        launch = launch_records.Launch(AGENT, launch_id, self.directory)
+        member = launch_records.Member(kind, f"{owner:032x}", owner, child, session)
+        launch_records.started(launch, member, self.table)
+        return launch, member
+
+    def codex(
+        self, launch_id: str, owner: int
+    ) -> tuple[launch_records.Launch, launch_records.Member]:
+        server = self.member(launch_id, Kind.CODEX_SERVER, owner)
+        self.member(launch_id, Kind.CODEX_TERMINAL, owner + 2)
+        return server
+
+    def inspect(self) -> dict[str, object]:
+        return leftover_sessions.inspect(self.directory, self.database, NOW)
+
+
+@pytest.fixture
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
+    result = Fleet(tmp_path, {os.getpid(): process(os.getpid(), NOW)})
+    result.database.parent.mkdir()
+    with closing(sqlite3.connect(result.database)) as db:
+        db.executescript(SCHEMA)
+    result.database.chmod(0o600)
+    monkeypatch.setattr(leftover_sessions, "processes", lambda: result.table)
+    return result
+
+
+def test_bound_codex_pair_is_one_launch_and_interactive_processes_are_ignored(fleet: Fleet) -> None:
+    fleet.codex(NEW, 40)
+    fleet.bind("codex", "live", 41, "codex-thread")
+    fleet.table[80] = Process(1, datetime.fromtimestamp(START, UTC), "codex")
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_only_the_other_codex_launch_is_a_duplicate(fleet: Fleet) -> None:
+    fleet.codex(OLD, 20)
+    fleet.codex(NEW, 40)
+    fleet.bind("codex", "live", 41, "codex-thread")
+    assert fleet.inspect() == {
+        "status": "ok",
+        "issues": [],
+        "findings": [
+            {
+                "id": finding_id("codex", 20),
+                "agent": AGENT,
+                "harness": "codex",
+                "launch_id": OLD,
+                "session_id": None,
+                "reason": "duplicate",
+                "processes": identities(20, 21, 22, 23),
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("state", [None, "failed"], ids=["no-binding", "failed-start"])
+def test_managed_live_process_without_a_binding_is_reported(
+    fleet: Fleet, state: str | None
+) -> None:
+    fleet.member(PI, Kind.PI, 20, session="native-pi")
+    if state is not None:
+        fleet.bind("pi", state, 20, "native-pi")
+    assert fleet.inspect() == {
+        "status": "ok",
+        "issues": [],
+        "findings": [
+            {
+                "id": finding_id("pi", 20),
+                "agent": AGENT,
+                "harness": "pi",
+                "launch_id": PI,
+                "session_id": "native-pi",
+                "reason": "unbound",
+                "processes": identities(20),
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize(("end_observed", "reason"), [(True, "ended"), (False, "unbound")])
+def test_surviving_terminal_needs_verified_server_exit_for_ended(
+    fleet: Fleet, end_observed: bool, reason: str
+) -> None:
+    launch, server = fleet.codex(OLD, 20)
+    if end_observed:
+        launch_records.ended(launch, server, NOW - 9)
+    del fleet.table[20], fleet.table[21]
+    result = fleet.inspect()
+    assert result["findings"] == [
+        {
+            "id": finding_id("codex", 20),
+            "agent": AGENT,
+            "harness": "codex",
+            "launch_id": OLD,
+            "session_id": None,
+            "reason": reason,
+            "processes": identities(22, 23),
+        }
+    ]
+
+
+def test_finding_identity_survives_a_change_of_reason_and_live_processes(fleet: Fleet) -> None:
+    launch, server = fleet.codex(OLD, 20)
+    fleet.codex(NEW, 40)
+    fleet.bind("codex", "live", 41, "replacement")
+    before = fleet.inspect()["findings"]
+    assert isinstance(before, list)
+    assert [(item["id"], item["reason"]) for item in before] == [
+        (finding_id("codex", 20), "duplicate")
+    ]
+    launch_records.ended(launch, server, NOW - 10)
+    del fleet.table[21]
+    after = fleet.inspect()["findings"]
+    assert isinstance(after, list)
+    assert [(item["id"], item["reason"], item["processes"]) for item in after] == [
+        (before[0]["id"], "ended", identities(20, 22, 23))
+    ]
+
+
+def test_terminal_exit_does_not_end_the_bound_codex_server(fleet: Fleet) -> None:
+    fleet.member(OLD, Kind.CODEX_SERVER, 20)
+    launch, terminal = fleet.member(OLD, Kind.CODEX_TERMINAL, 22)
+    launch_records.ended(launch, terminal, NOW - 15)
+    del fleet.table[22], fleet.table[23]
+    fleet.bind("codex", "live", 21, "codex-thread")
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_pi_session_switch_is_still_the_bound_process(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20, session="before-switch")
+    fleet.bind("pi", "live", 20, "after-switch")
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+@pytest.mark.parametrize(
+    ("kind", "harness", "pid", "session"),
+    [
+        pytest.param(Kind.CODEX_TERMINAL, "codex", 21, "thread", id="codex-terminal"),
+        pytest.param(Kind.PI, "claude", 20, "wrong-harness", id="harness-mismatch"),
+        pytest.param(Kind.PI, "pi", 20, None, id="missing-session"),
+        pytest.param(Kind.CLAUDE, "claude", 20, "host-not-child", id="host-instead-of-child"),
+    ],
+)
+def test_a_live_binding_must_match_the_recorded_native_process(
+    fleet: Fleet, kind: Kind, harness: str, pid: int, session: str | None
+) -> None:
+    fleet.member(OLD if kind is Kind.CODEX_TERMINAL else PI, kind, 20)
+    fleet.bind(harness, "live", pid, session)
+    issues = ["binding_conflict", "unmatched_live_binding"]
+    if kind is Kind.CODEX_TERMINAL:
+        issues.insert(1, "incomplete_codex_launch")
+    assert fleet.inspect() == {"status": "partial", "issues": issues, "findings": []}
+
+
+def test_pid_reuse_is_not_a_live_match(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.table[20] = process(20, START + 1)
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_a_binding_from_another_process_generation_does_not_cover_a_launch(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20, started=START + 1)
+    fleet.bind("pi", "live", 20, "prior-generation")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unmatched_live_binding"],
+        "findings": [],
+    }
+
+
+def test_pre_recorder_binding_is_incomplete_not_a_clean_inventory(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.table[40] = process(40, START)
+    fleet.bind("pi", "live", 40, "legacy-launch")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unmatched_live_binding"],
+        "findings": [],
+    }
+
+
+def test_generation_bound_to_another_agent_is_not_reported_unbound(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.bind("pi", "live", 20, "adopted-session", agent="other-agent")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["binding_conflict", "unmatched_live_binding"],
+        "findings": [],
+    }
+
+
+def test_two_live_bindings_claiming_the_same_generation_are_ambiguous(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.bind("pi", "live", 20, "managed-session")
+    fleet.bind("pi", "live", 20, "another-session", agent="other-agent")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["binding_conflict", "unmatched_live_binding"],
+        "findings": [],
+    }
+
+
+def test_codex_finding_uses_the_server_when_the_terminal_record_is_read_first(fleet: Fleet) -> None:
+    launch, terminal = fleet.member(OLD, Kind.CODEX_TERMINAL, 22)
+    _, server = fleet.member(OLD, Kind.CODEX_SERVER, 20, session="server-session")
+    members = [leftover_sessions.member(launch.file(item)) for item in (terminal, server)]
+    assert leftover_sessions.classify(members, {}, fleet.table, NOW) == {
+        "status": "ok",
+        "issues": [],
+        "findings": [
+            {
+                "id": finding_id("codex", 20),
+                "agent": AGENT,
+                "harness": "codex",
+                "launch_id": OLD,
+                "session_id": "server-session",
+                "reason": "unbound",
+                "processes": identities(20, 21, 22, 23),
+            }
+        ],
+    }
+
+
+def test_missing_codex_partner_does_not_hide_a_proven_unbound_member(fleet: Fleet) -> None:
+    fleet.member(OLD, Kind.CODEX_TERMINAL, 20)
+    result = fleet.inspect()
+    assert (result["status"], result["issues"]) == ("partial", ["incomplete_codex_launch"])
+    assert result["findings"] == [
+        {
+            "id": finding_id("codex", 20),
+            "agent": AGENT,
+            "harness": "codex",
+            "launch_id": OLD,
+            "session_id": None,
+            "reason": "unbound",
+            "processes": identities(20, 21),
+        }
+    ]
+
+
+def test_terminal_exit_without_server_record_cannot_verify_the_session_end(fleet: Fleet) -> None:
+    launch, terminal = fleet.member(OLD, Kind.CODEX_TERMINAL, 20)
+    launch_records.ended(launch, terminal, NOW - 10)
+    del fleet.table[21]
+    findings = fleet.inspect()["findings"]
+    assert isinstance(findings, list)
+    assert [(item["reason"], item["processes"]) for item in findings] == [
+        ("unbound", identities(20))
+    ]
+
+
+def test_reused_codex_token_with_two_generations_is_ambiguous(fleet: Fleet) -> None:
+    fleet.codex(OLD, 20)
+    fleet.codex(OLD, 40)
+    del fleet.table[20], fleet.table[21], fleet.table[22], fleet.table[23]
+    assert fleet.inspect() == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
+
+
+def test_repeating_one_codex_role_is_an_ambiguous_launch(fleet: Fleet) -> None:
+    fleet.member(OLD, Kind.CODEX_SERVER, 20)
+    fleet.member(OLD, Kind.CODEX_SERVER, 40)
+    assert fleet.inspect() == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
+
+
+def test_reused_token_after_retention_has_a_distinct_alert_identity(fleet: Fleet) -> None:
+    fleet.codex(OLD, 20)
+    before = fleet.inspect()["findings"]
+    assert isinstance(before, list)
+    for expired in fleet.directory.iterdir():
+        expired.unlink()
+    del fleet.table[20], fleet.table[21], fleet.table[22], fleet.table[23]
+    fleet.codex(OLD, 40)
+    after = fleet.inspect()["findings"]
+    assert isinstance(after, list)
+    assert [(item["launch_id"], item["id"]) for item in [*before, *after]] == [
+        (OLD, finding_id("codex", 20)),
+        (OLD, finding_id("codex", 40)),
+    ]
+
+
+def test_codex_members_started_in_different_launch_windows_withhold_verdict(fleet: Fleet) -> None:
+    fleet.member(OLD, Kind.CODEX_SERVER, 20, started=START - 600)
+    del fleet.table[20], fleet.table[21]
+    fleet.member(OLD, Kind.CODEX_TERMINAL, 40)
+    assert fleet.inspect() == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
+
+
+def test_competing_records_for_the_same_generation_are_ambiguous(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.member("b" * 32, Kind.PI, 20)
+    assert fleet.inspect() == {"status": "partial", "issues": ["ambiguous_process"], "findings": []}
+
+
+def test_a_terminal_started_after_the_server_ended_is_an_ambiguous_pair(fleet: Fleet) -> None:
+    launch, server = fleet.member(OLD, Kind.CODEX_SERVER, 20)
+    launch_records.ended(launch, server, START + 1)
+    del fleet.table[20], fleet.table[21]
+    fleet.member(OLD, Kind.CODEX_TERMINAL, 40, started=START + 2)
+    assert fleet.inspect() == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
+
+
+def test_start_in_progress_suppresses_the_finding(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.bind("pi", "starting", session="native-pi")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["launch_in_progress"],
+        "findings": [],
+    }
+
+
+def test_start_in_progress_withholds_even_a_prior_member_end(fleet: Fleet) -> None:
+    launch, member = fleet.member(PI, Kind.CLAUDE, 20)
+    launch_records.ended(launch, member, NOW - 10)
+    del fleet.table[21]
+    fleet.bind("claude", "starting", session="replacement")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["launch_in_progress"],
+        "findings": [],
+    }
+
+
+def test_young_unbound_launch_is_still_settling(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20, started=NOW - 3)
+    assert fleet.inspect() == {"status": "partial", "issues": ["launch_settling"], "findings": []}
+
+
+def test_late_marker_does_not_report_normal_cleanup_as_a_leftover(fleet: Fleet) -> None:
+    launch, member = fleet.member(PI, Kind.CLAUDE, 20)
+    launch_records.ended(launch, member, NOW - 1)
+    del fleet.table[21]
+    assert fleet.inspect() == {"status": "partial", "issues": ["launch_settling"], "findings": []}
+
+
+def test_pi_entering_process_exit_is_still_settling(fleet: Fleet) -> None:
+    launch, member = fleet.member(PI, Kind.PI, 20)
+    launch_records.ended(launch, member, NOW - 1)
+    assert fleet.inspect() == {"status": "partial", "issues": ["launch_settling"], "findings": []}
+
+
+def test_a_recorded_end_does_not_establish_that_a_live_native_process_exited(fleet: Fleet) -> None:
+    launch, server = fleet.codex(OLD, 20)
+    launch_records.ended(launch, server, NOW - 15)
+    findings = fleet.inspect()["findings"]
+    assert isinstance(findings, list)
+    assert [(item["reason"], item["processes"]) for item in findings] == [
+        ("unbound", identities(20, 21, 22, 23))
+    ]
+
+
+@pytest.mark.parametrize("changed", ["binding", "record"])
+def test_changes_during_sampling_withhold_the_report(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    launch, member = fleet.member(PI, Kind.PI, 20)
+
+    def sample() -> dict[int, Process]:
+        if changed == "binding":
+            fleet.bind("pi", "live", 20, "now-bound")
+        else:
+            launch_records.ended(launch, member, NOW)
+        return fleet.table
+
+    monkeypatch.setattr(leftover_sessions, "processes", sample)
+    assert fleet.inspect() == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
+
+
+def test_unreadable_record_is_partial_without_echoing_its_contents(fleet: Fleet) -> None:
+    launch, member = fleet.member(PI, Kind.PI, 20)
+    launch.file(member).write_text("not JSON: fixture-private-content")
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unreadable_launch_record"],
+        "findings": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("kind", "changes"),
+    [
+        pytest.param(Kind.PI, {"schema_version": 2}, id="unknown-schema"),
+        pytest.param(Kind.PI, {"schema_version": True}, id="boolean-schema"),
+        pytest.param(Kind.PI, {"harness": "claude"}, id="harness-mismatch"),
+        pytest.param(Kind.PI, {"child": {"pid": 21, "started_at": START}}, id="pi-with-child"),
+        pytest.param(
+            Kind.CLAUDE, {"child": {"pid": 20, "started_at": START}}, id="shared-owner-child-pid"
+        ),
+        pytest.param(
+            Kind.CLAUDE, {"child": {"pid": 21, "started_at": START - 1}}, id="child-predates-owner"
+        ),
+        pytest.param(Kind.PI, {"owner": {"pid": 0, "started_at": START}}, id="zero-pid"),
+        pytest.param(Kind.PI, {"owner": {"pid": -1, "started_at": START}}, id="negative-pid"),
+        pytest.param(Kind.PI, {"owner": {"pid": True, "started_at": START}}, id="boolean-pid"),
+    ],
+)
+def test_malformed_launch_record_withholds_the_report(
+    fleet: Fleet, kind: Kind, changes: dict[str, object]
+) -> None:
+    launch, member = fleet.member(PI, kind, 20)
+    path = launch.file(member)
+    record = json.loads(path.read_text())
+    path.write_text(json.dumps({**record, **changes}))
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unreadable_launch_record"],
+        "findings": [],
+    }
+
+
+def test_a_launch_record_must_match_its_filename(fleet: Fleet) -> None:
+    launch, member = fleet.member(PI, Kind.PI, 20)
+    path = launch.file(member)
+    path.rename(path.with_name("other" + path.name.removeprefix(AGENT)))
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unreadable_launch_record"],
+        "findings": [],
+    }
+
+
+def test_end_worker_before_start_record_does_not_invent_an_end(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(OLD, Kind.CODEX_TERMINAL, 22)
+    monkeypatch.setenv(launch_records.AGENT, AGENT)
+    monkeypatch.setenv(launch_records.LAUNCH, OLD)
+    monkeypatch.setenv("XDG_STATE_HOME", str(fleet.root))
+    args = [Kind.CODEX_SERVER, f"{20:032x}", "20", "21"]
+    launch_records.main(["end", *args])
+    fleet.member(OLD, Kind.CODEX_SERVER, 20)
+    del fleet.table[21]
+    findings = fleet.inspect()["findings"]
+    assert isinstance(findings, list)
+    assert [(item["reason"], item["processes"]) for item in findings] == [
+        ("unbound", identities(20, 22, 23))
+    ]
+
+
+def test_end_marker_cannot_precede_its_recorded_start(fleet: Fleet) -> None:
+    launch, server = fleet.codex(OLD, 20)
+    launch_records.ended(launch, server, START - 1)
+    del fleet.table[20], fleet.table[21]
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["unreadable_launch_record"],
+        "findings": [],
+    }
+
+
+def test_absent_record_directory_is_unavailable_without_creating_it(fleet: Fleet) -> None:
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["launch_records_unavailable"],
+        "findings": [],
+    }
+    assert not fleet.directory.exists()
+
+
+def test_nonprivate_record_directory_withholds_the_report(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.directory.chmod(0o755)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["launch_records_unavailable"],
+        "findings": [],
+    }
+
+
+def test_excess_launch_records_withhold_the_report(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.member("b" * 32, Kind.PI, 40)
+    monkeypatch.setattr(leftover_sessions, "MEMBER_LIMIT", 1)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["launch_records_unavailable"],
+        "findings": [],
+    }
+
+
+def test_missing_binding_store_is_not_an_empty_binding_inventory(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.database.unlink()
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+    assert list(fleet.database.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("unsafe", ["hard-link", "group-readable"])
+def test_nonprivate_binding_store_withholds_the_report(fleet: Fleet, unsafe: str) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    if unsafe == "hard-link":
+        os.link(fleet.database, fleet.database.with_name("another-name.sqlite"))
+    else:
+        fleet.database.chmod(0o640)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def test_binding_snapshot_refuses_a_store_owned_by_another_user(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = fleet.database.stat().st_uid + 1
+    monkeypatch.setattr(os, "getuid", lambda: other)
+    with pytest.raises(ValueError, match="unexpected Bellhop database file"):
+        leftover_sessions.snapshot_bindings(fleet.database)
+
+
+@pytest.mark.parametrize(
+    ("sql", "replacement"),
+    [
+        pytest.param("UPDATE meta SET value = ?", "4", id="unknown-schema"),
+        pytest.param("UPDATE bindings SET harness = ?", "future-harness", id="unknown-harness"),
+        pytest.param("UPDATE bindings SET state = ?", "unknown-state", id="unknown-state"),
+        pytest.param(
+            "UPDATE bindings SET process_started_at = ?",
+            datetime.fromtimestamp(START, UTC).strftime("%Y-%m-%dT%H:%M:%S"),
+            id="naive-start-time",
+        ),
+        pytest.param(
+            "UPDATE bindings SET process_started_at = ?",
+            datetime.fromtimestamp(START, UTC).strftime("%Y-%m-%dT%H:%M:%S.500000Z"),
+            id="fractional-start-time",
+        ),
+    ],
+)
+def test_unsupported_binding_data_is_not_authoritative(
+    fleet: Fleet, sql: str, replacement: str
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.bind("pi", "live", 20, "recorded-session")
+    with closing(sqlite3.connect(fleet.database)) as db, db:
+        db.execute(sql, (replacement,))
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def test_excess_bindings_withhold_the_report(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.bind("pi", "live", 20, "current-session")
+    fleet.bind("pi", "failed", agent="other-agent")
+    monkeypatch.setattr(leftover_sessions, "BINDING_LIMIT", 1)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def test_incomplete_process_sample_is_unavailable(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    del fleet.table[os.getpid()]
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["process_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def test_timed_out_process_sample_is_unavailable(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+
+    def timed_out() -> dict[int, Process]:
+        raise subprocess.TimeoutExpired("ps", 3)
+
+    monkeypatch.setattr(leftover_sessions, "processes", timed_out)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["process_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def files(path: Path) -> dict[str, bytes]:
+    return {entry.name: entry.read_bytes() for entry in path.iterdir()}
+
+
+def test_closed_wal_read_does_not_create_sidecars(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    with closing(sqlite3.connect(fleet.database)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+    before = files(fleet.database.parent)
+    assert fleet.inspect()["findings"] == [
+        {
+            "id": finding_id("pi", 20),
+            "agent": AGENT,
+            "harness": "pi",
+            "launch_id": PI,
+            "session_id": None,
+            "reason": "unbound",
+            "processes": identities(20),
+        }
+    ]
+    assert files(fleet.database.parent) == before
+
+
+def test_active_wal_read_sees_committed_binding_without_touching_live_store(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    root = fleet.database.parent
+    with closing(sqlite3.connect(fleet.database)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        with db:
+            db.execute(BIND, binding("pi", "live", 20, "live-in-wal"))
+        before = files(root)
+        timestamps = {path.name: path.stat().st_ctime_ns for path in root.iterdir()}
+        assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+        assert files(root) == before
+        assert {path.name: path.stat().st_ctime_ns for path in root.iterdir()} == timestamps
+
+
+def test_snapshot_refuses_a_replaced_source_before_writing_a_copy(tmp_path: Path) -> None:
+    source, target = tmp_path / "source", tmp_path / "copy"
+    source.write_bytes(b"first generation")
+    expected = leftover_sessions.version(source.stat())
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"other generation")
+    replacement.replace(source)
+    with pytest.raises(ValueError, match="changed before copy"):
+        leftover_sessions.copy_snapshot_file(source, target, expected)
+    assert not target.exists()
+
+
+def test_snapshot_rejects_a_source_that_changes_during_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, target = tmp_path / "source", tmp_path / "copy"
+    original = b"first generation"
+    source.write_bytes(original)
+    expected = leftover_sessions.version(source.stat())
+    fstat = os.fstat
+
+    def append_after_initial_stamp(fd: int) -> os.stat_result:
+        info = fstat(fd)
+        if leftover_sessions.version(info) == expected:
+            with source.open("ab") as writer:
+                writer.write(b" and more")
+        return info
+
+    monkeypatch.setattr(os, "fstat", append_after_initial_stamp)
+    with pytest.raises(ValueError, match="changed during copy"):
+        leftover_sessions.copy_snapshot_file(source, target, expected)
+    assert target.read_bytes() == original
+
+
+def test_active_wal_changing_during_copy_withholds_the_report(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    copy = leftover_sessions.copy_snapshot_file
+    with closing(sqlite3.connect(fleet.database)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        with db:
+            db.execute(BIND, binding("pi", "failed", None, None))
+
+        def copy_then_commit(
+            path: Path, target: Path, source: leftover_sessions.FileVersion
+        ) -> None:
+            copy(path, target, source)
+            if path.name.endswith("-wal"):
+                with db:
+                    db.execute(BIND, binding("pi", "live", 20, "new-commit"))
+
+        monkeypatch.setattr(leftover_sessions, "copy_snapshot_file", copy_then_commit)
+        assert fleet.inspect() == {
+            "status": "unavailable",
+            "issues": ["binding_snapshot_unavailable"],
+            "findings": [],
+        }
+
+
+def test_nonempty_rollback_journal_withholds_without_repairing(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    journal = fleet.database.with_name(fleet.database.name + "-journal")
+    journal.write_bytes(b"pending transaction fixture")
+    journal.chmod(0o600)
+    before = files(fleet.database.parent)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+    assert files(fleet.database.parent) == before
+
+
+def test_oversized_binding_snapshot_withholds_the_report(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    monkeypatch.setattr(leftover_sessions, "STORE_LIMIT", fleet.database.stat().st_size - 1)
+    assert fleet.inspect() == {
+        "status": "unavailable",
+        "issues": ["binding_snapshot_unavailable"],
+        "findings": [],
+    }
+
+
+def test_truncated_findings_are_explicitly_partial(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    fleet.member("b" * 32, Kind.PI, 40)
+    monkeypatch.setattr(leftover_sessions, "FINDING_LIMIT", 1)
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["finding_limit"],
+        "findings": [
+            {
+                "id": finding_id("pi", 20),
+                "agent": AGENT,
+                "harness": "pi",
+                "launch_id": PI,
+                "session_id": None,
+                "reason": "unbound",
+                "processes": identities(20),
+            }
+        ],
+    }
+
+
+def job_history(path: Path, exit_status: int = 0) -> None:
+    with closing(store.connect(path)) as db:
+        for job in JOBS:
+            start = {"job": job, "service": True, "version": "0.2.0", "pid": 1}
+            store.append(db, store.Entry(NOW - 10, job, None, "run-start", start))
+            store.append(db, store.Entry(NOW - 9, job, None, "run-finish", {"exit": exit_status}))
+
+
+def test_health_cli_leftovers_do_not_change_job_or_exit_verdicts(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job_history(fleet.clock / store.NAME)
+    monkeypatch.setenv("XDG_STATE_HOME", str(fleet.root))
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    before_state = files(fleet.clock)
+    args = ["health", "--json", "--launchd-label", "no.such.label"]
+    assert cli.main(args) == 0
+    before = json.loads(capsys.readouterr().out)
+    assert before.pop("leftover_sessions")["status"] == "unavailable"
+    fleet.member(PI, Kind.PI, 20)
+    assert cli.main(args) == 0
+    after = json.loads(capsys.readouterr().out)
+    findings = after.pop("leftover_sessions")["findings"]
+    assert [(item["agent"], item["reason"]) for item in findings] == [(AGENT, "unbound")]
+    assert after == before
+    assert (fleet.clock / store.NAME).read_bytes() == before_state[store.NAME]
+
+
+@pytest.mark.parametrize("expected_exit", [0, 1], ids=["healthy", "unhealthy"])
+def test_unexpected_observation_failure_preserves_job_document_and_exit(
+    fleet: Fleet,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    expected_exit: int,
+) -> None:
+    job_history(fleet.clock / store.NAME, exit_status=7 if expected_exit else 0)
+    monkeypatch.setenv("XDG_STATE_HOME", str(fleet.root))
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    args = ["health", "--json", "--launchd-label", "no.such.label"]
+    assert cli.main(args) == expected_exit
+    before = json.loads(capsys.readouterr().out)
+    assert before.pop("leftover_sessions")["status"] == "unavailable"
+
+    def fail(_directory: Path, _database: Path, _now: int) -> dict[str, object]:
+        raise RuntimeError("unexpected reader failure with private context")
+
+    monkeypatch.setattr(cli, "leftover_sessions", fail)
+    assert cli.main(args) == expected_exit
+    output = capsys.readouterr()
+    after = json.loads(output.out)
+    assert after.pop("leftover_sessions") == {
+        "status": "unavailable",
+        "issues": ["observation_failed"],
+        "findings": [],
+    }
+    assert after == before
+    assert output.err == ""
+
+
+def test_health_cli_does_not_join_different_state_roots(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    isolated = fleet.root / "other-clock"
+    job_history(isolated / store.NAME)
+    fleet.member(PI, Kind.PI, 20)
+    monkeypatch.setenv("XDG_STATE_HOME", str(fleet.root))
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    args = ["health", "--json", "--state-dir", str(isolated), "--launchd-label", "no.such.label"]
+    assert cli.main(args) == 0
+    assert "leftover_sessions" not in json.loads(capsys.readouterr().out)

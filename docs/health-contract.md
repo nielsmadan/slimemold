@@ -67,6 +67,46 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | `jobs[].healthy` | boolean | Slime Mold's own judgement of the job |
 | `jobs[].reason` | string, optional | Why the job is unhealthy; set whenever `healthy` is false |
 
+### Leftover sessions
+
+The optional `leftover_sessions` object is an observation, separate from job health. It never changes any job field, the exit code, or the watchdog's rollback evidence.
+
+```json
+{
+  "leftover_sessions": {
+    "status": "ok",
+    "issues": [],
+    "findings": [
+      {
+        "id": "example.pi.8ae0a6be854545872ad102093c18de75",
+        "agent": "example",
+        "harness": "pi",
+        "launch_id": "e9a1fbd1979c4172a8b0af39e21f5ea2",
+        "session_id": "example-session",
+        "reason": "duplicate",
+        "processes": [{"pid": 2143, "started_at": 1800000630}]
+      }
+    ]
+  }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `status` | string | `ok` for a usable inventory with no known gaps; `partial` when some evidence is missing, ambiguous or changing; `unavailable` when a required source could not be read safely |
+| `issues` | array of strings | Diagnostic codes for evidence gaps. A reader must tolerate new codes |
+| `findings` | array | At most one finding per positively identified launch. A partial inventory can still contain verified findings |
+| `findings[].id` | string | Opaque deduplication key based on the launch's primary member record. A change of reason, bound session ID, or surviving processes does not change it |
+| `findings[].agent`, `harness` | strings | The recorded fleet name and harness |
+| `findings[].launch_id` | string | The recorded launch ID, scoped to `agent` and `harness`; Codex may reuse it |
+| `findings[].session_id` | string or null | The native session ID recorded at launch, when known; not a current binding |
+| `findings[].reason` | string | `duplicate`: another recorded launch has the verified live binding. `unbound`: there is no binding or the binding failed. `ended`: the native process's exit was recorded and verified, yet another process from that launch is still live |
+| `findings[].processes` | array | The surviving processes verified by `pid` and `started_at` (integer Unix seconds) |
+
+Ownership requires a managed launch record and a live PID with the same start time. It covers the host and harness child recorded at start, or the Pi process; it does not discover later descendants. Pane names, unrelated interactive processes and missing rows do not establish ownership. A Codex server and terminal with one launch ID are one launch when their evidence agrees. The server is the primary member; an observation based only on the terminal is partial and uses the terminal's key. The reader withholds verdicts for conflicting binding claims, reused IDs with ambiguous generations, changing snapshots, and starts or exits still settling. Missing end evidence is not proof of an end. An unmatched live binding can be a launch that predates the recorder; it gives a partial result, not a clean one. Earlier launches without any binding or record can be invisible to this check.
+
+The observation joins the launch records and Bellhop bindings under the same XDG state root. It is omitted when `--state-dir` selects a different history directory. With a nonempty Bellhop WAL, health reads a bounded private scratch copy of the database and WAL and rechecks the sources. The reader does not checkpoint or repair the live store or modify its sidecars. It withholds findings when the sources change during sampling or cannot be read safely. Health neither changes records nor stops sessions, and findings contain no command arguments or environment values.
+
 ## Self-check document
 
 `slimemold selfcheck --json` checks that the installed version can do its work. It runs in seconds and changes nothing.
