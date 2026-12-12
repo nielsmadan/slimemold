@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
-import { register } from '../src/slimemold/adapters/pi.ts';
+import { observeLaunch, register } from '../src/slimemold/adapters/pi.ts';
 
 for (const outcome of ['success','wrong receipt','failed tool','rebound','session switch','cleanup before result']) {
   test(outcome, {timeout: 3000}, async () => {
@@ -31,3 +31,15 @@ for (const outcome of ['success','wrong receipt','failed tool','rebound','sessio
     } finally { handlers.session_shutdown(); }
   });
 }
+
+test('a Pi process records one member and notes its own exit', () => {
+  const handlers = {}, notes = [], exits = [];
+  observeLaunch({on: (name, fn) => { handlers[name] = fn; }},
+    (...args) => { notes.push(args); }, end => { exits.push(end); });
+  handlers.session_start({}, {sessionManager: {getSessionId: () => 'first'}});
+  handlers.session_start({}, {sessionManager: {getSessionId: () => 'changed'}});
+  assert.deepEqual(notes, [['start', 'first']]);
+  assert.equal(exits.length, 1);
+  exits[0]();
+  assert.deepEqual(notes, [['start', 'first'], ['end']]);
+});

@@ -23,6 +23,7 @@ from slimemold.codex_transport import (
     parent_pid,
     tool_command,
 )
+from slimemold.launch_records import Kind, harness_env, watch_child
 from slimemold.self_exit import (
     Owner,
     Process,
@@ -230,12 +231,13 @@ def control_listener(channel: Path) -> Iterator[socket.socket]:
 
 
 def run_server(binary: str, args: Sequence[str], path: Path, channel: Path) -> int:
+    env = harness_env(os.environ)
     with (
         control_listener(channel) as listener,
-        subprocess.Popen(server_args(args, channel), executable=binary) as child,
+        subprocess.Popen(server_args(args, channel), executable=binary, env=env) as child,
     ):
-        launch = Launch(child, path, binding_store(os.environ), dict(os.environ))
-        with forward_stop(launch.stop):
+        launch = Launch(child, path, binding_store(env), env)
+        with forward_stop(launch.stop), watch_child(Kind.CODEX_SERVER, child, os.environ):
             return launch.serve(listener)
 
 
@@ -262,8 +264,9 @@ def pair(child: subprocess.Popen[bytes], path: Path, channel: Path) -> socket.so
 
 def run_terminal(binary: str, args: Sequence[str], path: Path, channel: Path) -> int:
     with (
-        subprocess.Popen(["codex", *args], executable=binary) as child,
+        subprocess.Popen(["codex", *args], executable=binary, env=harness_env(os.environ)) as child,
         forward_stop(child.terminate),
+        watch_child(Kind.CODEX_TERMINAL, child, os.environ),
     ):
         deadline = time.monotonic() + 20
         while child.poll() is None and time.monotonic() < deadline:
@@ -293,12 +296,13 @@ def main(args: Sequence[str]) -> int:
     if found is None:
         raise ValueError("codex is not on the launcher PATH")
     binary = str(Path(found).resolve(strict=True))
+    env = harness_env(os.environ)
     version = subprocess.run(
-        [binary, "--version"], capture_output=True, text=True, timeout=5, check=True
+        [binary, "--version"], env=env, capture_output=True, text=True, timeout=5, check=True
     )
     if version.stdout.strip() != "codex-cli 0.172.0":
         print("slimemold: unverified Codex version; launching without self-exit", file=sys.stderr)
-        os.execv(binary, [binary, *args])  # noqa: S606
+        os.execve(binary, [binary, *args], env)  # noqa: S606
     run = run_server if role == "server" else run_terminal
     code = run(binary, args, path, channel)
     return code if code >= 0 else 128 - code

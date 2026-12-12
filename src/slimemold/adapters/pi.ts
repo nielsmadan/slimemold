@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -72,9 +72,43 @@ export function register(pi: ExtensionAPI, python: string, verify: () => Promise
   });
 }
 
+type LaunchNote = (action: 'start' | 'end', session?: string) => void;
+
+export function observeLaunch(pi: ExtensionAPI, note: LaunchNote, onExit: (end: () => void) => void) {
+  let started = false;
+  pi.on('session_start', (_event, ctx) => {
+    if (started) return;
+    started = true;
+    note('start', ctx.sessionManager.getSessionId());
+    onExit(() => note('end'));
+  });
+}
+
+function launchNotes(pi: ExtensionAPI, python: string) {
+  const { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT } = process.env;
+  delete process.env.SLIMEMOLD_LAUNCH_ID;
+  delete process.env.SLIMEMOLD_LAUNCH_AGENT;
+  if (!SLIMEMOLD_LAUNCH_ID || !SLIMEMOLD_LAUNCH_AGENT) return;
+  const env = { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT };
+  const pid = String(process.pid);
+  let member: string | undefined;
+  observeLaunch(pi, (action, session) => {
+    try {
+      if (action === 'start') member = randomBytes(16).toString('hex');
+      if (!member) return;
+      const args = ['-I', '-m', 'slimemold.launch_records', action, 'pi', member, pid, pid];
+      if (session) args.push(session);
+      const writer = spawn(python, args, { env, stdio: 'ignore', detached: true });
+      writer.once('error', () => {});
+      writer.unref();
+    } catch { }
+  }, end => { process.once('exit', end); });
+}
+
 export default function (pi: ExtensionAPI) {
   const python = process.env.SLIMEMOLD_PYTHON || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../bin/python');
   if (!isAbsolute(python)) throw new Error('SLIMEMOLD_PYTHON must be absolute');
+  launchNotes(pi, python);
   register(pi, python, async () => {
     const { stdout } = await run(python, ['-I', '-m', 'slimemold.pi_confirm'], { timeout: 5000 });
     const binding = JSON.parse(stdout);

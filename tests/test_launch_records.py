@@ -1,0 +1,291 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from slimemold import launch_records as records
+from slimemold.self_exit import Process, processes
+
+STAMP = datetime(2026, 1, 1, tzinfo=UTC)
+SERVER = records.Member(records.Kind.CODEX_SERVER, "2" * 32, 20, 21)
+TERMINAL = records.Member(records.Kind.CODEX_TERMINAL, "3" * 32, 30, 31)
+TABLE = {
+    20: Process(1, STAMP, "host"),
+    21: Process(20, STAMP, "codex"),
+    30: Process(1, STAMP, "host"),
+    31: Process(30, STAMP, "codex"),
+}
+CODEX_ID = "1a2b3c4d"
+UUID = "1" * 32
+
+
+def metadata(path: Path, launch_id: str) -> dict[str, str]:
+    return {"XDG_STATE_HOME": str(path), records.AGENT: "test-agent", records.LAUNCH: launch_id}
+
+
+def workspace(path: Path) -> records.Launch:
+    launch = records.identity(metadata(path, CODEX_ID), SERVER.kind)
+    assert launch is not None
+    return launch
+
+
+def test_codex_pair_preserves_distinct_process_evidence(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    records.started(launch, TERMINAL, TABLE)
+    records.ended(launch, TERMINAL, 1_767_225_700)
+    documents = [records.read_member(file) for file in sorted(launch.directory.glob("*.json"))]
+    assert [(row["member"], row["launch_id"], row["ended_at"]) for row in documents] == [
+        ("codex-server", CODEX_ID, None),
+        ("codex-terminal", CODEX_ID, 1_767_225_700),
+    ]
+    assert documents[0]["owner"] == {"pid": 20, "started_at": int(STAMP.timestamp())}
+    assert documents[1]["child"] == {"pid": 31, "started_at": int(STAMP.timestamp())}
+    assert stat.S_IMODE(launch.directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(launch.file(SERVER).stat().st_mode) == 0o600
+
+
+def test_end_does_not_replace_another_member_or_its_first_end(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    at = int(STAMP.timestamp())
+    for claimant in (replace(SERVER, child=99), replace(SERVER, owner=TERMINAL.owner)):
+        records.ended(launch, claimant, at + 1)
+        assert records.read_member(launch.file(SERVER))["ended_at"] is None
+    records.ended(launch, SERVER, at + 2)
+    records.ended(launch, SERVER, at + 3)
+    assert records.read_member(launch.file(SERVER))["ended_at"] == at + 2
+
+
+def test_delayed_end_cannot_mark_a_member_with_reused_pids(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    replacement = replace(SERVER, id="4" * 32)
+    records.started(launch, SERVER, TABLE)
+    later = {
+        pid: replace(item, start=item.start + timedelta(seconds=1)) for pid, item in TABLE.items()
+    }
+    records.started(launch, replacement, later)
+    records.ended(launch, SERVER, int(STAMP.timestamp()) + 2)
+    assert records.read_member(launch.file(replacement))["ended_at"] is None
+    assert records.read_member(launch.file(SERVER))["ended_at"] == int(STAMP.timestamp()) + 2
+
+
+def test_end_refuses_record_whose_contents_name_another_member(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    path = launch.file(SERVER)
+    misplaced = {**records.read_member(path), "member_id": TERMINAL.id}
+    path.write_text(json.dumps(misplaced))
+    records.ended(launch, SERVER, int(STAMP.timestamp()) + 1)
+    assert records.read_member(path) == misplaced
+
+
+@pytest.mark.parametrize(
+    ("member", "table", "detail"),
+    [
+        (SERVER, {SERVER.child: TABLE[SERVER.child]}, "process not observed"),
+        (SERVER, {SERVER.owner: TABLE[SERVER.owner]}, "process not observed"),
+        (
+            replace(SERVER, kind=records.Kind.PI),
+            TABLE,
+            "Pi launch must name its own process",
+        ),
+        (replace(SERVER, child=TERMINAL.child), TABLE, "child is not owned"),
+        (
+            replace(SERVER, child=SERVER.owner),
+            TABLE | {SERVER.owner: replace(TABLE[SERVER.owner], parent=SERVER.owner)},
+            "child is not owned",
+        ),
+    ],
+    ids=[
+        "owner-missing",
+        "child-missing",
+        "pi-different-pid",
+        "unowned-child",
+        "host-names-itself",
+    ],
+)
+def test_unverified_processes_are_not_recorded(
+    tmp_path: Path, member: records.Member, table: dict[int, Process], detail: str
+) -> None:
+    launch = records.identity(
+        metadata(tmp_path, UUID if member.kind is records.Kind.PI else CODEX_ID), member.kind
+    )
+    assert launch is not None
+    with pytest.raises(ValueError, match=detail):
+        records.started(launch, member, table)
+    assert not launch.directory.exists()
+
+
+@pytest.mark.parametrize(
+    ("parent", "member_id", "written"),
+    [
+        (SERVER.owner, SERVER.id, True),
+        (TERMINAL.owner, SERVER.id, False),
+        (SERVER.owner, SERVER.id[:-1], False),
+    ],
+    ids=["own-parent", "foreign-parent", "truncated-member-id"],
+)
+def test_start_records_only_a_valid_member_from_its_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent: int, member_id: str, written: bool
+) -> None:
+    for key, value in metadata(tmp_path, CODEX_ID).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(os, "getppid", lambda: parent)
+    monkeypatch.setattr(records, "processes", lambda: TABLE)
+    records.main(["start", SERVER.kind, member_id, str(SERVER.owner), str(SERVER.child)])
+    launch = workspace(tmp_path)
+    assert list(launch.directory.glob("*.json")) == ([launch.file(SERVER)] if written else [])
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {records.AGENT: ""},
+        {records.LAUNCH: ""},
+        {records.AGENT: "../other"},
+        {records.LAUNCH: "a/b"},
+        {records.LAUNCH: CODEX_ID},
+        {"XDG_STATE_HOME": "./state"},
+    ],
+)
+def test_helper_is_inert_without_both_valid_metadata_values(
+    tmp_path: Path, invalid: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key, value in (metadata(tmp_path, UUID) | invalid).items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)
+    pid = str(os.getppid())
+    records.main(["start", "pi", UUID, pid, pid])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_private_directory_cannot_be_a_link(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    target = tmp_path / "other"
+    target.mkdir(mode=0o700)
+    launch.directory.parent.mkdir(parents=True)
+    launch.directory.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="directory is not private"):
+        records.started(launch, SERVER, TABLE)
+    assert list(target.iterdir()) == []
+
+
+def test_start_refuses_a_directory_readable_by_others(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    launch.directory.mkdir(parents=True)
+    launch.directory.chmod(0o750)
+    with pytest.raises(ValueError, match="directory is not private"):
+        records.started(launch, SERVER, TABLE)
+    assert list(launch.directory.iterdir()) == []
+
+
+def test_end_rechecks_directory_permissions(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    launch.directory.chmod(0o750)
+    with pytest.raises(ValueError, match="directory is not private"):
+        records.ended(launch, SERVER, int(STAMP.timestamp()) + 1)
+    assert records.read_member(launch.file(SERVER))["ended_at"] is None
+
+
+def test_reader_does_not_follow_record_symlinks(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    link = launch.directory / "linked.json"
+    link.symlink_to(launch.file(SERVER))
+    with pytest.raises(OSError):
+        records.read_member(link)
+
+
+@pytest.mark.parametrize("change", ["grant-group-read", "add-hardlink"])
+def test_reader_rejects_nonprivate_files(tmp_path: Path, change: str) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    path = launch.file(SERVER)
+    if change == "grant-group-read":
+        path.chmod(0o640)
+    else:
+        os.link(path, launch.directory / "linked.json")
+    with pytest.raises(ValueError, match="not a private launch record"):
+        records.read_member(path)
+
+
+def test_reader_rejects_oversized_valid_json(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    records.started(launch, SERVER, TABLE)
+    path = launch.file(SERVER)
+    bounded = path.read_bytes().ljust(records.MAX_RECORD, b" ")
+    path.write_bytes(bounded)
+    assert records.read_member(path)["member_id"] == SERVER.id
+    path.write_bytes(bounded + b" ")
+    with pytest.raises(ValueError, match="launch record too large"):
+        records.read_member(path)
+
+
+@pytest.mark.parametrize(
+    ("with_metadata", "returncode", "recorded_actions"),
+    [(False, 0, []), (True, None, ["start"]), (True, 0, ["start", "end"])],
+    ids=["unmanaged", "child-still-running", "child-reaped"],
+)
+def test_watcher_dispatches_only_observed_lifecycle_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_metadata: bool,
+    returncode: int | None,
+    recorded_actions: list[str],
+) -> None:
+    env = metadata(tmp_path, CODEX_ID) if with_metadata else {}
+    child = Mock(spec=subprocess.Popen, pid=SERVER.child, returncode=None)
+    spawn_recorder = Mock(return_value=Mock(spec=subprocess.Popen))
+    monkeypatch.setattr(subprocess, "Popen", spawn_recorder)
+    with records.watch_child(SERVER.kind, child, env):
+        child.returncode = returncode
+    assert [call.args[0][4] for call in spawn_recorder.call_args_list] == recorded_actions
+
+
+def test_harness_child_keeps_normal_environment_only(tmp_path: Path) -> None:
+    original = metadata(tmp_path, UUID) | {"PATH": "/fixture/bin", "LANG": "C"}
+    assert records.harness_env(original) == {
+        "XDG_STATE_HOME": str(tmp_path),
+        "PATH": "/fixture/bin",
+        "LANG": "C",
+    }
+    assert original[records.LAUNCH] == UUID
+
+
+def test_packaged_recorder_observes_its_real_pi_parent(tmp_path: Path) -> None:
+    env = metadata(tmp_path, UUID)
+    pid = os.getpid()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "slimemold.launch_records",
+            "start",
+            "pi",
+            UUID,
+            str(pid),
+            str(pid),
+            "native-1",
+        ],
+        env=env,
+        capture_output=True,
+        check=True,
+        timeout=5,
+    )
+    assert result.stdout == b""
+    launch = records.identity(env, records.Kind.PI)
+    assert launch is not None
+    record = records.read_member(launch.file(records.Member(records.Kind.PI, UUID, pid, pid)))
+    assert record["owner"] == records.process(pid, processes())
+    assert record["session_id"] == "native-1"
+    assert record["child"] is None

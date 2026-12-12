@@ -1,0 +1,241 @@
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from threading import Thread
+from uuid import uuid4
+
+from slimemold.layout import valid_name
+from slimemold.self_exit import Process, processes
+from slimemold.sync import replace_file
+
+AGENT = "SLIMEMOLD_LAUNCH_AGENT"
+LAUNCH = "SLIMEMOLD_LAUNCH_ID"
+METADATA = frozenset({AGENT, LAUNCH})
+MAX_RECORD = 4096
+
+
+class Kind(StrEnum):
+    CLAUDE = "claude"
+    CODEX_SERVER = "codex-server"
+    CODEX_TERMINAL = "codex-terminal"
+    PI = "pi"
+
+    @property
+    def harness(self) -> str:
+        return self.value.partition("-")[0]
+
+
+@dataclass(frozen=True)
+class Member:
+    kind: Kind
+    id: str
+    owner: int
+    child: int
+    session: str | None = None
+
+
+@dataclass(frozen=True)
+class Launch:
+    agent: str
+    id: str
+    directory: Path
+
+    def file(self, member: Member) -> Path:
+        return self.directory / f"{self.agent}.{self.id}.{member.kind}.{member.id}.json"
+
+
+def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
+    agent, launch = env.get(AGENT, ""), env.get(LAUNCH, "")
+    width = 8 if kind.harness == "codex" else 32
+    if not valid_name(agent) or not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch):
+        return None
+    if state := env.get("XDG_STATE_HOME"):
+        root = Path(state)
+    else:
+        try:
+            home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+        except RuntimeError:
+            return None
+        root = home / ".local/state"
+    if not root.is_absolute():
+        return None
+    return Launch(agent, launch, root / "slimemold/clock/launches")
+
+
+def harness_env(env: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in env.items() if name not in METADATA}
+
+
+def session_id(value: str | None) -> str | None:
+    return value if value and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value) else None
+
+
+def process(pid: int, table: Mapping[int, Process]) -> dict[str, int]:
+    return {"pid": pid, "started_at": int(table[pid].start.timestamp())}
+
+
+def member_identity(launch: Launch, member: Member) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "agent": launch.agent,
+        "launch_id": launch.id,
+        "harness": member.kind.harness,
+        "member": member.kind.value,
+        "member_id": member.id,
+    }
+
+
+def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> dict[str, object]:
+    if member.owner not in table or member.child not in table:
+        raise ValueError("launch process not observed")
+    if member.kind == Kind.PI:
+        if member.child != member.owner:
+            raise ValueError("Pi launch must name its own process")
+    elif member.child == member.owner or table[member.child].parent != member.owner:
+        raise ValueError("launch child is not owned by its host")
+    return {
+        **member_identity(launch, member),
+        "owner": process(member.owner, table),
+        "child": process(member.child, table) if member.child != member.owner else None,
+        "session_id": session_id(member.session),
+        "ended_at": None,
+    }
+
+
+def check_directory(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("launch record directory is not private")
+
+
+def started(launch: Launch, member: Member, table: Mapping[int, Process]) -> None:
+    record = document(launch, member, table)
+    launch.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_directory(launch.directory)
+    replace_file(launch.file(member), json.dumps(record) + "\n")
+
+
+def read_member(path: Path) -> dict[str, object]:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("not a private launch record")
+        raw = stream.read(MAX_RECORD + 1)
+    if len(raw) > MAX_RECORD:
+        raise ValueError("launch record too large")
+    record = json.loads(raw)
+    if not isinstance(record, dict):
+        raise ValueError("invalid launch record")  # noqa: TRY004
+    return record
+
+
+def ended(launch: Launch, member: Member, at: int) -> None:
+    check_directory(launch.directory)
+    path = launch.file(member)
+    record = read_member(path)
+    owner, child = record.get("owner"), record.get("child")
+    owns_record = isinstance(owner, dict) and owner.get("pid") == member.owner
+    child_matches = (
+        child is None
+        if member.kind == Kind.PI
+        else isinstance(child, dict) and child.get("pid") == member.child
+    )
+    if (
+        owns_record
+        and child_matches
+        and all(record.get(key) == value for key, value in member_identity(launch, member).items())
+        and record.get("ended_at") is None
+    ):
+        replace_file(path, json.dumps({**record, "ended_at": at}) + "\n")
+
+
+def reap(worker: subprocess.Popen[bytes]) -> None:
+    try:
+        worker.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+        with suppress(subprocess.TimeoutExpired):
+            worker.wait(timeout=1)
+
+
+def notify(action: str, member: Member, env: Mapping[str, str]) -> None:
+    scoped = {name: env[name] for name in (*METADATA, "HOME", "XDG_STATE_HOME") if name in env}
+    argv = [
+        sys.executable,
+        "-I",
+        "-m",
+        "slimemold.launch_records",
+        action,
+        member.kind.value,
+        member.id,
+        str(member.owner),
+        str(member.child),
+    ]
+    if (session := session_id(member.session)) is not None:
+        argv.append(session)
+    with suppress(OSError, ValueError, RuntimeError):
+        worker = subprocess.Popen(
+            argv,
+            env=scoped,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        Thread(target=reap, args=(worker,), daemon=True).start()
+
+
+@contextmanager
+def watch_child(
+    kind: Kind, child: subprocess.Popen[bytes], env: Mapping[str, str], session: str | None = None
+) -> Iterator[None]:
+    member = None
+    with suppress(OSError, RuntimeError):
+        if identity(env, kind) is not None:
+            member = Member(kind, uuid4().hex, os.getpid(), child.pid, session)
+            notify("start", member, env)
+    try:
+        yield
+    finally:
+        if member is not None and child.returncode is not None:
+            notify("end", member, env)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("start", "end"))
+    parser.add_argument("kind", type=Kind, choices=list(Kind))
+    parser.add_argument("member_id")
+    parser.add_argument("owner", type=int)
+    parser.add_argument("child", type=int)
+    parser.add_argument("session", nargs="?")
+    args = parser.parse_args(argv)
+    if not re.fullmatch(r"[0-9a-f]{32}", args.member_id) or min(args.owner, args.child) <= 0:
+        return
+    member = Member(args.kind, args.member_id, args.owner, args.child, args.session)
+    with suppress(OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        if (launch := identity(os.environ, member.kind)) is None:
+            return
+        if args.action == "end":
+            ended(launch, member, int(time.time()))
+        elif os.getppid() == member.owner:
+            started(launch, member, processes())
+
+
+if __name__ == "__main__":
+    main()
