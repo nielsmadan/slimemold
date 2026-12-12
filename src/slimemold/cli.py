@@ -28,22 +28,16 @@ from slimemold.alerts import (
 from slimemold.alerts import lock as alerts_lock
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
-    Pending,
     Progress,
-    added,
-    compose,
-    due,
-    finished,
-    fresh,
-    known,
+    Sources,
+    backlog_of,
+    draft,
     listing,
     load_progress,
-    next_steps,
-    open_items,
     save_progress,
-    text_of,
 )
 from slimemold.digest import load_settings as load_digest
+from slimemold.digest import read as read_notes
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
@@ -464,25 +458,22 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     if settings is None:
         state.unlink(missing_ok=True)
         return
-    files = listing(settings.watch)
-    backlog = None if settings.backlog is None else text_of(settings.backlog)
-    source = str(settings.backlog)
-    found = files if backlog is None else {**files, source: finished(backlog)}
     progress = load_progress(state)
-    if progress is None:
-        progress = Progress(None, found)
-        save_progress(state, progress)
-    pending = progress.pending
-    if pending is None and due(settings, progress, now):
-        text = compose(
-            None if backlog is None else fresh(progress.seen, source, found[source]),
-            [] if backlog is None else open_items(backlog),
-            {name: next_steps(text_of(file)) for name, file in settings.next},
-            added(progress.seen, files),
+    if progress is None or progress.pending is None:
+        drafted = draft(
+            settings,
+            progress,
+            Sources(
+                listing(settings.watch),
+                None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
+                {name: read_notes(file) for name, file in settings.next},
+            ),
             now,
         )
-        pending = Pending(f"{now:%Y-%m-%d}", settings.room, text, known(progress.seen, found))
-        save_progress(state, Progress(progress.sent, progress.seen, pending))
+        if drafted != progress:
+            save_progress(state, drafted)
+        progress = drafted
+    pending = progress.pending
     if pending is None:
         return
     key = f"slimemold-digest-{pending.date}"

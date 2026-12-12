@@ -4,22 +4,23 @@ from pathlib import Path
 import pytest
 
 from slimemold.digest import (
+    Backlog,
     DigestSettings,
     Pending,
     Progress,
+    Sources,
     added,
+    backlog_of,
     compose,
+    draft,
     due,
-    finished,
-    fresh,
-    known,
     listing,
     load_progress,
     load_settings,
     next_steps,
-    open_items,
+    read,
     save_progress,
-    text_of,
+    section,
 )
 
 NOW = datetime(2027, 1, 15, 8, 5)
@@ -47,76 +48,196 @@ Items 1 and 7 can start now.
 
 ## Done
 
-- First lead, start and pause (Sample with other): a cold message started it. 2027-01-14.
+- Gateway: daily summary (Sample): live since the morning. Checked: twice.
+- Gateway: immediate alerts (Sample): live.
 - Keepalive on `main`, built but off.
 """
+BOARD = "/s/backlog.md"
+PLAIN = DigestSettings("digest", time(8, 0), (), Path(BOARD))
+
+
+def sources(done: list[str], open: tuple[str, ...] = ()) -> Sources:
+    return Sources({}, Backlog(tuple(done), open), {})
 
 
 def test_the_backlog_gives_what_was_finished_and_what_is_open_in_order() -> None:
-    assert finished(BACKLOG) == [
-        "First lead, start and pause (Sample with other)",
-        "Keepalive on main, built but off",
-    ]
-    assert open_items(BACKLOG) == [
-        "1. Watchdog reader and health contract",
-        "7. Alert at once when the clock is broken (Sample with other1)",
-    ]
-    assert (finished("# Backlog\n"), open_items("")) == ([], [])
+    assert backlog_of(BACKLOG) == Backlog(
+        (
+            "Gateway: daily summary (Sample)",
+            "Gateway: immediate alerts (Sample)",
+            "Keepalive on main, built but off",
+        ),
+        (
+            "1. Watchdog reader and health contract",
+            "7. Alert at once when the clock is broken (Sample with other1)",
+        ),
+    )
+    assert backlog_of("## Open\n\n## Done\n") == Backlog((), ())
 
 
-def test_next_steps_are_the_next_section_of_an_agent_s_notes_cut_when_long() -> None:
-    notes = "# Work\n\n## Next\n\nFinish the review.\n\n- Then ask for a deploy.\n\n## Worktrees\n\n- one\n"
-    assert next_steps(notes) == "Finish the review.\n- Then ask for a deploy."
-    assert next_steps("# Work\n\n## Waiting\n\nnothing\n") == ""
-    long = next_steps("## Next\n" + "word " * 200)
+@pytest.mark.parametrize("text", [None, "", "# Backlog\n\n## Open\n\n1. **One**\n", "## Done\n"])
+def test_a_backlog_that_is_missing_or_lacks_a_section_is_not_an_empty_one(
+    text: str | None,
+) -> None:
+    assert backlog_of(text) is None
+
+
+def test_a_section_ends_at_the_next_heading_and_ignores_fenced_examples() -> None:
+    notes = (
+        "# Work\n\n```markdown\n## Next\n\nExample text.\n```\n\n## Next\n\nWrite the guide.\n\n"
+        "### Detail\n\n~~~\n## Later\n~~~\n- Then ask.\n\n  ## Later\n\nDiscuss dates.\n"
+    )
+    assert section(notes, "Next") == ["Write the guide.", "### Detail", "## Later", "- Then ask."]
+    assert section("## Next\n\nOne.\n\n# Other\n\nTwo.\n", "Next") == ["One."]
+    assert section("# Next\n\nOne.\n", "Next") is None
+
+
+def test_next_steps_say_when_nothing_is_written_or_readable_and_are_cut_when_long() -> None:
+    assert next_steps("## Next\n\nFinish the review.\n\n- Then ask.\n", 400) == (
+        "Finish the review.\n- Then ask."
+    )
+    assert next_steps("# Work\n\n## Waiting\n\nnothing\n", 400) == "nothing written yet"
+    assert next_steps("## Next\n\n## Other\n", 400) == "nothing written yet"
+    assert next_steps(None, 400) == "the notes could not be read"
+    long = next_steps("## Next\n" + "word " * 200, 400)
     assert (len(long), long[-1]) == (400, "…")
 
 
+def test_a_file_that_cannot_be_read_is_told_apart_from_an_empty_one(tmp_path: Path) -> None:
+    (tmp_path / "notes.md").write_text("")
+    (tmp_path / "broken.md").write_bytes(b"\xff\n")
+    assert read(tmp_path / "notes.md") == ""
+    assert read(tmp_path / "missing.md") is None
+    assert read(tmp_path / "broken.md") is None
+
+
 def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> None:
-    text = compose(
-        ["First lead, start and pause"],
-        ["1. Watchdog reader", "7. Alerts (Sample)"],
-        {"sample": "Finish the review.", "other": ""},
-        ["New in incidents: a.md"],
+    drafted = draft(
+        DigestSettings("digest", time(8, 0), (), Path(BOARD)),
+        Progress("2027-01-14", {BOARD: ["Old item"], "/s/incidents": []}),
+        Sources(
+            {"/s/incidents": ["a.md"]},
+            Backlog(("First lead, start and pause", "Old item"), ("1. Watchdog", "7. Alerts (S)")),
+            {"sample": "## Next\n\nFinish the review.\n", "other": "", "gone": None},
+        ),
         NOW,
     )
-    assert text.splitlines() == [
+    assert drafted.pending is not None
+    assert drafted.pending.text.splitlines() == [
         "Slime Mold, Friday 2027-01-15",
         "",
         "Finished since the last digest:",
         "- First lead, start and pause",
         "",
         "The plan, in order:",
-        "1. Watchdog reader",
-        "7. Alerts (Sample)",
+        "1. Watchdog",
+        "7. Alerts (S)",
         "",
         "Next:",
         "sample: Finish the review.",
         "other: nothing written yet",
+        "gone: the notes could not be read",
         "",
         "New in incidents: a.md",
     ]
+    assert drafted.pending.seen == {
+        BOARD: ["First lead, start and pause", "Old item"],
+        "/s/incidents": ["a.md"],
+    }
+    assert (drafted.sent, drafted.seen) == ("2027-01-14", {BOARD: ["Old item"], "/s/incidents": []})
 
 
-def test_a_quiet_day_still_says_so_and_a_long_digest_is_cut() -> None:
-    assert compose([], [], {}, [], NOW).splitlines()[2:] == [
+def test_a_quiet_day_still_says_so_and_a_digest_without_a_backlog_has_no_plan() -> None:
+    quiet = draft(PLAIN, Progress(None, {BOARD: []}), sources([]), NOW).pending
+    assert quiet is not None and quiet.text.splitlines()[2:] == [
         "Nothing was finished since the last digest.",
         "",
         "Nothing is open in the plan.",
     ]
-    assert compose(None, [], {}, [], NOW) == "Slime Mold, Friday 2027-01-15"
-    assert len(compose(None, [], {}, ["x" * 5000], NOW)) == 3500
+    bare = draft(SETTINGS, Progress(None, {}), Sources({}, None, {}), NOW).pending
+    assert bare is not None and bare.text == "Slime Mold, Friday 2027-01-15"
+    assert len(compose([["x" * 5000]], NOW)) == 3500
 
 
-def test_a_missing_file_reads_as_empty(tmp_path: Path) -> None:
-    (tmp_path / "notes.md").write_text("## Next\n\nOne thing.\n")
-    assert next_steps(text_of(tmp_path / "notes.md")) == "One thing."
-    assert text_of(tmp_path / "missing.md") == ""
+def test_two_finished_items_that_start_alike_are_both_reported() -> None:
+    first, second = "Gateway: immediate alerts (Sample)", "Gateway: daily summary (Sample)"
+    drafted = draft(PLAIN, Progress(None, {BOARD: [first]}), sources([second, first]), NOW)
+    assert drafted.pending is not None
+    assert f"- {second}" in drafted.pending.text.splitlines()
+    assert drafted.pending.seen == {BOARD: [second, first]}
 
 
-def test_only_finished_items_not_reported_before_are_fresh() -> None:
-    assert fresh({"/s/backlog.md": ["a"]}, "/s/backlog.md", ["a", "b"]) == ["b"]
-    assert fresh({}, "/s/backlog.md", ["a", "b"]) == []
+def test_a_new_source_is_taken_as_known_from_its_first_reading_on() -> None:
+    early = datetime(2027, 1, 15, 7, 0)
+    upgraded = Progress("2027-01-14", {"/s/incidents": ["a.md"], "/s/dropped": ["x.md"]})
+    based = draft(
+        PLAIN, upgraded, Sources({"/s/incidents": ["a.md"]}, Backlog(("First",), ()), {}), early
+    )
+    assert based == Progress("2027-01-14", {"/s/incidents": ["a.md"], BOARD: ["First"]})
+    later = draft(PLAIN, based, sources(["Second", "First"]), NOW).pending
+    assert later is not None and "- Second" in later.text.splitlines()
+    assert draft(PLAIN, None, sources(["First"]), early) == Progress(None, {BOARD: ["First"]})
+
+
+def test_a_backlog_that_cannot_be_read_is_said_so_and_keeps_what_was_known() -> None:
+    known = Progress(None, {BOARD: ["First"]})
+    drafted = draft(PLAIN, known, Sources({}, None, {}), NOW)
+    assert drafted.pending is not None
+    assert drafted.pending.text.splitlines()[2:] == [
+        "The backlog could not be read, so what was finished and the plan are missing."
+    ]
+    assert (drafted.seen, drafted.pending.seen) == ({BOARD: ["First"]}, {BOARD: ["First"]})
+    assert draft(PLAIN, None, Sources({}, None, {}), NOW).seen == {}
+
+
+def test_finished_items_that_do_not_fit_wait_for_the_next_digest() -> None:
+    done = [f"Finished item {n:02} " + "with a long description " * 4 for n in range(1, 12)]
+    done.insert(0, "y" * 500)
+    drafted = draft(PLAIN, Progress(None, {BOARD: []}), sources(done), NOW)
+    assert drafted.pending is not None
+    lines = drafted.pending.text.splitlines()
+    shown = [line[2:] for line in lines if line.startswith("- ")]
+    assert shown == ["y" * 199 + "…", *done[1 : len(shown)]] and 1 < len(shown) < len(done)
+    assert lines[3 + len(shown)] == f"{len(done) - len(shown)} more follow in the next digest."
+    assert drafted.pending.seen == {BOARD: sorted(done[: len(shown)])}
+    day_after = datetime(2027, 1, 16, 8, 5)
+    tomorrow = draft(PLAIN, Progress("2027-01-15", drafted.pending.seen), sources(done), day_after)
+    assert tomorrow.pending is not None
+    following = tomorrow.pending.text.splitlines()
+    assert following[3] == f"- {done[len(shown)]}"
+
+
+def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
+    drafted = draft(
+        DigestSettings("digest", time(8, 0), (), Path(BOARD)),
+        Progress(None, {BOARD: [], **{f"/s/d{n}": [] for n in range(9)}}),
+        Sources(
+            {f"/s/d{n}": ["n" * 60 + f"{m}.md" for m in range(9)] for n in range(9)},
+            Backlog(
+                tuple(f"Done {n} " + "d" * 300 for n in range(40)),
+                tuple(f"{n}. " + "o" * 300 for n in range(40)),
+            ),
+            {f"agent{n}": "## Next\n" + "w" * 900 for n in range(20)},
+        ),
+        NOW,
+    )
+    assert drafted.pending is not None
+    text = drafted.pending.text
+    lines = text.splitlines()
+    assert len(text) < 3500
+    assert [
+        line for line in lines if line.endswith((":", "digest.")) or line.startswith("and ")
+    ] == [
+        "Finished since the last digest:",
+        "37 more follow in the next digest.",
+        "The plan, in order:",
+        "and 36 more open items",
+        "Next:",
+        "and 8 more",
+        "and new files in 8 more directories",
+    ]
+    assert len([line for line in lines if line.startswith("agent")]) == 12
+    assert all(len(line) <= 202 for line in lines)
 
 
 def test_only_names_not_reported_before_are_new_and_long_lists_are_counted() -> None:
@@ -130,11 +251,6 @@ def test_only_names_not_reported_before_are_new_and_long_lists_are_counted() -> 
         "New in incidents: b.md",
         "New in proposals: p0.md, p1.md, p2.md, p3.md, p4.md and 2 more",
     ]
-
-
-def test_a_name_reported_once_stays_known_after_it_disappears() -> None:
-    seen = {"/s/incidents": ["a.md", "b.md"], "/s/dropped": ["x.md"]}
-    assert known(seen, {"/s/incidents": ["c.md"]}) == {"/s/incidents": ["a.md", "b.md", "c.md"]}
 
 
 def test_listing_names_the_files_of_each_directory_and_none_for_a_missing_one(

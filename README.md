@@ -212,16 +212,20 @@ sample = "~/fleet/state/stewards/sample/state/current.md"
 
 At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to four parts:
 
-- **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line, shortened to the text before its first colon.
+- **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** The items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
-- **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, cut at 400 characters. An agent whose file has no such section is listed as having written nothing yet.
+- **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
 - **New files.** The files that appeared in each `watch` directory, naming five and counting the rest.
 
-The whole message is cut at 3,500 characters.
+A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
 
-A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run after `digest.toml` appears takes the files that are there as known, and so does a directory newly added to `watch`. Finished backlog entries are remembered the same way, by their shortened text.
+Each part has its own share of the message, so a long one cannot push out another. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents and directories that do not fit are counted. The whole message stays under 3,500 characters.
 
-Before a digest is sent, its key, room, text and the names it accounts for are saved. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When stagedoor reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run that reads a directory or a backlog, whether or not a digest is due, takes what is there as known. Finished backlog entries are remembered like file names.
+
+Before a digest is sent, its key, room, text and the names it accounts for are saved. A saved digest is sent as it is, without reading the backlog, notes or directories again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When stagedoor reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+
+An older build refuses `backlog` and `next` in `digest.toml`: it sends no digest and reports a `digest` error event at each run. Before going back to such a build, take those keys out of `digest.toml` and leave `digest.json` in place, which the older build reads.
 
 ## Development
 
