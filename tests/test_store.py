@@ -15,7 +15,6 @@ from slimemold.store import (
     Record,
     Run,
     append,
-    between,
     connect,
     contended,
     prune,
@@ -317,10 +316,3 @@ def test_a_row_written_after_pruning_does_not_reuse_a_deleted_seq(case: Case) ->
     with closing(connect(case.path)) as connection:
         append(connection, Entry(200, "next", None, "run-start", manual))
     assert [(r.seq, r.entry.run_id) for r in read(case.path).records][-1] == (5, "next")
-
-
-def test_between_reads_rows_inside_both_ends_of_a_period(case: Case) -> None:
-    with closing(connect(case.path)) as connection:
-        for at in (9, 10, 15, 20, 21):
-            append(connection, Entry(at, f"run_{at}", None, "event", {"event": "tick", "at": at}))
-    assert [r.entry.at for r in between(case.path, 10, 20).records] == [10, 15, 20]

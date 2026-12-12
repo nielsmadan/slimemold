@@ -620,7 +620,13 @@ class Digesting(Alerting):
         self.watched.mkdir(parents=True, exist_ok=True)
         (self.config / "digest.toml").write_text(
             'room = "sample-room"\nat = "08:00"\nwatch = ["~/state/incidents"]\n'
+            'backlog = "~/state/backlog.md"\n[next]\nsample = "~/state/sample.md"\n'
         )
+        self.backlog = self.watched.parent / "backlog.md"
+        self.backlog.write_text(
+            "## Open\n\n2. **Second item** (Sample).\n\n## Done\n\n- First item: live.\n"
+        )
+        (self.watched.parent / "sample.md").write_text("## Next\n\nTake the second item.\n")
         self.progress = self.position.with_name("digest.json")
 
     def keys(self) -> list[str]:
@@ -654,21 +660,38 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
     assert digesting.messages() == []
     assert json.loads(digesting.progress.read_text()) == {
         "sent": None,
-        "seen": {str(digesting.watched): ["old.md"]},
+        "seen": {str(digesting.watched): ["old.md"], str(digesting.backlog): ["First item: live"]},
         "pending": None,
     }
     (digesting.watched / "new.md").write_text("")
+    digesting.backlog.write_text(
+        "## Open\n\n3. **Third item.**\n\n## Done\n\n- Second item (Sample): live.\n- First item: live.\n"
+    )
     today = digesting.at(monkeypatch, 9)
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
     sent = digesting.messages()
     assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
-    assert sent[1] == f"Slime Mold, the 24 hours to {today} 09:05"
-    assert sent[2].startswith("Clock runs: ")
-    assert sent[-2] == "New in incidents: new.md"
+    assert sent[1].startswith("Slime Mold, ") and sent[1].endswith(today)
+    assert sent[2:-1] == [
+        "",
+        "Finished since the last digest:",
+        "- Second item (Sample)",
+        "",
+        "The plan, in order:",
+        "3. Third item",
+        "",
+        "Next:",
+        "sample: Take the second item.",
+        "",
+        "New in incidents: new.md",
+    ]
     assert len(digesting.keys()) == 1
     assert json.loads(digesting.progress.read_text()) == {
         "sent": today,
-        "seen": {str(digesting.watched): ["new.md", "old.md"]},
+        "seen": {
+            str(digesting.watched): ["new.md", "old.md"],
+            str(digesting.backlog): ["First item: live", "Second item (Sample)"],
+        },
         "pending": None,
     }
     tomorrow = digesting.at(monkeypatch, 9, day=1)
@@ -702,6 +725,67 @@ def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_
     digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
     assert digesting.messages()[-2] == "New in incidents: after-attempt.md"
+
+
+def test_a_saved_digest_is_sent_again_even_when_the_backlog_can_no_longer_be_read(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    today = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    pending = json.loads(digesting.progress.read_text())["pending"]
+    digesting.backlog.write_bytes(b"\xff\n")
+    digesting.sender(digesting.record)
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert capsys.readouterr().err == ""
+    assert digesting.keys() == [f"slimemold-digest-{today}"]
+    assert "\n".join(digesting.messages()[1:-1]) == pending["text"]
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": today,
+        "seen": pending["seen"],
+        "pending": None,
+    }
+
+
+def test_a_backlog_added_to_a_running_digest_is_known_from_the_first_run_on(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yesterday = digesting.at(monkeypatch, 9, day=-1)
+    digesting.progress.parent.mkdir(parents=True, exist_ok=True)
+    digesting.progress.write_text(
+        json.dumps({"sent": yesterday, "seen": {str(digesting.watched): []}, "pending": None})
+    )
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    assert json.loads(digesting.progress.read_text())["seen"] == {
+        str(digesting.watched): [],
+        str(digesting.backlog): ["First item: live"],
+    }
+    with digesting.backlog.open("a") as board:
+        board.write("- Second item (Sample): live.\n")
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    assert "- Second item (Sample)" in digesting.messages()
+
+
+def test_a_missing_backlog_is_reported_and_nothing_old_is_news_when_it_returns(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    original = digesting.backlog.read_text()
+    digesting.backlog.unlink()
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    absent = digesting.messages()
+    assert "The backlog could not be read, so what was finished and the plan are missing." in absent
+    digesting.backlog.write_text(original)
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert "Nothing was finished since the last digest." in digesting.messages()[len(absent) :]
 
 
 def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day(
