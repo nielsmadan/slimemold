@@ -10,33 +10,20 @@ from slimemold.digest import (
     added,
     compose,
     due,
+    finished,
+    fresh,
     known,
     listing,
     load_progress,
     load_settings,
+    next_steps,
+    open_items,
     save_progress,
+    text_of,
 )
-from slimemold.store import Entry, Page, Problem, Record
 
 NOW = datetime(2027, 1, 15, 8, 5)
 SETTINGS = DigestSettings("digest", time(8, 0), ())
-
-
-def records(*entries: Entry) -> list[Record]:
-    return [Record(seq, entry) for seq, entry in enumerate(entries, start=1)]
-
-
-def start(run: str, job: str, *, service: bool = True, version: str = "1.2.3") -> Entry:
-    body = {"job": job, "version": version, "service": service, "pid": 1}
-    return Entry(100, run, None, "run-start", body)
-
-
-def finish(run: str, exit: int) -> Entry:
-    return Entry(101, run, None, "run-finish", {"exit": exit})
-
-
-def event(run: str, **body: object) -> Entry:
-    return Entry(100, run, None, "event", {**body, "at": 100})
 
 
 def test_a_digest_is_due_once_a_day_from_its_time_on() -> None:
@@ -47,59 +34,89 @@ def test_a_digest_is_due_once_a_day_from_its_time_on() -> None:
     assert due(SETTINGS, Progress("2027-01-14", {}), NOW)
 
 
-def test_the_digest_sums_up_runs_restarts_nudges_builds_and_holds() -> None:
-    page = Page(
-        records(
-            start("a", "clock-tick"),
-            event(
-                "a",
-                event="slot",
-                key="sample__20270115-0400",
-                action="restart",
-                status="awaiting_exit",
-            ),
-            finish("a", 1),
-            start("b", "clock-tick", version="1.2.3+0123456789ab"),
-            event("b", event="slot", key="sample__20270115-0400", action="restart", status="fired"),
-            event(
-                "b", event="slot", key="other__20270115-0420", action="restart", status="deferred"
-            ),
-            event("b", event="slot", key="new__20270115-0500", action="launch", status="fired"),
-            finish("b", 0),
-            start("c", "clock-nudge"),
-            event("c", event="nudge", status="sent", target="sample", message="cb_0123456789ab"),
-            event("c", event="nudge", status="sent", target="preview"),
-            finish("c", 0),
-            start("manual", "clock-nudge", service=False, version="9.9.9"),
-            event("manual", event="nudge", status="sent", target="byhand", message="cb_1"),
-            event("manual", event="slot", key="byhand__1", action="restart", status="fired"),
-            finish("manual", 1),
-            event("hold", event="tick", status="paused"),
-        ),
-        [Problem(20, "body is not JSON")],
-        20,
+BACKLOG = """# Backlog
+
+Take open items in order.
+
+## Open
+
+1. **Watchdog reader and health contract,** as planned. It waits for a review.
+7. **Alert at once when the clock is broken** (Sample with `other1`). Sends to a room.
+
+Items 1 and 7 can start now.
+
+## Done
+
+- First lead, start and pause (Sample with other): a cold message started it. 2027-01-14.
+- Keepalive on `main`, built but off.
+"""
+
+
+def test_the_backlog_gives_what_was_finished_and_what_is_open_in_order() -> None:
+    assert finished(BACKLOG) == [
+        "First lead, start and pause (Sample with other)",
+        "Keepalive on main, built but off",
+    ]
+    assert open_items(BACKLOG) == [
+        "1. Watchdog reader and health contract",
+        "7. Alert at once when the clock is broken (Sample with other1)",
+    ]
+    assert (finished("# Backlog\n"), open_items("")) == ([], [])
+
+
+def test_next_steps_are_the_next_section_of_an_agent_s_notes_cut_when_long() -> None:
+    notes = "# Work\n\n## Next\n\nFinish the review.\n\n- Then ask for a deploy.\n\n## Worktrees\n\n- one\n"
+    assert next_steps(notes) == "Finish the review.\n- Then ask for a deploy."
+    assert next_steps("# Work\n\n## Waiting\n\nnothing\n") == ""
+    long = next_steps("## Next\n" + "word " * 200)
+    assert (len(long), long[-1]) == (400, "…")
+
+
+def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> None:
+    text = compose(
+        ["First lead, start and pause"],
+        ["1. Watchdog reader", "7. Alerts (Sample)"],
+        {"sample": "Finish the review.", "other": ""},
+        ["New in incidents: a.md"],
+        NOW,
     )
-    assert compose(page, ["New in incidents: a.md"], NOW).splitlines() == [
-        "Slime Mold, the 24 hours to 2027-01-15 08:05",
-        "Clock runs: 1 clock-nudge, 2 clock-tick; failed: 1 clock-tick",
-        "Restarts: 1 deferred, 1 fired (not fired: other__20270115-0420)",
-        "Launches: 1 fired",
-        "Nudges sent: 1 sample",
-        "Builds that ran: 1.2.3, 1.2.3+0123456789ab",
-        "Pause holds: 1",
-        "Unreadable history rows: 1",
+    assert text.splitlines() == [
+        "Slime Mold, Friday 2027-01-15",
+        "",
+        "Finished since the last digest:",
+        "- First lead, start and pause",
+        "",
+        "The plan, in order:",
+        "1. Watchdog reader",
+        "7. Alerts (Sample)",
+        "",
+        "Next:",
+        "sample: Finish the review.",
+        "other: nothing written yet",
+        "",
         "New in incidents: a.md",
     ]
 
 
 def test_a_quiet_day_still_says_so_and_a_long_digest_is_cut() -> None:
-    assert compose(Page([], [], 0), [], NOW).splitlines()[1:] == [
-        "Clock runs: none; failed: none",
-        "Restarts: none",
-        "Nudges sent: none",
-        "Builds that ran: none",
+    assert compose([], [], {}, [], NOW).splitlines()[2:] == [
+        "Nothing was finished since the last digest.",
+        "",
+        "Nothing is open in the plan.",
     ]
-    assert len(compose(Page([], [], 0), ["x" * 5000], NOW)) == 3500
+    assert compose(None, [], {}, [], NOW) == "Slime Mold, Friday 2027-01-15"
+    assert len(compose(None, [], {}, ["x" * 5000], NOW)) == 3500
+
+
+def test_a_missing_file_reads_as_empty(tmp_path: Path) -> None:
+    (tmp_path / "notes.md").write_text("## Next\n\nOne thing.\n")
+    assert next_steps(text_of(tmp_path / "notes.md")) == "One thing."
+    assert text_of(tmp_path / "missing.md") == ""
+
+
+def test_only_finished_items_not_reported_before_are_fresh() -> None:
+    assert fresh({"/s/backlog.md": ["a"]}, "/s/backlog.md", ["a", "b"]) == ["b"]
+    assert fresh({}, "/s/backlog.md", ["a", "b"]) == []
 
 
 def test_only_names_not_reported_before_are_new_and_long_lists_are_counted() -> None:
@@ -139,6 +156,17 @@ def test_settings_are_read_with_home_relative_directories(tmp_path: Path) -> Non
     assert load_settings(path, tmp_path) == DigestSettings(
         "digest", time(8, 0), (tmp_path / "state/incidents", Path("/var/x"))
     )
+    path.write_text(
+        'room = "digest"\nat = "08:00"\nbacklog = "~/state/backlog.md"\n'
+        '[next]\nsample = "~/state/sample/current.md"\nother = "/var/other.md"\n'
+    )
+    assert load_settings(path, tmp_path) == DigestSettings(
+        "digest",
+        time(8, 0),
+        (),
+        tmp_path / "state/backlog.md",
+        (("sample", tmp_path / "state/sample/current.md"), ("other", Path("/var/other.md"))),
+    )
 
 
 @pytest.mark.parametrize(
@@ -150,6 +178,10 @@ def test_settings_are_read_with_home_relative_directories(tmp_path: Path) -> Non
         'room = "digest"\nat = 8\n',
         'room = "digest"\nat = "08:00"\nwatch = ["relative/dir"]\n',
         'room = "digest"\nat = "08:00"\ncommand = ["/bin/sh"]\n',
+        'room = "digest"\nat = "08:00"\nbacklog = "backlog.md"\n',
+        'room = "digest"\nat = "08:00"\nnext = ["~/a.md"]\n',
+        'room = "digest"\nat = "08:00"\n[next]\nsample = "a.md"\n',
+        'room = "digest"\nat = "08:00"\n[next]\n"--help" = "~/a.md"\n',
     ],
 )
 def test_malformed_settings_are_refused(text: str, tmp_path: Path) -> None:

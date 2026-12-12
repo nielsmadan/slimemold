@@ -201,14 +201,25 @@ The clock can send one summary a day through stagedoor. It is off until `digest.
 ```toml
 room = "digest"
 at = "08:00"
-watch = ["~/fleet/state/incidents", "~/fleet/state/proposals", "~/fleet/state/deploys"]
+backlog = "~/fleet/state/backlog.md"
+watch = ["~/fleet/state/incidents"]
+
+[next]
+sample = "~/fleet/state/stewards/sample/state/current.md"
 ```
 
-`room` is the stagedoor room, `at` the local time from which the day's digest may go out, and `watch` a list of directories, absolute or under `~/`. The command is fixed, as for alerts: `stagedoor send <room> --from slimemold --key slimemold-digest-<date>`, with the text on standard input.
+`room` is the stagedoor room and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The command is fixed, as for alerts: `stagedoor send <room> --from slimemold --key slimemold-digest-<date>`, with the text on standard input.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message covering the 24 hours before it, and says so in its first line: service runs and failed runs per job, the service's restarts by final outcome with the slots that did not fire, its launches, the nudges it sent per agent, the builds that ran, pause holds, unreadable history rows, and the files that appeared in each watched directory. A clock that was down at `at` sends at its first run afterwards. File lists name five files and count the rest, and the whole message is cut at 3,500 characters.
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to four parts:
 
-A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run after `digest.toml` appears takes the files that are there as known, and so does a directory newly added to `watch`.
+- **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line, shortened to the text before its first colon.
+- **The plan.** The items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
+- **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, cut at 400 characters. An agent whose file has no such section is listed as having written nothing yet.
+- **New files.** The files that appeared in each `watch` directory, naming five and counting the rest.
+
+The whole message is cut at 3,500 characters.
+
+A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run after `digest.toml` appears takes the files that are there as known, and so does a directory newly added to `watch`. Finished backlog entries are remembered the same way, by their shortened text.
 
 Before a digest is sent, its key, room, text and the names it accounts for are saved. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When stagedoor reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
 

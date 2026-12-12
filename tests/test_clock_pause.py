@@ -620,7 +620,13 @@ class Digesting(Alerting):
         self.watched.mkdir(parents=True, exist_ok=True)
         (self.config / "digest.toml").write_text(
             'room = "sample-room"\nat = "08:00"\nwatch = ["~/state/incidents"]\n'
+            'backlog = "~/state/backlog.md"\n[next]\nsample = "~/state/sample.md"\n'
         )
+        self.backlog = self.watched.parent / "backlog.md"
+        self.backlog.write_text(
+            "## Open\n\n2. **Second item** (Sample).\n\n## Done\n\n- First item: live.\n"
+        )
+        (self.watched.parent / "sample.md").write_text("## Next\n\nTake the second item.\n")
         self.progress = self.position.with_name("digest.json")
 
     def keys(self) -> list[str]:
@@ -654,21 +660,38 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
     assert digesting.messages() == []
     assert json.loads(digesting.progress.read_text()) == {
         "sent": None,
-        "seen": {str(digesting.watched): ["old.md"]},
+        "seen": {str(digesting.watched): ["old.md"], str(digesting.backlog): ["First item"]},
         "pending": None,
     }
     (digesting.watched / "new.md").write_text("")
+    digesting.backlog.write_text(
+        "## Open\n\n3. **Third item.**\n\n## Done\n\n- Second item (Sample): live.\n- First item: live.\n"
+    )
     today = digesting.at(monkeypatch, 9)
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
     sent = digesting.messages()
     assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
-    assert sent[1] == f"Slime Mold, the 24 hours to {today} 09:05"
-    assert sent[2].startswith("Clock runs: ")
-    assert sent[-2] == "New in incidents: new.md"
+    assert sent[1].startswith("Slime Mold, ") and sent[1].endswith(today)
+    assert sent[2:-1] == [
+        "",
+        "Finished since the last digest:",
+        "- Second item (Sample)",
+        "",
+        "The plan, in order:",
+        "3. Third item",
+        "",
+        "Next:",
+        "sample: Take the second item.",
+        "",
+        "New in incidents: new.md",
+    ]
     assert len(digesting.keys()) == 1
     assert json.loads(digesting.progress.read_text()) == {
         "sent": today,
-        "seen": {str(digesting.watched): ["new.md", "old.md"]},
+        "seen": {
+            str(digesting.watched): ["new.md", "old.md"],
+            str(digesting.backlog): ["First item", "Second item (Sample)"],
+        },
         "pending": None,
     }
     tomorrow = digesting.at(monkeypatch, 9, day=1)

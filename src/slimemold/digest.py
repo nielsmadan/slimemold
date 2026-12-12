@@ -1,17 +1,17 @@
 import json
+import re
 import tomllib
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, time
 from pathlib import Path
 
 from slimemold.layout import valid_name
-from slimemold.store import Page
 
 LIMIT = 3500
 NAMES = 5
-DAY = 24 * 60 * 60
+NEXT = 400
+OPEN_ITEM = re.compile(r"(\d+)\. \*\*(.+?)\*\*(?: (\([^)]*\)))?")
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,8 @@ class DigestSettings:
     room: str
     at: time
     watch: tuple[Path, ...]
+    backlog: Path | None = None
+    next: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,10 @@ class Progress:
     pending: Pending | None = None
 
 
+def located(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(("/", "~/"))
+
+
 def load_settings(path: Path, home: Path) -> DigestSettings | None:
     try:
         text = path.read_text(encoding="utf-8")
@@ -43,21 +49,36 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
         return None
     data = tomllib.loads(text)
     room, at, watch = data.get("room"), data.get("at"), data.get("watch", [])
+    backlog, following = data.get("backlog"), data.get("next", {})
     try:
         when = datetime.strptime(at, "%H:%M").time() if isinstance(at, str) else None
     except ValueError:
         when = None
     if (
-        data.keys() - {"room", "at", "watch"}
+        data.keys() - {"room", "at", "watch", "backlog", "next"}
         or not isinstance(room, str)
         or not valid_name(room)
         or when is None
         or not isinstance(watch, list)
-        or not all(isinstance(d, str) and (d.startswith(("/", "~/"))) for d in watch)
+        or not all(located(d) for d in watch)
+        or not (backlog is None or located(backlog))
+        or not isinstance(following, dict)
+        or not all(valid_name(name) and located(file) for name, file in following.items())
     ):
-        raise ValueError(f"{path}: expected room, at as HH:MM and watch, a list of directories")
+        raise ValueError(
+            f"{path}: expected room, at as HH:MM, watch as a list of directories, "
+            "backlog as a file and next as a table of files"
+        )
+
+    def place(value: str) -> Path:
+        return home / value[2:] if value.startswith("~/") else Path(value)
+
     return DigestSettings(
-        room, when, tuple(home / d[2:] if d.startswith("~/") else Path(d) for d in watch)
+        room,
+        when,
+        tuple(place(d) for d in watch),
+        None if backlog is None else place(backlog),
+        tuple((name, place(file)) for name, file in following.items()),
     )
 
 
@@ -127,70 +148,83 @@ def due(settings: DigestSettings, progress: Progress, now: datetime) -> bool:
     return now.time() >= settings.at and progress.sent != f"{now:%Y-%m-%d}"
 
 
+def fresh(seen: Mapping[str, Sequence[str]], source: str, names: Sequence[str]) -> list[str]:
+    reported = set(seen.get(source, names))
+    return [name for name in names if name not in reported]
+
+
 def added(seen: Mapping[str, Sequence[str]], found: Mapping[str, Sequence[str]]) -> list[str]:
     lines = []
     for directory, names in found.items():
-        new = [name for name in names if name not in set(seen.get(directory, names))]
+        new = fresh(seen, directory, names)
         if new:
             more = f" and {len(new) - NAMES} more" if len(new) > NAMES else ""
             lines.append(f"New in {Path(directory).name}: {', '.join(new[:NAMES])}{more}")
     return lines
 
 
-def counted(counts: Mapping[str, int]) -> str:
-    return ", ".join(f"{count} {name}" for name, count in sorted(counts.items())) or "none"
+def text_of(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
 
 
-def history_lines(page: Page) -> list[str]:
-    starts = {
-        r.entry.run_id: r.entry.body
-        for r in page.records
-        if r.entry.kind == "run-start" and r.entry.body.get("service") is True
-    }
-    events = [r.entry.body for r in page.records if r.entry.run_id in starts]
-    failed = Counter(
-        str(starts[r.entry.run_id]["job"])
-        for r in page.records
-        if r.entry.kind == "run-finish" and r.entry.run_id in starts and r.entry.body["exit"] != 0
-    )
-    runs = Counter(str(body["job"]) for body in starts.values())
-    slots = {
-        action: {
-            str(b["key"]): str(b.get("status"))
-            for b in events
-            if b.get("event") == "slot" and "key" in b and b.get("action") == action
-        }
-        for action in ("restart", "launch")
-    }
-    nudged = Counter(
-        str(b.get("target")) for b in events if b.get("event") == "nudge" and "message" in b
-    )
-    holds = sum(
-        r.entry.body.get("status") == "paused" for r in page.records if r.entry.kind == "event"
-    )
-    versions = sorted({str(body["version"]) for body in starts.values()})
-    lines = [
-        f"Clock runs: {counted(runs)}; failed: {counted(failed)}",
-        *(
-            f"{label}: {counted(Counter(slots[action].values()))}{not_fired(slots[action])}"
-            for action, label in (("restart", "Restarts"), ("launch", "Launches"))
-            if slots[action] or action == "restart"
-        ),
-        f"Nudges sent: {counted(nudged)}",
-        f"Builds that ran: {', '.join(versions) or 'none'}",
+def section(text: str, heading: str) -> list[str]:
+    lines = text.splitlines()
+    if f"## {heading}" not in lines:
+        return []
+    body = lines[lines.index(f"## {heading}") + 1 :]
+    end = next((n for n, line in enumerate(body) if line.startswith(("# ", "## "))), len(body))
+    return [line.strip() for line in body[:end] if line.strip()]
+
+
+def finished(backlog: str) -> list[str]:
+    return [
+        line[2:].split(": ", 1)[0].rstrip(".").replace("`", "")
+        for line in section(backlog, "Done")
+        if line.startswith("- ")
     ]
-    if holds:
-        lines.append(f"Pause holds: {holds}")
-    if page.problems:
-        lines.append(f"Unreadable history rows: {len(page.problems)}")
-    return lines
 
 
-def not_fired(outcomes: Mapping[str, str]) -> str:
-    waiting = sorted(key for key, status in outcomes.items() if status != "fired")
-    return f" (not fired: {', '.join(waiting[:NAMES])})" if waiting else ""
+def open_items(backlog: str) -> list[str]:
+    found = [OPEN_ITEM.match(line) for line in section(backlog, "Open")]
+    return [
+        f"{m[1]}. {m[2].rstrip('.,:')}{' ' + m[3] if m[3] else ''}".replace("`", "")
+        for m in found
+        if m is not None
+    ]
 
 
-def compose(page: Page, new_files: Sequence[str], now: datetime) -> str:
-    title = f"Slime Mold, the 24 hours to {now:%Y-%m-%d %H:%M}"
-    return "\n".join([title, *history_lines(page), *new_files])[:LIMIT]
+def next_steps(notes: str) -> str:
+    text = "\n".join(section(notes, "Next"))
+    return text if len(text) <= NEXT else text[: NEXT - 1] + "…"
+
+
+def compose(
+    done: Sequence[str] | None,
+    remaining: Sequence[str],
+    following: Mapping[str, str],
+    new_files: Sequence[str],
+    now: datetime,
+) -> str:
+    parts = [[f"Slime Mold, {now:%A %Y-%m-%d}"]]
+    if done is not None:
+        parts.append(
+            ["Finished since the last digest:", *(f"- {title}" for title in done)]
+            if done
+            else ["Nothing was finished since the last digest."]
+        )
+        parts.append(
+            ["The plan, in order:", *remaining] if remaining else ["Nothing is open in the plan."]
+        )
+    if following:
+        parts.append(
+            [
+                "Next:",
+                *(f"{name}: {text or 'nothing written yet'}" for name, text in following.items()),
+            ]
+        )
+    if new_files:
+        parts.append(list(new_files))
+    return "\n\n".join("\n".join(part) for part in parts)[:LIMIT]

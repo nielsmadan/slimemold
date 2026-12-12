@@ -33,10 +33,15 @@ from slimemold.digest import (
     added,
     compose,
     due,
+    finished,
+    fresh,
     known,
     listing,
     load_progress,
+    next_steps,
+    open_items,
     save_progress,
+    text_of,
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.events import STDOUT, Sink, render, stamp
@@ -61,7 +66,6 @@ from slimemold.store import (
     Clock,
     Page,
     Run,
-    between,
     connect,
     contended,
     finished_after,
@@ -440,35 +444,43 @@ def run_clock(args: argparse.Namespace) -> int:
         prune_history(store, int(time.time()) - RETENTION)
         alert_failures(paths, store)
         if policy_error is None:
-            send_digest(paths, store, datetime.now())
+            send_digest(paths, datetime.now())
     return 1 if run.failure else run.exit
 
 
-def send_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
+def send_digest(paths: ClockPaths, now: datetime) -> None:
     try:
         with alerts_lock(paths.state_dir / "digest.lock"):
-            deliver_digest(paths, store, now)
+            deliver_digest(paths, now)
     except BlockingIOError:
         return
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
         to_stderr(json.dumps(error_event("digest", exc)))
 
 
-def deliver_digest(paths: ClockPaths, store: Path, now: datetime) -> None:
+def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
     if settings is None:
         state.unlink(missing_ok=True)
         return
-    found = listing(settings.watch)
+    files = listing(settings.watch)
+    backlog = None if settings.backlog is None else text_of(settings.backlog)
+    source = str(settings.backlog)
+    found = files if backlog is None else {**files, source: finished(backlog)}
     progress = load_progress(state)
     if progress is None:
         progress = Progress(None, found)
         save_progress(state, progress)
     pending = progress.pending
     if pending is None and due(settings, progress, now):
-        until = int(now.timestamp())
-        text = compose(between(store, until - DAY, until), added(progress.seen, found), now)
+        text = compose(
+            None if backlog is None else fresh(progress.seen, source, found[source]),
+            [] if backlog is None else open_items(backlog),
+            {name: next_steps(text_of(file)) for name, file in settings.next},
+            added(progress.seen, files),
+            now,
+        )
         pending = Pending(f"{now:%Y-%m-%d}", settings.room, text, known(progress.seen, found))
         save_progress(state, Progress(progress.sent, progress.seen, pending))
     if pending is None:
