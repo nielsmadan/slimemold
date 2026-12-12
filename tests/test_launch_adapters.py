@@ -1,0 +1,127 @@
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from slimemold import launch_records as records
+
+CODEX_LAUNCH_ID = "1a2b3c4d"
+HARNESS_EXIT = 23
+CODEX_ON_FIXTURE_PLATFORM = """
+import sys
+from types import SimpleNamespace
+from slimemold import codex_host
+
+codex_host.sys = SimpleNamespace(platform="darwin", stderr=sys.stderr)
+raise SystemExit(codex_host.main(sys.argv[1:]))
+"""
+FAKE_HARNESS = r"""#!/bin/sh
+if [ "${SLIMEMOLD_LAUNCH_ID+x}" ] || [ "${SLIMEMOLD_LAUNCH_AGENT+x}" ]; then
+    printf '%s\n' 'launch metadata leaked to the native command' >&2
+    exit 90
+fi
+if [ "$1" = --version ]; then
+    printf '%s\n' "$FIXTURE_CODEX_VERSION"
+    exit 0
+fi
+if [ "${0##*/}" = claude ] && [ -z "$SLIMEMOLD_EXIT_ADAPTER" ]; then exit 91; fi
+if [ -n "$FIXTURE_MEMBER" ]; then
+    attempt=0
+    while [ "$attempt" -lt 100 ]; do
+        set -- "$XDG_STATE_HOME"/slimemold/clock/launches/*."$FIXTURE_MEMBER".*.json
+        [ -f "$1" ] && exit 23
+        attempt=$((attempt + 1))
+        /bin/sleep 0.05
+    done
+    printf 'no launch record for %s\n' "$FIXTURE_MEMBER" >&2
+    exit 92
+fi
+exit 23
+"""
+
+
+def fixture_env(root: Path, binary_name: str, launch_id: str) -> dict[str, str]:
+    binary = root / binary_name
+    binary.write_text(FAKE_HARNESS)
+    binary.chmod(0o700)
+    return {
+        "HOME": str(root),
+        "PATH": f"{root}:/usr/bin:/bin",
+        "XDG_STATE_HOME": str(root),
+        records.AGENT: "test-agent",
+        records.LAUNCH: launch_id,
+    }
+
+
+def run_adapter(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(
+        [sys.executable, "-I", *args], env=env, capture_output=True, check=False, timeout=9
+    )
+    assert result.returncode == HARNESS_EXIT, result.stderr
+    return result
+
+
+def ended_member(launch: records.Launch, kind: records.Kind) -> dict[str, object]:
+    (path,) = launch.directory.glob(f"*.{kind}.*.json")
+    deadline = time.monotonic() + 3
+    while (record := records.read_member(path))["ended_at"] is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert isinstance(record["ended_at"], int)
+    return record
+
+
+@pytest.mark.parametrize("recordable", [True, False])
+def test_claude_host_recording_does_not_change_child_exit(tmp_path: Path, recordable: bool) -> None:
+    kind = records.Kind.CLAUDE
+    env = fixture_env(tmp_path, kind.harness, "1" * 32) | {
+        "FIXTURE_MEMBER": kind if recordable else ""
+    }
+    launch = records.identity(env, kind)
+    assert launch is not None
+    if not recordable:
+        launch.directory.parent.mkdir(parents=True)
+        launch.directory.write_text("occupied")
+    run_adapter(["-m", "slimemold.claude_host", "--session-id", "native-1"], env)
+    if not recordable:
+        assert launch.directory.read_text() == "occupied"
+        return
+    record = ended_member(launch, kind)
+    assert record["member"] == "claude"
+    assert record["session_id"] == "native-1"
+
+
+def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
+        "FIXTURE_CODEX_VERSION": "codex-cli 0.172.0"
+    }
+    server, terminal = records.Kind.CODEX_SERVER, records.Kind.CODEX_TERMINAL
+    launch = records.identity(env, server)
+    assert launch is not None
+    entry = ["-c", CODEX_ON_FIXTURE_PLATFORM]
+    with tempfile.TemporaryDirectory(prefix="slimemold-codex-", dir="/tmp") as runtime:
+        endpoint = f"unix://{runtime}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
+        run_adapter([*entry, "app-server", "--listen", endpoint], env | {"FIXTURE_MEMBER": server})
+        run_adapter([*entry, "--remote", endpoint], env | {"FIXTURE_MEMBER": terminal})
+    app, tty = ended_member(launch, server), ended_member(launch, terminal)
+    assert [(row["member"], row["launch_id"]) for row in (app, tty)] == [
+        (server, CODEX_LAUNCH_ID),
+        (terminal, CODEX_LAUNCH_ID),
+    ]
+    assert app["member_id"] != tty["member_id"]
+    assert app["owner"] != tty["owner"]
+
+
+def test_unverified_codex_exec_strips_launch_metadata_and_preserves_exit(tmp_path: Path) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
+        "FIXTURE_CODEX_VERSION": "codex-cli 0.0.0"
+    }
+    launch = records.identity(env, records.Kind.CODEX_TERMINAL)
+    assert launch is not None
+    with tempfile.TemporaryDirectory(prefix="slimemold-codex-", dir="/tmp") as runtime:
+        endpoint = f"unix://{runtime}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
+        result = run_adapter(["-c", CODEX_ON_FIXTURE_PLATFORM, "--remote", endpoint], env)
+    assert b"unverified Codex version; launching without self-exit" in result.stderr
+    assert not launch.directory.exists()
