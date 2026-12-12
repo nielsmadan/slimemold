@@ -8,11 +8,11 @@ The watchdog runs each command as an argv list from its own config, with a timeo
 
 | Command | Exit codes | Standard output | No result means |
 |---|---|---|---|
-| `slimemold --version` | 0 | One line: `slimemold X.Y.Z` | The watchdog cannot judge, and alerts |
+| `slimemold --version` | 0 | One line: `slimemold X.Y.Z` or `slimemold X.Y.Z+COMMIT` | The watchdog cannot judge, and alerts |
 | `slimemold health --json` | 0 every job healthy, 1 at least one job unhealthy | One health document | The watchdog cannot judge, and alerts |
 | `slimemold selfcheck --json` | 0 every check passed, 1 at least one check failed | One self-check document | The self-check failed |
 
-`X.Y.Z` is exactly three non-negative decimal integers separated by dots, with no leading zeros, prefix or suffix: `0.2.0` and `1.10.3`, never `v0.2.0`, `0.2.0rc1` or `01.2.0`. Every `version` field below holds the same string `--version` prints.
+`X.Y.Z` is exactly three non-negative decimal integers separated by dots, with no leading zeros, prefix or suffix: `0.2.0` and `1.10.3`, never `v0.2.0`, `0.2.0rc1` or `01.2.0`. A release prints `X.Y.Z` alone. A build made from a commit on main prints `X.Y.Z+COMMIT`, where `COMMIT` is the first 12 characters of that commit's ID in lowercase hexadecimal: `0.2.0+af23184a7120`. The whole string is the version, so two builds of one release from different commits are different versions. Every `version` field below holds the same string `--version` prints.
 
 Exit code 1 is still a result: the document on standard output says what is wrong. For health the exit code is only a summary, and the watchdog judges the document. Standard error is for people and is only logged.
 
@@ -53,6 +53,7 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | Field | Type | Meaning |
 |---|---|---|
 | `version` | string | The Slime Mold version that produced the document, as `--version` prints it |
+| `commit` | string or null, optional | The full ID of the commit the build was made from; null when the build does not know it |
 | `generated_at` | integer | When the document was produced |
 | `jobs` | array | One entry per scheduled job; never empty |
 | `jobs[].name` | string | The job's name, unique in the document |
@@ -87,6 +88,7 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | Field | Type | Meaning |
 |---|---|---|
 | `version` | string | The Slime Mold version that ran the checks |
+| `commit` | string or null, optional | The full ID of the commit the build was made from; null when the build does not know it |
 | `generated_at` | integer | When the checks ran |
 | `checks` | array | Each named check, in order |
 | `checks[].name` | string | One of the names below; a later version may add more |
@@ -107,6 +109,7 @@ The checks in version 1:
 - **The deploy.** A deploy starts when the watchdog first reads a version from `--version` that differs from the last one it saw. Its window starts then, which can be up to one poll interval after the install; a failure between the install and that first poll is not counted.
 - **Self-check.** It runs at the first poll that sees the version, within `selfcheck_deadline_secs`. A self-check passes only when the document's `schema_version` is known, its `version` equals the one `--version` printed, every check passes and the command exited 0. A self-check that cannot start, times out, exits with a code other than 0 or 1, prints no valid document, reports no checks or reports a failed check is a failure. A schema version the watchdog does not know, or a `version` that differs from `--version`, means it cannot judge; it runs the self-check again at the next poll.
 - **Health.** In the health window after a deploy, the watchdog counts two kinds of failure from the health documents it collects: a run that started after the deploy and ended non-zero, from `launchd_last_exit` or `failed_runs`, and a missed slot due after the deploy. A run counts once by its job and `started_at`, however many documents or sources report it, and each slot counts once. A health document from another version than the one being judged, one with no jobs, or one it cannot read means it cannot judge. A job reported unhealthy for any other reason raises an alert, not a rollback.
+- **Builds from a commit.** A build from a commit is judged like a release, but the watchdog never rolls one back and never rolls back to one: when the failed version or the last good one is `X.Y.Z+COMMIT`, it alerts that the rollback is withheld, names the last good version and changes nothing. A printed version does not say which install directory it came from, so switching between such builds is done by hand. Builds of one release have no order among themselves; for a pin, a build counts as its release.
 - **Pauses.** While the pause marker exists the watchdog runs neither command. Runs that started and slots that fell due while it existed do not count, and the window is extended by the time it existed.
 
 ## Pause marker

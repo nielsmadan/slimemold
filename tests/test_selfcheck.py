@@ -7,8 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import __version__
-from slimemold.cli import main
+from slimemold.cli import BUILD, main
 from slimemold.service_policy import ClockPolicy
 from slimemold.store import NAME, connect
 
@@ -49,7 +48,7 @@ class Machine:
             ]
         )
         report = json.loads(capsys.readouterr().out)
-        assert (report["schema_version"], report["version"]) == (1, __version__)
+        assert (report["schema_version"], report["version"]) == (1, BUILD.version)
         assert isinstance(report["generated_at"], int)
         assert [c["name"] for c in report["checks"]] == NAMES
         return code, {c["name"]: (c["pass"], c["message"]) for c in report["checks"]}
@@ -66,7 +65,7 @@ def test_a_working_install_passes_every_check_and_creates_nothing(
     assert machine.check(capsys) == (
         0,
         {
-            "binary_starts": (True, f"slimemold {__version__}"),
+            "binary_starts": (True, f"slimemold {BUILD.version}"),
             "config_parses": (True, "config and service policy loaded"),
             "store_opens": (True, "no run history yet; it can be created"),
             "jobs_loaded": (True, "launchd has loaded 1 of 1 jobs"),

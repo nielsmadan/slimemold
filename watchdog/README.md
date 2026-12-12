@@ -10,7 +10,9 @@ Every `poll_interval_secs` the watchdog runs Slime Mold's `--version`. A version
 2. **Health window.** For `window_secs` after the deploy it runs `health --json` at every poll. Reaching `failed_runs_for_rollback` failed job runs, or `missed_slots_for_rollback` missed scheduler slots, in the window is a failure. Both default to 1 and can be at most 100. A run counts once by its job and start time, however many polls report it and whether launchd or Slime Mold reported it, so a failure followed by a successful run still counts.
 3. **Verdict.** A failure rolls back once, to the last version that passed, by running the `rollback` command with that version. A window that ends without failure promotes the version to last good.
 
-After a rollback the watchdog is **pinned** to the good version: it never rolls back again, and a later failure of the good version, or of any version up to the rejected one, only alerts. A release newer than the rejected version clears the pin, and so does `clear-pin`. A rollback command that fails is recorded and alerted, and is not retried, even after `clear-pin`. A watchdog stopped while a rollback ran records that rollback as failed at its next poll.
+A build from a commit of main prints its version as `X.Y.Z+COMMIT` (`0.2.0+af23184a7120`) and is a deploy of its own, checked and judged like a release. The watchdog never rolls such a build back and never rolls back to one: when the failed version or the last good one is a build from a commit, it raises `rollback_withheld`, names the last good version and leaves the install alone. Rolling back between those builds is done by hand.
+
+After a rollback the watchdog is **pinned** to the good version: it never rolls back again, and a later failure of the good version, or of any version up to the rejected one, only alerts. A release newer than the rejected version clears the pin, and so does `clear-pin`; a build from a commit counts as its release. A rollback command that fails is recorded and alerted, and is not retried, even after `clear-pin`. A watchdog stopped while a rollback ran records that rollback as failed at its next poll.
 
 A document whose `schema_version` the watchdog does not know, health from another version, health that lists no jobs, or a job reported unhealthy without a failed run or missed slot in the same document means it cannot judge: it alerts and does nothing else.
 
@@ -31,7 +33,7 @@ Alerts go to the log and, when `commands.alert` is set, to that command as one J
 | `rollback` | A rollback is about to run; `version` is the rejected version, `target` the good one |
 | `rolled_back` | The rollback command succeeded |
 | `rollback_failed` | The rollback command failed or timed out, or the watchdog stopped while it ran |
-| `rollback_withheld` | A rollback is due but the kill switch is on; it runs at the first poll after `resume` |
+| `rollback_withheld` | A rollback is due but is not run: the kill switch is on, and it runs at the first poll after `resume`; or a build from a commit is involved, and it is left to a person |
 | `pinned_failure` | A version is failing while pinned; there is no second rollback |
 | `cant_judge` | The watchdog cannot judge the deploy, cannot read the installed version, or cannot work at all (`version` is `null` in the last two) |
 
@@ -118,6 +120,8 @@ Everything here runs as the admin account; nothing is under `/opt/homebrew`, `/o
    The log is `/var/log/watchdog/watchdog.log`; a line in `/etc/newsyslog.d/watchdog.conf` such as `/var/log/watchdog/watchdog.log _watchdog:wheel 644 3 1024 * N` rotates it.
 
 **Upgrade:** build the new commit, install the binary as in step 3, then `sudo launchctl kickstart -k system/com.nielsmadan.watchdog`. The state carries over; a watchdog that does not know the state file's `schema_version` stops judging and alerts instead of guessing.
+
+**Upgrading to this version.** Upgrade the watchdog before deploying a Slime Mold build that prints `X.Y.Z+COMMIT`: the previous watchdog cannot read that version line and alerts `cant_judge` until it is upgraded. The state file keeps its schema, and no pin ever names a build from a commit, because none is rolled back. A previous watchdog put back in place reads the state but not the version line, so it alerts `cant_judge` for as long as a build from a commit is installed.
 
 **Clear the pin** when the rejected version should be judged again without a newer release: `sudo -u _watchdog /usr/local/libexec/watchdog/watchdog clear-pin`.
 

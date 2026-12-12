@@ -12,3 +12,8 @@ def commit_of(archived: str) -> str | None:
 class Build:
     version: str
     commit: str | None
+
+
+def build_of(release: str, archived: str) -> Build:
+    commit = commit_of(archived)
+    return Build(f"{release}+{commit[:12]}" if commit else release, commit)

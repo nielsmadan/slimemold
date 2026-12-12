@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
-from slimemold._build import ARCHIVED, Build, commit_of
+from slimemold._build import ARCHIVED, build_of
 from slimemold.alerts import (
     BATCH,
     Alert,
@@ -76,13 +76,13 @@ from slimemold.tick import Dispatch, TickExpired, tick
 PROBLEM_LIMIT = 20
 RETENTION = 30 * DAY
 PRUNE_RUNS = 200
-BUILD = Build(__version__, commit_of(ARCHIVED))
+BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
     rollback = commands.add_parser(
@@ -273,7 +273,7 @@ def run_selfcheck(args: argparse.Namespace) -> int:
     config = args.config or config_home / "slimemold/config.toml"
     store = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
     checks = [
-        attempt("binary_starts", lambda: f"slimemold {__version__}"),
+        attempt("binary_starts", lambda: f"slimemold {BUILD.version}"),
         attempt("config_parses", partial(config_parses, config, home)),
         attempt("store_opens", partial(store_opens, store)),
         attempt("jobs_loaded", partial(jobs_loaded, args.launchd_label, os.getuid())),
@@ -314,7 +314,7 @@ def failing(run: Run) -> Iterator[None]:
 
 
 def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
-    start = {"job": job, "version": __version__, "service": service, "pid": os.getpid()}
+    start = {"job": job, "version": BUILD.version, "service": service, "pid": os.getpid()}
     return recording(path, start, new_run_id(), Clock(), report_store)
 
 

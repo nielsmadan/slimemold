@@ -125,7 +125,7 @@ pub fn clip(text: &str, limit: usize) -> String {
 pub fn parse_version_line(text: &str) -> Option<String> {
     let mut words = text.lines().next()?.split_whitespace();
     match (words.next(), words.next(), words.next()) {
-        (Some("slimemold"), Some(version), None) if Version::parse(version).is_some() => {
+        (Some("slimemold"), Some(version), None) if Build::parse(version).is_some() => {
             Some(version.to_string())
         }
         _ => None,
@@ -149,6 +149,35 @@ impl Version {
             }
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Build {
+    pub release: Version,
+    pub commit: Option<String>,
+}
+
+impl Build {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (release, commit) = match text.split_once('+') {
+            Some((release, commit)) => (release, Some(commit)),
+            None => (text, None),
+        };
+        let short_hex = |commit: &str| {
+            commit.len() == 12
+                && commit
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        if commit.is_some_and(|commit| !short_hex(commit)) {
+            return None;
+        }
+        Some(Self {
+            release: Version::parse(release)?,
+            commit: commit.map(str::to_string),
+        })
     }
 }
 
@@ -196,6 +225,41 @@ mod tests {
         assert_eq!(parse_version_line("slimemold 0.2"), None);
         assert_eq!(parse_version_line("other 0.2.0"), None);
         assert_eq!(parse_version_line("slimemold 0.2.0 extra"), None);
+        assert_eq!(
+            parse_version_line("slimemold 0.2.0+af23184a7120\n"),
+            Some("0.2.0+af23184a7120".into())
+        );
+        assert_eq!(parse_version_line("slimemold 0.2.0+af23184"), None);
+    }
+
+    #[test]
+    fn a_build_is_a_release_with_an_optional_commit() {
+        assert_eq!(
+            Build::parse("0.2.0+af23184a7120"),
+            Some(Build {
+                release: Version(0, 2, 0),
+                commit: Some("af23184a7120".into())
+            })
+        );
+        assert_eq!(
+            Build::parse("0.2.0"),
+            Some(Build {
+                release: Version(0, 2, 0),
+                commit: None
+            })
+        );
+        for bad in [
+            "0.2.0+",
+            "0.2.0+af23184a712",
+            "0.2.0+af23184a71200",
+            "0.2.0+AF23184A7120",
+            "0.2.0+af23184a712g",
+            "0.2+af23184a7120",
+            "0.2.0+af23184a7120+af23184a7120",
+            "0.2.0-af23184a7120",
+        ] {
+            assert_eq!(Build::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -198,7 +198,7 @@ const fn stage_text(stage: Stage) -> &'static str {
         Stage::RollingBack => "rolling back",
         Stage::RolledBack => "rolled back",
         Stage::RollbackFailed => "rollback failed",
-        Stage::RollbackWithheld => "rollback withheld while paused",
+        Stage::RollbackWithheld => "rollback withheld",
         Stage::Pinned => "pinned after a rollback",
         Stage::PinnedFailure => "failing while pinned",
         Stage::CantJudge => "can't judge",

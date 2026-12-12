@@ -6,21 +6,25 @@ use std::time::{Duration, Instant};
 use common::{DAY, DEPLOYED, Fake, state};
 use watchdog::daemon::step;
 use watchdog::killswitch;
-use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Verdict};
+use watchdog::verdict::{NEEDS_APPROVAL, Outcome, Pin, SelfCheckResult, Verdict};
 
-fn last_good_at_0_1_0(fake: &Fake) {
+fn last_good_at(fake: &Fake, version: &str) {
     let config = fake.config();
     let start = DEPLOYED - 2 * DAY;
-    fake.selfcheck("0.1.0", "selfcheck_pass", 0);
-    fake.health("0.1.0", "health_ok", -2 * DAY);
+    fake.selfcheck(version, "selfcheck_pass", 0);
+    fake.health(version, "health_ok", -2 * DAY);
     assert_eq!(step(&config, start).unwrap().verdict, Verdict::HealthySoFar);
     let report = step(&config, start + DAY).unwrap();
     assert_eq!(report.verdict, Verdict::Passed);
     assert!(
         report
             .log
-            .contains(&"0.1.0 passed its health window".to_string())
+            .contains(&format!("{version} passed its health window"))
     );
+}
+
+fn last_good_at_0_1_0(fake: &Fake) {
+    last_good_at(fake, "0.1.0");
 }
 
 fn alert_events(fake: &Fake) -> Vec<String> {
@@ -112,6 +116,47 @@ fn a_failing_self_check_rolls_back_once_and_pins() {
         alert_events(&fake),
         ["rollback", "rolled_back", "pinned_failure"]
     );
+}
+
+#[test]
+fn a_failing_commit_build_alerts_without_switching_versions() {
+    for good in ["0.2.0+aaaaaaaaaaaa", "0.2.0"] {
+        let bad = "0.2.0+bbbbbbbbbbbb";
+        let fake = Fake::new(good);
+        last_good_at(&fake, good);
+        let config = fake.config();
+        fake.set_version(bad);
+        fake.selfcheck(bad, "selfcheck_fail", 1);
+
+        let report = step(&config, DEPLOYED).unwrap();
+        assert!(
+            matches!(report.verdict, Verdict::Withheld { ref to, why, .. } if to == good && why == NEEDS_APPROVAL),
+            "{report:?}"
+        );
+        assert_eq!(
+            step(&config, DEPLOYED + 60).unwrap().verdict,
+            report.verdict
+        );
+        assert_eq!(fake.log("rollbacks.log"), "");
+        assert_eq!(fake.version(), bad);
+        assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+        assert_eq!(state(&fake).pin, None);
+    }
+}
+
+#[test]
+fn a_failing_release_after_a_commit_build_alerts_without_switching_versions() {
+    let (good, bad) = ("0.2.0+aaaaaaaaaaaa", "0.3.0");
+    let fake = Fake::new(good);
+    last_good_at(&fake, good);
+    let config = fake.config();
+    fake.set_version(bad);
+    fake.selfcheck(bad, "selfcheck_fail", 1);
+
+    let report = step(&config, DEPLOYED).unwrap();
+    assert!(matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == good));
+    assert_eq!(fake.log("rollbacks.log"), "");
+    assert_eq!(fake.version(), bad);
 }
 
 #[test]
