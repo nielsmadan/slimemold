@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 from slimemold import leftover_alerts, service_policy
 from slimemold.cli import main
 from slimemold.nudge import State
-from slimemold.store import NAME, Entry, append, connect, read
+from slimemold.store import NAME, Entry, Page, append, connect, finished_after, read
 
 RECIPIENTS = 'clock_recipients = ["sample"]\n'
 START = ["policy", "start-check", "--json"]
@@ -454,6 +455,57 @@ def test_at_most_three_alerts_go_out_per_nudge_and_the_rest_follow(alerting: Ale
     assert alerting.keys() == [f"slimemold-run-{run}" for run in failed[:3]]
     assert main(NUDGE) == 0
     assert alerting.keys() == [f"slimemold-run-{run}" for run in failed]
+
+
+@pytest.mark.parametrize(("history_seconds", "send_timeout"), [(37.0, None), (30.0, 4.0)])
+def test_history_alert_deadline_retries_from_the_first_unsent_key(
+    history_seconds: float,
+    send_timeout: float | None,
+    alerting: Alerting,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert main(NUDGE) == 0
+    before = json.loads(alerting.position.read_text())["after"]
+    failed = alerting.failed_tick()
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        (start,) = connection.execute(
+            "SELECT max(seq) FROM events WHERE kind = 'run-start'"
+        ).fetchone()
+        connection.execute("UPDATE events SET body = '{}' WHERE seq = ?", (start,))
+    unreadable = f"slimemold-history-row-{start}"
+    failure = f"slimemold-run-{failed}"
+    elapsed = 0.0
+    attempted: list[tuple[str, float]] = []
+
+    def slow_history(path: Path, after: int) -> Page:
+        nonlocal elapsed
+        elapsed += history_seconds
+        return finished_after(path, after)
+
+    def exchange(
+        argv: list[str], env: Mapping[str, str], text: str | None, timeout: float
+    ) -> tuple[int, str, str]:
+        nonlocal elapsed
+        attempted.append((argv[-2], timeout))
+        elapsed += min(timeout, 4.0)
+        return 0, '{"ok": true, "id": 1}', ""
+
+    with monkeypatch.context() as m:
+        m.setattr("slimemold.cli.time.monotonic", lambda: elapsed)
+        m.setattr("slimemold.cli.finished_after", slow_history)
+        m.setattr("slimemold.alerts.exchange", exchange)
+        assert main(NUDGE) == 0
+    if send_timeout is None:
+        assert attempted == []
+        assert json.loads(alerting.position.read_text()) == {"after": before}
+        pending = [unreadable, failure]
+    else:
+        assert attempted == [(unreadable, send_timeout)]
+        assert json.loads(alerting.position.read_text()) == {"after": start}
+        pending = [failure]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == pending
+    assert json.loads(alerting.position.read_text()) == {"after": read(alerting.store).last}
 
 
 def test_a_damaged_position_sends_nothing_and_is_kept_for_repair(

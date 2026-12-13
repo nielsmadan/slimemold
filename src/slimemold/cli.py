@@ -538,9 +538,11 @@ def send_alerts(paths: ClockPaths, store: Path) -> None:
         to_stderr(json.dumps(error_event("alert", exc)))
 
 
-def deliver_one_alert(
-    paths: ClockPaths, room: str, alert: Alert, *, timeout: float | None = None
-) -> None:
+def alert_time_left(deadline: float) -> float:
+    return deadline - time.monotonic() - CLEANUP_TIMEOUT
+
+
+def deliver_one_alert(paths: ClockPaths, room: str, alert: Alert, *, timeout: float) -> None:
     try:
         send(room, alert, paths.env, timeout=timeout)
     except Retained as exc:
@@ -562,8 +564,13 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
     page = finished_after(store, after)
     due = alerts(page, after)
     for alert in due[:BATCH]:
-        deliver_one_alert(paths, room, alert)
+        timeout = alert_time_left(deadline)
+        if timeout <= 0:
+            return
+        deliver_one_alert(paths, room, alert, timeout=timeout)
         save_position(position, alert.through)
+    if alert_time_left(deadline) <= 0:
+        return
     seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
     end = max([after, *seen, *(alert.through for alert in due)])
     if len(due) <= BATCH and end > after:
@@ -579,7 +586,7 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
         return
     state = paths.state_dir / leftover_alerts.STATE
     handled = leftover_alerts.load_handled(state)
-    timeout = min(leftover_alerts.SCAN_TIMEOUT, deadline - time.monotonic() - CLEANUP_TIMEOUT)
+    timeout = min(leftover_alerts.SCAN_TIMEOUT, alert_time_left(deadline))
     if timeout <= 0:
         return
     report = leftover_alerts.observe(
@@ -590,7 +597,7 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
             raise ValueError("leftover alert state is full; kept existing keys")
         if service_policy.installed_start_decision().decision != "allowed":
             return
-        timeout = deadline - time.monotonic() - CLEANUP_TIMEOUT
+        timeout = alert_time_left(deadline)
         if timeout <= 0:
             return
         deliver_one_alert(paths, room, alert, timeout=timeout)
