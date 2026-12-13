@@ -22,6 +22,7 @@ AGENT = "SLIMEMOLD_LAUNCH_AGENT"
 LAUNCH = "SLIMEMOLD_LAUNCH_ID"
 METADATA = frozenset({AGENT, LAUNCH})
 MAX_RECORD = 4096
+REOPENS = 3
 
 
 class Kind(StrEnum):
@@ -125,9 +126,11 @@ def started(launch: Launch, member: Member, table: Mapping[int, Process]) -> Non
     replace_file(launch.file(member), json.dumps(record) + "\n")
 
 
-def read_member(path: Path) -> dict[str, object]:
+def opened(path: Path) -> bytes | None:
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
+        if info.st_nlink == 0:
+            return None
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
@@ -135,7 +138,14 @@ def read_member(path: Path) -> dict[str, object]:
             or info.st_mode & 0o077
         ):
             raise ValueError("not a private launch record")
-        raw = stream.read(MAX_RECORD + 1)
+        return stream.read(MAX_RECORD + 1)
+
+
+def read_member(path: Path) -> dict[str, object]:
+    # A writer replaces the file by rename, so an open just before it holds an unlinked file.
+    raw = next((found for _ in range(REOPENS) if (found := opened(path)) is not None), None)
+    if raw is None:
+        raise ValueError("launch record replaced while it was read")
     if len(raw) > MAX_RECORD:
         raise ValueError("launch record too large")
     record = json.loads(raw)

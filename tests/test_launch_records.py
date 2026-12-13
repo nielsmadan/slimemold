@@ -12,6 +12,7 @@ import pytest
 
 from slimemold import launch_records as records
 from slimemold.self_exit import Process, processes
+from slimemold.sync import replace_file
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 SERVER = records.Member(records.Kind.CODEX_SERVER, "2" * 32, 20, 21)
@@ -289,3 +290,37 @@ def test_packaged_recorder_observes_its_real_pi_parent(tmp_path: Path) -> None:
     assert record["owner"] == records.process(pid, processes())
     assert record["session_id"] == "native-1"
     assert record["child"] is None
+
+
+def replaced_under(
+    monkeypatch: pytest.MonkeyPatch, path: Path, times: int, document: dict[str, object]
+) -> None:
+    real, left = os.open, [times]
+
+    def open_then_replace(target: object, flags: int, *rest: int) -> int:
+        fd = real(target, flags, *rest)  # type: ignore[arg-type]
+        if target == path and left[0]:
+            left[0] -= 1
+            replace_file(path, json.dumps(document) + "\n")
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_replace)
+
+
+def test_a_record_replaced_during_the_read_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "member.json"
+    replace_file(path, json.dumps({"ended_at": None}) + "\n")
+    replaced_under(monkeypatch, path, records.REOPENS - 1, {"ended_at": 7})
+    assert records.read_member(path) == {"ended_at": 7}
+
+
+def test_a_record_that_keeps_being_replaced_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "member.json"
+    replace_file(path, json.dumps({"ended_at": None}) + "\n")
+    replaced_under(monkeypatch, path, records.REOPENS, {"ended_at": 7})
+    with pytest.raises(ValueError, match="replaced while it was read"):
+        records.read_member(path)
