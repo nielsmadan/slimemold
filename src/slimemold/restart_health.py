@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 from collections.abc import Sequence
@@ -5,12 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from slimemold.clock_io import identifier
 from slimemold.journal import DAY, STAMP, Intent, issued
 from slimemold.layout import valid_name
 from slimemold.schedule import WINDOW, recovery_deadline
 from slimemold.service_policy import StartDecision
 
-MAX_INTENT_BYTES = 64 * 1024
+MAX_RECORD_BYTES = 64 * 1024
+HOLD_LOOKBACK = recovery_deadline(0) + WINDOW * 60
 
 
 @dataclass(frozen=True)
@@ -35,24 +38,27 @@ def due_time(stamp: str) -> int:
     return matching[0]
 
 
-def read_intent(path: Path) -> Intent:
+def read_record(path: Path) -> str:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("not a regular pending record")
-        raw = stream.read(MAX_INTENT_BYTES + 1)
-    if len(raw) > MAX_INTENT_BYTES:
-        raise ValueError("pending record too large")
-    return Intent.decode(raw.decode("utf-8"), path)
+            raise ValueError("not a regular record")
+        raw = stream.read(MAX_RECORD_BYTES + 1)
+    if len(raw) > MAX_RECORD_BYTES:
+        raise ValueError("record too large")
+    return raw.decode("utf-8")
 
 
-def recorded_fired(path: Path) -> bool:
+def recorded_fired(path: Path, minute: int) -> bool:
     try:
-        attrs = path.lstat()
+        raw = read_record(path)
     except FileNotFoundError:
         return False
-    if not stat.S_ISREG(attrs.st_mode):
-        raise ValueError("not a regular fired record")
+    record = json.loads(raw)
+    target = record.get("target_minute") if isinstance(record, dict) else None
+    if type(target) is not int or target != minute:
+        raise ValueError("fired record does not identify this slot")
+    identifier(record.get("session_id"))
     return True
 
 
@@ -71,10 +77,12 @@ def read_restart_evidence(root: Path, now: int) -> RestartEvidence:
             continue
         try:
             due = due_time(stamp.removesuffix(".json"))
-            deadline = recovery_deadline(due // 60)
+            minute = due // 60
+            deadline = recovery_deadline(minute)
             if not now - DAY <= deadline <= now:
                 continue
-            if issued(read_intent(path)) and not recorded_fired(root / "fired" / path.name):
+            intent = Intent.decode(read_record(path), path)
+            if issued(intent) and not recorded_fired(root / "fired" / path.name, minute):
                 misses.append(RestartMiss(agent, due, deadline))
         except FileNotFoundError:
             continue

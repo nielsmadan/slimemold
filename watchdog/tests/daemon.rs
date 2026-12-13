@@ -3,7 +3,8 @@ mod common;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use common::{DAY, DEPLOYED, Fake, state};
+use common::{DAY, DEPLOYED, Fake, fixture, state};
+use serde_json::{Value, json};
 use watchdog::daemon::step;
 use watchdog::killswitch;
 use watchdog::store::Store;
@@ -28,15 +29,31 @@ fn last_good_at_0_1_0(fake: &Fake) {
     last_good_at(fake, "0.1.0");
 }
 
-fn alert_events(fake: &Fake) -> Vec<String> {
+fn alerts(fake: &Fake) -> Vec<Value> {
     fake.log("alerts.log")
         .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let alert: serde_json::Value = serde_json::from_str(line).unwrap();
-            alert["event"].as_str().unwrap().to_string()
-        })
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn alert_events(fake: &Fake) -> Vec<String> {
+    alerts(fake)
+        .iter()
+        .map(|alert| alert["event"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn health_report(fake: &Fake, version: &str, doc: &Value, code: i32) {
+    fs::write(
+        fake.path(&format!("health-{version}.json")),
+        doc.to_string(),
+    )
+    .unwrap();
+    fake.health_code(version, code);
+}
+
+fn missed_restart(agent: &str, deadline: i64) -> Value {
+    json!({"agent": agent, "due_at": deadline - 36 * 60, "deadline_at": deadline})
 }
 
 #[test]
@@ -195,6 +212,127 @@ fn a_launchd_failure_seen_once_names_the_last_good_version() {
 }
 
 #[test]
+fn a_stale_job_and_overdue_restarts_alert_independently() {
+    let version = "0.2.0";
+    let fake = Fake::new(version);
+    let config = fake.config();
+    fake.selfcheck(version, "selfcheck_pass", 0);
+    fake.health(version, "health_ok", 0);
+    step(&config, DEPLOYED).unwrap();
+
+    let now = DEPLOYED + 3_600;
+    let first = missed_restart("first", now);
+    let second = missed_restart("second", now + 60);
+    let mut health: Value = serde_json::from_str(&fixture("health_unhealthy")).unwrap();
+    health["generated_at"] = json!(now);
+    health["restart_misses"] = json!([first]);
+    health_report(&fake, version, &health, 1);
+    let report = step(&config, now).unwrap();
+    let first_message = format!(
+        "job clock-tick is unhealthy: job-run store is 2 days behind; missed steward restarts: first due {} (recovery ended {now})",
+        first["due_at"]
+    );
+    assert_eq!(
+        report.verdict,
+        Verdict::CantJudge {
+            reason: first_message.clone()
+        }
+    );
+
+    health["jobs"][0]["reason"] = json!("another minute behind");
+    health["generated_at"] = json!(now + 60);
+    health["restart_misses"] = json!([first, second]);
+    health_report(&fake, version, &health, 1);
+    step(&config, now + 60).unwrap();
+    step(&config, now + 120).unwrap();
+
+    assert_eq!(alert_events(&fake), ["cant_judge", "cant_judge"]);
+    let messages: Vec<Value> = alerts(&fake)
+        .into_iter()
+        .map(|alert| alert["message"].clone())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            json!(format!("{version}: {first_message}")),
+            json!(format!(
+                "{version}: missed steward restarts: second due {} (recovery ended {})",
+                second["due_at"],
+                now + 60
+            )),
+        ]
+    );
+}
+
+#[test]
+fn late_health_diagnostics_do_not_erase_or_repeat_a_withheld_rollback() {
+    let version = "0.2.0";
+    let fake = Fake::new("0.1.0");
+    last_good_at_0_1_0(&fake);
+    let config = fake.config();
+    fake.set_version(version);
+    fake.selfcheck(version, "selfcheck_pass", 0);
+    fake.health(version, "health_ok", 0);
+    step(&config, DEPLOYED).unwrap();
+    fake.health(version, "health_launchd_failure", 0);
+    fake.health_code(version, 1);
+    let now = DEPLOYED + 3_600;
+    let withheld = step(&config, now).unwrap().verdict;
+    assert!(matches!(withheld, Verdict::Withheld { .. }));
+    let marked = state(&fake).deploy.unwrap();
+
+    let mut health: Value = serde_json::from_str(&fixture("health_ok")).unwrap();
+    let restart = missed_restart("sample", now + 60);
+    health["generated_at"] = json!(now + 60);
+    health["restart_misses"] = json!([restart]);
+    health_report(&fake, version, &health, 0);
+    assert_eq!(step(&config, now + 60).unwrap().verdict, withheld);
+
+    let mut broken = json!({
+        "schema_version": 1,
+        "version": version,
+        "generated_at": now + 120,
+        "status": "error",
+        "error": {"code": "store_unreadable", "message": "fixture store inaccessible"}
+    });
+    health_report(&fake, version, &broken, 2);
+    assert_eq!(step(&config, now + 120).unwrap().verdict, withheld);
+    broken["error"]["message"] = json!("fixture store still inaccessible");
+    health_report(&fake, version, &broken, 2);
+    assert_eq!(step(&config, now + 180).unwrap().verdict, withheld);
+    health_report(&fake, version, &health, 0);
+    assert_eq!(step(&config, now + 240).unwrap().verdict, withheld);
+
+    assert_eq!(
+        alert_events(&fake),
+        ["rollback_withheld", "cant_judge", "cant_judge"]
+    );
+    let sent = alerts(&fake);
+    assert_eq!(
+        (&sent[1]["message"], &sent[2]["message"]),
+        (
+            &json!(format!(
+                "{version}: missed steward restarts: sample due {} (recovery ended {})",
+                restart["due_at"],
+                now + 60
+            )),
+            &json!(format!(
+                "{version}: health: store_unreadable: fixture store inaccessible"
+            )),
+        )
+    );
+    let final_state = state(&fake);
+    let deploy = final_state.deploy.unwrap();
+    assert_eq!(
+        (deploy.failures, deploy.missed),
+        (marked.failures, marked.missed)
+    );
+    assert_eq!((deploy.outcome, final_state.pin), (None, None));
+    assert_eq!(fake.version(), version);
+    assert_eq!(fake.log("rollbacks.log"), "");
+}
+
+#[test]
 fn a_deploy_while_paused_is_checked_after_resume() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
@@ -226,7 +364,11 @@ fn a_pause_during_a_poll_does_not_change_the_manual_rollback_requirement() {
     fake.selfcheck("0.2.0", "selfcheck_pass", 0);
     fake.health("0.2.0", "health_ok", 0);
     step(&config, DEPLOYED).unwrap();
-    fake.health("0.2.0", "health_launchd_failure", 0);
+    let mut health: Value = serde_json::from_str(&fixture("health_launchd_failure")).unwrap();
+    let deadline = DEPLOYED + 1_800;
+    health["generated_at"] = json!(deadline + 30);
+    health["restart_misses"] = json!([missed_restart("while-paused", deadline)]);
+    health_report(&fake, "0.2.0", &health, 1);
     let pausing = fake.write_script(
         "pausing-health",
         &format!(

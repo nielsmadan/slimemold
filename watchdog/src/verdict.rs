@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    self, Build, HEALTH_SCHEMA, Health, HealthError, HealthStatus, Parsed, Pause, SELFCHECK_SCHEMA,
-    SelfCheck,
+    self, Build, HEALTH_SCHEMA, Health, HealthError, HealthStatus, Parsed, Pause, RestartMiss,
+    SELFCHECK_SCHEMA, SelfCheck,
 };
 
 pub const RECORD_LIMIT: usize = 100;
+const RESTART_HISTORY: i64 = 86_400;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -51,6 +52,8 @@ pub struct Deploy {
     pub missed: BTreeSet<Missed>,
     #[serde(default)]
     pub latest: Option<Observation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub health_alert_keys: BTreeSet<HealthKey>,
     #[serde(default)]
     pub outcome: Option<Outcome>,
 }
@@ -81,6 +84,22 @@ pub struct Observation {
     pub at: i64,
     #[serde(flatten)]
     pub reading: Reading,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<HealthDiagnostic>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthKey {
+    Report(String),
+    Job(String),
+    Restart(RestartMiss),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthDiagnostic {
+    key: HealthKey,
+    detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +341,7 @@ pub fn observe_version(state: &State, version: &str, now: i64) -> State {
             failures: BTreeSet::new(),
             missed: BTreeSet::new(),
             latest: None,
+            health_alert_keys: BTreeSet::new(),
             outcome: None,
         }),
         ..state.clone()
@@ -374,12 +394,19 @@ pub fn record_health(state: &State, result: &HealthResult, window: &Window, now:
             ),
             _ => (deploy.failures.clone(), deploy.missed.clone()),
         };
+        let history = now.saturating_sub(RESTART_HISTORY)..=now;
+        let diagnostics = health_diagnostics(&deploy.version, result, |at| {
+            history.contains(&at) && counts(at)
+        });
+        let reading = diagnostic_summary(diagnostics.iter())
+            .map_or(Reading::Fine, |reason| Reading::CantJudge { reason });
         Deploy {
             failures,
             missed,
             latest: Some(Observation {
                 at: now,
-                reading: reading(&deploy.version, result, |at| at <= now && counts(at)),
+                reading,
+                diagnostics: Some(diagnostics),
             }),
             ..deploy.clone()
         }
@@ -440,6 +467,13 @@ pub fn decide(state: &State, window: &Window, now: i64) -> Verdict {
 
 #[must_use]
 pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>) {
+    let (settled, mut actions) = settle_verdict(state, verdict, now);
+    let (noted, health_alert) = settle_diagnostics(&settled, now);
+    actions.extend(health_alert.map(Action::Alert));
+    (noted, actions)
+}
+
+fn settle_verdict(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>) {
     let version = state.deploy.as_ref().map(|deploy| deploy.version.clone());
     let named = |message: &str| {
         version
@@ -481,16 +515,18 @@ pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>
             },
             now,
         ),
-        (Verdict::CantJudge { reason }, _) => raise(
-            state,
-            Alert {
-                event: AlertEvent::CantJudge,
-                version: version.clone(),
-                target: None,
-                message: named(reason),
-            },
-            now,
-        ),
+        (Verdict::CantJudge { reason }, deploy) if !health_explains(deploy.as_ref(), reason) => {
+            raise(
+                state,
+                Alert {
+                    event: AlertEvent::CantJudge,
+                    version: version.clone(),
+                    target: None,
+                    message: named(reason),
+                },
+                now,
+            )
+        }
         _ => (
             State {
                 alert_key: None,
@@ -499,6 +535,69 @@ pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>
             vec![],
         ),
     }
+}
+
+fn health_explains(deploy: Option<&Deploy>, reason: &str) -> bool {
+    matches!(
+        deploy.and_then(|deploy| deploy.latest.as_ref()),
+        Some(Observation {
+            reading: Reading::CantJudge { reason: health },
+            diagnostics: Some(_),
+            ..
+        }) if health == reason
+    )
+}
+
+fn settle_diagnostics(state: &State, now: i64) -> (State, Option<Alert>) {
+    let Some(deploy) = &state.deploy else {
+        return (state.clone(), None);
+    };
+    let Some(Observation {
+        at,
+        diagnostics: Some(diagnostics),
+        ..
+    }) = &deploy.latest
+    else {
+        return (state.clone(), None);
+    };
+    let alert = diagnostic_summary(
+        diagnostics
+            .iter()
+            .filter(|item| !deploy.health_alert_keys.contains(&item.key)),
+    )
+    .map(|message| Alert {
+        event: AlertEvent::CantJudge,
+        version: Some(deploy.version.clone()),
+        target: None,
+        message: format!("{}: {message}", deploy.version),
+    });
+    let readable = diagnostics
+        .iter()
+        .all(|item| !matches!(item.key, HealthKey::Report(_)));
+    let keys = deploy.health_alert_keys.iter().filter(|key| match key {
+        HealthKey::Report(_) => false,
+        HealthKey::Job(_) => !readable,
+        HealthKey::Restart(miss) => miss.deadline_at >= at.saturating_sub(RESTART_HISTORY),
+    });
+    let health_alert_keys = keys
+        .cloned()
+        .chain(diagnostics.iter().map(|item| item.key.clone()))
+        .collect();
+    let next = State {
+        deploy: Some(Deploy {
+            health_alert_keys,
+            ..deploy.clone()
+        }),
+        last_alert: alert
+            .as_ref()
+            .map(|alert| RecordedAlert {
+                alert: alert.clone(),
+                at: now,
+            })
+            .or_else(|| state.last_alert.clone()),
+        ..state.clone()
+    };
+    (next, alert)
 }
 
 #[must_use]
@@ -710,49 +809,49 @@ fn missed_slots(health: &Health) -> impl Iterator<Item = Missed> + '_ {
     })
 }
 
-fn reading(version: &str, result: &HealthResult, counts_restart: impl Fn(i64) -> bool) -> Reading {
-    let cant = |reason: String| Reading::CantJudge { reason };
+fn health_diagnostics(
+    version: &str,
+    result: &HealthResult,
+    counts_restart: impl Fn(i64) -> bool,
+) -> Vec<HealthDiagnostic> {
+    let problem = |detail: String| {
+        vec![HealthDiagnostic {
+            key: HealthKey::Report(detail.clone()),
+            detail,
+        }]
+    };
+    let version_problem = |found: &str| {
+        problem(format!(
+            "health reports version {found}, deployed {version}"
+        ))
+    };
     match result {
-        HealthResult::CantJudge { reason } => cant(format!("health: {reason}")),
-        HealthResult::Error { report } if report.version != version => cant(format!(
-            "health reports version {}, deployed {version}",
-            report.version
-        )),
-        HealthResult::Error { report } => cant(format!(
-            "health: {}: {}",
-            report.error.code, report.error.message
-        )),
-        HealthResult::Snapshot { health } if health.version != version => cant(format!(
-            "health reports version {}, deployed {version}",
-            health.version
-        )),
-        HealthResult::Snapshot { health } if health.jobs.is_empty() => {
-            cant("health lists no jobs".into())
+        HealthResult::CantJudge { reason } => problem(format!("health: {reason}")),
+        HealthResult::Error { report } if report.version != version => {
+            version_problem(&report.version)
         }
-        HealthResult::Snapshot { health } => health
-            .jobs
-            .iter()
-            .find(|job| {
-                let explained = job.launchd_last_exit.is_some_and(|exit| exit != 0)
-                    || !job.failed_runs.is_empty()
-                    || !job.missed_slots.is_empty();
-                !job.healthy && !explained
-            })
-            .map_or_else(
-                || restart_reading(health, counts_restart),
-                |job| {
-                    cant(format!(
-                        "job {} is unhealthy: {}",
-                        job.name,
-                        job.reason.as_deref().unwrap_or("no reason given")
-                    ))
-                },
-            ),
+        HealthResult::Error { report } => vec![HealthDiagnostic {
+            key: HealthKey::Report(format!("health error {}", report.error.code)),
+            detail: format!("health: {}: {}", report.error.code, report.error.message),
+        }],
+        HealthResult::Snapshot { health } if health.version != version => {
+            version_problem(&health.version)
+        }
+        HealthResult::Snapshot { health } if health.jobs.is_empty() => {
+            problem("health lists no jobs".into())
+        }
+        HealthResult::Snapshot { health } => snapshot_diagnostics(health, counts_restart),
     }
 }
 
-fn restart_reading(health: &Health, counts: impl Fn(i64) -> bool) -> Reading {
-    let overdue: BTreeSet<_> = health
+fn snapshot_diagnostics(health: &Health, counts: impl Fn(i64) -> bool) -> Vec<HealthDiagnostic> {
+    let jobs = health.jobs.iter().filter(|job| {
+        let explained = job.launchd_last_exit.is_some_and(|exit| exit != 0)
+            || !job.failed_runs.is_empty()
+            || !job.missed_slots.is_empty();
+        !job.healthy && !explained
+    });
+    let restarts: BTreeSet<_> = health
         .restart_misses
         .iter()
         .flatten()
@@ -760,23 +859,41 @@ fn restart_reading(health: &Health, counts: impl Fn(i64) -> bool) -> Reading {
             (miss.due_at..=health.generated_at).contains(&miss.deadline_at)
                 && counts(miss.deadline_at)
         })
-        .map(|miss| {
-            format!(
-                "{} due {} (recovery ended {})",
-                miss.agent, miss.due_at, miss.deadline_at
-            )
-        })
         .collect();
-    if overdue.is_empty() {
-        Reading::Fine
-    } else {
-        Reading::CantJudge {
-            reason: format!(
-                "missed steward restarts: {}",
-                overdue.into_iter().collect::<Vec<_>>().join(", ")
-            ),
+    jobs.map(|job| HealthDiagnostic {
+        key: HealthKey::Job(job.name.clone()),
+        detail: format!(
+            "job {} is unhealthy: {}",
+            job.name,
+            job.reason.as_deref().unwrap_or("no reason given")
+        ),
+    })
+    .chain(restarts.into_iter().map(|miss| HealthDiagnostic {
+        key: HealthKey::Restart(miss.clone()),
+        detail: format!(
+            "{} due {} (recovery ended {})",
+            miss.agent, miss.due_at, miss.deadline_at
+        ),
+    }))
+    .collect()
+}
+
+fn diagnostic_summary<'a>(
+    diagnostics: impl Iterator<Item = &'a HealthDiagnostic>,
+) -> Option<String> {
+    let mut reasons = Vec::new();
+    let mut restarts = Vec::new();
+    for diagnostic in diagnostics {
+        if matches!(diagnostic.key, HealthKey::Restart(_)) {
+            restarts.push(diagnostic.detail.as_str());
+        } else {
+            reasons.push(diagnostic.detail.clone());
         }
     }
+    if !restarts.is_empty() {
+        reasons.push(format!("missed steward restarts: {}", restarts.join(", ")));
+    }
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 fn judge(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64) -> Judgement {

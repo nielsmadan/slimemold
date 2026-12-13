@@ -57,7 +57,7 @@ from slimemold.nudge import (
 )
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll import survey
-from slimemold.restart_health import read_restart_evidence
+from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -270,7 +270,12 @@ def run_health(args: argparse.Namespace) -> int:
     clock = (state_home / "slimemold/clock").absolute()
     path = (args.state_dir or clock).absolute() / NAME
     try:
-        page = window(path, now - DAY, JOBS) if history_exists(path) else None
+        since = now - DAY
+        page = (
+            window(path, since, JOBS, events_since=since - HOLD_LOOKBACK)
+            if history_exists(path)
+            else None
+        )
     except STORE_ERRORS as exc:
         print(json.dumps(unreadable(now, BUILD, f"{type(exc).__name__}: {exc}")))
         return 2

@@ -68,11 +68,7 @@ pub fn step(config: &Config, now: i64) -> Result<Report, String> {
             } else {
                 vec![format!("observed slimemold {version}")]
             };
-            let gathered = verdict::observe_pause(
-                &gather(config, &observed, &version, now),
-                store::read_marker(&config.pause_marker, now)?.as_ref(),
-                now,
-            );
+            let gathered = gather(config, &observed, &version, now)?;
             let verdict = verdict::decide(&gathered, &config.window(), now);
             let (settled, actions) = verdict::settle(&gathered, &verdict, now);
             (settled, verdict, actions, log)
@@ -102,17 +98,19 @@ fn save(locked: &Locked, before: &State, after: &State) -> Result<(), String> {
     locked.save(after)
 }
 
-fn gather(config: &Config, state: &State, version: &str, now: i64) -> State {
+fn gather(config: &Config, state: &State, version: &str, now: i64) -> Result<State, String> {
     let checked = if verdict::needs_selfcheck(state) {
         verdict::record_selfcheck(state, selfcheck(config, version))
     } else {
         state.clone()
     };
-    if verdict::needs_health(&checked) {
-        verdict::record_health(&checked, &health(config), &config.window(), now)
-    } else {
-        checked
-    }
+    let sample = verdict::needs_health(&checked).then(|| health(config));
+    let marker = store::read_marker(&config.pause_marker, now)?;
+    let observed = verdict::observe_pause(&checked, marker.as_ref(), now);
+    Ok(match sample {
+        Some(result) => verdict::record_health(&observed, &result, &config.window(), now),
+        None => observed,
+    })
 }
 
 fn read_version(config: &Config) -> Result<String, String> {

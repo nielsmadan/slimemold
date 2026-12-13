@@ -15,7 +15,7 @@ pub struct Health {
     pub restart_misses: Option<Vec<RestartMiss>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RestartMiss {
     pub agent: String,
     pub due_at: i64,

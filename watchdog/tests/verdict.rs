@@ -380,13 +380,25 @@ fn an_unhealthy_job_alerts_once_and_again_after_it_recovers() {
     let (alerted, actions) = settle(&state, &verdict, DEPLOYED + HOUR);
     assert_eq!(events(&actions), vec![AlertEvent::CantJudge]);
     assert_eq!(settle(&alerted, &verdict, DEPLOYED + HOUR + 300).1, vec![]);
-    let (recovered, _) = settle(&alerted, &Verdict::HealthySoFar, DEPLOYED + HOUR + 600);
+    let good = record_health(
+        &alerted,
+        &read_health(Some(0), &fixture("health_ok")),
+        &WINDOW,
+        DEPLOYED + HOUR + 600,
+    );
+    let (recovered, _) = settle(&good, &Verdict::HealthySoFar, DEPLOYED + HOUR + 600);
     assert_eq!(
         recovered.last_alert.as_ref().map(|noted| noted.at),
         Some(DEPLOYED + HOUR)
     );
+    let unhealthy_again = record_health(
+        &recovered,
+        &read_health(Some(1), &fixture("health_unhealthy")),
+        &WINDOW,
+        DEPLOYED + HOUR + 900,
+    );
     assert_eq!(
-        events(&settle(&recovered, &verdict, DEPLOYED + HOUR + 900).1),
+        events(&settle(&unhealthy_again, &verdict, DEPLOYED + HOUR + 900).1),
         vec![AlertEvent::CantJudge]
     );
 }

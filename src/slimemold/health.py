@@ -79,7 +79,7 @@ def observed_pause(entry: Entry, now: int) -> PauseHold | None:
         or name not in ("tick", "nudge")
         or entry.body.get("status") != "paused"
         or entry.body.get("apply") is not True
-        or not now - DAY <= entry.at <= now
+        or entry.at > now
     ):
         return None
     reason = entry.body.get("reason")
@@ -225,13 +225,14 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
     holds = [
         hold for row in observed.records if (hold := observed_pause(row.entry, now)) is not None
     ]
-    last_pause = max(reversed(holds), key=lambda hold: hold.at, default=None)
+    recent_holds = [hold for hold in holds if hold.at >= now - DAY]
+    last_pause = max(reversed(recent_holds), key=lambda hold: hold.at, default=None)
     evidence, withheld = correlated(observed.launchd, runs, last_pause.at if last_pause else None)
     warnings = [*observed.warnings, *([withheld] if withheld else [])]
     jobs = []
     for job in JOBS:
         warnings.extend(unfinished(job, runs[job], now))
-        pauses = [hold.at for hold in holds if hold.job == job]
+        pauses = [hold.at for hold in recent_holds if hold.job == job]
         jobs.append(
             job_health(job, runs[job], pauses, now, evidence if job == "clock-tick" else None)
         )

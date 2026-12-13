@@ -18,9 +18,9 @@ Existing pins and rollback outcomes are still read from schema-1 state. A releas
 
 A document whose `schema_version` the watchdog does not know, health from another version, health that lists no jobs, or a job reported unhealthy without a failed run or missed slot in the same document means it cannot judge: it alerts and does nothing else.
 
-A steward restart still pending at its recovery deadline can raise `cant_judge`, naming the steward and scheduled time. It does not add a failed clock run or missed scheduler slot. The watchdog excludes deadlines in confirmed pauses.
+A steward restart still pending at its recovery deadline can raise `cant_judge`, naming the steward and scheduled time. It does not add a failed clock run or missed scheduler slot. The watchdog excludes deadlines in confirmed pauses. New health diagnostics are included in one alert per poll, independently of any existing deploy failure.
 
-The state file keeps what the verdict needs: the failed runs and missed slots seen in the window and the latest reading, not every health document.
+The state file keeps the window's failed runs and missed slots, the latest reading and the keys of health diagnostics already reported. It does not keep every health document.
 
 **Limits.** The watchdog trusts what Slime Mold reports, and Slime Mold runs as the shared user, so forged output can hide failures or promote a version. A deploy that breaks `slimemold --version` is not detected as a deploy: the watchdog alerts `cant_judge` once and acts on nothing until a version reads again.
 
@@ -40,7 +40,7 @@ Alerts go to the log and, when `commands.alert` is set, to that command as one J
 | `pinned_failure` | A version is failing while pinned; there is no second rollback |
 | `cant_judge` | The watchdog cannot judge the deploy, cannot read the installed version, or cannot work at all (`version` is `null` in the last two) |
 
-`version` and `target` are `null` when they do not apply. The same alert is not sent again until the situation changes. Rate-limiting belongs to whatever receives the alerts.
+`version` and `target` are `null` when they do not apply. A health issue is reported once until it clears or changes; a restart miss is reported once per slot in the deploy window. Changing elapsed time in a stale job's message does not raise a new alert. Rate-limiting belongs to whatever receives the alerts.
 
 ## Kill switch
 

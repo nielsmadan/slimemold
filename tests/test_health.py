@@ -10,9 +10,9 @@ import pytest
 from slimemold._build import Build
 from slimemold.cli import BUILD as INSTALLED
 from slimemold.cli import main
-from slimemold.health import JOBS, Launchd, Observations, document, launchd_state
+from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state
 from slimemold.journal import Intent, Journal
-from slimemold.schedule import Cron, Job, Slot
+from slimemold.schedule import WINDOW, Cron, Job, Slot, recovery_deadline
 from slimemold.service_policy import StartDecision
 from slimemold.store import NAME, Entry, Record, append, connect, window
 
@@ -539,6 +539,100 @@ def test_cli_omits_a_miss_when_a_recorded_hold_fell_in_that_slots_recovery_windo
         warnings[-1]
         == f"restart held due {NOW}: clock hold observed in its slot or recovery window"
     )
+
+
+def test_an_old_hold_still_applies_at_the_last_eligible_restart_deadline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deadline = recovery_deadline(NOW // 60)
+    now = deadline + DAY
+    hold = NOW - WINDOW * 60
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    issued = Intent("restart", "old", True, "cb_123456789abc")
+    journal = Journal(tmp_path)
+    pending_restart(journal, "held", NOW, issued)
+    unrelated = NOW + 60
+    pending_restart(journal, "other", unrelated, issued)
+    save(
+        tmp_path / NAME,
+        [
+            Entry(
+                hold,
+                "hold",
+                None,
+                "event",
+                {
+                    "event": "tick",
+                    "at": hold,
+                    "status": "paused",
+                    "apply": True,
+                    "decision": "paused",
+                },
+            )
+        ],
+    )
+
+    code, result = health(tmp_path, capsys)
+    assert (code, result["latest_pause"], result["restart_misses"]) == (
+        0,
+        None,
+        [{"agent": "other", "due_at": unrelated, "deadline_at": deadline + 60}],
+    )
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert f"restart held due {NOW}: clock hold observed in its slot or recovery window" in warnings
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("", "Expecting value"),
+        (
+            json.dumps({"target_minute": NOW // 60 + 1, "session_id": "new-session"}),
+            "fired record does not identify this slot",
+        ),
+        (
+            json.dumps({"target_minute": NOW // 60, "session_id": ""}),
+            "invalid service identifier",
+        ),
+    ],
+)
+def test_invalid_fired_evidence_withholds_only_its_own_miss(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    contents: str,
+    message: str,
+) -> None:
+    now = recovery_deadline(NOW // 60)
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    journal = Journal(tmp_path)
+    intent = Intent("restart", "old", True, "cb_123456789abc")
+    slot = pending_restart(journal, "bad", NOW, intent)
+    pending_restart(journal, "valid", NOW, intent)
+    fired = journal.file("fired", slot)
+    fired.parent.mkdir()
+    fired.write_text(contents)
+
+    code, result = health(tmp_path, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert (code, result["restart_misses"]) == (
+        0,
+        [{"agent": "valid", "due_at": NOW, "deadline_at": now}],
+    )
+    assert warnings[-1].startswith(f"restart evidence unavailable for {fired.name}: {message}")
+    assert fired.read_text() == contents
 
 
 def test_cli_preserves_confirmed_misses_alongside_unreadable_pending_evidence(
