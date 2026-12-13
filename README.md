@@ -229,6 +229,56 @@ Before a digest is sent, its key, room, text and the names it accounts for are s
 
 An older build refuses `backlog` and `next` in `digest.toml`: it sends no digest and reports a `digest` error event at each run. Before going back to such a build, take those keys out of `digest.toml` and leave `digest.json` in place, which the older build reads.
 
+## GitHub poll
+
+`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. It sends nothing and remembers nothing yet. It is off until `poll.toml` exists beside the sync config:
+
+```toml
+dev = "fleet-dev"
+review = "fleet-review"
+niels = "owner"
+alerts_room = "alerts"
+
+[reviewers]
+enki = ["brigid", "lu-ban"]
+brigid = ["enki", "lu-ban"]
+lu-ban = ["enki", "brigid"]
+project-lead = ["enki", "brigid"]
+
+[repo."owner/slimemold"]
+owners = ["enki", "brigid", "lu-ban"]
+
+[repo."owner/project"]
+lead = "project-lead"
+merged = ["rollout"]
+
+[repo."owner/guarded"]
+lead = "guarded-lead"
+review = "niels"
+```
+
+`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `merged` names agents that are told about every merge, besides the pull request's own agent.
+
+Only pull requests opened by `dev` count. One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
+
+| `kind` | When | Once per | To |
+|---|---|---|---|
+| `review` | open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
+| `changes` | `review` or `niels` asked for changes on the head commit | review | the pull request's agent |
+| `niels` | `niels` is a requested reviewer, has reviewed before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit | round, counted by that person's reviews | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `red` | the head commit's checks failed | head commit | the pull request's agent |
+| `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
+| `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
+| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
+
+A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
+
+Each repository costs one GraphQL query over HTTPS. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped`. A run by a scheduler needs a hard limit from outside.
+
+The query reads the 50 most recently updated open pull requests, and 20 review requests and 20 reviewers' latest reviews for each. Where GitHub has more, the command prints an `incomplete` line for the repository: `more_open` when open pull requests were left out, and `unread` with the numbers of pull requests whose reviews were not all read. It prints no finding for an `unread` pull request, since one would rest on a review it did not see.
+
+The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals, other characters as `_`) or else `GH_TOKEN`. It is never printed: an error names the variable, and a failure in the request is reported by its kind, without the text the failure carried. A repository GitHub does not answer for, or answers for with a body cut short, is printed as `unreachable` and does not fail the command. For a missing or malformed token, a refused query, or an answer that is not whole, the repository is printed as `error`, nothing is read from that answer and the command exits 1. An answer is not whole when it carries GraphQL errors beside its data, lacks a field, names checks for a commit other than the pull request's head, or uses a check or merge state this version does not know. A head commit GitHub reports no checks for is a whole answer: it counts as having no checks to wait for.
+
 ## Development
 
 ```
