@@ -40,7 +40,8 @@ workflow call, covered by `tests/test_release.py`.
   append-only run history (`history.sqlite3`); `health.py` and `selfcheck.py` produce the
   contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
-  remembered; `github.py` fetches the snapshot.
+  remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
+  belongs to.
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
