@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import cli, launch_records, leftover_sessions, store
+from slimemold import cli, launch_records, leftover_alerts, leftover_sessions, store
 from slimemold.health import JOBS
 from slimemold.launch_records import Kind
 from slimemold.self_exit import Process
@@ -135,6 +135,21 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
     result.database.chmod(0o600)
     monkeypatch.setattr(leftover_sessions, "processes", lambda: result.table)
     return result
+
+
+def test_alert_worker_reads_a_fixture_snapshot_and_leaves_no_copy(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 1_000_001)
+    with closing(sqlite3.connect(fleet.database)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute(BIND, binding("pi", "failed", None, None))
+        db.commit()
+        before = {path: path.read_bytes() for path in fleet.database.parent.iterdir()}
+        report = leftover_alerts.observe(
+            fleet.directory, fleet.database, {"HOME": str(fleet.root), "PATH": "/usr/bin:/bin"}, 5
+        )
+        assert report == {"status": "ok", "issues": [], "findings": []}
+        assert {path: path.read_bytes() for path in fleet.database.parent.iterdir()} == before
+    assert list(fleet.clock.iterdir()) == [fleet.directory]
 
 
 def test_bound_codex_pair_is_one_launch_and_interactive_processes_are_ignored(fleet: Fleet) -> None:

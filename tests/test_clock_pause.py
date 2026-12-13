@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import service_policy
+from slimemold import leftover_alerts, service_policy
 from slimemold.cli import main
 from slimemold.nudge import State
 from slimemold.store import NAME, Entry, append, connect, read
@@ -612,6 +612,193 @@ def test_without_an_alerts_file_nothing_is_sent_or_remembered(
     assert main(NUDGE) == 0
     assert capsys.readouterr().err == ""
     assert not alerting.position.exists() and alerting.messages() == []
+
+
+def leftover_report(*launches: int, reason: str = "unbound") -> dict[str, object]:
+    return {
+        "status": "ok",
+        "issues": [],
+        "findings": [
+            {
+                "id": f"sample.pi.{launch:032x}",
+                "agent": "sample",
+                "harness": "pi",
+                "launch_id": f"{launch + 16:032x}",
+                "reason": reason,
+                "session_id": "fixture-session",
+                "processes": [{"pid": launch + 10, "started_at": 1_800_000_000}],
+            }
+            for launch in launches
+        ],
+    }
+
+
+@pytest.fixture
+def leftover_reported(alerting: Alerting, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    assert main(NUDGE) == 0
+    report = leftover_report(1)
+    (alerting.config / leftover_alerts.CONFIG).write_text("enabled = true\n")
+
+    def observe(directory: Path, store: Path, env: dict[str, str], timeout: float) -> object:
+        assert directory == alerting.store.parent / "launches"
+        assert store == alerting.store.parents[2] / "bellhop/bellhop.sqlite"
+        assert env["HOME"] == str(alerting.config.parents[1])
+        assert 0 < timeout <= leftover_alerts.SCAN_TIMEOUT
+        return report
+
+    monkeypatch.setattr(leftover_alerts, "observe", observe)
+    return report
+
+
+@pytest.mark.parametrize("opt_in", [None, "enabled = false\n"])
+def test_leftover_inventory_is_not_read_without_opt_in(
+    opt_in: str | None, alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if opt_in is not None:
+        (alerting.config / leftover_alerts.CONFIG).write_text(opt_in)
+
+    def unexpected(*args: object) -> object:
+        pytest.fail("leftover inventory read while disabled")
+
+    monkeypatch.setattr(leftover_alerts, "observe", unexpected)
+    assert main(NUDGE) == 0
+    failed = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+    assert not alerting.position.with_name(leftover_alerts.STATE).exists()
+
+
+def test_failed_runs_go_first_and_share_the_batch_with_leftovers(
+    alerting: Alerting, leftover_reported: dict[str, object]
+) -> None:
+    leftover_reported.update(leftover_report(1, 2, 3))
+    failed = [f"slimemold-run-{alerting.failed_tick()}" for _ in range(2)]
+    state = alerting.position.with_name(leftover_alerts.STATE)
+    assert main(NUDGE) == 0
+    first = alerting.keys()[2:]
+    assert alerting.keys()[:2] == failed
+    assert len(first) == 1 and first[0].startswith("slimemold-leftover-")
+    assert alerting.messages()[7] == (
+        "sample: leftover pi launch 00000000000000000000000000000011 (no live binding). "
+        "See slimemold health --json."
+    )
+    assert leftover_alerts.load_handled(state) == set(first)
+    assert json.loads(alerting.position.read_text()) == {"after": read(alerting.store).last}
+
+    assert main(NUDGE) == 0
+    keys = alerting.keys()
+    assert len(keys) == len(set(keys)) == 5
+    assert leftover_alerts.load_handled(state) == set(keys[2:])
+
+    leftover_reported.update(leftover_report(1, 2, 3, 4, reason="ended"))
+    assert main(NUDGE) == 0
+    assert alerting.keys()[:-1] == keys
+    assert len(leftover_alerts.load_handled(state)) == 4
+    assert "processes remain after the recorded end" in alerting.messages()[-2]
+
+
+@pytest.mark.parametrize("status", ["partial", "unavailable"])
+def test_an_incomplete_inventory_cannot_page_or_change_handled_keys(
+    status: str, alerting: Alerting, leftover_reported: dict[str, object]
+) -> None:
+    assert main(NUDGE) == 0
+    state = alerting.position.with_name(leftover_alerts.STATE)
+    before = state.read_bytes()
+    keys = alerting.keys()
+    leftover_reported.update(leftover_report(2), status=status, issues=["inventory_changed"])
+    assert main(NUDGE) == 0
+    assert (alerting.keys(), state.read_bytes()) == (keys, before)
+
+
+def test_leftover_alert_retry_uses_the_same_key_and_keeps_a_permanent_outcome(
+    alerting: Alerting, leftover_reported: dict[str, object], capsys: pytest.CaptureFixture[str]
+) -> None:
+    record = alerting.record.splitlines()[0]
+    alerting.sender(f"{record}\necho lost acknowledgment >&2\nexit 3")
+    capsys.readouterr()
+    state = alerting.position.with_name(leftover_alerts.STATE)
+    assert main(NUDGE) == 0
+    (key,) = alerting.keys()
+    assert "lost acknowledgment" in json.loads(capsys.readouterr().err)["error"]
+    assert not state.exists()
+
+    kept = {"code": "send_uncertain", "message": "outcome unknown", "permanent": True}
+    reply = json.dumps({"ok": False, "error": kept})
+    alerting.sender(f"{record}\necho '{reply}'\nexit 3")
+    assert main(NUDGE) == 0
+    event = json.loads(capsys.readouterr().err)
+    assert (event["event"], event["status"], event["key"]) == ("alert", "uncertain", key)
+    assert leftover_alerts.load_handled(state) == {key}
+
+    alerting.sender(alerting.record)
+    leftover_reported.update(leftover_report(1, 2))
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [key, key, *sorted(leftover_alerts.load_handled(state) - {key})]
+    assert len(alerting.keys()) == 3
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_an_unusable_leftover_index_preserves_failed_run_delivery(
+    full: bool,
+    alerting: Alerting,
+    leftover_reported: dict[str, object],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = alerting.position.with_name(leftover_alerts.STATE)
+    if full:
+        keys = {f"slimemold-leftover-{value:064x}" for value in range(leftover_alerts.MAX_KEYS)}
+        leftover_alerts.save_handled(state, keys)
+        problem = "leftover alert state is full; kept existing keys"
+    else:
+        state.touch(mode=0o600)
+        state.write_text('{"handled": [')
+        problem = "unreadable leftover alert state; left alone"
+    before = state.read_bytes()
+    failed = alerting.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"], error["error"]) == ("alert", "error", problem)
+    assert (alerting.keys(), state.read_bytes()) == ([f"slimemold-run-{failed}"], before)
+
+
+def test_checking_the_marker_again_between_leftover_sends_preserves_the_next_one(
+    alerting: Alerting, leftover_reported: dict[str, object], policy: Path, marker_dir: Path
+) -> None:
+    leftover_reported.update(leftover_report(1, 2))
+    marker = marker_dir / "paused"
+    set_marker(policy, marker)
+    alerting.sender(f'{alerting.record}\ntouch "{marker}"')
+    assert main(NUDGE) == 0
+    (first,) = alerting.keys()
+    state = alerting.position.with_name(leftover_alerts.STATE)
+    assert leftover_alerts.load_handled(state) == {first}
+
+    marker.unlink()
+    alerting.sender(alerting.record)
+    assert main(NUDGE) == 0
+    again, second = alerting.keys()
+    assert again == first and second != first
+    assert leftover_alerts.load_handled(state) == {first, second}
+
+
+def test_no_leftover_send_starts_after_the_observation_spends_the_budget(
+    alerting: Alerting, leftover_reported: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elapsed = 0.0
+
+    def slow(*args: object) -> object:
+        nonlocal elapsed
+        elapsed += 40
+        return leftover_reported
+
+    monkeypatch.setattr(leftover_alerts, "observe", slow)
+    monkeypatch.setattr("slimemold.cli.time.monotonic", lambda: elapsed)
+    assert main(NUDGE) == 0
+    assert (alerting.keys(), alerting.position.with_name(leftover_alerts.STATE).exists()) == (
+        [],
+        False,
+    )
 
 
 class Digesting(Alerting):
