@@ -144,25 +144,37 @@ def outcome(code: int, printed: str, problem: str) -> None:
     raise RuntimeError(f"{SENDER} send exited {code}: {name or problem.strip()[:TEXT_LIMIT]}")
 
 
-def send(room: str, alert: Alert, env: Mapping[str, str]) -> None:
-    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
+def exchange(
+    argv: list[str], env: Mapping[str, str], text: str | None, timeout: float
+) -> tuple[int, str, str]:
     child = subprocess.Popen(
         argv,
         env=env,
-        stdin=subprocess.PIPE,
+        stdin=subprocess.PIPE if text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
     )
     try:
-        printed, problem = child.communicate(alert.text, timeout=SEND_TIMEOUT)
+        printed, problem = child.communicate(text, timeout=timeout)
     except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
         for stream in (child.stdin, child.stdout, child.stderr):
             if stream is not None:
                 stream.close()
         with contextlib.suppress(subprocess.TimeoutExpired):
             child.wait(CLEANUP_TIMEOUT)
-        raise RuntimeError(f"{SENDER} send timed out after {SEND_TIMEOUT} seconds") from None
-    outcome(child.returncode, printed, problem)
+        raise
+    return child.returncode, printed, problem
+
+
+def send(room: str, alert: Alert, env: Mapping[str, str], *, timeout: float | None = None) -> None:
+    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
+    wait = SEND_TIMEOUT if timeout is None else min(SEND_TIMEOUT, timeout)
+    try:
+        code, printed, problem = exchange(argv, env, alert.text, wait)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{SENDER} send timed out after {wait:g} seconds") from None
+    outcome(code, printed, problem)

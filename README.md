@@ -190,13 +190,25 @@ room = "alerts"
 
 `room` is the stagedoor room the messages go to. The command is fixed: the clock runs `stagedoor send <room> --from slimemold --key <key>` from its own `PATH`, with the message text on standard input. The file chooses a room and nothing else.
 
-After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on and sends one message per failed run: the job, its exit status, when it finished and the error it recorded. A history row it cannot read is reported the same way, since a failed run may be behind it, and so is a failed finish whose start row is unreadable or gone. Each message has one key for good, `slimemold-run-<run id>` or `slimemold-history-row-<seq>`, so a send whose answer was lost is repeated under the same key and stagedoor shows it once. At most three messages go out per run of the clock; the rest follow at the next ones, in order.
+After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on and sends one message per failed run: the job, its exit status, when it finished and the error it recorded. A history row it cannot read is reported the same way, since a failed run may be behind it, and so is a failed finish whose start row is unreadable or gone. Each message has one key for good, `slimemold-run-<run id>` or `slimemold-history-row-<seq>`, so a send whose answer was lost is repeated under the same key and stagedoor shows it once. The clock attempts up to three messages per nudge, stopping sooner if the time budget runs out. The next nudge resumes from the first unsent alert.
 
 Turning alerts on never reports old failures: the first run after the file appears only notes where the history ends. Removing the file forgets that position, so what fails while alerts are off is not reported when they come back.
 
-A send is stopped, with everything it started, after 10 seconds. A send that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run under the same key; it never changes the exit status of the `nudge`. Two answers are final when stagedoor marks them `permanent`, because it then keeps them against the key and would only repeat them: `send_failed` is reported once as an `alert` event with status `undeliverable`, and `send_uncertain`, where the message may or may not have arrived, with status `uncertain`; each names its key, and the clock goes on to the next. Every other failure leaves the alert waiting: an unknown room, so correcting the room delivers it, and a `send_failed` that is not permanent, such as a rate limit. Only one run of the clock sends alerts at a time; a second one leaves them to the next run. How far it got is kept in `alerts.json` in the clock's state directory. If that file is damaged, nothing is sent and it is left as it is for repair, with the same error event.
+A send is stopped, with everything it started, after at most 10 seconds. A send that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run under the same key; it never changes the exit status of the `nudge`. Two answers are final when stagedoor marks them `permanent`, because it then keeps them against the key and would only repeat them: `send_failed` is reported once as an `alert` event with status `undeliverable`, and `send_uncertain`, where the message may or may not have arrived, with status `uncertain`; each names its key, and the clock goes on to the next. Every other failure leaves the alert waiting: an unknown room, so correcting the room delivers it, and a `send_failed` that is not permanent, such as a rate limit. Only one run of the clock sends alerts at a time; a second one leaves them to the next run. How far it got is kept in `alerts.json` in the clock's state directory. If that file is damaged, nothing is sent and it is left as it is for repair, with the same error event.
 
 The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
+
+### Leftover sessions
+
+To also send alerts on verified leftover sessions, place `leftover-alerts.toml` beside `alerts.toml`:
+
+```toml
+enabled = true
+```
+
+This uses the same room and three-message budget. Failed-run and history alerts go first. After the service nudge, the clock gives the inventory reader up to five seconds within the alert step's time budget. It rechecks the pause policy before each leftover send and sends nothing for a partial or unavailable inventory. An alert identifies the launch and why it was flagged; it never stops a process or changes health.
+
+An existing finding can be reported when enabled. Each launch has one key even if its reason changes or it remains listed for days. Confirmed sends and permanent outcomes are kept in `leftover-alerts.json`, separate from the failed-run cursor. If a send fails without a permanent outcome, or the local index is lost, a still-verified launch can be retried under the same key for stagedoor to deduplicate. A damaged or full leftover index withholds new leftover alerts and leaves the index alone; failed-run alerts still go out. Removing the opt-in file stops these alerts without forgetting keys. Older builds ignore both new files.
 
 ## Daily digest
 

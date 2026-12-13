@@ -13,11 +13,13 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from slimemold import __version__, queries, service_policy, trace_links, triggers
+from slimemold import __version__, leftover_alerts, queries, service_policy, trace_links, triggers
 from slimemold import claims as pull_claims
 from slimemold._build import ARCHIVED, build_of
 from slimemold.alerts import (
     BATCH,
+    CLEANUP_TIMEOUT,
+    SEND_TIMEOUT,
     Alert,
     Retained,
     alerts,
@@ -475,7 +477,7 @@ def run_clock(args: argparse.Namespace) -> int:
         run.exit = execute(Sink(record=run.record))
     if args.as_clock and args.command == "nudge" and not run.failure:
         prune_history(store, int(time.time()) - RETENTION)
-        alert_failures(paths, store)
+        send_alerts(paths, store)
         if policy_error is None:
             send_digest(paths, datetime.now())
     return 1 if run.failure else run.exit
@@ -526,7 +528,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     save_progress(state, Progress(f"{now:%Y-%m-%d}", reported))
 
 
-def alert_failures(paths: ClockPaths, store: Path) -> None:
+def send_alerts(paths: ClockPaths, store: Path) -> None:
     try:
         with alerts_lock(paths.state_dir / "alerts.lock"):
             deliver_alerts(paths, store)
@@ -536,7 +538,20 @@ def alert_failures(paths: ClockPaths, store: Path) -> None:
         to_stderr(json.dumps(error_event("alert", exc)))
 
 
+def alert_time_left(deadline: float) -> float:
+    return deadline - time.monotonic() - CLEANUP_TIMEOUT
+
+
+def deliver_one_alert(paths: ClockPaths, room: str, alert: Alert, *, timeout: float) -> None:
+    try:
+        send(room, alert, paths.env, timeout=timeout)
+    except Retained as exc:
+        kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
+        to_stderr(render(kept, time.time()))
+
+
 def deliver_alerts(paths: ClockPaths, store: Path) -> None:
+    deadline = time.monotonic() + BATCH * (SEND_TIMEOUT + CLEANUP_TIMEOUT)
     position = paths.state_dir / "alerts.json"
     room = load_room(paths.config_home / "slimemold/alerts.toml")
     if room is None:
@@ -549,16 +564,45 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
     page = finished_after(store, after)
     due = alerts(page, after)
     for alert in due[:BATCH]:
-        try:
-            send(room, alert, paths.env)
-        except Retained as exc:
-            kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
-            to_stderr(render(kept, time.time()))
+        timeout = alert_time_left(deadline)
+        if timeout <= 0:
+            return
+        deliver_one_alert(paths, room, alert, timeout=timeout)
         save_position(position, alert.through)
+    if alert_time_left(deadline) <= 0:
+        return
     seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
     end = max([after, *seen, *(alert.through for alert in due)])
     if len(due) <= BATCH and end > after:
         save_position(position, end)
+    if len(due) < BATCH:
+        deliver_leftover_alerts(paths, room, BATCH - len(due), deadline)
+
+
+def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: float) -> None:
+    if not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_alerts.CONFIG):
+        return
+    if service_policy.installed_start_decision().decision != "allowed":
+        return
+    state = paths.state_dir / leftover_alerts.STATE
+    handled = leftover_alerts.load_handled(state)
+    timeout = min(leftover_alerts.SCAN_TIMEOUT, alert_time_left(deadline))
+    if timeout <= 0:
+        return
+    report = leftover_alerts.observe(
+        paths.state_dir / "launches", binding_store(paths.env), paths.env, timeout
+    )
+    for alert in leftover_alerts.candidates(report, handled)[:slots]:
+        if len(handled) >= leftover_alerts.MAX_KEYS:
+            raise ValueError("leftover alert state is full; kept existing keys")
+        if service_policy.installed_start_decision().decision != "allowed":
+            return
+        timeout = alert_time_left(deadline)
+        if timeout <= 0:
+            return
+        deliver_one_alert(paths, room, alert, timeout=timeout)
+        handled.add(alert.key)
+        leftover_alerts.save_handled(state, handled)
 
 
 def prune_history(store: Path, before: int) -> None:

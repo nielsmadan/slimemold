@@ -1,0 +1,39 @@
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+
+from slimemold import leftover_alerts
+
+
+def test_a_clock_leftover_opt_in_accepts_no_routing_override(tmp_path: Path) -> None:
+    path = tmp_path / leftover_alerts.CONFIG
+    path.write_text('enabled = true\nroom = "different-room"\n')
+    with pytest.raises(ValueError, match="expected only enabled"):
+        leftover_alerts.enabled(path)
+
+
+def test_timing_out_the_worker_removes_its_private_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launches = tmp_path / "launches"
+    launches.mkdir()
+    record = launches / "existing.json"
+    record.write_text("fixture")
+
+    def interrupted(
+        argv: list[str], env: Mapping[str, str], text: str | None, timeout: float
+    ) -> tuple[int, str, str]:
+        scratch = Path(argv[-1])
+        assert scratch.parent == tmp_path
+        assert scratch.stat().st_mode & 0o777 == 0o700
+        assert timeout == 0.1
+        (scratch / "partial-copy").write_bytes(b"not a usable snapshot")
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(leftover_alerts, "exchange", interrupted)
+    with pytest.raises(RuntimeError, match="leftover-session observation timed out"):
+        leftover_alerts.observe(launches, tmp_path / "bellhop.sqlite", {}, 0.1)
+    assert list(tmp_path.iterdir()) == [launches]
+    assert record.read_text() == "fixture"

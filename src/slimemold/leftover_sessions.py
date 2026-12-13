@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
@@ -285,13 +285,20 @@ def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
     return current
 
 
-def snapshot_bindings(path: Path) -> tuple[StoreVersion, dict[str, Binding]]:
+def snapshot_bindings(
+    path: Path, *, scratch_dir: Path | None = None
+) -> tuple[StoreVersion, dict[str, Binding]]:
     source = store_version(path)
     database, wal, _ = source
     # SQLite's ordinary read-only open can write WAL sidecars.
     if wal is None or not wal.size:
         return source, read_bindings(path, immutable=True)
-    with tempfile.TemporaryDirectory(prefix="slimemold-health-", dir="/tmp") as directory:
+    scratch = (
+        tempfile.TemporaryDirectory(prefix="slimemold-health-", dir="/tmp")
+        if scratch_dir is None
+        else nullcontext(str(scratch_dir))
+    )
+    with scratch as directory:
         snapshot = Path(directory) / path.name
         copy_snapshot_file(path, snapshot, database)
         copy_snapshot_file(companion(path, "-wal"), companion(snapshot, "-wal"), wal)
@@ -405,7 +412,9 @@ def classify(
     return report("partial" if issues else "ok", issues, findings[:FINDING_LIMIT])
 
 
-def inspect(directory: Path, store: Path, now: int) -> dict[str, object]:
+def inspect(
+    directory: Path, store: Path, now: int, *, scratch_dir: Path | None = None
+) -> dict[str, object]:
     try:
         files = member_files(directory)
         if not files:
@@ -417,7 +426,7 @@ def inspect(directory: Path, store: Path, now: int) -> dict[str, object]:
     except (OSError, TypeError, ValueError, RecursionError):
         return report("partial", {"unreadable_launch_record"})
     try:
-        source, current = snapshot_bindings(store)
+        source, current = snapshot_bindings(store, scratch_dir=scratch_dir)
     except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
         return report("unavailable", {"binding_snapshot_unavailable"})
     try:
