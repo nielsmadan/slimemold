@@ -40,6 +40,7 @@ from slimemold.digest import (
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.events import STDOUT, Sink, render, stamp
+from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.leftover_sessions import inspect as leftover_sessions
@@ -52,6 +53,8 @@ from slimemold.nudge import (
     restart_near,
     trigger_id,
 )
+from slimemold.poll import load_settings as load_poll
+from slimemold.poll import survey
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -80,6 +83,7 @@ RETENTION = 30 * DAY
 PRUNE_RUNS = 200
 BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
+POLL_SECONDS = 45
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,6 +122,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
+    poll = commands.add_parser(
+        "poll", help="preview what the fleet's pull requests and main branches call for"
+    )
+    poll.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
     check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
@@ -553,6 +561,28 @@ def clock_command(args: argparse.Namespace) -> int:
         return 1
 
 
+def run_poll(config: Path) -> int:
+    now = time.time()
+    try:
+        settings = load_poll(config)
+    except (ValueError, OSError) as exc:
+        to_stderr(json.dumps(error_event("poll", exc)))
+        return 1
+    if settings is None:
+        STDOUT.write(stamp({"event": "poll", "status": "disabled"}, now))
+        return 0
+    deadline = time.monotonic() + POLL_SECONDS
+    lines, failed = survey(
+        settings,
+        lambda repo: fetch(repo.slug, token_for(repo.slug, os.environ)),
+        Unreachable,
+        lambda: time.monotonic() >= deadline,
+    )
+    for line in lines:
+        STDOUT.write(stamp(line, now))
+    return int(failed)
+
+
 def run_start_check() -> int:
     decision = service_policy.installed_start_decision()
     print(
@@ -590,6 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
+        "poll": lambda: run_poll(args.config),
     }
     if args.command in queries:
         return queries[args.command]()

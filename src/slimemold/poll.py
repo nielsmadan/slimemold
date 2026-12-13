@@ -1,0 +1,356 @@
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from slimemold.layout import valid_name
+
+FAILED = ("FAILURE", "ERROR")
+APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
+DECIDED = (APPROVED, CHANGES)
+STEWARD, NIELS = "steward", "niels"
+TOP = {"dev", "review", "niels", "alerts_room", "reviewers", "repo"}
+REPO = {"lead", "owners", "review", "merged"}
+
+
+@dataclass(frozen=True)
+class Repo:
+    slug: str
+    lead: str | None
+    owners: tuple[str, ...]
+    review: str
+    merged: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Settings:
+    dev: str
+    review: str
+    niels: str
+    alerts_room: str
+    reviewers: Mapping[str, tuple[str, ...]]
+    repos: tuple[Repo, ...]
+
+
+def login(data: Mapping[str, object], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value or not value.replace("-", "").isalnum():
+        raise ValueError(f"{key}: expected a GitHub login")
+    return value
+
+
+def names(value: object, key: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(name, str) and valid_name(name) for name in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError(f"{key}: expected a list of distinct agent names")
+    return tuple(value)
+
+
+def slug(value: str) -> str:
+    owner, _, name = value.partition("/")
+    if not all(part and part.replace("-", "").replace("_", "").isalnum() for part in (owner, name)):
+        raise ValueError(f"repo.{value!r}: expected owner/name")
+    return value
+
+
+def parse_repo(name: str, value: object) -> Repo:
+    key = f"repo.{slug(name)!r}"
+    if not isinstance(value, dict) or value.keys() - REPO:
+        raise ValueError(f"{key}: expected lead or owners, review, merged")
+    lead, review = value.get("lead"), value.get("review", STEWARD)
+    owners = names(value.get("owners", []), f"{key}.owners")
+    if lead is not None and (not isinstance(lead, str) or not valid_name(lead)):
+        raise ValueError(f"{key}.lead: expected an agent name")
+    if (lead is None) == (not owners):
+        raise ValueError(f"{key}: expected exactly one of lead and owners")
+    if review not in (STEWARD, NIELS):
+        raise ValueError(f"{key}.review: expected {STEWARD!r} or {NIELS!r}")
+    return Repo(name, lead, owners, review, names(value.get("merged", []), f"{key}.merged"))
+
+
+def parse_settings(data: Mapping[str, object]) -> Settings:
+    reviewers, repos, room = data.get("reviewers", {}), data.get("repo"), data.get("alerts_room")
+    if data.keys() - TOP:
+        raise ValueError(f"unknown keys: {', '.join(sorted(data.keys() - TOP))}")
+    if not isinstance(room, str) or not valid_name(room):
+        raise ValueError("alerts_room: expected the name of the room that reaches Niels")
+    if not isinstance(reviewers, dict) or not all(valid_name(name) for name in reviewers):
+        raise ValueError("reviewers: expected a table of agent names")
+    if not isinstance(repos, dict) or not repos:
+        raise ValueError("repo: expected at least one repository table")
+    allowed = {name: names(value, f"reviewers.{name}") for name, value in reviewers.items()}
+    if own := [name for name, value in allowed.items() if name in value or not value]:
+        raise ValueError(f"reviewers.{own[0]}: expected other agents")
+    listed = tuple(parse_repo(name, value) for name, value in repos.items())
+    authors = {a for r in listed if r.review == STEWARD for a in (r.lead, *r.owners) if a}
+    if missing := sorted(authors - allowed.keys()):
+        raise ValueError(f"reviewers.{missing[0]}: expected the stewards who may review it")
+    return Settings(
+        login(data, "dev"),
+        login(data, "review"),
+        login(data, "niels"),
+        room,
+        allowed,
+        listed,
+    )
+
+
+def load_settings(path: Path) -> Settings | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        return parse_settings(tomllib.loads(text))
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class Review:
+    author: str
+    state: str
+    commit: str | None
+
+
+@dataclass(frozen=True)
+class Pull:
+    number: int
+    author: str
+    draft: bool
+    head: str
+    checks: str | None
+    mergeable: str
+    requested: frozenset[str]
+    reviews: tuple[Review, ...]
+
+
+@dataclass(frozen=True)
+class Merge:
+    number: int
+    author: str
+    at: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    main: str
+    main_checks: str | None
+    main_pull: int | None
+    pulls: tuple[Pull, ...]
+    merges: tuple[Merge, ...]
+
+
+@dataclass(frozen=True)
+class Seen:
+    agent: str | None = None
+    reviewer: str | None = None
+    review_head: str | None = None
+    red_head: str | None = None
+    conflicted: bool = False
+    answered: tuple[str, ...] = ()
+    niels_after: str | None = None
+    niels_rounds: int = 0
+
+
+@dataclass(frozen=True)
+class RepoMemory:
+    red_main: str | None = None
+    merged_at: str = ""
+    pulls: Mapping[int, Seen] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: str
+    repo: str
+    number: int | None
+    mark: str
+    to: tuple[str, ...] = ()
+    alert: str | None = None
+
+    @property
+    def trigger_id(self) -> str:
+        subject = self.repo if self.number is None else f"{self.repo}#{self.number}"
+        return f"poll:{subject}:{self.kind}:{self.mark}"
+
+
+@dataclass(frozen=True)
+class Outcome:
+    events: tuple[Event, ...]
+    memory: RepoMemory
+    turns: Mapping[str, int]
+
+
+def review_by(pull: Pull, author: str) -> Review | None:
+    return next((review for review in pull.reviews if review.author == author), None)
+
+
+def decided_on_head(pull: Pull, review: Review | None) -> bool:
+    return review is not None and review.commit == pull.head and review.state in DECIDED
+
+
+def reviewer_for(
+    settings: Settings, agent: str, seen: Seen, turns: Mapping[str, int]
+) -> tuple[str | None, Mapping[str, int]]:
+    allowed = settings.reviewers.get(agent, ())
+    if not allowed:
+        return None, turns
+    if seen.reviewer in allowed:
+        return seen.reviewer, turns
+    turn = turns.get(agent, 0)
+    return allowed[turn % len(allowed)], {**turns, agent: turn + 1}
+
+
+def waits_for_niels(settings: Settings, repo: Repo, pull: Pull) -> bool:
+    steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
+    involved = (
+        repo.review == NIELS
+        or settings.niels in pull.requested
+        or (niels is not None and niels.state in (*DECIDED, "DISMISSED"))
+    )
+    approved = decided_on_head(pull, steward) and steward is not None and steward.state == APPROVED
+    ready = (
+        not pull.draft and pull.checks in ("SUCCESS", None) and (repo.review == NIELS or approved)
+    )
+    return involved and ready and not decided_on_head(pull, niels)
+
+
+def observe_pull(
+    settings: Settings, repo: Repo, pull: Pull, seen: Seen, turns: Mapping[str, int]
+) -> tuple[list[Event], Seen, Mapping[str, int]]:
+    events: list[Event] = []
+    agent = repo.lead or seen.agent
+    steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
+
+    def event(kind: str, mark: str, to: Sequence[str] = (), alert: str | None = None) -> None:
+        events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert))
+
+    if agent is not None:
+        if (
+            repo.review == STEWARD
+            and not pull.draft
+            and pull.checks not in FAILED
+            and not decided_on_head(pull, steward)
+            and seen.review_head != pull.head
+        ):
+            reviewer, turns = reviewer_for(settings, agent, seen, turns)
+            if reviewer is not None:
+                event("review", pull.head, [reviewer])
+                seen = replace(seen, reviewer=reviewer, review_head=pull.head)
+        asked = [
+            f"{review.author}:{review.commit}"
+            for review in (steward, niels)
+            if review is not None
+            and review.state == CHANGES
+            and review.commit == pull.head
+            and f"{review.author}:{review.commit}" not in seen.answered
+        ]
+        if asked:
+            event("changes", pull.head, [agent])
+            seen = replace(seen, answered=(*seen.answered, *asked))
+        if pull.checks in FAILED and seen.red_head != pull.head:
+            event("red", pull.head, [agent])
+            seen = replace(seen, red_head=pull.head)
+        if pull.mergeable == "CONFLICTING" and not seen.conflicted:
+            event("conflict", pull.head, [agent])
+            seen = replace(seen, conflicted=True)
+    else:
+        event("unclaimed", pull.head)
+    if pull.mergeable == "MERGEABLE":
+        seen = replace(seen, conflicted=False)
+    after = "" if niels is None else f"{niels.commit}:{niels.state}"
+    if waits_for_niels(settings, repo, pull) and seen.niels_after != after:
+        round_ = seen.niels_rounds + 1
+        name = repo.slug.partition("/")[2]
+        key = f"{name}-pr-{pull.number}-review" + ("" if round_ == 1 else f"-{round_}")
+        event("niels", str(round_), alert=key)
+        seen = replace(seen, niels_after=after, niels_rounds=round_)
+    return events, seen, turns
+
+
+def observe(
+    settings: Settings,
+    repo: Repo,
+    memory: RepoMemory | None,
+    turns: Mapping[str, int],
+    snapshot: Snapshot,
+) -> Outcome:
+    known = memory or RepoMemory()
+    events: list[Event] = []
+    pulls: dict[int, Seen] = {}
+    for pull in snapshot.pulls:
+        if pull.author != settings.dev:
+            continue
+        found, pulls[pull.number], turns = observe_pull(
+            settings, repo, pull, known.pulls.get(pull.number, Seen()), turns
+        )
+        events.extend(found)
+    merges = sorted(
+        (m for m in snapshot.merges if m.author == settings.dev and m.at > known.merged_at),
+        key=lambda merge: merge.at,
+    )
+    for merge in merges:
+        agent = repo.lead or known.pulls.get(merge.number, Seen()).agent
+        to = tuple(dict.fromkeys([*([agent] if agent else []), *repo.merged]))
+        if to:
+            events.append(Event("merged", repo.slug, merge.number, merge.at, to))
+    red_main = known.red_main
+    if snapshot.main_checks in FAILED and known.red_main != snapshot.main:
+        author = None if snapshot.main_pull is None else known.pulls.get(snapshot.main_pull)
+        agent = repo.lead or (author.agent if author else None)
+        events.append(
+            Event("red-main", repo.slug, None, snapshot.main, (agent,) if agent else repo.owners)
+        )
+        red_main = snapshot.main
+    remembered = RepoMemory(
+        red_main, max([known.merged_at, *(m.at for m in snapshot.merges)]), pulls
+    )
+    return Outcome(() if memory is None else tuple(events), remembered, turns)
+
+
+def describe(event: Event) -> dict[str, object]:
+    return {
+        "event": "poll",
+        "status": "preview",
+        "kind": event.kind,
+        "repo": event.repo,
+        "number": event.number,
+        "to": list(event.to),
+        "alert": event.alert,
+        "trigger": event.trigger_id,
+    }
+
+
+def survey(
+    settings: Settings,
+    read: Callable[[Repo], Snapshot],
+    unreachable: type[Exception],
+    expired: Callable[[], bool],
+) -> tuple[list[dict[str, object]], bool]:
+    lines: list[dict[str, object]] = []
+    turns: Mapping[str, int] = {}
+    failed = False
+    for repo in settings.repos:
+        if expired():
+            lines.append({"event": "poll", "status": "skipped", "repo": repo.slug})
+            continue
+        try:
+            snapshot = read(repo)
+        except unreachable as exc:
+            lines.append(
+                {"event": "poll", "status": "unreachable", "repo": repo.slug, "error": str(exc)}
+            )
+            continue
+        except ValueError as exc:
+            failed = True
+            lines.append({"event": "poll", "status": "error", "repo": repo.slug, "error": str(exc)})
+            continue
+        merged = max((merge.at for merge in snapshot.merges), default="")
+        outcome = observe(settings, repo, RepoMemory(merged_at=merged), turns, snapshot)
+        turns = outcome.turns
+        lines.extend(describe(event) for event in outcome.events)
+    return lines, failed
