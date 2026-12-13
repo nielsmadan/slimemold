@@ -1,9 +1,12 @@
+import fcntl
 import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -328,3 +331,538 @@ def test_a_store_the_run_could_not_write_is_not_pruned(
     assert main(["nudge", "--as-clock", "--apply"]) == 1
     reported = [json.loads(line)["event"] for line in capsys.readouterr().err.splitlines()]
     assert reported == ["store"]
+
+
+TICK = ["tick", "--as-clock", "--apply"]
+NUDGE = ["nudge", "--as-clock", "--apply"]
+
+
+class Alerting:
+    def __init__(self, clock_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.config = clock_home.parents[3] / ".config/slimemold"
+        self.position = clock_home / "alerts.json"
+        self.sent = tmp_path / "alerts-sent"
+        self.script = tmp_path / "stagedoor"
+        self.store = clock_home / NAME
+        self.record = (
+            f'{{ echo "$@"; cat; echo; echo "$HOME"; }} >> {self.sent}\n'
+            """echo '{"ok": true, "id": 1}'"""
+        )
+        without_nudges(clock_home)
+        self.sender(self.record)
+        monkeypatch.setattr("slimemold.alerts.SENDER", str(self.script))
+        self.enable()
+
+    def enable(self) -> None:
+        (self.config / "alerts.toml").write_text('room = "sample-room"\n')
+
+    def sender(self, body: str) -> None:
+        self.script.write_text(f"#!/bin/sh\n{body}\n")
+        self.script.chmod(0o700)
+
+    def failed_tick(self) -> str:
+        schedule = self.config / "schedule.jsonl"
+        schedule.write_text("not a schedule\n")
+        assert main(TICK) == 1
+        schedule.write_text("")
+        return read(self.store).records[-1].entry.run_id
+
+    def messages(self) -> list[str]:
+        return self.sent.read_text().splitlines() if self.sent.exists() else []
+
+    def keys(self) -> list[str]:
+        return [line.split()[-2] for line in self.messages()[::3]]
+
+
+@pytest.fixture
+def alerting(
+    clock_home: Path, policy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Alerting:
+    return Alerting(clock_home, tmp_path, monkeypatch)
+
+
+def test_turning_alerts_on_sends_nothing_from_earlier_history(alerting: Alerting) -> None:
+    alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.messages() == []
+    last = read(alerting.store).records[-1].seq
+    assert json.loads(alerting.position.read_text()) == {"after": last}
+
+
+def test_turning_alerts_off_and_on_again_skips_what_failed_in_between(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    (alerting.config / "alerts.toml").unlink()
+    alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert not alerting.position.exists()
+    alerting.enable()
+    assert main(NUDGE) == 0
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{later}"]
+
+
+def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    failed = alerting.failed_tick()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    arguments, text, home = alerting.messages()
+    assert arguments == f"send sample-room --from slimemold --key slimemold-run-{failed} --json"
+    assert text.startswith("clock-tick failed with exit 1 at ") and text.endswith(
+        " UTC: line 1: Expecting value: line 1 column 1 (char 0)"
+    )
+    assert home == str(alerting.config.parents[1])
+    last = read(alerting.store).records[-1].seq
+    assert json.loads(alerting.position.read_text()) == {"after": last}
+
+
+def test_an_alert_that_cannot_be_sent_is_reported_and_tried_again(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_text()
+    failed = alerting.failed_tick()
+    alerting.sender("echo no route >&2; exit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("alert", "error")
+    assert error["error"] == f"{alerting.script} send exited 3: no route"
+    assert alerting.position.read_text() == before
+    alerting.sender(alerting.record)
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_a_send_whose_acknowledgement_is_lost_is_retried_under_the_same_key(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    failed = [alerting.failed_tick() for _ in range(5)]
+    refusal = """echo '{"ok": false, "error": {"code": "busy", "permanent": false}}'"""
+    alerting.sender(f"{alerting.record.splitlines()[0]}\n{refusal}\nexit 3")
+    assert main(NUDGE) == 0
+    alerting.sender(alerting.record)
+    assert (main(NUDGE), main(NUDGE), main(NUDGE)) == (0, 0, 0)
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in [failed[0], *failed]]
+
+
+def test_at_most_three_alerts_go_out_per_nudge_and_the_rest_follow(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    failed = [alerting.failed_tick() for _ in range(5)]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in failed[:3]]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{run}" for run in failed]
+
+
+def test_a_damaged_position_sends_nothing_and_is_kept_for_repair(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    good = alerting.position.read_text()
+    failed = alerting.failed_tick()
+    alerting.position.write_text(good[:5])
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert "unreadable alert position" in json.loads(capsys.readouterr().err)["error"]
+    assert (alerting.position.read_text(), alerting.messages()) == (good[:5], [])
+    alerting.position.write_text(good)
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_a_failed_run_with_a_damaged_start_is_alerted_as_an_unreadable_row(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        (start,) = connection.execute(
+            "SELECT max(seq) FROM events WHERE kind = 'run-start'"
+        ).fetchone()
+        connection.execute("UPDATE events SET body = '{}' WHERE seq = ?", (start,))
+    damaged = read(alerting.store).records[-1].entry.run_id
+    assert (main(TICK), main(NUDGE)) == (0, 0)
+    assert alerting.keys() == [f"slimemold-history-row-{start}", f"slimemold-run-{damaged}"]
+    assert "unreadable (invalid run-start body)" in alerting.messages()[1]
+    assert main(NUDGE) == 0
+    assert len(alerting.keys()) == 2
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [("send_failed", "undeliverable"), ("send_uncertain", "uncertain")]
+)
+def test_an_outcome_stagedoor_keeps_for_a_key_is_reported_and_later_alerts_go_out(
+    code: str, status: str, alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    kept = alerting.failed_tick()
+    refusal = {"code": code, "message": "telegram said no", "permanent": True}
+    alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    reported = json.loads(capsys.readouterr().err)
+    assert {k: reported[k] for k in ("event", "status", "key", "error")} == {
+        "event": "alert",
+        "status": status,
+        "key": f"slimemold-run-{kept}",
+        "error": f"{code}: telegram said no",
+    }
+    alerting.sender(alerting.record)
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{later}"]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        {"code": "unknown_room", "message": "no such room", "permanent": True},
+        {"code": "send_failed", "message": "429", "permanent": False, "retry_after": 30},
+    ],
+)
+def test_an_alert_refused_without_a_kept_outcome_stays_pending_until_it_goes_through(
+    refusal: dict[str, object], alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_text()
+    pending = alerting.failed_tick()
+    alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["status"], error["error"]) == (
+        "error",
+        f"{alerting.script} send exited 3: {refusal['code']}",
+    )
+    assert alerting.position.read_text() == before
+    alerting.sender(alerting.record)
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{pending}"]
+
+
+def test_a_failed_finish_whose_start_became_unreadable_earlier_is_alerted_once(
+    alerting: Alerting,
+) -> None:
+    insert = "INSERT INTO events (at, run_id, trigger_id, kind, body) VALUES (?, ?, NULL, ?, ?)"
+    assert main(NUDGE) == 0
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        connection.execute(insert, (int(time.time()), "run_open", "run-start", "{}"))
+    assert main(NUDGE) == 0
+    with closing(sqlite3.connect(alerting.store)) as connection, connection:
+        connection.execute(insert, (int(time.time()), "run_open", "run-finish", '{"exit": 1}'))
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    assert alerting.keys()[-1:] == ["slimemold-run-run_open"]
+    assert alerting.keys().count("slimemold-run-run_open") == 1
+    assert "start row is unreadable or missing" in alerting.messages()[-2]
+
+
+def test_alerting_that_is_already_under_way_is_left_to_the_next_nudge(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_text()
+    failed = alerting.failed_tick()
+    capsys.readouterr()
+    with (alerting.position.parent / "alerts.lock").open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        assert main(NUDGE) == 0
+    assert (capsys.readouterr().err, alerting.messages()) == ("", [])
+    assert alerting.position.read_text() == before
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_a_timed_out_sender_is_given_up_on_even_if_a_helper_keeps_its_output_open(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    helper = "import os, time; os.setsid(); time.sleep(20)"
+    alerting.sender(f'{sys.executable} -c "{helper}" &\nsleep 30')
+    monkeypatch.setattr("slimemold.alerts.SEND_TIMEOUT", 0.5)
+    capsys.readouterr()
+    began = time.monotonic()
+    assert main(NUDGE) == 0
+    assert time.monotonic() - began < 10
+    assert "timed out" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_a_hung_sender_is_stopped_with_everything_it_started(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    alerting.sender("sleep 30\necho late")
+    monkeypatch.setattr("slimemold.alerts.SEND_TIMEOUT", 0.2)
+    capsys.readouterr()
+    began = time.monotonic()
+    assert main(NUDGE) == 0
+    assert time.monotonic() - began < 10
+    assert "timed out" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_without_an_alerts_file_nothing_is_sent_or_remembered(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (alerting.config / "alerts.toml").unlink()
+    alerting.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert capsys.readouterr().err == ""
+    assert not alerting.position.exists() and alerting.messages() == []
+
+
+class Digesting(Alerting):
+    def enable(self) -> None:
+        self.watched = self.config.parents[1] / "state/incidents"
+        self.watched.mkdir(parents=True, exist_ok=True)
+        (self.config / "digest.toml").write_text(
+            'room = "sample-room"\nat = "08:00"\nwatch = ["~/state/incidents"]\n'
+            'backlog = "~/state/backlog.md"\n[next]\nsample = "~/state/sample.md"\n'
+        )
+        self.backlog = self.watched.parent / "backlog.md"
+        self.backlog.write_text(
+            "## Open\n\n2. **Second item** (Sample).\n\n## Done\n\n- First item: live.\n"
+        )
+        (self.watched.parent / "sample.md").write_text("## Next\n\nTake the second item.\n")
+        self.progress = self.position.with_name("digest.json")
+
+    def keys(self) -> list[str]:
+        return [line.split()[-2] for line in self.messages() if line.startswith("send ")]
+
+    def at(self, monkeypatch: pytest.MonkeyPatch, hour: int, day: int = 0) -> str:
+        moment = datetime.now().replace(hour=hour, minute=5) + timedelta(days=day)
+
+        class Fixed(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> "Fixed":
+                return cls.fromtimestamp(moment.timestamp())
+
+        monkeypatch.setattr("slimemold.cli.datetime", Fixed)
+        return f"{moment:%Y-%m-%d}"
+
+
+@pytest.fixture
+def digesting(
+    clock_home: Path, policy: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Digesting:
+    return Digesting(clock_home, tmp_path, monkeypatch)
+
+
+def test_the_digest_goes_out_once_a_day_after_its_time(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (digesting.watched / "old.md").write_text("")
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    assert digesting.messages() == []
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": None,
+        "seen": {str(digesting.watched): ["old.md"], str(digesting.backlog): ["First item: live"]},
+        "pending": None,
+    }
+    (digesting.watched / "new.md").write_text("")
+    digesting.backlog.write_text(
+        "## Open\n\n3. **Third item.**\n\n## Done\n\n- Second item (Sample): live.\n- First item: live.\n"
+    )
+    today = digesting.at(monkeypatch, 9)
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    sent = digesting.messages()
+    assert sent[0] == f"send sample-room --from slimemold --key slimemold-digest-{today} --json"
+    assert sent[1].startswith("Slime Mold, ") and sent[1].endswith(today)
+    assert sent[2:-1] == [
+        "",
+        "Finished since the last digest:",
+        "- Second item (Sample)",
+        "",
+        "The plan, in order:",
+        "3. Third item",
+        "",
+        "Next:",
+        "sample: Take the second item.",
+        "",
+        "New in incidents: new.md",
+    ]
+    assert len(digesting.keys()) == 1
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": today,
+        "seen": {
+            str(digesting.watched): ["new.md", "old.md"],
+            str(digesting.backlog): ["First item: live", "Second item (Sample)"],
+        },
+        "pending": None,
+    }
+    tomorrow = digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{today}", f"slimemold-digest-{tomorrow}"]
+
+
+def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_news(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    (digesting.watched / "new.md").write_text("")
+    today = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("digest", "error")
+    assert json.loads(digesting.progress.read_text())["sent"] is None
+    digesting.sender(f"{digesting.record.splitlines()[0]}\necho no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    (digesting.watched / "new.md").unlink()
+    (digesting.watched / "after-attempt.md").write_text("")
+    digesting.sender(digesting.record)
+    assert main(NUDGE) == 0
+    lines = digesting.messages()
+    half = len(lines) // 2
+    assert lines[:half] == lines[half:] and "New in incidents: new.md" in lines
+    assert digesting.keys() == [f"slimemold-digest-{today}"] * 2
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.messages()[-2] == "New in incidents: after-attempt.md"
+
+
+def test_a_saved_digest_is_sent_again_even_when_the_backlog_can_no_longer_be_read(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    today = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    pending = json.loads(digesting.progress.read_text())["pending"]
+    digesting.backlog.write_bytes(b"\xff\n")
+    digesting.sender(digesting.record)
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert capsys.readouterr().err == ""
+    assert digesting.keys() == [f"slimemold-digest-{today}"]
+    assert "\n".join(digesting.messages()[1:-1]) == pending["text"]
+    assert json.loads(digesting.progress.read_text()) == {
+        "sent": today,
+        "seen": pending["seen"],
+        "pending": None,
+    }
+
+
+def test_a_backlog_added_to_a_running_digest_is_known_from_the_first_run_on(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yesterday = digesting.at(monkeypatch, 9, day=-1)
+    digesting.progress.parent.mkdir(parents=True, exist_ok=True)
+    digesting.progress.write_text(
+        json.dumps({"sent": yesterday, "seen": {str(digesting.watched): []}, "pending": None})
+    )
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    assert json.loads(digesting.progress.read_text())["seen"] == {
+        str(digesting.watched): [],
+        str(digesting.backlog): ["First item: live"],
+    }
+    with digesting.backlog.open("a") as board:
+        board.write("- Second item (Sample): live.\n")
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    assert "- Second item (Sample)" in digesting.messages()
+
+
+def test_a_missing_backlog_is_reported_and_nothing_old_is_news_when_it_returns(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    original = digesting.backlog.read_text()
+    digesting.backlog.unlink()
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    absent = digesting.messages()
+    assert "The backlog could not be read, so what was finished and the plan are missing." in absent
+    digesting.backlog.write_text(original)
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert "Nothing was finished since the last digest." in digesting.messages()[len(absent) :]
+
+
+def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    (digesting.watched / "lost.md").write_text("")
+    today = digesting.at(monkeypatch, 9)
+    refusal = {"code": "send_failed", "message": "rejected", "permanent": True}
+    digesting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    reported = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(r["status"], r["key"]) for r in reported] == [
+        ("undeliverable", f"slimemold-digest-{today}")
+    ]
+    digesting.sender(digesting.record)
+    tomorrow = digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{tomorrow}"]
+    assert digesting.messages()[-2] == "New in incidents: lost.md"
+
+
+def test_a_digest_delivered_late_on_the_next_morning_is_that_day_s_only_digest(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0
+    yesterday = digesting.at(monkeypatch, 9)
+    digesting.sender("echo no route >&2; exit 3")
+    assert main(NUDGE) == 0
+    digesting.sender(digesting.record)
+    digesting.at(monkeypatch, 7, day=1)
+    assert main(NUDGE) == 0
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{yesterday}"]
+    day_after = digesting.at(monkeypatch, 9, day=2)
+    assert main(NUDGE) == 0
+    assert digesting.keys() == [f"slimemold-digest-{yesterday}", f"slimemold-digest-{day_after}"]
+
+
+def test_a_known_file_that_went_away_and_came_back_is_not_news(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (digesting.watched / "known.md").write_text("")
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    (digesting.watched / "known.md").unlink()
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    (digesting.watched / "known.md").write_text("")
+    digesting.at(monkeypatch, 9, day=2)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 3
+    assert not [line for line in digesting.messages() if line.startswith("New in")]
+
+
+def test_no_digest_goes_out_while_the_installed_policy_cannot_be_read(
+    digesting: Digesting, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 9)
+    policy.write_text("clock_recipients = 5\n")
+    assert main(NUDGE) == 1
+    assert digesting.messages() == [] and not digesting.progress.exists()
+    policy.write_text(RECIPIENTS)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 1
+
+
+def test_without_a_digest_file_nothing_is_sent_or_remembered(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    (digesting.config / "digest.toml").unlink()
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert len(digesting.keys()) == 1 and not digesting.progress.exists()

@@ -13,11 +13,13 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import pairwise
 from pathlib import Path
 
 from slimemold.bindings import binding_store
 from slimemold.child_io import forward_stop, readable
 from slimemold.claude_hook import event_message
+from slimemold.launch_records import Kind, harness_env, watch_child
 from slimemold.self_exit import Owner, ancestors, bound_ancestor, caller, peer_pid, processes
 
 IO_ERRORS = (
@@ -186,14 +188,18 @@ def launch(args: list[str]) -> int:
         endpoint = str(Path(directory) / "request")
         server.bind(endpoint)
         server.listen(8)
-        env = {**os.environ, "SLIMEMOLD_EXIT_ADAPTER": endpoint}
+        env = {**harness_env(os.environ), "SLIMEMOLD_EXIT_ADAPTER": endpoint}
         db = binding_store(env)
         gate = Gate()
         route = "/" + secrets.token_hex(16)
         url = f"http://127.0.0.1:{http.server_port}{route}"
+        options = args[: args.index("--")] if "--" in args else args
+        ids = [value for flag, value in pairwise(options) if flag == "--session-id"]
+        session = ids[0] if len(ids) == 1 else None
         with (
             subprocess.Popen(["claude", "--settings", hooks(url), *args], env=env) as child,
             forward_stop(child.terminate),
+            watch_child(Kind.CLAUDE, child, os.environ, session),
         ):
             http.RequestHandlerClass = hook_handler(child, db, gate, route)
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)

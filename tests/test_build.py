@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from slimemold._build import ARCHIVED, Build, commit_of
+from slimemold import __version__
+from slimemold._build import ARCHIVED, Build, build_of, commit_of
 from slimemold.cli import main
 from slimemold.store import NAME
 
@@ -35,6 +36,14 @@ def test_a_full_commit_id_is_kept(commit: str) -> None:
     assert commit_of(commit) == commit
 
 
+def test_a_build_with_a_commit_names_it_in_its_version() -> None:
+    assert build_of("1.2.3", SHA) == Build("1.2.3+0123456789ab", SHA)
+
+
+def test_a_build_without_a_commit_keeps_the_release_version() -> None:
+    assert build_of("1.2.3", PLACEHOLDER) == Build("1.2.3", None)
+
+
 def test_a_build_from_git_archive_reports_its_commit(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     shutil.copytree(
@@ -50,14 +59,21 @@ def test_a_build_from_git_archive_reports_its_commit(tmp_path: Path) -> None:
     head = git(repo, "rev-parse", "HEAD").decode().strip()
     with tarfile.open(fileobj=io.BytesIO(git(repo, "archive", "HEAD"))) as archive:
         archive.extractall(tmp_path / "out", filter="data")
-    health = subprocess.run(
-        [sys.executable, "-m", "slimemold", "health", "--json", "--state-dir", str(tmp_path / "s")],
-        env={**os.environ, "PYTHONPATH": str(tmp_path / "out/src")},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert json.loads(health.stdout)["commit"] == head
+
+    def archived(*args: str) -> str:
+        return subprocess.run(
+            [sys.executable, "-m", "slimemold", *args],
+            env={**os.environ, "PYTHONPATH": str(tmp_path / "out/src")},
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+
+    version = f"{__version__}+{head[:12]}"
+    health = json.loads(archived("health", "--json", "--state-dir", str(tmp_path / "s")))
+    assert archived("--version") == f"slimemold {version}\n"
+    assert (health["version"], health["commit"]) == (version, head)
 
 
 def output(argv: list[str], capsys: pytest.CaptureFixture[str]) -> dict[str, object]:

@@ -13,6 +13,10 @@ command = ["/path/to/slimemold-env/bin/python", "-I", "-m", "slimemold.codex_hos
 server_command = ["/path/to/slimemold-env/bin/python", "-I", "-m", "slimemold.codex_host", "app-server"]
 ```
 
+Before Bellhop's arguments the adapter accepts `-c`/`--config` pairs. Any other option is refused, with one exception: a standalone `--dangerously-bypass-hook-trust` on the terminal invocation, which the adapter passes to Codex unchanged.
+
+**That option is a trust decision by the operator, not a convenience.** It is accepted only on the terminal's arguments, but its effect is not limited to the terminal: Codex 0.172.0 sends it to the paired app-server as an override for the thread, and the server then runs every enabled hook without the persisted trust it normally requires. Codex warns at startup: "Enabled hooks may run without review for this invocation." A hook that is new or has changed since it was last reviewed runs as it is. Opt a launcher in only where the hook sources are vetted another way, for example hooks generated from a reviewed repository into a home the session cannot edit, and check the enabled hooks before adding the option. Without it, a new or changed hook stops an unattended start at Codex's review screen until a person approves it.
+
 Keep the real `codex` on the launcher's PATH. A running session does not acquire the adapter retroactively. The adapter is verified for `codex-cli 0.172.0` on macOS; other Codex versions launch without it. It expects a private Bellhop runtime directory and an absolute tmux socket in the schema-3 binding.
 
 The app-server registers a stdio MCP server named `slimemold`, with one tool, `exit`, and no target argument. Codex supplies the calling thread ID on its native tool transport. The owner checks the transport process's ancestry and pipe endpoints, its bound PID and start time, the matching root thread and socket in Bellhop, and the paired terminal under the same pane. A different thread on the same server cannot initiate shutdown. A repeated accepted request does not send another signal.

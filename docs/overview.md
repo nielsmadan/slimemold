@@ -1,0 +1,18 @@
+# Documentation map
+
+Slime Mold runs a fleet of coding agents on one Mac. It has two parts: the `slimemold` CLI
+(`src/slimemold/`), which syncs agent definitions into bellhop launch entries and runs the
+scheduler clock, nudge, run history, health and self-check; and the deploy watchdog
+(`watchdog/`), a separate Rust service that judges each deploy and holds the kill switch.
+
+- [README](../README.md): what Slime Mold is and the user-facing contract of every command.
+- [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
+  interface between the two parts.
+- [Codex restart isolation](codex-restart.md): how a Codex steward launch is set up, approved and
+  restarted.
+- [Watchdog](../watchdog/README.md): how it judges a deploy, alerts, the kill switch, config and
+  installation.
+- [AGENTS.md](../AGENTS.md): commands, layout and conventions for working on the code.
+- [Changelog](../CHANGELOG.md): released versions, written by `curtains`.
+
+Open work: cadet project `slimemold`.

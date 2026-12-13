@@ -1,0 +1,67 @@
+# AGENTS.md
+
+This file is the canonical coding-agent guidance for slimemold.
+
+## Project
+
+Slime Mold runs a fleet of coding agents on one Mac: the `slimemold` Python CLI (sync of agent
+definitions into bellhop launch entries, the scheduler clock, nudge, health and self-check) and a
+Rust deploy watchdog with a kill switch in `watchdog/`. `README.md` is the user-facing contract;
+the [documentation map](docs/overview.md) links the rest.
+
+## Commands
+
+```sh
+just setup            # uv sync --all-groups and lefthook install
+just check            # check-python (check-static + coverage) and check-watchdog
+just check-static     # ruff lint, ruff format check, strict mypy
+just test             # pytest -q
+just coverage         # the suite with branch coverage; fails under 80%
+just check-watchdog   # cargo fmt --check, clippy -D warnings, cargo test (in watchdog/)
+just format           # ruff format and cargo fmt (writes)
+just build            # sdist, then the wheel built from it
+just check-dist       # build, then install each archive in a fresh venv and smoke-test it
+just release          # cut a release with curtains (--dry-run previews)
+```
+
+The pre-push hook runs `just check-static` and `just coverage` through `curtains run`, so pushing
+needs `curtains` on `PATH` and lets `just release` skip checks the push already passed;
+`just check-watchdog` runs unwrapped after them. CI runs `check-python` on Ubuntu, the watchdog on
+macOS only when `watchdog/` or `ci.yml` changed, and `check-dist` on macOS for pushes to `main`,
+the OS of the release workflow's verify job. That job runs the workflow checkout's recipes
+against the tagged `release-source` tree (`just --justfile ../Justfile --working-directory .`).
+`scripts/release.py` is the stdlib-only helper the release policy (`scripts/release.json`) and
+workflow call, covered by `tests/test_release.py`.
+
+## Layout
+
+- `src/slimemold/`: the CLI. `cli.py` dispatches; `sync.py` renders launch entries; `tick.py`,
+  `schedule.py`, `journal.py` and `clock_io.py` are the clock; `nudge.py`; `store.py` is the
+  append-only run history (`history.sqlite3`); `health.py` and `selfcheck.py` produce the
+  contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
+  `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
+  remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
+  belongs to.
+- Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
+  `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
+- `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
+  and example config live beside it.
+- `tests/`: pytest per module; `pi-adapter.test.mjs` runs from `test_lifecycle_recovery.py` and
+  is skipped without Node 22.18+.
+
+## Conventions and gotchas
+
+- Python 3.13, standard library only at runtime (`dependencies = []`). Ruff at 100 columns,
+  strict mypy over `src` and `tests`, pytest turns warnings into errors.
+- The watchdog never imports or links Slime Mold code. [docs/health-contract.md](docs/health-contract.md)
+  is the whole interface between them: a compatible addition keeps `schema_version`, anything else
+  raises it, and both sides change together.
+- Refusing is the safe default: self-exit, the pause check and `policy start-check` fail closed
+  on stale, ambiguous or unverifiable evidence. Do not add fallbacks that guess.
+- Health and history report only what was observed. A gap or a missing row is unknown, never
+  proof that nothing ran.
+- Nothing private in the repo: no hostnames, personal paths, account names or client details;
+  examples use made-up names.
+- `CHANGELOG.md` is written by `curtains` at release time; never edit it by hand.
+
+Never run `just release`, tag, publish or install anything globally unless the user asks.

@@ -9,15 +9,43 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
-from slimemold._build import ARCHIVED, Build, commit_of
+from slimemold import claims as pull_claims
+from slimemold._build import ARCHIVED, build_of
+from slimemold.alerts import (
+    BATCH,
+    Alert,
+    Retained,
+    alerts,
+    load_position,
+    load_room,
+    save_position,
+    send,
+)
+from slimemold.alerts import lock as alerts_lock
+from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
+from slimemold.digest import (
+    Progress,
+    Sources,
+    backlog_of,
+    draft,
+    listing,
+    load_progress,
+    save_progress,
+)
+from slimemold.digest import load_settings as load_digest
+from slimemold.digest import read as read_notes
 from slimemold.events import STDOUT, Sink, render, stamp
+from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
+from slimemold.layout import valid_name
+from slimemold.leftover_sessions import inspect as leftover_sessions
 from slimemold.nudge import (
     NudgeSettings,
     State,
@@ -27,9 +55,11 @@ from slimemold.nudge import (
     restart_near,
     trigger_id,
 )
+from slimemold.poll import load_settings as load_poll
+from slimemold.poll import survey
 from slimemold.restart_health import read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
-from slimemold.self_exit import request_exit
+from slimemold.self_exit import caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
@@ -40,6 +70,8 @@ from slimemold.store import (
     Run,
     connect,
     contended,
+    finished_after,
+    latest_seq,
     new_run_id,
     prune,
     record_observation,
@@ -52,13 +84,14 @@ from slimemold.tick import Dispatch, TickExpired, tick
 PROBLEM_LIMIT = 20
 RETENTION = 30 * DAY
 PRUNE_RUNS = 200
-BUILD = Build(__version__, commit_of(ARCHIVED))
+BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
+POLL_SECONDS = 45
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
     rollback = commands.add_parser(
@@ -92,6 +125,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
+    poll = commands.add_parser(
+        "poll", help="preview what the fleet's pull requests and main branches call for"
+    )
+    pr = commands.add_parser("pr", help="tell the poll which agent a pull request belongs to")
+    claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
+        "claim", help="record the calling fleet agent as a pull request's agent"
+    )
+    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    for command in (poll, claim):
+        command.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+        command.add_argument("--state-dir", type=Path, help="clock state directory")
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
     check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
@@ -223,7 +267,8 @@ def run_query(args: argparse.Namespace) -> int:
 def run_health(args: argparse.Namespace) -> int:
     now = int(time.time())
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    path = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
+    clock = (state_home / "slimemold/clock").absolute()
+    path = (args.state_dir or clock).absolute() / NAME
     try:
         page = window(path, now - DAY, JOBS) if history_exists(path) else None
     except STORE_ERRORS as exc:
@@ -239,6 +284,17 @@ def run_health(args: argparse.Namespace) -> int:
     restarts = read_restart_evidence(path.parent, now)
     decision = service_policy.installed_start_decision() if restarts.misses else None
     report = document(Observations(page.records, launchd, noted, restarts, decision), now, BUILD)
+    if path.parent == clock:
+        try:
+            report["leftover_sessions"] = leftover_sessions(
+                clock / "launches", state_home / BINDINGS_FILE, now
+            )
+        except Exception:  # noqa: BLE001
+            report["leftover_sessions"] = {
+                "status": "unavailable",
+                "issues": ["observation_failed"],
+                "findings": [],
+            }
     print(json.dumps(report))
     jobs = report["jobs"]
     return int(not all(job["healthy"] for job in jobs)) if isinstance(jobs, list) else 1
@@ -251,7 +307,7 @@ def run_selfcheck(args: argparse.Namespace) -> int:
     config = args.config or config_home / "slimemold/config.toml"
     store = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
     checks = [
-        attempt("binary_starts", lambda: f"slimemold {__version__}"),
+        attempt("binary_starts", lambda: f"slimemold {BUILD.version}"),
         attempt("config_parses", partial(config_parses, config, home)),
         attempt("store_opens", partial(store_opens, store)),
         attempt("jobs_loaded", partial(jobs_loaded, args.launchd_label, os.getuid())),
@@ -292,7 +348,7 @@ def failing(run: Run) -> Iterator[None]:
 
 
 def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[Run]:
-    start = {"job": job, "version": __version__, "service": service, "pid": os.getpid()}
+    start = {"job": job, "version": BUILD.version, "service": service, "pid": os.getpid()}
     return recording(path, start, new_run_id(), Clock(), report_store)
 
 
@@ -414,7 +470,90 @@ def run_clock(args: argparse.Namespace) -> int:
         run.exit = execute(Sink(record=run.record))
     if args.as_clock and args.command == "nudge" and not run.failure:
         prune_history(store, int(time.time()) - RETENTION)
+        alert_failures(paths, store)
+        if policy_error is None:
+            send_digest(paths, datetime.now())
     return 1 if run.failure else run.exit
+
+
+def send_digest(paths: ClockPaths, now: datetime) -> None:
+    try:
+        with alerts_lock(paths.state_dir / "digest.lock"):
+            deliver_digest(paths, now)
+    except BlockingIOError:
+        return
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("digest", exc)))
+
+
+def deliver_digest(paths: ClockPaths, now: datetime) -> None:
+    state = paths.state_dir / "digest.json"
+    settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
+    if settings is None:
+        state.unlink(missing_ok=True)
+        return
+    progress = load_progress(state)
+    if progress is None or progress.pending is None:
+        drafted = draft(
+            settings,
+            progress,
+            Sources(
+                listing(settings.watch),
+                None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
+                {name: read_notes(file) for name, file in settings.next},
+            ),
+            now,
+        )
+        if drafted != progress:
+            save_progress(state, drafted)
+        progress = drafted
+    pending = progress.pending
+    if pending is None:
+        return
+    key = f"slimemold-digest-{pending.date}"
+    reported = pending.seen
+    try:
+        send(pending.room, Alert(key, pending.text, 0), paths.env)
+    except Retained as exc:
+        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
+        to_stderr(render(kept, time.time()))
+        reported = progress.seen if exc.status == "undeliverable" else pending.seen
+    save_progress(state, Progress(f"{now:%Y-%m-%d}", reported))
+
+
+def alert_failures(paths: ClockPaths, store: Path) -> None:
+    try:
+        with alerts_lock(paths.state_dir / "alerts.lock"):
+            deliver_alerts(paths, store)
+    except BlockingIOError:
+        return
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("alert", exc)))
+
+
+def deliver_alerts(paths: ClockPaths, store: Path) -> None:
+    position = paths.state_dir / "alerts.json"
+    room = load_room(paths.config_home / "slimemold/alerts.toml")
+    if room is None:
+        position.unlink(missing_ok=True)
+        return
+    after = load_position(position)
+    if after is None:
+        save_position(position, latest_seq(store))
+        return
+    page = finished_after(store, after)
+    due = alerts(page, after)
+    for alert in due[:BATCH]:
+        try:
+            send(room, alert, paths.env)
+        except Retained as exc:
+            kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
+            to_stderr(render(kept, time.time()))
+        save_position(position, alert.through)
+    seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
+    end = max([after, *seen, *(alert.through for alert in due)])
+    if len(due) <= BATCH and end > after:
+        save_position(position, end)
 
 
 def prune_history(store: Path, before: int) -> None:
@@ -432,6 +571,66 @@ def clock_command(args: argparse.Namespace) -> int:
     except CLOCK_ERRORS as exc:
         to_stderr(json.dumps(error_event(args.command, exc)))
         return 1
+
+
+def claims_dir(state_dir: Path | None) -> Path:
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return (state_dir or state_home / "slimemold/clock").absolute()
+
+
+def calling_agent() -> str:
+    try:
+        agent = caller(binding_store(os.environ), os.getpid(), processes()).agent
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise ValueError(f"no fleet agent's session is calling ({exc})") from None
+    if not isinstance(agent, str) or not valid_name(agent):
+        raise ValueError("the calling session's agent has no usable name")
+    return agent
+
+
+def run_claim(args: argparse.Namespace) -> int:
+    directory = claims_dir(args.state_dir)
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = load_poll(args.config)
+        if settings is None:
+            raise ValueError(f"the poll is off: {args.config} does not exist")
+        agent = calling_agent()
+        with pull_claims.locked(directory):
+            held = pull_claims.load(directory / pull_claims.NAME)
+            after = pull_claims.claimed(settings, held, slug, number, agent)
+            pull_claims.save(directory / pull_claims.NAME, after)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pr claim: {exc}", file=sys.stderr)
+        return 1
+    status = "claimed" if after != held else "already-claimed"
+    claim = {"event": "claim", "status": status, "repo": slug, "number": number, "agent": agent}
+    STDOUT.write(stamp(claim, time.time()))
+    return 0
+
+
+def run_poll(config: Path, state_dir: Path | None) -> int:
+    now = time.time()
+    try:
+        settings = load_poll(config)
+        claims = pull_claims.load(claims_dir(state_dir) / pull_claims.NAME) if settings else {}
+    except (ValueError, OSError) as exc:
+        to_stderr(json.dumps(error_event("poll", exc)))
+        return 1
+    if settings is None:
+        STDOUT.write(stamp({"event": "poll", "status": "disabled"}, now))
+        return 0
+    deadline = time.monotonic() + POLL_SECONDS
+    lines, failed = survey(
+        settings,
+        lambda repo: fetch(repo.slug, token_for(repo.slug, os.environ)),
+        Unreachable,
+        lambda: time.monotonic() >= deadline,
+        claims,
+    )
+    for line in lines:
+        STDOUT.write(stamp(line, now))
+    return int(failed)
 
 
 def run_start_check() -> int:
@@ -471,6 +670,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
+        "poll": lambda: run_poll(args.config, args.state_dir),
+        "pr": lambda: run_claim(args),
     }
     if args.command in queries:
         return queries[args.command]()

@@ -76,8 +76,11 @@ def test_repeated_local_minute_has_one_slot_key() -> None:
 
 def test_invalid_and_duplicate_rows_do_not_shadow_good_job() -> None:
     dupe = '{"agent":"x","action":"launch","cron":"* * * * *"}'
+    paired = dupe.replace('"launch"', '"restart"')
     valid = '{"agent":"good","action":"restart","cron":"0 4 * * *"}'
-    jobs, errors = parse_schedule(f'# fixture\n{dupe}\nbad\n{valid}\n{dupe}\n{{"cron":"oops"}}')
+    jobs, errors = parse_schedule(
+        f'# fixture\n{dupe}\nbad\n{valid}\n{dupe}\n{{"cron":"oops"}}\n{paired}'
+    )
     assert [j.agent for j in jobs] == ["good"]
     assert [e.split(":")[0] for e in errors] == ["line 3", "line 5", "line 6"]
 

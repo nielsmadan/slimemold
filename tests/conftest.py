@@ -4,6 +4,13 @@ from pathlib import Path
 import pytest
 
 from slimemold import service_policy
+from slimemold.launch_records import AGENT, LAUNCH
+
+
+@pytest.fixture(autouse=True)
+def clear_launch_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(AGENT, raising=False)
+    monkeypatch.delenv(LAUNCH, raising=False)
 
 
 @pytest.fixture

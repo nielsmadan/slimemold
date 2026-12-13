@@ -7,8 +7,8 @@ from typing import Literal
 
 import pytest
 
-from slimemold import __version__
 from slimemold._build import Build
+from slimemold.cli import BUILD as INSTALLED
 from slimemold.cli import main
 from slimemold.health import JOBS, Launchd, Observations, document, launchd_state
 from slimemold.journal import Intent, Journal
@@ -401,7 +401,11 @@ def test_cli_reports_recent_service_runs_as_healthy(
     before = (tmp_path / NAME).read_bytes()
     code, result = health(tmp_path, capsys)
     assert code == 0
-    assert (result["schema_version"], result["version"], result["status"]) == (1, __version__, "ok")
+    assert (result["schema_version"], result["version"], result["status"]) == (
+        1,
+        INSTALLED.version,
+        "ok",
+    )
     assert result["latest_pause"] is None
     warnings = result["warnings"]
     assert isinstance(warnings, list) and len(warnings) == 1

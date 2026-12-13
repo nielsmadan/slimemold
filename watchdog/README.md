@@ -10,9 +10,11 @@ Every `poll_interval_secs` the watchdog runs Slime Mold's `--version`. A version
 2. **Health window.** For `window_secs` after the deploy it runs `health --json` at every poll. Reaching `failed_runs_for_rollback` failed job runs, or `missed_slots_for_rollback` missed scheduler slots, in the window is a failure. Both default to 1 and can be at most 100. A run counts once by its job and start time, however many polls report it and whether launchd or Slime Mold reported it, so a failure followed by a successful run still counts.
 3. **Verdict.** A failed check alerts and names the last version that passed, if there is one. A window that ends without failure promotes the current version to last good.
 
+A commit build prints its version as `X.Y.Z+COMMIT` (`0.2.0+af23184a7120`) and is a deploy of its own, checked and judged like a release.
+
 **Rollback is manual for every build.** Diagnose and repair first: a failure inside the window does not show that the deploy caused it. If a rollback is still needed, get explicit administrator approval and verify the exact retained install and its compatibility with the current clock policy. The watchdog never runs a rollback or creates a pin.
 
-Existing pins and rollback outcomes are still read from schema-1 state. A release newer than a pinned, rejected version clears the pin, as does `clear-pin`. A previously interrupted rollback is recorded as failed at the next poll; it is never retried.
+Existing pins and rollback outcomes are still read from schema-1 state. A release newer than a pinned, rejected version clears the pin, as does `clear-pin`. A commit build counts as its release for this comparison. A previously interrupted rollback is recorded as failed at the next poll; it is never retried.
 
 A document whose `schema_version` the watchdog does not know, health from another version, health that lists no jobs, or a job reported unhealthy without a failed run or missed slot in the same document means it cannot judge: it alerts and does nothing else.
 
@@ -122,6 +124,8 @@ Everything here runs as the admin account; nothing is under `/opt/homebrew`, `/o
    The log is `/var/log/watchdog/watchdog.log`; a line in `/etc/newsyslog.d/watchdog.conf` such as `/var/log/watchdog/watchdog.log _watchdog:wheel 644 3 1024 * N` rotates it.
 
 **Upgrade:** build the new commit, install the binary as in step 3, then `sudo launchctl kickstart -k system/com.nielsmadan.watchdog`. The state carries over; a watchdog that does not know the state file's `schema_version` stops judging and alerts instead of guessing.
+
+**Commit-build compatibility.** Use a watchdog that understands `X.Y.Z+COMMIT` before putting a commit build under observation. A watchdog without that parser cannot judge a commit build, even though it can read the schema-1 state file. That file may hold a suffixed `last_good` even after the current Slime Mold build changes back to a release. Keep the compatible reader or restore compatible pre-upgrade state. On the Studio, do not restore a watchdog's unattended rollback privileges.
 
 **Clear the pin** when the rejected version should be judged again without a newer release: `sudo -u _watchdog /usr/local/libexec/watchdog/watchdog clear-pin`.
 

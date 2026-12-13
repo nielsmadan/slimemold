@@ -36,7 +36,7 @@ pi = "~/example/harness/pi"
 
 Paths in this config can also be relative to its directory. Use a private directory for generated prompts. Point `bellhop_config` at the config the intended bellhop instance reads.
 
-A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd` and `restart` (daily, local 24-hour `HH:MM`). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt.
+A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), and `keepalive` (boolean, default `false`). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt.
 
 Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk.
 
@@ -52,9 +52,11 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 - **Claude Code:** in the Slime Mold environment use `python -I -m slimemold.claude_host` in place of `claude`, followed by the usual arguments. It starts `claude` from the launcher's PATH and supplies its own `--settings` overlay. The supervisor receives native HTTP hook events on loopback and checks that the connecting socket belongs to the owned Claude process. The Bash tool's Unix socket only supplies receipts. A matching Bash result followed by a top-level `Stop` permits one `SIGTERM` to the owned child; if native hooks cannot connect, the request fails closed. Set other hooks in normal Claude settings, not a second `--settings` argument.
 - **Codex:** use the Slime Mold environment's `python -I -m slimemold.codex_host` for **both** final Codex invocations: the app-server and its matching remote terminal. Preserve Bellhop's arguments. The server registers the native `slimemold.exit` tool for that launch. It drains its own server, then the paired terminal owner closes its own child. Other steward launches are untouched. See [setup, tool approval and verification](docs/codex-restart.md).
 
+When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata, and the records don't affect self-exit or scheduler decisions.
+
 ## Scheduler
 
-To publish restart times, add `schedule_file = "jobs.schedule"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.
+To publish the schedule, add `schedule_file = "jobs.schedule"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.
 
 ```sh
 slimemold tick                     # preview: no writes or service calls
@@ -63,7 +65,9 @@ slimemold tick --help
 
 By default an interactive tick reads `schedule_file` from the same config as sync. Select a config with `--config FILE` **or** a standalone schedule with `--schedule FILE`, not both. For isolated tests set `--state-dir DIR` as well, to separate the lock and records. An explicit `--apply` dispatches work. Run it against the intended Bellhop/Callboard instance: when using the sync config, apply rejects a mismatched `$XDG_CONFIG_HOME/bellhop/config.toml`.
 
-Schedule files accept blank lines, full-line `#` comments, and one JSON object per job line (one job per agent). Sync marks its file with a comment header; the format is not strict JSON Lines. For example, `{"agent":"example","action":"launch","cron":"10 9 * * 1-5"}`. Actions are `launch` (skip while already running) and `restart`; no prompt files or shell commands are evaluated. The five numeric cron fields support wildcards, lists, ranges, and steps on wildcards/ranges. Sunday is 0. Day of month and day of week are ORed when neither starts with a wildcard. Bad rows are reported without suppressing valid jobs; a missing or unreadable schedule fails the tick.
+Schedule files accept blank lines, full-line `#` comments, and one JSON object per job line (at most one job of each action per agent). Sync marks its file with a comment header; the format is not strict JSON Lines. For example, `{"agent":"example","action":"launch","cron":"10 9 * * 1-5"}`. Actions are `launch` (skip while already running) and `restart`; no prompt files or shell commands are evaluated. The five numeric cron fields support wildcards, lists, ranges, and steps on wildcards/ranges. Sunday is 0. Day of month and day of week are ORed when neither starts with a wildcard. Bad rows are reported without suppressing valid jobs; a missing or unreadable schedule fails the tick.
+
+Setting `keepalive = true` in an agent manifest adds a `launch` row at minutes 0 and 30 of each local hour. A live session is left running. When the same agent has a daily restart, the restart takes precedence throughout its slot window, regardless of row order. An issued restart keeps priority during recovery. After recovery, the clock can launch a missing agent again once the previous session’s teardown is confirmed. If an unfinished Codex restart has no recorded process generation, keepalive defers while that pending record remains. The clock normally prunes it after 24 hours. A duplicate action makes all jobs for that agent invalid. Changing the action of a slot with an existing pending record reports a schedule error for that slot. To downgrade to a build that supports one job per agent, remove the keepalive setting and regenerate the schedule before switching builds.
 
 Every five-minute tick looks at **local target minutes from −5 to +5 inclusive**, so a job can start early. It handles the first unfired minute per job per tick; a never-started slot is not replayed outside that window. An already-issued restart can finish for another 30 minutes: recovery only reconciles the recorded session and never sends a new exit request after the cutoff. The slot key contains the agent and local date/minute, so the repeated autumn hour doesn't repeat a completed slot. State defaults to `$XDG_STATE_HOME/slimemold/clock` (or `~/.local/state/slimemold/clock`). Each apply tick prunes slot files older than 24 hours, reporting individual cleanup failures without skipping healthy jobs. Slot events carry a machine-readable `status`, with a separate `session_id` or `reason`; fatal tick errors are JSON on stderr. Every clock and nudge event, on either stream, carries `at`: the UTC Unix second at which it was written, not the slot's scheduled minute. An advisory file lock holds the tick PID; a dead holder releases it automatically. An applying tick takes the lock under a 30-minute self-deadline. An overlapping tick reports a busy or overdue lock rather than killing a PID from a file.
 
@@ -135,7 +139,7 @@ Trace looks up exact message IDs and request keys in the current and previous Be
 
 ## Health
 
-`slimemold health --json` prints the [health report](docs/health-contract.md) from the run history and restart journal. It only reads.
+`slimemold health --json` prints the [health report](docs/health-contract.md) from the run history and restart journal. Its separate `leftover_sessions` observation reports recorded launches that outlive or do not match their binding. It does not write to fleet state.
 
 - **Jobs.** `clock-tick` and `clock-nudge`, each expected every 300 seconds. Only runs the clock service made count; a `tick` or `nudge` someone applied by hand is not the scheduled job.
 - **Healthy** means a run finished with exit 0 within the last two intervals and, for `clock-tick`, launchd's last exit status is 0 when it is known. `reason` says which of these failed.
@@ -175,6 +179,116 @@ max_backoff_minutes = 240
 ```
 
 When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
+
+## Alerts
+
+The clock can tell a person when one of its own runs fails, through [stagedoor](https://github.com/nielsmadan/stagedoor). It is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
+
+```toml
+room = "alerts"
+```
+
+`room` is the stagedoor room the messages go to. The command is fixed: the clock runs `stagedoor send <room> --from slimemold --key <key>` from its own `PATH`, with the message text on standard input. The file chooses a room and nothing else.
+
+After each `nudge` the clock service runs, it reads the run history for service runs that finished with a non-zero exit since the last one it alerted on and sends one message per failed run: the job, its exit status, when it finished and the error it recorded. A history row it cannot read is reported the same way, since a failed run may be behind it, and so is a failed finish whose start row is unreadable or gone. Each message has one key for good, `slimemold-run-<run id>` or `slimemold-history-row-<seq>`, so a send whose answer was lost is repeated under the same key and stagedoor shows it once. At most three messages go out per run of the clock; the rest follow at the next ones, in order.
+
+Turning alerts on never reports old failures: the first run after the file appears only notes where the history ends. Removing the file forgets that position, so what fails while alerts are off is not reported when they come back.
+
+A send is stopped, with everything it started, after 10 seconds. A send that fails or is stopped is reported as an `alert` error event on stderr and tried again at the next run under the same key; it never changes the exit status of the `nudge`. Two answers are final when stagedoor marks them `permanent`, because it then keeps them against the key and would only repeat them: `send_failed` is reported once as an `alert` event with status `undeliverable`, and `send_uncertain`, where the message may or may not have arrived, with status `uncertain`; each names its key, and the clock goes on to the next. Every other failure leaves the alert waiting: an unknown room, so correcting the room delivers it, and a `send_failed` that is not permanent, such as a rate limit. Only one run of the clock sends alerts at a time; a second one leaves them to the next run. How far it got is kept in `alerts.json` in the clock's state directory. If that file is damaged, nothing is sent and it is left as it is for repair, with the same error event.
+
+The file is separate from the sync config so that an older build, which refuses keys it does not know there, keeps working after a rollback. A clock that is not running at all sends nothing: that is for the watchdog and whoever watches the health document.
+
+## Daily digest
+
+The clock can send one summary a day through stagedoor. It is off until `digest.toml` exists beside the sync config:
+
+```toml
+room = "digest"
+at = "08:00"
+backlog = "~/fleet/state/backlog.md"
+watch = ["~/fleet/state/incidents"]
+
+[next]
+sample = "~/fleet/state/stewards/sample/state/current.md"
+```
+
+`room` is the stagedoor room and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The command is fixed, as for alerts: `stagedoor send <room> --from slimemold --key slimemold-digest-<date>`, with the text on standard input.
+
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to four parts:
+
+- **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
+- **The plan.** The items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
+- **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
+- **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
+
+A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
+
+Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
+
+A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run that reads a directory or a backlog, whether or not a digest is due, takes what is there as known. Finished backlog entries are remembered like file names.
+
+Before a digest is sent, its key, room, text and the names it accounts for are saved. A saved digest is sent as it is, without reading the backlog, notes or directories again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When stagedoor reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+
+An older build refuses `backlog` and `next` in `digest.toml`: it sends no digest and reports a `digest` error event at each run. Before going back to such a build, take those keys out of `digest.toml` and leave `digest.json` in place, which the older build reads.
+
+## GitHub poll
+
+`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. It sends nothing and remembers nothing yet. It is off until `poll.toml` exists beside the sync config:
+
+```toml
+dev = "fleet-dev"
+review = "fleet-review"
+niels = "owner"
+alerts_room = "alerts"
+
+[reviewers]
+enki = ["brigid", "lu-ban"]
+brigid = ["enki", "lu-ban"]
+lu-ban = ["enki", "brigid"]
+project-lead = ["enki", "brigid"]
+
+[repo."owner/slimemold"]
+owners = ["enki", "brigid", "lu-ban"]
+
+[repo."owner/project"]
+lead = "project-lead"
+merged = ["rollout"]
+
+[repo."owner/guarded"]
+lead = "guarded-lead"
+review = "niels"
+```
+
+`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `merged` names agents that are told about every merge, besides the pull request's own agent.
+
+Only pull requests opened by `dev` count. One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
+
+| `kind` | When | Once per | To |
+|---|---|---|---|
+| `review` | open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
+| `changes` | `review` or `niels` asked for changes on the head commit | review | the pull request's agent |
+| `niels` | `niels` is a requested reviewer, has reviewed before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit | round, counted by that person's reviews | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `red` | the head commit's checks failed | head commit | the pull request's agent |
+| `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
+| `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
+| `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
+| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
+
+In a repository with `owners`, the agent that opened a pull request says so, since every agent opens them as `dev`:
+
+```sh
+slimemold pr claim https://github.com/owner/slimemold/pull/12
+```
+
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+
+A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
+
+Each repository costs one GraphQL query over HTTPS. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped`. A run by a scheduler needs a hard limit from outside.
+
+The query reads the 50 most recently updated open pull requests, and 20 review requests and 20 reviewers' latest reviews for each. Where GitHub has more, the command prints an `incomplete` line for the repository: `more_open` when open pull requests were left out, and `unread` with the numbers of pull requests whose reviews were not all read. It prints no finding for an `unread` pull request, since one would rest on a review it did not see.
+
+The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals, other characters as `_`) or else `GH_TOKEN`. It is never printed: an error names the variable, and a failure in the request is reported by its kind, without the text the failure carried. A repository GitHub does not answer for, or answers for with a body cut short, is printed as `unreachable` and does not fail the command. For a missing or malformed token, a refused query, or an answer that is not whole, the repository is printed as `error`, nothing is read from that answer and the command exits 1. An answer is not whole when it carries GraphQL errors beside its data, lacks a field, names checks for a commit other than the pull request's head, or uses a check or merge state this version does not know. A head commit GitHub reports no checks for is a whole answer: it counts as having no checks to wait for.
 
 ## Development
 

@@ -3,10 +3,12 @@ from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+BINDINGS_FILE = "bellhop/bellhop.sqlite"
+
 
 def binding_store(env: Mapping[str, str]) -> Path:
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
-    return Path(env.get("XDG_STATE_HOME") or home / ".local/state") / "bellhop/bellhop.sqlite"
+    return Path(env.get("XDG_STATE_HOME") or home / ".local/state") / BINDINGS_FILE
 
 
 @contextmanager

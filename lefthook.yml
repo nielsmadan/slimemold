@@ -9,6 +9,14 @@ pre-commit:
       run: uv run --locked ruff check {staged_files}
 
 pre-push:
+  piped: true
   commands:
-    check:
-      run: just check
+    check-static:
+      run: curtains run -- just check-static
+      priority: 1
+    coverage:
+      run: curtains run -- just coverage
+      priority: 2
+    check-watchdog:
+      run: just check-watchdog
+      priority: 3
