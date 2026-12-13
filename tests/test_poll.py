@@ -305,6 +305,44 @@ def test_the_first_look_at_a_repo_remembers_without_telling(settings: Settings) 
     assert observe(settings, project, first.memory, first.turns, now).events == ()
 
 
+def test_a_pull_request_read_in_part_yields_nothing_and_keeps_its_memory(
+    settings: Settings,
+) -> None:
+    project = repo(settings, "o/project")
+    memory = RepoMemory(pulls={7: Seen(reviewer="brigid", review_head="h0")})
+    partial = pull(checks="FAILURE", mergeable="CONFLICTING", complete=False)
+    outcome = observe(settings, project, memory, {}, snap(partial, pull(number=8)))
+    assert [(e.kind, e.number) for e in outcome.events] == [("review", 8)]
+    assert outcome.unread == (7,)
+    assert outcome.memory.pulls[7] == memory.pulls[7]
+
+
+def test_a_cut_list_of_open_pull_requests_forgets_nothing(settings: Settings) -> None:
+    project = repo(settings, "o/project")
+    memory = RepoMemory(pulls={7: Seen(reviewer="brigid", review_head="h1"), 9: Seen()})
+    cut = replace(snap(pull()), truncated=True)
+    assert observe(settings, project, memory, {}, cut).memory.pulls.keys() == {7, 9}
+    assert observe(settings, project, memory, {}, snap(pull())).memory.pulls.keys() == {7}
+
+
+def test_survey_says_what_it_could_not_read(settings: Settings) -> None:
+    def read(target: Repo) -> Snapshot:
+        if target.slug == "o/project":
+            return snap(pull(checks="FAILURE", complete=False))
+        if target.slug == "o/guarded":
+            return replace(snap(), truncated=True)
+        return snap()
+
+    lines, failed = survey(settings, read, RuntimeError, lambda: False)
+    assert not failed
+    assert [
+        (line["repo"], line["status"], line["more_open"], line["unread"]) for line in lines
+    ] == [
+        ("o/project", "incomplete", False, [7]),
+        ("o/guarded", "incomplete", True, []),
+    ]
+
+
 def test_survey_reports_each_repo_and_keeps_going(settings: Settings) -> None:
     class Down(Exception):
         pass

@@ -126,6 +126,7 @@ class Pull:
     mergeable: str
     requested: frozenset[str]
     reviews: tuple[Review, ...]
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -142,6 +143,7 @@ class Snapshot:
     main_pull: int | None
     pulls: tuple[Pull, ...]
     merges: tuple[Merge, ...]
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +185,7 @@ class Outcome:
     events: tuple[Event, ...]
     memory: RepoMemory
     turns: Mapping[str, int]
+    unread: tuple[int, ...] = ()
 
 
 def review_by(pull: Pull, author: str) -> Review | None:
@@ -281,9 +284,12 @@ def observe(
 ) -> Outcome:
     known = memory or RepoMemory()
     events: list[Event] = []
-    pulls: dict[int, Seen] = {}
-    for pull in snapshot.pulls:
-        if pull.author != settings.dev:
+    pulls: dict[int, Seen] = dict(known.pulls) if snapshot.truncated else {}
+    mine = [pull for pull in snapshot.pulls if pull.author == settings.dev]
+    unread = tuple(pull.number for pull in mine if not pull.complete)
+    for pull in mine:
+        if not pull.complete:
+            pulls[pull.number] = known.pulls.get(pull.number, Seen())
             continue
         found, pulls[pull.number], turns = observe_pull(
             settings, repo, pull, known.pulls.get(pull.number, Seen()), turns
@@ -309,7 +315,7 @@ def observe(
     remembered = RepoMemory(
         red_main, max([known.merged_at, *(m.at for m in snapshot.merges)]), pulls
     )
-    return Outcome(() if memory is None else tuple(events), remembered, turns)
+    return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 
 def describe(event: Event) -> dict[str, object]:
@@ -352,5 +358,15 @@ def survey(
         merged = max((merge.at for merge in snapshot.merges), default="")
         outcome = observe(settings, repo, RepoMemory(merged_at=merged), turns, snapshot)
         turns = outcome.turns
+        if outcome.unread or snapshot.truncated:
+            lines.append(
+                {
+                    "event": "poll",
+                    "status": "incomplete",
+                    "repo": repo.slug,
+                    "more_open": snapshot.truncated,
+                    "unread": list(outcome.unread),
+                }
+            )
         lines.extend(describe(event) for event in outcome.events)
     return lines, failed
