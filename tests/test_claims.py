@@ -1,12 +1,12 @@
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from slimemold import claims
+from slimemold import claims, cli
 from slimemold.cli import main
-from slimemold.launch_records import AGENT
 from slimemold.poll import (
     Pull,
     Repo,
@@ -45,6 +45,15 @@ def config(tmp_path: Path) -> Path:
     return path
 
 
+def calling(monkeypatch: pytest.MonkeyPatch, agent: str | None) -> None:
+    def named() -> str:
+        if agent is None:
+            raise ValueError("no fleet agent's session is calling (fixture)")
+        return agent
+
+    monkeypatch.setattr(cli, "calling_agent", named)
+
+
 def run(config: Path, state: Path, url: str = URL) -> int:
     return main(["pr", "claim", url, "--config", str(config), "--state-dir", str(state)])
 
@@ -56,7 +65,7 @@ def test_a_claim_records_the_calling_agent_once(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     state = tmp_path / "state"
-    monkeypatch.setenv(AGENT, "enki")
+    calling(monkeypatch, "enki")
     assert run(config, state) == 0
     assert run(config, state, URL + "/") == 0
     assert run(config, state, "https://github.com/o/shared/pull/12") == 0
@@ -79,8 +88,7 @@ def test_a_claim_records_the_calling_agent_once(
         ("enki", "https://github.com/o/shared/pull/0", "expected https://github.com/"),
         ("enki", "https://example.com/o/shared/pull/7", "expected https://github.com/"),
         ("enki", URL + "/files", "expected https://github.com/"),
-        ("", "https://github.com/o/shared/pull/8", "does not name a fleet agent"),
-        ("Not A Name", "https://github.com/o/shared/pull/8", "does not name a fleet agent"),
+        (None, "https://github.com/o/shared/pull/8", "no fleet agent's session is calling"),
     ],
 )
 def test_a_claim_is_refused_and_changes_nothing(
@@ -88,15 +96,15 @@ def test_a_claim_is_refused_and_changes_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    case: tuple[str, str, str],
+    case: tuple[str | None, str, str],
 ) -> None:
     agent, url, message = case
     state = tmp_path / "state"
-    monkeypatch.setenv(AGENT, "enki")
+    calling(monkeypatch, "enki")
     assert run(config, state) == 0
     before = (state / claims.NAME).read_text()
     capsys.readouterr()
-    monkeypatch.setenv(AGENT, agent)
+    calling(monkeypatch, agent)
     assert run(config, state, url) == 1
     printed = capsys.readouterr()
     assert message in printed.err and printed.out == ""
@@ -106,7 +114,7 @@ def test_a_claim_is_refused_and_changes_nothing(
 def test_a_claim_needs_the_poll_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv(AGENT, "enki")
+    calling(monkeypatch, "enki")
     assert run(tmp_path / "poll.toml", tmp_path / "state") == 1
     assert "the poll is off" in capsys.readouterr().err
     assert not (tmp_path / "state" / claims.NAME).exists()
@@ -133,7 +141,7 @@ def test_unreadable_claims_stop_a_claim_and_are_left_alone(
     state = tmp_path / "state"
     state.mkdir()
     (state / claims.NAME).write_text(text)
-    monkeypatch.setenv(AGENT, "enki")
+    calling(monkeypatch, "enki")
     assert run(config, state) == 1
     assert (state / claims.NAME).read_text() == text
     assert main(["poll", "--config", str(config), "--state-dir", str(state)]) == 1
@@ -163,3 +171,41 @@ def test_the_preview_routes_a_claimed_pull_request(config: Path) -> None:
         ("red", 7, ["enki"]),
         ("unclaimed", 8, []),
     ]
+
+
+class Bound:
+    agent = "enki"
+
+
+def test_the_calling_agent_comes_from_the_bound_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked = []
+
+    def caller(db: Path, pid: int, table: object) -> Bound:
+        asked.append((db, pid, table))
+        return Bound()
+
+    monkeypatch.setenv("XDG_STATE_HOME", "/state")
+    monkeypatch.setattr(cli, "processes", lambda: {1: "table"})
+    monkeypatch.setattr(cli, "caller", caller)
+    assert cli.calling_agent() == "enki"
+    assert asked == [(Path("/state/bellhop/bellhop.sqlite"), os.getpid(), {1: "table"})]
+
+
+@pytest.mark.parametrize("agent", ["Not A Name", "", None])
+def test_a_bound_session_without_a_usable_name_is_refused(
+    monkeypatch: pytest.MonkeyPatch, agent: object
+) -> None:
+    bound = Bound()
+    bound.agent = agent  # type: ignore[assignment]
+    monkeypatch.setattr(cli, "processes", dict)
+    monkeypatch.setattr(cli, "caller", lambda *_: bound)
+    with pytest.raises(ValueError, match="no usable name"):
+        cli.calling_agent()
+
+
+def test_outside_a_fleet_session_there_is_no_calling_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    with pytest.raises(ValueError, match="no fleet agent's session is calling"):
+        cli.calling_agent()

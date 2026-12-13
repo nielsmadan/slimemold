@@ -277,7 +277,7 @@ In a repository with `owners`, the agent that opened a pull request says so, sin
 slimemold pr claim https://github.com/owner/slimemold/pull/12
 ```
 
-The agent's name is taken from `SLIMEMOLD_LAUNCH_AGENT`, which the fleet launcher sets, so the command works only in a fleet session. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
 

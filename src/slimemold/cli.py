@@ -27,7 +27,7 @@ from slimemold.alerts import (
     send,
 )
 from slimemold.alerts import lock as alerts_lock
-from slimemold.bindings import BINDINGS_FILE
+from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     Progress,
@@ -44,7 +44,6 @@ from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
-from slimemold.launch_records import AGENT
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import inspect as leftover_sessions
 from slimemold.nudge import (
@@ -59,7 +58,7 @@ from slimemold.nudge import (
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll import survey
 from slimemold.schedule import Job, parse_schedule
-from slimemold.self_exit import request_exit
+from slimemold.self_exit import caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
@@ -576,16 +575,24 @@ def claims_dir(state_dir: Path | None) -> Path:
     return (state_dir or state_home / "slimemold/clock").absolute()
 
 
+def calling_agent() -> str:
+    try:
+        agent = caller(binding_store(os.environ), os.getpid(), processes()).agent
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise ValueError(f"no fleet agent's session is calling ({exc})") from None
+    if not isinstance(agent, str) or not valid_name(agent):
+        raise ValueError("the calling session's agent has no usable name")
+    return agent
+
+
 def run_claim(args: argparse.Namespace) -> int:
-    agent = os.environ.get(AGENT, "")
     directory = claims_dir(args.state_dir)
     try:
         slug, number = pull_claims.parse(args.url)
         settings = load_poll(args.config)
         if settings is None:
             raise ValueError(f"the poll is off: {args.config} does not exist")
-        if not valid_name(agent):
-            raise ValueError(f"{AGENT} does not name a fleet agent; claim from a fleet session")
+        agent = calling_agent()
         with pull_claims.locked(directory):
             held = pull_claims.load(directory / pull_claims.NAME)
             after = pull_claims.claimed(settings, held, slug, number, agent)
