@@ -387,6 +387,45 @@ def test_server_launch_keeps_original_codex_args_and_scopes_tool_to_channel(tmp_
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        [host.HOOK_TRUST],
+        ["-c", "model=example", host.HOOK_TRUST],
+        [host.HOOK_TRUST, "--config", "model=example"],
+    ],
+)
+def test_terminal_launch_accepts_the_hook_trust_bypass(options: list[str]) -> None:
+    args = [*options, "--remote", "unix:///run/fixture.sock", "hello"]
+    assert host.endpoint(args) == ("terminal", Path("/run/fixture.sock"))
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        [host.HOOK_TRUST, "app-server", "--listen", "unix:///run/fixture.sock"],
+        ["-c", "--remote", "unix:///run/fixture.sock"],
+        ["--full-auto", "--remote", "unix:///run/fixture.sock"],
+    ],
+)
+def test_other_launch_options_are_refused(args: list[str]) -> None:
+    with pytest.raises(ValueError, match="unrecognized Codex launch options"):
+        host.endpoint(args)
+
+
+def test_terminal_passes_the_hook_trust_bypass_to_codex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = tmp_path / "argv"
+    codex = tmp_path / "codex"
+    codex.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {seen}\n')
+    codex.chmod(0o755)
+    monkeypatch.setattr(host, "pair", lambda *_: (_ for _ in ()).throw(OSError("no server")))
+    args = [host.HOOK_TRUST, "--remote", "unix:///run/fixture.sock", "hello"]
+    assert host.run_terminal(str(codex), args, Path("/run/fixture.sock"), tmp_path / "c") == 0
+    assert seen.read_text().splitlines() == args
+
+
+@pytest.mark.parametrize(
     ("message", "stops"), [(b"drained\n", True), (b"", False), (b"anything else\n", False)]
 )
 def test_terminal_owner_acts_on_paired_clean_exit_only(

@@ -42,6 +42,19 @@ IO_ERRORS = (
     subprocess.SubprocessError,
 )
 TICK = 0.1
+HOOK_TRUST = "--dangerously-bypass-hook-trust"
+
+
+def recognized(options: Sequence[str], *, terminal: bool) -> bool:
+    rest = list(options)
+    while rest:
+        if rest[0] in ("-c", "--config") and len(rest) > 1:
+            rest = rest[2:]
+        elif terminal and rest[0] == HOOK_TRUST:
+            rest = rest[1:]
+        else:
+            return False
+    return True
 
 
 def endpoint(args: Sequence[str]) -> tuple[str, Path]:
@@ -52,7 +65,7 @@ def endpoint(args: Sequence[str]) -> tuple[str, Path]:
             role = "terminal"
         case _:
             raise ValueError("expected Bellhop's app-server --listen or --remote invocation")
-    if len(prefix) % 2 or any(flag not in ("-c", "--config") for flag in prefix[::2]):
+    if not recognized(prefix, terminal=role == "terminal"):
         raise ValueError("unrecognized Codex launch options")
     if not uri.startswith("unix:///") or ".." in Path(uri[7:]).parts:
         raise ValueError("expected an absolute local Codex endpoint")
