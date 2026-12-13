@@ -610,7 +610,7 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
-        claims = pull_claims.load(claims_dir(state_dir) / pull_claims.NAME)
+        claims = pull_claims.load(claims_dir(state_dir) / pull_claims.NAME) if settings else {}
     except (ValueError, OSError) as exc:
         to_stderr(json.dumps(error_event("poll", exc)))
         return 1

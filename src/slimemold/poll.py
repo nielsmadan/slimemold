@@ -241,7 +241,9 @@ def observe_pull(
             and seen.review_head != pull.head
         ):
             reviewer, turns = reviewer_for(settings, agent, seen, turns)
-            if reviewer is not None:
+            if reviewer is None:
+                event("no-reviewer", pull.head)
+            else:
                 event("review", pull.head, [reviewer])
                 seen = replace(seen, reviewer=reviewer, review_head=pull.head)
         asked = [

@@ -14,6 +14,7 @@ from slimemold.poll import (
     Seen,
     Snapshot,
     load_settings,
+    observe,
     survey,
     with_claims,
 )
@@ -209,3 +210,33 @@ def test_outside_a_fleet_session_there_is_no_calling_agent(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     with pytest.raises(ValueError, match="no fleet agent's session is calling"):
         cli.calling_agent()
+
+
+def test_a_claimed_pull_request_without_a_reviewer_stays_visible(config: Path) -> None:
+    settings = load_settings(config)
+    assert settings is not None
+    waiting = Pull(7, "dev", False, "h1", "SUCCESS", "MERGEABLE", frozenset(), ())
+    snapshot = Snapshot("m1", "SUCCESS", None, (waiting,), ())
+    shared = next(repo for repo in settings.repos if repo.slug == "o/shared")
+    memory = with_claims(RepoMemory(), {7: "implementer-1"})
+    first = observe(settings, shared, memory, {}, snapshot)
+    assert [(e.kind, e.number, e.to) for e in first.events] == [("no-reviewer", 7, ())]
+    again = observe(settings, shared, first.memory, {}, snapshot)
+    assert [e.kind for e in again.events] == ["no-reviewer"]
+    mapped = replace(settings, reviewers={**settings.reviewers, "implementer-1": ("enki",)})
+    routed = observe(mapped, shared, again.memory, {}, snapshot)
+    assert [(e.kind, e.to) for e in routed.events] == [("review", ("enki",))]
+    unmapped = observe(
+        settings, shared, routed.memory, {}, replace(snapshot, pulls=(replace(waiting, head="h2"),))
+    )
+    assert [e.kind for e in unmapped.events] == ["no-reviewer"]
+
+
+def test_a_poll_that_is_off_does_not_read_claims(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / claims.NAME).write_text("{")
+    assert main(["poll", "--config", str(tmp_path / "poll.toml"), "--state-dir", str(state)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "disabled"
