@@ -6,7 +6,6 @@ clock_policy = "/etc/slimemold/clock.toml"
 poll_interval_secs = 300
 command_timeout_secs = 120
 selfcheck_deadline_secs = 300
-rollback_timeout_secs = 900
 window_secs = 86400
 failed_runs_for_rollback = 1
 missed_slots_for_rollback = 1
@@ -15,7 +14,6 @@ missed_slots_for_rollback = 1
 version = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "--version"]
 health = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "health", "--json"]
 selfcheck = ["/usr/bin/sudo", "-n", "-H", "-u", "nielsmadan", "/opt/bin/slimemold", "selfcheck", "--json"]
-rollback = ["/usr/bin/sudo", "-n", "-H", "-u", "deploy", "/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
 # Receives one JSON object on stdin; see "Alerts" in README.md.
 # alert = ["/usr/local/libexec/watchdog/alert"]
 pause = [["/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", "gui/501/com.nielsmadan.slimemold-tick"]]

@@ -1,14 +1,16 @@
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from slimemold import nudge, tick
 from slimemold.cli import main
 from slimemold.events import stamp
 from slimemold.health import INTERVAL
 from slimemold.journal import MAX_TICK
-from slimemold.schedule import WINDOW
+from slimemold.nudge import restart_near
+from slimemold.schedule import WINDOW, Cron, Job, recovery_deadline, slot_end
+from slimemold.tick import EXIT_WAIT
 
 CONFIG = (
     'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
@@ -17,11 +19,11 @@ CONFIG = (
 
 
 def test_a_tick_waiting_for_exits_ends_before_the_next_tick_and_inside_its_deadline() -> None:
-    assert tick.EXIT_WAIT < INTERVAL < MAX_TICK
+    assert EXIT_WAIT < INTERVAL < MAX_TICK
 
 
 def test_a_restart_that_outlasts_the_wait_has_later_ticks_to_recover_in() -> None:
-    assert tick.RECOVERY_MINUTES * 60 >= 2 * INTERVAL
+    assert recovery_deadline(0) - slot_end(0) >= 2 * INTERVAL
 
 
 def test_no_minute_falls_between_the_windows_of_two_ticks() -> None:
@@ -29,7 +31,15 @@ def test_no_minute_falls_between_the_windows_of_two_ticks() -> None:
 
 
 def test_the_nudge_keeps_clear_of_the_whole_restart_recovery() -> None:
-    assert nudge.RECOVERY_MINUTES == tick.RECOVERY_MINUTES
+    job = Job("steward", "restart", Cron.parse("0 4 * * *"))
+    due_minute = int(datetime(2026, 1, 1, 4, tzinfo=UTC).timestamp() // 60)
+    deadline = recovery_deadline(due_minute)
+
+    def localtime(at: float) -> datetime:
+        return datetime.fromtimestamp(at, UTC)
+
+    assert restart_near([job], (job.agent,), deadline - 1, localtime)
+    assert not restart_near([job], (job.agent,), deadline, localtime)
 
 
 def test_an_event_is_stamped_with_a_whole_unix_second() -> None:

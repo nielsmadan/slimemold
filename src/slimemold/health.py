@@ -1,10 +1,13 @@
 import re
 import subprocess
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from itertools import pairwise
+from typing import Literal
 
 from slimemold._build import Build
+from slimemold.restart_health import RestartEvidence, diagnose
+from slimemold.service_policy import StartDecision
 from slimemold.store import Entry, Record
 
 SCHEMA = 1
@@ -61,15 +64,31 @@ def absorb(run: Run, entry: Entry) -> None:
         run.exit = code
 
 
-def observed_pauses(records: Sequence[Record], job: str) -> list[int]:
-    return [
-        entry.at
-        for entry in (record.entry for record in records)
-        if entry.kind == "event"
-        and entry.body.get("event") == job.removeprefix("clock-")
-        and entry.body.get("status") == "paused"
-        and entry.body.get("apply") is True
-    ]
+@dataclass(frozen=True)
+class PauseHold:
+    at: int
+    job: str
+    decision: Literal["paused", "unavailable"]
+    reason: str | None
+
+
+def observed_pause(entry: Entry, now: int) -> PauseHold | None:
+    name = entry.body.get("event")
+    if (
+        entry.kind != "event"
+        or name not in ("tick", "nudge")
+        or entry.body.get("status") != "paused"
+        or entry.body.get("apply") is not True
+        or entry.at > now
+    ):
+        return None
+    reason = entry.body.get("reason")
+    return PauseHold(
+        entry.at,
+        f"clock-{name}",
+        "paused" if entry.body.get("decision") == "paused" else "unavailable",
+        reason if isinstance(reason, str) else None,
+    )
 
 
 def unobserved(observed: Sequence[int], now: int) -> list[int]:
@@ -192,28 +211,45 @@ def correlated(
     return launchd.exit, None
 
 
-def document(
-    records: Sequence[Record], now: int, build: Build, launchd: Launchd, noted: Sequence[str]
-) -> dict[str, object]:
-    runs = {job: service_runs(records, job) for job in JOBS}
-    pauses = {job: observed_pauses(records, job) for job in JOBS}
-    last_pause = max((at for times in pauses.values() for at in times if at <= now), default=None)
-    evidence, withheld = correlated(launchd, runs, last_pause)
-    warnings = [*noted, *([withheld] if withheld else [])]
+@dataclass(frozen=True)
+class Observations:
+    records: Sequence[Record]
+    launchd: Launchd
+    warnings: Sequence[str] = ()
+    restarts: RestartEvidence = field(default_factory=RestartEvidence)
+    start_decision: StartDecision | None = None
+
+
+def document(observed: Observations, now: int, build: Build) -> dict[str, object]:
+    runs = {job: service_runs(observed.records, job) for job in JOBS}
+    holds = [
+        hold for row in observed.records if (hold := observed_pause(row.entry, now)) is not None
+    ]
+    recent_holds = [hold for hold in holds if hold.at >= now - DAY]
+    last_pause = max(reversed(recent_holds), key=lambda hold: hold.at, default=None)
+    evidence, withheld = correlated(observed.launchd, runs, last_pause.at if last_pause else None)
+    warnings = [*observed.warnings, *([withheld] if withheld else [])]
     jobs = []
     for job in JOBS:
         warnings.extend(unfinished(job, runs[job], now))
+        pauses = [hold.at for hold in recent_holds if hold.job == job]
         jobs.append(
-            job_health(job, runs[job], pauses[job], now, evidence if job == "clock-tick" else None)
+            job_health(job, runs[job], pauses, now, evidence if job == "clock-tick" else None)
         )
+    restart_health = diagnose(
+        observed.restarts, [hold.at for hold in holds], observed.start_decision
+    )
+    misses = restart_health.misses
     return {
         "schema_version": SCHEMA,
         "version": build.version,
         "commit": build.commit,
         "generated_at": now,
         "status": "ok",
-        "warnings": warnings,
+        "warnings": [*warnings, *restart_health.warnings],
+        "latest_pause": asdict(last_pause) if last_pause else None,
         "jobs": jobs,
+        "restart_misses": [asdict(miss) for miss in misses] if misses is not None else None,
     }
 
 

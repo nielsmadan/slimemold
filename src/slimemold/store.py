@@ -188,7 +188,7 @@ def latest_seq(path: Path) -> int:
     return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
 
 
-def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
+def window(path: Path, since: int, jobs: Sequence[str], *, events_since: int | None = None) -> Page:
     pages = [
         scan(path, IN_WINDOW, (since,), 0),
         *(
@@ -197,6 +197,12 @@ def window(path: Path, since: int, jobs: Sequence[str]) -> Page:
             for latest in LATEST
         ),
     ]
+    if events_since is not None and events_since < since:
+        pages.append(
+            scan(
+                path, "kind = 'event' AND at >= ? AND at < ? ORDER BY seq", (events_since, since), 0
+            )
+        )
     records = {r.seq: r for page in pages for r in page.records}
     problems = {p.seq: p for page in pages for p in page.problems}
     return Page(

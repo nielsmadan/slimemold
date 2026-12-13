@@ -42,7 +42,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
-from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
+from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import inspect as leftover_sessions
@@ -57,6 +57,7 @@ from slimemold.nudge import (
 )
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll import survey
+from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -269,7 +270,12 @@ def run_health(args: argparse.Namespace) -> int:
     clock = (state_home / "slimemold/clock").absolute()
     path = (args.state_dir or clock).absolute() / NAME
     try:
-        page = window(path, now - DAY, JOBS) if history_exists(path) else None
+        since = now - DAY
+        page = (
+            window(path, since, JOBS, events_since=since - HOLD_LOOKBACK)
+            if history_exists(path)
+            else None
+        )
     except STORE_ERRORS as exc:
         print(json.dumps(unreadable(now, BUILD, f"{type(exc).__name__}: {exc}")))
         return 2
@@ -280,7 +286,9 @@ def run_health(args: argparse.Namespace) -> int:
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
     launchd = launchd_state(args.launchd_label, os.getuid())
-    report = document(page.records, now, BUILD, launchd, noted)
+    restarts = read_restart_evidence(path.parent, now)
+    decision = service_policy.installed_start_decision() if restarts.misses else None
+    report = document(Observations(page.records, launchd, noted, restarts, decision), now, BUILD)
     if path.parent == clock:
         try:
             report["leftover_sessions"] = leftover_sessions(

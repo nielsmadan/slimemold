@@ -41,7 +41,8 @@ pub struct Commands {
     pub version: Vec<String>,
     pub health: Vec<String>,
     pub selfcheck: Vec<String>,
-    pub rollback: Vec<String>,
+    #[serde(default)]
+    pub rollback: Option<Vec<String>>,
     #[serde(default)]
     pub alert: Option<Vec<String>>,
     #[serde(default)]
@@ -92,11 +93,6 @@ impl Config {
     #[must_use]
     pub const fn selfcheck_timeout(&self) -> Duration {
         Duration::from_secs(self.selfcheck_deadline_secs)
-    }
-
-    #[must_use]
-    pub const fn rollback_timeout(&self) -> Duration {
-        Duration::from_secs(self.rollback_timeout_secs)
     }
 
     #[must_use]
@@ -194,14 +190,6 @@ fn trusted(path: &Path, meta: &fs::Metadata, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[must_use]
-pub fn rollback_argv(template: &[String], version: &str) -> Vec<String> {
-    template
-        .iter()
-        .map(|arg| arg.replace(VERSION_PLACEHOLDER, version))
-        .collect()
-}
-
 fn validate(config: &Config) -> Result<(), String> {
     for (path, key) in [
         (&config.state_dir, "state_dir"),
@@ -239,7 +227,6 @@ fn validate(config: &Config) -> Result<(), String> {
         ("version", &commands.version),
         ("health", &commands.health),
         ("selfcheck", &commands.selfcheck),
-        ("rollback", &commands.rollback),
     ];
     let optional = commands.alert.iter().map(|argv| ("alert", argv));
     let lists = [("pause", &commands.pause), ("resume", &commands.resume)];
@@ -249,14 +236,13 @@ fn validate(config: &Config) -> Result<(), String> {
     for (key, argv) in single.into_iter().chain(optional).chain(listed) {
         check_argv(key, argv)?;
     }
-    if !commands
-        .rollback
-        .iter()
-        .any(|arg| arg.contains(VERSION_PLACEHOLDER))
-    {
-        return Err(format!(
-            "commands.rollback: must pass the target as {VERSION_PLACEHOLDER}"
-        ));
+    if let Some(argv) = &commands.rollback {
+        check_argv("rollback", argv)?;
+        if !argv.iter().any(|arg| arg.contains(VERSION_PLACEHOLDER)) {
+            return Err(format!(
+                "commands.rollback: must pass the target as {VERSION_PLACEHOLDER}"
+            ));
+        }
     }
     Ok(())
 }
@@ -285,7 +271,6 @@ clock_policy = "/etc/slimemold/clock.toml"
 version = ["/opt/bin/slimemold", "--version"]
 health = ["/opt/bin/slimemold", "health", "--json"]
 selfcheck = ["/opt/bin/slimemold", "selfcheck", "--json"]
-rollback = ["/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
 "#;
 
     fn write(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
@@ -407,9 +392,13 @@ rollback = ["/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
     }
 
     #[test]
-    fn rollback_needs_the_version_placeholder() {
-        let text = MINIMAL.replace(r#""{version}""#, r#""0.1.0""#);
-        assert!(parse(&text).unwrap_err().contains("{version}"));
+    fn the_legacy_rollback_setting_is_still_accepted() {
+        let command = r#"rollback = ["/bin/tool", "install", "slimemold", "{version}"]"#;
+        let config = parse(&format!("rollback_timeout_secs = 60\n{MINIMAL}{command}")).unwrap();
+        assert_eq!(
+            config.commands.rollback.unwrap(),
+            ["/bin/tool", "install", "slimemold", "{version}"]
+        );
     }
 
     #[test]
@@ -462,18 +451,9 @@ rollback = ["/opt/rc/bin/studio-tool", "install", "slimemold", "{version}"]
     }
 
     #[test]
-    fn rollback_argv_substitutes_the_target() {
-        let template: Vec<String> = ["/bin/tool", "install", "slimemold", "{version}"]
-            .map(String::from)
-            .into();
-        assert_eq!(rollback_argv(&template, "0.3.1")[3], "0.3.1");
-    }
-
-    #[test]
     fn the_example_config_parses() {
         let config = parse(include_str!("../config.example.toml")).unwrap();
-        let argv = rollback_argv(&config.commands.rollback, "0.3.1");
-        assert_eq!(argv[argv.len() - 3..], ["install", "slimemold", "0.3.1"]);
+        assert_eq!(config.commands.rollback, None);
         assert_eq!(
             config.clock_policy,
             PathBuf::from("/etc/slimemold/clock.toml")

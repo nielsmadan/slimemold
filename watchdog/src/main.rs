@@ -11,7 +11,7 @@ const USAGE: &str = "usage: watchdog [--config PATH] <command>
 
 commands:
   run [--once]          judge each slimemold deploy, polling until stopped
-  pause [--reason TEXT] stop all autonomous work and withhold rollbacks
+  pause [--reason TEXT] stop all autonomous work
   resume                lift the pause
   status [--json]       show the kill switch, the deploy being judged and the pin
   clear-pin             let the watchdog judge versions it rolled back from again

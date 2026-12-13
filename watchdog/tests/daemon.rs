@@ -3,10 +3,12 @@ mod common;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use common::{DAY, DEPLOYED, Fake, state};
+use common::{DAY, DEPLOYED, Fake, fixture, state};
+use serde_json::{Value, json};
 use watchdog::daemon::step;
 use watchdog::killswitch;
-use watchdog::verdict::{NEEDS_APPROVAL, Outcome, Pin, SelfCheckResult, Verdict};
+use watchdog::store::Store;
+use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Stage, Verdict};
 
 fn last_good_at(fake: &Fake, version: &str) {
     let config = fake.config();
@@ -27,15 +29,31 @@ fn last_good_at_0_1_0(fake: &Fake) {
     last_good_at(fake, "0.1.0");
 }
 
-fn alert_events(fake: &Fake) -> Vec<String> {
+fn alerts(fake: &Fake) -> Vec<Value> {
     fake.log("alerts.log")
         .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let alert: serde_json::Value = serde_json::from_str(line).unwrap();
-            alert["event"].as_str().unwrap().to_string()
-        })
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn alert_events(fake: &Fake) -> Vec<String> {
+    alerts(fake)
+        .iter()
+        .map(|alert| alert["event"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn health_report(fake: &Fake, version: &str, doc: &Value, code: i32) {
+    fs::write(
+        fake.path(&format!("health-{version}.json")),
+        doc.to_string(),
+    )
+    .unwrap();
+    fake.health_code(version, code);
+}
+
+fn missed_restart(agent: &str, deadline: i64) -> Value {
+    json!({"agent": agent, "due_at": deadline - 36 * 60, "deadline_at": deadline})
 }
 
 #[test]
@@ -59,7 +77,7 @@ fn a_clean_deploy_is_promoted_after_its_window() {
 }
 
 #[test]
-fn a_failing_self_check_rolls_back_once_and_pins() {
+fn a_failed_self_check_alerts_without_running_the_legacy_rollback_command() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -67,17 +85,23 @@ fn a_failing_self_check_rolls_back_once_and_pins() {
     fake.selfcheck("0.2.0", "selfcheck_fail", 1);
 
     let report = step(&config, DEPLOYED).unwrap();
-    assert!(matches!(report.verdict, Verdict::RollBack { ref to, .. } if to == "0.1.0"));
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(fake.version(), "0.1.0");
-    assert_eq!(alert_events(&fake), ["rollback", "rolled_back"]);
-    let status = killswitch::status(&config, DEPLOYED + 10).unwrap();
+    assert!(matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == "0.1.0"));
     assert_eq!(
-        status
-            .last_alert
-            .map(|noted| (noted.alert.event.name(), noted.alert.message)),
-        Some(("rolled_back".into(), "rolled back 0.2.0 to 0.1.0".into()))
+        step(&config, DEPLOYED + 300).unwrap().verdict,
+        report.verdict
     );
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.version(), "0.2.0");
+    assert_eq!(fake.log("rollbacks.log"), "");
+    let status = killswitch::status(&config, DEPLOYED + 300).unwrap();
+    assert_eq!(status.stage, Stage::RollbackWithheld);
+    assert!(
+        status
+            .stage_detail
+            .unwrap()
+            .contains("operator approval required")
+    );
+    assert_eq!(status.pin, None);
     let alert: serde_json::Value =
         serde_json::from_str(fake.log("alerts.log").lines().next().unwrap()).unwrap();
     assert_eq!(
@@ -94,34 +118,15 @@ fn a_failing_self_check_rolls_back_once_and_pins() {
             &serde_json::json!(DEPLOYED)
         )
     );
-    assert_eq!(
-        state(&fake).pin,
-        Some(Pin {
-            good: "0.1.0".into(),
-            rejected: "0.2.0".into(),
-            at: DEPLOYED
-        })
-    );
-
-    fake.health("0.1.0", "health_pinned_failure", 120);
-    let after = step(&config, DEPLOYED + 60).unwrap();
-    assert!(after.log.contains(&"observed slimemold 0.1.0".to_string()));
-    let second = step(&config, DEPLOYED + 600).unwrap();
-    assert!(
-        matches!(second.verdict, Verdict::PinnedFailure { ref reason } if reason.contains("no second rollback")),
-        "{second:?}"
-    );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(
-        alert_events(&fake),
-        ["rollback", "rolled_back", "pinned_failure"]
-    );
 }
 
 #[test]
-fn a_failing_commit_build_alerts_without_switching_versions() {
-    for good in ["0.2.0+aaaaaaaaaaaa", "0.2.0"] {
-        let bad = "0.2.0+bbbbbbbbbbbb";
+fn a_failing_deploy_involving_a_commit_build_leaves_the_install_unchanged() {
+    for (good, bad) in [
+        ("0.2.0+aaaaaaaaaaaa", "0.2.0+bbbbbbbbbbbb"),
+        ("0.2.0", "0.2.0+bbbbbbbbbbbb"),
+        ("0.2.0+aaaaaaaaaaaa", "0.3.0"),
+    ] {
         let fake = Fake::new(good);
         last_good_at(&fake, good);
         let config = fake.config();
@@ -130,7 +135,7 @@ fn a_failing_commit_build_alerts_without_switching_versions() {
 
         let report = step(&config, DEPLOYED).unwrap();
         assert!(
-            matches!(report.verdict, Verdict::Withheld { ref to, why, .. } if to == good && why == NEEDS_APPROVAL),
+            matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == good),
             "{report:?}"
         );
         assert_eq!(
@@ -145,28 +150,21 @@ fn a_failing_commit_build_alerts_without_switching_versions() {
 }
 
 #[test]
-fn a_failing_release_after_a_commit_build_alerts_without_switching_versions() {
-    let (good, bad) = ("0.2.0+aaaaaaaaaaaa", "0.3.0");
-    let fake = Fake::new(good);
-    last_good_at(&fake, good);
-    let config = fake.config();
-    fake.set_version(bad);
-    fake.selfcheck(bad, "selfcheck_fail", 1);
-
-    let report = step(&config, DEPLOYED).unwrap();
-    assert!(matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == good));
-    assert_eq!(fake.log("rollbacks.log"), "");
-    assert_eq!(fake.version(), bad);
-}
-
-#[test]
-fn the_pin_holds_until_a_newer_release() {
+fn a_legacy_pin_holds_until_a_newer_release() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
-    fake.set_version("0.2.0");
-    fake.selfcheck("0.2.0", "selfcheck_fail", 1);
-    step(&config, DEPLOYED).unwrap();
+    let mut existing = state(&fake);
+    existing.pin = Some(Pin {
+        good: "0.1.0".into(),
+        rejected: "0.2.0".into(),
+        at: DEPLOYED,
+    });
+    Store::new(&config.state_dir)
+        .lock()
+        .unwrap()
+        .save(&existing)
+        .unwrap();
 
     fake.health("0.1.0", "health_ok", 0);
     assert_eq!(
@@ -181,7 +179,7 @@ fn the_pin_holds_until_a_newer_release() {
         step(&config, DEPLOYED + 90).unwrap().verdict,
         Verdict::Pinned
     );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert_eq!(fake.log("rollbacks.log"), "");
 
     fake.set_version("0.2.1");
     fake.selfcheck("0.2.1", "selfcheck_pass", 0);
@@ -194,7 +192,7 @@ fn the_pin_holds_until_a_newer_release() {
 }
 
 #[test]
-fn a_launchd_failure_seen_once_rolls_back() {
+fn a_launchd_failure_seen_once_names_the_last_good_version() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -206,10 +204,132 @@ fn a_launchd_failure_seen_once_rolls_back() {
     fake.health_code("0.2.0", 1);
     let report = step(&config, DEPLOYED + 3_600).unwrap();
     assert!(
-        matches!(report.verdict, Verdict::RollBack { ref reason, .. } if reason.contains("clock-tick exited 78")),
+        matches!(report.verdict, Verdict::Withheld { ref to, ref reason } if to == "0.1.0" && reason.contains("clock-tick exited 78")),
         "{report:?}"
     );
-    assert_eq!(fake.version(), "0.1.0");
+    assert_eq!(fake.version(), "0.2.0");
+    assert_eq!(fake.log("rollbacks.log"), "");
+}
+
+#[test]
+fn a_stale_job_and_overdue_restarts_alert_independently() {
+    let version = "0.2.0";
+    let fake = Fake::new(version);
+    let config = fake.config();
+    fake.selfcheck(version, "selfcheck_pass", 0);
+    fake.health(version, "health_ok", 0);
+    step(&config, DEPLOYED).unwrap();
+
+    let now = DEPLOYED + 3_600;
+    let first = missed_restart("first", now);
+    let second = missed_restart("second", now + 60);
+    let mut health: Value = serde_json::from_str(&fixture("health_unhealthy")).unwrap();
+    health["generated_at"] = json!(now);
+    health["restart_misses"] = json!([first]);
+    health_report(&fake, version, &health, 1);
+    let report = step(&config, now).unwrap();
+    let first_message = format!(
+        "job clock-tick is unhealthy: job-run store is 2 days behind; missed steward restarts: first due {} (recovery ended {now})",
+        first["due_at"]
+    );
+    assert_eq!(
+        report.verdict,
+        Verdict::CantJudge {
+            reason: first_message.clone()
+        }
+    );
+
+    health["jobs"][0]["reason"] = json!("another minute behind");
+    health["generated_at"] = json!(now + 60);
+    health["restart_misses"] = json!([first, second]);
+    health_report(&fake, version, &health, 1);
+    step(&config, now + 60).unwrap();
+    step(&config, now + 120).unwrap();
+
+    assert_eq!(alert_events(&fake), ["cant_judge", "cant_judge"]);
+    let messages: Vec<Value> = alerts(&fake)
+        .into_iter()
+        .map(|alert| alert["message"].clone())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            json!(format!("{version}: {first_message}")),
+            json!(format!(
+                "{version}: missed steward restarts: second due {} (recovery ended {})",
+                second["due_at"],
+                now + 60
+            )),
+        ]
+    );
+}
+
+#[test]
+fn late_health_diagnostics_do_not_erase_or_repeat_a_withheld_rollback() {
+    let version = "0.2.0";
+    let fake = Fake::new("0.1.0");
+    last_good_at_0_1_0(&fake);
+    let config = fake.config();
+    fake.set_version(version);
+    fake.selfcheck(version, "selfcheck_pass", 0);
+    fake.health(version, "health_ok", 0);
+    step(&config, DEPLOYED).unwrap();
+    fake.health(version, "health_launchd_failure", 0);
+    fake.health_code(version, 1);
+    let now = DEPLOYED + 3_600;
+    let withheld = step(&config, now).unwrap().verdict;
+    assert!(matches!(withheld, Verdict::Withheld { .. }));
+    let marked = state(&fake).deploy.unwrap();
+
+    let mut health: Value = serde_json::from_str(&fixture("health_ok")).unwrap();
+    let restart = missed_restart("sample", now + 60);
+    health["generated_at"] = json!(now + 60);
+    health["restart_misses"] = json!([restart]);
+    health_report(&fake, version, &health, 0);
+    assert_eq!(step(&config, now + 60).unwrap().verdict, withheld);
+
+    let mut broken = json!({
+        "schema_version": 1,
+        "version": version,
+        "generated_at": now + 120,
+        "status": "error",
+        "error": {"code": "store_unreadable", "message": "fixture store inaccessible"}
+    });
+    health_report(&fake, version, &broken, 2);
+    assert_eq!(step(&config, now + 120).unwrap().verdict, withheld);
+    broken["error"]["message"] = json!("fixture store still inaccessible");
+    health_report(&fake, version, &broken, 2);
+    assert_eq!(step(&config, now + 180).unwrap().verdict, withheld);
+    health_report(&fake, version, &health, 0);
+    assert_eq!(step(&config, now + 240).unwrap().verdict, withheld);
+
+    assert_eq!(
+        alert_events(&fake),
+        ["rollback_withheld", "cant_judge", "cant_judge"]
+    );
+    let sent = alerts(&fake);
+    assert_eq!(
+        (&sent[1]["message"], &sent[2]["message"]),
+        (
+            &json!(format!(
+                "{version}: missed steward restarts: sample due {} (recovery ended {})",
+                restart["due_at"],
+                now + 60
+            )),
+            &json!(format!(
+                "{version}: health: store_unreadable: fixture store inaccessible"
+            )),
+        )
+    );
+    let final_state = state(&fake);
+    let deploy = final_state.deploy.unwrap();
+    assert_eq!(
+        (deploy.failures, deploy.missed),
+        (marked.failures, marked.missed)
+    );
+    assert_eq!((deploy.outcome, final_state.pin), (None, None));
+    assert_eq!(fake.version(), version);
+    assert_eq!(fake.log("rollbacks.log"), "");
 }
 
 #[test]
@@ -230,12 +350,13 @@ fn a_deploy_while_paused_is_checked_after_resume() {
 
     killswitch::resume(&config, DEPLOYED).unwrap();
     let resumed = step(&config, DEPLOYED + 300).unwrap();
-    assert!(matches!(resumed.verdict, Verdict::RollBack { .. }));
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert!(matches!(resumed.verdict, Verdict::Withheld { .. }));
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.log("rollbacks.log"), "");
 }
 
 #[test]
-fn a_pause_during_a_poll_withholds_its_rollback() {
+fn a_pause_during_a_poll_does_not_change_the_manual_rollback_requirement() {
     let fake = Fake::new("0.1.0");
     last_good_at_0_1_0(&fake);
     let config = fake.config();
@@ -243,7 +364,11 @@ fn a_pause_during_a_poll_withholds_its_rollback() {
     fake.selfcheck("0.2.0", "selfcheck_pass", 0);
     fake.health("0.2.0", "health_ok", 0);
     step(&config, DEPLOYED).unwrap();
-    fake.health("0.2.0", "health_launchd_failure", 0);
+    let mut health: Value = serde_json::from_str(&fixture("health_launchd_failure")).unwrap();
+    let deadline = DEPLOYED + 1_800;
+    health["generated_at"] = json!(deadline + 30);
+    health["restart_misses"] = json!([missed_restart("while-paused", deadline)]);
+    health_report(&fake, "0.2.0", &health, 1);
     let pausing = fake.write_script(
         "pausing-health",
         &format!(
@@ -272,41 +397,41 @@ fn a_pause_during_a_poll_withholds_its_rollback() {
 
     killswitch::resume(&config, DEPLOYED + 3_700).unwrap();
     let resumed = step(&fake.config(), DEPLOYED + 3_900).unwrap();
-    assert!(
-        matches!(resumed.verdict, Verdict::RollBack { ref to, .. } if to == "0.1.0"),
-        "{resumed:?}"
-    );
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
-    assert_eq!(
-        alert_events(&fake),
-        ["rollback_withheld", "rollback", "rolled_back"]
-    );
+    assert_eq!(resumed.verdict, report.verdict);
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.log("rollbacks.log"), "");
+    assert_eq!(fake.version(), "0.2.0");
 }
 
 #[test]
-fn a_failed_rollback_is_recorded_alerted_and_not_retried() {
-    let fake = Fake::new("0.1.0");
-    last_good_at_0_1_0(&fake);
+fn an_interrupted_legacy_rollback_is_reported_once_and_never_resumed() {
+    let fake = Fake::new("0.2.0");
     let config = fake.config();
-    fake.set_version("0.2.0");
-    fake.selfcheck("0.2.0", "selfcheck_fail", 1);
-    fs::write(fake.path("rollback.fail"), "").unwrap();
+    let legacy = serde_json::json!({
+        "schema_version": 1,
+        "last_good": "0.1.0",
+        "pin": {"good": "0.1.0", "rejected": "0.2.0", "at": DEPLOYED},
+        "deploy": {
+            "version": "0.2.0",
+            "detected_at": DEPLOYED - 60,
+            "outcome": {"outcome": "rolling_back", "to": "0.1.0", "at": DEPLOYED}
+        }
+    });
+    fs::create_dir_all(&config.state_dir).unwrap();
+    fs::write(config.state_dir.join("state.json"), legacy.to_string()).unwrap();
 
-    let report = step(&config, DEPLOYED).unwrap();
-    assert!(
-        report
-            .log
-            .iter()
-            .any(|line| line.starts_with("ALERT rollback_failed")),
-        "{report:?}"
+    assert_eq!(
+        step(&config, DEPLOYED + 60).unwrap().verdict,
+        Verdict::AfterRollback
     );
-    assert_eq!(alert_events(&fake), ["rollback", "rollback_failed"]);
+    step(&config, DEPLOYED + 300).unwrap();
+    assert_eq!(alert_events(&fake), ["rollback_failed"]);
     assert!(matches!(
         state(&fake).deploy.unwrap().outcome,
         Some(Outcome::RollbackFailed { ref to, .. }) if to == "0.1.0"
     ));
-    step(&config, DEPLOYED + 300).unwrap();
-    assert_eq!(fake.log("rollbacks.log"), "install slimemold 0.1.0\n");
+    assert_eq!(fake.log("rollbacks.log"), "");
+    assert_eq!(fake.version(), "0.2.0");
 }
 
 #[test]

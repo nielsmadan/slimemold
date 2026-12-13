@@ -3,13 +3,17 @@ import subprocess
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
 from slimemold._build import Build
 from slimemold.cli import BUILD as INSTALLED
 from slimemold.cli import main
-from slimemold.health import JOBS, Launchd, document, launchd_state
+from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state
+from slimemold.journal import Intent, Journal
+from slimemold.schedule import WINDOW, Cron, Job, Slot, recovery_deadline
+from slimemold.service_policy import StartDecision
 from slimemold.store import NAME, Entry, Record, append, connect, window
 
 NOW = 1_800_000_000
@@ -36,7 +40,7 @@ def run(
 
 
 def report(entries: list[Entry], launchd: Launchd = NO_LAUNCHD) -> dict[str, object]:
-    return document([Record(0, e) for e in entries], NOW, BUILD, launchd, [])
+    return document(Observations([Record(0, e) for e in entries], launchd), NOW, BUILD)
 
 
 def job(
@@ -129,6 +133,49 @@ def test_a_paused_tick_does_not_replace_the_last_run_or_lend_it_launchd_exit() -
     assert report(entries, Launchd(0))["warnings"] == [
         "launchd evidence withheld: a pause was observed since the latest clock-tick run"
     ]
+
+
+@pytest.mark.parametrize(
+    ("decision", "expected"),
+    [("paused", "paused"), ("unavailable", "unavailable"), (None, "unavailable")],
+)
+def test_cli_reports_the_latest_applied_hold_without_counting_a_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    decision: str | None,
+    expected: str,
+) -> None:
+    now = int(time.time())
+    at = now - 60
+    record_service_runs(tmp_path / NAME)
+    earlier = {"event": "tick", "at": at, "status": "paused", "apply": True, "decision": "paused"}
+    latest = {**earlier, "event": "nudge", "reason": "observed hold"}
+    if decision is None:
+        del latest["decision"]
+    else:
+        latest["decision"] = decision
+    preview = {**earlier, "at": at + 1, "apply": False}
+    save(
+        tmp_path / NAME,
+        [
+            Entry(at, "earlier", None, "event", earlier),
+            Entry(at, "latest", None, "event", latest),
+            Entry(at + 1, "preview", None, "event", preview),
+        ],
+    )
+    before = (tmp_path / NAME).read_bytes()
+    code, result = health(tmp_path, capsys)
+    assert (code, result["latest_pause"]) == (
+        0,
+        {"at": at, "job": "clock-nudge", "decision": expected, "reason": "observed hold"},
+    )
+    jobs = result["jobs"]
+    assert isinstance(jobs, list)
+    assert [(entry["name"], entry["failed_runs"], entry["missed_slots"]) for entry in jobs] == [
+        ("clock-tick", [], []),
+        ("clock-nudge", [], []),
+    ]
+    assert (tmp_path / NAME).read_bytes() == before
 
 
 def test_a_long_run_overlapped_by_a_later_one_still_counts_its_recent_success() -> None:
@@ -289,7 +336,7 @@ def test_the_window_keeps_a_run_that_crosses_its_edge_and_the_latest_older_runs(
         "run_crossing",
         "run_crossing",
     ]
-    result = document(page.records, NOW, BUILD, NO_LAUNCHD, [])
+    result = document(Observations(page.records, NO_LAUNCHD), NOW, BUILD)
     jobs = result["jobs"]
     assert isinstance(jobs, list)
     tick, nudge = jobs
@@ -316,7 +363,7 @@ def test_the_latest_failure_is_kept_when_it_is_older_than_the_window(tmp_path: P
     )
     page = window(tmp_path / NAME, NOW - day, JOBS)
     assert {r.entry.run_id for r in page.records} == {"run_failed", "run_recent"}
-    jobs = document(page.records, NOW, BUILD, NO_LAUNCHD, [])["jobs"]
+    jobs = document(Observations(page.records, NO_LAUNCHD), NOW, BUILD)["jobs"]
     assert isinstance(jobs, list)
     assert jobs[0]["last_error"] == {"at": NOW - 2 * day + 2, "message": "exit 1"}
     assert (jobs[0]["failed_runs"], jobs[0]["healthy"]) == ([], True)
@@ -359,6 +406,7 @@ def test_cli_reports_recent_service_runs_as_healthy(
         INSTALLED.version,
         "ok",
     )
+    assert result["latest_pause"] is None
     warnings = result["warnings"]
     assert isinstance(warnings, list) and len(warnings) == 1
     assert warnings[0].startswith("launchd evidence unavailable: ")
@@ -369,6 +417,248 @@ def test_cli_reports_recent_service_runs_as_healthy(
         ("clock-nudge", True),
     ]
     assert (tmp_path / NAME).read_bytes() == before
+
+
+def pending_restart(journal: Journal, agent: str, due_at: int, intent: Intent) -> Slot:
+    slot = Slot(Job(agent, "restart", Cron.parse("* * * * *")), due_at // 60)
+    journal.save(slot, intent)
+    return slot
+
+
+@pytest.mark.parametrize("elapsed", [35 * 60 + 59, 36 * 60])
+def test_cli_counts_each_issued_restart_only_at_its_recovery_deadline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    elapsed: int,
+) -> None:
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: NOW + elapsed)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    journal = Journal(tmp_path)
+    issued = Intent("restart", "old-session", sending=True, message="cb_123456789abc")
+    slots = [pending_restart(journal, agent, NOW, issued) for agent in ("one", "two")]
+    pending_restart(journal, "unset", NOW, Intent("restart", "old-session"))
+    pending_restart(journal, "launch", NOW, Intent("launch", None))
+    pending_restart(journal, "ancient", NOW - 2 * 86400, issued)
+    fired = pending_restart(journal, "done", NOW, issued)
+    journal.finish(fired, "new-session")
+    journal.save(fired, issued)
+    inputs = [journal.file("pending", slot) for slot in (*slots, fired)]
+    before = [path.read_bytes() for path in inputs]
+
+    code, result = health(tmp_path, capsys)
+    assert (code, result["restart_misses"]) == (
+        0,
+        []
+        if elapsed < 36 * 60
+        else [
+            {"agent": agent, "due_at": NOW, "deadline_at": NOW + elapsed}
+            for agent in ("one", "two")
+        ],
+    )
+    jobs = result["jobs"]
+    assert isinstance(jobs, list)
+    assert [(j["name"], j["healthy"], j["missed_slots"]) for j in jobs] == [
+        ("clock-tick", True, []),
+        ("clock-nudge", True, []),
+    ]
+    assert [path.read_bytes() for path in inputs] == before
+
+
+@pytest.mark.parametrize("held", ["paused", "unavailable"])
+def test_cli_withholds_restart_deadline_evidence_while_autonomous_work_is_held(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    held: Literal["paused", "unavailable"],
+) -> None:
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: NOW + 36 * 60)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision(held, "test hold"),
+    )
+    record_service_runs(tmp_path / NAME)
+    pending_restart(
+        Journal(tmp_path), "one", NOW, Intent("restart", "old", True, "cb_123456789abc")
+    )
+    code, result = health(tmp_path, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert (code, result["restart_misses"], warnings[-1]) == (
+        0,
+        None,
+        "restart evidence withheld: test hold",
+    )
+
+
+def test_cli_omits_a_miss_when_a_recorded_hold_fell_in_that_slots_recovery_window(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = NOW + 37 * 60
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    journal = Journal(tmp_path)
+    issued = Intent("restart", "old", True, "cb_123456789abc")
+    pending_restart(journal, "held", NOW, issued)
+    pending_restart(journal, "earlier", NOW - 40 * 60, issued)
+    hold = now - 60
+    save(
+        tmp_path / NAME,
+        [
+            Entry(
+                hold,
+                "hold",
+                None,
+                "event",
+                {
+                    "event": "tick",
+                    "at": hold,
+                    "status": "paused",
+                    "decision": "paused",
+                    "apply": True,
+                },
+            )
+        ],
+    )
+    code, result = health(tmp_path, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert (code, result["restart_misses"]) == (
+        0,
+        [{"agent": "earlier", "due_at": NOW - 40 * 60, "deadline_at": NOW - 4 * 60}],
+    )
+    assert (
+        warnings[-1]
+        == f"restart held due {NOW}: clock hold observed in its slot or recovery window"
+    )
+
+
+def test_an_old_hold_still_applies_at_the_last_eligible_restart_deadline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deadline = recovery_deadline(NOW // 60)
+    now = deadline + DAY
+    hold = NOW - WINDOW * 60
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    issued = Intent("restart", "old", True, "cb_123456789abc")
+    journal = Journal(tmp_path)
+    pending_restart(journal, "held", NOW, issued)
+    unrelated = NOW + 60
+    pending_restart(journal, "other", unrelated, issued)
+    save(
+        tmp_path / NAME,
+        [
+            Entry(
+                hold,
+                "hold",
+                None,
+                "event",
+                {
+                    "event": "tick",
+                    "at": hold,
+                    "status": "paused",
+                    "apply": True,
+                    "decision": "paused",
+                },
+            )
+        ],
+    )
+
+    code, result = health(tmp_path, capsys)
+    assert (code, result["latest_pause"], result["restart_misses"]) == (
+        0,
+        None,
+        [{"agent": "other", "due_at": unrelated, "deadline_at": deadline + 60}],
+    )
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert f"restart held due {NOW}: clock hold observed in its slot or recovery window" in warnings
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        ("", "Expecting value"),
+        (
+            json.dumps({"target_minute": NOW // 60 + 1, "session_id": "new-session"}),
+            "fired record does not identify this slot",
+        ),
+        (
+            json.dumps({"target_minute": NOW // 60, "session_id": ""}),
+            "invalid service identifier",
+        ),
+    ],
+)
+def test_invalid_fired_evidence_withholds_only_its_own_miss(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    contents: str,
+    message: str,
+) -> None:
+    now = recovery_deadline(NOW // 60)
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    journal = Journal(tmp_path)
+    intent = Intent("restart", "old", True, "cb_123456789abc")
+    slot = pending_restart(journal, "bad", NOW, intent)
+    pending_restart(journal, "valid", NOW, intent)
+    fired = journal.file("fired", slot)
+    fired.parent.mkdir()
+    fired.write_text(contents)
+
+    code, result = health(tmp_path, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert (code, result["restart_misses"]) == (
+        0,
+        [{"agent": "valid", "due_at": NOW, "deadline_at": now}],
+    )
+    assert warnings[-1].startswith(f"restart evidence unavailable for {fired.name}: {message}")
+    assert fired.read_text() == contents
+
+
+def test_cli_preserves_confirmed_misses_alongside_unreadable_pending_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = NOW + 36 * 60
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: now)
+    monkeypatch.setattr(
+        "slimemold.cli.service_policy.installed_start_decision",
+        lambda: StartDecision("allowed", "test policy"),
+    )
+    record_service_runs(tmp_path / NAME)
+    journal = Journal(tmp_path)
+    issued = Intent("restart", "old", True, "cb_123456789abc")
+    pending_restart(journal, "valid", NOW, issued)
+    bad = journal.file("pending", pending_restart(journal, "bad", NOW, issued))
+    bad.write_text("not JSON")
+    code, result = health(tmp_path, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert (code, result["restart_misses"]) == (
+        0,
+        [{"agent": "valid", "due_at": NOW, "deadline_at": now}],
+    )
+    assert warnings[-1].startswith(f"restart evidence unavailable for {bad.name}:")
+    assert bad.read_text() == "not JSON"
 
 
 def test_cli_without_history_is_a_valid_unhealthy_report(
