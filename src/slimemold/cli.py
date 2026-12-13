@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 
 from slimemold import __version__, queries, service_policy, trace_links, triggers
+from slimemold import claims as pull_claims
 from slimemold._build import ARCHIVED, build_of
 from slimemold.alerts import (
     BATCH,
@@ -26,7 +27,7 @@ from slimemold.alerts import (
     send,
 )
 from slimemold.alerts import lock as alerts_lock
-from slimemold.bindings import BINDINGS_FILE
+from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     Progress,
@@ -43,6 +44,7 @@ from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
+from slimemold.layout import valid_name
 from slimemold.leftover_sessions import inspect as leftover_sessions
 from slimemold.nudge import (
     NudgeSettings,
@@ -56,7 +58,7 @@ from slimemold.nudge import (
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll import survey
 from slimemold.schedule import Job, parse_schedule
-from slimemold.self_exit import request_exit
+from slimemold.self_exit import caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
@@ -125,7 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     poll = commands.add_parser(
         "poll", help="preview what the fleet's pull requests and main branches call for"
     )
-    poll.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+    pr = commands.add_parser("pr", help="tell the poll which agent a pull request belongs to")
+    claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
+        "claim", help="record the calling fleet agent as a pull request's agent"
+    )
+    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    for command in (poll, claim):
+        command.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+        command.add_argument("--state-dir", type=Path, help="clock state directory")
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
     check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
@@ -561,10 +570,47 @@ def clock_command(args: argparse.Namespace) -> int:
         return 1
 
 
-def run_poll(config: Path) -> int:
+def claims_dir(state_dir: Path | None) -> Path:
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return (state_dir or state_home / "slimemold/clock").absolute()
+
+
+def calling_agent() -> str:
+    try:
+        agent = caller(binding_store(os.environ), os.getpid(), processes()).agent
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise ValueError(f"no fleet agent's session is calling ({exc})") from None
+    if not isinstance(agent, str) or not valid_name(agent):
+        raise ValueError("the calling session's agent has no usable name")
+    return agent
+
+
+def run_claim(args: argparse.Namespace) -> int:
+    directory = claims_dir(args.state_dir)
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = load_poll(args.config)
+        if settings is None:
+            raise ValueError(f"the poll is off: {args.config} does not exist")
+        agent = calling_agent()
+        with pull_claims.locked(directory):
+            held = pull_claims.load(directory / pull_claims.NAME)
+            after = pull_claims.claimed(settings, held, slug, number, agent)
+            pull_claims.save(directory / pull_claims.NAME, after)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pr claim: {exc}", file=sys.stderr)
+        return 1
+    status = "claimed" if after != held else "already-claimed"
+    claim = {"event": "claim", "status": status, "repo": slug, "number": number, "agent": agent}
+    STDOUT.write(stamp(claim, time.time()))
+    return 0
+
+
+def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
+        claims = pull_claims.load(claims_dir(state_dir) / pull_claims.NAME) if settings else {}
     except (ValueError, OSError) as exc:
         to_stderr(json.dumps(error_event("poll", exc)))
         return 1
@@ -577,6 +623,7 @@ def run_poll(config: Path) -> int:
         lambda repo: fetch(repo.slug, token_for(repo.slug, os.environ)),
         Unreachable,
         lambda: time.monotonic() >= deadline,
+        claims,
     )
     for line in lines:
         STDOUT.write(stamp(line, now))
@@ -620,7 +667,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
-        "poll": lambda: run_poll(args.config),
+        "poll": lambda: run_poll(args.config, args.state_dir),
+        "pr": lambda: run_claim(args),
     }
     if args.command in queries:
         return queries[args.command]()

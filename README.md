@@ -269,7 +269,16 @@ Only pull requests opened by `dev` count. One line of JSON is printed per findin
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
+| `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
+
+In a repository with `owners`, the agent that opened a pull request says so, since every agent opens them as `dev`:
+
+```sh
+slimemold pr claim https://github.com/owner/slimemold/pull/12
+```
+
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
 

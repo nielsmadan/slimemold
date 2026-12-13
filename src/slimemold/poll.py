@@ -241,7 +241,9 @@ def observe_pull(
             and seen.review_head != pull.head
         ):
             reviewer, turns = reviewer_for(settings, agent, seen, turns)
-            if reviewer is not None:
+            if reviewer is None:
+                event("no-reviewer", pull.head)
+            else:
                 event("review", pull.head, [reviewer])
                 seen = replace(seen, reviewer=reviewer, review_head=pull.head)
         asked = [
@@ -318,6 +320,14 @@ def observe(
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 
+def with_claims(memory: RepoMemory, claims: Mapping[int, str]) -> RepoMemory:
+    claimed = {
+        number: replace(memory.pulls.get(number, Seen()), agent=agent)
+        for number, agent in claims.items()
+    }
+    return replace(memory, pulls={**memory.pulls, **claimed})
+
+
 def describe(event: Event) -> dict[str, object]:
     return {
         "event": "poll",
@@ -336,6 +346,7 @@ def survey(
     read: Callable[[Repo], Snapshot],
     unreachable: type[Exception],
     expired: Callable[[], bool],
+    claims: Mapping[str, Mapping[int, str]] | None = None,
 ) -> tuple[list[dict[str, object]], bool]:
     lines: list[dict[str, object]] = []
     turns: Mapping[str, int] = {}
@@ -356,7 +367,8 @@ def survey(
             lines.append({"event": "poll", "status": "error", "repo": repo.slug, "error": str(exc)})
             continue
         merged = max((merge.at for merge in snapshot.merges), default="")
-        outcome = observe(settings, repo, RepoMemory(merged_at=merged), turns, snapshot)
+        memory = with_claims(RepoMemory(merged_at=merged), (claims or {}).get(repo.slug, {}))
+        outcome = observe(settings, repo, memory, turns, snapshot)
         turns = outcome.turns
         if outcome.unread or snapshot.truncated:
             lines.append(
