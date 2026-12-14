@@ -8,12 +8,20 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from slimemold import __version__, leftover_alerts, queries, service_policy, trace_links, triggers
+from slimemold import (
+    __version__,
+    leftover_alerts,
+    poll_memory,
+    queries,
+    service_policy,
+    trace_links,
+    triggers,
+)
 from slimemold import claims as pull_claims
 from slimemold._build import ARCHIVED, build_of
 from slimemold.alerts import (
@@ -57,8 +65,21 @@ from slimemold.nudge import (
     restart_near,
     trigger_id,
 )
+from slimemold.poll import Repo as PollRepo
+from slimemold.poll import Settings as PollSettings
+from slimemold.poll import Snapshot, survey
 from slimemold.poll import load_settings as load_poll
-from slimemold.poll import survey
+from slimemold.poll_delivery import (
+    DONE,
+    FAILED,
+    Letter,
+    letters,
+    settled,
+    stored,
+    unknown,
+    wake,
+)
+from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import caller, processes, request_exit
@@ -89,6 +110,32 @@ PRUNE_RUNS = 200
 BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 POLL_SECONDS = 45
+POLL_SEND_SECONDS = 60
+
+
+def add_poll(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
+) -> None:
+    poll = commands.add_parser(
+        "poll", help="tell agents what the fleet's pull requests and main branches call for"
+    )
+    poll.add_argument(
+        "--as-clock",
+        action="store_true",
+        help="use the provisioned scheduler sender and configured recipient allowlist",
+    )
+    poll.add_argument(
+        "--apply", action="store_true", help="remember and send; default previews what stands now"
+    )
+    poll.add_argument("--config", type=Path, help="poll config (interactive only)")
+    pr = commands.add_parser("pr", help="tell the poll which agent a pull request belongs to")
+    claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
+        "claim", help="record the calling fleet agent as a pull request's agent"
+    )
+    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+    for command in (poll, claim):
+        command.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -127,17 +174,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
-    poll = commands.add_parser(
-        "poll", help="preview what the fleet's pull requests and main branches call for"
-    )
-    pr = commands.add_parser("pr", help="tell the poll which agent a pull request belongs to")
-    claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
-        "claim", help="record the calling fleet agent as a pull request's agent"
-    )
-    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
-    for command in (poll, claim):
-        command.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
-        command.add_argument("--state-dir", type=Path, help="clock state directory")
+    add_poll(commands, config_home)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
     check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
@@ -373,11 +410,7 @@ def run_nudge(
     services = Services(paths.env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
-    jobs, errors = parse_schedule(
-        settings.schedule_file.read_text() if settings.schedule_file else ""
-    )
-    if errors:
-        raise ValueError(f"{settings.schedule_file}: " + "; ".join(errors))
+    jobs = scheduled(settings.schedule_file)
     path = paths.state_dir / "nudge.json"
     try:
         with tick_lock(paths.state_dir) if args.apply else contextlib.nullcontext():
@@ -391,6 +424,13 @@ def run_nudge(
         busy = {"event": "nudge", "status": "busy-lock", "reason": str(exc)}
         sink.write(stamp(busy, time.time()))
     return 0
+
+
+def scheduled(schedule: Path | None) -> list[Job]:
+    jobs, errors = parse_schedule(schedule.read_text() if schedule else "")
+    if errors:
+        raise ValueError(f"{schedule}: " + "; ".join(errors))
+    return jobs
 
 
 def receipt(reply: Mapping[str, object]) -> str | None:
@@ -464,7 +504,7 @@ def run_clock(args: argparse.Namespace) -> int:
                 return 0
             recipients = policy.recipients
 
-    command = run_tick if args.command == "tick" else run_nudge
+    command = {"tick": run_tick, "nudge": run_nudge, "poll": run_poll_job}[args.command]
 
     def execute(sink: Sink) -> int:
         if policy_error is not None:
@@ -682,6 +722,196 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     return int(failed)
 
 
+def run_poll_job(
+    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+) -> int:
+    config = args.config or paths.config_home / "slimemold/poll.toml"
+    if not args.apply:
+        return run_poll(config, paths.state_dir)
+    settings = load_poll(config)
+    if settings is None:
+        sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
+        return 0
+    jobs: Sequence[Job] = ()
+    sync = paths.config_home / "slimemold/config.toml"
+    if recipients is not None or sync.exists():
+        loaded = load_settings(sync, account_home=paths.home)
+        jobs = scheduled(loaded.schedule_file)
+        if recipients is not None:
+            recipients = recipients & loaded.clock_recipients
+    delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
+    try:
+        with alerts_lock(paths.state_dir / "poll.lock"):
+            return poll_once(delivery, sink)
+    except BlockingIOError:
+        sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
+        return 0
+
+
+@dataclass(frozen=True)
+class PollDelivery:
+    settings: PollSettings
+    services: Services
+    jobs: Sequence[Job]
+    paths: ClockPaths
+    as_clock: bool
+
+
+def poll_once(delivery: PollDelivery, sink: Sink) -> int:
+    now = time.time()
+    state = delivery.paths.state_dir
+    claims = pull_claims.load(state / pull_claims.NAME)
+    known = poll_memory.load(state / poll_memory.NAME)
+    deadline = time.monotonic() + POLL_SECONDS
+
+    def expired() -> bool:
+        return time.monotonic() >= deadline
+
+    def read(repo: PollRepo, since: str | None) -> Snapshot:
+        token = token_for(repo.slug, os.environ)
+        return fetch(repo.slug, token, since=since, expired=expired)
+
+    reader = Reader(read, Unreachable, expired)
+    found = advance(delivery.settings, known, claims, reader, int(now))
+    for line in found.lines:
+        sink.write(stamp(line, now))
+    memory, lost = deliver_poll(delivery, found.memory, found.ready, sink)
+    poll_memory.save(state / poll_memory.NAME, memory)
+    return int(found.failed or lost)
+
+
+def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
+    if letter.to is None:
+        key = letter.key or ""
+        send(delivery.settings.alerts_room, Alert(key, letter.text, 0), delivery.paths.env)
+        return None, DONE
+    delivery.services.check_recipient(letter.to)
+    reply = delivery.services.board("dm", letter.to, letter.text)
+    written = reply.get("message")
+    receipts = written.get("receipts") if isinstance(written, dict) else None
+    return receipt(reply), wake(receipts, letter.to)
+
+
+def held(delivery: PollDelivery, agent: str | None) -> str | None:
+    if delivery.as_clock and service_policy.installed_start_decision().decision != "allowed":
+        return "paused"
+    if agent is not None and restart_near(delivery.jobs, [agent], time.time()):
+        return "restart-window"
+    return None
+
+
+Stored = tuple[tuple[str, str], tuple[Notice, ...]]
+SEND_ERRORS = (Retained, RuntimeError, ValueError, OSError, subprocess.SubprocessError)
+
+
+@dataclass
+class Posting:
+    delivery: PollDelivery
+    sink: Sink
+    memory: Memory
+    now: float
+    deadline: float
+    lost: bool = False
+    late: bool = False
+
+    def out_of_time(self) -> bool:
+        if time.monotonic() < self.deadline:
+            return False
+        if not self.late:
+            self.note("out-of-time", waiting=len(self.memory.pending))
+        self.late = True
+        return True
+
+    def unchecked_first(self, groups: Sequence[Stored]) -> None:
+        unchecked = [n for _, notices in groups for n in notices if n in self.memory.pending]
+        rest = [n for n in self.memory.pending if n not in unchecked]
+        self.memory = replace(self.memory, pending=(*unchecked, *rest))
+
+    def note(self, status: str, **more: object) -> None:
+        event = {"event": "poll", "status": status, "apply": True, **more}
+        self.sink.write(stamp(event, self.now))
+
+    def settle(
+        self, sent: Sequence[Notice], target: str, state: str, message: str | None, error: str
+    ) -> None:
+        pending, given_up = settled(self.memory.pending, sent, state, message)
+        self.memory = replace(self.memory, pending=pending)
+        for notice in (*(sent if state == DONE else ()), *given_up):
+            self.memory = told(self.memory, notice)
+        if state == DONE:
+            for notice in sent:
+                row = {
+                    "event": "poll",
+                    "status": "sent",
+                    "kind": notice.kind,
+                    "repo": notice.repo,
+                    "number": notice.number,
+                    "target": target,
+                    "message": message,
+                    "apply": True,
+                }
+                self.sink.write(stamp(row, self.now), notice.trigger_id)
+        elif given_up:
+            self.lost = True
+            reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}"
+            self.note("gave-up", target=target, error=reason)
+        else:
+            self.note("send-failed", target=target, message=message, reason=error)
+        poll_memory.save(self.delivery.paths.state_dir / poll_memory.NAME, self.memory)
+
+    def reconcile(self, groups: Sequence[Stored], until: float) -> Sequence[Stored]:
+        for index, ((agent, written), notices) in enumerate(groups):
+            if time.monotonic() >= until:
+                return groups[index:]
+            error = f"stored as {written} but {agent} was not woken"
+            try:
+                receipts = self.delivery.services.board("receipts", written).get("receipts")
+                state = wake(receipts, agent)
+            except SEND_ERRORS as exc:
+                state, error = FAILED, f"stored as {written}; its receipt could not be read: {exc}"
+            if state == DONE or (state == FAILED and held(self.delivery, agent) is None):
+                self.settle(notices, agent, state, written, error)
+        return ()
+
+    def post(self, letter: Letter) -> None:
+        target = letter.to or self.delivery.settings.alerts_room
+        try:
+            message, state = post_letter(self.delivery, letter)
+            error = f"stored as {message} but {target} was not woken"
+        except SEND_ERRORS as exc:
+            message, state, error = None, FAILED, str(exc)
+        self.settle(letter.notices, target, state, message, error)
+
+
+def deliver_poll(
+    delivery: PollDelivery, memory: Memory, ready: Sequence[Notice], sink: Sink
+) -> tuple[Memory, bool]:
+    odd = unknown(memory.pending)
+    kept = replace(memory, pending=tuple(n for n in memory.pending if n not in odd))
+    deadline = time.monotonic() + POLL_SEND_SECONDS
+    posting = Posting(delivery, sink, kept, time.time(), deadline, lost=bool(odd))
+    for notice in odd:
+        posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
+    groups = list(stored(posting.memory.pending).items())
+    later = posting.reconcile(groups, deadline - POLL_SEND_SECONDS / 2)
+    for letter in letters([n for n in posting.memory.pending if n in ready]):
+        if posting.out_of_time():
+            break
+        reason = held(delivery, letter.to)
+        if reason == "paused":
+            posting.note("paused", waiting=len(posting.memory.pending))
+            break
+        if reason is not None:
+            posting.note(reason, target=letter.to)
+            continue
+        posting.post(letter)
+    left = posting.reconcile(later, deadline)
+    if left:
+        posting.out_of_time()
+        posting.unchecked_first(left)
+    return posting.memory, posting.lost
+
+
 def run_start_check() -> int:
     decision = service_policy.installed_start_decision()
     print(
@@ -710,7 +940,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
             print(f"slimemold exit: refused: {exc}", file=sys.stderr)
             return 1
-    if args.command in ("tick", "nudge"):
+    if args.command in ("tick", "nudge", "poll"):
         return clock_command(args)
     queries: dict[str, Callable[[], int]] = {
         "health": partial(run_health, args),
@@ -719,7 +949,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
-        "poll": lambda: run_poll(args.config, args.state_dir),
         "pr": lambda: run_claim(args),
     }
     if args.command in queries:

@@ -1,0 +1,109 @@
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+
+from slimemold.poll_memory import Notice
+
+LINES = 15
+TRIES = 3
+TO_AGENT = {
+    "review": "{ref} wants your review: {url}",
+    "changes": "{ref} has a review asking for changes: {url}",
+    "red": "{ref} has failed checks: {url}",
+    "conflict": "{ref} conflicts with its base branch: {url}",
+    "merged": "{ref} was merged: {url}",
+    "unclaimed": "{ref} has no agent. If you opened it, run: slimemold pr claim {url}",
+    "red-main": "{repo}: the default branch has failed checks: https://github.com/{repo}/actions",
+}
+TO_ROOM = {
+    "niels": "{ref} waits for your review: {url}",
+    "unreachable": "The GitHub poll has not reached GitHub for an hour.",
+}
+HEAD = "From the clock, about pull requests:"
+DONE, WAITING, FAILED = "done", "waiting", "failed"
+HANDED = ("sending", "sent", "confirmed", "read")
+HELD = ("none", "hold")
+MORE = "{count} more follow with the next run."
+
+
+@dataclass(frozen=True)
+class Letter:
+    to: str | None
+    notices: tuple[Notice, ...]
+    text: str
+    key: str | None = None
+
+
+def line(notice: Notice, texts: dict[str, str]) -> str:
+    ref = f"{notice.repo}#{notice.number}"
+    url = f"https://github.com/{notice.repo}/pull/{notice.number}"
+    return texts[notice.kind].format(ref=ref, url=url, repo=notice.repo)
+
+
+def known(notice: Notice) -> bool:
+    texts = TO_ROOM if notice.to is None else TO_AGENT
+    return notice.kind in texts and (notice.to is not None or notice.key is not None)
+
+
+def letter(agent: str, mine: Sequence[Notice]) -> Letter:
+    taken = tuple(mine[:LINES])
+    rest = [MORE.format(count=len(mine) - LINES)] if len(mine) > LINES else []
+    text = "\n".join([HEAD, *(f"- {line(notice, TO_AGENT)}" for notice in taken), *rest])
+    return Letter(agent, taken, text)
+
+
+def letters(pending: Sequence[Notice]) -> list[Letter]:
+    due = [notice for notice in pending if known(notice) and notice.message is None]
+    agents = dict.fromkeys(n.to for n in due if n.to is not None)
+    return [
+        *(Letter(None, (n,), line(n, TO_ROOM), n.key) for n in due if n.to is None),
+        *(letter(agent, [n for n in due if n.to == agent]) for agent in agents),
+    ]
+
+
+def wake(receipts: object, agent: str) -> str:
+    mine = [
+        entry
+        for entry in (receipts if isinstance(receipts, list) else [])
+        if isinstance(entry, dict) and entry.get("recipient") == agent
+    ]
+    if not mine:
+        return FAILED
+    entry = mine[0]
+    if (
+        entry.get("read_at") is not None
+        or entry.get("ping") in HELD
+        or entry.get("ping_state") in HANDED
+    ):
+        return DONE
+    submitted = entry.get("ping_state") == "pending" and entry.get("bellhop_id") is not None
+    return WAITING if submitted else FAILED
+
+
+def stored(pending: Sequence[Notice]) -> dict[tuple[str, str], tuple[Notice, ...]]:
+    keys = dict.fromkeys((n.to, n.message) for n in pending if n.to and n.message)
+    return {
+        (agent, message): tuple(n for n in pending if (n.to, n.message) == (agent, message))
+        for agent, message in keys
+        if agent is not None and message is not None
+    }
+
+
+def settled(
+    pending: Sequence[Notice], sent: Sequence[Notice], state: str, message: str | None = None
+) -> tuple[tuple[Notice, ...], tuple[Notice, ...]]:
+    if state == DONE:
+        return tuple(n for n in pending if n not in sent), ()
+    tried = [
+        replace(n, tries=n.tries + (state == FAILED), message=message or n.message)
+        if n in sent
+        else n
+        for n in pending
+    ]
+    return (
+        tuple(n for n in tried if n.tries < TRIES),
+        tuple(n for n in tried if n.tries >= TRIES),
+    )
+
+
+def unknown(pending: Sequence[Notice]) -> tuple[Notice, ...]:
+    return tuple(notice for notice in pending if not known(notice))
