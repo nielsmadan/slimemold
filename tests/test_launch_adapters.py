@@ -93,6 +93,28 @@ def test_claude_host_recording_does_not_change_child_exit(tmp_path: Path, record
     assert record["session_id"] == "native-1"
 
 
+CLAUDE_WHERE_NAMES_RESOLVE_SLOWLY = """
+import socket
+import sys
+import time
+from slimemold import claude_host
+
+
+def stalled(name=""):
+    time.sleep(30)
+    return name
+
+
+socket.getfqdn = stalled
+raise SystemExit(claude_host.launch(sys.argv[1:]))
+"""
+
+
+def test_claude_host_starts_without_resolving_a_host_name(tmp_path: Path) -> None:
+    env = fixture_env(tmp_path, "claude", "1" * 32) | {"FIXTURE_MEMBER": ""}
+    run_adapter(["-c", CLAUDE_WHERE_NAMES_RESOLVE_SLOWLY, "--session-id", "native-1"], env)
+
+
 def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path) -> None:
     env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
         "FIXTURE_CODEX_VERSION": "codex-cli 0.172.0"
