@@ -41,6 +41,16 @@ query($owner: String!, $name: String!) {
   }
 }
 """
+UPDATE_FIELDS = """
+        title
+        autoMergeRequest { enabledAt }
+        files(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { path }
+        }"""
+UPDATES_QUERY = QUERY.replace(
+    "        author { login }\n", f"        author {{ login }}{UPDATE_FIELDS}\n", 1
+)
 EARLIER = """
 query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) {
@@ -124,7 +134,7 @@ def whole(connection: Mapping[str, object]) -> bool:
     return not more
 
 
-def pull(node: Mapping[str, object]) -> Pull:
+def pull(node: Mapping[str, object], updates: bool = False) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
     if head["oid"] != node["headRefOid"]:
@@ -146,7 +156,19 @@ def pull(node: Mapping[str, object]) -> Pull:
             for r in reviews["nodes"]  # type: ignore[index]
         ),
         complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
+        requested_cut=not whole(requests),  # type: ignore[arg-type]
+        **(update_fields(node) if updates else {}),  # type: ignore[arg-type]
     )
+
+
+def update_fields(node: Mapping[str, object]) -> dict[str, object]:
+    files: Mapping[str, object] | None = node["files"]  # type: ignore[assignment]
+    return {
+        "title": str(node["title"]),
+        "auto_merge": node["autoMergeRequest"] is not None,
+        "paths": tuple(str(f["path"]) for f in files["nodes"]) if files else (),  # type: ignore[attr-defined]
+        "paths_cut": files is None or not whole(files),
+    }
 
 
 def merged(connection: Mapping[str, object]) -> tuple[tuple[Merge, ...], str, str | None]:
@@ -169,7 +191,9 @@ def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None
 
 
-def first_page(found: Mapping[str, object]) -> tuple[Snapshot, str, str | None]:
+def first_page(
+    found: Mapping[str, object], updates: bool = False
+) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
     merges, oldest, cursor = merged(found["merged"])  # type: ignore[arg-type]
@@ -177,7 +201,7 @@ def first_page(found: Mapping[str, object]) -> tuple[Snapshot, str, str | None]:
         main=str(head["oid"]),
         main_checks=rollup(head),
         main_pull=int(produced[0]["number"]) if produced else None,
-        pulls=tuple(pull(node) for node in found["open"]["nodes"]),  # type: ignore[index]
+        pulls=tuple(pull(node, updates) for node in found["open"]["nodes"]),  # type: ignore[index]
         merges=merges,
         truncated=not whole(found["open"]),  # type: ignore[arg-type]
     )
@@ -188,16 +212,13 @@ def snapshot(reply: Mapping[str, object]) -> Snapshot:
     return repository(reply, first_page)[0]
 
 
-def fetch(
-    slug: str,
-    token: str,
-    send: Post = post,
-    since: str | None = None,
-    expired: Callable[[], bool] = lambda: False,
-) -> Snapshot:
+Ask = Callable[[str, Mapping[str, str]], object]
+
+
+def asking(slug: str, token: str, send: Post) -> Ask:
     owner, _, name = slug.partition("/")
 
-    def ask(query: str, **more: str) -> object:
+    def ask(query: str, more: Mapping[str, str]) -> object:
         variables = {"owner": owner, "name": name, **more}
         answer = send(json.dumps({"query": query, "variables": variables}).encode(), token)
         try:
@@ -205,15 +226,31 @@ def fetch(
         except ValueError:
             raise Unreachable("GitHub's answer is not JSON") from None
 
-    found, oldest, cursor = repository(ask(QUERY), first_page)
+    return ask
+
+
+def fetch(
+    slug: str,
+    token: str,
+    send: Post = post,
+    since: str | None = None,
+    expired: Callable[[], bool] = lambda: False,
+) -> Snapshot:
+    ask = asking(slug, token, send)
+    found, oldest, cursor = repository(ask(QUERY, {}), first_page)
     merges = found.merges
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
             break
         page, oldest, cursor = repository(
-            ask(EARLIER, after=cursor),
+            ask(EARLIER, {"after": cursor}),
             lambda earlier: merged(earlier["merged"]),  # type: ignore[arg-type]
         )
         merges = (*merges, *page)
     cut = since is not None and cursor is not None and oldest > since
     return replace(found, merges=merges, merges_cut=cut)
+
+
+def fetch_with_updates(slug: str, token: str, send: Post = post) -> Snapshot:
+    reply = asking(slug, token, send)(UPDATES_QUERY, {})
+    return repository(reply, lambda found: first_page(found, updates=True))[0]

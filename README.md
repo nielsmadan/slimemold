@@ -298,6 +298,28 @@ GitHub withdraws a review request as soon as the person reviews or comments. So 
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
+### Dependency updates
+
+Pull requests a bot opens are read too, once `updates.toml` exists beside `poll.toml`:
+
+```toml
+bots = ["dependabot"]
+protected = [".github/workflows/"]
+```
+
+`bots` are the logins whose pull requests count; `protected` are path prefixes that belong to `maintainer` whoever opened the change, and defaults to the workflows directory. The preview then prints one more line per pull request of a bot that has passing checks and that nothing will merge on its own, with `kind` `update` and a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `maintainer path` | GitHub requests `maintainer`'s review, or the update changes a protected path |
+| `major` | the versions in its title differ in their first number |
+| `no auto-merge` | none of the above, and auto-merge is not enabled on it |
+| `no checks` | no check ran on its head commit, so it is not counted as passing |
+
+The line also carries `incomplete`: true when the update changed more files than were read while protected paths are configured, or has more review requests than were read. The reason then rests on what was read, and the maintainer's part cannot be ruled out.
+
+An update with passing checks and auto-merge enabled, one with checks still running or failed, and a draft are not listed; one with no checks at all is listed as `no checks` whether or not auto-merge is enabled. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed. The extra fields are asked of GitHub only by this preview and only while `updates.toml` exists; `--apply` sends the same query as before.
+
 ### Sending
 
 With `--apply`, each finding is sent once:

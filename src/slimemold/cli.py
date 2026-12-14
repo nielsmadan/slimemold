@@ -23,6 +23,7 @@ from slimemold import (
     terminal,
     trace_links,
     triggers,
+    updates,
 )
 from slimemold import claims as pull_claims
 from slimemold._build import ARCHIVED, build_of
@@ -55,7 +56,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
-from slimemold.github import Unreachable, fetch, token_for
+from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
@@ -772,6 +773,7 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     try:
         settings = load_poll(config)
         claims = pull_claims.load(clock_state_dir(state_dir) / pull_claims.NAME) if settings else {}
+        bots = updates.load_settings(config.with_name(updates.NAME)) if settings else None
     except (ValueError, OSError) as exc:
         to_stderr(json.dumps(error_event("poll", exc)))
         return 1
@@ -779,14 +781,24 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
         STDOUT.write(stamp({"event": "poll", "status": "disabled"}, now))
         return 0
     deadline = time.monotonic() + POLL_SECONDS
+
+    read: dict[str, Snapshot] = {}
+
+    def reading(repo: PollRepo) -> Snapshot:
+        ask = fetch_with_updates if bots else fetch
+        read[repo.slug] = ask(repo.slug, token_for(repo.slug, os.environ))
+        return read[repo.slug]
+
     lines, failed = survey(
-        settings,
-        lambda repo: fetch(repo.slug, token_for(repo.slug, os.environ)),
-        Unreachable,
-        lambda: time.monotonic() >= deadline,
-        claims,
+        settings, reading, Unreachable, lambda: time.monotonic() >= deadline, claims
     )
-    for line in lines:
+    waiting = [
+        updates.describe(item)
+        for repo in settings.repos
+        if bots and repo.slug in read
+        for item in updates.leftovers(bots, settings.maintainer, repo, read[repo.slug])
+    ]
+    for line in (*lines, *waiting):
         STDOUT.write(stamp(line, now))
     return int(failed)
 
