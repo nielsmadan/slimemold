@@ -848,23 +848,26 @@ def list_updates(
     config: Path, settings: PollSettings, path: Path, sink: Sink, deadline: float
 ) -> None:
     now = int(time.time())
+
+    def read(asked: PollRepo) -> Snapshot:
+        return fetch_with_updates(asked.slug, token_for(asked.slug, os.environ))
+
     try:
         bots = updates.load_settings(config)
         if bots is None:
             path.unlink(missing_ok=True)
             return
-        listing = updates.load(path)
-        repo = updates.due(listing, settings.repos, now)
-        if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
-            return
-
-        def read(asked: PollRepo) -> Snapshot:
-            return fetch_with_updates(asked.slug, token_for(asked.slug, os.environ))
-
-        found, line = updates.entry(bots, settings.maintainer, repo, read, now)
-        watched = {known.slug for known in settings.repos}
-        kept = {slug: read_ for slug, read_ in listing.items() if slug in watched}
-        updates.save(path, {**kept, repo.slug: found})
+        with alerts_lock(path.with_suffix(".lock")):
+            listing = updates.kept(path)
+            repo = updates.due(listing, settings.repos, now)
+            if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
+                return
+            found, line = updates.entry(bots, settings.maintainer, repo, read, now)
+            watched = {known.slug for known in settings.repos}
+            still = {slug: seen for slug, seen in listing.items() if slug in watched}
+            updates.save(path, {**still, repo.slug: found})
+    except BlockingIOError:
+        return
     except (OSError, ValueError) as exc:
         line = {"event": "poll", "status": "updates-unread", "error": str(exc)}
     if line is not None:

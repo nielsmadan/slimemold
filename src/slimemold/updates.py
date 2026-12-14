@@ -189,10 +189,21 @@ def decode(data: object) -> dict[str, Entry]:
     return {slug: entry_of(slug, value) for slug, value in repos.items()}
 
 
+def kept(path: Path) -> dict[str, Entry]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    try:
+        return decode(json.loads(text))
+    except (ValueError, TypeError):
+        return {}
+
+
 def load(path: Path) -> dict[str, Entry]:
     try:
-        return decode(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
+        return kept(path)
+    except OSError:
         return {}
 
 

@@ -243,7 +243,7 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
         ("Dependency u", 4, "and 18 more repositories"),
         (f"New in {'d' * 5}", 5, "and new files in 5 more directories"),
     ]
-    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 222, 279]
+    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 194, 279]
     assert parts[5][0] == f"New in {'d' * 39}…: 9 new files"
     assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
     assert drafted.pending.seen[BOARD] == sorted(f"Done {n} " + "d" * 300 for n in range(3))
@@ -413,8 +413,8 @@ def test_a_repository_with_more_open_pull_requests_than_were_read_says_so() -> N
     }
     assert updates_text(listing) == [
         "Dependency updates waiting for you:",
-        "full: more pull requests are open than were read",
-        "some: #5 (major version), more pull requests are open than were read",
+        "full: more are open than were read",
+        "some: #5 (major version), more are open than were read",
     ]
 
 
@@ -422,7 +422,21 @@ def test_a_repository_read_long_ago_says_how_long() -> None:
     recent = Entry(int(NOW.timestamp()) - 26 * 3600 + 1, waiting("o/web", 9))
     assert updates_text({"o/web": recent})[1] == "web: #9 (major version)"
     old = Entry(int(NOW.timestamp()) - 30 * 3600, waiting("o/web", 9))
-    assert updates_text({"o/web": old})[1] == "web: #9 (major version), read 30 hours ago"
+    assert updates_text({"o/web": old})[1] == "web: #9 (major version), read 30h ago"
+
+
+def test_a_crowded_row_keeps_its_count_and_its_notes_and_drops_names_first() -> None:
+    stale = int(NOW.timestamp()) - 30 * 3600
+    partly = tuple(Leftover("o/web", n, "no auto-merge", True) for n in range(1, 21))
+    one = updates_text({"o/web": Entry(stale, partly, cut=True)})[1]
+    assert one == "web: 20 waiting, more are open than were read, read 30h ago"
+    plain = tuple(Leftover("o/web", n, "major") for n in range(1, 21))
+    two = updates_text({"o/web": Entry(stale, plain)})[1]
+    assert two == "web: #1 (major version), #2 (major version), and 18 more, read 30h ago"
+    long_name = "o/" + "r" * 60
+    named = updates_text({long_name: Entry(stale, partly, cut=True)})[1]
+    assert named == f"{'r' * 19}…: 20 waiting, more are open than were read, read 30h ago"
+    assert max(len(one), len(two), len(named)) <= 80
 
 
 def test_the_updates_part_keeps_to_its_share_and_counts_the_repositories_left_out() -> None:

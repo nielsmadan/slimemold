@@ -23,7 +23,8 @@ UPDATES_ROOM = 250
 UPDATES_OLD = 26 * 3600
 UPDATES_SHOWN = 2
 UPDATE_LINE = 80
-MORE_OPEN = "more pull requests are open than were read"
+MORE_OPEN = "more are open than were read"
+UPDATE_NAME = 20
 WHY = {
     "maintainer path": "your path",
     "major": "major version",
@@ -309,19 +310,25 @@ def update_words(item: Leftover) -> str:
 
 
 def repository_line(slug: str, read: Entry, now: datetime) -> str | None:
-    name = slug.partition("/")[2] or slug
+    name = cut(slug.partition("/")[2] or slug, UPDATE_NAME)
     age = int(now.timestamp()) - read.at
     if read.waiting is None:
         return f"{name}: could not be read"
-    shown = [update_words(item) for item in read.waiting[:UPDATES_SHOWN]]
-    rest = len(read.waiting) - len(shown)
-    said = [
-        *shown,
-        *([f"and {rest} more"] if rest else []),
+    if not read.waiting and not read.cut:
+        return None
+    notes = [
         *([MORE_OPEN] if read.cut else []),
-        *([f"read {age // 3600} hours ago"] if age >= UPDATES_OLD else []),
+        *([f"read {age // 3600}h ago"] if age >= UPDATES_OLD else []),
     ]
-    return f"{name}: {', '.join(said)}" if shown or read.cut else None
+    count = len(read.waiting)
+    for shown in range(min(UPDATES_SHOWN, count), -1, -1):
+        named = [update_words(item) for item in read.waiting[:shown]]
+        rest = [f"and {count - shown} more"] if shown and count > shown else []
+        bare = [f"{count} waiting"] if not shown and count else []
+        line = f"{name}: {', '.join([*named, *rest, *bare, *notes])}"
+        if len(line) <= UPDATE_LINE:
+            break
+    return line
 
 
 def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:

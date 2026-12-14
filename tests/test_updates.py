@@ -496,3 +496,43 @@ def test_the_list_is_read_after_the_polls_lock_is_free(
     monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
     assert scheduled.run()[0] == 0
     assert held == [False]
+
+
+def test_a_second_run_does_not_read_updates_while_another_is_at_it(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (scheduled.root / "state").mkdir()
+    with lock(scheduled.root / "state/updates.lock"):
+        assert scheduled.run() == (0, BOTH)
+    said = [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()]
+    assert said == ["baseline", "baseline"]
+    assert scheduled.listed() == {}
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+
+
+def test_a_list_that_cannot_be_read_is_kept_and_reported_not_replaced(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scheduled.run()
+    scheduled.now[0] = 10_300
+    scheduled.run()
+    path = scheduled.root / "state/updates.json"
+    before = path.read_bytes()
+    path.chmod(0)
+    capsys.readouterr()
+    scheduled.now[0] = 13_700
+    code, queries = scheduled.run()
+    unreadable = load(path)
+    path.chmod(0o600)
+    assert unreadable == {}
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (code, queries, [line["status"] for line in lines]) == (0, BOTH, ["updates-unread"])
+    assert path.read_bytes() == before
+    assert list(scheduled.listed()) == ["o/n", "o/m"]
+
+
+def test_a_damaged_list_is_started_again(scheduled: Scheduled) -> None:
+    (scheduled.root / "state").mkdir()
+    (scheduled.root / "state/updates.json").write_text("{")
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
