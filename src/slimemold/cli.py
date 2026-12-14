@@ -50,6 +50,7 @@ from slimemold.digest import (
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
+from slimemold.dispatch import Request, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
@@ -138,6 +139,15 @@ def add_poll(
         command.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
+def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    dispatch = commands.add_parser("dispatch", help="record a waiting implementer request")
+    dispatch.add_argument("--project", required=True, help="project name")
+    dispatch.add_argument("--task", required=True, help="stable task key within the project")
+    dispatch.add_argument("--profile", required=True, help="requested model profile")
+    dispatch.add_argument("--brief", type=Path, required=True, help="UTF-8 task brief")
+    dispatch.add_argument("--state-dir", type=Path, help="clock state directory")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
@@ -174,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
+    add_dispatch(commands)
     add_poll(commands, config_home)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
@@ -662,7 +673,7 @@ def clock_command(args: argparse.Namespace) -> int:
         return 1
 
 
-def claims_dir(state_dir: Path | None) -> Path:
+def clock_state_dir(state_dir: Path | None) -> Path:
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     return (state_dir or state_home / "slimemold/clock").absolute()
 
@@ -677,8 +688,31 @@ def calling_agent() -> str:
     return agent
 
 
+def run_dispatch(args: argparse.Namespace) -> int:
+    try:
+        lead = calling_agent()
+        brief = args.brief.read_text(encoding="utf-8")
+        request = Request(args.project, args.task, lead, args.profile, brief)
+        receipt = record_request(clock_state_dir(args.state_dir), request)
+    except STORE_ERRORS as exc:
+        print(f"slimemold dispatch: {exc}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "project": request.project,
+                "task": request.task,
+                "lead": lead,
+                "status": "waiting",
+                "receipt": receipt,
+            }
+        )
+    )
+    return 0
+
+
 def run_claim(args: argparse.Namespace) -> int:
-    directory = claims_dir(args.state_dir)
+    directory = clock_state_dir(args.state_dir)
     try:
         slug, number = pull_claims.parse(args.url)
         settings = load_poll(args.config)
@@ -702,7 +736,7 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
-        claims = pull_claims.load(claims_dir(state_dir) / pull_claims.NAME) if settings else {}
+        claims = pull_claims.load(clock_state_dir(state_dir) / pull_claims.NAME) if settings else {}
     except (ValueError, OSError) as exc:
         to_stderr(json.dumps(error_event("poll", exc)))
         return 1
@@ -950,6 +984,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
+        "dispatch": lambda: run_dispatch(args),
     }
     if args.command in queries:
         return queries[args.command]()
