@@ -413,6 +413,17 @@ class Alerting:
         self.script.write_text(f"#!/bin/sh\n{body}\n")
         self.script.chmod(0o700)
 
+    def provision_sender(self, custom: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        shutil.copy(self.script, custom)
+        self.sender("exit 42")
+        monkeypatch.setattr(
+            clock_install,
+            "discover",
+            lambda home, uid: ClockInstallation(
+                "org.example.slimemold-tick", alert_command=str(custom)
+            ),
+        )
+
     def failed_tick(self) -> str:
         schedule = self.config / "schedule.jsonl"
         schedule.write_text("not a schedule\n")
@@ -455,7 +466,10 @@ def test_turning_alerts_off_and_on_again_skips_what_failed_in_between(alerting: 
     assert alerting.keys() == [f"slimemold-run-{later}"]
 
 
-def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
+def test_a_failed_service_run_is_alerted_once_using_the_default_not_the_caller_sender(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(clock_install.ALERT_COMMAND, "/untrusted/caller/adapter")
     assert main(NUDGE) == 0
     failed = alerting.failed_tick()
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
@@ -472,17 +486,8 @@ def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
 def test_the_provisioned_alert_command_receives_the_legacy_wire_protocol(
     alerting: Alerting, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    custom = tmp_path / "notification adapter"
-    shutil.copy(alerting.script, custom)
-    alerting.sender("exit 42")
+    alerting.provision_sender(tmp_path / "notification adapter", monkeypatch)
     monkeypatch.setenv(clock_install.ALERT_COMMAND, "/untrusted/caller/adapter")
-    monkeypatch.setattr(
-        clock_install,
-        "discover",
-        lambda home, uid: ClockInstallation(
-            "org.example.slimemold-tick", alert_command=str(custom)
-        ),
-    )
     assert main(NUDGE) == 0
     failed = alerting.failed_tick()
     assert (main(NUDGE), main(NUDGE)) == (0, 0)
@@ -512,6 +517,31 @@ def test_an_invalid_alert_command_leaves_the_notice_pending(
         "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'",
     )
     assert alerting.position.read_bytes() == before
+
+
+def test_an_unreadable_plist_leaves_alerts_pending_instead_of_using_the_default_sender(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unreadable(home: Path, uid: int) -> ClockInstallation:
+        raise ValueError("cannot read clock LaunchAgent: fixture read error")
+
+    assert main(NUDGE) == 0
+    failed = alerting.failed_tick()
+    before = alerting.position.read_bytes()
+    capsys.readouterr()
+    with monkeypatch.context() as fault:
+        fault.setattr(clock_install, "discover", unreadable)
+        assert main(NUDGE) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["error"]) == (
+        "nudge",
+        "cannot read clock LaunchAgent: fixture read error",
+    )
+    assert alerting.position.read_bytes() == before
+    assert alerting.messages() == []
+
+    assert main(NUDGE) == 0
+    assert alerting.keys()[0] == f"slimemold-run-{failed}"
 
 
 def test_an_alert_that_cannot_be_sent_is_reported_and_tried_again(
@@ -987,9 +1017,12 @@ def digesting(
     return Digesting(clock_home, tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("custom", [False, True])
 def test_the_digest_goes_out_once_a_day_after_its_time(
-    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+    digesting: Digesting, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: bool
 ) -> None:
+    if custom:
+        digesting.provision_sender(tmp_path / "digest adapter", monkeypatch)
     (digesting.watched / "old.md").write_text("")
     digesting.at(monkeypatch, 7)
     assert main(NUDGE) == 0

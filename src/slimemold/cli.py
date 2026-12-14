@@ -31,12 +31,12 @@ from slimemold.alerts import (
     SEND_TIMEOUT,
     Alert,
     Retained,
+    SenderConfigurationError,
     alerts,
     load_position,
     load_room,
     save_position,
     send,
-    sender_executable,
 )
 from slimemold.alerts import lock as alerts_lock
 from slimemold.bindings import BINDINGS_FILE, binding_store
@@ -799,7 +799,6 @@ def run_poll_job(
     if settings is None:
         sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
         return 0
-    sender_executable(paths.alert_command)
     jobs: Sequence[Job] = ()
     sync = paths.config_home / "slimemold/config.toml"
     if recipients is not None or sync.exists():
@@ -843,9 +842,9 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> int:
     found = advance(delivery.settings, known, claims, reader, int(now))
     for line in found.lines:
         sink.write(stamp(line, now))
-    memory, lost = deliver_poll(delivery, found.memory, found.ready, sink)
+    memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink)
     poll_memory.save(state / poll_memory.NAME, memory)
-    return int(found.failed or lost)
+    return int(found.failed or delivery_failed)
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
@@ -885,7 +884,7 @@ class Posting:
     memory: Memory
     now: float
     deadline: float
-    lost: bool = False
+    failed: bool = False
     late: bool = False
 
     def out_of_time(self) -> bool:
@@ -926,7 +925,7 @@ class Posting:
                 }
                 self.sink.write(stamp(row, self.now), notice.trigger_id)
         elif given_up:
-            self.lost = True
+            self.failed = True
             reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}"
             self.note("gave-up", target=target, error=reason)
         else:
@@ -952,6 +951,10 @@ class Posting:
         try:
             message, state = post_letter(self.delivery, letter)
             error = f"stored as {message} but {target} was not woken"
+        except SenderConfigurationError as exc:
+            self.failed = True
+            self.note("send-blocked", target=target, error=str(exc))
+            return
         except SEND_ERRORS as exc:
             message, state, error = None, FAILED, str(exc)
         self.settle(letter.notices, target, state, message, error)
@@ -963,7 +966,7 @@ def deliver_poll(
     odd = unknown(memory.pending)
     kept = replace(memory, pending=tuple(n for n in memory.pending if n not in odd))
     deadline = time.monotonic() + POLL_SEND_SECONDS
-    posting = Posting(delivery, sink, kept, time.time(), deadline, lost=bool(odd))
+    posting = Posting(delivery, sink, kept, time.time(), deadline, failed=bool(odd))
     for notice in odd:
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
     groups = list(stored(posting.memory.pending).items())
@@ -983,7 +986,7 @@ def deliver_poll(
     if left:
         posting.out_of_time()
         posting.unchecked_first(left)
-    return posting.memory, posting.lost
+    return posting.memory, posting.failed
 
 
 def run_start_check() -> int:

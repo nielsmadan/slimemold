@@ -172,6 +172,10 @@ def exchange(
     return child.returncode, printed, problem
 
 
+class SenderConfigurationError(ValueError):
+    pass
+
+
 def sender_executable(command: object) -> str:
     if command is None:
         return SENDER
@@ -179,7 +183,9 @@ def sender_executable(command: object) -> str:
         path = Path(command)
         if path.is_absolute() and path.name and ".." not in path.parts:
             return command
-    raise ValueError("SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'")
+    raise SenderConfigurationError(
+        "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'"
+    )
 
 
 def send(

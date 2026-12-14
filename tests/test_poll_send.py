@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import cli, poll_memory, service_policy
-from slimemold.alerts import Alert, lock
+from slimemold.alerts import Alert, lock, sender_executable
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
 from slimemold.events import Sink
@@ -68,6 +68,7 @@ class World:
         return Snapshot("m", self.main_checks, None, self.pulls, ())
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
+        sender_executable(command)
         if self.refuse:
             raise self.refuse
         self.alerts.append((room, alert.key, alert.text))
@@ -162,8 +163,9 @@ def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
     assert world.dms == []
 
 
-def test_an_invalid_sender_path_does_not_spend_a_pending_room_notice_attempt(
-    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("command", ["relative", "/srv/helpers/../alert"])
+def test_an_invalid_room_sender_preserves_its_notice_without_blocking_a_dm(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str
 ) -> None:
     assert world.run() == 0
     world.pulls = (
@@ -171,20 +173,27 @@ def test_an_invalid_sender_path_does_not_spend_a_pending_room_notice_attempt(
     )
     world.refuse = ServiceError("fixture sender unavailable")
     assert world.run() == 0
-    memory = world.state / poll_memory.NAME
-    pending = memory.read_bytes()
+    (pending,) = world.memory().pending
+    assert pending.tries == 1
     capsys.readouterr()
 
+    world.pulls = (*world.pulls, pull(number=8, checks="FAILURE"))
     world.refuse = None
-    monkeypatch.setenv("SLIMEMOLD_ALERT_COMMAND", "relative")
+    monkeypatch.setenv("SLIMEMOLD_ALERT_COMMAND", command)
     assert world.run() == 1
-    error = json.loads(capsys.readouterr().err)
-    assert (error["event"], error["status"], error["error"]) == (
-        "poll",
-        "error",
+    blocked, sent = lines(capsys)
+    assert (blocked["status"], blocked["target"], blocked["error"]) == (
+        "send-blocked",
+        "alerts",
         "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'",
     )
-    assert memory.read_bytes() == pending
+    assert (sent["status"], sent["target"], sent["number"]) == ("sent", "lead", 8)
+    dm = (
+        "lead",
+        "From the clock, about pull requests:\n- o/n#8 has failed checks: https://github.com/o/n/pull/8",
+    )
+    assert world.dms == [dm]
+    assert world.memory().pending == (pending,)
     assert world.alerts == []
 
     monkeypatch.delenv("SLIMEMOLD_ALERT_COMMAND")
@@ -192,6 +201,7 @@ def test_an_invalid_sender_path_does_not_spend_a_pending_room_notice_attempt(
     assert world.alerts == [
         ("alerts", "n-pr-7-review", "o/n#7 waits for your review: https://github.com/o/n/pull/7")
     ]
+    assert world.dms == [dm]
     assert world.memory().pending == ()
 
 
