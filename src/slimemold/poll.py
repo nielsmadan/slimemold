@@ -4,7 +4,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from slimemold.layout import valid_name
-from slimemold.poll_compat import current_settings
 
 FAILED = ("FAILURE", "ERROR")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
@@ -117,7 +116,7 @@ def load_settings(path: Path) -> Settings | None:
     except FileNotFoundError:
         return None
     try:
-        return parse_settings(current_settings(tomllib.loads(text)))
+        return parse_settings(tomllib.loads(text))
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
 

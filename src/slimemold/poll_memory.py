@@ -19,7 +19,6 @@ from slimemold.poll import (
     told_of,
     with_claims,
 )
-from slimemold.poll_compat import current_notice, current_seen
 from slimemold.sync import replace_file
 
 NAME = "poll.json"
@@ -371,12 +370,12 @@ def texts(values: object) -> tuple[str, ...]:
 
 
 def seen(data: object) -> Seen:
-    fields = shaped(current_seen(data) if isinstance(data, dict) else data, SEEN)
+    fields = shaped(data, SEEN)
     return Seen(**{**fields, "answered": texts(fields.get("answered", []))})  # type: ignore[arg-type]
 
 
 def pending_notice(data: object) -> Notice:
-    return Notice(**current_notice(shaped(data, NOTICE)))  # type: ignore[arg-type]
+    return Notice(**shaped(data, NOTICE))  # type: ignore[arg-type]
 
 
 def repo_memory(data: object) -> RepoMemory:
