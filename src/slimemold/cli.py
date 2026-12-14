@@ -595,6 +595,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 listing(settings.watch),
                 None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
                 {name: read_notes(file) for name, file in settings.next},
+                updates.load(paths.state_dir / updates.LIST),
             ),
             now,
         )
@@ -820,7 +821,16 @@ def run_poll_job(
         jobs = scheduled(loaded.schedule_file)
         if recipients is not None:
             recipients = recipients & loaded.clock_recipients
-    delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
+    try:
+        bots = updates.load_settings(config.with_name(updates.NAME))
+    except (ValueError, OSError) as exc:
+        bots = None
+        sink.write(
+            stamp({"event": "poll", "status": "updates-unread", "error": str(exc)}, time.time())
+        )
+    delivery = PollDelivery(
+        settings, Services(paths.env, recipients), jobs, paths, args.as_clock, bots
+    )
     try:
         with alerts_lock(paths.state_dir / "poll.lock"):
             return poll_once(delivery, sink)
@@ -836,6 +846,7 @@ class PollDelivery:
     jobs: Sequence[Job]
     paths: ClockPaths
     as_clock: bool
+    bots: updates.Settings | None = None
 
 
 def poll_once(delivery: PollDelivery, sink: Sink) -> int:
@@ -858,7 +869,24 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> int:
         sink.write(stamp(line, now))
     memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink)
     poll_memory.save(state / poll_memory.NAME, memory)
+    if delivery.bots and not expired():
+        list_updates(delivery, delivery.bots, sink, int(now))
     return int(found.failed or delivery_failed)
+
+
+def list_updates(delivery: PollDelivery, bots: updates.Settings, sink: Sink, now: int) -> None:
+    path = delivery.paths.state_dir / updates.LIST
+    if not updates.stale(updates.load(path), now):
+        return
+
+    def read(repo: PollRepo) -> Snapshot:
+        return fetch_with_updates(repo.slug, token_for(repo.slug, os.environ))
+
+    settings = delivery.settings
+    listing, lines = updates.gather(bots, settings.maintainer, settings.repos, read, now)
+    updates.save(path, listing)
+    for line in lines:
+        sink.write(stamp(line, now))
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:

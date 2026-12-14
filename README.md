@@ -226,11 +226,12 @@ sample = "~/team/notes/sample.md"
 
 `room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to four parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to five parts:
 
 - **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** The items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
+- **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), each update with its number and why it waits. The part is left out when nothing waits. It appears each day until the updates are merged or closed, and says so when the list is more than 26 hours old.
 - **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
 
 A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
@@ -318,7 +319,9 @@ protected = [".github/workflows/"]
 
 The line also carries `incomplete`: true when the update changed more files than were read while protected paths are configured, or has more review requests than were read. The reason then rests on what was read, and the maintainer's part cannot be ruled out.
 
-An update with passing checks and auto-merge enabled, one with checks still running or failed, and a draft are not listed; one with no checks at all is listed as `no checks` whether or not auto-merge is enabled. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed. The extra fields are asked of GitHub only by this preview and only while `updates.toml` exists; `--apply` sends the same query as before.
+An update with passing checks and auto-merge enabled, one with checks still running or failed, and a draft are not listed; one with no checks at all is listed as `no checks` whether or not auto-merge is enabled. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed. The extra fields are asked of GitHub in a query of their own, and only while `updates.toml` exists; the query the poll's own findings rest on is the same as before.
+
+With `--apply` the poll also keeps the list in `updates.json` in the clock's state directory, for the daily digest, and reads it afresh once it is an hour old. A repository whose updates could not be read is recorded as such and logged as `updates-unread`; that never fails the poll or changes what it sends.
 
 ### Sending
 

@@ -22,6 +22,7 @@ from slimemold.digest import (
     save_progress,
     section,
 )
+from slimemold.updates import Leftover, Listing
 
 NOW = datetime(2027, 1, 15, 8, 5)
 SETTINGS = DigestSettings("digest", time(8, 0), ())
@@ -348,3 +349,47 @@ def test_progress_is_read_back_and_damaged_progress_is_left_alone(tmp_path: Path
         with pytest.raises(ValueError, match="unreadable digest state"):
             load_progress(path)
         assert path.read_text() == text
+
+
+def updates_text(listing: Listing | None) -> list[str]:
+    drafted = draft(SETTINGS, Progress("2027-01-14", {}), Sources({}, None, {}, listing), NOW)
+    assert drafted.pending is not None
+    return drafted.pending.text.splitlines()[2:]
+
+
+def test_the_digest_lists_the_updates_that_wait_by_repository() -> None:
+    at = int(NOW.timestamp()) - 600
+    listing = Listing(
+        at,
+        {
+            "o/web": (
+                Leftover("o/web", 9, "maintainer path"),
+                Leftover("o/web", 11, "major", True),
+            ),
+            "o/quiet": (),
+            "o/cli": (Leftover("o/cli", 3, "no auto-merge"), Leftover("o/cli", 4, "no checks")),
+            "o/broken": None,
+        },
+    )
+    assert updates_text(listing) == [
+        "Dependency updates waiting for you:",
+        "broken: could not be read",
+        "cli: #3 (not merged automatically), #4 (no checks ran)",
+        "web: #9 (your path), #11 (major version, not all of it was read)",
+    ]
+
+
+def test_a_digest_with_nothing_waiting_has_no_updates_part() -> None:
+    assert updates_text(None) == []
+    assert updates_text(Listing(int(NOW.timestamp()), {"o/quiet": ()})) == []
+
+
+def test_an_old_list_of_updates_says_how_old_it_is() -> None:
+    waiting = {"o/web": (Leftover("o/web", 9, "major"),)}
+    fresh_enough = Listing(int(NOW.timestamp()) - 26 * 3600 + 1, waiting)
+    assert updates_text(fresh_enough)[0] == "Dependency updates waiting for you:"
+    old = Listing(int(NOW.timestamp()) - 30 * 3600, waiting)
+    assert updates_text(old) == [
+        "Dependency updates waiting for you (as of 30 hours ago):",
+        "web: #9 (major version)",
+    ]

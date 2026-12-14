@@ -1,9 +1,12 @@
+import json
 import re
 import tomllib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.poll import Pull, Repo, Snapshot
+from slimemold.sync import replace_file
 
 NAME = "updates.toml"
 PROTECTED = (".github/workflows/",)
@@ -95,3 +98,86 @@ def describe(item: Leftover) -> dict[str, object]:
         "incomplete": item.incomplete,
         "to": [],
     }
+
+
+LIST = "updates.json"
+VERSION = 1
+REFRESH = 3600
+Line = dict[str, object]
+
+
+@dataclass(frozen=True)
+class Listing:
+    at: int
+    repos: Mapping[str, tuple[Leftover, ...] | None]
+
+
+def stale(listing: Listing | None, now: float) -> bool:
+    return listing is None or now - listing.at >= REFRESH
+
+
+def gather(
+    settings: Settings,
+    maintainer: str,
+    repos: Sequence[Repo],
+    read: Callable[[Repo], Snapshot],
+    now: int,
+) -> tuple[Listing, list[Line]]:
+    found: dict[str, tuple[Leftover, ...] | None] = {}
+    lines: list[Line] = []
+    for repo in repos:
+        try:
+            found[repo.slug] = tuple(leftovers(settings, maintainer, repo, read(repo)))
+        except (ValueError, OSError, RuntimeError) as exc:
+            found[repo.slug] = None
+            lines.append(
+                {"event": "poll", "status": "updates-unread", "repo": repo.slug, "error": str(exc)}
+            )
+    return Listing(now, found), lines
+
+
+def encode(listing: Listing) -> Line:
+    return {
+        "version": VERSION,
+        "at": listing.at,
+        "repos": {
+            slug: None
+            if waiting is None
+            else [
+                {"number": item.number, "reason": item.reason, "incomplete": item.incomplete}
+                for item in waiting
+            ]
+            for slug, waiting in listing.repos.items()
+        },
+    }
+
+
+def waiting_of(slug: str, value: object) -> tuple[Leftover, ...] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise TypeError("unexpected list of updates")
+    return tuple(
+        Leftover(slug, int(item["number"]), str(item["reason"]), item["incomplete"] is True)
+        for item in value
+    )
+
+
+def decode(data: object) -> Listing:
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        raise TypeError("unexpected version")
+    at, repos = data["at"], data["repos"]
+    if type(at) is not int or not isinstance(repos, dict):
+        raise TypeError("unexpected shape")
+    return Listing(at, {str(slug): waiting_of(str(slug), value) for slug, value in repos.items()})
+
+
+def load(path: Path) -> Listing | None:
+    try:
+        return decode(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def save(path: Path, listing: Listing) -> None:
+    replace_file(path, json.dumps(encode(listing)))

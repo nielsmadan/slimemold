@@ -1,5 +1,6 @@
 import io
 import json
+import time
 import urllib.request
 from contextlib import closing
 from dataclasses import replace
@@ -10,7 +11,18 @@ import pytest
 from slimemold import cli
 from slimemold.cli import main
 from slimemold.poll import Pull, Repo, Snapshot
-from slimemold.updates import Leftover, Settings, leftovers, load_settings, major
+from slimemold.updates import (
+    Leftover,
+    Listing,
+    Settings,
+    gather,
+    leftovers,
+    load,
+    load_settings,
+    major,
+    save,
+    stale,
+)
 
 SETTINGS = Settings(("dependabot",))
 REPO = Repo("o/n", "lead", (), "steward", ())
@@ -231,13 +243,19 @@ def answer() -> bytes:
 
 
 @pytest.mark.parametrize(
-    "case", [(False, False, False), (True, False, True), (True, True, False), (False, True, False)]
+    "case",
+    [
+        (False, False, [False]),
+        (True, False, [True]),
+        (True, True, [False, True]),
+        (False, True, [False]),
+    ],
 )
-def test_only_the_enabled_preview_asks_github_for_update_fields(
+def test_update_fields_are_asked_for_only_when_enabled_and_never_by_the_poll_itself(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-    case: tuple[bool, bool, bool],
+    case: tuple[bool, bool, list[bool]],
 ) -> None:
     enabled, apply, asks_for_files = case
     (tmp_path / "poll.toml").write_text(CONFIG)
@@ -254,6 +272,113 @@ def test_only_the_enabled_preview_asks_github_for_update_fields(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     args = ["poll", "--config", str(tmp_path / "poll.toml"), "--state-dir", str(tmp_path / "state")]
     assert main([*args, "--apply"] if apply else args) == 0
-    assert ["files(" in query for query in queries] == [asks_for_files]
+    assert ["files(" in query for query in queries] == asks_for_files
     kinds = [json.loads(line).get("kind") for line in capsys.readouterr().out.splitlines()]
-    assert kinds.count("update") == int(asks_for_files)
+    assert kinds.count("update") == int(enabled and not apply)
+
+
+MAJOR = replace(GREEN, number=11, title="bump widget from 1.9.3 to 2.0.0")
+OTHER = Repo("o/other", "lead", (), "steward", ())
+
+
+def test_the_list_names_what_waits_per_repository_and_what_could_not_be_read() -> None:
+    def read(repo: Repo) -> Snapshot:
+        if repo is OTHER:
+            raise ValueError("unexpected answer from GitHub: KeyError")
+        return Snapshot("m", "SUCCESS", None, (GREEN, replace(MAJOR, paths_cut=True)), ())
+
+    listing, lines = gather(SETTINGS, "maintainer", (REPO, OTHER), read, 1000)
+    assert listing == Listing(
+        1000,
+        {
+            "o/n": (Leftover("o/n", 9, "no auto-merge"), Leftover("o/n", 11, "major", True)),
+            "o/other": None,
+        },
+    )
+    assert lines == [
+        {
+            "event": "poll",
+            "status": "updates-unread",
+            "repo": "o/other",
+            "error": "unexpected answer from GitHub: KeyError",
+        }
+    ]
+
+
+def test_the_list_survives_the_file_and_a_damaged_file_reads_as_none(tmp_path: Path) -> None:
+    path = tmp_path / "updates.json"
+    assert load(path) is None
+    listing = Listing(1000, {"o/n": (Leftover("o/n", 11, "major", True),), "o/other": None})
+    save(path, listing)
+    assert load(path) == listing
+    later = json.dumps({"version": 2, "at": 1000, "repos": {}})
+    for damaged in ("{", later, json.dumps({"version": 1, "at": "x"})):
+        path.write_text(damaged)
+        assert load(path) is None
+
+
+def test_the_list_is_due_again_after_an_hour() -> None:
+    listing = Listing(1000, {})
+    assert [stale(listing, now) for now in (1000, 4599, 4600)] == [False, False, True]
+    assert stale(None, 0)
+
+
+def applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replies: list[bytes]
+) -> tuple[int, list[str]]:
+    (tmp_path / "poll.toml").write_text(CONFIG)
+    (tmp_path / "updates.toml").write_text('bots = ["dependabot"]\n')
+    queries: list[str] = []
+
+    def opened(request: urllib.request.Request, timeout: float) -> object:
+        queries.append(json.loads(request.data)["query"])  # type: ignore[arg-type]
+        return closing(io.BytesIO(replies[min(len(queries), len(replies)) - 1]))
+
+    monkeypatch.setattr(urllib.request, "urlopen", opened)
+    monkeypatch.setenv("GH_TOKEN_O", "secret")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    args = ["poll", "--apply", "--config", str(tmp_path / "poll.toml")]
+    return main([*args, "--state-dir", str(tmp_path / "state")]), queries
+
+
+def test_the_scheduled_poll_keeps_the_list_and_refreshes_it_hourly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    code, queries = applied(tmp_path, monkeypatch, [answer()])
+    assert (code, len(queries)) == (0, 2)
+    path = tmp_path / "state/updates.json"
+    assert load(path) == Listing(1000, {"o/n": (Leftover("o/n", 9, "major"),)})
+    clock[0] = 4000.0
+    assert applied(tmp_path, monkeypatch, [answer()]) == (0, queries[:1])
+    assert load(path) == Listing(1000, {"o/n": (Leftover("o/n", 9, "major"),)})
+    clock[0] = 4700.0
+    code, queries = applied(tmp_path, monkeypatch, [answer()])
+    assert (code, len(queries)) == (0, 2)
+    assert load(path) == Listing(4700, {"o/n": (Leftover("o/n", 9, "major"),)})
+
+
+def test_an_update_answer_the_poll_cannot_read_does_not_fail_the_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broken = json.dumps({"errors": [{"message": "files"}], "data": None}).encode()
+    code, queries = applied(tmp_path, monkeypatch, [answer(), broken])
+    assert (code, len(queries)) == (0, 2)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(line["status"], line.get("repo")) for line in lines] == [
+        ("baseline", "o/n"),
+        ("updates-unread", "o/n"),
+    ]
+    listing = load(tmp_path / "state/updates.json")
+    assert listing is not None and listing.repos == {"o/n": None}
+    assert (tmp_path / "state/poll.json").exists()
+
+
+def test_the_list_is_left_alone_when_the_poll_has_no_time_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "POLL_SECONDS", 0)
+    code, queries = applied(tmp_path, monkeypatch, [answer()])
+    assert (code, queries) == (0, [])
+    assert load(tmp_path / "state/updates.json") is None

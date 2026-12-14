@@ -7,6 +7,7 @@ from datetime import datetime, time
 from pathlib import Path
 
 from slimemold.layout import valid_name
+from slimemold.updates import Leftover, Listing
 
 NAMES = 5
 LINE = 200
@@ -18,6 +19,14 @@ DONE_ROOM = 700
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 FILES_ROOM = 300
+UPDATES_ROOM = 500
+UPDATES_OLD = 26 * 3600
+WHY = {
+    "maintainer path": "your path",
+    "major": "major version",
+    "no auto-merge": "not merged automatically",
+    "no checks": "no checks ran",
+}
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
@@ -44,6 +53,7 @@ class Sources:
     files: Mapping[str, Sequence[str]]
     backlog: Backlog | None
     notes: Mapping[str, str | None]
+    updates: Listing | None = None
 
 
 @dataclass(frozen=True)
@@ -290,6 +300,29 @@ def files_part(lines: Sequence[str]) -> list[str]:
     return part("", lines, FILES_ROOM, "and new files in {count} more directories")[0]
 
 
+def update_words(item: Leftover) -> str:
+    why = WHY.get(item.reason, item.reason)
+    return f"#{item.number} ({why}{', not all of it was read' if item.incomplete else ''})"
+
+
+def updates_part(listing: Listing | None, now: datetime) -> list[str]:
+    if listing is None:
+        return []
+    lines = [
+        f"{slug.partition('/')[2] or slug}: "
+        + ("could not be read" if waiting is None else ", ".join(map(update_words, waiting)))
+        for slug, waiting in sorted(listing.repos.items())
+        if waiting is None or waiting
+    ]
+    if not lines:
+        return []
+    age = int(now.timestamp()) - listing.at
+    heading = "Dependency updates waiting for you" + (
+        f" (as of {age // 3600} hours ago):" if age >= UPDATES_OLD else ":"
+    )
+    return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
+
+
 def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
     title = [f"Slime Mold, {now:%A %Y-%m-%d}"]
     return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
@@ -316,6 +349,7 @@ def draft(
         [
             *(board if settings.backlog else []),
             next_part(sources.notes),
+            updates_part(sources.updates, now),
             files_part(added(based, files)),
         ],
         now,
