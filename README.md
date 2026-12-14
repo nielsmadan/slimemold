@@ -311,12 +311,14 @@ protected = [".github/workflows/"]
 
 | `reason` | Meaning |
 |---|---|
-| `maintainer path` | GitHub requests `maintainer`'s review, or the update changes a protected path, or it changes more files than were read |
+| `maintainer path` | GitHub requests `maintainer`'s review, or the update changes a protected path |
 | `major` | the versions in its title differ in their first number |
 | `no auto-merge` | none of the above, and auto-merge is not enabled on it |
 | `no checks` | no check ran on its head commit, so it is not counted as passing |
 
-An update with auto-merge enabled, with checks still running or failed, or still a draft, is not listed. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed.
+The line also carries `incomplete`: true when the update changed more files than were read while protected paths are configured, or has more review requests than were read. The reason then rests on what was read, and the maintainer's part cannot be ruled out.
+
+An update with passing checks and auto-merge enabled, one with checks still running or failed, and a draft are not listed; one with no checks at all is listed as `no checks` whether or not auto-merge is enabled. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed. The extra fields are asked of GitHub only by this preview and only while `updates.toml` exists; `--apply` sends the same query as before.
 
 ### Sending
 

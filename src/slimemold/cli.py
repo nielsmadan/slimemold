@@ -56,7 +56,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
-from slimemold.github import Unreachable, fetch, token_for
+from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
@@ -785,7 +785,8 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     read: dict[str, Snapshot] = {}
 
     def reading(repo: PollRepo) -> Snapshot:
-        read[repo.slug] = fetch(repo.slug, token_for(repo.slug, os.environ))
+        ask = fetch_with_updates if bots else fetch
+        read[repo.slug] = ask(repo.slug, token_for(repo.slug, os.environ))
         return read[repo.slug]
 
     lines, failed = survey(

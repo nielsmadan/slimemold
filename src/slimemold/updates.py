@@ -26,6 +26,7 @@ class Leftover:
     repo: str
     number: int
     reason: str
+    incomplete: bool = False
 
 
 def texts(value: object, key: str) -> tuple[str, ...]:
@@ -59,15 +60,17 @@ def major(title: str) -> bool:
     return found is not None and found[1] != found[2]
 
 
-def reason(settings: Settings, maintainer: str, pull: Pull) -> str | None:
+def reason(settings: Settings, maintainer: str, pull: Pull) -> tuple[str, bool] | None:
     if pull.checks is None:
-        return NO_CHECKS
+        return NO_CHECKS, False
     if pull.checks != "SUCCESS" or pull.auto_merge:
         return None
-    theirs = pull.paths_cut or any(path.startswith(settings.protected) for path in pull.paths)
-    if theirs or maintainer in pull.requested:
-        return MAINTAINER_PATH
-    return MAJOR if major(pull.title) else NO_AUTO_MERGE
+    if maintainer in pull.requested or any(
+        path.startswith(settings.protected) for path in pull.paths
+    ):
+        return MAINTAINER_PATH, False
+    unseen = (pull.paths_cut and bool(settings.protected)) or not pull.complete
+    return (MAJOR if major(pull.title) else NO_AUTO_MERGE), unseen
 
 
 def leftovers(
@@ -78,7 +81,7 @@ def leftovers(
         for pull in snapshot.pulls
         if pull.author in settings.bots and not pull.draft
     ]
-    return [Leftover(repo.slug, pull.number, why) for pull, why in waiting if why is not None]
+    return [Leftover(repo.slug, pull.number, *why) for pull, why in waiting if why is not None]
 
 
 def describe(item: Leftover) -> dict[str, object]:
@@ -89,5 +92,6 @@ def describe(item: Leftover) -> dict[str, object]:
         "repo": item.repo,
         "number": item.number,
         "reason": item.reason,
+        "incomplete": item.incomplete,
         "to": [],
     }

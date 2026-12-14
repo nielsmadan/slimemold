@@ -1,4 +1,7 @@
+import io
 import json
+import urllib.request
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -38,10 +41,29 @@ def test_a_green_update_nothing_will_merge_waits_with_its_reason() -> None:
     assert found(replace(GREEN, requested=frozenset({"maintainer"}))) == [(9, "maintainer path")]
     workflow = replace(GREEN, paths=(".github/workflows/ci.yml", "uv.lock"))
     assert found(workflow) == [(9, "maintainer path")]
-    assert found(replace(GREEN, paths_cut=True)) == [(9, "maintainer path")]
     assert leftovers(
         SETTINGS, "maintainer", REPO, Snapshot("m", "SUCCESS", None, (GREEN,), ())
     ) == [Leftover("o/n", 9, "no auto-merge")]
+
+
+def unsure(pull: Pull, settings: Settings = SETTINGS) -> list[tuple[str, bool]]:
+    snapshot = Snapshot("m", "SUCCESS", None, (pull,), ())
+    listed = leftovers(settings, "maintainer", REPO, snapshot)
+    return [(item.reason, item.incomplete) for item in listed]
+
+
+def test_evidence_that_was_not_all_read_is_marked_and_claims_nothing() -> None:
+    assert unsure(GREEN) == [("no auto-merge", False)]
+    assert unsure(replace(GREEN, paths_cut=True)) == [("no auto-merge", True)]
+    assert unsure(replace(GREEN, complete=False)) == [("no auto-merge", True)]
+    major_cut = replace(GREEN, title="bump widget from 1 to 2", paths_cut=True)
+    assert unsure(major_cut) == [("major", True)]
+    nothing_protected = Settings(("dependabot",), ())
+    assert unsure(replace(GREEN, paths_cut=True), nothing_protected) == [("no auto-merge", False)]
+    seen = replace(GREEN, paths_cut=True, paths=(".github/workflows/ci.yml",))
+    assert unsure(seen) == [("maintainer path", False)]
+    asked = replace(GREEN, complete=False, requested=frozenset({"maintainer"}))
+    assert unsure(asked) == [("maintainer path", False)]
 
 
 def test_a_path_on_the_protected_list_outranks_a_major_version() -> None:
@@ -130,6 +152,7 @@ def preview(
     major_update = replace(GREEN, number=11, title="bump widget from 1.9.3 to 2.0.0")
     snapshot = Snapshot("m", "SUCCESS", None, (red, GREEN, major_update), ())
     monkeypatch.setattr(cli, "fetch", lambda slug, token: snapshot)
+    monkeypatch.setattr(cli, "fetch_with_updates", lambda slug, token: snapshot)
     monkeypatch.setenv("GH_TOKEN_O", "secret")
     code = main(["poll", "--config", str(tmp_path / "poll.toml")])
     printed = capsys.readouterr()
@@ -145,23 +168,23 @@ def test_the_preview_lists_waiting_updates_once_their_file_exists(
     code, lines, _ = preview(tmp_path, capsys, monkeypatch)
     assert code == 0
     assert [
-        {k: line[k] for k in ("status", "kind", "repo", "number", "reason", "to")}
+        {k: line[k] for k in ("kind", "repo", "number", "reason", "incomplete", "to")}
         for line in lines[1:]
     ] == [
         {
-            "status": "preview",
             "kind": "update",
             "repo": "o/n",
             "number": 9,
             "reason": "no auto-merge",
+            "incomplete": False,
             "to": [],
         },
         {
-            "status": "preview",
             "kind": "update",
             "repo": "o/n",
             "number": 11,
             "reason": "major",
+            "incomplete": False,
             "to": [],
         },
     ]
@@ -176,3 +199,60 @@ def test_the_preview_refuses_a_wrong_updates_file(
     code, lines, err = preview(tmp_path, capsys, monkeypatch)
     assert (code, lines) == (1, [])
     assert "bots: expected at least one login" in err
+
+
+def answer() -> bytes:
+    whole = {"hasNextPage": False}
+    update = {
+        "number": 9,
+        "isDraft": False,
+        "headRefOid": "h",
+        "mergeable": "MERGEABLE",
+        "title": "bump widget from 1 to 2",
+        "autoMergeRequest": None,
+        "files": {"pageInfo": whole, "nodes": [{"path": "uv.lock"}]},
+        "author": {"login": "dependabot"},
+        "reviewRequests": {"pageInfo": whole, "nodes": []},
+        "latestReviews": {"pageInfo": whole, "nodes": []},
+        "commits": {"nodes": [{"commit": {"oid": "h", "statusCheckRollup": {"state": "SUCCESS"}}}]},
+    }
+    head: dict[str, object] = {
+        "oid": "m",
+        "statusCheckRollup": None,
+        "associatedPullRequests": {"nodes": []},
+    }
+    repository = {
+        "defaultBranchRef": {"target": head},
+        "open": {"pageInfo": whole, "nodes": [update]},
+        "merged": {"pageInfo": whole, "nodes": []},
+    }
+    return json.dumps({"data": {"repository": repository}}).encode()
+
+
+@pytest.mark.parametrize(
+    "case", [(False, False, False), (True, False, True), (True, True, False), (False, True, False)]
+)
+def test_only_the_enabled_preview_asks_github_for_update_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[bool, bool, bool],
+) -> None:
+    enabled, apply, asks_for_files = case
+    (tmp_path / "poll.toml").write_text(CONFIG)
+    if enabled:
+        (tmp_path / "updates.toml").write_text('bots = ["dependabot"]\n')
+    queries: list[str] = []
+
+    def opened(request: urllib.request.Request, timeout: float) -> object:
+        queries.append(json.loads(request.data)["query"])  # type: ignore[arg-type]
+        return closing(io.BytesIO(answer()))
+
+    monkeypatch.setattr(urllib.request, "urlopen", opened)
+    monkeypatch.setenv("GH_TOKEN_O", "secret")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    args = ["poll", "--config", str(tmp_path / "poll.toml"), "--state-dir", str(tmp_path / "state")]
+    assert main([*args, "--apply"] if apply else args) == 0
+    assert ["files(" in query for query in queries] == [asks_for_files]
+    kinds = [json.loads(line).get("kind") for line in capsys.readouterr().out.splitlines()]
+    assert kinds.count("update") == int(asks_for_files)
