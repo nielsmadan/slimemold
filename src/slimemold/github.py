@@ -21,8 +21,13 @@ query($owner: String!, $name: String!) {
     open: pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage }
       nodes {
-        number isDraft headRefOid mergeable
+        number isDraft headRefOid mergeable title
         author { login }
+        autoMergeRequest { enabledAt }
+        files(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { path }
+        }
         reviewRequests(first: 20) {
           pageInfo { hasNextPage }
           nodes { requestedReviewer { ... on User { login } } }
@@ -127,6 +132,7 @@ def whole(connection: Mapping[str, object]) -> bool:
 def pull(node: Mapping[str, object]) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
+    files: Mapping[str, object] | None = node["files"]  # type: ignore[assignment]
     if head["oid"] != node["headRefOid"]:
         raise Unexpected("checks are for another commit")
     return Pull(
@@ -146,6 +152,10 @@ def pull(node: Mapping[str, object]) -> Pull:
             for r in reviews["nodes"]  # type: ignore[index]
         ),
         complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
+        title=str(node["title"]),
+        auto_merge=node["autoMergeRequest"] is not None,
+        paths=tuple(str(f["path"]) for f in files["nodes"]) if files else (),  # type: ignore[attr-defined]
+        paths_cut=files is None or not whole(files),
     )
 
 

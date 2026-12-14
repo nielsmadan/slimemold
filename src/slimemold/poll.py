@@ -140,6 +140,10 @@ class Pull:
     requested: frozenset[str]
     reviews: tuple[Review, ...]
     complete: bool = True
+    title: str = ""
+    auto_merge: bool = False
+    paths: tuple[str, ...] = ()
+    paths_cut: bool = False
 
 
 @dataclass(frozen=True)

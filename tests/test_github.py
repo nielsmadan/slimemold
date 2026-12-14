@@ -22,6 +22,9 @@ NODE = {
     "isDraft": False,
     "headRefOid": "h1",
     "mergeable": "CONFLICTING",
+    "title": "bump widget from 1.2.3 to 2.0.0",
+    "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"},
+    "files": {"pageInfo": WHOLE, "nodes": [{"path": "uv.lock"}, {"path": "pyproject.toml"}]},
     "author": {"login": "dev"},
     "reviewRequests": {
         "pageInfo": WHOLE,
@@ -98,8 +101,25 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
             frozenset({"maintainer"}),
             (Review("rev", "APPROVED", "h0"), Review("", "COMMENTED", None)),
             complete=True,
+            title="bump widget from 1.2.3 to 2.0.0",
+            auto_merge=True,
+            paths=("uv.lock", "pyproject.toml"),
+            paths_cut=False,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "files",
+    [None, {"pageInfo": {"hasNextPage": True}, "nodes": [{"path": "uv.lock"}]}],
+)
+def test_a_pull_request_whose_changed_files_were_not_all_read_says_so(files: object) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        return changed(lambda reply: node(reply).update(files=files, autoMergeRequest=None))
+
+    (found,) = github.fetch("owner/name", "secret", send).pulls
+    assert (found.paths_cut, found.auto_merge) == (True, False)
+    assert found.paths == (() if files is None else ("uv.lock",))
 
 
 def merged_page(numbers: range, day: int, cursor: str | None) -> dict[str, object]:

@@ -298,6 +298,26 @@ GitHub withdraws a review request as soon as the person reviews or comments. So 
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
+### Dependency updates
+
+Pull requests a bot opens are read too, once `updates.toml` exists beside `poll.toml`:
+
+```toml
+bots = ["dependabot"]
+protected = [".github/workflows/"]
+```
+
+`bots` are the logins whose pull requests count; `protected` are path prefixes that belong to `maintainer` whoever opened the change, and defaults to the workflows directory. The preview then prints one more line per pull request of a bot that has passing checks and that nothing will merge on its own, with `kind` `update` and a `reason`:
+
+| `reason` | Meaning |
+|---|---|
+| `maintainer path` | GitHub requests `maintainer`'s review, or the update changes a protected path, or it changes more files than were read |
+| `major` | the versions in its title differ in their first number |
+| `no auto-merge` | none of the above, and auto-merge is not enabled on it |
+| `no checks` | no check ran on its head commit, so it is not counted as passing |
+
+An update with auto-merge enabled, with checks still running or failed, or still a draft, is not listed. Nothing is sent for these lines, and the update's title is read only to tell a major version; it is never printed.
+
 ### Sending
 
 With `--apply`, each finding is sent once:
