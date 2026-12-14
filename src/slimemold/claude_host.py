@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from itertools import pairwise
 from pathlib import Path
+from socketserver import TCPServer
 
 from slimemold.bindings import binding_store
 from slimemold.child_io import forward_stop, readable
@@ -177,13 +178,21 @@ def hooks(url: str) -> str:
     )
 
 
+class HookServer(HTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer resolves its own host name here, which can stall for seconds.
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name, self.server_port = str(host), port
+
+
 def launch(args: list[str]) -> int:
     if any(arg.split("=", 1)[0] == "--settings" for arg in args):
         raise ValueError("a second --settings argument is not supported by the self-exit adapter")
     with (
         tempfile.TemporaryDirectory(prefix="slimemold-exit-", dir="/tmp") as directory,
         socket.socket(socket.AF_UNIX) as server,
-        HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as http,
+        HookServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as http,
     ):
         endpoint = str(Path(directory) / "request")
         server.bind(endpoint)
