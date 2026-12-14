@@ -91,6 +91,7 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with closing(connect(tmp_path / NAME)) as db:
+        event(db, 9, {"event": "poll", "status": "disabled"})
         event(db, 10, {"event": "poll", "status": "baseline", "repo": "o/n"})
         noted = {
             "event": "poll",
@@ -98,8 +99,9 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
             "repo": "o/n",
             "kind": "unclaimed",
             "number": 7,
+            "trigger": "poll:o/n#7:unclaimed:h1",
         }
-        event(db, 11, noted, "poll:o/n#7:unclaimed:h1")
+        event(db, 11, noted)
         sent = {
             "event": "poll",
             "status": "sent",
@@ -107,7 +109,8 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
             "kind": "red-main",
             "number": None,
         }
-        event(db, 12, {**sent, "target": "alder", "message": "cb_123456789abc"})
+        told = {**sent, "target": "alder", "message": "cb_123456789abc"}
+        event(db, 12, told, "poll:o/n:red-main:m1")
         event(
             db, 13, {"event": "nudge", "status": "waiting", "repo": "x", "kind": "y", "number": 3}
         )
@@ -116,13 +119,14 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
         {k: e[k] for k in ("repo", "number", "finding", "target") if k in e} for e in entries
     ]
     assert subject == [
+        {"target": None},
         {"repo": "o/n", "target": None},
         {"repo": "o/n", "number": 7, "finding": "unclaimed", "target": None},
         {"repo": "o/n", "finding": "red-main", "target": "alder"},
         {"target": None},
     ]
-    traced = query(tmp_path, capsys, "trace", "poll:o/n#7:unclaimed:h1")["actions"]
-    assert [(a["repo"], a["number"], a["finding"]) for a in traced] == [("o/n", 7, "unclaimed")]
+    (traced,) = query(tmp_path, capsys, "trace", "poll:o/n:red-main:m1")["actions"]
+    assert {k: traced[k] for k in ("repo", "finding", "target")} == subject[3]
 
 
 @pytest.mark.parametrize(
