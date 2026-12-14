@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from dispatch_fixture import Worker
 from slimemold import service_policy
 from slimemold.launch_records import AGENT, LAUNCH
 
@@ -38,3 +39,10 @@ def marker_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(service_policy, "getuid", lambda: os.getuid() + 1_000_000)
     monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
     return directory
+
+
+@pytest.fixture(params=["pi", "codex"])
+def worker(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Worker:
+    return Worker(tmp_path, request.param, monkeypatch)

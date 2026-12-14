@@ -1,147 +1,14 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
-from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 
-from slimemold import attempt_members, attempt_readiness, launch_records
-from slimemold.attempt_members import StartedMember, pin_launch
+from dispatch_fixture import STAMP, Worker
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
-from slimemold.dispatch import Request, begin_attempt, record_request
-from slimemold.launch_records import Kind
-from slimemold.leftover_sessions import Generation
 from slimemold.self_exit import Process
-
-STAMP = datetime(2026, 1, 1, tzinfo=UTC)
-
-
-class Worker:
-    def __init__(self, directory: Path, harness: str, patch: pytest.MonkeyPatch) -> None:
-        self.directory = directory
-        receipt = record_request(
-            directory, Request("project", "work", "lead", "profile", "Fixture")
-        )
-        self.attempt = begin_attempt(directory, receipt).id
-        self.deadline = int(time.time()) + 60
-        self.harness = harness
-        self.sid = str(UUID(self.attempt)) if harness == "pi" else str(uuid4())
-        self.native = 11 if harness == "codex" else 10
-        self.table = {
-            1: Process(0, STAMP, "/init"),
-            os.getpid(): Process(self.native, STAMP, "tool"),
-        }
-        patch.setattr(attempt_members, "processes", lambda: self.table)
-        patch.setattr(attempt_readiness, "processes", lambda: self.table)
-        members = {}
-        token = self.attempt[:8] if harness == "codex" else uuid4().hex
-        launch = launch_records.Launch("worker", token, directory / "launches")
-        for kind, pid in (
-            [(Kind.PI, 10)]
-            if harness == "pi"
-            else [(Kind.CODEX_SERVER, 10), (Kind.CODEX_TERMINAL, 20)]
-        ):
-            self.table[pid] = Process(1, STAMP, "fixture")
-            owner = Generation(pid, int(STAMP.timestamp()))
-            child = None
-            if kind != Kind.PI:
-                self.table[pid + 1] = Process(pid, STAMP, "fixture")
-                child = Generation(pid + 1, owner.started_at)
-            members[kind] = StartedMember(owner, child)
-            record = launch_records.Member(
-                kind,
-                uuid4().hex,
-                pid,
-                child.pid if child else pid,
-                self.sid if kind == Kind.PI else None,
-            )
-            launch_records.started(launch, record, self.table)
-        pin_launch(directory, self.attempt, ("worker", harness, token), members)
-        self.people: list[JSON] = [{"kind": "agent", "handle": "worker", "route": self.sid}]
-        self.report: JSON = {
-            "protocol": 1,
-            "remoteHost": None,
-            "running": True,
-            "agent": harness,
-            "session": {"id": self.sid},
-            "process": {
-                "pid": self.native,
-                "host": "fixture-host",
-                "startedAt": STAMP.isoformat(),
-            },
-        }
-        self.routes: list[JSON] = [
-            {
-                "session_id": self.sid,
-                "agent": None,
-                "harness": harness,
-                "reachable": True,
-                "route": "pi-extension" if harness == "pi" else "codex-app-server",
-            }
-        ]
-        self.you_from = "session"
-        self.keys: list[str] = []
-        self.challenge = ""
-        self.confirmation = "confirmed"
-        self.target = self.sid
-
-    def call(self, args: tuple[str, ...]) -> JSON:
-        ok = {"schema_version": 1, "status": "ok"}
-        if args == ("callboard", "who", "--json"):
-            return {**ok, "participants": self.people, "you": "worker", "you_from": self.you_from}
-        if args == ("hooklinesinker", "sessions", "--json"):
-            return {"protocol": 1, "sessions": [self.report], "problems": []}
-        if args == ("bellhop", "agents", "--json"):
-            return {**ok, "agents": []}
-        if args == ("bellhop", "whoami", "--json"):
-            return {
-                **ok,
-                "session": {"session_id": self.sid, "harness": self.harness, "agent": None},
-            }
-        if args == ("bellhop", "sessions", "--json"):
-            return {
-                **ok,
-                "sessions": self.routes,
-                "warnings": ["stopped checking routes after 5s; 1 skipped"],
-            }
-        assert (
-            args[:3] == ("bellhop", "send", "--key")
-            and args[4] == self.sid
-            and args[6:] == ("--json",)
-        )
-        self.keys.append(args[3])
-        self.challenge = args[5].split()[-1].removesuffix(".")
-        return {
-            **ok,
-            "message": {
-                "state": self.confirmation,
-                "key": args[3],
-                "target": {"kind": "session", "harness": self.harness, "session_id": self.target},
-            },
-        }
-
-    def move_handle_to(self, sid: str) -> None:
-        self.sid = sid
-        self.people[0]["route"] = sid
-        self.report["session"]["id"] = sid
-        self.routes[0]["session_id"] = sid
-        self.target = sid
-
-    def check(self) -> Readiness:
-        return check_readiness(self.directory, self.attempt, self.deadline, self.call)
-
-    def answer(self) -> Readiness:
-        return answer_startup(self.directory, self.attempt, self.challenge, self.call)
-
-
-@pytest.fixture(params=["pi", "codex"])
-def worker(
-    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Worker:
-    return Worker(tmp_path, request.param, monkeypatch)
 
 
 @pytest.mark.parametrize("answer_first", [False, True])

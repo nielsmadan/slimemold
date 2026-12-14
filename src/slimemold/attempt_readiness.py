@@ -127,12 +127,12 @@ def harness_process(launch: PinnedLaunch) -> ProcessPin:
     )
 
 
-def live(launch: PinnedLaunch) -> dict[int, Process]:
+def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process]:
     table = processes()
     owners = {p.role: p.pid for p in launch.processes if p.part == "owner"}
     for p in launch.processes:
         if not Generation(p.pid, p.started_at).live(table):
-            raise RouteMismatch("a pinned process exited before readiness")
+            raise RouteMismatch(f"a pinned process exited before {phase}")
         if p.part == "child" and table[p.pid].parent != owners[p.role]:
             raise RouteMismatch("a pinned process changed parent")
     return table
@@ -307,6 +307,17 @@ def check_readiness(directory: Path, attempt: str, deadline: int, call: Call) ->
         return update(directory, attempt, change=lambda e: replace(e, failure=reason)).result()
 
 
+def verify_process_caller(launch: PinnedLaunch, *, phase: str = "readiness") -> None:
+    table = live(launch, phase=phase)
+    if harness_process(launch).pid not in ancestors(os.getpid(), table):
+        raise ValueError("caller is outside the pinned harness process")
+
+
+def verify_caller_session(call: Call, launch: PinnedLaunch, attempt: str, session: str) -> None:
+    if joined(call, launch, attempt, caller=True) != session:
+        raise ValueError("caller has a different native session")
+
+
 def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) -> Readiness:
     exchange = update(directory, attempt)
     if challenge != exchange.challenge or exchange.session is None:
@@ -316,9 +327,6 @@ def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) ->
     launch = recover_launch(directory, attempt)
     if launch is None:
         raise ValueError("startup reply has no pinned launch")
-    if joined(call, launch, attempt, caller=True) != exchange.session:
-        raise ValueError("startup reply has a different native session")
-    table = live(launch)
-    if harness_process(launch).pid not in ancestors(os.getpid(), table):
-        raise ValueError("startup reply came from outside the pinned harness process")
+    verify_caller_session(call, launch, attempt, exchange.session)
+    verify_process_caller(launch)
     return update(directory, attempt, change=lambda e: replace(e, answered=True)).result()

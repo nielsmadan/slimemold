@@ -58,14 +58,21 @@ def read_brief(path: Path) -> str:
 
 
 @contextmanager
-def transaction(directory: Path, *, initialize: bool) -> Iterator[sqlite3.Connection]:
+def transaction(
+    directory: Path, *, initialize: bool, timeout: float = 5.0
+) -> Iterator[sqlite3.Connection]:
     path = directory / NAME
     flags = os.O_RDWR | os.O_NOFOLLOW
     if initialize:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags |= os.O_CREAT
     os.close(os.open(path, flags, 0o600))
-    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True)) as db, db:
+    with (
+        closing(
+            sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
+        ) as db,
+        db,
+    ):
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]

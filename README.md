@@ -371,6 +371,16 @@ After a fixture pins the launch, call `slimemold.attempt_readiness.check_readine
 
 The fixture worker receives the challenge and calls `answer_startup(directory, attempt_id, challenge, call)` from the harness process or a descendant. This verifies the caller’s process ancestry, native session and joined handle. Both a confirmed delivery and the worker’s verified answer must arrive before the deadline. Polling returns a `Readiness` with `state` (`waiting`, `ready` or `failed`), a reason in `detail`, and the session ID once assigned. Retries reuse the challenge and deadline. A completed check is a historical startup outcome. To establish current liveness, observe the process generations again.
 
+A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
+
+| Report outcome | Evidence the fixture must supply independently |
+|---|---|
+| `merged` | `PullRequests` lists the assigned PRs and maps their URLs to independently observed merge commits. An open, unverified or unresolved PR keeps the task unfinished. Return no completion snapshot if the full set is unknown. |
+| `diagnosed` | `Diagnosis` lists the findings required by the brief and maps each to its independently verified result. A missing result keeps the task unfinished. |
+| `dropped` | `Dropped` names the task’s lead and the recorded decision. The report references that decision under `decision`. |
+
+On the first matching report, the operation commits the report and returns its receipt. A retry from the same verified worker with identical content recovers the receipt, even if the original evidence source is offline. A different report for the attempt fails. The receipt records completion; shutdown and exit verification are separate lifecycle steps.
+
 ## At the terminal
 
 Commands for the person looking after the fleet.
