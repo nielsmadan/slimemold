@@ -271,7 +271,7 @@ lead = "guarded-lead"
 review = "niels"
 ```
 
-`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `merged` names agents that are told about every merge, besides the pull request's own agent.
+`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `requested` says what happens to a pull request in a `steward` repository on which `niels` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent.
 
 Only pull requests opened by `dev` count. One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
 
@@ -279,7 +279,7 @@ Only pull requests opened by `dev` count. One line of JSON is printed per findin
 |---|---|---|---|
 | `review` | open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
 | `changes` | `review` or `niels` asked for changes on the head commit | review | the pull request's agent |
-| `niels` | `niels` is a requested reviewer, has reviewed before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit | round, counted by that person's reviews | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `niels` | `niels` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
@@ -294,7 +294,9 @@ slimemold pr claim https://github.com/owner/slimemold/pull/12
 
 The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
 
-A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
+GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
+
+A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
 Each repository costs one GraphQL query over HTTPS. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped`. A run by a scheduler needs a hard limit from outside.
 

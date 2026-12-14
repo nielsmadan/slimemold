@@ -9,8 +9,10 @@ FAILED = ("FAILURE", "ERROR")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
 DECIDED = (APPROVED, CHANGES)
 STEWARD, NIELS = "steward", "niels"
+AFTER, ALONE = "after", "alone"
+UNCLAIMED_RUNS = 3
 TOP = {"dev", "review", "niels", "alerts_room", "reviewers", "repo"}
-REPO = {"lead", "owners", "review", "merged"}
+REPO = {"lead", "owners", "review", "requested", "merged"}
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,7 @@ class Repo:
     owners: tuple[str, ...]
     review: str
     merged: tuple[str, ...]
+    requested: str = AFTER
 
 
 @dataclass(frozen=True)
@@ -59,8 +62,9 @@ def slug(value: str) -> str:
 def parse_repo(name: str, value: object) -> Repo:
     key = f"repo.{slug(name)!r}"
     if not isinstance(value, dict) or value.keys() - REPO:
-        raise ValueError(f"{key}: expected lead or owners, review, merged")
+        raise ValueError(f"{key}: expected lead or owners, review, requested, merged")
     lead, review = value.get("lead"), value.get("review", STEWARD)
+    requested = value.get("requested", AFTER)
     owners = names(value.get("owners", []), f"{key}.owners")
     if lead is not None and (not isinstance(lead, str) or not valid_name(lead)):
         raise ValueError(f"{key}.lead: expected an agent name")
@@ -68,7 +72,12 @@ def parse_repo(name: str, value: object) -> Repo:
         raise ValueError(f"{key}: expected exactly one of lead and owners")
     if review not in (STEWARD, NIELS):
         raise ValueError(f"{key}.review: expected {STEWARD!r} or {NIELS!r}")
-    return Repo(name, lead, owners, review, names(value.get("merged", []), f"{key}.merged"))
+    if requested not in (AFTER, ALONE):
+        raise ValueError(f"{key}.requested: expected {AFTER!r} or {ALONE!r}")
+    if review == NIELS and "requested" in value:
+        raise ValueError(f"{key}.requested: only where a steward reviews")
+    merged = names(value.get("merged", []), f"{key}.merged")
+    return Repo(name, lead, owners, review, merged, requested)
 
 
 def parse_settings(data: Mapping[str, object]) -> Settings:
@@ -144,6 +153,7 @@ class Snapshot:
     pulls: tuple[Pull, ...]
     merges: tuple[Merge, ...]
     truncated: bool = False
+    merges_cut: bool = False
 
 
 @dataclass(frozen=True)
@@ -154,8 +164,12 @@ class Seen:
     red_head: str | None = None
     conflicted: bool = False
     answered: tuple[str, ...] = ()
-    niels_after: str | None = None
+    niels_head: str | None = None
     niels_rounds: int = 0
+    niels: bool = False
+    niels_asked: bool = False
+    niels_renewed: bool = False
+    unclaimed: int = 0
 
 
 @dataclass(frozen=True)
@@ -208,16 +222,27 @@ def reviewer_for(
     return allowed[turn % len(allowed)], {**turns, agent: turn + 1}
 
 
-def waits_for_niels(settings: Settings, repo: Repo, pull: Pull) -> bool:
-    steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
-    involved = (
+def involves_niels(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
+    return (
         repo.review == NIELS
+        or seen.niels
         or settings.niels in pull.requested
-        or (niels is not None and niels.state in (*DECIDED, "DISMISSED"))
+        or review_by(pull, settings.niels) is not None
     )
+
+
+def steward_first(repo: Repo, involved: bool) -> bool:
+    return repo.review == STEWARD and not (involved and repo.requested == ALONE)
+
+
+def waits_for_niels(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
+    steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
+    involved = involves_niels(settings, repo, pull, seen)
     approved = decided_on_head(pull, steward) and steward is not None and steward.state == APPROVED
     ready = (
-        not pull.draft and pull.checks in ("SUCCESS", None) and (repo.review == NIELS or approved)
+        not pull.draft
+        and pull.checks in ("SUCCESS", None)
+        and (approved or not steward_first(repo, involved))
     )
     return involved and ready and not decided_on_head(pull, niels)
 
@@ -228,13 +253,15 @@ def observe_pull(
     events: list[Event] = []
     agent = repo.lead or seen.agent
     steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
+    involved = involves_niels(settings, repo, pull, seen)
+    seen = replace(seen, niels=involved and repo.review == STEWARD)
 
     def event(kind: str, mark: str, to: Sequence[str] = (), alert: str | None = None) -> None:
         events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert))
 
     if agent is not None:
         if (
-            repo.review == STEWARD
+            steward_first(repo, involved)
             and not pull.draft
             and pull.checks not in FAILED
             and not decided_on_head(pull, steward)
@@ -263,17 +290,26 @@ def observe_pull(
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
             event("conflict", pull.head, [agent])
             seen = replace(seen, conflicted=True)
-    else:
-        event("unclaimed", pull.head)
+    elif seen.unclaimed < UNCLAIMED_RUNS:
+        runs = seen.unclaimed + 1
+        event("unclaimed", pull.head, repo.owners if runs == UNCLAIMED_RUNS else ())
+        seen = replace(seen, unclaimed=runs)
     if pull.mergeable == "MERGEABLE":
         seen = replace(seen, conflicted=False)
-    after = "" if niels is None else f"{niels.commit}:{niels.state}"
-    if waits_for_niels(settings, repo, pull) and seen.niels_after != after:
+    requested = settings.niels in pull.requested
+    renewed = seen.niels_renewed or (requested and not seen.niels_asked)
+    seen = replace(seen, niels_asked=requested, niels_renewed=renewed)
+    due = niels is None or niels.commit != pull.head or requested
+    if (
+        waits_for_niels(settings, repo, pull, seen)
+        and due
+        and (renewed or seen.niels_head != pull.head)
+    ):
         round_ = seen.niels_rounds + 1
         name = repo.slug.partition("/")[2]
         key = f"{name}-pr-{pull.number}-review" + ("" if round_ == 1 else f"-{round_}")
         event("niels", str(round_), alert=key)
-        seen = replace(seen, niels_after=after, niels_rounds=round_)
+        seen = replace(seen, niels_head=pull.head, niels_rounds=round_, niels_renewed=False)
     return events, seen, turns
 
 
@@ -297,8 +333,9 @@ def observe(
             settings, repo, pull, known.pulls.get(pull.number, Seen()), turns
         )
         events.extend(found)
+    whole = () if snapshot.merges_cut else snapshot.merges
     merges = sorted(
-        (m for m in snapshot.merges if m.author == settings.dev and m.at > known.merged_at),
+        (m for m in whole if m.author == settings.dev and m.at > known.merged_at),
         key=lambda merge: merge.at,
     )
     for merge in merges:
@@ -314,9 +351,7 @@ def observe(
             Event("red-main", repo.slug, None, snapshot.main, (agent,) if agent else repo.owners)
         )
         red_main = snapshot.main
-    remembered = RepoMemory(
-        red_main, max([known.merged_at, *(m.at for m in snapshot.merges)]), pulls
-    )
+    remembered = RepoMemory(red_main, max([known.merged_at, *(m.at for m in whole)]), pulls)
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 

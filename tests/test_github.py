@@ -48,7 +48,15 @@ REPLY = {
             },
             "open": {"pageInfo": WHOLE, "nodes": [NODE]},
             "merged": {
-                "nodes": [{"number": 6, "mergedAt": "2026-01-02T00:00:00Z", "author": None}]
+                "pageInfo": WHOLE,
+                "nodes": [
+                    {
+                        "number": 6,
+                        "mergedAt": "2026-01-02T00:00:00Z",
+                        "updatedAt": "2026-01-03T00:00:00Z",
+                        "author": None,
+                    }
+                ],
             },
         }
     }
@@ -92,6 +100,89 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
             complete=True,
         ),
     )
+
+
+def merged_page(numbers: range, day: int, cursor: str | None) -> dict[str, object]:
+    stamp = f"2026-01-{day:02}T00:00:00Z"
+    return {
+        "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+        "nodes": [
+            {"number": n, "mergedAt": stamp, "updatedAt": stamp, "author": {"login": "dev"}}
+            for n in numbers
+        ],
+    }
+
+
+def paged(pages: list[dict[str, object]]) -> tuple[Callable[[bytes, str], bytes], list[object]]:
+    asked: list[object] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        asked.append(json.loads(body)["variables"].get("after"))
+        reply = copy.deepcopy(REPLY) if len(asked) == 1 else {"data": {"repository": {}}}
+        reply["data"]["repository"]["merged"] = pages[len(asked) - 1]
+        return json.dumps(reply).encode()
+
+    return send, asked
+
+
+def test_fetch_pages_merges_back_to_the_remembered_time() -> None:
+    pages = [
+        merged_page(range(30, 32), 9, "c1"),
+        merged_page(range(20, 22), 7, "c2"),
+        merged_page(range(10, 12), 5, "c3"),
+    ]
+    send, asked = paged(pages)
+    snapshot = github.fetch("o/n", "t", send, since="2026-01-06T00:00:00Z")
+    assert asked == [None, "c1", "c2"]
+    assert [merge.number for merge in snapshot.merges] == [30, 31, 20, 21, 10, 11]
+    assert not snapshot.merges_cut
+
+
+def test_fetch_reads_one_page_of_merges_on_a_first_look() -> None:
+    send, asked = paged([merged_page(range(30, 32), 9, "c1")])
+    assert not github.fetch("o/n", "t", send).merges_cut
+    assert asked == [None]
+
+
+def test_an_empty_checkpoint_still_pages_to_the_end() -> None:
+    pages = [merged_page(range(30, 32), 9, "c1"), merged_page(range(20, 22), 7, None)]
+    send, asked = paged(pages)
+    snapshot = github.fetch("o/n", "t", send, since="")
+    assert asked == [None, "c1"]
+    assert [merge.number for merge in snapshot.merges] == [30, 31, 20, 21]
+    assert not snapshot.merges_cut
+    send, asked = paged([merged_page(range(30, 32), 9, "c1")] * 2)
+    assert github.fetch("o/n", "t", send, since="", expired=lambda: True).merges_cut
+
+
+def test_merges_older_than_the_pages_read_are_marked_as_cut() -> None:
+    pages = [merged_page(range(n, n + 1), 9, f"c{n}") for n in range(github.PAGES + 1)]
+    send, asked = paged(pages)
+    snapshot = github.fetch("o/n", "t", send, since="2026-01-06T00:00:00Z")
+    assert len(asked) == github.PAGES + 1
+    assert snapshot.merges_cut
+
+
+def test_paging_stops_when_time_is_up_and_marks_the_list_as_cut() -> None:
+    pages = [merged_page(range(n, n + 1), 9, f"c{n}") for n in range(4)]
+    send, asked = paged(pages)
+    snapshot = github.fetch(
+        "o/n", "t", send, since="2026-01-06T00:00:00Z", expired=lambda: len(asked) >= 2
+    )
+    assert asked == [None, "c0"]
+    assert snapshot.merges_cut
+
+
+def test_an_earlier_page_with_errors_is_refused() -> None:
+    def send(body: bytes, token: str) -> bytes:
+        if "after" in json.loads(body)["variables"]:
+            return json.dumps({"errors": [{"message": "x"}], "data": None}).encode()
+        reply = copy.deepcopy(REPLY)
+        reply["data"]["repository"]["merged"] = merged_page(range(30, 32), 9, "c1")
+        return json.dumps(reply).encode()
+
+    with pytest.raises(ValueError, match="it carries errors"):
+        github.fetch("o/n", "t", send, since="2026-01-06T00:00:00Z")
 
 
 def test_a_head_without_checks_reads_as_no_checks() -> None:

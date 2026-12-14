@@ -199,7 +199,24 @@ def test_an_unclaimed_pull_request_holds_its_author_events(settings: Settings) -
         ("red", 7, ("enki",), None),
         ("conflict", 7, ("enki",), None),
     ]
-    assert held.pulls[7] == Seen()
+    assert held.pulls[7] == Seen(unclaimed=1)
+
+
+def test_the_owners_are_told_once_when_a_pull_request_stays_unclaimed(settings: Settings) -> None:
+    stewards = repo(settings, "o/stewards")
+    memory = RepoMemory()
+    told = []
+    for _ in range(5):
+        outcome = observe(settings, stewards, memory, {}, snap(pull()))
+        told.append([(e.kind, e.to) for e in outcome.events])
+        memory = outcome.memory
+    assert told == [
+        [("unclaimed", ())],
+        [("unclaimed", ())],
+        [("unclaimed", ("enki", "brigid"))],
+        [],
+        [],
+    ]
 
 
 def test_a_claimed_pull_request_is_reviewed_by_another_steward(settings: Settings) -> None:
@@ -232,14 +249,130 @@ def test_niels_is_not_alerted_while_the_steward_wants_changes(settings: Settings
     ]
 
 
-@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED"])
+@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "COMMENTED"])
 def test_niels_stays_involved_after_his_first_review(settings: Settings, state: str) -> None:
     again = pull(head="h2", reviews=(Review("rev", "APPROVED", "h2"), Review("niels", state, "h1")))
     assert sent(settings, "o/project", RepoMemory(), snap(again)) == [
         ("niels", 7, (), "project-pr-7-review")
     ]
-    commented = replace(again, reviews=(again.reviews[0], Review("niels", "COMMENTED", "h1")))
-    assert sent(settings, "o/project", RepoMemory(), snap(commented)) == []
+
+
+def test_niels_stays_involved_once_his_request_was_seen(settings: Settings) -> None:
+    stewards = repo(settings, "o/stewards")
+    asked = pull(requested=frozenset({"niels"}))
+    first = observe(settings, stewards, claimed(), {}, snap(asked))
+    assert [e.kind for e in first.events] == ["review"]
+    approved = pull(reviews=(Review("rev", "APPROVED", "h1"),))
+    later = observe(settings, stewards, first.memory, {}, snap(approved))
+    assert [(e.kind, e.alert) for e in later.events] == [("niels", "stewards-pr-7-review")]
+    assert sent(settings, "o/stewards", claimed(review_head="h1"), snap(approved)) == []
+
+
+def test_a_pull_request_for_niels_alone_never_asks_a_steward(settings: Settings) -> None:
+    alone = replace(repo(settings, "o/stewards"), requested="alone")
+    asked = pull(requested=frozenset({"niels"}), checks="PENDING")
+    first = observe(settings, alone, claimed(), {}, snap(asked))
+    assert first.events == ()
+    green = observe(settings, alone, first.memory, {}, snap(replace(asked, checks="SUCCESS")))
+    assert [(e.kind, e.alert) for e in green.events] == [("niels", "stewards-pr-7-review")]
+    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    quiet = observe(settings, alone, green.memory, {}, snap(commented))
+    assert quiet.events == ()
+    cleared = replace(commented, head="h2")
+    again = observe(settings, alone, quiet.memory, {}, snap(cleared))
+    assert [(e.kind, e.alert) for e in again.events] == [("niels", "stewards-pr-7-review-2")]
+    asked_again = replace(commented, requested=frozenset({"niels"}))
+    renewed = observe(settings, alone, quiet.memory, {}, snap(asked_again))
+    assert [e.alert for e in renewed.events] == ["stewards-pr-7-review-2"]
+    unseen = observe(settings, alone, claimed(), {}, snap(pull(head="h2")))
+    assert [(e.kind, e.to) for e in unseen.events] == [("review", ("brigid",))]
+
+
+def alerts(settings: Settings, where: Repo, *views: Pull) -> list[list[str | None]]:
+    memory = claimed()
+    told = []
+    for view in views:
+        outcome = observe(settings, where, memory, {}, snap(view))
+        told.append([e.alert for e in outcome.events if e.kind == "niels"])
+        memory = outcome.memory
+    return told
+
+
+def test_niels_is_told_of_each_ready_head_and_each_renewed_request(settings: Settings) -> None:
+    alone = replace(repo(settings, "o/stewards"), requested="alone")
+    asked = pull(requested=frozenset({"niels"}))
+    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    first, second, third = (f"stewards-pr-7-review{mark}" for mark in ("", "-2", "-3"))
+    assert alerts(settings, alone, asked, asked, replace(asked, head="h2")) == [
+        [first],
+        [],
+        [second],
+    ]
+    assert alerts(
+        settings,
+        alone,
+        asked,
+        commented,
+        replace(commented, head="h2"),
+        replace(commented, head="h3"),
+    ) == [[first], [], [second], [third]]
+    assert alerts(settings, alone, asked, commented, asked, commented, asked, asked) == [
+        [first],
+        [],
+        [second],
+        [],
+        [third],
+        [],
+    ]
+
+
+def test_a_request_renewed_before_the_head_is_ready_is_told_once_it_is(settings: Settings) -> None:
+    alone = replace(repo(settings, "o/stewards"), requested="alone")
+    asked = pull(requested=frozenset({"niels"}))
+    waiting = replace(asked, checks="PENDING")
+    assert alerts(settings, alone, asked, pull(), waiting, pull(checks="PENDING"), pull()) == [
+        ["stewards-pr-7-review"],
+        [],
+        [],
+        [],
+        ["stewards-pr-7-review-2"],
+    ]
+
+
+def test_a_comment_of_his_on_the_head_keeps_niels_from_being_told(settings: Settings) -> None:
+    alone = replace(repo(settings, "o/stewards"), requested="alone")
+    waiting = pull(requested=frozenset({"niels"}), checks="PENDING")
+    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    assert alerts(settings, alone, waiting, commented) == [[], []]
+
+
+def test_merges_are_held_back_while_their_list_is_cut(settings: Settings) -> None:
+    project = repo(settings, "o/project")
+    memory = RepoMemory(merged_at="2026-01-01T00:00:00Z")
+    merges = (Merge(4, "dev", "2026-01-03T00:00:00Z"), Merge(3, "dev", "2026-01-02T00:00:00Z"))
+    cut = observe(settings, project, memory, {}, replace(snap(merges=merges), merges_cut=True))
+    assert cut.events == ()
+    assert cut.memory.merged_at == "2026-01-01T00:00:00Z"
+    whole = observe(settings, project, cut.memory, {}, snap(merges=merges))
+    assert [(e.kind, e.number) for e in whole.events if e.to[0] == "lead-a"] == [
+        ("merged", 3),
+        ("merged", 4),
+    ]
+    assert whole.memory.merged_at == "2026-01-03T00:00:00Z"
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('owners = ["enki"]\nrequested = "first"', "requested: expected 'after' or 'alone'"),
+        ('lead = "lead-b"\nreview = "niels"\nrequested = "alone"', "only where a steward"),
+    ],
+)
+def test_requested_names_a_known_path(tmp_path: Path, table: str, message: str) -> None:
+    path = tmp_path / "poll.toml"
+    path.write_text(CONFIG + f'\n[repo."o/more"]\n{table}\n')
+    with pytest.raises(ValueError, match=message):
+        load_settings(path)
 
 
 def test_a_draft_does_not_reach_niels(settings: Settings) -> None:
