@@ -1,15 +1,16 @@
+import re
 from collections.abc import Mapping
 
 MAINTAINER = "maintainer"
 EARLIER = "niels"
-STORED = {
+EARLIER_NAMES = {
     "maintainer_head": "niels_head",
     "maintainer_rounds": "niels_rounds",
     "maintainer_involved": "niels",
     "maintainer_asked": "niels_asked",
     "maintainer_renewed": "niels_renewed",
 }
-CURRENT = {earlier: name for name, earlier in STORED.items()}
+CURRENT = {earlier: name for name, earlier in EARLIER_NAMES.items()}
 
 
 def renamed(data: Mapping[str, object], names: Mapping[str, str]) -> dict[str, object]:
@@ -36,10 +37,6 @@ def current_seen(data: Mapping[str, object]) -> dict[str, object]:
     return renamed(data, CURRENT)
 
 
-def stored_seen(data: Mapping[str, object]) -> dict[str, object]:
-    return renamed(data, STORED)
-
-
 def current_kind(kind: object) -> object:
     return MAINTAINER if kind == EARLIER else kind
 
@@ -48,5 +45,6 @@ def current_notice(data: Mapping[str, object]) -> dict[str, object]:
     return {key: current_kind(value) if key == "kind" else value for key, value in data.items()}
 
 
-def stored_kind(kind: str) -> str:
-    return EARLIER if kind == MAINTAINER else kind
+def earlier_triggers(trigger: str) -> tuple[str, ...]:
+    found = re.fullmatch(rf"(poll:.+):{MAINTAINER}:([^:]+)", trigger)
+    return (f"{found[1]}:{EARLIER}:{found[2]}",) if found else ()

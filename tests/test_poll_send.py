@@ -1,6 +1,8 @@
 import json
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -203,6 +205,34 @@ def test_an_invalid_room_sender_preserves_its_notice_without_blocking_a_dm(
     ]
     assert world.dms == [dm]
     assert world.memory().pending == ()
+
+
+def test_a_trace_follows_a_finding_through_sends_recorded_under_its_earlier_id(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.run() == 0
+    approved = pull(requested=frozenset({"maintainer"}), reviews=(Review("rev", "APPROVED", "h1"),))
+    world.pulls = (approved,)
+    assert world.run() == 0
+    with closing(sqlite3.connect(world.state / "history.sqlite3")) as db, db:
+        again = db.execute(
+            "INSERT INTO events (at, run_id, trigger_id, kind, body) "
+            "SELECT at, run_id, trigger_id, kind, body FROM events "
+            "WHERE trigger_id = 'poll:o/n#7:maintainer:1'"
+        )
+        earlier = db.execute(
+            "UPDATE events SET trigger_id = 'poll:o/n#7:niels:1' WHERE seq = "
+            "(SELECT min(seq) FROM events WHERE trigger_id = 'poll:o/n#7:maintainer:1')"
+        )
+        assert (again.rowcount, earlier.rowcount) == (1, 1)
+    capsys.readouterr()
+    assert main(["trace", "poll:o/n#7:maintainer:1", "--state-dir", str(world.state)]) == 0
+    trace = json.loads(capsys.readouterr().out)
+    assert trace["trigger"]["id"] == "poll:o/n#7:maintainer:1"
+    assert [action["trigger_id"] for action in trace["actions"]] == [
+        "poll:o/n#7:niels:1",
+        "poll:o/n#7:maintainer:1",
+    ]
 
 
 def test_a_message_that_cannot_be_sent_is_tried_again_then_fails_the_run(
