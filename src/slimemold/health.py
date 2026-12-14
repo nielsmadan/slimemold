@@ -15,7 +15,6 @@ DAY = 24 * 60 * 60
 INTERVAL = 300
 MAX_RUN = 30 * 60
 JOBS = ("clock-tick", "clock-nudge")
-LABEL = "com.nielsmadan.slimemold-tick"
 LAST_EXIT = re.compile(r"^\s*last exit code = (-?\d+)\s*$", re.MULTILINE)
 STATE = re.compile(r"^\s*state = (.+?)\s*$", re.MULTILINE)
 IDLE = "not running"

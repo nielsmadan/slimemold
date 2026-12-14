@@ -15,6 +15,7 @@ from pathlib import Path
 
 from slimemold import (
     __version__,
+    clock_install,
     leftover_alerts,
     poll_memory,
     queries,
@@ -30,6 +31,7 @@ from slimemold.alerts import (
     SEND_TIMEOUT,
     Alert,
     Retained,
+    SenderConfigurationError,
     alerts,
     load_position,
     load_room,
@@ -53,7 +55,7 @@ from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
-from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
+from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import inspect as leftover_sessions
@@ -195,8 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     health.add_argument("--state-dir", type=Path, help="clock state directory to read")
     health.add_argument(
         "--launchd-label",
-        default=LABEL,
-        help="LaunchAgent that runs the clock, for its last exit status",
+        help="LaunchAgent that runs the clock (default: discover the installed clock job)",
     )
     selfcheck = commands.add_parser(
         "selfcheck", help="check that this install can do its work, changing nothing"
@@ -207,7 +208,8 @@ def build_parser() -> argparse.ArgumentParser:
     selfcheck.add_argument("--config", type=Path, help="sync config to load")
     selfcheck.add_argument("--state-dir", type=Path, help="clock state directory to open")
     selfcheck.add_argument(
-        "--launchd-label", default=LABEL, help="LaunchAgent that should be loaded"
+        "--launchd-label",
+        help="LaunchAgent that should be loaded (default: discover the installed clock job)",
     )
     log = commands.add_parser("log", help="page through observed clock history, newest first")
     status = commands.add_parser(
@@ -237,6 +239,7 @@ class ClockPaths:
     config_home: Path
     state_dir: Path
     env: dict[str, str]
+    alert_command: object = None
 
 
 def clock_paths(args: argparse.Namespace) -> ClockPaths:
@@ -244,18 +247,28 @@ def clock_paths(args: argparse.Namespace) -> ClockPaths:
         if any((args.config, getattr(args, "schedule", None), args.state_dir)):
             raise ValueError("--as-clock uses installed policy and fixed config/state locations")
         home = service_policy.service_home()
-        env = {
-            "HOME": str(home),
-            "PATH": "/opt/bin:/opt/homebrew/bin:/usr/bin:/bin",
-            "LANG": "en_US.UTF-8",
-        }
+        env = {"HOME": str(home), "PATH": os.defpath, "LANG": "en_US.UTF-8"}
+        alert_command = None
     else:
         home, env = Path.home(), child_environment(os.environ)
+        alert_command = os.environ.get(clock_install.ALERT_COMMAND)
     config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
     return ClockPaths(
-        home, config_home, (args.state_dir or state_home / "slimemold/clock").absolute(), env
+        home,
+        config_home,
+        (args.state_dir or state_home / "slimemold/clock").absolute(),
+        env,
+        alert_command,
     )
+
+
+def service_paths(paths: ClockPaths) -> ClockPaths:
+    installation = clock_install.discover(paths.home, os.getuid())
+    if installation is None:
+        return paths
+    env = {**paths.env, "PATH": clock_install.service_path(installation.path)}
+    return replace(paths, env=env, alert_command=installation.alert_command)
 
 
 def run_tick(
@@ -314,6 +327,14 @@ def run_query(args: argparse.Namespace) -> int:
     return 0
 
 
+def launchd_evidence(explicit: str | None, home: Path, uid: int) -> Launchd:
+    try:
+        label = clock_install.launchd_label(explicit, home, uid)
+    except (OSError, ValueError) as exc:
+        return Launchd(None, warning=f"launchd evidence unavailable: {exc}")
+    return launchd_state(label, uid)
+
+
 def run_health(args: argparse.Namespace) -> int:
     now = int(time.time())
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -335,7 +356,7 @@ def run_health(args: argparse.Namespace) -> int:
         noted = [f"history row {p.seq}: {p.message}" for p in page.problems[:PROBLEM_LIMIT]]
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
-    launchd = launchd_state(args.launchd_label, os.getuid())
+    launchd = launchd_evidence(args.launchd_label, Path.home(), os.getuid())
     restarts = read_restart_evidence(path.parent, now)
     decision = service_policy.installed_start_decision() if restarts.misses else None
     report = document(Observations(page.records, launchd, noted, restarts, decision), now, BUILD)
@@ -361,11 +382,16 @@ def run_selfcheck(args: argparse.Namespace) -> int:
     state_home = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
     config = args.config or config_home / "slimemold/config.toml"
     store = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
+    uid = os.getuid()
+
+    def loaded() -> str:
+        return jobs_loaded(clock_install.launchd_label(args.launchd_label, home, uid), uid)
+
     checks = [
         attempt("binary_starts", lambda: f"slimemold {BUILD.version}"),
         attempt("config_parses", partial(config_parses, config, home)),
         attempt("store_opens", partial(store_opens, store)),
-        attempt("jobs_loaded", partial(jobs_loaded, args.launchd_label, os.getuid())),
+        attempt("jobs_loaded", loaded),
     ]
     print(json.dumps(selfcheck_document(checks, int(time.time()), BUILD)))
     return int(not all(check["pass"] for check in checks))
@@ -503,6 +529,7 @@ def run_clock(args: argparse.Namespace) -> int:
     store = paths.state_dir / NAME
     recipients = None
     policy_error = None
+    install_error = None
     if args.as_clock:
         try:
             policy = service_policy.installed_policy()
@@ -514,19 +541,25 @@ def run_clock(args: argparse.Namespace) -> int:
                 report_pause(args.command, store, decision, apply=args.apply)
                 return 0
             recipients = policy.recipients
+        try:
+            paths = service_paths(paths)
+        except (OSError, ValueError) as exc:
+            install_error = exc
 
     command = {"tick": run_tick, "nudge": run_nudge, "poll": run_poll_job}[args.command]
 
     def execute(sink: Sink) -> int:
         if policy_error is not None:
             raise policy_error
+        if install_error is not None:
+            raise install_error
         return command(args, paths, recipients, sink)
 
     if not args.apply:
         return execute(STDOUT)
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
-    if args.as_clock and args.command == "nudge" and not run.failure:
+    if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
         prune_history(store, int(time.time()) - RETENTION)
         send_alerts(paths, store)
         if policy_error is None:
@@ -571,7 +604,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     key = f"slimemold-digest-{pending.date}"
     reported = pending.seen
     try:
-        send(pending.room, Alert(key, pending.text, 0), paths.env)
+        send(pending.room, Alert(key, pending.text, 0), paths.env, command=paths.alert_command)
     except Retained as exc:
         kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
         to_stderr(render(kept, time.time()))
@@ -595,7 +628,7 @@ def alert_time_left(deadline: float) -> float:
 
 def deliver_one_alert(paths: ClockPaths, room: str, alert: Alert, *, timeout: float) -> None:
     try:
-        send(room, alert, paths.env, timeout=timeout)
+        send(room, alert, paths.env, timeout=timeout, command=paths.alert_command)
     except Retained as exc:
         kept = {"event": "alert", "status": exc.status, "key": alert.key, "error": str(exc)}
         to_stderr(render(kept, time.time()))
@@ -809,15 +842,21 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> int:
     found = advance(delivery.settings, known, claims, reader, int(now))
     for line in found.lines:
         sink.write(stamp(line, now))
-    memory, lost = deliver_poll(delivery, found.memory, found.ready, sink)
+    memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink)
     poll_memory.save(state / poll_memory.NAME, memory)
-    return int(found.failed or lost)
+    return int(found.failed or delivery_failed)
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
     if letter.to is None:
         key = letter.key or ""
-        send(delivery.settings.alerts_room, Alert(key, letter.text, 0), delivery.paths.env)
+        paths = delivery.paths
+        send(
+            delivery.settings.alerts_room,
+            Alert(key, letter.text, 0),
+            paths.env,
+            command=paths.alert_command,
+        )
         return None, DONE
     delivery.services.check_recipient(letter.to)
     reply = delivery.services.board("dm", letter.to, letter.text)
@@ -845,7 +884,7 @@ class Posting:
     memory: Memory
     now: float
     deadline: float
-    lost: bool = False
+    failed: bool = False
     late: bool = False
 
     def out_of_time(self) -> bool:
@@ -886,7 +925,7 @@ class Posting:
                 }
                 self.sink.write(stamp(row, self.now), notice.trigger_id)
         elif given_up:
-            self.lost = True
+            self.failed = True
             reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}"
             self.note("gave-up", target=target, error=reason)
         else:
@@ -912,6 +951,10 @@ class Posting:
         try:
             message, state = post_letter(self.delivery, letter)
             error = f"stored as {message} but {target} was not woken"
+        except SenderConfigurationError as exc:
+            self.failed = True
+            self.note("send-blocked", target=target, error=str(exc))
+            return
         except SEND_ERRORS as exc:
             message, state, error = None, FAILED, str(exc)
         self.settle(letter.notices, target, state, message, error)
@@ -923,7 +966,7 @@ def deliver_poll(
     odd = unknown(memory.pending)
     kept = replace(memory, pending=tuple(n for n in memory.pending if n not in odd))
     deadline = time.monotonic() + POLL_SEND_SECONDS
-    posting = Posting(delivery, sink, kept, time.time(), deadline, lost=bool(odd))
+    posting = Posting(delivery, sink, kept, time.time(), deadline, failed=bool(odd))
     for notice in odd:
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
     groups = list(stored(posting.memory.pending).items())
@@ -943,7 +986,7 @@ def deliver_poll(
     if left:
         posting.out_of_time()
         posting.unchecked_first(left)
-    return posting.memory, posting.lost
+    return posting.memory, posting.failed
 
 
 def run_start_check() -> int:

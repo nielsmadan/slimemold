@@ -10,6 +10,7 @@ import pytest
 from slimemold._build import Build
 from slimemold.cli import BUILD as INSTALLED
 from slimemold.cli import main
+from slimemold.clock_install import ClockInstallation
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state
 from slimemold.journal import Intent, Journal
 from slimemold.schedule import WINDOW, Cron, Job, Slot, recovery_deadline
@@ -385,6 +386,26 @@ def test_latest_runs_are_chosen_by_observed_time_not_insertion_order(tmp_path: P
 def record_service_runs(path: Path) -> None:
     now = int(time.time())
     save(path, [e for name in JOBS for e in stored(f"run_{name}", name, now - 5, now - 4, 0)])
+
+
+def test_health_correlates_the_installed_label_without_a_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+    label = "org.example.slimemold-tick"
+    monkeypatch.setattr(
+        "slimemold.clock_install.discover", lambda home, uid: ClockInstallation(label)
+    )
+
+    def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(f"/{label}")
+        return subprocess.CompletedProcess(argv, 0, "state = not running\nlast exit code = 0\n", "")
+
+    monkeypatch.setattr("slimemold.health.subprocess.run", launchctl)
+    assert main(["health", "--state-dir", str(tmp_path)]) == 0
+    tick, nudge = json.loads(capsys.readouterr().out)["jobs"]
+    assert (tick["name"], tick["launchd_last_exit"]) == ("clock-tick", 0)
+    assert (nudge["name"], nudge["launchd_last_exit"]) == ("clock-nudge", None)
 
 
 def health(state: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, object]]:

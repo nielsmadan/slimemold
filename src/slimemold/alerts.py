@@ -129,7 +129,7 @@ def lock(path: Path) -> AbstractContextManager[IO[str]]:
     return stream
 
 
-def outcome(code: int, printed: str, problem: str) -> None:
+def outcome(code: int, printed: str, problem: str, *, sender: str | None = None) -> None:
     try:
         reply = json.loads(printed)
     except ValueError:
@@ -141,7 +141,9 @@ def outcome(code: int, printed: str, problem: str) -> None:
     final = isinstance(error, dict) and error.get("permanent") is True
     if isinstance(error, dict) and final and isinstance(name, str) and name in RETAINED:
         raise Retained(RETAINED[name], f"{name}: {str(error.get('message'))[:TEXT_LIMIT]}")
-    raise RuntimeError(f"{SENDER} send exited {code}: {name or problem.strip()[:TEXT_LIMIT]}")
+    raise RuntimeError(
+        f"{sender or SENDER} send exited {code}: {name or problem.strip()[:TEXT_LIMIT]}"
+    )
 
 
 def exchange(
@@ -170,11 +172,35 @@ def exchange(
     return child.returncode, printed, problem
 
 
-def send(room: str, alert: Alert, env: Mapping[str, str], *, timeout: float | None = None) -> None:
-    argv = [SENDER, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
+class SenderConfigurationError(ValueError):
+    pass
+
+
+def sender_executable(command: object) -> str:
+    if command is None:
+        return SENDER
+    if isinstance(command, str) and "\0" not in command:
+        path = Path(command)
+        if path.is_absolute() and path.name and ".." not in path.parts:
+            return command
+    raise SenderConfigurationError(
+        "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'"
+    )
+
+
+def send(
+    room: str,
+    alert: Alert,
+    env: Mapping[str, str],
+    *,
+    timeout: float | None = None,
+    command: object = None,
+) -> None:
+    sender = sender_executable(command)
+    argv = [sender, "send", room, "--from", LABEL, "--key", alert.key, "--json"]
     wait = SEND_TIMEOUT if timeout is None else min(SEND_TIMEOUT, timeout)
     try:
         code, printed, problem = exchange(argv, env, alert.text, wait)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{SENDER} send timed out after {wait:g} seconds") from None
-    outcome(code, printed, problem)
+        raise RuntimeError(f"{sender} send timed out after {wait:g} seconds") from None
+    outcome(code, printed, problem, sender=sender)
