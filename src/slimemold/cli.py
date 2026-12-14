@@ -586,7 +586,7 @@ def listed_updates(paths: ClockPaths) -> dict[str, updates.Entry]:
         enabled = updates.load_settings(paths.config_home / "slimemold" / updates.NAME)
     except (OSError, ValueError):
         return {}
-    return updates.load(paths.state_dir / updates.LIST) if enabled else {}
+    return updates.load(paths.state_dir / updates.LIST, enabled) if enabled else {}
 
 
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
@@ -854,18 +854,23 @@ def list_updates(
 
     try:
         bots = updates.load_settings(config)
-        if bots is None:
-            path.unlink(missing_ok=True)
-            return
         with alerts_lock(path.with_suffix(".lock")):
-            listing = updates.kept(path)
+            if bots is None:
+                path.unlink(missing_ok=True)
+                return
+            listing = updates.kept(path, bots)
             repo = updates.due(listing, settings.repos, now)
             if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
                 return
             found, line = updates.entry(bots, settings.maintainer, repo, read, now)
+            current = updates.load_settings(config)
+            if current != bots:
+                if current is None:
+                    path.unlink(missing_ok=True)
+                return
             watched = {known.slug for known in settings.repos}
             still = {slug: seen for slug, seen in listing.items() if slug in watched}
-            updates.save(path, {**still, repo.slug: found})
+            updates.save(path, {**still, repo.slug: found}, bots)
     except BlockingIOError:
         return
     except (OSError, ValueError) as exc:

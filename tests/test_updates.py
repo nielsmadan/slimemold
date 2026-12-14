@@ -321,18 +321,18 @@ def test_the_repository_read_longest_ago_is_due_once_an_hour_has_passed() -> Non
 
 def test_the_list_survives_the_file(tmp_path: Path) -> None:
     path = tmp_path / "updates.json"
-    assert load(path) == {}
+    assert load(path, SETTINGS) == {}
     listing = {
         "o/n": Entry(1000, (Leftover("o/n", 11, "major", True),), cut=True),
         "o/other": Entry(2000, None),
     }
-    save(path, listing)
-    assert load(path) == listing
+    save(path, listing, SETTINGS)
+    assert load(path, SETTINGS) == listing
 
 
 def stored(change: Callable[[dict[str, Any]], None]) -> str:
     data: dict[str, Any] = json.loads(
-        json.dumps(encode({"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}))
+        json.dumps(encode({"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}, SETTINGS))
     )
     change(data)
     return json.dumps(data)
@@ -342,6 +342,9 @@ def stored(change: Callable[[dict[str, Any]], None]) -> str:
     "change",
     [
         lambda data: data.update(version=1),
+        lambda data: data.update(bots=["renovate"]),
+        lambda data: data.update(protected=[]),
+        lambda data: data.pop("bots"),
         lambda data: data.update(repos=[]),
         lambda data: data["repos"]["o/n"].update(at="1000"),
         lambda data: data["repos"]["o/n"].update(at=-1),
@@ -362,9 +365,9 @@ def test_a_list_with_anything_unexpected_in_it_reads_as_empty(
 ) -> None:
     path = tmp_path / "updates.json"
     path.write_text(stored(change))
-    assert load(path) == {}
+    assert load(path, SETTINGS) == {}
     path.write_text(stored(lambda data: None))
-    assert load(path) == {"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}
+    assert load(path, SETTINGS) == {"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}
 
 
 TWO = CONFIG + '[repo."o/m"]\nlead = "lead"\n'
@@ -395,7 +398,7 @@ class Scheduled:
         return main([*args, "--state-dir", str(self.root / "state")]), list(self.queries)
 
     def listed(self) -> dict[str, Entry]:
-        return load(self.root / "state/updates.json")
+        return load(self.root / "state/updates.json", SETTINGS)
 
 
 @pytest.fixture
@@ -522,7 +525,7 @@ def test_a_list_that_cannot_be_read_is_kept_and_reported_not_replaced(
     capsys.readouterr()
     scheduled.now[0] = 13_700
     code, queries = scheduled.run()
-    unreadable = load(path)
+    unreadable = load(path, SETTINGS)
     path.chmod(0o600)
     assert unreadable == {}
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -536,3 +539,52 @@ def test_a_damaged_list_is_started_again(scheduled: Scheduled) -> None:
     (scheduled.root / "state/updates.json").write_text("{")
     assert scheduled.run() == (0, [*BOTH, ("update", "n")])
     assert list(scheduled.listed()) == ["o/n"]
+
+
+def test_a_list_with_bytes_that_are_not_text_is_started_again(scheduled: Scheduled) -> None:
+    (scheduled.root / "state").mkdir()
+    path = scheduled.root / "state/updates.json"
+    path.write_bytes(b"\xff\xfe{")
+    assert load(path, SETTINGS) == {}
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
+
+
+@pytest.mark.parametrize("later", [None, 'bots = ["renovate"]\n'])
+def test_updates_read_while_the_settings_changed_are_not_kept(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch, later: str | None
+) -> None:
+    real = github.fetch_with_updates
+    switch = scheduled.root / "updates.toml"
+
+    def fetching(slug: str, token: str) -> Snapshot:
+        found = real(slug, token)
+        if later is None:
+            switch.unlink()
+        else:
+            switch.write_text(later)
+        return found
+
+    monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert not (scheduled.root / "state/updates.json").exists()
+
+
+def test_switching_off_waits_for_a_run_that_is_reading_and_then_removes_the_list(
+    scheduled: Scheduled,
+) -> None:
+    scheduled.run()
+    path = scheduled.root / "state/updates.json"
+    (scheduled.root / "updates.toml").unlink()
+    with lock(scheduled.root / "state/updates.lock"):
+        assert scheduled.run() == (0, BOTH)
+        assert path.exists()
+    assert scheduled.run() == (0, BOTH)
+    assert not path.exists()
+
+
+def test_a_list_read_under_other_settings_is_not_reported(scheduled: Scheduled) -> None:
+    scheduled.run()
+    assert list(scheduled.listed()) == ["o/n"]
+    other = Settings(("renovate",))
+    assert load(scheduled.root / "state/updates.json", other) == {}

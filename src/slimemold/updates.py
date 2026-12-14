@@ -140,9 +140,11 @@ def entry(
     return Entry(now, found, snapshot.truncated), None
 
 
-def encode(listing: Listing) -> Line:
+def encode(listing: Listing, settings: Settings) -> Line:
     return {
         "version": VERSION,
+        "bots": list(settings.bots),
+        "protected": list(settings.protected),
         "repos": {
             slug: {
                 "at": read.at,
@@ -180,32 +182,34 @@ def entry_of(slug: str, value: object) -> Entry:
     return Entry(at, found, cut)
 
 
-def decode(data: object) -> dict[str, Entry]:
+def decode(data: object, settings: Settings) -> dict[str, Entry]:
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise TypeError("unexpected version")
+    if (data.get("bots"), data.get("protected")) != (list(settings.bots), list(settings.protected)):
+        raise ValueError("listed under other settings")
     repos = data.get("repos")
     if not isinstance(repos, dict) or not all(isinstance(slug, str) for slug in repos):
         raise TypeError("unexpected shape")
     return {slug: entry_of(slug, value) for slug, value in repos.items()}
 
 
-def kept(path: Path) -> dict[str, Entry]:
+def kept(path: Path, settings: Settings) -> dict[str, Entry]:
     try:
-        text = path.read_text(encoding="utf-8")
+        stored = path.read_bytes()
     except FileNotFoundError:
         return {}
     try:
-        return decode(json.loads(text))
+        return decode(json.loads(stored.decode("utf-8")), settings)
     except (ValueError, TypeError):
         return {}
 
 
-def load(path: Path) -> dict[str, Entry]:
+def load(path: Path, settings: Settings) -> dict[str, Entry]:
     try:
-        return kept(path)
+        return kept(path, settings)
     except OSError:
         return {}
 
 
-def save(path: Path, listing: Listing) -> None:
-    replace_file(path, json.dumps(encode(listing)))
+def save(path: Path, listing: Listing, settings: Settings) -> None:
+    replace_file(path, json.dumps(encode(listing, settings)))
