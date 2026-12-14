@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.poll import RepoMemory, Seen
+from slimemold.poll import Event, RepoMemory, Seen
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_memory import Memory, Notice, decode, encode, load
 
@@ -98,3 +98,8 @@ def test_memory_naming_a_field_twice_is_refused(tmp_path: Path) -> None:
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="unreadable poll memory; nothing sent"):
         load(path)
+
+
+def test_a_finding_keeps_the_trigger_id_the_previous_version_recorded() -> None:
+    assert Event("maintainer", "o/guarded", 7, "1").trigger_id == "poll:o/guarded#7:niels:1"
+    assert MEMORY.pending[0].trigger_id == "poll:o/guarded#7:niels:2"

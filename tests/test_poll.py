@@ -402,7 +402,7 @@ def test_a_later_round_for_the_maintainer_has_its_own_key(settings: Settings) ->
     assert [(e.kind, e.to) for e in answered.events] == [("changes", ("lead-b",))]
     fixed = observe(settings, guarded, answered.memory, {}, snap(replace(asked, head="h2")))
     assert [(e.alert, e.trigger_id) for e in fixed.events] == [
-        ("guarded-pr-7-review-2", "poll:o/guarded#7:maintainer:2")
+        ("guarded-pr-7-review-2", "poll:o/guarded#7:niels:2")
     ]
     done = replace(asked, head="h2", reviews=(Review("maintainer", "APPROVED", "h2"),))
     assert observe(settings, guarded, fixed.memory, {}, snap(done)).events == ()

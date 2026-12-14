@@ -44,5 +44,9 @@ def current_kind(kind: object) -> object:
     return MAINTAINER if kind == EARLIER else kind
 
 
+def current_notice(data: Mapping[str, object]) -> dict[str, object]:
+    return {key: current_kind(value) if key == "kind" else value for key, value in data.items()}
+
+
 def stored_kind(kind: str) -> str:
     return EARLIER if kind == MAINTAINER else kind

@@ -279,6 +279,7 @@ def at(data: dict[str, object], *keys: object) -> dict[str, object]:
         lambda data: data.update(turns={"enki": "1"}),
         lambda data: data.update(resume=3),
         lambda data: data.update(pending=[{"to": "enki"}]),
+        lambda data: at(data, "pending", 0).pop("kind") and None,
         lambda data: at(data, "pending", 0).update(tries="1"),
         lambda data: at(data, "repos", "o/stewards").update(merged_at=None),
         lambda data: at(data, "repos", "o/stewards", "pulls", "7").update(conflicted=1),
@@ -429,7 +430,7 @@ def test_other_queued_notices_are_withdrawn_when_they_stop_being_true(settings: 
     reviewed = {
         "o/guarded": snap(pull(number=3, reviews=(Review("maintainer", "APPROVED", "h1"),)))
     }
-    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:maintainer:1"])
+    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:niels:1"])
     red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
     assert after(settings, {}, red_main, {"o/project": replace(snap(), main="m2")}) == (
         [],
@@ -479,7 +480,7 @@ def test_an_earlier_round_for_the_owner_gives_way_to_the_next(settings: Settings
     first, second = ({"o/guarded": snap(pull(number=3, head=head))} for head in ("h1", "h2"))
     found = rounds(settings, {}, first, second)
     assert [n.key for n in found.ready] == ["guarded-pr-3-review-2"]
-    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:maintainer:1"]
+    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:niels:1"]
 
 
 def test_a_queued_author_notice_is_withdrawn_when_the_lead_changes(settings: Settings) -> None:

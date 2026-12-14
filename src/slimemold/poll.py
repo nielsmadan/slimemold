@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from slimemold.layout import valid_name
-from slimemold.poll_compat import current_settings
+from slimemold.poll_compat import current_settings, stored_kind
 
 FAILED = ("FAILURE", "ERROR")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
@@ -196,7 +196,7 @@ class Event:
     @property
     def trigger_id(self) -> str:
         subject = self.repo if self.number is None else f"{self.repo}#{self.number}"
-        return f"poll:{subject}:{self.kind}:{self.mark}"
+        return f"poll:{subject}:{stored_kind(self.kind)}:{self.mark}"
 
 
 @dataclass(frozen=True)
