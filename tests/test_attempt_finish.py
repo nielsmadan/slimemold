@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from typing import cast
 
 import pytest
 
@@ -173,6 +174,54 @@ def test_diagnosis_requires_all_observed_findings(ready: Worker) -> None:
         w.call,
         lambda t: Completion(t, Diagnosis(frozenset({"log"}), report.evidence)),
     )
+
+
+def test_diagnosed_report_requires_diagnosis_evidence(ready: Worker) -> None:
+    report = replace(REPORT, outcome="diagnosed")
+    with pytest.raises(ValueError, match="completion evidence"):
+        finish_attempt(ready.directory, report, ready.call, merges)
+
+
+def test_empty_assignment_and_report_cannot_finish_a_diagnosis(ready: Worker) -> None:
+    report = FinishReport("diagnosed", "Nothing to report.", {})
+    with pytest.raises(ValueError, match="completion evidence"):
+        finish_attempt(
+            ready.directory, report, ready.call, lambda t: Completion(t, Diagnosis(frozenset(), {}))
+        )
+
+
+@pytest.mark.parametrize(
+    ("url", "oid", "error"),
+    [
+        (PULL, "a" * 39, "merge commit"),
+        (PULL, "g" * 40, "merge commit"),
+        (PULL.replace("/pull/", "/issues/"), MERGES[PULL], "expected https://github.com"),
+    ],
+)
+def test_matching_merge_evidence_requires_a_pr_url_and_full_oid(
+    ready: Worker, url: str, oid: str, error: str
+) -> None:
+    evidence = PullRequests(frozenset({url}), {url: oid})
+    report = replace(REPORT, evidence={url: oid})
+    with pytest.raises(ValueError, match=error):
+        finish_attempt(ready.directory, report, ready.call, lambda t: Completion(t, evidence))
+
+
+@pytest.mark.parametrize(
+    ("summary", "key", "value"),
+    [
+        ("  ", "log", "observed error"),
+        ("Found the cause.", "lo\0g", "observed error"),
+        ("Found the cause.", "log", None),
+    ],
+)
+def test_finish_report_requires_text_in_each_field(
+    ready: Worker, summary: str, key: str, value: str | None
+) -> None:
+    report = FinishReport("diagnosed", summary, {key: cast(str, value)})
+    evidence = Diagnosis(frozenset({key}), {key: value})
+    with pytest.raises(ValueError, match="finish report requires text"):
+        finish_attempt(ready.directory, report, ready.call, lambda t: Completion(t, evidence))
 
 
 def test_only_the_tasks_lead_can_drop_it(ready: Worker) -> None:
