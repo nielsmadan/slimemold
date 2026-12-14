@@ -56,6 +56,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
+from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
@@ -580,6 +581,14 @@ def send_digest(paths: ClockPaths, now: datetime) -> None:
         to_stderr(json.dumps(error_event("digest", exc)))
 
 
+def listed_updates(paths: ClockPaths) -> dict[str, updates.Entry]:
+    try:
+        enabled = updates.load_settings(paths.config_home / "slimemold" / updates.NAME)
+    except (OSError, ValueError):
+        return {}
+    return updates.load(paths.state_dir / updates.LIST) if enabled else {}
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
@@ -595,7 +604,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 listing(settings.watch),
                 None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
                 {name: read_notes(file) for name, file in settings.next},
-                updates.load(paths.state_dir / updates.LIST),
+                listed_updates(paths),
             ),
             now,
         )
@@ -821,22 +830,45 @@ def run_poll_job(
         jobs = scheduled(loaded.schedule_file)
         if recipients is not None:
             recipients = recipients & loaded.clock_recipients
-    try:
-        bots = updates.load_settings(config.with_name(updates.NAME))
-    except (ValueError, OSError) as exc:
-        bots = None
-        sink.write(
-            stamp({"event": "poll", "status": "updates-unread", "error": str(exc)}, time.time())
-        )
-    delivery = PollDelivery(
-        settings, Services(paths.env, recipients), jobs, paths, args.as_clock, bots
-    )
+    delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
+    deadline = time.monotonic() + POLL_SECONDS
     try:
         with alerts_lock(paths.state_dir / "poll.lock"):
-            return poll_once(delivery, sink)
+            code = poll_once(delivery, sink)
     except BlockingIOError:
         sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
         return 0
+    list_updates(
+        config.with_name(updates.NAME), settings, paths.state_dir / updates.LIST, sink, deadline
+    )
+    return code
+
+
+def list_updates(
+    config: Path, settings: PollSettings, path: Path, sink: Sink, deadline: float
+) -> None:
+    now = int(time.time())
+    try:
+        bots = updates.load_settings(config)
+        if bots is None:
+            path.unlink(missing_ok=True)
+            return
+        listing = updates.load(path)
+        repo = updates.due(listing, settings.repos, now)
+        if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
+            return
+
+        def read(asked: PollRepo) -> Snapshot:
+            return fetch_with_updates(asked.slug, token_for(asked.slug, os.environ))
+
+        found, line = updates.entry(bots, settings.maintainer, repo, read, now)
+        watched = {known.slug for known in settings.repos}
+        kept = {slug: read_ for slug, read_ in listing.items() if slug in watched}
+        updates.save(path, {**kept, repo.slug: found})
+    except (OSError, ValueError) as exc:
+        line = {"event": "poll", "status": "updates-unread", "error": str(exc)}
+    if line is not None:
+        sink.write(stamp(line, now))
 
 
 @dataclass(frozen=True)
@@ -846,7 +878,6 @@ class PollDelivery:
     jobs: Sequence[Job]
     paths: ClockPaths
     as_clock: bool
-    bots: updates.Settings | None = None
 
 
 def poll_once(delivery: PollDelivery, sink: Sink) -> int:
@@ -869,24 +900,7 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> int:
         sink.write(stamp(line, now))
     memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink)
     poll_memory.save(state / poll_memory.NAME, memory)
-    if delivery.bots and not expired():
-        list_updates(delivery, delivery.bots, sink, int(now))
     return int(found.failed or delivery_failed)
-
-
-def list_updates(delivery: PollDelivery, bots: updates.Settings, sink: Sink, now: int) -> None:
-    path = delivery.paths.state_dir / updates.LIST
-    if not updates.stale(updates.load(path), now):
-        return
-
-    def read(repo: PollRepo) -> Snapshot:
-        return fetch_with_updates(repo.slug, token_for(repo.slug, os.environ))
-
-    settings = delivery.settings
-    listing, lines = updates.gather(bots, settings.maintainer, settings.repos, read, now)
-    updates.save(path, listing)
-    for line in lines:
-        sink.write(stamp(line, now))
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:

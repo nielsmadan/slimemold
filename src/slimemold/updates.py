@@ -101,82 +101,99 @@ def describe(item: Leftover) -> dict[str, object]:
 
 
 LIST = "updates.json"
-VERSION = 1
+VERSION = 2
 REFRESH = 3600
+REASONS = (MAINTAINER_PATH, MAJOR, NO_AUTO_MERGE, NO_CHECKS)
 Line = dict[str, object]
 
 
 @dataclass(frozen=True)
-class Listing:
+class Entry:
     at: int
-    repos: Mapping[str, tuple[Leftover, ...] | None]
+    waiting: tuple[Leftover, ...] | None
+    cut: bool = False
 
 
-def stale(listing: Listing | None, now: float) -> bool:
-    return listing is None or now - listing.at >= REFRESH
+Listing = Mapping[str, Entry]
 
 
-def gather(
-    settings: Settings,
-    maintainer: str,
-    repos: Sequence[Repo],
-    read: Callable[[Repo], Snapshot],
-    now: int,
-) -> tuple[Listing, list[Line]]:
-    found: dict[str, tuple[Leftover, ...] | None] = {}
-    lines: list[Line] = []
-    for repo in repos:
-        try:
-            found[repo.slug] = tuple(leftovers(settings, maintainer, repo, read(repo)))
-        except (ValueError, OSError, RuntimeError) as exc:
-            found[repo.slug] = None
-            lines.append(
-                {"event": "poll", "status": "updates-unread", "repo": repo.slug, "error": str(exc)}
-            )
-    return Listing(now, found), lines
+def due(listing: Listing, repos: Sequence[Repo], now: float) -> Repo | None:
+    oldest = min(repos, key=lambda repo: listing[repo.slug].at if repo.slug in listing else 0)
+    read = listing.get(oldest.slug)
+    return oldest if read is None or now - read.at >= REFRESH else None
+
+
+def entry(
+    settings: Settings, maintainer: str, repo: Repo, read: Callable[[Repo], Snapshot], now: int
+) -> tuple[Entry, Line | None]:
+    try:
+        snapshot = read(repo)
+    except (ValueError, OSError, RuntimeError) as exc:
+        line: Line = {
+            "event": "poll",
+            "status": "updates-unread",
+            "repo": repo.slug,
+            "error": str(exc),
+        }
+        return Entry(now, None), line
+    found = tuple(leftovers(settings, maintainer, repo, snapshot))
+    return Entry(now, found, snapshot.truncated), None
 
 
 def encode(listing: Listing) -> Line:
     return {
         "version": VERSION,
-        "at": listing.at,
         "repos": {
-            slug: None
-            if waiting is None
-            else [
-                {"number": item.number, "reason": item.reason, "incomplete": item.incomplete}
-                for item in waiting
-            ]
-            for slug, waiting in listing.repos.items()
+            slug: {
+                "at": read.at,
+                "cut": read.cut,
+                "waiting": None
+                if read.waiting is None
+                else [
+                    {"number": item.number, "reason": item.reason, "incomplete": item.incomplete}
+                    for item in read.waiting
+                ],
+            }
+            for slug, read in listing.items()
         },
     }
 
 
-def waiting_of(slug: str, value: object) -> tuple[Leftover, ...] | None:
-    if value is None:
-        return None
-    if not isinstance(value, list):
-        raise TypeError("unexpected list of updates")
-    return tuple(
-        Leftover(slug, int(item["number"]), str(item["reason"]), item["incomplete"] is True)
-        for item in value
-    )
+def leftover_of(slug: str, item: object) -> Leftover:
+    if not isinstance(item, dict) or item.keys() != {"number", "reason", "incomplete"}:
+        raise TypeError("unexpected update")
+    number, reason, incomplete = item["number"], item["reason"], item["incomplete"]
+    known = type(number) is int and 0 < number < 2**31 and reason in REASONS
+    if not known or type(incomplete) is not bool:
+        raise TypeError("unexpected update")
+    return Leftover(slug, number, reason, incomplete)
 
 
-def decode(data: object) -> Listing:
+def entry_of(slug: str, value: object) -> Entry:
+    if not isinstance(value, dict) or value.keys() != {"at", "cut", "waiting"}:
+        raise TypeError("unexpected repository")
+    at, cut, waiting = value["at"], value["cut"], value["waiting"]
+    listed = waiting is None or isinstance(waiting, list)
+    if type(at) is not int or not 0 <= at < 2**40 or type(cut) is not bool or not listed:
+        raise TypeError("unexpected repository")
+    found = None if waiting is None else tuple(leftover_of(slug, item) for item in waiting)
+    return Entry(at, found, cut)
+
+
+def decode(data: object) -> dict[str, Entry]:
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise TypeError("unexpected version")
-    at, repos = data["at"], data["repos"]
-    if type(at) is not int or not isinstance(repos, dict):
+    repos = data.get("repos")
+    if not isinstance(repos, dict) or not all(isinstance(slug, str) for slug in repos):
         raise TypeError("unexpected shape")
-    return Listing(at, {str(slug): waiting_of(str(slug), value) for slug, value in repos.items()})
+    return {slug: entry_of(slug, value) for slug, value in repos.items()}
 
 
-def load(path: Path) -> Listing | None:
+def load(path: Path) -> dict[str, Entry]:
     try:
         return decode(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
 def save(path: Path, listing: Listing) -> None:

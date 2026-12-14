@@ -2,26 +2,30 @@ import io
 import json
 import time
 import urllib.request
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from slimemold import cli
+from slimemold import cli, github
+from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.poll import Pull, Repo, Snapshot
 from slimemold.updates import (
+    Entry,
     Leftover,
-    Listing,
     Settings,
-    gather,
+    due,
+    encode,
+    entry,
     leftovers,
     load,
     load_settings,
     major,
     save,
-    stale,
 )
 
 SETTINGS = Settings(("dependabot",))
@@ -281,104 +285,214 @@ MAJOR = replace(GREEN, number=11, title="bump widget from 1.9.3 to 2.0.0")
 OTHER = Repo("o/other", "lead", (), "steward", ())
 
 
-def test_the_list_names_what_waits_per_repository_and_what_could_not_be_read() -> None:
-    def read(repo: Repo) -> Snapshot:
-        if repo is OTHER:
-            raise ValueError("unexpected answer from GitHub: KeyError")
-        return Snapshot("m", "SUCCESS", None, (GREEN, replace(MAJOR, paths_cut=True)), ())
-
-    listing, lines = gather(SETTINGS, "maintainer", (REPO, OTHER), read, 1000)
-    assert listing == Listing(
-        1000,
-        {
-            "o/n": (Leftover("o/n", 9, "no auto-merge"), Leftover("o/n", 11, "major", True)),
-            "o/other": None,
-        },
+def test_a_repository_is_listed_with_what_waits_and_whether_all_was_seen() -> None:
+    pulls = (GREEN, replace(MAJOR, paths_cut=True))
+    whole = Snapshot("m", "SUCCESS", None, pulls, ())
+    assert entry(SETTINGS, "maintainer", REPO, lambda repo: whole, 1000) == (
+        Entry(1000, (Leftover("o/n", 9, "no auto-merge"), Leftover("o/n", 11, "major", True))),
+        None,
     )
-    assert lines == [
-        {
-            "event": "poll",
-            "status": "updates-unread",
-            "repo": "o/other",
-            "error": "unexpected answer from GitHub: KeyError",
-        }
-    ]
+    more = replace(Snapshot("m", "SUCCESS", None, (), ()), truncated=True)
+    assert entry(SETTINGS, "maintainer", REPO, lambda repo: more, 1000) == (
+        Entry(1000, (), cut=True),
+        None,
+    )
 
 
-def test_the_list_survives_the_file_and_a_damaged_file_reads_as_none(tmp_path: Path) -> None:
+@pytest.mark.parametrize("error", [ValueError("no token"), OSError("down"), RuntimeError("cut")])
+def test_a_repository_that_cannot_be_read_is_recorded_and_logged(error: Exception) -> None:
+    def read(repo: Repo) -> Snapshot:
+        raise error
+
+    assert entry(SETTINGS, "maintainer", REPO, read, 1000) == (
+        Entry(1000, None),
+        {"event": "poll", "status": "updates-unread", "repo": "o/n", "error": str(error)},
+    )
+
+
+def test_the_repository_read_longest_ago_is_due_once_an_hour_has_passed() -> None:
+    assert due({}, (REPO, OTHER), 5000) is REPO
+    assert due({"o/n": Entry(4000, ())}, (REPO, OTHER), 5000) is OTHER
+    both = {"o/n": Entry(4000, ()), "o/other": Entry(1000, None)}
+    assert due(both, (REPO, OTHER), 4599) is None
+    assert due(both, (REPO, OTHER), 4600) is OTHER
+    assert due({**both, "o/other": Entry(4500, ())}, (REPO, OTHER), 7600) is REPO
+
+
+def test_the_list_survives_the_file(tmp_path: Path) -> None:
     path = tmp_path / "updates.json"
-    assert load(path) is None
-    listing = Listing(1000, {"o/n": (Leftover("o/n", 11, "major", True),), "o/other": None})
+    assert load(path) == {}
+    listing = {
+        "o/n": Entry(1000, (Leftover("o/n", 11, "major", True),), cut=True),
+        "o/other": Entry(2000, None),
+    }
     save(path, listing)
     assert load(path) == listing
-    later = json.dumps({"version": 2, "at": 1000, "repos": {}})
-    for damaged in ("{", later, json.dumps({"version": 1, "at": "x"})):
-        path.write_text(damaged)
-        assert load(path) is None
 
 
-def test_the_list_is_due_again_after_an_hour() -> None:
-    listing = Listing(1000, {})
-    assert [stale(listing, now) for now in (1000, 4599, 4600)] == [False, False, True]
-    assert stale(None, 0)
+def stored(change: Callable[[dict[str, Any]], None]) -> str:
+    data: dict[str, Any] = json.loads(
+        json.dumps(encode({"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}))
+    )
+    change(data)
+    return json.dumps(data)
 
 
-def applied(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replies: list[bytes]
-) -> tuple[int, list[str]]:
-    (tmp_path / "poll.toml").write_text(CONFIG)
-    (tmp_path / "updates.toml").write_text('bots = ["dependabot"]\n')
-    queries: list[str] = []
-
-    def opened(request: urllib.request.Request, timeout: float) -> object:
-        queries.append(json.loads(request.data)["query"])  # type: ignore[arg-type]
-        return closing(io.BytesIO(replies[min(len(queries), len(replies)) - 1]))
-
-    monkeypatch.setattr(urllib.request, "urlopen", opened)
-    monkeypatch.setenv("GH_TOKEN_O", "secret")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    args = ["poll", "--apply", "--config", str(tmp_path / "poll.toml")]
-    return main([*args, "--state-dir", str(tmp_path / "state")]), queries
-
-
-def test_the_scheduled_poll_keeps_the_list_and_refreshes_it_hourly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda data: data.update(version=1),
+        lambda data: data.update(repos=[]),
+        lambda data: data["repos"]["o/n"].update(at="1000"),
+        lambda data: data["repos"]["o/n"].update(at=-1),
+        lambda data: data["repos"]["o/n"].update(cut=1),
+        lambda data: data["repos"]["o/n"].update(later=True),
+        lambda data: data["repos"]["o/n"].update(waiting={}),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=10**30),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=True),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=0),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(reason="look here: http://x"),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(incomplete="no"),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(title="x"),
+        lambda data: data["repos"]["o/n"].update(waiting=["text"]),
+    ],
+)
+def test_a_list_with_anything_unexpected_in_it_reads_as_empty(
+    tmp_path: Path, change: Callable[[dict[str, Any]], None]
 ) -> None:
-    clock = [1000.0]
-    monkeypatch.setattr(time, "time", lambda: clock[0])
-    code, queries = applied(tmp_path, monkeypatch, [answer()])
-    assert (code, len(queries)) == (0, 2)
-    path = tmp_path / "state/updates.json"
-    assert load(path) == Listing(1000, {"o/n": (Leftover("o/n", 9, "major"),)})
-    clock[0] = 4000.0
-    assert applied(tmp_path, monkeypatch, [answer()]) == (0, queries[:1])
-    assert load(path) == Listing(1000, {"o/n": (Leftover("o/n", 9, "major"),)})
-    clock[0] = 4700.0
-    code, queries = applied(tmp_path, monkeypatch, [answer()])
-    assert (code, len(queries)) == (0, 2)
-    assert load(path) == Listing(4700, {"o/n": (Leftover("o/n", 9, "major"),)})
+    path = tmp_path / "updates.json"
+    path.write_text(stored(change))
+    assert load(path) == {}
+    path.write_text(stored(lambda data: None))
+    assert load(path) == {"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}
 
 
-def test_an_update_answer_the_poll_cannot_read_does_not_fail_the_poll(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+TWO = CONFIG + '[repo."o/m"]\nlead = "lead"\n'
+
+
+class Scheduled:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root, self.now, self.queries = tmp_path, [10_000.0], []  # type: ignore[var-annotated]
+        self.replies: dict[str, bytes] = {}
+        (tmp_path / "poll.toml").write_text(TWO)
+        (tmp_path / "updates.toml").write_text('bots = ["dependabot"]\n')
+        monkeypatch.setattr(urllib.request, "urlopen", self.opened)
+        monkeypatch.setattr(time, "time", lambda: self.now[0])
+        monkeypatch.setenv("GH_TOKEN_O", "secret")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def opened(self, request: urllib.request.Request, timeout: float) -> object:
+        asked = json.loads(request.data)  # type: ignore[arg-type]
+        kind = "update" if "files(" in asked["query"] else "poll"
+        self.queries.append((kind, asked["variables"]["name"]))
+        return closing(
+            io.BytesIO(self.replies.get(f"{kind}:{asked['variables']['name']}", answer()))
+        )
+
+    def run(self) -> tuple[int, list[tuple[str, str]]]:
+        del self.queries[:]
+        args = ["poll", "--apply", "--config", str(self.root / "poll.toml")]
+        return main([*args, "--state-dir", str(self.root / "state")]), list(self.queries)
+
+    def listed(self) -> dict[str, Entry]:
+        return load(self.root / "state/updates.json")
+
+
+@pytest.fixture
+def scheduled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Scheduled:
+    return Scheduled(tmp_path, monkeypatch)
+
+
+BOTH = [("poll", "n"), ("poll", "m")]
+
+
+def test_each_scheduled_poll_reads_the_updates_of_one_repository_that_is_due(
+    scheduled: Scheduled,
+) -> None:
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert scheduled.listed() == {"o/n": Entry(10_000, (Leftover("o/n", 9, "major"),))}
+    scheduled.now[0] = 10_300
+    assert scheduled.run() == (0, [*BOTH, ("update", "m")])
+    assert list(scheduled.listed()) == ["o/n", "o/m"]
+    scheduled.now[0] = 10_600
+    assert scheduled.run() == (0, BOTH)
+    scheduled.now[0] = 13_600
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert scheduled.listed()["o/n"].at == 13_600
+
+
+def test_updates_that_cannot_be_read_or_kept_never_change_the_polls_result(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
 ) -> None:
     broken = json.dumps({"errors": [{"message": "files"}], "data": None}).encode()
-    code, queries = applied(tmp_path, monkeypatch, [answer(), broken])
-    assert (code, len(queries)) == (0, 2)
+    scheduled.replies["update:n"] = broken
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [(line["status"], line.get("repo")) for line in lines] == [
         ("baseline", "o/n"),
+        ("baseline", "o/m"),
         ("updates-unread", "o/n"),
     ]
-    listing = load(tmp_path / "state/updates.json")
-    assert listing is not None and listing.repos == {"o/n": None}
-    assert (tmp_path / "state/poll.json").exists()
+    assert scheduled.listed() == {"o/n": Entry(10_000, None)}
+    (scheduled.root / "state/updates.json").unlink()
+    (scheduled.root / "state/updates.json").mkdir()
+    scheduled.now[0] = 10_300
+    code, _ = scheduled.run()
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (code, [line["status"] for line in said]) == (0, ["updates-unread"])
+    assert (scheduled.root / "state/poll.json").exists()
 
 
-def test_the_list_is_left_alone_when_the_poll_has_no_time_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_wrong_updates_file_is_reported_and_the_poll_goes_on(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "POLL_SECONDS", 0)
-    code, queries = applied(tmp_path, monkeypatch, [answer()])
-    assert (code, queries) == (0, [])
-    assert load(tmp_path / "state/updates.json") is None
+    (scheduled.root / "updates.toml").write_text("bots = []\n")
+    assert scheduled.run() == (0, BOTH)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[-1]["status"] == "updates-unread"
+    assert "bots: expected at least one login" in lines[-1]["error"]
+
+
+def test_switching_updates_off_removes_the_list(scheduled: Scheduled) -> None:
+    assert scheduled.run()[0] == 0
+    assert scheduled.listed() != {}
+    (scheduled.root / "updates.toml").unlink()
+    assert scheduled.run() == (0, BOTH)
+    assert not (scheduled.root / "state/updates.json").exists()
+
+
+def test_a_repository_taken_out_of_the_config_leaves_the_list(scheduled: Scheduled) -> None:
+    scheduled.run()
+    scheduled.now[0] = 10_300
+    scheduled.run()
+    (scheduled.root / "poll.toml").write_text(CONFIG)
+    scheduled.now[0] = 13_700
+    assert scheduled.run() == (0, [("poll", "n"), ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
+
+
+def test_the_list_is_not_read_when_too_little_of_the_polls_time_is_left(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "POLL_SECONDS", github.TIMEOUT - 1)
+    assert scheduled.run() == (0, BOTH)
+    assert scheduled.listed() == {}
+
+
+def test_the_list_is_read_after_the_polls_lock_is_free(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held: list[bool] = []
+    real = github.fetch_with_updates
+
+    def fetching(slug: str, token: str) -> Snapshot:
+        try:
+            with lock(scheduled.root / "state/poll.lock"):
+                held.append(False)
+        except BlockingIOError:
+            held.append(True)
+        return real(slug, token)
+
+    monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
+    assert scheduled.run()[0] == 0
+    assert held == [False]

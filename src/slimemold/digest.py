@@ -2,12 +2,12 @@ import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from pathlib import Path
 
 from slimemold.layout import valid_name
-from slimemold.updates import Leftover, Listing
+from slimemold.updates import Entry, Leftover
 
 NAMES = 5
 LINE = 200
@@ -19,12 +19,15 @@ DONE_ROOM = 700
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 FILES_ROOM = 300
-UPDATES_ROOM = 500
+UPDATES_ROOM = 250
 UPDATES_OLD = 26 * 3600
+UPDATES_SHOWN = 2
+UPDATE_LINE = 80
+MORE_OPEN = "more pull requests are open than were read"
 WHY = {
     "maintainer path": "your path",
     "major": "major version",
-    "no auto-merge": "not merged automatically",
+    "no auto-merge": "not auto-merged",
     "no checks": "no checks ran",
 }
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
@@ -53,7 +56,7 @@ class Sources:
     files: Mapping[str, Sequence[str]]
     backlog: Backlog | None
     notes: Mapping[str, str | None]
-    updates: Listing | None = None
+    updates: Mapping[str, Entry] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -302,24 +305,31 @@ def files_part(lines: Sequence[str]) -> list[str]:
 
 def update_words(item: Leftover) -> str:
     why = WHY.get(item.reason, item.reason)
-    return f"#{item.number} ({why}{', not all of it was read' if item.incomplete else ''})"
+    return f"#{item.number} ({why}{', partly read' if item.incomplete else ''})"
 
 
-def updates_part(listing: Listing | None, now: datetime) -> list[str]:
-    if listing is None:
-        return []
-    lines = [
-        f"{slug.partition('/')[2] or slug}: "
-        + ("could not be read" if waiting is None else ", ".join(map(update_words, waiting)))
-        for slug, waiting in sorted(listing.repos.items())
-        if waiting is None or waiting
+def repository_line(slug: str, read: Entry, now: datetime) -> str | None:
+    name = slug.partition("/")[2] or slug
+    age = int(now.timestamp()) - read.at
+    if read.waiting is None:
+        return f"{name}: could not be read"
+    shown = [update_words(item) for item in read.waiting[:UPDATES_SHOWN]]
+    rest = len(read.waiting) - len(shown)
+    said = [
+        *shown,
+        *([f"and {rest} more"] if rest else []),
+        *([MORE_OPEN] if read.cut else []),
+        *([f"read {age // 3600} hours ago"] if age >= UPDATES_OLD else []),
     ]
+    return f"{name}: {', '.join(said)}" if shown or read.cut else None
+
+
+def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:
+    found = (repository_line(slug, read, now) for slug, read in sorted(listing.items()))
+    lines = [cut(line, UPDATE_LINE) for line in found if line is not None]
     if not lines:
         return []
-    age = int(now.timestamp()) - listing.at
-    heading = "Dependency updates waiting for you" + (
-        f" (as of {age // 3600} hours ago):" if age >= UPDATES_OLD else ":"
-    )
+    heading = "Dependency updates waiting for you:"
     return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
 
 

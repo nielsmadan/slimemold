@@ -18,7 +18,8 @@ from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
 from slimemold.nudge import State
 from slimemold.store import NAME, Entry, Page, append, connect, finished_after, read
-from slimemold.updates import Leftover, Listing
+from slimemold.updates import Entry as Waiting
+from slimemold.updates import Leftover
 from slimemold.updates import save as save_updates
 
 RECIPIENTS = 'clock_recipients = ["sample"]\n'
@@ -1075,8 +1076,11 @@ def test_the_digest_carries_the_updates_the_poll_listed(
 ) -> None:
     digesting.at(monkeypatch, 7)
     assert main(NUDGE) == 0
-    waiting = {"o/web": (Leftover("o/web", 9, "major"),), "o/quiet": ()}
-    save_updates(digesting.progress.with_name("updates.json"), Listing(int(time.time()), waiting))
+    at = int(time.time())
+    waiting = {"o/web": Waiting(at, (Leftover("o/web", 9, "major"),)), "o/quiet": Waiting(at, ())}
+    save_updates(digesting.progress.with_name("updates.json"), waiting)
+    switch = digesting.config / "updates.toml"
+    switch.write_text('bots = ["dependabot"]\n')
     digesting.at(monkeypatch, 9)
     assert main(NUDGE) == 0
     sent = digesting.messages()
@@ -1085,6 +1089,10 @@ def test_the_digest_carries_the_updates_the_poll_listed(
         "Dependency updates waiting for you:",
         "web: #9 (major version)",
     ]
+    switch.unlink()
+    digesting.at(monkeypatch, 9, day=1)
+    assert main(NUDGE) == 0
+    assert digesting.messages().count("Dependency updates waiting for you:") == 1
 
 
 def test_a_digest_that_cannot_be_sent_is_reported_and_tried_again_with_the_same_news(
