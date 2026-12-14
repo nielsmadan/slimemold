@@ -39,7 +39,7 @@ MAIN, OTHER = "/srv/tmux/main", "/srv/tmux/other"
 PLACE = Target(MAIN, "alder", "%1")
 ALDER_BOUND = Binding("claude", "s1", PLACE, 100, STARTED)
 BOUND = {"alder": ALDER_BOUND}
-OPEN = {MAIN: {"%1": Pane(90, "$4", "alder")}}
+OPEN = {MAIN: {"%1": (Pane(90, "$4", "alder"),)}}
 RUNNING = {
     1: Process(0, BEGAN, "init"),
     90: Process(1, BEGAN, "sh"),
@@ -121,7 +121,7 @@ def test_each_agent_gets_a_row_whatever_is_known_about_it() -> None:
         "birch": Binding("codex", "s2", None, 200, STARTED),
         "cedar": Binding("pi", None, Target(MAIN, "cedar", "%3"), 100, STARTED),
     }
-    seen = Seen(bound, {MAIN: {"%3": Pane(90, "$6", "cedar")}}, RUNNING)
+    seen = Seen(bound, {MAIN: {"%3": (Pane(90, "$6", "cedar"),)}}, RUNNING)
     found = rows([CEDAR, BIRCH, ALDER], seen, reported)
     assert [(item.name, item.state, item.session_id, item.attachable) for item in found] == [
         ("alder", "not running", None, False),
@@ -176,11 +176,15 @@ def test_a_report_counts_only_from_the_bound_pane_on_the_bound_server(
     ("panes", "running", "reach"),
     [
         (OPEN, RUNNING, True),
-        ({MAIN: {"%1": Pane(90, "$4", "other"), "%2": Pane(90, "$5", "alder")}}, RUNNING, False),
+        (
+            {MAIN: {"%1": (Pane(90, "$4", "other"),), "%2": (Pane(90, "$5", "alder"),)}},
+            RUNNING,
+            False,
+        ),
         ({MAIN: {}}, RUNNING, False),
         ({MAIN: None}, RUNNING, None),
-        ({OTHER: {"%1": Pane(90, "$4", "alder")}}, RUNNING, None),
-        ({MAIN: {"%1": Pane(190, "$0", "alder")}}, RUNNING, None),
+        ({OTHER: {"%1": (Pane(90, "$4", "alder"),)}}, RUNNING, None),
+        ({MAIN: {"%1": (Pane(190, "$0", "alder"),)}}, RUNNING, None),
         (OPEN, {1: RUNNING[1], 90: RUNNING[90]}, None),
         (OPEN, {**RUNNING, 100: Process(90, datetime(2027, 1, 15, 9, tzinfo=UTC), "agent")}, None),
         (OPEN, {1: RUNNING[1], 100: RUNNING[100]}, None),
@@ -190,6 +194,36 @@ def test_a_session_can_be_attached_to_when_its_bound_process_runs_in_its_bound_p
     panes: terminal.Panes, running: terminal.Table, reach: bool | None
 ) -> None:
     assert rows([ALDER], Seen(BOUND, panes, running), {})[0].attachable is reach
+
+
+def test_a_window_linked_into_another_session_is_found_under_the_bound_name() -> None:
+    printed = "%1 90 $4 alder\n%1 90 $6 watch\n%2 190 $6 watch\n"
+    panes, problems = tmux_panes(BOUND, Answers(main=printed))
+    assert problems == []
+    assert panes[MAIN] == {
+        "%1": (Pane(90, "$4", "alder"), Pane(90, "$6", "watch")),
+        "%2": (Pane(190, "$6", "watch"),),
+    }
+    (found,) = rows([ALDER], Seen(BOUND, panes, RUNNING), {})
+    assert found.attachable is True
+    assert terminal.tmux_session(ALDER_BOUND, panes, RUNNING) == ("$4", True)
+    elsewhere = {MAIN: {"%1": (Pane(90, "$6", "watch"), Pane(90, "$7", "other"))}}
+    assert terminal.tmux_session(ALDER_BOUND, elsewhere, RUNNING) == (None, False)
+    twice = {MAIN: {"%1": (Pane(90, "$4", "alder"), Pane(90, "$8", "alder"))}}
+    assert terminal.tmux_session(ALDER_BOUND, twice, RUNNING) == (None, None)
+
+
+def test_a_window_linked_twice_into_one_session_leaves_every_route_usable() -> None:
+    bound = {**BOUND, "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2"), 200, STARTED)}
+    printed = "%1 90 $4 alder\n%1 90 $6 watch\n%1 90 $6 watch\n%2 190 $5 birch\n%1 90 $4 alder\n"
+    panes, problems = tmux_panes(bound, Answers(main=printed))
+    assert problems == []
+    assert panes[MAIN] == {
+        "%1": (Pane(90, "$4", "alder"), Pane(90, "$6", "watch")),
+        "%2": (Pane(190, "$5", "birch"),),
+    }
+    found = rows([ALDER, BIRCH], Seen(bound, panes, RUNNING), {})
+    assert [item.attachable for item in found] == [True, True]
 
 
 def test_a_binding_without_a_whole_route_or_process_cannot_be_verified() -> None:
@@ -282,7 +316,7 @@ def test_each_bound_socket_is_asked_once_and_only_a_stopped_server_has_no_panes(
         "cedar": Binding("pi", "s3", Target(OTHER, "cedar", "%1"), 100, STARTED),
     }
     run = Answers(main="%1 90 $4 alder\n%2 190 $5 birch one\n")
-    listed = {"%1": Pane(90, "$4", "alder"), "%2": Pane(190, "$5", "birch one")}
+    listed = {"%1": (Pane(90, "$4", "alder"),), "%2": (Pane(190, "$5", "birch one"),)}
     for stopped in (
         f"no server running on {OTHER}",
         f"error connecting to {OTHER} (No such file or directory)",
@@ -298,7 +332,10 @@ def test_each_bound_socket_is_asked_once_and_only_a_stopped_server_has_no_panes(
         )
 
 
-@pytest.mark.parametrize("printed", ["%1 alder\n", "%1 0 $4 alder\n", "%1 90 $4 a\n%1 91 $5 b\n"])
+@pytest.mark.parametrize(
+    "printed",
+    ["%1 alder\n", "%1 0 $4 alder\n", "%1 90 $4 a\n%1 91 $5 b\n", "%1 90 $4 a\n%1 90 $4 b\n"],
+)
 def test_a_pane_list_in_an_unexpected_form_is_not_trusted(printed: str) -> None:
     assert tmux_panes(BOUND, Answers(main=printed)) == (
         {MAIN: None},
@@ -600,27 +637,27 @@ def test_the_menu_refuses_anything_but_a_number_on_the_list(
 
 
 @pytest.mark.parametrize(
-    "later",
+    "case",
     [
-        "%3 190 $3 alder\n%2 190 $5 2\n",
-        "%1 90 $7 alder\n%2 190 $5 2\n",
-        "%1 190 $0 alder\n%2 190 $5 2\n",
-        "%2 190 $5 2\n",
+        ("%3 190 $3 alder\n%2 190 $5 2\n", "changed while you chose"),
+        ("%1 90 $7 alder\n%2 190 $5 2\n", "changed while you chose"),
+        ("%2 190 $5 2\n", "changed while you chose"),
+        ("%1 190 $0 alder\n%2 190 $5 2\n", "could not be checked again"),
+        ("%1 alder\n", "could not be checked again"),
     ],
 )
-def test_a_session_replaced_while_the_menu_waited_is_not_attached_to(
+def test_a_session_that_no_longer_verifies_after_the_menu_is_not_attached_to(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     attached: list[list[str]],
-    later: str,
+    case: tuple[str, str],
 ) -> None:
+    later, said = case
     config, run = menu(tmp_path, monkeypatch, "2")
     run.panes[MAIN].append(later)
     assert main(["attach", "--config", str(config)]) == 1
-    assert capsys.readouterr().err == (
-        "slimemold attach: alder changed while you chose; run it again\n"
-    )
+    assert capsys.readouterr().err == f"slimemold attach: alder {said}; run it again\n"
     assert attached == []
 
 
@@ -637,6 +674,26 @@ def test_a_binding_replaced_while_the_menu_waited_is_not_attached_to(
 
     monkeypatch.setattr("builtins.input", typed)
     assert main(["attach", "--config", str(config)]) == 1
+    assert attached == []
+
+
+def test_bindings_that_cannot_be_read_again_after_the_menu_stop_the_attach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, _ = menu(tmp_path, monkeypatch, "2")
+
+    def typed(prompt: str) -> str:
+        (tmp_path / "state/bellhop/bellhop.sqlite").unlink()
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder could not be checked again; run it again\n"
+    )
     assert attached == []
 
 
