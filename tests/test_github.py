@@ -103,6 +103,14 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
     assert "files(" not in str(sent[0][0]["query"])
 
 
+def test_fetch_reads_no_update_fields_even_when_an_answer_carries_them() -> None:
+    def send(body: bytes, token: str) -> bytes:
+        return changed(lambda reply: node(reply).update(UPDATE))
+
+    (found,) = github.fetch("owner/name", "secret", send).pulls
+    assert (found.title, found.auto_merge, found.paths) == ("", False, ())
+
+
 UPDATE = {
     "title": "bump widget from 1.2.3 to 2.0.0",
     "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"},
@@ -130,7 +138,7 @@ def test_fetch_with_updates_asks_for_and_reads_what_an_update_is_judged_by() -> 
     assert query.replace(github.UPDATE_FIELDS, "") == github.QUERY
 
 
-@pytest.mark.parametrize("missing", ["autoMergeRequest", "files"])
+@pytest.mark.parametrize("missing", ["title", "autoMergeRequest", "files"])
 def test_an_update_answer_without_its_fields_is_refused(missing: str) -> None:
     present = {key: value for key, value in UPDATE.items() if key != missing}
 
@@ -257,6 +265,7 @@ def more(connection: str) -> Callable[[Any], None]:
 def test_a_pull_request_with_more_reviews_than_were_read_is_marked(connection: str) -> None:
     snapshot = github.fetch("o/n", "t", lambda *_: changed(more(connection)))
     assert not snapshot.pulls[0].complete
+    assert snapshot.pulls[0].requested_cut is (connection == "reviewRequests")
     assert not snapshot.truncated
 
 

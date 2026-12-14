@@ -55,14 +55,15 @@ def unsure(pull: Pull, settings: Settings = SETTINGS) -> list[tuple[str, bool]]:
 def test_evidence_that_was_not_all_read_is_marked_and_claims_nothing() -> None:
     assert unsure(GREEN) == [("no auto-merge", False)]
     assert unsure(replace(GREEN, paths_cut=True)) == [("no auto-merge", True)]
-    assert unsure(replace(GREEN, complete=False)) == [("no auto-merge", True)]
+    assert unsure(replace(GREEN, requested_cut=True)) == [("no auto-merge", True)]
+    assert unsure(replace(GREEN, complete=False)) == [("no auto-merge", False)]
     major_cut = replace(GREEN, title="bump widget from 1 to 2", paths_cut=True)
     assert unsure(major_cut) == [("major", True)]
     nothing_protected = Settings(("dependabot",), ())
     assert unsure(replace(GREEN, paths_cut=True), nothing_protected) == [("no auto-merge", False)]
     seen = replace(GREEN, paths_cut=True, paths=(".github/workflows/ci.yml",))
     assert unsure(seen) == [("maintainer path", False)]
-    asked = replace(GREEN, complete=False, requested=frozenset({"maintainer"}))
+    asked = replace(GREEN, requested_cut=True, requested=frozenset({"maintainer"}))
     assert unsure(asked) == [("maintainer path", False)]
 
 

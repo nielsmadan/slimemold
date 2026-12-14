@@ -134,7 +134,7 @@ def whole(connection: Mapping[str, object]) -> bool:
     return not more
 
 
-def pull(node: Mapping[str, object]) -> Pull:
+def pull(node: Mapping[str, object], updates: bool = False) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
     if head["oid"] != node["headRefOid"]:
@@ -156,7 +156,8 @@ def pull(node: Mapping[str, object]) -> Pull:
             for r in reviews["nodes"]  # type: ignore[index]
         ),
         complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
-        **(update_fields(node) if "title" in node else {}),  # type: ignore[arg-type]
+        requested_cut=not whole(requests),  # type: ignore[arg-type]
+        **(update_fields(node) if updates else {}),  # type: ignore[arg-type]
     )
 
 
@@ -190,7 +191,9 @@ def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None
 
 
-def first_page(found: Mapping[str, object]) -> tuple[Snapshot, str, str | None]:
+def first_page(
+    found: Mapping[str, object], updates: bool = False
+) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
     merges, oldest, cursor = merged(found["merged"])  # type: ignore[arg-type]
@@ -198,7 +201,7 @@ def first_page(found: Mapping[str, object]) -> tuple[Snapshot, str, str | None]:
         main=str(head["oid"]),
         main_checks=rollup(head),
         main_pull=int(produced[0]["number"]) if produced else None,
-        pulls=tuple(pull(node) for node in found["open"]["nodes"]),  # type: ignore[index]
+        pulls=tuple(pull(node, updates) for node in found["open"]["nodes"]),  # type: ignore[index]
         merges=merges,
         truncated=not whole(found["open"]),  # type: ignore[arg-type]
     )
@@ -249,4 +252,5 @@ def fetch(
 
 
 def fetch_with_updates(slug: str, token: str, send: Post = post) -> Snapshot:
-    return repository(asking(slug, token, send)(UPDATES_QUERY, {}), first_page)[0]
+    reply = asking(slug, token, send)(UPDATES_QUERY, {})
+    return repository(reply, lambda found: first_page(found, updates=True))[0]

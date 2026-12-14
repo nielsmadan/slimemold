@@ -69,7 +69,7 @@ def reason(settings: Settings, maintainer: str, pull: Pull) -> tuple[str, bool] 
         path.startswith(settings.protected) for path in pull.paths
     ):
         return MAINTAINER_PATH, False
-    unseen = (pull.paths_cut and bool(settings.protected)) or not pull.complete
+    unseen = (pull.paths_cut and bool(settings.protected)) or pull.requested_cut
     return (MAJOR if major(pull.title) else NO_AUTO_MERGE), unseen
 
 

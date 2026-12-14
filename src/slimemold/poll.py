@@ -144,6 +144,7 @@ class Pull:
     auto_merge: bool = False
     paths: tuple[str, ...] = ()
     paths_cut: bool = False
+    requested_cut: bool = False
 
 
 @dataclass(frozen=True)
