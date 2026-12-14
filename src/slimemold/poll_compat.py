@@ -45,6 +45,9 @@ def current_notice(data: Mapping[str, object]) -> dict[str, object]:
     return {key: current_kind(value) if key == "kind" else value for key, value in data.items()}
 
 
-def earlier_triggers(trigger: str) -> tuple[str, ...]:
-    found = re.fullmatch(rf"(poll:.+):{MAINTAINER}:([^:]+)", trigger)
-    return (f"{found[1]}:{EARLIER}:{found[2]}",) if found else ()
+def other_spellings(trigger: str) -> tuple[str, ...]:
+    found = re.fullmatch(rf"(poll:.+):({MAINTAINER}|{EARLIER}):([^:]+)", trigger)
+    if found is None:
+        return ()
+    other = EARLIER if found[2] == MAINTAINER else MAINTAINER
+    return (f"{found[1]}:{other}:{found[3]}",)

@@ -207,7 +207,7 @@ def test_an_invalid_room_sender_preserves_its_notice_without_blocking_a_dm(
     assert world.memory().pending == ()
 
 
-def test_a_trace_follows_a_finding_through_sends_recorded_under_its_earlier_id(
+def test_a_trace_follows_a_finding_through_sends_recorded_under_either_id(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert world.run() == 0
@@ -226,13 +226,14 @@ def test_a_trace_follows_a_finding_through_sends_recorded_under_its_earlier_id(
         )
         assert (again.rowcount, earlier.rowcount) == (1, 1)
     capsys.readouterr()
-    assert main(["trace", "poll:o/n#7:maintainer:1", "--state-dir", str(world.state)]) == 0
-    trace = json.loads(capsys.readouterr().out)
-    assert trace["trigger"]["id"] == "poll:o/n#7:maintainer:1"
-    assert [action["trigger_id"] for action in trace["actions"]] == [
-        "poll:o/n#7:niels:1",
-        "poll:o/n#7:maintainer:1",
-    ]
+    for asked in ("poll:o/n#7:maintainer:1", "poll:o/n#7:niels:1"):
+        assert main(["trace", asked, "--state-dir", str(world.state)]) == 0
+        trace = json.loads(capsys.readouterr().out)
+        assert trace["trigger"]["id"] == asked
+        assert [action["trigger_id"] for action in trace["actions"]] == [
+            "poll:o/n#7:niels:1",
+            "poll:o/n#7:maintainer:1",
+        ]
 
 
 def test_a_message_that_cannot_be_sent_is_tried_again_then_fails_the_run(
