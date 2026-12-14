@@ -158,14 +158,13 @@ def queued(pending: tuple[Notice, ...], found: list[Notice]) -> tuple[Notice, ..
 
 
 def assigned(pending: tuple[Notice, ...], repo: Repo, snapshot: Snapshot) -> tuple[str, ...]:
-    return tuple(
-        notice.to
+    waiting = [
+        notice
         for notice in pending
-        if notice.kind == "red-main"
-        and notice.repo == repo.slug
-        and notice.mark == snapshot.main
-        and notice.to is not None
-    )
+        if notice.kind == "red-main" and notice.repo == repo.slug and notice.mark == snapshot.main
+    ]
+    written_first = sorted(waiting, key=lambda notice: notice.message is None)
+    return tuple(notice.to for notice in written_first if notice.to is not None)
 
 
 def in_turn(settings: Settings, resume: str | None) -> list[Repo]:

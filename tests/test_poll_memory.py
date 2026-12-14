@@ -636,6 +636,9 @@ def test_only_a_notice_for_this_red_commit_in_this_repo_holds_its_owner(
         Notice(None, "red-main", "o/stewards", None, "m1"),
     )
     assert assigned(pending, stewards, snap()) == ("enki",)
+    written = Notice("brigid", "red-main", "o/stewards", None, "m1", message="cb_1")
+    later = Notice("lu-ban", "red-main", "o/stewards", None, "m1", message="cb_2")
+    assert assigned((*pending, written, later), stewards, snap()) == ("brigid", "lu-ban", "enki")
 
 
 def test_a_red_main_follows_a_changed_lead(settings: Settings) -> None:

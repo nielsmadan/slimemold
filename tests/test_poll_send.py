@@ -551,6 +551,30 @@ def test_a_red_main_stored_for_one_owner_is_not_given_to_another_when_the_owners
     assert [to for to, _ in world.dms] == ["enki", "lu-ban"]
 
 
+def test_a_queue_that_told_every_owner_settles_on_the_one_already_written_to(
+    world: World,
+) -> None:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid"'))
+    assert world.run() == 0
+    world.main_checks = "FAILURE"
+    before = world.memory()
+    queue = (
+        Notice("enki", "red-main", "o/n", None, "m"),
+        Notice("brigid", "red-main", "o/n", None, "m", message="cb_0123456789ab"),
+    )
+    red = replace(before.repos["o/n"], red_main="m")
+    poll_memory.save(
+        world.state / poll_memory.NAME, replace(before, repos={"o/n": red}, pending=queue)
+    )
+    world.receipts = [
+        {"recipient": "brigid", "ping": "idle", "ping_state": "confirmed", "read_at": None}
+    ]
+    assert [world.run(), world.run()] == [0, 0]
+    assert world.dms == []
+    assert world.memory().pending == ()
+    assert world.memory().repos["o/n"].red_main_told == ("brigid",)
+
+
 def test_a_receipt_that_can_never_be_read_fails_the_run_with_its_cause(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
