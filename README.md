@@ -365,6 +365,8 @@ For lifecycle fixtures, `slimemold.dispatch.begin_attempt(directory, receipt)` c
 
 A launcher fixture passes its own observed owner and child PID/start pairs to `slimemold.attempt_members.pin_launch(directory, attempt_id, launch_key, started)`. A Pi member has one owner and a null child. Codex requires both server and terminal, each with a host and child. The operation matches the observations to a stable set of launch records and checks the live process table before storing the member nonces and generations together. Repeating the operation with matching evidence returns the original pins. To recover the historical pins after exit or loss of the start reply, use `recover_launch(directory, attempt_id)`. Both operations use the dispatch writer transaction. Readiness, route verification and shutdown still require independent evidence.
 
+To start disposable harnesses from a waiting receipt, call `slimemold.attempt_start.start_waiting(directory, receipt, launcher)`. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries. The dispatch CLI continues to record requests only.
+
 ## At the terminal
 
 Commands for the person looking after the fleet.

@@ -1,0 +1,220 @@
+import os
+import subprocess
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+from slimemold.attempt_members import PinnedLaunch, StartedMember, pin_launch, recover_launch
+from slimemold.codex_transport import control_path
+from slimemold.dispatch import Request, begin_attempt, transaction
+from slimemold.launch_records import Kind
+from slimemold.layout import valid_name
+from slimemold.leftover_sessions import Generation, LaunchKey, member, member_files
+from slimemold.self_exit import ancestors, processes
+
+STARTS = """
+CREATE TABLE attempt_starts (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+    agent TEXT NOT NULL, harness TEXT NOT NULL, token TEXT NOT NULL,
+    UNIQUE (agent, harness, token)
+) STRICT
+"""
+ROOTS = """
+CREATE TABLE attempt_roots (
+    attempt_id TEXT NOT NULL REFERENCES attempt_starts(attempt_id),
+    role TEXT NOT NULL, pid INTEGER NOT NULL, started_at INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, role), CHECK (pid > 0 AND started_at > 0)
+) STRICT
+"""
+
+
+@dataclass(frozen=True)
+class Profile:
+    harness: str
+    model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class LaunchPlan:
+    server: tuple[str, ...]
+    terminal: tuple[str, ...]
+    socket: Path | None
+
+
+@dataclass(frozen=True)
+class FleetLauncher:
+    profiles: Mapping[str, Profile]
+    role: Path
+    runtime: Path
+    spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
+
+
+@dataclass(frozen=True)
+class StartResult:
+    attempt_id: str
+    launch: PinnedLaunch | None
+
+
+def plan(
+    request: Request, attempt_id: str, profile: Profile, role: Path, runtime: Path
+) -> LaunchPlan:
+    if (
+        not role.is_absolute()
+        or not valid_name(role.stem)
+        or not role.is_file()
+        or role.is_symlink()
+    ):
+        raise ValueError("expected an absolute task role file named for the worker")
+    if profile.harness not in ("codex", "pi") or not all(
+        value.strip() and value.isprintable() and not value.startswith("-")
+        for value in (profile.model, profile.effort)
+    ):
+        raise ValueError("invalid dispatch launcher profile")
+    args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
+    message = f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
+    if profile.harness == "pi":
+        provider, _, model = profile.model.partition("/")
+        if not provider.strip() or not model.strip():
+            raise ValueError("expected a Pi provider/model")
+        return LaunchPlan((), (*args, "--session-id", str(UUID(attempt_id)), message), None)
+    if (
+        not runtime.is_absolute()
+        or not runtime.is_dir()
+        or ".." in runtime.parts
+        or str(runtime).startswith("//")
+        or not str(runtime).isprintable()
+    ):
+        raise ValueError("expected an existing absolute Codex runtime directory")
+    socket = runtime / f"codex-{role.stem}-{attempt_id[:8]}.sock"
+    channel = control_path(socket)
+    if os.path.lexists(socket) or os.path.lexists(channel):
+        raise ValueError("dispatch endpoint already exists")
+    uri = f"unix://{socket}"
+    return LaunchPlan(
+        (*args, "app-server", "--listen", uri),
+        # The fleet launcher scans every argument for a socket-name suffix.
+        (*args, "--remote", uri, message + "\n\n"),
+        socket,
+    )
+
+
+def generation(child: subprocess.Popen[bytes]) -> Generation | None:
+    observed = processes().get(child.pid)
+    if observed is None or child.poll() is not None:
+        return None
+    return Generation(child.pid, int(observed.start.timestamp()))
+
+
+def launch_roots(launcher: FleetLauncher, launch: LaunchPlan) -> dict[Kind, Generation]:
+    roots = {}
+    if launch.socket is not None:
+        server = launcher.spawn(launch.server)
+        host = generation(server)
+        if host is None:
+            return {}
+        roots[Kind.CODEX_SERVER] = host
+        deadline = time.monotonic() + 15
+        while not launch.socket.is_socket():
+            if server.poll() is not None or time.monotonic() >= deadline:
+                return roots
+            time.sleep(0.05)
+        if server.poll() is not None:
+            return roots
+    terminal = generation(launcher.spawn(launch.terminal))
+    if terminal is not None:
+        roots[Kind.CODEX_TERMINAL if launch.socket is not None else Kind.PI] = terminal
+    return roots
+
+
+def reconcile(
+    directory: Path, attempt_id: str, agent: str, harness: str, roots: Mapping[Kind, Generation]
+) -> PinnedLaunch | None:
+    roles = {Kind.PI} if harness == "pi" else {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
+    if roots.keys() != roles:
+        return None
+    table = processes()
+    if not all(root.live(table) for root in roots.values()):
+        return None
+    records = directory / "launches"
+    started = {}
+    keys: set[LaunchKey] = set()
+    try:
+        prefix = f"{agent}.{attempt_id[:8]}." if harness == "codex" else f"{agent}."
+        for path in member_files(records):
+            if not path.name.startswith(prefix):
+                continue
+            record = member(path)
+            if record.kind not in roles or record.ended_at is not None:
+                continue
+            if harness == "pi" and record.session != str(UUID(attempt_id)):
+                continue
+            if not record.owner.live(table) or roots[record.kind].pid not in ancestors(
+                record.owner.pid, table
+            ):
+                continue
+            if record.kind in started:
+                return None
+            child = None if record.kind == Kind.PI else record.harness_process
+            started[record.kind] = StartedMember(record.owner, child)
+            keys.add(record.key)
+        if started.keys() != roles or len(keys) != 1:
+            return None
+        return pin_launch(directory, attempt_id, keys.pop(), started)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> StartResult:
+    attempt_id = begin_attempt(directory, receipt).id
+    if existing := recover_launch(directory, attempt_id):
+        return StartResult(attempt_id, existing)
+    launch_plan = None
+    with transaction(directory, initialize=False) as db:
+        table_count = db.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
+            "name IN ('attempt_starts','attempt_roots')"
+        ).fetchone()[0]
+        if table_count == 1:
+            raise ValueError("incomplete dispatch start schema")
+        if table_count == 0:
+            db.execute(STARTS)
+            db.execute(ROOTS)
+        row = db.execute(
+            "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            data = db.execute(
+                "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
+            ).fetchone()
+            request = Request(*data)
+            if request.profile not in launcher.profiles:
+                raise ValueError("unknown dispatch launcher profile")
+            profile = launcher.profiles[request.profile]
+            launch_plan = plan(request, attempt_id, profile, launcher.role, launcher.runtime)
+            agent, harness = launcher.role.stem, profile.harness
+            token = attempt_id if harness == "pi" else attempt_id[:8]
+            db.execute(
+                "INSERT INTO attempt_starts VALUES (?,?,?,?)",
+                (attempt_id, agent, harness, token),
+            )
+        else:
+            agent, harness = row
+            roots = {
+                Kind(kind): Generation(pid, at)
+                for kind, pid, at in db.execute(
+                    "SELECT role, pid, started_at FROM attempt_roots WHERE attempt_id=?",
+                    (attempt_id,),
+                )
+            }
+    if launch_plan is not None:
+        roots = launch_roots(launcher, launch_plan)
+        with transaction(directory, initialize=False) as db:
+            db.executemany(
+                "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+                [(attempt_id, kind, root.pid, root.started_at) for kind, root in roots.items()],
+            )
+    return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))
