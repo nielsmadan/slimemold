@@ -282,7 +282,7 @@ Only pull requests opened by `dev` count. One line of JSON is printed per findin
 | `maintainer` | `maintainer` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
-| `red-main` | the default branch's head commit has failed checks | commit and recipient | the lead, else the agent of the pull request that produced it, else every owner |
+| `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else one of the owners: which one follows from the commit and the owners' names, so it stays the same from run to run, does not depend on the order they are listed in, and varies from commit to commit. Once an owner has been told, or has a notice waiting to be delivered, no other owner is, unless that owner is taken out of the config |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
 
