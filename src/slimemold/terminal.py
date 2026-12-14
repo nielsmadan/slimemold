@@ -23,6 +23,7 @@ PROTOCOL = 1
 STATE_TIMEOUT = 10
 MENU_DIGITS = 4
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
+CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
 PANE_FORMAT = "#{pane_id} #{pane_pid} #{session_id} #{session_name}"
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Record = Mapping[str, object]
@@ -53,7 +54,7 @@ class Pane:
     session: str
 
 
-Listed = Mapping[str, Pane] | None
+Listed = Mapping[str, tuple[Pane, ...]] | None
 Panes = Mapping[str, Listed]
 
 
@@ -123,10 +124,12 @@ def tmux_session(binding: Binding, panes: Panes, table: Table) -> tuple[str | No
     listed = panes.get(binding.target.socket)
     if listed is None:
         return None, None
-    pane = listed.get(binding.target.pane)
-    if pane is None or pane.session != binding.target.session:
+    named = [p for p in listed.get(binding.target.pane, ()) if p.session == binding.target.session]
+    if not named:
         return None, False
-    return (pane.session_id, True) if same_generation(binding, pane, table) else (None, None)
+    if len(named) > 1 or not same_generation(binding, named[0], table):
+        return None, None
+    return named[0].session_id, True
 
 
 def applies(record: Record, place: Target | None) -> bool:
@@ -247,9 +250,18 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
         re.fullmatch(r"(%[0-9]+) ([1-9][0-9]*) (\$[0-9]+) (.+)", line)
         for line in result.stdout.splitlines()
     ]
-    if not all(found) or len({line[1] for line in found if line}) != len(found):
+    lines = [(line[1], Pane(int(line[2]), line[3], line[4])) for line in found if line]
+    panes: dict[str, tuple[Pane, ...]] = {}
+    for pane_id, pane in lines:
+        panes[pane_id] = (*panes.get(pane_id, ()), pane)
+    plain = all(
+        len({pane.root for pane in linked}) == 1
+        and len({pane.session_id for pane in linked}) == len(linked)
+        for linked in panes.values()
+    )
+    if len(lines) != len(found) or not plain:
         return None, f"tmux on {socket} listed its panes in an unexpected form"
-    return {line[1]: Pane(int(line[2]), line[3], line[4]) for line in found if line}, None
+    return panes, None
 
 
 def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed], list[str]]:
@@ -442,14 +454,18 @@ def choice(listed: Sequence[Row], name: str | None) -> Row | None:
     return picked(open_now, time.time())
 
 
-def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | None:
+def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | str:
     was = before.bound.get(name) if before.bound else None
-    binding = now.bound.get(name) if now.bound else None
+    if now.bound is None:
+        return UNCHECKED
+    binding = now.bound.get(name)
     if binding is None or binding != was or binding.target is None:
-        return None
+        return CHANGED
     shown_session, _ = tmux_session(binding, before.panes, before.table)
-    session, _ = tmux_session(binding, now.panes, now.table)
-    return (binding.target.socket, session) if session and session == shown_session else None
+    session, reach = tmux_session(binding, now.panes, now.table)
+    if reach is None:
+        return UNCHECKED
+    return (binding.target.socket, session) if session and session == shown_session else CHANGED
 
 
 def run_attach(args: argparse.Namespace) -> int:
@@ -467,11 +483,8 @@ def run_attach(args: argparse.Namespace) -> int:
             print(f"problem: {shown(problem)}", file=sys.stderr)
         return 1
     found = place(chosen.name, seen, seen if name is not None else looked(os.environ, command)[0])
-    if found is None:
-        print(
-            f"slimemold attach: {chosen.name} changed while you chose; run it again",
-            file=sys.stderr,
-        )
+    if isinstance(found, str):
+        print(f"slimemold attach: {chosen.name} {found}; run it again", file=sys.stderr)
         return 1
     socket, session = found
     try:
