@@ -15,7 +15,7 @@ TO_AGENT = {
     "red-main": "{repo}: the default branch has failed checks: https://github.com/{repo}/actions",
 }
 TO_ROOM = {
-    "niels": "{ref} waits for your review: {url}",
+    "maintainer": "{ref} waits for your review: {url}",
     "unreachable": "The GitHub poll has not reached GitHub for an hour.",
 }
 HEAD = "From the clock, about pull requests:"

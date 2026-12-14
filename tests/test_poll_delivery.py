@@ -47,7 +47,10 @@ def test_each_kind_has_its_own_words() -> None:
 
 
 def test_what_goes_to_the_room_is_sent_alone_under_its_key() -> None:
-    pending = [notice(None, "niels", 7, "n-pr-7-review"), notice(None, "niels", 8, "n-pr-8-review")]
+    pending = [
+        notice(None, "maintainer", 7, "n-pr-7-review"),
+        notice(None, "maintainer", 8, "n-pr-8-review"),
+    ]
     assert [(sent.to, sent.key, sent.text) for sent in letters(pending)] == [
         (None, "n-pr-7-review", "o/n#7 waits for your review: https://github.com/o/n/pull/7"),
         (None, "n-pr-8-review", "o/n#8 waits for your review: https://github.com/o/n/pull/8"),
@@ -113,6 +116,6 @@ def test_a_message_still_on_its_way_keeps_its_id_and_costs_no_try() -> None:
 
 
 def test_a_notice_without_words_or_key_is_not_sent() -> None:
-    odd = [notice("enki", "later"), notice(None, "review"), notice(None, "niels")]
+    odd = [notice("enki", "later"), notice(None, "review"), notice(None, "maintainer")]
     assert letters(odd) == []
     assert unknown([*odd, notice("enki", "red")]) == tuple(odd)

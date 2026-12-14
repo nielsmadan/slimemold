@@ -22,7 +22,7 @@ from slimemold.poll import (
 CONFIG = """
 dev = "dev"
 review = "rev"
-niels = "niels"
+maintainer = "maintainer"
 alerts_room = "alerts"
 
 [reviewers]

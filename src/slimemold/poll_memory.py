@@ -19,6 +19,7 @@ from slimemold.poll import (
     told_of,
     with_claims,
 )
+from slimemold.poll_compat import current_notice, current_seen, stored_kind, stored_seen
 from slimemold.sync import replace_file
 
 NAME = "poll.json"
@@ -33,11 +34,11 @@ SEEN = {
     "red_head": MAYBE_TEXT,
     "conflicted": FLAG,
     "answered": (list,),
-    "niels_head": MAYBE_TEXT,
-    "niels_rounds": COUNT,
-    "niels": FLAG,
-    "niels_asked": FLAG,
-    "niels_renewed": FLAG,
+    "maintainer_head": MAYBE_TEXT,
+    "maintainer_rounds": COUNT,
+    "maintainer_involved": FLAG,
+    "maintainer_asked": FLAG,
+    "maintainer_renewed": FLAG,
     "unclaimed": COUNT,
 }
 NOTICE = {
@@ -339,13 +340,15 @@ def encode(memory: Memory) -> Line:
             slug: {
                 "red_main": repo.red_main,
                 "merged_at": repo.merged_at,
-                "pulls": {str(n): asdict(repo.pulls[n]) for n in sorted(repo.pulls)},
+                "pulls": {str(n): stored_seen(asdict(repo.pulls[n])) for n in sorted(repo.pulls)},
                 "red_main_told": list(repo.red_main_told),
             }
             for slug, repo in memory.repos.items()
         },
         "turns": dict(memory.turns),
-        "pending": [asdict(notice) for notice in memory.pending],
+        "pending": [
+            {**asdict(notice), "kind": stored_kind(notice.kind)} for notice in memory.pending
+        ],
         "resume": memory.resume,
         "unreachable_since": memory.unreachable_since,
         "outage_told": memory.outage_told,
@@ -370,8 +373,12 @@ def texts(values: object) -> tuple[str, ...]:
 
 
 def seen(data: object) -> Seen:
-    fields = shaped(data, SEEN)
+    fields = shaped(current_seen(data) if isinstance(data, dict) else data, SEEN)
     return Seen(**{**fields, "answered": texts(fields.get("answered", []))})  # type: ignore[arg-type]
+
+
+def pending_notice(data: object) -> Notice:
+    return Notice(**current_notice(shaped(data, NOTICE)))  # type: ignore[arg-type]
 
 
 def repo_memory(data: object) -> RepoMemory:
@@ -400,7 +407,7 @@ def decode(data: object) -> Memory:
     return Memory(
         {slug: repo_memory(value) for slug, value in repos.items()},
         turns,  # type: ignore[arg-type]
-        tuple(Notice(**shaped(value, NOTICE)) for value in pending),  # type: ignore[arg-type]
+        tuple(pending_notice(value) for value in pending),
         fields.get("resume"),  # type: ignore[arg-type]
         fields.get("unreachable_since"),  # type: ignore[arg-type]
         fields.get("outage_told", False),  # type: ignore[arg-type]

@@ -25,7 +25,7 @@ NODE = {
     "author": {"login": "dev"},
     "reviewRequests": {
         "pageInfo": WHOLE,
-        "nodes": [{"requestedReviewer": {"login": "niels"}}, {"requestedReviewer": {}}],
+        "nodes": [{"requestedReviewer": {"login": "maintainer"}}, {"requestedReviewer": {}}],
     },
     "latestReviews": {
         "pageInfo": WHOLE,
@@ -95,7 +95,7 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
             "h1",
             "FAILURE",
             "CONFLICTING",
-            frozenset({"niels"}),
+            frozenset({"maintainer"}),
             (Review("rev", "APPROVED", "h0"), Review("", "COMMENTED", None)),
             complete=True,
         ),
@@ -369,7 +369,7 @@ def test_poll_reports_one_repo_as_unreachable_and_reads_the_next(
 ) -> None:
     config = tmp_path / "poll.toml"
     config.write_text(
-        'dev = "dev"\nreview = "rev"\nniels = "niels"\nalerts_room = "alerts"\n'
+        'dev = "dev"\nreview = "rev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
         '[reviewers]\nlead = ["enki"]\n[repo."o/cut"]\nlead = "lead"\n[repo."o/n"]\nlead = "lead"\n'
     )
 
@@ -400,8 +400,8 @@ def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
 ) -> None:
     config = tmp_path / "poll.toml"
     config.write_text(
-        'dev = "dev"\nreview = "rev"\nniels = "niels"\nalerts_room = "alerts"\n'
-        '[repo."o/n"]\nlead = "lead"\nreview = "niels"\n[repo."p/m"]\nlead = "lead"\nreview = "niels"\n'
+        'dev = "dev"\nreview = "rev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+        '[repo."o/n"]\nlead = "lead"\nreview = "maintainer"\n[repo."p/m"]\nlead = "lead"\nreview = "maintainer"\n'
     )
     reply: Any = copy.deepcopy(REPLY)
     node = reply["data"]["repository"]["open"]["nodes"][0]
@@ -415,7 +415,7 @@ def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
     assert main(["poll", "--config", str(config)]) == 1
     first = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [(line["status"], line.get("kind")) for line in first] == [
-        ("preview", "niels"),
+        ("preview", "maintainer"),
         ("error", None),
     ]
     assert first[1]["error"] == "GH_TOKEN_P does not hold a GitHub token"
