@@ -585,21 +585,23 @@ def test_an_open_conflict_reaches_the_new_lead(settings: Settings) -> None:
     assert [n.to for n in second.ready if n.kind == "conflict"] == ["lead-b"]
 
 
-def test_a_red_main_told_to_one_owner_is_not_told_again_when_another_leaves(
+def test_a_red_main_one_owner_has_is_told_to_another_only_when_that_owner_leaves(
     settings: Settings,
 ) -> None:
     red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
     told = rounds(settings, {}, red_main)
-    assert [n.to for n in told.memory.pending] == ["enki", "brigid"]
-    heard = mark_told(told.memory, told.memory.pending[0])
-    delivered = replace(heard, pending=told.memory.pending[1:])
-    fewer = replace(
-        settings,
-        repos=tuple(replace(r, owners=("enki",)) if r.owners else r for r in settings.repos),
-    )
-    after_leaving = step(fewer, delivered, red_main)
-    assert after_leaving.memory.pending == ()
-    assert step(fewer, after_leaving.memory, red_main).memory.pending == ()
+    assert [n.to for n in told.memory.pending] == ["brigid"]
+    delivered = replace(mark_told(told.memory, told.memory.pending[0]), pending=())
+
+    def owned_by(*owners: str) -> Settings:
+        repos = tuple(replace(r, owners=owners) if r.owners else r for r in settings.repos)
+        return replace(settings, repos=repos)
+
+    for others in (("enki", "brigid", "lu-ban"), ("brigid",)):
+        kept = step(owned_by(*others), delivered, red_main)
+        assert kept.memory.pending == ()
+    left = step(owned_by("enki"), delivered, red_main)
+    assert [(n.to, n.kind) for n in left.memory.pending] == [("enki", "red-main")]
 
 
 def test_a_red_main_follows_a_changed_lead(settings: Settings) -> None:
@@ -715,10 +717,10 @@ def test_a_claim_on_another_pull_request_keeps_nobody_eligible(settings: Setting
             replace(r, owners=("enki", "lu-ban")) if r.owners else r for r in settings.repos
         ),
     )
-    assert sorted(n.to or "" for n in told_owners.memory.pending) == ["brigid", "enki"]
+    assert [n.to for n in told_owners.memory.pending] == ["brigid"]
     assert sorted(
         n.to or "" for n in advance(fewer, told_owners.memory, claims, reader(red), 1000).ready
-    ) == ["enki", "lu-ban"]
+    ) == ["lu-ban"]
 
 
 def test_who_was_told_of_a_red_main_survives_the_file(tmp_path: Path, settings: Settings) -> None:
@@ -727,7 +729,7 @@ def test_who_was_told_of_a_red_main_survives_the_file(tmp_path: Path, settings: 
     heard = mark_told(found.memory, found.memory.pending[0])
     save(tmp_path / "poll.json", heard)
     assert load(tmp_path / "poll.json") == heard
-    assert heard.repos["o/stewards"].red_main_told == ("enki",)
+    assert heard.repos["o/stewards"].red_main_told == ("brigid",)
 
 
 def test_a_main_that_was_red_at_the_first_look_tells_nobody(settings: Settings) -> None:

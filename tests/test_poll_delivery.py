@@ -42,7 +42,7 @@ def test_each_kind_has_its_own_words() -> None:
         "- o/n#7 has a review asking for changes: https://github.com/o/n/pull/7",
         "- o/n#7 conflicts with its base branch: https://github.com/o/n/pull/7",
         "- o/n#7 has no agent. If you opened it, run: slimemold pr claim https://github.com/o/n/pull/7",
-        "- o/n: the default branch has failed checks: https://github.com/o/n/actions",
+        "- o/n: the default branch has failed checks, and only you were told: https://github.com/o/n/actions",
     ]
 
 

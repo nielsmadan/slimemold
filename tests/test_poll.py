@@ -426,28 +426,30 @@ def test_a_merge_in_a_shared_repo_tells_its_claimer(settings: Settings) -> None:
     ]
 
 
-def test_a_red_main_wakes_the_lead_or_every_owner_until_each_was_told(settings: Settings) -> None:
+def test_a_red_main_wakes_the_lead_or_one_owner_chosen_by_the_commit(settings: Settings) -> None:
     assert sent(settings, "o/project", RepoMemory(), snap(checks="FAILURE")) == [
         ("red-main", None, ("lead-a",), None)
     ]
     stewards = repo(settings, "o/stewards")
     first = observe(settings, stewards, RepoMemory(), {}, snap(checks="ERROR"))
     assert [(e.to, e.trigger_id) for e in first.events] == [
-        (("enki", "brigid"), "poll:o/stewards:red-main:m1")
+        (("brigid",), "poll:o/stewards:red-main:m1")
     ]
     again = observe(settings, stewards, first.memory, {}, snap(checks="ERROR"))
     assert again.events == first.events
-    heard = replace(first.memory, red_main_told=("enki",))
-    partly = observe(settings, stewards, heard, {}, snap(checks="ERROR"))
-    assert [e.to for e in partly.events] == [("brigid",)]
-    everyone = replace(first.memory, red_main_told=("enki", "brigid"))
-    assert observe(settings, stewards, everyone, {}, snap(checks="ERROR")).events == ()
-    moved = replace(snap(checks="ERROR"), main="m2")
-    assert [e.to for e in observe(settings, stewards, everyone, {}, moved).events] == [
-        ("enki", "brigid")
+    for has_it in ("brigid", "enki"):
+        heard = replace(first.memory, red_main_told=(has_it,))
+        assert observe(settings, stewards, heard, {}, snap(checks="ERROR")).events == ()
+    gone = replace(first.memory, red_main_told=("someone-who-left",))
+    assert [e.to for e in observe(settings, stewards, gone, {}, snap(checks="ERROR")).events] == [
+        ("brigid",)
     ]
+    told = replace(first.memory, red_main_told=("brigid",))
+    for commit, owner in (("m2", "brigid"), ("m", "enki")):
+        moved = replace(snap(checks="ERROR"), main=commit)
+        assert [e.to for e in observe(settings, stewards, told, {}, moved).events] == [(owner,)]
     produced = replace(snap(checks="FAILURE"), main_pull=7)
-    assert sent(settings, "o/stewards", claimed("brigid"), produced)[0][2] == ("brigid",)
+    assert sent(settings, "o/stewards", claimed("enki"), produced)[0][2] == ("enki",)
 
 
 def test_the_first_look_at_a_repo_remembers_without_telling(settings: Settings) -> None:

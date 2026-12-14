@@ -1,4 +1,5 @@
 import tomllib
+from binascii import crc32
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -330,7 +331,11 @@ def observe_pull(
 def main_recipients(repo: Repo, known: RepoMemory, snapshot: Snapshot) -> tuple[str, ...]:
     author = None if snapshot.main_pull is None else known.pulls.get(snapshot.main_pull)
     agent = repo.lead or (author.agent if author else None)
-    return (agent,) if agent else repo.owners
+    if agent:
+        return (agent,)
+    told = known.red_main_told if known.red_main == snapshot.main else ()
+    has_it = tuple(name for name in told if name in repo.owners)[:1]
+    return has_it or (repo.owners[crc32(snapshot.main.encode()) % len(repo.owners)],)
 
 
 def told_of(memory: RepoMemory, event: Event) -> RepoMemory:

@@ -510,7 +510,7 @@ def test_a_red_main_is_told_once(world: World) -> None:
     assert [world.run(), world.run()] == [0, 0]
     text = (
         "From the clock, about pull requests:\n"
-        "- o/n: the default branch has failed checks: https://github.com/o/n/actions"
+        "- o/n: the default branch has failed checks, and only you were told: https://github.com/o/n/actions"
     )
     assert world.dms == [("lead", text)]
 

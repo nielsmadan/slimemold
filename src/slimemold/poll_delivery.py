@@ -12,7 +12,7 @@ TO_AGENT = {
     "conflict": "{ref} conflicts with its base branch: {url}",
     "merged": "{ref} was merged: {url}",
     "unclaimed": "{ref} has no agent. If you opened it, run: slimemold pr claim {url}",
-    "red-main": "{repo}: the default branch has failed checks: https://github.com/{repo}/actions",
+    "red-main": "{repo}: the default branch has failed checks, and only you were told: https://github.com/{repo}/actions",
 }
 TO_ROOM = {
     "maintainer": "{ref} waits for your review: {url}",
