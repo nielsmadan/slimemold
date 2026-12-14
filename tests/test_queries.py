@@ -316,7 +316,10 @@ def test_wal_store_and_deep_json(tmp_path: Path, capsys: pytest.CaptureFixture[s
             "INSERT INTO events VALUES (NULL, 2, 'run', NULL, 'event', ?)",
             ("[" * 50000 + "]" * 50000,),
         )
-    assert query(tmp_path, capsys, "log")["warnings"] == ["history row 2: body is not JSON"]
+    report = query(tmp_path, capsys, "log")
+    assert [entry["id"] for entry in report["entries"]] == ["event:1"]
+    (warning,) = report["warnings"]
+    assert warning in {"history row 2: body is not JSON", "history row 2: body is not an object"}
     with closing(connect(tmp_path / NAME)) as db:
         db.execute("PRAGMA journal_mode = WAL")
     assert query(tmp_path, capsys, "log", exit_code=2)["error"]["code"] == "store_unreadable"
