@@ -24,7 +24,7 @@ from slimemold.poll_memory import told as mark_told
 CONFIG = """
 dev = "dev"
 review = "rev"
-niels = "niels"
+maintainer = "maintainer"
 alerts_room = "alerts"
 
 [reviewers]
@@ -41,7 +41,7 @@ merged = ["rollout"]
 
 [repo."o/guarded"]
 lead = "lead-b"
-review = "niels"
+review = "maintainer"
 """
 CLAIMS = {"o/stewards": {7: "enki"}}
 Views = Mapping[str, Snapshot | Exception]
@@ -115,7 +115,7 @@ def test_a_change_after_the_first_look_is_queued_for_whoever_acts(settings: Sett
         ("brigid", "review", "o/stewards", 7, None),
         ("lead-a", "merged", "o/project", 4, None),
         ("rollout", "merged", "o/project", 4, None),
-        (None, "niels", "o/guarded", 3, "guarded-pr-3-review"),
+        (None, "maintainer", "o/guarded", 3, "guarded-pr-3-review"),
     ]
     assert found.memory.pending[0].trigger_id == "poll:o/stewards#7:review:h2"
     assert not found.failed
@@ -242,7 +242,7 @@ def test_one_repo_answering_is_not_an_outage(settings: Settings) -> None:
 
 def test_memory_survives_the_file(tmp_path: Path, settings: Settings) -> None:
     asked = pull(
-        requested=frozenset({"niels"}),
+        requested=frozenset({"maintainer"}),
         mergeable="CONFLICTING",
         reviews=(Review("rev", "CHANGES_REQUESTED", "h2"),),
         head="h2",
@@ -334,9 +334,9 @@ def test_a_queued_review_is_withdrawn_once_the_pull_request_is_the_owners_alone(
     settings: Settings,
 ) -> None:
     alone = replace(settings, repos=tuple(replace(r, requested="alone") for r in settings.repos))
-    asked = pull(head="h2", requested=frozenset({"niels"}))
+    asked = pull(head="h2", requested=frozenset({"maintainer"}))
     found = rounds(alone, project(), project(pull(head="h2")), project(asked))
-    assert [(n.to, n.kind) for n in found.memory.pending] == [(None, "niels")]
+    assert [(n.to, n.kind) for n in found.memory.pending] == [(None, "maintainer")]
     assert found.ready == found.memory.pending
     assert [line["trigger"] for line in found.lines] == ["poll:o/project#7:review:h2"]
 
@@ -426,8 +426,10 @@ def test_other_queued_notices_are_withdrawn_when_they_stop_being_true(settings: 
     )
     assert [n.kind for n in claimed_now.ready] == ["review"]
     waiting = {"o/guarded": snap(pull(number=3))}
-    reviewed = {"o/guarded": snap(pull(number=3, reviews=(Review("niels", "APPROVED", "h1"),)))}
-    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:niels:1"])
+    reviewed = {
+        "o/guarded": snap(pull(number=3, reviews=(Review("maintainer", "APPROVED", "h1"),)))
+    }
+    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:maintainer:1"])
     red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
     assert after(settings, {}, red_main, {"o/project": replace(snap(), main="m2")}) == (
         [],
@@ -477,7 +479,7 @@ def test_an_earlier_round_for_the_owner_gives_way_to_the_next(settings: Settings
     first, second = ({"o/guarded": snap(pull(number=3, head=head))} for head in ("h1", "h2"))
     found = rounds(settings, {}, first, second)
     assert [n.key for n in found.ready] == ["guarded-pr-3-review-2"]
-    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:niels:1"]
+    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:maintainer:1"]
 
 
 def test_a_queued_author_notice_is_withdrawn_when_the_lead_changes(settings: Settings) -> None:
@@ -527,11 +529,11 @@ def test_an_outage_alert_that_was_not_sent_is_withdrawn_when_github_answers(
     assert [line["status"] for line in back.lines] == ["withdrawn"]
 
 
-def test_an_owner_alert_is_withdrawn_when_he_comments_and_told_again_on_a_new_head(
+def test_an_owner_alert_is_withdrawn_when_they_comment_and_told_again_on_a_new_head(
     settings: Settings,
 ) -> None:
     waiting = {"o/guarded": snap(pull(number=3))}
-    commented = pull(number=3, reviews=(Review("niels", "COMMENTED", "h1"),))
+    commented = pull(number=3, reviews=(Review("maintainer", "COMMENTED", "h1"),))
     quiet = rounds(settings, {}, waiting, {"o/guarded": snap(commented)})
     assert (quiet.memory.pending, quiet.ready) == ((), ())
     again = step(settings, quiet.memory, {"o/guarded": snap(replace(commented, head="h2"))})
@@ -643,7 +645,7 @@ def test_an_undelivered_notice_comes_back_when_its_cause_returns(settings: Setti
     assert kinds(project(), red, green, red) == [[], ["red"], ["review"], ["red"]]
     waiting = {"o/guarded": snap(pull(number=3))}
     failing = {"o/guarded": snap(pull(number=3, checks="FAILURE"))}
-    assert kinds({}, waiting, failing, waiting) == [[], ["niels"], ["red"], ["niels"]]
+    assert kinds({}, waiting, failing, waiting) == [[], ["maintainer"], ["red"], ["maintainer"]]
     main_red = {"o/guarded": replace(snap(), main_checks="FAILURE")}
     assert kinds({}, main_red, {}, main_red) == [[], ["red-main"], [], ["red-main"]]
 

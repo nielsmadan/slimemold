@@ -21,7 +21,7 @@ from slimemold.poll import (
 CONFIG = """
 dev = "dev"
 review = "rev"
-niels = "niels"
+maintainer = "maintainer"
 alerts_room = "alerts"
 
 [reviewers]
@@ -39,7 +39,7 @@ merged = ["rollout"]
 
 [repo."o/guarded"]
 lead = "lead-b"
-review = "niels"
+review = "maintainer"
 """
 
 
@@ -86,7 +86,11 @@ def test_a_missing_config_turns_the_poller_off(tmp_path: Path) -> None:
         ('dev = "dev"', 'dev = "a b"', "dev: expected a GitHub login"),
         ('alerts_room = "alerts"', "alerts_room = 3", "alerts_room"),
         ('lead = "lead-a"', 'lead = "lead-a"\nowners = ["enki"]', "exactly one of lead and owners"),
-        ('review = "niels"', 'review = "nobody"', "review: expected 'steward' or 'niels'"),
+        (
+            'review = "maintainer"',
+            'review = "nobody"',
+            "review: expected 'steward' or 'maintainer'",
+        ),
         ('brigid = ["enki"]', 'brigid = ["brigid"]', "reviewers.brigid: expected other agents"),
         ('lead-a = ["enki", "brigid"]', "", "reviewers.lead-a: expected the stewards"),
         ('dev = "dev"', 'dev = "dev"\nextra = 1', "unknown keys: extra"),
@@ -164,7 +168,7 @@ def test_requested_changes_wake_the_author_once_per_review(settings: Settings) -
     first = observe(settings, project, RepoMemory(), {}, snap(asked))
     assert [(e.kind, e.to) for e in first.events] == [("changes", ("lead-a",))]
     assert observe(settings, project, first.memory, {}, snap(asked)).events == ()
-    both = replace(asked, reviews=(*asked.reviews, Review("niels", "CHANGES_REQUESTED", "h1")))
+    both = replace(asked, reviews=(*asked.reviews, Review("maintainer", "CHANGES_REQUESTED", "h1")))
     second = observe(settings, project, first.memory, {}, snap(both))
     assert [e.kind for e in second.events] == ["changes"]
     assert observe(settings, project, second.memory, {}, snap(both)).events == ()
@@ -225,9 +229,11 @@ def test_a_claimed_pull_request_is_reviewed_by_another_steward(settings: Setting
     ]
 
 
-def test_niels_is_alerted_when_a_requested_review_is_ready_for_him(settings: Settings) -> None:
+def test_the_maintainer_is_alerted_when_a_requested_review_is_ready_for_them(
+    settings: Settings,
+) -> None:
     stewards = repo(settings, "o/stewards")
-    waiting = pull(requested=frozenset({"niels"}))
+    waiting = pull(requested=frozenset({"maintainer"}))
     memory = claimed(reviewer="brigid", review_head="h1")
     assert observe(settings, stewards, memory, {}, snap(waiting)).events == ()
     approved = replace(waiting, reviews=(Review("rev", "APPROVED", "h1"),))
@@ -235,14 +241,14 @@ def test_niels_is_alerted_when_a_requested_review_is_ready_for_him(settings: Set
     assert observe(settings, stewards, memory, {}, snap(pending)).events == ()
     first = observe(settings, stewards, memory, {}, snap(approved))
     assert [(e.kind, e.alert, e.to) for e in first.events] == [
-        ("niels", "stewards-pr-7-review", ())
+        ("maintainer", "stewards-pr-7-review", ())
     ]
     assert observe(settings, stewards, first.memory, {}, snap(approved)).events == ()
 
 
-def test_niels_is_not_alerted_while_the_steward_wants_changes(settings: Settings) -> None:
+def test_the_maintainer_is_not_alerted_while_the_steward_wants_changes(settings: Settings) -> None:
     asked = pull(
-        requested=frozenset({"niels"}), reviews=(Review("rev", "CHANGES_REQUESTED", "h1"),)
+        requested=frozenset({"maintainer"}), reviews=(Review("rev", "CHANGES_REQUESTED", "h1"),)
     )
     assert sent(settings, "o/project", RepoMemory(), snap(asked)) == [
         ("changes", 7, ("lead-a",), None)
@@ -250,38 +256,42 @@ def test_niels_is_not_alerted_while_the_steward_wants_changes(settings: Settings
 
 
 @pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "COMMENTED"])
-def test_niels_stays_involved_after_his_first_review(settings: Settings, state: str) -> None:
-    again = pull(head="h2", reviews=(Review("rev", "APPROVED", "h2"), Review("niels", state, "h1")))
+def test_the_maintainer_stays_involved_after_their_first_review(
+    settings: Settings, state: str
+) -> None:
+    again = pull(
+        head="h2", reviews=(Review("rev", "APPROVED", "h2"), Review("maintainer", state, "h1"))
+    )
     assert sent(settings, "o/project", RepoMemory(), snap(again)) == [
-        ("niels", 7, (), "project-pr-7-review")
+        ("maintainer", 7, (), "project-pr-7-review")
     ]
 
 
-def test_niels_stays_involved_once_his_request_was_seen(settings: Settings) -> None:
+def test_the_maintainer_stays_involved_once_their_request_was_seen(settings: Settings) -> None:
     stewards = repo(settings, "o/stewards")
-    asked = pull(requested=frozenset({"niels"}))
+    asked = pull(requested=frozenset({"maintainer"}))
     first = observe(settings, stewards, claimed(), {}, snap(asked))
     assert [e.kind for e in first.events] == ["review"]
     approved = pull(reviews=(Review("rev", "APPROVED", "h1"),))
     later = observe(settings, stewards, first.memory, {}, snap(approved))
-    assert [(e.kind, e.alert) for e in later.events] == [("niels", "stewards-pr-7-review")]
+    assert [(e.kind, e.alert) for e in later.events] == [("maintainer", "stewards-pr-7-review")]
     assert sent(settings, "o/stewards", claimed(review_head="h1"), snap(approved)) == []
 
 
-def test_a_pull_request_for_niels_alone_never_asks_a_steward(settings: Settings) -> None:
+def test_a_pull_request_for_the_maintainer_alone_never_asks_a_steward(settings: Settings) -> None:
     alone = replace(repo(settings, "o/stewards"), requested="alone")
-    asked = pull(requested=frozenset({"niels"}), checks="PENDING")
+    asked = pull(requested=frozenset({"maintainer"}), checks="PENDING")
     first = observe(settings, alone, claimed(), {}, snap(asked))
     assert first.events == ()
     green = observe(settings, alone, first.memory, {}, snap(replace(asked, checks="SUCCESS")))
-    assert [(e.kind, e.alert) for e in green.events] == [("niels", "stewards-pr-7-review")]
-    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    assert [(e.kind, e.alert) for e in green.events] == [("maintainer", "stewards-pr-7-review")]
+    commented = pull(reviews=(Review("maintainer", "COMMENTED", "h1"),))
     quiet = observe(settings, alone, green.memory, {}, snap(commented))
     assert quiet.events == ()
     cleared = replace(commented, head="h2")
     again = observe(settings, alone, quiet.memory, {}, snap(cleared))
-    assert [(e.kind, e.alert) for e in again.events] == [("niels", "stewards-pr-7-review-2")]
-    asked_again = replace(commented, requested=frozenset({"niels"}))
+    assert [(e.kind, e.alert) for e in again.events] == [("maintainer", "stewards-pr-7-review-2")]
+    asked_again = replace(commented, requested=frozenset({"maintainer"}))
     renewed = observe(settings, alone, quiet.memory, {}, snap(asked_again))
     assert [e.alert for e in renewed.events] == ["stewards-pr-7-review-2"]
     unseen = observe(settings, alone, claimed(), {}, snap(pull(head="h2")))
@@ -293,15 +303,17 @@ def alerts(settings: Settings, where: Repo, *views: Pull) -> list[list[str | Non
     told = []
     for view in views:
         outcome = observe(settings, where, memory, {}, snap(view))
-        told.append([e.alert for e in outcome.events if e.kind == "niels"])
+        told.append([e.alert for e in outcome.events if e.kind == "maintainer"])
         memory = outcome.memory
     return told
 
 
-def test_niels_is_told_of_each_ready_head_and_each_renewed_request(settings: Settings) -> None:
+def test_the_maintainer_is_told_of_each_ready_head_and_each_renewed_request(
+    settings: Settings,
+) -> None:
     alone = replace(repo(settings, "o/stewards"), requested="alone")
-    asked = pull(requested=frozenset({"niels"}))
-    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    asked = pull(requested=frozenset({"maintainer"}))
+    commented = pull(reviews=(Review("maintainer", "COMMENTED", "h1"),))
     first, second, third = (f"stewards-pr-7-review{mark}" for mark in ("", "-2", "-3"))
     assert alerts(settings, alone, asked, asked, replace(asked, head="h2")) == [
         [first],
@@ -328,7 +340,7 @@ def test_niels_is_told_of_each_ready_head_and_each_renewed_request(settings: Set
 
 def test_a_request_renewed_before_the_head_is_ready_is_told_once_it_is(settings: Settings) -> None:
     alone = replace(repo(settings, "o/stewards"), requested="alone")
-    asked = pull(requested=frozenset({"niels"}))
+    asked = pull(requested=frozenset({"maintainer"}))
     waiting = replace(asked, checks="PENDING")
     assert alerts(settings, alone, asked, pull(), waiting, pull(checks="PENDING"), pull()) == [
         ["stewards-pr-7-review"],
@@ -339,10 +351,12 @@ def test_a_request_renewed_before_the_head_is_ready_is_told_once_it_is(settings:
     ]
 
 
-def test_a_comment_of_his_on_the_head_keeps_niels_from_being_told(settings: Settings) -> None:
+def test_a_comment_of_theirs_on_the_head_keeps_the_maintainer_from_being_told(
+    settings: Settings,
+) -> None:
     alone = replace(repo(settings, "o/stewards"), requested="alone")
-    waiting = pull(requested=frozenset({"niels"}), checks="PENDING")
-    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    waiting = pull(requested=frozenset({"maintainer"}), checks="PENDING")
+    commented = pull(reviews=(Review("maintainer", "COMMENTED", "h1"),))
     assert alerts(settings, alone, waiting, commented) == [[], []]
 
 
@@ -365,7 +379,7 @@ def test_merges_are_held_back_while_their_list_is_cut(settings: Settings) -> Non
     ("table", "message"),
     [
         ('owners = ["enki"]\nrequested = "first"', "requested: expected 'after' or 'alone'"),
-        ('lead = "lead-b"\nreview = "niels"\nrequested = "alone"', "only where a steward"),
+        ('lead = "lead-b"\nreview = "maintainer"\nrequested = "alone"', "only where a steward"),
     ],
 )
 def test_requested_names_a_known_path(tmp_path: Path, table: str, message: str) -> None:
@@ -375,22 +389,22 @@ def test_requested_names_a_known_path(tmp_path: Path, table: str, message: str) 
         load_settings(path)
 
 
-def test_a_draft_does_not_reach_niels(settings: Settings) -> None:
+def test_a_draft_does_not_reach_the_maintainer(settings: Settings) -> None:
     assert sent(settings, "o/guarded", RepoMemory(), snap(pull(draft=True, checks=None))) == []
 
 
-def test_a_later_round_for_niels_has_its_own_key(settings: Settings) -> None:
+def test_a_later_round_for_the_maintainer_has_its_own_key(settings: Settings) -> None:
     guarded = repo(settings, "o/guarded")
     first = observe(settings, guarded, RepoMemory(), {}, snap(pull(checks=None)))
-    assert [(e.kind, e.alert) for e in first.events] == [("niels", "guarded-pr-7-review")]
-    asked = pull(checks=None, reviews=(Review("niels", "CHANGES_REQUESTED", "h1"),))
+    assert [(e.kind, e.alert) for e in first.events] == [("maintainer", "guarded-pr-7-review")]
+    asked = pull(checks=None, reviews=(Review("maintainer", "CHANGES_REQUESTED", "h1"),))
     answered = observe(settings, guarded, first.memory, {}, snap(asked))
     assert [(e.kind, e.to) for e in answered.events] == [("changes", ("lead-b",))]
     fixed = observe(settings, guarded, answered.memory, {}, snap(replace(asked, head="h2")))
     assert [(e.alert, e.trigger_id) for e in fixed.events] == [
-        ("guarded-pr-7-review-2", "poll:o/guarded#7:niels:2")
+        ("guarded-pr-7-review-2", "poll:o/guarded#7:maintainer:2")
     ]
-    done = replace(asked, head="h2", reviews=(Review("niels", "APPROVED", "h2"),))
+    done = replace(asked, head="h2", reviews=(Review("maintainer", "APPROVED", "h2"),))
     assert observe(settings, guarded, fixed.memory, {}, snap(done)).events == ()
 
 
@@ -504,7 +518,7 @@ def test_survey_reports_each_repo_and_keeps_going(settings: Settings) -> None:
         ("error", "o/project"),
         ("preview", "o/guarded"),
     ]
-    assert lines[2]["kind"] == "niels" and lines[2]["alert"] == "guarded-pr-7-review"
+    assert lines[2]["kind"] == "maintainer" and lines[2]["alert"] == "guarded-pr-7-review"
 
 
 def test_survey_skips_what_does_not_fit_the_time_limit(settings: Settings) -> None:

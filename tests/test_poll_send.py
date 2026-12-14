@@ -20,7 +20,7 @@ from slimemold.schedule import Cron, Job
 CONFIG = """
 dev = "dev"
 review = "rev"
-niels = "niels"
+maintainer = "maintainer"
 alerts_room = "alerts"
 
 [reviewers]
@@ -145,7 +145,7 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
 
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(world: World) -> None:
     assert world.run() == 0
-    approved = pull(requested=frozenset({"niels"}), reviews=(Review("rev", "APPROVED", "h1"),))
+    approved = pull(requested=frozenset({"maintainer"}), reviews=(Review("rev", "APPROVED", "h1"),))
     world.pulls = (approved,)
     assert world.run() == 0
     assert world.alerts == [
@@ -441,7 +441,7 @@ def test_a_stored_message_is_not_resent_when_part_of_it_went_stale(world: World)
     world.pulls = (pull(number=1), pull(number=2))
     assert world.run() == 0
     world.wake = "sent"
-    owners = pull(number=1, requested=frozenset({"niels"}))
+    owners = pull(number=1, requested=frozenset({"maintainer"}))
     world.pulls = (owners, pull(number=2), pull(number=3))
     assert world.run() == 0
     assert [text.splitlines()[1:] for to, text in world.dms[1:]] == [

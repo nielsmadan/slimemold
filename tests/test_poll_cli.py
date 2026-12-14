@@ -25,7 +25,7 @@ def test_poll_previews_what_github_shows(
 ) -> None:
     config = tmp_path / "poll.toml"
     config.write_text(
-        'dev = "dev"\nreview = "rev"\nniels = "niels"\nalerts_room = "alerts"\n'
+        'dev = "dev"\nreview = "rev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
         '[reviewers]\nlead = ["enki"]\n[repo."o/n"]\nlead = "lead"\n'
     )
     asked = []
@@ -52,8 +52,8 @@ def test_poll_fails_when_a_token_is_missing(
 ) -> None:
     config = tmp_path / "poll.toml"
     config.write_text(
-        'dev = "dev"\nreview = "rev"\nniels = "niels"\nalerts_room = "alerts"\n'
-        '[repo."o/n"]\nlead = "lead"\nreview = "niels"\n'
+        'dev = "dev"\nreview = "rev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+        '[repo."o/n"]\nlead = "lead"\nreview = "maintainer"\n'
     )
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN_O", raising=False)

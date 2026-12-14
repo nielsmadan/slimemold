@@ -250,36 +250,38 @@ An older build refuses `backlog` and `next` in `digest.toml`: it sends no digest
 ```toml
 dev = "fleet-dev"
 review = "fleet-review"
-niels = "owner"
+maintainer = "owner"
 alerts_room = "alerts"
 
 [reviewers]
-enki = ["brigid", "lu-ban"]
-brigid = ["enki", "lu-ban"]
-lu-ban = ["enki", "brigid"]
-project-lead = ["enki", "brigid"]
+alder = ["birch", "cedar"]
+birch = ["alder", "cedar"]
+cedar = ["alder", "birch"]
+project-lead = ["alder", "birch"]
 
 [repo."owner/slimemold"]
-owners = ["enki", "brigid", "lu-ban"]
+owners = ["alder", "birch", "cedar"]
 
 [repo."owner/project"]
 lead = "project-lead"
-merged = ["rollout"]
+merged = ["deployer"]
 
 [repo."owner/guarded"]
 lead = "guarded-lead"
-review = "niels"
+review = "maintainer"
 ```
 
-`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `requested` says what happens to a pull request in a `steward` repository on which `niels` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent (the lead, or whoever claimed it). Two repositories may not share a name under different owners, since the room's keys use the name alone.
+`dev` and `review` are the GitHub accounts the agents write and review as, `maintainer` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `maintainer` (only that person reviews). `requested` says what happens to a pull request in a `steward` repository on which `maintainer` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent (the lead, or whoever claimed it). Two repositories may not share a name under different owners, since the room's keys use the name alone.
+
+A `poll.toml` or `poll.json` written with the names an earlier version used is still read.
 
 Only pull requests opened by `dev` count. One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
 
 | `kind` | When | Once per | To |
 |---|---|---|---|
 | `review` | open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
-| `changes` | `review` or `niels` asked for changes on the head commit | review | the pull request's agent |
-| `niels` | `niels` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `changes` | `review` or `maintainer` asked for changes on the head commit | review | the pull request's agent |
+| `maintainer` | `maintainer` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
 | `red-main` | the default branch's head commit has failed checks | commit and recipient | the lead, else the agent of the pull request that produced it, else every owner |
@@ -303,10 +305,10 @@ A merge tells the pull request's agent and the `merged` agents once; the preview
 With `--apply`, each finding is sent once:
 
 - **To an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
-- **To the room:** a pull request waiting for `niels` is one stagedoor message under its key, so a repeat is dropped there.
+- **To the room:** a pull request waiting for `maintainer` is one stagedoor message under its key, so a repeat is dropped there.
 - **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
-- **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `niels`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
+- **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
 - **Failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. An agent that is not in `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
 - **Waiting:** nothing is sent to an agent whose scheduled restart is near, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
 - **Unclaimed:** the `owners` are told once, on the third run a pull request is still unclaimed.
