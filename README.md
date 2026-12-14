@@ -367,6 +367,10 @@ A launcher fixture passes its own observed owner and child PID/start pairs to `s
 
 To start disposable harnesses from a waiting receipt, call `slimemold.attempt_start.start_waiting(directory, receipt, launcher)`. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries. The dispatch CLI continues to record requests only.
 
+After a fixture pins the launch, call `slimemold.attempt_readiness.check_readiness(directory, attempt_id, deadline, call)`. The first call saves the absolute Unix deadline. Supply a fixture command runner that returns the JSON responses for Callboard, Hooklinesinker and Bellhop from isolated state. Once the task handle joins Callboard, the check matches its full native session ID to the live Pi process or Codex app-server child. It sends a keyed startup challenge through Bellhop to that session.
+
+The fixture worker receives the challenge and calls `answer_startup(directory, attempt_id, challenge, call)` from the harness process or a descendant. This verifies the caller’s process ancestry, native session and joined handle. Both a confirmed delivery and the worker’s verified answer must arrive before the deadline. Polling returns a `Readiness` with `state` (`waiting`, `ready` or `failed`), a reason in `detail`, and the session ID once assigned. Retries reuse the challenge and deadline. A completed check is a historical startup outcome. To establish current liveness, observe the process generations again.
+
 ## At the terminal
 
 Commands for the person looking after the fleet.
