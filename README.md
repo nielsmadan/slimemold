@@ -351,7 +351,7 @@ slimemold attach lead-a     # attach to that session's tmux session
 slimemold attach            # pick one from a numbered menu
 ```
 
-`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together; when two terminals report the same session, the one in the bound tmux pane is taken.
+`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
 
 | `state` | Meaning |
 |---|---|
@@ -359,11 +359,11 @@ slimemold attach            # pick one from a numbered menu
 | `not running` | Bellhop's bindings were read and none is live for the agent |
 | `unknown` | the bindings could not be read, or a session is bound and nothing certain is reported for it |
 
-The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded. A tmux session that merely has the agent's name does not count.
+The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded, and the process Bellhop bound is still running inside that pane with the start time it recorded. A tmux session that merely has the agent's name does not count, and neither does one recreated under the same name or on a restarted server. When any of this cannot be checked (tmux did not answer, the binding names no full route, the bound process is not found), the column shows `?`.
 
 The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form problems go to stderr. Bellhop's store is read from a snapshot, so listing writes nothing beside it.
 
-`attach NAME` takes an agent's exact name and replaces itself with `tmux -S <socket> attach-session -t "=<session>"` for the recorded socket and session. It refuses a name that is not an agent, has no tmux session, or whose tmux server could not be asked, and does not wait for hooklinesinker. Without a name it needs a terminal, lists only the sessions that can be attached to, and takes the number shown.
+`attach NAME` takes an agent's exact name and replaces itself with `tmux -S <socket> attach-session -t <session ID>`, for the recorded server and the ID tmux gives the verified session. It refuses a name that is not an agent, has no tmux session, or whose tmux session could not be verified, and does not wait for hooklinesinker. Without a name it needs a terminal, lists only the sessions that can be attached to, and takes the number shown; the choice is verified again after you answer, and refused if the session changed in the meantime.
 
 ## Development
 

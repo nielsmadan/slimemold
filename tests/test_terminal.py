@@ -5,16 +5,20 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from slimemold import terminal
+from slimemold import leftover_sessions, terminal
 from slimemold.cli import main
 from slimemold.layout import Agent
+from slimemold.self_exit import Process
 from slimemold.terminal import (
     Binding,
+    Pane,
     Row,
+    Seen,
     Target,
     bound_sessions,
     decoded,
@@ -29,10 +33,21 @@ ALDER = Agent("alder", "claude", "model-a", "high", None, "prompt")
 BIRCH = Agent("birch", "codex", "model-b", "high", None, "prompt")
 CEDAR = Agent("cedar", "pi", "model-c", "high", None, "prompt")
 NOW = 1_800_000_000
-MAIN, OTHER = "/tmp/tmux-main", "/tmp/tmux-other"  # noqa: S108
+STARTED = "2027-01-15T07:00:00Z"
+BEGAN = datetime(2027, 1, 15, 7, tzinfo=UTC)
+MAIN, OTHER = "/srv/tmux/main", "/srv/tmux/other"
 PLACE = Target(MAIN, "alder", "%1")
-BOUND = {"alder": Binding("claude", "s1", PLACE)}
-OPEN = {MAIN: frozenset({("%1", "alder")})}
+ALDER_BOUND = Binding("claude", "s1", PLACE, 100, STARTED)
+BOUND = {"alder": ALDER_BOUND}
+OPEN = {MAIN: {"%1": Pane(90, "$4", "alder")}}
+RUNNING = {
+    1: Process(0, BEGAN, "init"),
+    90: Process(1, BEGAN, "sh"),
+    100: Process(90, BEGAN, "agent"),
+    190: Process(1, BEGAN, "sh"),
+    200: Process(190, BEGAN, "agent"),
+}
+SEEN = Seen(BOUND, OPEN, RUNNING)
 
 
 def record(agent: str, session_id: str, **more: object) -> dict[str, object]:
@@ -54,7 +69,7 @@ def envelope(*records: object, problems: Sequence[object] = ()) -> str:
 class Answers:
     def __init__(self, states: str = "", **panes: str) -> None:
         self.states = states
-        self.panes = {MAIN: panes.get("main", ""), OTHER: panes.get("other", "")}
+        self.panes = {MAIN: [panes.get("main", "")], OTHER: [panes.get("other", "")]}
         self.failing: dict[str, tuple[int, str]] = {}
         self.calls: list[list[str]] = []
 
@@ -62,19 +77,28 @@ class Answers:
         self.calls.append(list(argv))
         if argv[0] == "hooklinesinker":
             return subprocess.CompletedProcess(list(argv), 0, self.states, "")
+        answers = self.panes[argv[2]]
+        printed = answers.pop(0) if len(answers) > 1 else answers[0]
         code, error = self.failing.get(argv[2], (0, ""))
-        return subprocess.CompletedProcess(list(argv), code, self.panes[argv[2]], error)
+        return subprocess.CompletedProcess(list(argv), code, printed, error)
 
 
 def test_a_bound_target_names_its_socket_session_and_pane() -> None:
     assert target(f"-S {MAIN} alder-2:%14") == Target(MAIN, "alder-2", "%14")
-    for odd in (None, "alder:%1", "-S relative alder:%1", f"-S {MAIN} alder", f"-S {MAIN} 'a"):
+    for odd in (
+        None,
+        "%1",
+        "alder:%1",
+        "-S relative alder:%1",
+        f"-S {MAIN} alder",
+        f"-S {MAIN} 'a",
+    ):
         assert target(odd) is None
 
 
 def test_a_session_shows_what_is_reported_for_its_bound_conversation() -> None:
     reported, _ = decoded(envelope(record("claude", "s1", phase="working")))
-    (found,) = rows([ALDER], BOUND, reported, OPEN)
+    (found,) = rows([ALDER], SEEN, reported)
     assert found == Row(
         "alder",
         "claude",
@@ -94,63 +118,95 @@ def test_a_session_shows_what_is_reported_for_its_bound_conversation() -> None:
 def test_each_agent_gets_a_row_whatever_is_known_about_it() -> None:
     reported, _ = decoded(envelope(record("codex", "s2"), record("claude", "other")))
     bound = {
-        "birch": Binding("codex", "s2", None),
-        "cedar": Binding("pi", None, Target(MAIN, "cedar", "%3")),
+        "birch": Binding("codex", "s2", None, 200, STARTED),
+        "cedar": Binding("pi", None, Target(MAIN, "cedar", "%3"), 100, STARTED),
     }
-    found = rows([CEDAR, BIRCH, ALDER], bound, reported, {MAIN: frozenset({("%3", "cedar")})})
+    seen = Seen(bound, {MAIN: {"%3": Pane(90, "$6", "cedar")}}, RUNNING)
+    found = rows([CEDAR, BIRCH, ALDER], seen, reported)
     assert [(item.name, item.state, item.session_id, item.attachable) for item in found] == [
         ("alder", "not running", None, False),
-        ("birch", "idle", "s2", False),
+        ("birch", "idle", "s2", None),
         ("cedar", "unknown", None, True),
     ]
 
 
 def test_bindings_that_could_not_be_read_leave_every_row_unknown() -> None:
-    found = rows([ALDER, BIRCH], None, {}, {})
+    found = rows([ALDER, BIRCH], Seen(None, {}, RUNNING), {})
     assert [(item.state, item.attachable) for item in found] == [("unknown", None)] * 2
 
 
 def test_a_bound_session_nothing_reports_is_unknown() -> None:
-    (found,) = rows([ALDER], BOUND, {}, OPEN)
+    (found,) = rows([ALDER], SEEN, {})
     assert (found.state, found.session_id, found.attachable) == ("unknown", "s1", True)
 
 
 def test_the_same_session_id_under_another_harness_is_another_session() -> None:
     reported, _ = decoded(envelope(record("codex", "s1", phase="working")))
-    (found,) = rows([ALDER], BOUND, reported, OPEN)
+    (found,) = rows([ALDER], SEEN, reported)
     assert found.state == "unknown"
 
 
-def test_two_terminals_on_one_session_are_told_apart_by_the_bound_pane() -> None:
-    elsewhere = record("claude", "s1", phase="working", tmux={"pane": "%9"})
-    here = record("claude", "s1", phase="blocked", tmux={"pane": "%1"})
-    reported, _ = decoded(envelope(elsewhere, here))
-    assert rows([ALDER], BOUND, reported, OPEN)[0].state == "blocked"
-    neither, _ = decoded(envelope(elsewhere, record("claude", "s1", tmux={"pane": "%8"})))
-    assert rows([ALDER], BOUND, neither, OPEN)[0].state == "unknown"
+def placed(phase: str, socket: str, pane: str, name: str | None = None) -> dict[str, object]:
+    tmux = {"socket": socket, "pane": pane, **({"sessionName": name} if name else {})}
+    return record("claude", "s1", phase=phase, tmux=tmux)
 
 
 @pytest.mark.parametrize(
-    ("panes", "reach"),
+    ("records", "state"),
     [
-        (OPEN, True),
-        ({MAIN: frozenset({("%1", "other"), ("%2", "alder")})}, False),
-        ({MAIN: frozenset()}, False),
-        ({MAIN: None}, None),
-        ({OTHER: frozenset({("%1", "alder")})}, None),
+        ([placed("working", OTHER, "%1"), placed("blocked", MAIN, "%1")], "blocked"),
+        ([placed("blocked", MAIN, "%1"), placed("working", OTHER, "%1")], "blocked"),
+        ([placed("working", MAIN, "%9"), placed("blocked", MAIN, "%1", "alder")], "blocked"),
+        ([placed("working", OTHER, "%1")], "unknown"),
+        ([placed("working", MAIN, "%1", "someone-else")], "unknown"),
+        ([placed("working", MAIN, "%9"), placed("idle", MAIN, "%8")], "unknown"),
+        ([placed("working", MAIN, "%1"), placed("idle", MAIN, "%1")], "unknown"),
+        ([record("claude", "s1", phase="working"), placed("blocked", MAIN, "%1")], "blocked"),
+        ([record("claude", "s1", phase="working"), record("claude", "s1")], "unknown"),
     ],
 )
-def test_a_session_can_be_attached_to_when_its_bound_pane_is_in_its_bound_session(
-    panes: terminal.Panes, reach: bool | None
+def test_a_report_counts_only_from_the_bound_pane_on_the_bound_server(
+    records: list[dict[str, object]], state: str
 ) -> None:
-    assert rows([ALDER], BOUND, {}, panes)[0].attachable is reach
+    reported, _ = decoded(envelope(*records))
+    assert rows([ALDER], SEEN, reported)[0].state == state
+
+
+@pytest.mark.parametrize(
+    ("panes", "running", "reach"),
+    [
+        (OPEN, RUNNING, True),
+        ({MAIN: {"%1": Pane(90, "$4", "other"), "%2": Pane(90, "$5", "alder")}}, RUNNING, False),
+        ({MAIN: {}}, RUNNING, False),
+        ({MAIN: None}, RUNNING, None),
+        ({OTHER: {"%1": Pane(90, "$4", "alder")}}, RUNNING, None),
+        ({MAIN: {"%1": Pane(190, "$0", "alder")}}, RUNNING, None),
+        (OPEN, {1: RUNNING[1], 90: RUNNING[90]}, None),
+        (OPEN, {**RUNNING, 100: Process(90, datetime(2027, 1, 15, 9, tzinfo=UTC), "agent")}, None),
+        (OPEN, {1: RUNNING[1], 100: RUNNING[100]}, None),
+    ],
+)
+def test_a_session_can_be_attached_to_when_its_bound_process_runs_in_its_bound_pane(
+    panes: terminal.Panes, running: terminal.Table, reach: bool | None
+) -> None:
+    assert rows([ALDER], Seen(BOUND, panes, running), {})[0].attachable is reach
+
+
+def test_a_binding_without_a_whole_route_or_process_cannot_be_verified() -> None:
+    for binding in (
+        Binding("claude", "s1", None, 100, STARTED),
+        Binding("claude", "s1", PLACE, None, STARTED),
+        Binding("claude", "s1", PLACE, 100, None),
+        Binding("claude", "s1", PLACE, 100, "yesterday"),
+    ):
+        assert rows([ALDER], Seen({"alder": binding}, OPEN, RUNNING), {})[0].attachable is None
 
 
 @pytest.mark.parametrize("percent", ["41", True, 41.5, None])
 def test_a_context_figure_that_is_not_a_whole_number_is_left_out(percent: object) -> None:
     activity = {"subagents": 0, "turns": 3, "contextPercent": percent}
     reported, _ = decoded(envelope(record("claude", "s1", activity=activity)))
-    (found,) = rows([ALDER], BOUND, reported, OPEN)
+    (found,) = rows([ALDER], SEEN, reported)
     assert (found.state, found.context_percent) == ("idle", None)
 
 
@@ -160,6 +216,14 @@ def test_a_context_figure_that_is_not_a_whole_number_is_left_out(percent: object
         ("not json", "the session reporter did not print JSON"),
         (
             json.dumps({"protocol": 2, "sessions": []}),
+            "the session reporter does not speak protocol 1",
+        ),
+        (
+            json.dumps({"protocol": True, "sessions": []}),
+            "the session reporter does not speak protocol 1",
+        ),
+        (
+            json.dumps({"protocol": 1.0, "sessions": []}),
             "the session reporter does not speak protocol 1",
         ),
         (json.dumps([]), "the session reporter does not speak protocol 1"),
@@ -183,6 +247,7 @@ def test_records_in_another_protocol_or_shape_are_skipped_and_problems_are_kept(
     printed = envelope(
         record("claude", "s1"),
         {**record("claude", "s2"), "protocol": 2},
+        {**record("claude", "s3"), "protocol": True},
         {"protocol": 1, "agent": "claude", "session": {}},
         "text",
         problems=["a hook is missing", {"code": "stale", "message": "a record is stale"}, {"n": 1}],
@@ -210,22 +275,34 @@ def test_a_reporter_that_fails_or_is_missing_is_reported_not_raised() -> None:
     )
 
 
-def test_each_bound_socket_is_asked_once_and_a_stopped_server_has_no_panes() -> None:
+def test_each_bound_socket_is_asked_once_and_only_a_stopped_server_has_no_panes() -> None:
     bound = {
-        "alder": Binding("claude", "s1", PLACE),
-        "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2")),
-        "cedar": Binding("pi", "s3", Target(OTHER, "cedar", "%1")),
+        "alder": ALDER_BOUND,
+        "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2"), 200, STARTED),
+        "cedar": Binding("pi", "s3", Target(OTHER, "cedar", "%1"), 100, STARTED),
     }
-    run = Answers(main="%1 alder\n%2 birch one\n")
-    run.failing[OTHER] = (1, f"no server running on {OTHER}")
-    panes, problems = tmux_panes(bound, run)
-    assert panes == {MAIN: frozenset({("%1", "alder"), ("%2", "birch one")}), OTHER: frozenset()}
-    assert problems == []
-    assert [call[2] for call in run.calls] == [MAIN, OTHER]
-    run.failing[OTHER] = (1, "lost server")
-    assert tmux_panes(bound, run) == (
-        {MAIN: panes[MAIN], OTHER: None},
-        [f"tmux on {OTHER} exited 1"],
+    run = Answers(main="%1 90 $4 alder\n%2 190 $5 birch one\n")
+    listed = {"%1": Pane(90, "$4", "alder"), "%2": Pane(190, "$5", "birch one")}
+    for stopped in (
+        f"no server running on {OTHER}",
+        f"error connecting to {OTHER} (No such file or directory)",
+    ):
+        run.failing[OTHER] = (1, stopped)
+        assert tmux_panes(bound, run) == ({MAIN: listed, OTHER: {}}, [])
+    assert [call[2] for call in run.calls[:2]] == [MAIN, OTHER]
+    for lost in (f"error connecting to {OTHER} (Permission denied)", "lost server"):
+        run.failing[OTHER] = (1, lost)
+        assert tmux_panes(bound, run) == (
+            {MAIN: listed, OTHER: None},
+            [f"tmux on {OTHER} exited 1"],
+        )
+
+
+@pytest.mark.parametrize("printed", ["%1 alder\n", "%1 0 $4 alder\n", "%1 90 $4 a\n%1 91 $5 b\n"])
+def test_a_pane_list_in_an_unexpected_form_is_not_trusted(printed: str) -> None:
+    assert tmux_panes(BOUND, Answers(main=printed)) == (
+        {MAIN: None},
+        [f"tmux on {MAIN} listed its panes in an unexpected form"],
     )
 
 
@@ -262,32 +339,43 @@ def test_the_table_lines_up_and_keeps_each_session_on_one_line() -> None:
     ]
 
 
-def store(path: Path, *bindings: tuple[str, str, str | None, str, str | None]) -> Path:
+Bound = tuple[str, str, str | None, str, str | None, int | None, int | None, str | None]
+
+
+def store(path: Path, *bindings: Bound) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE meta (key TEXT, value TEXT)")
         db.execute("INSERT INTO meta VALUES ('schema_version', '3')")
         db.execute(
-            "CREATE TABLE bindings (agent TEXT, harness TEXT, session_id TEXT, state TEXT, tmux_target TEXT)"
+            "CREATE TABLE bindings (agent TEXT, harness TEXT, session_id TEXT, state TEXT, "
+            "tmux_target TEXT, pid INTEGER, app_server_pid INTEGER, process_started_at TEXT)"
         )
-        db.executemany("INSERT INTO bindings VALUES (?, ?, ?, ?, ?)", bindings)
+        db.executemany("INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)", bindings)
     path.chmod(0o600)
     return path
 
 
-def sidecars(path: Path) -> list[str]:
-    return sorted(item.name for item in path.parent.iterdir())
+ALDER_LIVE: Bound = ("alder", "claude", "s1", "live", f"-S {MAIN} alder:%1", 100, None, STARTED)
+BIRCH_LIVE: Bound = ("birch", "codex", "s2", "live", f"-S {MAIN} birch:%2", 7, 200, STARTED)
+BIRCH_OLD: Bound = ("birch", "codex", "old", "failed", None, None, None, None)
+
+
+def beside(path: Path) -> dict[str, int]:
+    return {item.name: item.stat().st_size for item in path.parent.iterdir()}
 
 
 def test_reading_a_quiet_store_leaves_no_files_beside_it(tmp_path: Path) -> None:
-    path = store(
-        tmp_path / "bellhop.sqlite", ("alder", "claude", "s1", "live", f"-S {MAIN} alder:%1")
-    )
+    path = store(tmp_path / "bellhop.sqlite", ALDER_LIVE, BIRCH_LIVE)
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA journal_mode = WAL")
-    before = sidecars(path)
-    assert bound_sessions(path) == BOUND
-    assert sidecars(path) == before == ["bellhop.sqlite"]
+    before = beside(path)
+    assert bound_sessions(path) == {
+        "alder": ALDER_BOUND,
+        "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2"), 200, STARTED),
+    }
+    assert beside(path) == before
+    assert list(before) == ["bellhop.sqlite"]
 
 
 def test_a_change_that_is_only_in_the_write_ahead_log_is_read(tmp_path: Path) -> None:
@@ -295,30 +383,40 @@ def test_a_change_that_is_only_in_the_write_ahead_log_is_read(tmp_path: Path) ->
     with closing(sqlite3.connect(path)) as writer:
         writer.execute("PRAGMA journal_mode = WAL")
         writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute(
-            "INSERT INTO bindings VALUES ('alder', 'claude', 's1', 'live', ?)",
-            (f"-S {MAIN} alder:%1",),
-        )
+        writer.execute("INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ALDER_LIVE)
         writer.commit()
-        before = {name: (path.parent / name).stat().st_size for name in sidecars(path)}
+        before = beside(path)
         assert before["bellhop.sqlite-wal"] > 0
         assert bound_sessions(path) == BOUND
-        assert {name: (path.parent / name).stat().st_size for name in sidecars(path)} == before
+        assert beside(path) == before
 
 
 def test_only_live_bindings_count_and_one_without_a_session_is_kept(tmp_path: Path) -> None:
-    path = store(
-        tmp_path / "bellhop.sqlite",
-        ("alder", "claude", None, "live", f"-S {MAIN} alder:%1"),
-        ("birch", "codex", "old", "failed", None),
-    )
-    assert bound_sessions(path) == {"alder": Binding("claude", None, PLACE)}
+    sessionless: Bound = ("alder", "claude", None, "live", "%1", None, None, None)
+    path = store(tmp_path / "bellhop.sqlite", sessionless, BIRCH_OLD)
+    assert bound_sessions(path) == {"alder": Binding("claude", None, None, None, None)}
+
+
+def test_a_store_replaced_while_it_was_read_is_not_believed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = store(tmp_path / "bellhop.sqlite", ALDER_LIVE)
+    real = leftover_sessions.store_version
+
+    def swapped(found: Path) -> object:
+        other = store(tmp_path / "other.sqlite", BIRCH_LIVE)
+        os.replace(other, found)
+        return real(found)
+
+    monkeypatch.setattr("slimemold.terminal.store_version", swapped)
+    with pytest.raises(ValueError, match="changed while it was read"):
+        bound_sessions(path)
 
 
 def fleet(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *bindings: tuple[str, str, str | None, str, str | None],
+    *bindings: Bound,
     agents: Sequence[Agent] = (ALDER, BIRCH),
 ) -> Path:
     for agent in agents:
@@ -335,19 +433,16 @@ def fleet(
     )
     store(tmp_path / "state/bellhop/bellhop.sqlite", *bindings)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(terminal, "processes", lambda: RUNNING)
     return config
-
-
-ALDER_LIVE = ("alder", "claude", "s1", "live", f"-S {MAIN} alder:%1")
-BIRCH_LIVE = ("birch", "codex", "s2", "live", f"-S {MAIN} birch:%2")
 
 
 def test_sessions_prints_one_document_for_the_configured_fleet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, ("birch", "codex", "old", "failed", None))
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, BIRCH_OLD)
     states = envelope(record("claude", "s1", phase="working"), problems=["a hook is\nmissing"])
-    monkeypatch.setattr(terminal, "command", Answers(states, main="%1 alder\n"))
+    monkeypatch.setattr(terminal, "command", Answers(states, main="%1 90 $4 alder\n"))
     assert main(["sessions", "--config", str(config), "--json"]) == 0
     document = json.loads(capsys.readouterr().out)
     assert document["schema_version"] == 1
@@ -362,25 +457,32 @@ def test_sessions_prints_one_document_for_the_configured_fleet(
     assert printed.err == "problem: a hook is missing\n"
 
 
-def test_sessions_says_unknown_when_bindings_or_tmux_cannot_be_read(
+def test_sessions_says_unknown_when_bindings_tmux_or_processes_cannot_be_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
-    run = Answers(envelope(record("claude", "s1")))
-    run.failing[MAIN] = (1, "lost server")
+    run = Answers(envelope(record("claude", "s1")), main="%1 90 $4 alder\n")
     monkeypatch.setattr(terminal, "command", run)
-    assert main(["sessions", "--config", str(config), "--json"]) == 0
-    document = json.loads(capsys.readouterr().out)
-    assert [(s["state"], s["attachable"]) for s in document["sessions"]] == [
-        ("idle", None),
-        ("not running", False),
-    ]
-    assert document["problems"] == [f"tmux on {MAIN} exited 1"]
+
+    def read() -> tuple[list[tuple[str, object]], list[str]]:
+        assert main(["sessions", "--config", str(config), "--json"]) == 0
+        document = json.loads(capsys.readouterr().out)
+        return [(s["state"], s["attachable"]) for s in document["sessions"]], document["problems"]
+
+    def no_processes() -> dict[int, Process]:
+        raise subprocess.TimeoutExpired("ps", 5)
+
+    monkeypatch.setattr(terminal, "processes", no_processes)
+    found, problems = read()
+    assert found == [("idle", None), ("not running", False)]
+    assert problems[0].startswith("processes unavailable: ")
+    monkeypatch.setattr(terminal, "processes", lambda: RUNNING)
+    run.failing[MAIN] = (1, "lost server")
+    assert read() == ([("idle", None), ("not running", False)], [f"tmux on {MAIN} exited 1"])
     (tmp_path / "state/bellhop/bellhop.sqlite").unlink()
-    assert main(["sessions", "--config", str(config), "--json"]) == 0
-    document = json.loads(capsys.readouterr().out)
-    assert [(s["state"], s["attachable"]) for s in document["sessions"]] == [("unknown", None)] * 2
-    assert document["problems"][0].startswith("bindings unavailable: ")
+    found, problems = read()
+    assert found == [("unknown", None)] * 2
+    assert problems[0].startswith("bindings unavailable: ")
 
 
 def test_sessions_fails_plainly_without_a_config(
@@ -400,32 +502,38 @@ def attached(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 def test_attach_opens_the_session_the_binding_names_not_one_that_shares_the_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
 ) -> None:
-    renamed = ("alder", "claude", "s1", "live", f"-S {MAIN} alder-2:%7")
+    renamed: Bound = ("alder", "claude", "s1", "live", f"-S {MAIN} alder-2:%7", 100, None, STARTED)
     config = fleet(tmp_path, monkeypatch, renamed)
-    run = Answers(main="%1 alder\n%7 alder-2\n")
+    run = Answers(main="%1 190 $0 alder\n%7 90 $3 alder-2\n")
     monkeypatch.setattr(terminal, "command", run)
     main(["attach", "alder", "--config", str(config)])
-    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "=alder-2"]]
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$3"]]
     assert all(call[0] == "tmux" for call in run.calls)
 
 
 def test_attach_uses_the_bound_socket_when_another_server_has_the_same_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
 ) -> None:
-    elsewhere = ("alder", "claude", "s1", "live", f"-S {OTHER} alder:%1")
+    elsewhere: Bound = ("alder", "claude", "s1", "live", f"-S {OTHER} alder:%1", 100, None, STARTED)
     config = fleet(tmp_path, monkeypatch, elsewhere)
-    monkeypatch.setattr(terminal, "command", Answers(main="%1 alder\n", other="%1 alder\n"))
+    run = Answers(main="%1 190 $4 alder\n", other="%1 90 $9 alder\n")
+    monkeypatch.setattr(terminal, "command", run)
     main(["attach", "alder", "--config", str(config)])
-    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "=alder"]]
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$9"]]
+
+
+PANE_ONLY: Bound = ("alder", "claude", "s1", "live", "%1", 100, None, STARTED)
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        ("birch", "%1 alder\n", 0, "birch has no tmux session"),
-        ("alder", "%1 someone-else\n", 0, "alder has no tmux session"),
-        ("1", "%1 alder\n", 0, "no session is named '1'"),
-        ("alder", "", 1, "cannot tell whether alder has a tmux session"),
+        ("birch", ALDER_LIVE, "%1 90 $4 alder\n", "", "birch has no tmux session"),
+        ("alder", ALDER_LIVE, "%1 90 $4 someone-else\n", "", "alder has no tmux session"),
+        ("1", ALDER_LIVE, "%1 90 $4 alder\n", "", "no session is named '1'"),
+        ("alder", ALDER_LIVE, "", "lost server", "cannot verify a tmux session for alder"),
+        ("alder", ALDER_LIVE, "%1 190 $0 alder\n", "", "cannot verify a tmux session for alder"),
+        ("alder", PANE_ONLY, "%1 90 $4 alder\n", "", "cannot verify a tmux session for alder"),
     ],
 )
 def test_attach_refuses_a_name_it_cannot_place(
@@ -433,12 +541,12 @@ def test_attach_refuses_a_name_it_cannot_place(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     attached: list[list[str]],
-    case: tuple[str, str, int, str],
+    case: tuple[str, Bound, str, str, str],
 ) -> None:
-    name, panes, code, message = case
-    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    name, binding, panes, error, message = case
+    config = fleet(tmp_path, monkeypatch, binding)
     run = Answers(main=panes)
-    run.failing[MAIN] = (code, "lost server")
+    run.failing[MAIN] = (1 if error else 0, error)
     monkeypatch.setattr(terminal, "command", run)
     assert main(["attach", name, "--config", str(config)]) == 1
     assert capsys.readouterr().err.splitlines()[0] == f"slimemold attach: {message}"
@@ -447,11 +555,12 @@ def test_attach_refuses_a_name_it_cannot_place(
 
 def menu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: str | type[BaseException]
-) -> Path:
+) -> tuple[Path, Answers]:
     two = Agent("2", "codex", "model-b", "high", None, "prompt")
-    numbered = ("2", "codex", "s2", "live", f"-S {MAIN} 2:%2")
+    numbered: Bound = ("2", "codex", "s2", "live", f"-S {MAIN} 2:%2", 7, 200, STARTED)
     config = fleet(tmp_path, monkeypatch, ALDER_LIVE, numbered, agents=(two, ALDER))
-    monkeypatch.setattr(terminal, "command", Answers(envelope(), main="%1 alder\n%2 2\n"))
+    run = Answers(envelope(), main="%1 90 $4 alder\n%2 190 $5 2\n")
+    monkeypatch.setattr(terminal, "command", run)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
 
     def typed(prompt: str) -> str:
@@ -460,7 +569,7 @@ def menu(
         raise answer
 
     monkeypatch.setattr("builtins.input", typed)
-    return config
+    return config, run
 
 
 def test_the_menu_takes_the_number_shown_even_when_a_session_is_named_like_one(
@@ -469,21 +578,63 @@ def test_the_menu_takes_the_number_shown_even_when_a_session_is_named_like_one(
     capsys: pytest.CaptureFixture[str],
     attached: list[list[str]],
 ) -> None:
-    config = menu(tmp_path, monkeypatch, "2")
+    config, _ = menu(tmp_path, monkeypatch, "2")
     main(["attach", "--config", str(config)])
     shown = capsys.readouterr().out.splitlines()
     assert [line.split()[:2] for line in shown[1:]] == [["1", "2"], ["2", "alder"]]
-    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "=alder"]]
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
 
 
-@pytest.mark.parametrize("answer", ["0", "3", "alder", "²", "", EOFError, KeyboardInterrupt])
+@pytest.mark.parametrize(
+    "answer", ["0", "3", "alder", "²", "", "9" * 5000, EOFError, KeyboardInterrupt]
+)
 def test_the_menu_refuses_anything_but_a_number_on_the_list(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     attached: list[list[str]],
     answer: str | type[BaseException],
 ) -> None:
-    config = menu(tmp_path, monkeypatch, answer)
+    config, _ = menu(tmp_path, monkeypatch, answer)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert attached == []
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        "%3 190 $3 alder\n%2 190 $5 2\n",
+        "%1 190 $0 alder\n%2 190 $5 2\n",
+        "%2 190 $5 2\n",
+    ],
+)
+def test_a_session_replaced_while_the_menu_waited_is_not_attached_to(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    later: str,
+) -> None:
+    config, run = menu(tmp_path, monkeypatch, "2")
+    run.panes[MAIN].append(later)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder changed while you chose; run it again\n"
+    )
+    assert attached == []
+
+
+def test_a_binding_replaced_while_the_menu_waited_is_not_attached_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
+) -> None:
+    config, _ = menu(tmp_path, monkeypatch, "2")
+    path = tmp_path / "state/bellhop/bellhop.sqlite"
+
+    def typed(prompt: str) -> str:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE bindings SET session_id = 'next' WHERE agent = 'alder'")
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
     assert main(["attach", "--config", str(config)]) == 1
     assert attached == []
 
@@ -492,7 +643,7 @@ def test_attach_without_a_name_needs_a_terminal_and_something_to_attach_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
-    monkeypatch.setattr(terminal, "command", Answers(envelope(), main="%1 alder\n"))
+    monkeypatch.setattr(terminal, "command", Answers(envelope(), main="%1 90 $4 alder\n"))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert main(["attach", "--config", str(config)]) == 1
     assert capsys.readouterr().err == "slimemold attach: name a session, or run it in a terminal\n"
@@ -505,7 +656,7 @@ def test_attach_says_so_when_tmux_cannot_be_started(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
-    monkeypatch.setattr(terminal, "command", Answers(main="%1 alder\n"))
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
 
     def missing(file: str, argv: Sequence[str]) -> None:
         raise FileNotFoundError("tmux")
