@@ -20,6 +20,7 @@ from slimemold import (
     poll_memory,
     queries,
     service_policy,
+    terminal,
     trace_links,
     triggers,
 )
@@ -187,6 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_dispatch(commands)
+    terminal.add_parsers(commands)
     add_poll(commands, config_home)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
@@ -1028,6 +1030,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
         "dispatch": lambda: run_dispatch(args),
+        "sessions": lambda: terminal.run_sessions(args),
+        "attach": lambda: terminal.run_attach(args),
     }
     if args.command in queries:
         return queries[args.command]()

@@ -5,8 +5,8 @@ import stat
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
-from contextlib import closing, nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
@@ -285,14 +285,16 @@ def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
     return current
 
 
-def snapshot_bindings(
+@contextmanager
+def readable_store(
     path: Path, *, scratch_dir: Path | None = None
-) -> tuple[StoreVersion, dict[str, Binding]]:
+) -> Iterator[tuple[StoreVersion, Path, bool]]:
     source = store_version(path)
     database, wal, _ = source
     # SQLite's ordinary read-only open can write WAL sidecars.
     if wal is None or not wal.size:
-        return source, read_bindings(path, immutable=True)
+        yield source, path, True
+        return
     scratch = (
         tempfile.TemporaryDirectory(prefix="slimemold-health-", dir="/tmp")
         if scratch_dir is None
@@ -304,7 +306,14 @@ def snapshot_bindings(
         copy_snapshot_file(companion(path, "-wal"), companion(snapshot, "-wal"), wal)
         if source != store_version(path):
             raise ValueError("Bellhop database changed while taking snapshot")
-        return source, read_bindings(snapshot, immutable=False)
+        yield source, snapshot, False
+
+
+def snapshot_bindings(
+    path: Path, *, scratch_dir: Path | None = None
+) -> tuple[StoreVersion, dict[str, Binding]]:
+    with readable_store(path, scratch_dir=scratch_dir) as (source, readable, immutable):
+        return source, read_bindings(readable, immutable=immutable)
 
 
 def consistent_pair(cohort: Sequence[Member]) -> bool:
