@@ -22,6 +22,7 @@ from slimemold.digest import (
     save_progress,
     section,
 )
+from slimemold.updates import Entry, Leftover
 
 NOW = datetime(2027, 1, 15, 8, 5)
 SETTINGS = DigestSettings("digest", time(8, 0), ())
@@ -223,6 +224,13 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
                 tuple(f"{n}. " + "o" * 300 for n in range(40)),
             ),
             {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
+            {
+                f"o/{'r' * 90}{n:02}": Entry(
+                    int(NOW.timestamp()),
+                    tuple(Leftover("o/r", m, "major", True) for m in range(1, 30)),
+                )
+                for n in range(20)
+            },
         ),
         NOW,
     )
@@ -232,10 +240,11 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
         ("Finished sin", 5, "37 more follow in the next digest."),
         ("The plan, in", 6, "and 36 more open items"),
         ("Next:", 14, "and 8 more"),
+        ("Dependency u", 4, "and 18 more repositories"),
         (f"New in {'d' * 5}", 5, "and new files in 5 more directories"),
     ]
-    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 279]
-    assert parts[4][0] == f"New in {'d' * 39}…: 9 new files"
+    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 194, 279]
+    assert parts[5][0] == f"New in {'d' * 39}…: 9 new files"
     assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
     assert drafted.pending.seen[BOARD] == sorted(f"Done {n} " + "d" * 300 for n in range(3))
     assert len(drafted.pending.text) < 3500
@@ -348,3 +357,93 @@ def test_progress_is_read_back_and_damaged_progress_is_left_alone(tmp_path: Path
         with pytest.raises(ValueError, match="unreadable digest state"):
             load_progress(path)
         assert path.read_text() == text
+
+
+AT = int(NOW.timestamp()) - 600
+
+
+def updates_text(listing: dict[str, Entry]) -> list[str]:
+    drafted = draft(SETTINGS, Progress("2027-01-14", {}), Sources({}, None, {}, listing), NOW)
+    assert drafted.pending is not None
+    return drafted.pending.text.splitlines()[2:]
+
+
+def waiting(slug: str, *numbers: int, reason: str = "major") -> tuple[Leftover, ...]:
+    return tuple(Leftover(slug, number, reason) for number in numbers)
+
+
+def test_the_digest_lists_the_updates_that_wait_by_repository() -> None:
+    web = (Leftover("o/web", 9, "maintainer path"), Leftover("o/web", 11, "major", True))
+    cli = (Leftover("o/cli", 3, "no auto-merge"), Leftover("o/cli", 4, "no checks"))
+    listing = {
+        "o/web": Entry(AT, web),
+        "o/quiet": Entry(AT, ()),
+        "o/cli": Entry(AT, cli),
+        "o/broken": Entry(AT, None),
+    }
+    assert updates_text(listing) == [
+        "Dependency updates waiting for you:",
+        "broken: could not be read",
+        "cli: #3 (not auto-merged), #4 (no checks ran)",
+        "web: #9 (your path), #11 (major version, partly read)",
+    ]
+
+
+def test_a_digest_with_nothing_waiting_has_no_updates_part() -> None:
+    assert updates_text({}) == []
+    assert updates_text({"o/quiet": Entry(AT, ())}) == []
+
+
+def test_a_repository_with_many_updates_names_the_first_and_counts_the_rest() -> None:
+    listing = {
+        "o/a": Entry(AT, waiting("o/a", *range(1, 21))),
+        "o/b": Entry(AT, waiting("o/b", 7)),
+    }
+    assert updates_text(listing) == [
+        "Dependency updates waiting for you:",
+        "a: #1 (major version), #2 (major version), and 18 more",
+        "b: #7 (major version)",
+    ]
+
+
+def test_a_repository_with_more_open_pull_requests_than_were_read_says_so() -> None:
+    listing = {
+        "o/full": Entry(AT, (), cut=True),
+        "o/some": Entry(AT, waiting("o/some", 5), cut=True),
+    }
+    assert updates_text(listing) == [
+        "Dependency updates waiting for you:",
+        "full: more are open than were read",
+        "some: #5 (major version), more are open than were read",
+    ]
+
+
+def test_a_repository_read_long_ago_says_how_long() -> None:
+    recent = Entry(int(NOW.timestamp()) - 26 * 3600 + 1, waiting("o/web", 9))
+    assert updates_text({"o/web": recent})[1] == "web: #9 (major version)"
+    old = Entry(int(NOW.timestamp()) - 30 * 3600, waiting("o/web", 9))
+    assert updates_text({"o/web": old})[1] == "web: #9 (major version), read 30h ago"
+
+
+def test_a_crowded_row_keeps_its_count_and_its_notes_and_drops_names_first() -> None:
+    stale = int(NOW.timestamp()) - 30 * 3600
+    partly = tuple(Leftover("o/web", n, "no auto-merge", True) for n in range(1, 21))
+    one = updates_text({"o/web": Entry(stale, partly, cut=True)})[1]
+    assert one == "web: 20 waiting, more are open than were read, read 30h ago"
+    plain = tuple(Leftover("o/web", n, "major") for n in range(1, 21))
+    two = updates_text({"o/web": Entry(stale, plain)})[1]
+    assert two == "web: #1 (major version), #2 (major version), and 18 more, read 30h ago"
+    long_name = "o/" + "r" * 60
+    named = updates_text({long_name: Entry(stale, partly, cut=True)})[1]
+    assert named == f"{'r' * 19}…: 20 waiting, more are open than were read, read 30h ago"
+    assert max(len(one), len(two), len(named)) <= 80
+
+
+def test_the_updates_part_keeps_to_its_share_and_counts_the_repositories_left_out() -> None:
+    listing = {f"o/repo-{n:02}": Entry(AT, waiting(f"o/repo-{n:02}", 1, 2, 3)) for n in range(12)}
+    lines = updates_text(listing)
+    assert lines[0] == "Dependency updates waiting for you:"
+    assert lines[1] == "repo-00: #1 (major version), #2 (major version), and 1 more"
+    assert lines[-1] == f"and {12 - (len(lines) - 2)} more repositories"
+    assert 2 < len(lines) < 14
+    assert len("\n".join(lines)) <= 250

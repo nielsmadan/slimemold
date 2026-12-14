@@ -1,9 +1,12 @@
+import json
 import re
 import tomllib
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.poll import Pull, Repo, Snapshot
+from slimemold.sync import replace_file
 
 NAME = "updates.toml"
 PROTECTED = (".github/workflows/",)
@@ -95,3 +98,118 @@ def describe(item: Leftover) -> dict[str, object]:
         "incomplete": item.incomplete,
         "to": [],
     }
+
+
+LIST = "updates.json"
+VERSION = 2
+REFRESH = 3600
+REASONS = (MAINTAINER_PATH, MAJOR, NO_AUTO_MERGE, NO_CHECKS)
+Line = dict[str, object]
+
+
+@dataclass(frozen=True)
+class Entry:
+    at: int
+    waiting: tuple[Leftover, ...] | None
+    cut: bool = False
+
+
+Listing = Mapping[str, Entry]
+
+
+def due(listing: Listing, repos: Sequence[Repo], now: float) -> Repo | None:
+    oldest = min(repos, key=lambda repo: listing[repo.slug].at if repo.slug in listing else 0)
+    read = listing.get(oldest.slug)
+    return oldest if read is None or now - read.at >= REFRESH else None
+
+
+def entry(
+    settings: Settings, maintainer: str, repo: Repo, read: Callable[[Repo], Snapshot], now: int
+) -> tuple[Entry, Line | None]:
+    try:
+        snapshot = read(repo)
+    except (ValueError, OSError, RuntimeError) as exc:
+        line: Line = {
+            "event": "poll",
+            "status": "updates-unread",
+            "repo": repo.slug,
+            "error": str(exc),
+        }
+        return Entry(now, None), line
+    found = tuple(leftovers(settings, maintainer, repo, snapshot))
+    return Entry(now, found, snapshot.truncated), None
+
+
+def encode(listing: Listing, settings: Settings) -> Line:
+    return {
+        "version": VERSION,
+        "bots": list(settings.bots),
+        "protected": list(settings.protected),
+        "repos": {
+            slug: {
+                "at": read.at,
+                "cut": read.cut,
+                "waiting": None
+                if read.waiting is None
+                else [
+                    {"number": item.number, "reason": item.reason, "incomplete": item.incomplete}
+                    for item in read.waiting
+                ],
+            }
+            for slug, read in listing.items()
+        },
+    }
+
+
+def leftover_of(slug: str, item: object) -> Leftover:
+    if not isinstance(item, dict) or item.keys() != {"number", "reason", "incomplete"}:
+        raise TypeError("unexpected update")
+    number, reason, incomplete = item["number"], item["reason"], item["incomplete"]
+    known = type(number) is int and 0 < number < 2**31 and reason in REASONS
+    if not known or type(incomplete) is not bool:
+        raise TypeError("unexpected update")
+    return Leftover(slug, number, reason, incomplete)
+
+
+def entry_of(slug: str, value: object) -> Entry:
+    if not isinstance(value, dict) or value.keys() != {"at", "cut", "waiting"}:
+        raise TypeError("unexpected repository")
+    at, cut, waiting = value["at"], value["cut"], value["waiting"]
+    listed = waiting is None or isinstance(waiting, list)
+    if type(at) is not int or not 0 <= at < 2**40 or type(cut) is not bool or not listed:
+        raise TypeError("unexpected repository")
+    found = None if waiting is None else tuple(leftover_of(slug, item) for item in waiting)
+    return Entry(at, found, cut)
+
+
+def decode(data: object, settings: Settings) -> dict[str, Entry]:
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        raise TypeError("unexpected version")
+    if (data.get("bots"), data.get("protected")) != (list(settings.bots), list(settings.protected)):
+        raise ValueError("listed under other settings")
+    repos = data.get("repos")
+    if not isinstance(repos, dict) or not all(isinstance(slug, str) for slug in repos):
+        raise TypeError("unexpected shape")
+    return {slug: entry_of(slug, value) for slug, value in repos.items()}
+
+
+def kept(path: Path, settings: Settings) -> dict[str, Entry]:
+    try:
+        stored = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    try:
+        return decode(json.loads(stored.decode("utf-8")), settings)
+    except (ValueError, TypeError):
+        return {}
+
+
+def load(path: Path, settings: Settings) -> dict[str, Entry]:
+    try:
+        return kept(path, settings)
+    except OSError:
+        return {}
+
+
+def save(path: Path, listing: Listing, settings: Settings) -> None:
+    replace_file(path, json.dumps(encode(listing, settings)))

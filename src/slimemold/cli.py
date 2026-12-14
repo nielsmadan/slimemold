@@ -56,6 +56,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
+from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
@@ -580,6 +581,14 @@ def send_digest(paths: ClockPaths, now: datetime) -> None:
         to_stderr(json.dumps(error_event("digest", exc)))
 
 
+def listed_updates(paths: ClockPaths) -> dict[str, updates.Entry]:
+    try:
+        enabled = updates.load_settings(paths.config_home / "slimemold" / updates.NAME)
+    except (OSError, ValueError):
+        return {}
+    return updates.load(paths.state_dir / updates.LIST, enabled) if enabled else {}
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
@@ -595,6 +604,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 listing(settings.watch),
                 None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
                 {name: read_notes(file) for name, file in settings.next},
+                listed_updates(paths),
             ),
             now,
         )
@@ -821,12 +831,52 @@ def run_poll_job(
         if recipients is not None:
             recipients = recipients & loaded.clock_recipients
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
+    deadline = time.monotonic() + POLL_SECONDS
     try:
         with alerts_lock(paths.state_dir / "poll.lock"):
-            return poll_once(delivery, sink)
+            code = poll_once(delivery, sink)
     except BlockingIOError:
         sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
         return 0
+    list_updates(
+        config.with_name(updates.NAME), settings, paths.state_dir / updates.LIST, sink, deadline
+    )
+    return code
+
+
+def list_updates(
+    config: Path, settings: PollSettings, path: Path, sink: Sink, deadline: float
+) -> None:
+    now = int(time.time())
+
+    def read(asked: PollRepo) -> Snapshot:
+        return fetch_with_updates(asked.slug, token_for(asked.slug, os.environ))
+
+    try:
+        bots = updates.load_settings(config)
+        with alerts_lock(path.with_suffix(".lock")):
+            if bots is None:
+                path.unlink(missing_ok=True)
+                return
+            listing = updates.kept(path, bots)
+            repo = updates.due(listing, settings.repos, now)
+            if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
+                return
+            found, line = updates.entry(bots, settings.maintainer, repo, read, now)
+            current = updates.load_settings(config)
+            if current != bots:
+                if current is None:
+                    path.unlink(missing_ok=True)
+                return
+            watched = {known.slug for known in settings.repos}
+            still = {slug: seen for slug, seen in listing.items() if slug in watched}
+            updates.save(path, {**still, repo.slug: found}, bots)
+    except BlockingIOError:
+        return
+    except (OSError, ValueError) as exc:
+        line = {"event": "poll", "status": "updates-unread", "error": str(exc)}
+    if line is not None:
+        sink.write(stamp(line, now))
 
 
 @dataclass(frozen=True)

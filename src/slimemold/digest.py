@@ -2,11 +2,12 @@ import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from pathlib import Path
 
 from slimemold.layout import valid_name
+from slimemold.updates import Entry, Leftover
 
 NAMES = 5
 LINE = 200
@@ -18,6 +19,18 @@ DONE_ROOM = 700
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 FILES_ROOM = 300
+UPDATES_ROOM = 250
+UPDATES_OLD = 26 * 3600
+UPDATES_SHOWN = 2
+UPDATE_LINE = 80
+MORE_OPEN = "more are open than were read"
+UPDATE_NAME = 20
+WHY = {
+    "maintainer path": "your path",
+    "major": "major version",
+    "no auto-merge": "not auto-merged",
+    "no checks": "no checks ran",
+}
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
@@ -44,6 +57,7 @@ class Sources:
     files: Mapping[str, Sequence[str]]
     backlog: Backlog | None
     notes: Mapping[str, str | None]
+    updates: Mapping[str, Entry] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -290,6 +304,42 @@ def files_part(lines: Sequence[str]) -> list[str]:
     return part("", lines, FILES_ROOM, "and new files in {count} more directories")[0]
 
 
+def update_words(item: Leftover) -> str:
+    why = WHY.get(item.reason, item.reason)
+    return f"#{item.number} ({why}{', partly read' if item.incomplete else ''})"
+
+
+def repository_line(slug: str, read: Entry, now: datetime) -> str | None:
+    name = cut(slug.partition("/")[2] or slug, UPDATE_NAME)
+    age = int(now.timestamp()) - read.at
+    if read.waiting is None:
+        return f"{name}: could not be read"
+    if not read.waiting and not read.cut:
+        return None
+    notes = [
+        *([MORE_OPEN] if read.cut else []),
+        *([f"read {age // 3600}h ago"] if age >= UPDATES_OLD else []),
+    ]
+    count = len(read.waiting)
+    for shown in range(min(UPDATES_SHOWN, count), -1, -1):
+        named = [update_words(item) for item in read.waiting[:shown]]
+        rest = [f"and {count - shown} more"] if shown and count > shown else []
+        bare = [f"{count} waiting"] if not shown and count else []
+        line = f"{name}: {', '.join([*named, *rest, *bare, *notes])}"
+        if len(line) <= UPDATE_LINE:
+            break
+    return line
+
+
+def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:
+    found = (repository_line(slug, read, now) for slug, read in sorted(listing.items()))
+    lines = [cut(line, UPDATE_LINE) for line in found if line is not None]
+    if not lines:
+        return []
+    heading = "Dependency updates waiting for you:"
+    return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
+
+
 def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
     title = [f"Slime Mold, {now:%A %Y-%m-%d}"]
     return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
@@ -316,6 +366,7 @@ def draft(
         [
             *(board if settings.backlog else []),
             next_part(sources.notes),
+            updates_part(sources.updates, now),
             files_part(added(based, files)),
         ],
         now,

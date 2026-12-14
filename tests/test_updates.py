@@ -1,16 +1,32 @@
 import io
 import json
+import time
 import urllib.request
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from slimemold import cli
+from slimemold import cli, github
+from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.poll import Pull, Repo, Snapshot
-from slimemold.updates import Leftover, Settings, leftovers, load_settings, major
+from slimemold.updates import (
+    Entry,
+    Leftover,
+    Settings,
+    due,
+    encode,
+    entry,
+    leftovers,
+    load,
+    load_settings,
+    major,
+    save,
+)
 
 SETTINGS = Settings(("dependabot",))
 REPO = Repo("o/n", "lead", (), "steward", ())
@@ -231,13 +247,19 @@ def answer() -> bytes:
 
 
 @pytest.mark.parametrize(
-    "case", [(False, False, False), (True, False, True), (True, True, False), (False, True, False)]
+    "case",
+    [
+        (False, False, [False]),
+        (True, False, [True]),
+        (True, True, [False, True]),
+        (False, True, [False]),
+    ],
 )
-def test_only_the_enabled_preview_asks_github_for_update_fields(
+def test_update_fields_are_asked_for_only_when_enabled_and_never_by_the_poll_itself(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
-    case: tuple[bool, bool, bool],
+    case: tuple[bool, bool, list[bool]],
 ) -> None:
     enabled, apply, asks_for_files = case
     (tmp_path / "poll.toml").write_text(CONFIG)
@@ -254,6 +276,315 @@ def test_only_the_enabled_preview_asks_github_for_update_fields(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     args = ["poll", "--config", str(tmp_path / "poll.toml"), "--state-dir", str(tmp_path / "state")]
     assert main([*args, "--apply"] if apply else args) == 0
-    assert ["files(" in query for query in queries] == [asks_for_files]
+    assert ["files(" in query for query in queries] == asks_for_files
     kinds = [json.loads(line).get("kind") for line in capsys.readouterr().out.splitlines()]
-    assert kinds.count("update") == int(asks_for_files)
+    assert kinds.count("update") == int(enabled and not apply)
+
+
+MAJOR = replace(GREEN, number=11, title="bump widget from 1.9.3 to 2.0.0")
+OTHER = Repo("o/other", "lead", (), "steward", ())
+
+
+def test_a_repository_is_listed_with_what_waits_and_whether_all_was_seen() -> None:
+    pulls = (GREEN, replace(MAJOR, paths_cut=True))
+    whole = Snapshot("m", "SUCCESS", None, pulls, ())
+    assert entry(SETTINGS, "maintainer", REPO, lambda repo: whole, 1000) == (
+        Entry(1000, (Leftover("o/n", 9, "no auto-merge"), Leftover("o/n", 11, "major", True))),
+        None,
+    )
+    more = replace(Snapshot("m", "SUCCESS", None, (), ()), truncated=True)
+    assert entry(SETTINGS, "maintainer", REPO, lambda repo: more, 1000) == (
+        Entry(1000, (), cut=True),
+        None,
+    )
+
+
+@pytest.mark.parametrize("error", [ValueError("no token"), OSError("down"), RuntimeError("cut")])
+def test_a_repository_that_cannot_be_read_is_recorded_and_logged(error: Exception) -> None:
+    def read(repo: Repo) -> Snapshot:
+        raise error
+
+    assert entry(SETTINGS, "maintainer", REPO, read, 1000) == (
+        Entry(1000, None),
+        {"event": "poll", "status": "updates-unread", "repo": "o/n", "error": str(error)},
+    )
+
+
+def test_the_repository_read_longest_ago_is_due_once_an_hour_has_passed() -> None:
+    assert due({}, (REPO, OTHER), 5000) is REPO
+    assert due({"o/n": Entry(4000, ())}, (REPO, OTHER), 5000) is OTHER
+    both = {"o/n": Entry(4000, ()), "o/other": Entry(1000, None)}
+    assert due(both, (REPO, OTHER), 4599) is None
+    assert due(both, (REPO, OTHER), 4600) is OTHER
+    assert due({**both, "o/other": Entry(4500, ())}, (REPO, OTHER), 7600) is REPO
+
+
+def test_the_list_survives_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "updates.json"
+    assert load(path, SETTINGS) == {}
+    listing = {
+        "o/n": Entry(1000, (Leftover("o/n", 11, "major", True),), cut=True),
+        "o/other": Entry(2000, None),
+    }
+    save(path, listing, SETTINGS)
+    assert load(path, SETTINGS) == listing
+
+
+def stored(change: Callable[[dict[str, Any]], None]) -> str:
+    data: dict[str, Any] = json.loads(
+        json.dumps(encode({"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}, SETTINGS))
+    )
+    change(data)
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda data: data.update(version=1),
+        lambda data: data.update(bots=["renovate"]),
+        lambda data: data.update(protected=[]),
+        lambda data: data.pop("bots"),
+        lambda data: data.update(repos=[]),
+        lambda data: data["repos"]["o/n"].update(at="1000"),
+        lambda data: data["repos"]["o/n"].update(at=-1),
+        lambda data: data["repos"]["o/n"].update(cut=1),
+        lambda data: data["repos"]["o/n"].update(later=True),
+        lambda data: data["repos"]["o/n"].update(waiting={}),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=10**30),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=True),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(number=0),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(reason="look here: http://x"),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(incomplete="no"),
+        lambda data: data["repos"]["o/n"]["waiting"][0].update(title="x"),
+        lambda data: data["repos"]["o/n"].update(waiting=["text"]),
+    ],
+)
+def test_a_list_with_anything_unexpected_in_it_reads_as_empty(
+    tmp_path: Path, change: Callable[[dict[str, Any]], None]
+) -> None:
+    path = tmp_path / "updates.json"
+    path.write_text(stored(change))
+    assert load(path, SETTINGS) == {}
+    path.write_text(stored(lambda data: None))
+    assert load(path, SETTINGS) == {"o/n": Entry(1000, (Leftover("o/n", 11, "major"),))}
+
+
+TWO = CONFIG + '[repo."o/m"]\nlead = "lead"\n'
+
+
+class Scheduled:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root, self.now, self.queries = tmp_path, [10_000.0], []  # type: ignore[var-annotated]
+        self.replies: dict[str, bytes] = {}
+        (tmp_path / "poll.toml").write_text(TWO)
+        (tmp_path / "updates.toml").write_text('bots = ["dependabot"]\n')
+        monkeypatch.setattr(urllib.request, "urlopen", self.opened)
+        monkeypatch.setattr(time, "time", lambda: self.now[0])
+        monkeypatch.setenv("GH_TOKEN_O", "secret")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+
+    def opened(self, request: urllib.request.Request, timeout: float) -> object:
+        asked = json.loads(request.data)  # type: ignore[arg-type]
+        kind = "update" if "files(" in asked["query"] else "poll"
+        self.queries.append((kind, asked["variables"]["name"]))
+        return closing(
+            io.BytesIO(self.replies.get(f"{kind}:{asked['variables']['name']}", answer()))
+        )
+
+    def run(self) -> tuple[int, list[tuple[str, str]]]:
+        del self.queries[:]
+        args = ["poll", "--apply", "--config", str(self.root / "poll.toml")]
+        return main([*args, "--state-dir", str(self.root / "state")]), list(self.queries)
+
+    def listed(self) -> dict[str, Entry]:
+        return load(self.root / "state/updates.json", SETTINGS)
+
+
+@pytest.fixture
+def scheduled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Scheduled:
+    return Scheduled(tmp_path, monkeypatch)
+
+
+BOTH = [("poll", "n"), ("poll", "m")]
+
+
+def test_each_scheduled_poll_reads_the_updates_of_one_repository_that_is_due(
+    scheduled: Scheduled,
+) -> None:
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert scheduled.listed() == {"o/n": Entry(10_000, (Leftover("o/n", 9, "major"),))}
+    scheduled.now[0] = 10_300
+    assert scheduled.run() == (0, [*BOTH, ("update", "m")])
+    assert list(scheduled.listed()) == ["o/n", "o/m"]
+    scheduled.now[0] = 10_600
+    assert scheduled.run() == (0, BOTH)
+    scheduled.now[0] = 13_600
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert scheduled.listed()["o/n"].at == 13_600
+
+
+def test_updates_that_cannot_be_read_or_kept_never_change_the_polls_result(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    broken = json.dumps({"errors": [{"message": "files"}], "data": None}).encode()
+    scheduled.replies["update:n"] = broken
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(line["status"], line.get("repo")) for line in lines] == [
+        ("baseline", "o/n"),
+        ("baseline", "o/m"),
+        ("updates-unread", "o/n"),
+    ]
+    assert scheduled.listed() == {"o/n": Entry(10_000, None)}
+    (scheduled.root / "state/updates.json").unlink()
+    (scheduled.root / "state/updates.json").mkdir()
+    scheduled.now[0] = 10_300
+    code, _ = scheduled.run()
+    said = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (code, [line["status"] for line in said]) == (0, ["updates-unread"])
+    assert (scheduled.root / "state/poll.json").exists()
+
+
+def test_a_wrong_updates_file_is_reported_and_the_poll_goes_on(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (scheduled.root / "updates.toml").write_text("bots = []\n")
+    assert scheduled.run() == (0, BOTH)
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[-1]["status"] == "updates-unread"
+    assert "bots: expected at least one login" in lines[-1]["error"]
+
+
+def test_switching_updates_off_removes_the_list(scheduled: Scheduled) -> None:
+    assert scheduled.run()[0] == 0
+    assert scheduled.listed() != {}
+    (scheduled.root / "updates.toml").unlink()
+    assert scheduled.run() == (0, BOTH)
+    assert not (scheduled.root / "state/updates.json").exists()
+
+
+def test_a_repository_taken_out_of_the_config_leaves_the_list(scheduled: Scheduled) -> None:
+    scheduled.run()
+    scheduled.now[0] = 10_300
+    scheduled.run()
+    (scheduled.root / "poll.toml").write_text(CONFIG)
+    scheduled.now[0] = 13_700
+    assert scheduled.run() == (0, [("poll", "n"), ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
+
+
+def test_the_list_is_not_read_when_too_little_of_the_polls_time_is_left(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "POLL_SECONDS", github.TIMEOUT - 1)
+    assert scheduled.run() == (0, BOTH)
+    assert scheduled.listed() == {}
+
+
+def test_the_list_is_read_after_the_polls_lock_is_free(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    held: list[bool] = []
+    real = github.fetch_with_updates
+
+    def fetching(slug: str, token: str) -> Snapshot:
+        try:
+            with lock(scheduled.root / "state/poll.lock"):
+                held.append(False)
+        except BlockingIOError:
+            held.append(True)
+        return real(slug, token)
+
+    monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
+    assert scheduled.run()[0] == 0
+    assert held == [False]
+
+
+def test_a_second_run_does_not_read_updates_while_another_is_at_it(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (scheduled.root / "state").mkdir()
+    with lock(scheduled.root / "state/updates.lock"):
+        assert scheduled.run() == (0, BOTH)
+    said = [json.loads(line)["status"] for line in capsys.readouterr().out.splitlines()]
+    assert said == ["baseline", "baseline"]
+    assert scheduled.listed() == {}
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+
+
+def test_a_list_that_cannot_be_read_is_kept_and_reported_not_replaced(
+    scheduled: Scheduled, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scheduled.run()
+    scheduled.now[0] = 10_300
+    scheduled.run()
+    path = scheduled.root / "state/updates.json"
+    before = path.read_bytes()
+    path.chmod(0)
+    capsys.readouterr()
+    scheduled.now[0] = 13_700
+    code, queries = scheduled.run()
+    unreadable = load(path, SETTINGS)
+    path.chmod(0o600)
+    assert unreadable == {}
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert (code, queries, [line["status"] for line in lines]) == (0, BOTH, ["updates-unread"])
+    assert path.read_bytes() == before
+    assert list(scheduled.listed()) == ["o/n", "o/m"]
+
+
+def test_a_damaged_list_is_started_again(scheduled: Scheduled) -> None:
+    (scheduled.root / "state").mkdir()
+    (scheduled.root / "state/updates.json").write_text("{")
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
+
+
+def test_a_list_with_bytes_that_are_not_text_is_started_again(scheduled: Scheduled) -> None:
+    (scheduled.root / "state").mkdir()
+    path = scheduled.root / "state/updates.json"
+    path.write_bytes(b"\xff\xfe{")
+    assert load(path, SETTINGS) == {}
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert list(scheduled.listed()) == ["o/n"]
+
+
+@pytest.mark.parametrize("later", [None, 'bots = ["renovate"]\n'])
+def test_updates_read_while_the_settings_changed_are_not_kept(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch, later: str | None
+) -> None:
+    real = github.fetch_with_updates
+    switch = scheduled.root / "updates.toml"
+
+    def fetching(slug: str, token: str) -> Snapshot:
+        found = real(slug, token)
+        if later is None:
+            switch.unlink()
+        else:
+            switch.write_text(later)
+        return found
+
+    monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert not (scheduled.root / "state/updates.json").exists()
+
+
+def test_switching_off_waits_for_a_run_that_is_reading_and_then_removes_the_list(
+    scheduled: Scheduled,
+) -> None:
+    scheduled.run()
+    path = scheduled.root / "state/updates.json"
+    (scheduled.root / "updates.toml").unlink()
+    with lock(scheduled.root / "state/updates.lock"):
+        assert scheduled.run() == (0, BOTH)
+        assert path.exists()
+    assert scheduled.run() == (0, BOTH)
+    assert not path.exists()
+
+
+def test_a_list_read_under_other_settings_is_not_reported(scheduled: Scheduled) -> None:
+    scheduled.run()
+    assert list(scheduled.listed()) == ["o/n"]
+    other = Settings(("renovate",))
+    assert load(scheduled.root / "state/updates.json", other) == {}
