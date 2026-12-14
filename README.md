@@ -338,6 +338,8 @@ The receipt records intent. Launch admission and startup verification are pendin
 
 For lifecycle fixtures, `slimemold.dispatch.begin_attempt(directory, receipt)` commits one pre-launch attempt ID for an existing request. The call that creates the row returns `created=True` after commit. A retry, including after a lost reply, returns the same ID with `created=False`. The ID lets a caller reconcile an ambiguous start. The preceding build can still read and write requests in a database containing the optional `attempts` table.
 
+A launcher fixture passes its own observed owner and child PID/start pairs to `slimemold.attempt_members.pin_launch(directory, attempt_id, launch_key, started)`. A Pi member has one owner and a null child. Codex requires both server and terminal, each with a host and child. The operation matches the observations to a stable set of launch records and checks the live process table before storing the member nonces and generations together. Repeating the operation with matching evidence returns the original pins. To recover the historical pins after exit or loss of the start reply, use `recover_launch(directory, attempt_id)`. Both operations use the dispatch writer transaction. Readiness, route verification and shutdown still require independent evidence.
+
 ## Development
 
 ```
