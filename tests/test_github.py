@@ -152,6 +152,16 @@ def test_merges_older_than_the_pages_read_are_marked_as_cut() -> None:
     assert snapshot.merges_cut
 
 
+def test_paging_stops_when_time_is_up_and_marks_the_list_as_cut() -> None:
+    pages = [merged_page(range(n, n + 1), 9, f"c{n}") for n in range(4)]
+    send, asked = paged(pages)
+    snapshot = github.fetch(
+        "o/n", "t", send, since="2026-01-06T00:00:00Z", expired=lambda: len(asked) >= 2
+    )
+    assert asked == [None, "c0"]
+    assert snapshot.merges_cut
+
+
 def test_an_earlier_page_with_errors_is_refused() -> None:
     def send(body: bytes, token: str) -> bytes:
         if "after" in json.loads(body)["variables"]:

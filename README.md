@@ -279,7 +279,7 @@ Only pull requests opened by `dev` count. One line of JSON is printed per findin
 |---|---|---|---|
 | `review` | open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
 | `changes` | `review` or `niels` asked for changes on the head commit | review | the pull request's agent |
-| `niels` | `niels` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review was requested again | round, counted by that person's reviews | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `niels` | `niels` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
@@ -296,7 +296,7 @@ The agent is found the way `slimemold exit` finds its caller: the one live Bellh
 
 GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
 
-A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. Titles, branch names and other text from GitHub never appear in a finding.
+A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
 Each repository costs one GraphQL query over HTTPS. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped`. A run by a scheduler needs a hard limit from outside.
 

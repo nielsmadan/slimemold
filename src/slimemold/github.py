@@ -53,7 +53,7 @@ query($owner: String!, $name: String!, $after: String!) {
   }
 }
 """
-PAGES = 4
+PAGES = 20
 
 CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
@@ -188,7 +188,13 @@ def snapshot(reply: Mapping[str, object]) -> Snapshot:
     return repository(reply, first_page)[0]
 
 
-def fetch(slug: str, token: str, send: Post = post, since: str = "") -> Snapshot:
+def fetch(
+    slug: str,
+    token: str,
+    send: Post = post,
+    since: str = "",
+    expired: Callable[[], bool] = lambda: False,
+) -> Snapshot:
     owner, _, name = slug.partition("/")
 
     def ask(query: str, **more: str) -> object:
@@ -202,7 +208,7 @@ def fetch(slug: str, token: str, send: Post = post, since: str = "") -> Snapshot
     found, oldest, cursor = repository(ask(QUERY), first_page)
     merges = found.merges
     for _ in range(PAGES):
-        if not since or cursor is None or oldest <= since:
+        if not since or cursor is None or oldest <= since or expired():
             break
         page, oldest, cursor = repository(
             ask(EARLIER, after=cursor),

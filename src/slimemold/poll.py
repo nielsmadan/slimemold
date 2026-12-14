@@ -164,9 +164,11 @@ class Seen:
     red_head: str | None = None
     conflicted: bool = False
     answered: tuple[str, ...] = ()
-    niels_after: str | None = None
+    niels_head: str | None = None
     niels_rounds: int = 0
     niels: bool = False
+    niels_asked: bool = False
+    niels_renewed: bool = False
     unclaimed: int = 0
 
 
@@ -294,14 +296,20 @@ def observe_pull(
         seen = replace(seen, unclaimed=runs)
     if pull.mergeable == "MERGEABLE":
         seen = replace(seen, conflicted=False)
-    after = "" if niels is None else f"{niels.commit}:{niels.state}"
-    due = niels is None or niels.commit != pull.head or settings.niels in pull.requested
-    if waits_for_niels(settings, repo, pull, seen) and due and seen.niels_after != after:
+    requested = settings.niels in pull.requested
+    renewed = seen.niels_renewed or (requested and not seen.niels_asked)
+    seen = replace(seen, niels_asked=requested, niels_renewed=renewed)
+    due = niels is None or niels.commit != pull.head or requested
+    if (
+        waits_for_niels(settings, repo, pull, seen)
+        and due
+        and (renewed or seen.niels_head != pull.head)
+    ):
         round_ = seen.niels_rounds + 1
         name = repo.slug.partition("/")[2]
         key = f"{name}-pr-{pull.number}-review" + ("" if round_ == 1 else f"-{round_}")
         event("niels", str(round_), alert=key)
-        seen = replace(seen, niels_after=after, niels_rounds=round_)
+        seen = replace(seen, niels_head=pull.head, niels_rounds=round_, niels_renewed=False)
     return events, seen, turns
 
 
@@ -325,8 +333,9 @@ def observe(
             settings, repo, pull, known.pulls.get(pull.number, Seen()), turns
         )
         events.extend(found)
+    whole = () if snapshot.merges_cut else snapshot.merges
     merges = sorted(
-        (m for m in snapshot.merges if m.author == settings.dev and m.at > known.merged_at),
+        (m for m in whole if m.author == settings.dev and m.at > known.merged_at),
         key=lambda merge: merge.at,
     )
     for merge in merges:
@@ -342,9 +351,7 @@ def observe(
             Event("red-main", repo.slug, None, snapshot.main, (agent,) if agent else repo.owners)
         )
         red_main = snapshot.main
-    remembered = RepoMemory(
-        red_main, max([known.merged_at, *(m.at for m in snapshot.merges)]), pulls
-    )
+    remembered = RepoMemory(red_main, max([known.merged_at, *(m.at for m in whole)]), pulls)
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 

@@ -18,9 +18,11 @@ SEEN = {
     "red_head": MAYBE_TEXT,
     "conflicted": FLAG,
     "answered": (list,),
-    "niels_after": MAYBE_TEXT,
+    "niels_head": MAYBE_TEXT,
     "niels_rounds": COUNT,
     "niels": FLAG,
+    "niels_asked": FLAG,
+    "niels_renewed": FLAG,
     "unclaimed": COUNT,
 }
 NOTICE = {
