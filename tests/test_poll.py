@@ -199,7 +199,24 @@ def test_an_unclaimed_pull_request_holds_its_author_events(settings: Settings) -
         ("red", 7, ("enki",), None),
         ("conflict", 7, ("enki",), None),
     ]
-    assert held.pulls[7] == Seen()
+    assert held.pulls[7] == Seen(unclaimed=1)
+
+
+def test_the_owners_are_told_once_when_a_pull_request_stays_unclaimed(settings: Settings) -> None:
+    stewards = repo(settings, "o/stewards")
+    memory = RepoMemory()
+    told = []
+    for _ in range(5):
+        outcome = observe(settings, stewards, memory, {}, snap(pull()))
+        told.append([(e.kind, e.to) for e in outcome.events])
+        memory = outcome.memory
+    assert told == [
+        [("unclaimed", ())],
+        [("unclaimed", ())],
+        [("unclaimed", ("enki", "brigid"))],
+        [],
+        [],
+    ]
 
 
 def test_a_claimed_pull_request_is_reviewed_by_another_steward(settings: Settings) -> None:
@@ -232,14 +249,57 @@ def test_niels_is_not_alerted_while_the_steward_wants_changes(settings: Settings
     ]
 
 
-@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED"])
+@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "COMMENTED"])
 def test_niels_stays_involved_after_his_first_review(settings: Settings, state: str) -> None:
     again = pull(head="h2", reviews=(Review("rev", "APPROVED", "h2"), Review("niels", state, "h1")))
     assert sent(settings, "o/project", RepoMemory(), snap(again)) == [
         ("niels", 7, (), "project-pr-7-review")
     ]
-    commented = replace(again, reviews=(again.reviews[0], Review("niels", "COMMENTED", "h1")))
-    assert sent(settings, "o/project", RepoMemory(), snap(commented)) == []
+
+
+def test_niels_stays_involved_once_his_request_was_seen(settings: Settings) -> None:
+    stewards = repo(settings, "o/stewards")
+    asked = pull(requested=frozenset({"niels"}))
+    first = observe(settings, stewards, claimed(), {}, snap(asked))
+    assert [e.kind for e in first.events] == ["review"]
+    approved = pull(reviews=(Review("rev", "APPROVED", "h1"),))
+    later = observe(settings, stewards, first.memory, {}, snap(approved))
+    assert [(e.kind, e.alert) for e in later.events] == [("niels", "stewards-pr-7-review")]
+    assert sent(settings, "o/stewards", claimed(review_head="h1"), snap(approved)) == []
+
+
+def test_a_pull_request_for_niels_alone_never_asks_a_steward(settings: Settings) -> None:
+    alone = replace(repo(settings, "o/stewards"), requested="alone")
+    asked = pull(requested=frozenset({"niels"}), checks="PENDING")
+    first = observe(settings, alone, claimed(), {}, snap(asked))
+    assert first.events == ()
+    green = observe(settings, alone, first.memory, {}, snap(replace(asked, checks="SUCCESS")))
+    assert [(e.kind, e.alert) for e in green.events] == [("niels", "stewards-pr-7-review")]
+    commented = pull(reviews=(Review("niels", "COMMENTED", "h1"),))
+    quiet = observe(settings, alone, green.memory, {}, snap(commented))
+    assert quiet.events == ()
+    cleared = replace(commented, head="h2")
+    again = observe(settings, alone, quiet.memory, {}, snap(cleared))
+    assert [(e.kind, e.alert) for e in again.events] == [("niels", "stewards-pr-7-review-2")]
+    asked_again = replace(commented, requested=frozenset({"niels"}))
+    renewed = observe(settings, alone, green.memory, {}, snap(asked_again))
+    assert [e.alert for e in renewed.events] == ["stewards-pr-7-review-2"]
+    unseen = observe(settings, alone, claimed(), {}, snap(pull(head="h2")))
+    assert [(e.kind, e.to) for e in unseen.events] == [("review", ("brigid",))]
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ('owners = ["enki"]\nrequested = "first"', "requested: expected 'after' or 'alone'"),
+        ('lead = "lead-b"\nreview = "niels"\nrequested = "alone"', "only where a steward"),
+    ],
+)
+def test_requested_names_a_known_path(tmp_path: Path, table: str, message: str) -> None:
+    path = tmp_path / "poll.toml"
+    path.write_text(CONFIG + f'\n[repo."o/more"]\n{table}\n')
+    with pytest.raises(ValueError, match=message):
+        load_settings(path)
 
 
 def test_a_draft_does_not_reach_niels(settings: Settings) -> None:

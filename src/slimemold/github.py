@@ -4,6 +4,7 @@ import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 
 from slimemold.poll import Merge, Pull, Review, Snapshot
 
@@ -34,11 +35,25 @@ query($owner: String!, $name: String!) {
       }
     }
     merged: pullRequests(states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
-      nodes { number mergedAt author { login } }
+      pageInfo { hasNextPage endCursor }
+      nodes { number mergedAt updatedAt author { login } }
     }
   }
 }
 """
+EARLIER = """
+query($owner: String!, $name: String!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    merged: pullRequests(
+      states: MERGED, first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number mergedAt updatedAt author { login } }
+    }
+  }
+}
+"""
+PAGES = 4
 
 CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
@@ -134,35 +149,65 @@ def pull(node: Mapping[str, object]) -> Pull:
     )
 
 
-def snapshot(reply: Mapping[str, object]) -> Snapshot:
+def merged(connection: Mapping[str, object]) -> tuple[tuple[Merge, ...], str, str | None]:
+    nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
+    cursor = None if whole(connection) else str(connection["pageInfo"]["endCursor"])  # type: ignore[index]
+    return (
+        tuple(Merge(int(n["number"]), login(n), str(n["mergedAt"])) for n in nodes),  # type: ignore[call-overload]
+        min((str(n["updatedAt"]) for n in nodes), default=""),
+        cursor,
+    )
+
+
+def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T:
     try:
-        if reply.get("errors"):
+        if reply.get("errors"):  # type: ignore[attr-defined]
             raise Unexpected("it carries errors, so nothing was read from it")
-        repository = reply["data"]["repository"]  # type: ignore[index]
-        head = repository["defaultBranchRef"]["target"]
-        produced = head["associatedPullRequests"]["nodes"]
-        return Snapshot(
-            main=str(head["oid"]),
-            main_checks=rollup(head),
-            main_pull=int(produced[0]["number"]) if produced else None,
-            pulls=tuple(pull(node) for node in repository["open"]["nodes"]),
-            merges=tuple(
-                Merge(int(node["number"]), login(node), str(node["mergedAt"]))
-                for node in repository["merged"]["nodes"]
-            ),
-            truncated=not whole(repository["open"]),
-        )
+        return read(reply["data"]["repository"])  # type: ignore[index]
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
         reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None
 
 
-def fetch(slug: str, token: str, send: Post = post) -> Snapshot:
+def first_page(found: Mapping[str, object]) -> tuple[Snapshot, str, str | None]:
+    head = found["defaultBranchRef"]["target"]  # type: ignore[index]
+    produced = head["associatedPullRequests"]["nodes"]
+    merges, oldest, cursor = merged(found["merged"])  # type: ignore[arg-type]
+    snapshot = Snapshot(
+        main=str(head["oid"]),
+        main_checks=rollup(head),
+        main_pull=int(produced[0]["number"]) if produced else None,
+        pulls=tuple(pull(node) for node in found["open"]["nodes"]),  # type: ignore[index]
+        merges=merges,
+        truncated=not whole(found["open"]),  # type: ignore[arg-type]
+    )
+    return snapshot, oldest, cursor
+
+
+def snapshot(reply: Mapping[str, object]) -> Snapshot:
+    return repository(reply, first_page)[0]
+
+
+def fetch(slug: str, token: str, send: Post = post, since: str = "") -> Snapshot:
     owner, _, name = slug.partition("/")
-    body = json.dumps({"query": QUERY, "variables": {"owner": owner, "name": name}}).encode()
-    answer = send(body, token)
-    try:
-        reply = json.loads(answer)
-    except ValueError:
-        raise Unreachable("GitHub's answer is not JSON") from None
-    return snapshot(reply)
+
+    def ask(query: str, **more: str) -> object:
+        variables = {"owner": owner, "name": name, **more}
+        answer = send(json.dumps({"query": query, "variables": variables}).encode(), token)
+        try:
+            return json.loads(answer)
+        except ValueError:
+            raise Unreachable("GitHub's answer is not JSON") from None
+
+    found, oldest, cursor = repository(ask(QUERY), first_page)
+    merges = found.merges
+    for _ in range(PAGES):
+        if not since or cursor is None or oldest <= since:
+            break
+        page, oldest, cursor = repository(
+            ask(EARLIER, after=cursor),
+            lambda earlier: merged(earlier["merged"]),  # type: ignore[arg-type]
+        )
+        merges = (*merges, *page)
+    cut = bool(since) and cursor is not None and oldest > since
+    return replace(found, merges=merges, merges_cut=cut)
