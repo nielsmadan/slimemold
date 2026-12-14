@@ -447,8 +447,9 @@ def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | None:
     binding = now.bound.get(name) if now.bound else None
     if binding is None or binding != was or binding.target is None:
         return None
+    shown_session, _ = tmux_session(binding, before.panes, before.table)
     session, _ = tmux_session(binding, now.panes, now.table)
-    return (binding.target.socket, session) if session else None
+    return (binding.target.socket, session) if session and session == shown_session else None
 
 
 def run_attach(args: argparse.Namespace) -> int:

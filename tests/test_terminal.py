@@ -603,6 +603,7 @@ def test_the_menu_refuses_anything_but_a_number_on_the_list(
     "later",
     [
         "%3 190 $3 alder\n%2 190 $5 2\n",
+        "%1 90 $7 alder\n%2 190 $5 2\n",
         "%1 190 $0 alder\n%2 190 $5 2\n",
         "%2 190 $5 2\n",
     ],
