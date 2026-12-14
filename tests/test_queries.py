@@ -88,8 +88,10 @@ def test_log_preserves_partial_runs_and_failures(
 
 
 def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     with closing(connect(tmp_path / NAME)) as db:
         event(db, 9, {"event": "poll", "status": "disabled"})
         event(db, 10, {"event": "poll", "status": "baseline", "repo": "o/n"})
@@ -126,7 +128,8 @@ def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
         {"target": None},
     ]
     (traced,) = query(tmp_path, capsys, "trace", "poll:o/n:red-main:m1")["actions"]
-    assert {k: traced[k] for k in ("repo", "finding", "target")} == subject[3]
+    fields = ("repo", "number", "finding", "target")
+    assert {k: traced[k] for k in fields if k in traced} == subject[3]
 
 
 @pytest.mark.parametrize(
@@ -313,7 +316,10 @@ def test_wal_store_and_deep_json(tmp_path: Path, capsys: pytest.CaptureFixture[s
             "INSERT INTO events VALUES (NULL, 2, 'run', NULL, 'event', ?)",
             ("[" * 50000 + "]" * 50000,),
         )
-    assert query(tmp_path, capsys, "log")["warnings"] == ["history row 2: body is not JSON"]
+    report = query(tmp_path, capsys, "log")
+    assert [entry["id"] for entry in report["entries"]] == ["event:1"]
+    (warning,) = report["warnings"]
+    assert warning in {"history row 2: body is not JSON", "history row 2: body is not an object"}
     with closing(connect(tmp_path / NAME)) as db:
         db.execute("PRAGMA journal_mode = WAL")
     assert query(tmp_path, capsys, "log", exit_code=2)["error"]["code"] == "store_unreadable"

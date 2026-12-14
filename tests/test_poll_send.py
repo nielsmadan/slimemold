@@ -52,6 +52,8 @@ class World:
         self.asked: list[str] = []
         self.on_dm: Callable[[], None] = lambda: None
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
         monkeypatch.setenv("GH_TOKEN_O", "secret")
         monkeypatch.delenv("SLIMEMOLD_ALERT_COMMAND", raising=False)
         monkeypatch.setattr(cli, "fetch", self.fetch)
@@ -145,6 +147,9 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     assert main(["trace", "poll:o/n#7:review:h2", "--state-dir", str(world.state)]) == 0
     trace = json.loads(capsys.readouterr().out)
     assert trace["trigger"]["target"] == "enki"
+    assert [(a["repo"], a["number"], a["finding"]) for a in trace["actions"]] == [
+        ("o/n", 7, "review")
+    ]
 
 
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
