@@ -510,9 +510,45 @@ def test_a_red_main_is_told_once(world: World) -> None:
     assert [world.run(), world.run()] == [0, 0]
     text = (
         "From the clock, about pull requests:\n"
-        "- o/n: the default branch has failed checks, and only you were told: https://github.com/o/n/actions"
+        "- o/n: the default branch has failed checks, and it is yours to look into: https://github.com/o/n/actions"
     )
     assert world.dms == [("lead", text)]
+
+
+OWNED = """
+dev = "dev"
+review = "rev"
+maintainer = "maintainer"
+alerts_room = "alerts"
+
+[reviewers]
+enki = ["brigid"]
+brigid = ["enki"]
+lu-ban = ["enki"]
+
+[repo."o/n"]
+owners = [{owners}]
+"""
+
+
+def test_a_red_main_stored_for_one_owner_is_not_given_to_another_when_the_owners_change(
+    world: World,
+) -> None:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid"'))
+    assert world.run() == 0
+    world.main_checks = "FAILURE"
+    world.wake = "failed"
+    assert world.run() == 0
+    assert [(n.to, n.message) for n in world.memory().pending] == [("enki", "cb_0123456789ab")]
+    world.config.write_text(OWNED.format(owners='"lu-ban", "brigid", "enki"'))
+    world.receipts = [{**world.receipts[0], "ping_state": "confirmed"}]
+    assert [world.run(), world.run()] == [0, 0]
+    assert [to for to, _ in world.dms] == ["enki"]
+    assert world.memory().pending == ()
+    assert world.memory().repos["o/n"].red_main_told == ("enki",)
+    world.config.write_text(OWNED.format(owners='"lu-ban", "brigid"'))
+    assert [world.run(), world.run()] == [0, 0]
+    assert [to for to, _ in world.dms] == ["enki", "lu-ban"]
 
 
 def test_a_receipt_that_can_never_be_read_fails_the_run_with_its_cause(

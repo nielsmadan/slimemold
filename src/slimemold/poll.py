@@ -182,6 +182,7 @@ class RepoMemory:
     merged_at: str = ""
     pulls: Mapping[int, Seen] = field(default_factory=dict)
     red_main_told: tuple[str, ...] = ()
+    red_main_assigned: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -334,8 +335,8 @@ def main_recipients(repo: Repo, known: RepoMemory, snapshot: Snapshot) -> tuple[
     if agent:
         return (agent,)
     told = known.red_main_told if known.red_main == snapshot.main else ()
-    has_it = tuple(name for name in told if name in repo.owners)[:1]
-    return has_it or (repo.owners[crc32(snapshot.main.encode()) % len(repo.owners)],)
+    has_it = tuple(name for name in (*told, *known.red_main_assigned) if name in repo.owners)[:1]
+    return has_it or (max(repo.owners, key=lambda name: crc32(f"{snapshot.main}:{name}".encode())),)
 
 
 def told_of(memory: RepoMemory, event: Event) -> RepoMemory:

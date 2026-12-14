@@ -14,6 +14,7 @@ from slimemold.poll_memory import (
     Reader,
     Round,
     advance,
+    assigned,
     decode,
     encode,
     load,
@@ -590,18 +591,51 @@ def test_a_red_main_one_owner_has_is_told_to_another_only_when_that_owner_leaves
 ) -> None:
     red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
     told = rounds(settings, {}, red_main)
-    assert [n.to for n in told.memory.pending] == ["brigid"]
+    assert [n.to for n in told.memory.pending] == ["enki"]
     delivered = replace(mark_told(told.memory, told.memory.pending[0]), pending=())
 
     def owned_by(*owners: str) -> Settings:
         repos = tuple(replace(r, owners=owners) if r.owners else r for r in settings.repos)
         return replace(settings, repos=repos)
 
-    for others in (("enki", "brigid", "lu-ban"), ("brigid",)):
+    for others in (("lu-ban", "brigid", "enki"), ("enki",)):
         kept = step(owned_by(*others), delivered, red_main)
         assert kept.memory.pending == ()
-    left = step(owned_by("enki"), delivered, red_main)
-    assert [(n.to, n.kind) for n in left.memory.pending] == [("enki", "red-main")]
+    left = step(owned_by("brigid"), delivered, red_main)
+    assert [(n.to, n.kind) for n in left.memory.pending] == [("brigid", "red-main")]
+
+
+def test_a_red_main_notice_still_waiting_stays_with_its_owner_when_the_owners_change(
+    settings: Settings,
+) -> None:
+    red_main = {"o/stewards": replace(snap(), main="m", main_checks="FAILURE")}
+    waiting = rounds(settings, {}, red_main)
+    assert [n.to for n in waiting.memory.pending] == ["enki"]
+    more = replace(
+        settings,
+        repos=tuple(
+            replace(r, owners=("lu-ban", "brigid", "enki")) if r.owners else r
+            for r in settings.repos
+        ),
+    )
+    for _ in range(2):
+        waiting = step(more, waiting.memory, red_main)
+        assert [(n.to, n.kind) for n in waiting.memory.pending] == [("enki", "red-main")]
+    assert [line for line in waiting.lines if line["status"] == "withdrawn"] == []
+
+
+def test_only_a_notice_for_this_red_commit_in_this_repo_holds_its_owner(
+    settings: Settings,
+) -> None:
+    stewards = next(r for r in settings.repos if r.slug == "o/stewards")
+    pending = (
+        Notice("enki", "red-main", "o/stewards", None, "m1"),
+        Notice("brigid", "red-main", "o/stewards", None, "m0"),
+        Notice("lu-ban", "red-main", "o/project", None, "m1"),
+        Notice("lead-a", "red", "o/stewards", 7, "m1"),
+        Notice(None, "red-main", "o/stewards", None, "m1"),
+    )
+    assert assigned(pending, stewards, snap()) == ("enki",)
 
 
 def test_a_red_main_follows_a_changed_lead(settings: Settings) -> None:
@@ -717,10 +751,10 @@ def test_a_claim_on_another_pull_request_keeps_nobody_eligible(settings: Setting
             replace(r, owners=("enki", "lu-ban")) if r.owners else r for r in settings.repos
         ),
     )
-    assert [n.to for n in told_owners.memory.pending] == ["brigid"]
+    assert [n.to for n in told_owners.memory.pending] == ["enki"]
     assert sorted(
         n.to or "" for n in advance(fewer, told_owners.memory, claims, reader(red), 1000).ready
-    ) == ["lu-ban"]
+    ) == ["enki"]
 
 
 def test_who_was_told_of_a_red_main_survives_the_file(tmp_path: Path, settings: Settings) -> None:
@@ -729,7 +763,7 @@ def test_who_was_told_of_a_red_main_survives_the_file(tmp_path: Path, settings: 
     heard = mark_told(found.memory, found.memory.pending[0])
     save(tmp_path / "poll.json", heard)
     assert load(tmp_path / "poll.json") == heard
-    assert heard.repos["o/stewards"].red_main_told == ("brigid",)
+    assert heard.repos["o/stewards"].red_main_told == ("enki",)
 
 
 def test_a_main_that_was_red_at_the_first_look_tells_nobody(settings: Settings) -> None:

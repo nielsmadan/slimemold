@@ -157,6 +157,17 @@ def queued(pending: tuple[Notice, ...], found: list[Notice]) -> tuple[Notice, ..
     return (*pending, *fresh.values())
 
 
+def assigned(pending: tuple[Notice, ...], repo: Repo, snapshot: Snapshot) -> tuple[str, ...]:
+    return tuple(
+        notice.to
+        for notice in pending
+        if notice.kind == "red-main"
+        and notice.repo == repo.slug
+        and notice.mark == snapshot.main
+        and notice.to is not None
+    )
+
+
 def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
     slugs = [repo.slug for repo in settings.repos]
     start = slugs.index(resume) if resume in slugs else 0
@@ -252,7 +263,10 @@ def surveyed(settings: Settings, known: Memory, claims: Claims, reader: Reader) 
             done.line("error", repo, error=str(exc))
             continue
         done.answered += 1
-        held = with_claims(before or RepoMemory(), claims.get(repo.slug, {}))
+        held = replace(
+            with_claims(before or RepoMemory(), claims.get(repo.slug, {})),
+            red_main_assigned=assigned(known.pending, repo, snapshot),
+        )
         outcome = observe(settings, repo, held, done.turns, snapshot)
         done.repos[repo.slug], done.turns = outcome.memory, outcome.turns
         done.views[repo.slug] = (repo, snapshot, held, outcome.memory)

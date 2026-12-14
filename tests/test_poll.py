@@ -433,23 +433,37 @@ def test_a_red_main_wakes_the_lead_or_one_owner_chosen_by_the_commit(settings: S
     stewards = repo(settings, "o/stewards")
     first = observe(settings, stewards, RepoMemory(), {}, snap(checks="ERROR"))
     assert [(e.to, e.trigger_id) for e in first.events] == [
-        (("brigid",), "poll:o/stewards:red-main:m1")
+        (("enki",), "poll:o/stewards:red-main:m1")
     ]
     again = observe(settings, stewards, first.memory, {}, snap(checks="ERROR"))
     assert again.events == first.events
+    reordered = replace(stewards, owners=tuple(reversed(stewards.owners)))
+    assert (
+        observe(settings, reordered, first.memory, {}, snap(checks="ERROR")).events == first.events
+    )
     for has_it in ("brigid", "enki"):
         heard = replace(first.memory, red_main_told=(has_it,))
         assert observe(settings, stewards, heard, {}, snap(checks="ERROR")).events == ()
     gone = replace(first.memory, red_main_told=("someone-who-left",))
     assert [e.to for e in observe(settings, stewards, gone, {}, snap(checks="ERROR")).events] == [
-        ("brigid",)
+        ("enki",)
     ]
-    told = replace(first.memory, red_main_told=("brigid",))
-    for commit, owner in (("m2", "brigid"), ("m", "enki")):
-        moved = replace(snap(checks="ERROR"), main=commit)
-        assert [e.to for e in observe(settings, stewards, told, {}, moved).events] == [(owner,)]
+    told = replace(first.memory, red_main_told=("enki",))
+    moved = replace(snap(checks="ERROR"), main="m2")
+    assert [e.to for e in observe(settings, stewards, told, {}, moved).events] == [("brigid",)]
     produced = replace(snap(checks="FAILURE"), main_pull=7)
-    assert sent(settings, "o/stewards", claimed("enki"), produced)[0][2] == ("enki",)
+    assert sent(settings, "o/stewards", claimed("brigid"), produced)[0][2] == ("brigid",)
+
+
+def test_an_owner_whose_red_main_notice_is_waiting_keeps_it(settings: Settings) -> None:
+    stewards = replace(repo(settings, "o/stewards"), owners=("enki", "brigid", "lu-ban"))
+    red = replace(snap(checks="ERROR"), main="m")
+    chosen = observe(settings, stewards, RepoMemory(), {}, red)
+    assert [e.to for e in chosen.events] == [("lu-ban",)]
+    waiting = replace(RepoMemory(), red_main_assigned=("enki",))
+    assert [e.to for e in observe(settings, stewards, waiting, {}, red).events] == [("enki",)]
+    left = replace(RepoMemory(), red_main_assigned=("someone-who-left",))
+    assert [e.to for e in observe(settings, stewards, left, {}, red).events] == [("lu-ban",)]
 
 
 def test_the_first_look_at_a_repo_remembers_without_telling(settings: Settings) -> None:
