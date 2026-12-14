@@ -324,6 +324,18 @@ The query reads the 50 most recently updated open pull requests, and 20 review r
 
 The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals, other characters as `_`) or else `GH_TOKEN`. It is never printed: an error names the variable, and a failure in the request is reported by its kind, without the text the failure carried. A repository GitHub does not answer for, or answers for with a body cut short, is printed as `unreachable` and does not fail the command. For a missing or malformed token, a refused query, or an answer that is not whole, the repository is printed as `error`, nothing is read from that answer and the command exits 1. An answer is not whole when it carries GraphQL errors beside its data, lacks a field, names checks for a commit other than the pull request's head, or uses a check or merge state this version does not know. A head commit GitHub reports no checks for is a whole answer: it counts as having no checks to wait for.
 
+## Implementer task requests
+
+From a bound fleet session, record the brief and requested model profile for one project task.
+
+```sh
+slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
+```
+
+The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
+
+The receipt records intent. Launch admission and startup verification are pending, so every request stays waiting.
+
 ## Development
 
 ```
