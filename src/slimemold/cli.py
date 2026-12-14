@@ -72,7 +72,6 @@ from slimemold.poll import Repo as PollRepo
 from slimemold.poll import Settings as PollSettings
 from slimemold.poll import Snapshot, survey
 from slimemold.poll import load_settings as load_poll
-from slimemold.poll_compat import other_spellings
 from slimemold.poll_delivery import (
     DONE,
     FAILED,
@@ -305,7 +304,7 @@ def run_query(args: argparse.Namespace) -> int:
             if args.command == "status":
                 report = triggers.status(db, args.limit)
             elif args.command == "trace":
-                report, observed = triggers.trace(db, args.id, other_spellings(args.id))
+                report, observed = triggers.trace(db, args.id)
             else:
                 report = queries.log_page(db, args.limit, args.since, args.before)
         if args.command == "trace":

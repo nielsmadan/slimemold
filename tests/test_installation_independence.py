@@ -10,14 +10,6 @@ INSTALLATION_LITERALS = re.compile(
 )
 ALLOWED_LINES = {
     "slimemold/alerts.py": {'SENDER = "stagedoor"'},
-    "slimemold/poll_compat.py": {
-        'EARLIER = "niels"',
-        '"maintainer_head": "niels_head",',
-        '"maintainer_rounds": "niels_rounds",',
-        '"maintainer_involved": "niels",',
-        '"maintainer_asked": "niels_asked",',
-        '"maintainer_renewed": "niels_renewed",',
-    },
 }
 
 
