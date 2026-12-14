@@ -122,7 +122,18 @@ def action(record: Record) -> Document:
     for field in ("message", "session_id", "cause"):
         if (reference := string(body, field)) is not None:
             result[field] = reference
+    if body.get("event") == "poll":
+        result.update(poll_subject(body))
     return result
+
+
+def poll_subject(body: Mapping[str, object]) -> Document:
+    repo, number, finding = string(body, "repo"), body.get("number"), string(body, "kind")
+    return {
+        **({} if repo is None else {"repo": repo}),
+        **({"number": number} if type(number) is int else {}),
+        **({} if finding is None else {"finding": finding}),
+    }
 
 
 def log_page(db: sqlite3.Connection, limit: int, since: int | None, before: str | None) -> Document:

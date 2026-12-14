@@ -87,6 +87,44 @@ def test_log_preserves_partial_runs_and_failures(
     assert entries[2]["job"] == "clock-tick"
 
 
+def test_a_poll_row_says_which_repository_and_pull_request_it_is_about(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 10, {"event": "poll", "status": "baseline", "repo": "o/n"})
+        noted = {
+            "event": "poll",
+            "status": "noted",
+            "repo": "o/n",
+            "kind": "unclaimed",
+            "number": 7,
+        }
+        event(db, 11, noted, "poll:o/n#7:unclaimed:h1")
+        sent = {
+            "event": "poll",
+            "status": "sent",
+            "repo": "o/n",
+            "kind": "red-main",
+            "number": None,
+        }
+        event(db, 12, {**sent, "target": "alder", "message": "cb_123456789abc"})
+        event(
+            db, 13, {"event": "nudge", "status": "waiting", "repo": "x", "kind": "y", "number": 3}
+        )
+    entries = list(reversed(query(tmp_path, capsys, "log")["entries"]))
+    subject = [
+        {k: e[k] for k in ("repo", "number", "finding", "target") if k in e} for e in entries
+    ]
+    assert subject == [
+        {"repo": "o/n", "target": None},
+        {"repo": "o/n", "number": 7, "finding": "unclaimed", "target": None},
+        {"repo": "o/n", "finding": "red-main", "target": "alder"},
+        {"target": None},
+    ]
+    traced = query(tmp_path, capsys, "trace", "poll:o/n#7:unclaimed:h1")["actions"]
+    assert [(a["repo"], a["number"], a["finding"]) for a in traced] == [("o/n", 7, "unclaimed")]
+
+
 @pytest.mark.parametrize(
     ("args", "code"),
     [
