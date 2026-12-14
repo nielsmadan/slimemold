@@ -351,18 +351,19 @@ slimemold attach lead-a     # attach to that session's tmux session
 slimemold attach            # pick one from a numbered menu
 ```
 
-`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name; what it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker) (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together.
+`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together; when two terminals report the same session, the one in the bound tmux pane is taken.
 
 | `state` | Meaning |
 |---|---|
 | `working`, `idle` and the other phases hooklinesinker reports | the bound session's latest phase, with a problem from its last failed turn in brackets |
-| `not running` | no session is bound to the agent |
-| `unknown` | a session is bound, and hooklinesinker reports nothing for it |
-| `ambiguous` | more than one session is bound to the agent |
+| `not running` | Bellhop's bindings were read and none is live for the agent |
+| `unknown` | the bindings could not be read, or a session is bound and nothing certain is reported for it |
 
-The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether a tmux session with the agent's name exists, and the conversation's title. The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted, and `problems`: whatever kept part of the picture from being read (hooklinesinker missing or reporting problems of its own, an unreadable binding store). A problem does not fail the command; the rows show what is known. In the plain form problems go to stderr.
+The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded. A tmux session that merely has the agent's name does not count.
 
-`attach` replaces itself with `tmux attach-session -t "=<name>"`, the exact session of that name. It refuses a name that has no tmux session. Without a name it needs a terminal, and lists only the sessions that can be attached to.
+The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form problems go to stderr. Bellhop's store is read from a snapshot, so listing writes nothing beside it.
+
+`attach NAME` takes an agent's exact name and replaces itself with `tmux -S <socket> attach-session -t "=<session>"` for the recorded socket and session. It refuses a name that is not an agent, has no tmux session, or whose tmux server could not be asked, and does not wait for hooklinesinker. Without a name it needs a terminal, lists only the sessions that can be attached to, and takes the number shown.
 
 ## Development
 
