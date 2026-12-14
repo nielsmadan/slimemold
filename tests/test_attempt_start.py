@@ -48,7 +48,8 @@ if listener:
 child = None if pi else subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
 try:
     deadline = time.monotonic() + 20
-    while not (root / "records").exists() and time.monotonic() < deadline:
+    gates = [root / "records", root / f"records-{owner}"]
+    while not any(gate.exists() for gate in gates) and time.monotonic() < deadline:
         time.sleep(0.01)
     record = Member(role, uuid4().hex, owner, child.pid if child else owner, session)
     started(launch, record, processes())
@@ -175,21 +176,102 @@ def test_lost_start_reply_stays_pending_without_trusting_an_unattributed_process
     assert len(f.calls) == 1
 
 
-def test_unrelated_pi_with_the_same_session_cannot_supply_a_missing_owner(fixture: Fixture) -> None:
+def wait_for_pi_record(directory: Path) -> None:
+    deadline = time.monotonic() + 8
+    while not (directory / "pi.seen").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("original_exited", [False, True])
+def test_matching_pi_session_outside_the_launcher_tree_stays_pending(
+    fixture: Fixture, original_exited: bool
+) -> None:
     f = fixture
     launcher = f.launcher("pi")
     result = start_waiting(f.directory, f.receipt, launcher)
     assert result.launch is None
+    original = f.children[0]
     other = f.spawn(f.calls[0])
-    f.children[0].terminate()
-    f.children.pop(0).wait(timeout=3)
-    (f.directory / "records").touch()
-    deadline = time.monotonic() + 8
-    while not (f.directory / "pi.seen").exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.02)
+    if original_exited:
+        original.terminate()
+        original.wait(timeout=3)
+        f.children.remove(original)
+    (f.directory / f"records-{other.pid}").touch()
+    wait_for_pi_record(f.directory)
+    assert (original.poll() is not None) == original_exited
     assert other.poll() is None
     assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+
+
+def test_reused_root_pid_cannot_pin_the_current_pi_generation(fixture: Fixture) -> None:
+    f = fixture
+    launcher = f.launcher("pi")
+    result = start_waiting(f.directory, f.receipt, launcher)
+    assert result.launch is None
+    with transaction(f.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_roots SET started_at = started_at - 1 WHERE attempt_id=?",
+            (result.attempt_id,),
+        )
+    (f.directory / "records").touch()
+    wait_for_pi_record(f.directory)
+    assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+
+
+@pytest.mark.parametrize("role", [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL])
+def test_codex_member_already_exited_when_spawn_returns(fixture: Fixture, role: Kind) -> None:
+    f = fixture
+
+    def spawn(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
+        if "app-server" in args and role == Kind.CODEX_TERMINAL:
+            return f.spawn(args)
+        if "--remote" in args and role == Kind.CODEX_SERVER:
+            pytest.fail("terminal started after the server exited")
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        assert child.wait(timeout=3) == 0
+        return child
+
+    launcher = replace(f.launcher("codex"), spawn=spawn)
+    result = start_waiting(f.directory, f.receipt, launcher)
+    assert result.launch is None
+    with transaction(f.directory, initialize=False) as db:
+        roots = db.execute(
+            "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (result.attempt_id,)
+        ).fetchall()
+    assert roots == (
+        [(Kind.CODEX_SERVER, f.children[0].pid)] if role == Kind.CODEX_TERMINAL else []
+    )
+    assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+
+
+def test_codex_server_exits_while_waiting_for_its_socket(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE) as server:
+
+        def spawn(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
+            assert "app-server" in args, "terminal started before the socket was ready"
+            return server
+
+        def socket_probe(path: Path) -> bool:
+            assert path.parent == f.directory
+            assert server.stdin is not None
+            server.stdin.write(b"\n")
+            server.stdin.flush()
+            assert server.wait(timeout=3) == 0
+            return False
+
+        monkeypatch.setattr(Path, "is_socket", socket_probe)
+        launcher = replace(f.launcher("codex"), spawn=spawn)
+        result = start_waiting(f.directory, f.receipt, launcher)
+        assert result.launch is None
+        with transaction(f.directory, initialize=False) as db:
+            assert db.execute(
+                "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (result.attempt_id,)
+            ).fetchall() == [(Kind.CODEX_SERVER, server.pid)]
+        assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
 def test_a_partial_codex_start_is_never_replayed(fixture: Fixture) -> None:
