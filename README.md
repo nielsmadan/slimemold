@@ -340,6 +340,30 @@ For lifecycle fixtures, `slimemold.dispatch.begin_attempt(directory, receipt)` c
 
 A launcher fixture passes its own observed owner and child PID/start pairs to `slimemold.attempt_members.pin_launch(directory, attempt_id, launch_key, started)`. A Pi member has one owner and a null child. Codex requires both server and terminal, each with a host and child. The operation matches the observations to a stable set of launch records and checks the live process table before storing the member nonces and generations together. Repeating the operation with matching evidence returns the original pins. To recover the historical pins after exit or loss of the start reply, use `recover_launch(directory, attempt_id)`. Both operations use the dispatch writer transaction. Readiness, route verification and shutdown still require independent evidence.
 
+## At the terminal
+
+Commands for the person looking after the fleet.
+
+```sh
+slimemold sessions          # the fleet's sessions and what each is doing
+slimemold sessions --json   # the same as one JSON document
+slimemold attach lead-a     # attach to that session's tmux session
+slimemold attach            # pick one from a numbered menu
+```
+
+`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name; what it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker) (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together.
+
+| `state` | Meaning |
+|---|---|
+| `working`, `idle` and the other phases hooklinesinker reports | the bound session's latest phase, with a problem from its last failed turn in brackets |
+| `not running` | no session is bound to the agent |
+| `unknown` | a session is bound, and hooklinesinker reports nothing for it |
+| `ambiguous` | more than one session is bound to the agent |
+
+The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether a tmux session with the agent's name exists, and the conversation's title. The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted, and `problems`: whatever kept part of the picture from being read (hooklinesinker missing or reporting problems of its own, an unreadable binding store). A problem does not fail the command; the rows show what is known. In the plain form problems go to stderr.
+
+`attach` replaces itself with `tmux attach-session -t "=<name>"`, the exact session of that name. It refuses a name that has no tmux session. Without a name it needs a terminal, and lists only the sessions that can be attached to.
+
 ## Development
 
 ```
