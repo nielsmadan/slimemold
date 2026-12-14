@@ -75,7 +75,7 @@ class Memory:
 
 @dataclass(frozen=True)
 class Reader:
-    read: Callable[[Repo, str], Snapshot]
+    read: Callable[[Repo, str | None], Snapshot]
     unreachable: type[Exception]
     expired: Callable[[], bool]
 
@@ -143,7 +143,7 @@ def advance(
             continue
         before = repos.get(repo.slug)
         try:
-            snapshot = reader.read(repo, before.merged_at if before else "")
+            snapshot = reader.read(repo, before.merged_at if before else None)
         except reader.unreachable as exc:
             silent += 1
             line("unreachable", repo, error=str(exc))

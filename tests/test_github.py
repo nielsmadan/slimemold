@@ -144,6 +144,17 @@ def test_fetch_reads_one_page_of_merges_on_a_first_look() -> None:
     assert asked == [None]
 
 
+def test_an_empty_checkpoint_still_pages_to_the_end() -> None:
+    pages = [merged_page(range(30, 32), 9, "c1"), merged_page(range(20, 22), 7, None)]
+    send, asked = paged(pages)
+    snapshot = github.fetch("o/n", "t", send, since="")
+    assert asked == [None, "c1"]
+    assert [merge.number for merge in snapshot.merges] == [30, 31, 20, 21]
+    assert not snapshot.merges_cut
+    send, asked = paged([merged_page(range(30, 32), 9, "c1")] * 2)
+    assert github.fetch("o/n", "t", send, since="", expired=lambda: True).merges_cut
+
+
 def test_merges_older_than_the_pages_read_are_marked_as_cut() -> None:
     pages = [merged_page(range(n, n + 1), 9, f"c{n}") for n in range(github.PAGES + 1)]
     send, asked = paged(pages)

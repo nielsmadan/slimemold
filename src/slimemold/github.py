@@ -192,7 +192,7 @@ def fetch(
     slug: str,
     token: str,
     send: Post = post,
-    since: str = "",
+    since: str | None = None,
     expired: Callable[[], bool] = lambda: False,
 ) -> Snapshot:
     owner, _, name = slug.partition("/")
@@ -208,12 +208,12 @@ def fetch(
     found, oldest, cursor = repository(ask(QUERY), first_page)
     merges = found.merges
     for _ in range(PAGES):
-        if not since or cursor is None or oldest <= since or expired():
+        if since is None or cursor is None or oldest <= since or expired():
             break
         page, oldest, cursor = repository(
             ask(EARLIER, after=cursor),
             lambda earlier: merged(earlier["merged"]),  # type: ignore[arg-type]
         )
         merges = (*merges, *page)
-    cut = bool(since) and cursor is not None and oldest > since
+    cut = since is not None and cursor is not None and oldest > since
     return replace(found, merges=merges, merges_cut=cut)

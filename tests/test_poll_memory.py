@@ -69,7 +69,7 @@ def snap(*pulls: Pull, merges: tuple[Merge, ...] = ()) -> Snapshot:
 
 
 def reader(views: Views, expired: Callable[[], bool] = lambda: False) -> Reader:
-    def read(repo: Repo, since: str) -> Snapshot:
+    def read(repo: Repo, since: str | None) -> Snapshot:
         view = views.get(repo.slug, snap())
         if isinstance(view, Exception):
             raise view
@@ -146,7 +146,7 @@ def test_a_repo_that_did_not_fit_is_read_first_next_time(settings: Settings) -> 
     def out_of_time() -> bool:
         return len(asked) >= 1
 
-    def read(repo: Repo, since: str) -> Snapshot:
+    def read(repo: Repo, since: str | None) -> Snapshot:
         asked.append(repo.slug)
         return snap()
 
@@ -161,14 +161,22 @@ def test_a_repo_that_did_not_fit_is_read_first_next_time(settings: Settings) -> 
 def test_the_reader_is_asked_for_merges_since_the_last_one_remembered(settings: Settings) -> None:
     merged = {"o/project": snap(merges=(Merge(4, "dev", "2026-01-02T00:00:00Z"),))}
     first = rounds(settings, merged)
-    since: dict[str, str] = {}
+    since: dict[str, str | None] = {}
 
-    def read(repo: Repo, after: str) -> Snapshot:
+    def read(repo: Repo, after: str | None) -> Snapshot:
         since[repo.slug] = after
         return snap()
 
     advance(settings, first.memory, CLAIMS, Reader(read, Down, lambda: False), 1000)
     assert since == {"o/stewards": "", "o/project": "2026-01-02T00:00:00Z", "o/guarded": ""}
+    first_look: list[str | None] = []
+
+    def look(repo: Repo, after: str | None) -> Snapshot:
+        first_look.append(after)
+        return snap()
+
+    advance(settings, None, CLAIMS, Reader(look, Down, lambda: False), 1000)
+    assert first_look == [None, None, None]
 
 
 def test_a_repo_with_an_unexpected_answer_fails_the_round_and_keeps_its_memory(
