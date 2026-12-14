@@ -15,13 +15,8 @@ from slimemold.dispatch import MAX_BRIEF_BYTES, NAME, Request, read_brief, recor
 REQUEST = Request("widgets", "fix-title", "widgets-lead", "routine", "Fix the title.\n")
 
 
-def test_a_restarted_lead_recovers_the_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
-    brief = tmp_path / "brief"
-    brief.write_text(REQUEST.brief)
-    args = [
+def dispatch_args(tmp_path: Path, brief: Path) -> list[str]:
+    return [
         "dispatch",
         "--state-dir",
         str(tmp_path),
@@ -34,6 +29,26 @@ def test_a_restarted_lead_recovers_the_receipt(
         "--profile",
         REQUEST.profile,
     ]
+
+
+def test_cli_rejects_raw_overflow_before_newline_conversion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
+    brief = tmp_path / "brief"
+    brief.write_bytes(("é" * (MAX_BRIEF_BYTES // 2 - 1) + "\r\nx").encode())
+    assert cli.main(dispatch_args(tmp_path, brief)) == 1
+    assert "exceeds" in capsys.readouterr().err
+    assert not (tmp_path / NAME).exists()
+
+
+def test_a_restarted_lead_recovers_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
+    brief = tmp_path / "brief"
+    args = dispatch_args(tmp_path, brief)
+    brief.write_text(REQUEST.brief)
     assert cli.main(args) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["status"] == "waiting"

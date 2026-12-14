@@ -2,7 +2,8 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,6 +33,18 @@ class Request:
     brief: str
 
 
+@dataclass(frozen=True)
+class Attempt:
+    id: str
+    created: bool
+
+
+def checked_id(value: object, label: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{32}", value) is None:
+        raise ValueError(f"invalid dispatch {label}")
+    return value
+
+
 def check_brief_size(size: int) -> None:
     if size > MAX_BRIEF_BYTES:
         raise ValueError(f"brief exceeds {MAX_BRIEF_BYTES} UTF-8 bytes")
@@ -44,6 +57,30 @@ def read_brief(path: Path) -> str:
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
+@contextmanager
+def transaction(directory: Path, *, initialize: bool) -> Iterator[sqlite3.Connection]:
+    path = directory / NAME
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if initialize:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags |= os.O_CREAT
+    os.close(os.open(path, flags, 0o600))
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True)) as db, db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if (
+            initialize
+            and version == 0
+            and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        ):
+            db.execute(SCHEMA)
+            db.execute("PRAGMA user_version = 1")
+        elif version != 1:
+            raise ValueError(f"unsupported dispatch schema {version}")
+        yield db
+
+
 def record_request(directory: Path, request: Request) -> str:
     for label in ("project", "task", "lead", "profile"):
         if not valid_name(getattr(request, label)):
@@ -52,17 +89,7 @@ def record_request(directory: Path, request: Request) -> str:
     if not request.brief.strip() or "\0" in request.brief:
         raise ValueError("the brief must contain text")
 
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / NAME
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0 and not db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
-            db.execute(SCHEMA)
-            db.execute("PRAGMA user_version = 1")
-        elif version != 1:
-            raise ValueError(f"unsupported dispatch schema {version}")
+    with transaction(directory, initialize=True) as db:
         key = (request.project, request.task)
         details = (request.lead, request.profile, request.brief)
         row = db.execute(
@@ -71,13 +98,29 @@ def record_request(directory: Path, request: Request) -> str:
         if row is not None:
             if row[:3] != details:
                 raise ValueError("a different request already holds this project and task key")
-            receipt = row[3]
-            if not isinstance(receipt, str) or re.fullmatch(r"[0-9a-f]{32}", receipt) is None:
-                raise ValueError("invalid dispatch receipt")
-            return receipt
+            return checked_id(row[3], "receipt")
         receipt = uuid.uuid4().hex
         db.execute(
             "INSERT INTO requests(project, task, lead, profile, brief, receipt) VALUES (?,?,?,?,?,?)",
             (*key, *details, receipt),
         )
         return receipt
+
+
+def begin_attempt(directory: Path, receipt: str) -> Attempt:
+    checked_id(receipt, "receipt")
+    with transaction(directory, initialize=False) as db:
+        if not db.execute("SELECT 1 FROM requests WHERE receipt = ?", (receipt,)).fetchone():
+            raise ValueError("unknown dispatch receipt")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS attempts (
+                receipt TEXT PRIMARY KEY REFERENCES requests(receipt),
+                attempt_id TEXT NOT NULL UNIQUE
+            ) STRICT
+        """)
+        row = db.execute("SELECT attempt_id FROM attempts WHERE receipt = ?", (receipt,)).fetchone()
+        if row is not None:
+            return Attempt(checked_id(row[0], "attempt ID"), created=False)
+        attempt_id = uuid.uuid4().hex
+        db.execute("INSERT INTO attempts(receipt, attempt_id) VALUES (?, ?)", (receipt, attempt_id))
+        return Attempt(attempt_id, created=True)
