@@ -332,7 +332,7 @@ From a bound fleet session, record the brief and requested model profile for one
 slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
 ```
 
-The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The command copies the UTF-8 text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
+The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
 The receipt records intent. Launch admission and startup verification are pending, so every request stays waiting.
 

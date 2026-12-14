@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import closing
@@ -8,6 +9,7 @@ from pathlib import Path
 from slimemold.layout import valid_name
 
 NAME = "dispatch.sqlite3"
+MAX_BRIEF_BYTES = 16 * 1024
 SCHEMA = """
 CREATE TABLE requests (
     project TEXT NOT NULL,
@@ -30,10 +32,23 @@ class Request:
     brief: str
 
 
+def check_brief_size(size: int) -> None:
+    if size > MAX_BRIEF_BYTES:
+        raise ValueError(f"brief exceeds {MAX_BRIEF_BYTES} UTF-8 bytes")
+
+
+def read_brief(path: Path) -> str:
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BRIEF_BYTES + 1)
+    check_brief_size(len(raw))
+    return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def record_request(directory: Path, request: Request) -> str:
     for label in ("project", "task", "lead", "profile"):
         if not valid_name(getattr(request, label)):
             raise ValueError(f"{label} must be a lowercase fleet name")
+    check_brief_size(len(request.brief.encode("utf-8")))
     if not request.brief.strip() or "\0" in request.brief:
         raise ValueError("the brief must contain text")
 
@@ -57,7 +72,7 @@ def record_request(directory: Path, request: Request) -> str:
             if row[:3] != details:
                 raise ValueError("a different request already holds this project and task key")
             receipt = row[3]
-            if not isinstance(receipt, str) or uuid.UUID(hex=receipt).hex != receipt:
+            if not isinstance(receipt, str) or re.fullmatch(r"[0-9a-f]{32}", receipt) is None:
                 raise ValueError("invalid dispatch receipt")
             return receipt
         receipt = uuid.uuid4().hex

@@ -1,5 +1,7 @@
 import json
+import os
 import sqlite3
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -8,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import cli
-from slimemold.dispatch import NAME, Request, record_request
+from slimemold.dispatch import MAX_BRIEF_BYTES, NAME, Request, read_brief, record_request
 
 REQUEST = Request("widgets", "fix-title", "widgets-lead", "routine", "Fix the title.\n")
 
@@ -59,7 +61,16 @@ def test_overlapping_submissions_share_a_receipt(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "request_data", [replace(REQUEST, brief="  "), replace(REQUEST, task="../a")]
+    "request_data",
+    [
+        replace(REQUEST, brief="  "),
+        replace(REQUEST, brief="abc\0def"),
+        replace(REQUEST, task="../a"),
+        replace(REQUEST, project="../a"),
+        replace(REQUEST, lead="Bad-Lead"),
+        replace(REQUEST, profile="Bad Profile"),
+        replace(REQUEST, brief="é" * (MAX_BRIEF_BYTES // 2) + "a"),
+    ],
 )
 def test_invalid_requests_leave_no_store(tmp_path: Path, request_data: Request) -> None:
     with pytest.raises(ValueError):
@@ -67,10 +78,48 @@ def test_invalid_requests_leave_no_store(tmp_path: Path, request_data: Request) 
     assert not (tmp_path / NAME).exists()
 
 
-def test_a_future_store_is_preserved(tmp_path: Path) -> None:
+@pytest.mark.parametrize("setup", ["PRAGMA user_version=2", "CREATE TABLE unrelated (id INTEGER)"])
+def test_an_unknown_store_is_preserved(tmp_path: Path, setup: str) -> None:
     with closing(sqlite3.connect(tmp_path / NAME)) as db:
-        db.execute("PRAGMA user_version=2")
+        db.execute(setup)
     before = (tmp_path / NAME).read_bytes()
     with pytest.raises(ValueError, match="unsupported dispatch schema"):
         record_request(tmp_path, REQUEST)
     assert (tmp_path / NAME).read_bytes() == before
+
+
+def test_brief_limit_counts_file_bytes_before_newline_conversion(tmp_path: Path) -> None:
+    path = tmp_path / "brief"
+    text = "é" * ((MAX_BRIEF_BYTES - 2) // 2) + "\r\n"
+    path.write_bytes(text.encode("utf-8"))
+    assert read_brief(path) == text.replace("\r\n", "\n")
+    with path.open("ab") as stream:
+        stream.write(b"x")
+    with pytest.raises(ValueError, match="exceeds"):
+        read_brief(path)
+
+
+def test_symlinked_store_leaves_its_target_untouched(tmp_path: Path) -> None:
+    target = tmp_path / "other"
+    target.touch()
+    (tmp_path / NAME).symlink_to(target)
+    with pytest.raises(OSError):
+        record_request(tmp_path, REQUEST)
+    assert target.read_bytes() == b""
+
+
+def test_new_store_is_private_under_a_permissive_umask(tmp_path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        record_request(tmp_path, REQUEST)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE((tmp_path / NAME).stat().st_mode) == 0o600
+
+
+def test_corrupt_receipt_is_refused_on_retry(tmp_path: Path) -> None:
+    record_request(tmp_path, REQUEST)
+    with closing(sqlite3.connect(tmp_path / NAME)) as db, db:
+        db.execute("UPDATE requests SET receipt = 'broken'")
+    with pytest.raises(ValueError, match="invalid dispatch receipt"):
+        record_request(tmp_path, REQUEST)

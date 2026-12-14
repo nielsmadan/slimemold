@@ -50,7 +50,7 @@ from slimemold.digest import (
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
-from slimemold.dispatch import Request, record_request
+from slimemold.dispatch import Request, read_brief, record_request
 from slimemold.events import STDOUT, Sink, render, stamp
 from slimemold.github import Unreachable, fetch, token_for
 from slimemold.health import DAY, JOBS, LABEL, Observations, document, launchd_state, unreadable
@@ -691,7 +691,7 @@ def calling_agent() -> str:
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
-        brief = args.brief.read_text(encoding="utf-8")
+        brief = read_brief(args.brief)
         request = Request(args.project, args.task, lead, args.profile, brief)
         receipt = record_request(clock_state_dir(args.state_dir), request)
     except STORE_ERRORS as exc:
