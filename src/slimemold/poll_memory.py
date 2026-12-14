@@ -19,7 +19,7 @@ from slimemold.poll import (
     told_of,
     with_claims,
 )
-from slimemold.poll_compat import current_notice, current_seen, stored_kind, stored_seen
+from slimemold.poll_compat import current_notice, current_seen
 from slimemold.sync import replace_file
 
 NAME = "poll.json"
@@ -340,15 +340,13 @@ def encode(memory: Memory) -> Line:
             slug: {
                 "red_main": repo.red_main,
                 "merged_at": repo.merged_at,
-                "pulls": {str(n): stored_seen(asdict(repo.pulls[n])) for n in sorted(repo.pulls)},
+                "pulls": {str(n): asdict(repo.pulls[n]) for n in sorted(repo.pulls)},
                 "red_main_told": list(repo.red_main_told),
             }
             for slug, repo in memory.repos.items()
         },
         "turns": dict(memory.turns),
-        "pending": [
-            {**asdict(notice), "kind": stored_kind(notice.kind)} for notice in memory.pending
-        ],
+        "pending": [asdict(notice) for notice in memory.pending],
         "resume": memory.resume,
         "unreachable_since": memory.unreachable_since,
         "outage_told": memory.outage_told,

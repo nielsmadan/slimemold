@@ -430,12 +430,26 @@ def test_other_queued_notices_are_withdrawn_when_they_stop_being_true(settings: 
     reviewed = {
         "o/guarded": snap(pull(number=3, reviews=(Review("maintainer", "APPROVED", "h1"),)))
     }
-    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:niels:1"])
+    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:maintainer:1"])
     red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
     assert after(settings, {}, red_main, {"o/project": replace(snap(), main="m2")}) == (
         [],
         ["poll:o/project:red-main:m1"],
     )
+
+
+def test_an_alert_still_waiting_is_withdrawn_when_the_pull_request_is_merged_unreviewed(
+    settings: Settings,
+) -> None:
+    waiting = {"o/guarded": snap(pull(number=3))}
+    merged = {"o/guarded": snap(merges=(Merge(3, "dev", "2026-01-02T00:00:00Z"),))}
+    found = rounds(settings, {}, waiting, merged)
+    assert [line["trigger"] for line in found.lines if line["status"] == "withdrawn"] == [
+        "poll:o/guarded#3:maintainer:1"
+    ]
+    assert [(n.to, n.kind, n.number) for n in found.memory.pending] == [("lead-b", "merged", 3)]
+    assert found.memory.repos["o/guarded"].pulls == {}
+    assert not found.failed
 
 
 def test_a_standing_fault_fails_only_the_run_that_first_meets_it(settings: Settings) -> None:
@@ -480,7 +494,7 @@ def test_an_earlier_round_for_the_owner_gives_way_to_the_next(settings: Settings
     first, second = ({"o/guarded": snap(pull(number=3, head=head))} for head in ("h1", "h2"))
     found = rounds(settings, {}, first, second)
     assert [n.key for n in found.ready] == ["guarded-pr-3-review-2"]
-    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:niels:1"]
+    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:maintainer:1"]
 
 
 def test_a_queued_author_notice_is_withdrawn_when_the_lead_changes(settings: Settings) -> None:

@@ -26,14 +26,21 @@ def describe(rows: Sequence[Record]) -> Document:
     }
 
 
-def observations(db: sqlite3.Connection, trigger: str, warnings: list[str]) -> list[Record]:
-    cursor = db.execute(SELECT + " WHERE trigger_id = ? ORDER BY at, seq", (trigger,))
+def observations(
+    db: sqlite3.Connection, triggers: Sequence[str], warnings: list[str]
+) -> list[Record]:
+    marks = ", ".join("?" for _ in triggers)
+    cursor = db.execute(
+        SELECT + f" WHERE trigger_id IN ({marks}) ORDER BY at, seq", tuple(triggers)
+    )
     return list(records(cursor, warnings))
 
 
-def trace(db: sqlite3.Connection, trigger: str) -> tuple[Document, list[Record]]:
+def trace(
+    db: sqlite3.Connection, trigger: str, also: Sequence[str] = ()
+) -> tuple[Document, list[Record]]:
     warnings: list[str] = []
-    observed = observations(db, trigger, warnings)
+    observed = observations(db, (trigger, *also), warnings)
     if not observed:
         if warnings:
             raise QueryError(
@@ -42,7 +49,7 @@ def trace(db: sqlite3.Connection, trigger: str) -> tuple[Document, list[Record]]
         raise QueryError("trigger_not_found", f"No observations for trigger {trigger}")
     return {
         "warnings": warnings,
-        "trigger": describe(observed),
+        "trigger": {**describe(observed), "id": trigger},
         "actions": [action(row) for row in observed],
     }, observed
 
@@ -72,7 +79,7 @@ def status(db: sqlite3.Connection, limit: int) -> Document:
             latest[target]["last_trigger_id"] = key
         if key and key not in seen and len(groups) < limit:
             seen.add(key)
-            groups.append(describe(observations(db, key, [])))
+            groups.append(describe(observations(db, (key,), [])))
     if latest:
         warnings.append("Live session inventory unavailable from a read-only Bellhop interface")
     return {

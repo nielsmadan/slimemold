@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.poll import Event, RepoMemory, Seen
+from slimemold.poll import RepoMemory, Seen
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_memory import Memory, Notice, decode, encode, load
 
@@ -77,29 +77,24 @@ def test_a_config_naming_the_maintainer_twice_is_refused(tmp_path: Path) -> None
         load_poll(path)
 
 
-def test_memory_is_written_with_the_names_the_previous_version_reads() -> None:
+def test_memory_is_written_with_the_current_names() -> None:
     data = json.loads(json.dumps(encode(MEMORY)))
-    assert data["repos"]["o/guarded"]["pulls"]["7"] == {**OTHER, **EARLIER}
-    assert [notice["kind"] for notice in data["pending"]] == ["niels"]
+    assert data["repos"]["o/guarded"]["pulls"]["7"] == {**OTHER, **CURRENT}
+    assert [notice["kind"] for notice in data["pending"]] == ["maintainer"]
     assert decode(data) == MEMORY
 
 
-def test_memory_with_the_current_names_loads_the_same() -> None:
+def test_memory_with_the_earlier_names_loads_the_same() -> None:
     data = json.loads(json.dumps(encode(MEMORY)))
-    data["repos"]["o/guarded"]["pulls"]["7"] = {**OTHER, **CURRENT}
-    data["pending"][0]["kind"] = "maintainer"
+    data["repos"]["o/guarded"]["pulls"]["7"] = {**OTHER, **EARLIER}
+    data["pending"][0]["kind"] = "niels"
     assert decode(data) == MEMORY
 
 
 def test_memory_naming_a_field_twice_is_refused(tmp_path: Path) -> None:
     data = json.loads(json.dumps(encode(MEMORY)))
-    data["repos"]["o/guarded"]["pulls"]["7"]["maintainer_rounds"] = 5
+    data["repos"]["o/guarded"]["pulls"]["7"]["niels_rounds"] = 5
     path = tmp_path / "poll.json"
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="unreadable poll memory; nothing sent"):
         load(path)
-
-
-def test_a_finding_keeps_the_trigger_id_the_previous_version_recorded() -> None:
-    assert Event("maintainer", "o/guarded", 7, "1").trigger_id == "poll:o/guarded#7:niels:1"
-    assert MEMORY.pending[0].trigger_id == "poll:o/guarded#7:niels:2"
