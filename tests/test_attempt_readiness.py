@@ -123,6 +123,13 @@ class Worker:
             },
         }
 
+    def move_handle_to(self, sid: str) -> None:
+        self.sid = sid
+        self.people[0]["route"] = sid
+        self.report["session"]["id"] = sid
+        self.routes[0]["session_id"] = sid
+        self.target = sid
+
     def check(self) -> Readiness:
         return check_readiness(self.directory, self.attempt, self.deadline, self.call)
 
@@ -149,6 +156,8 @@ def test_both_orders_require_a_confirmed_delivery_and_answer(
         w.confirmation = "confirmed"
         ready = w.check()
     else:
+        assert w.check() == Readiness("waiting", "waiting for startup reply", w.sid)
+        assert len(w.keys) == 1
         ready = w.answer()
     assert ready == Readiness("ready", "startup reply verified", w.sid)
     assert w.check() == ready
@@ -295,8 +304,8 @@ def test_vacant_handle_and_transient_probe_miss_can_recover(worker: Worker) -> N
         return data
 
     assert check_readiness(w.directory, w.attempt, w.deadline, misses_once).state == "waiting"
-    assert w.check().state == "waiting"
-    assert w.answer().state == "ready"
+    assert w.answer() == Readiness("waiting", "waiting for delivery confirmation", w.sid)
+    assert w.check() == Readiness("ready", "startup reply verified", w.sid)
     assert len(set(w.keys)) == 1
 
 
@@ -328,3 +337,135 @@ def test_second_native_thread_on_one_process_is_ambiguous(worker: Worker) -> Non
         "failed", "native session does not uniquely match the pinned harness process", None
     )
     assert w.keys == []
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+@pytest.mark.parametrize("during_send", [False, True])
+def test_handle_cannot_move_to_another_thread_after_challenge_is_bound(
+    worker: Worker, during_send: bool
+) -> None:
+    w = worker
+    original = w.sid
+    if during_send:
+
+        def moved(args: tuple[str, ...]) -> JSON:
+            data = w.call(args)
+            if args[:2] == ("bellhop", "send"):
+                w.move_handle_to(str(uuid4()))
+            return data
+
+        failed = check_readiness(w.directory, w.attempt, w.deadline, moved)
+        reason = "task handle changed during startup delivery"
+    else:
+        assert w.check() == Readiness("waiting", "waiting for startup reply", original)
+        w.move_handle_to(str(uuid4()))
+        failed = w.check()
+        reason = "task handle changed its native session"
+    assert failed == Readiness("failed", reason, original)
+    assert w.check() == failed
+    assert len(w.keys) == 1
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("agent", "another-worker", "native session has a different Bellhop route"),
+        ("harness", "claude", "native session has a different Bellhop route"),
+        ("route", "claude-relay", "unexpected Bellhop transport for the native session"),
+    ],
+)
+def test_bellhop_must_route_to_the_unnamed_session_of_the_expected_harness(
+    worker: Worker, field: str, value: str, reason: str
+) -> None:
+    worker.routes[0][field] = value
+    assert worker.check() == Readiness("failed", reason, None)
+    assert worker.keys == []
+
+
+def test_unreachable_session_can_answer_after_its_route_is_ready(worker: Worker) -> None:
+    worker.routes[0]["reachable"] = False
+    assert worker.check() == Readiness("waiting", "waiting for joined session", None)
+    assert worker.keys == []
+    worker.routes[0]["reachable"] = True
+    assert worker.check().state == "waiting"
+    assert worker.answer() == Readiness("ready", "startup reply verified", worker.sid)
+
+
+@pytest.mark.parametrize("another_handle", [False, True], ids=["human", "shared-route"])
+def test_join_requires_one_agent_handle_for_the_route(worker: Worker, another_handle: bool) -> None:
+    if another_handle:
+        worker.people.append({"kind": "agent", "handle": "neighbor", "route": worker.sid})
+        reason = "task handle has no unique native route"
+    else:
+        worker.people[0]["kind"] = "human"
+        reason = "task handle is ambiguous or belongs to a different participant"
+    assert worker.check() == Readiness("failed", reason, None)
+    assert worker.keys == []
+
+
+@pytest.mark.parametrize("worker", ["pi"], indirect=True)
+def test_pi_reports_must_name_the_session_requested_at_launch(worker: Worker) -> None:
+    worker.move_handle_to(str(uuid4()))
+    assert worker.check() == Readiness(
+        "failed", "task handle routes to a different Pi session", None
+    )
+    assert worker.keys == []
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+def test_reparented_terminal_child_fails_before_accepting_a_reply(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    worker.table[21] = Process(1, STAMP, "fixture")
+    assert worker.check() == Readiness("failed", "a pinned process changed parent", worker.sid)
+    assert worker.answer().state == "failed"
+
+
+@pytest.mark.parametrize(("field", "value"), [("remoteHost", "remote"), ("running", False)])
+def test_only_a_local_running_report_can_start_the_exchange(
+    worker: Worker, field: str, value: str | bool
+) -> None:
+    worker.report[field] = value
+    assert worker.check() == Readiness("waiting", "waiting for joined session", None)
+    assert worker.keys == []
+
+
+@pytest.mark.parametrize(
+    ("command", "bad_field", "bad_value"),
+    [
+        ("hooklinesinker", "problems", ["inventory incomplete"]),
+        ("callboard", "warnings", ["participant lookup incomplete"]),
+    ],
+)
+def test_partial_inventory_is_retryable(
+    worker: Worker, command: str, bad_field: str, bad_value: list[str]
+) -> None:
+    def partial(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        return {**data, bad_field: bad_value} if args[0] == command else data
+
+    with pytest.raises(ValueError, match="incomplete"):
+        check_readiness(worker.directory, worker.attempt, worker.deadline, partial)
+    assert worker.keys == []
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+
+
+def test_unsupported_report_row_cannot_verify_a_generation(worker: Worker) -> None:
+    worker.report["protocol"] = 2
+    assert worker.check() == Readiness(
+        "failed", "native session reports a different process generation", None
+    )
+    assert worker.keys == []
+
+
+def test_unrecognized_delivery_state_cannot_confirm_an_answer(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.confirmation = "unknown"
+    with pytest.raises(ValueError, match="unexpected startup message state"):
+        worker.check()
+    assert worker.answer() == Readiness("waiting", "waiting for delivery confirmation", worker.sid)
+    monkeypatch.setattr(time, "time", lambda: worker.deadline)
+    assert worker.check() == Readiness(
+        "failed", "startup delivery was not confirmed by deadline", worker.sid
+    )
