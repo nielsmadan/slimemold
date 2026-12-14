@@ -250,7 +250,8 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
         re.fullmatch(r"(%[0-9]+) ([1-9][0-9]*) (\$[0-9]+) (.+)", line)
         for line in result.stdout.splitlines()
     ]
-    lines = [(line[1], Pane(int(line[2]), line[3], line[4])) for line in found if line]
+    listed = [(line[1], Pane(int(line[2]), line[3], line[4])) for line in found if line]
+    lines = list(dict.fromkeys(listed))
     panes: dict[str, tuple[Pane, ...]] = {}
     for pane_id, pane in lines:
         panes[pane_id] = (*panes.get(pane_id, ()), pane)
@@ -259,7 +260,7 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
         and len({pane.session_id for pane in linked}) == len(linked)
         for linked in panes.values()
     )
-    if len(lines) != len(found) or not plain:
+    if len(listed) != len(found) or not plain:
         return None, f"tmux on {socket} listed its panes in an unexpected form"
     return panes, None
 

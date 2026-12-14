@@ -213,6 +213,19 @@ def test_a_window_linked_into_another_session_is_found_under_the_bound_name() ->
     assert terminal.tmux_session(ALDER_BOUND, twice, RUNNING) == (None, None)
 
 
+def test_a_window_linked_twice_into_one_session_leaves_every_route_usable() -> None:
+    bound = {**BOUND, "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2"), 200, STARTED)}
+    printed = "%1 90 $4 alder\n%1 90 $6 watch\n%1 90 $6 watch\n%2 190 $5 birch\n%1 90 $4 alder\n"
+    panes, problems = tmux_panes(bound, Answers(main=printed))
+    assert problems == []
+    assert panes[MAIN] == {
+        "%1": (Pane(90, "$4", "alder"), Pane(90, "$6", "watch")),
+        "%2": (Pane(190, "$5", "birch"),),
+    }
+    found = rows([ALDER, BIRCH], Seen(bound, panes, RUNNING), {})
+    assert [item.attachable for item in found] == [True, True]
+
+
 def test_a_binding_without_a_whole_route_or_process_cannot_be_verified() -> None:
     for binding in (
         Binding("claude", "s1", None, 100, STARTED),
@@ -321,7 +334,7 @@ def test_each_bound_socket_is_asked_once_and_only_a_stopped_server_has_no_panes(
 
 @pytest.mark.parametrize(
     "printed",
-    ["%1 alder\n", "%1 0 $4 alder\n", "%1 90 $4 a\n%1 91 $5 b\n", "%1 90 $4 a\n%1 90 $4 a\n"],
+    ["%1 alder\n", "%1 0 $4 alder\n", "%1 90 $4 a\n%1 91 $5 b\n", "%1 90 $4 a\n%1 90 $4 b\n"],
 )
 def test_a_pane_list_in_an_unexpected_form_is_not_trusted(printed: str) -> None:
     assert tmux_panes(BOUND, Answers(main=printed)) == (
