@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from slimemold.cli import BUILD, main
+from slimemold.clock_install import ClockInstallation
 from slimemold.service_policy import ClockPolicy
 from slimemold.store import NAME, connect
 
@@ -34,7 +35,9 @@ class Machine:
         assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith("/sample.clock")
         return subprocess.CompletedProcess(argv, self.loaded, "", "")
 
-    def check(self, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, tuple[bool, str]]]:
+    def check(
+        self, capsys: pytest.CaptureFixture[str], label: str | None = "sample.clock"
+    ) -> tuple[int, dict[str, tuple[bool, str]]]:
         code = main(
             [
                 "selfcheck",
@@ -43,8 +46,7 @@ class Machine:
                 str(self.config),
                 "--state-dir",
                 str(self.state),
-                "--launchd-label",
-                "sample.clock",
+                *(["--launchd-label", label] if label is not None else []),
             ]
         )
         report = json.loads(capsys.readouterr().out)
@@ -72,6 +74,27 @@ def test_a_working_install_passes_every_check_and_creates_nothing(
         },
     )
     assert not machine.state.exists()
+
+
+def test_the_installed_label_supplies_jobs_loaded_without_a_flag(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "slimemold.clock_install.discover", lambda home, uid: ClockInstallation("sample.clock")
+    )
+    code, checks = machine.check(capsys, label=None)
+    assert (code, checks["jobs_loaded"]) == (0, (True, "launchd has loaded 1 of 1 jobs"))
+
+
+def test_selfcheck_without_a_provisioned_label_cannot_confirm_the_job(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("slimemold.clock_install.discover", lambda home, uid: None)
+    code, checks = machine.check(capsys, label=None)
+    assert (code, checks["jobs_loaded"]) == (
+        1,
+        (False, "ValueError: clock LaunchAgent not configured; pass --launchd-label"),
+    )
 
 
 def test_an_existing_history_is_opened_for_writing_and_left_unchanged(

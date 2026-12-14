@@ -43,6 +43,7 @@ class World:
         self.main_checks = "SUCCESS"
         self.dms: list[tuple[str, str]] = []
         self.alerts: list[tuple[str, str, str]] = []
+        self.senders: list[object] = []
         self.refuse: Exception | None = None
         self.ping, self.wake = "idle", "sent"
         self.handed: str | None = None
@@ -52,6 +53,7 @@ class World:
         self.on_dm: Callable[[], None] = lambda: None
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
         monkeypatch.setenv("GH_TOKEN_O", "secret")
+        monkeypatch.delenv("SLIMEMOLD_ALERT_COMMAND", raising=False)
         monkeypatch.setattr(cli, "fetch", self.fetch)
         monkeypatch.setattr(cli, "send", self.send)
         monkeypatch.setattr(Services, "board", self.board)
@@ -65,10 +67,11 @@ class World:
     ) -> Snapshot:
         return Snapshot("m", self.main_checks, None, self.pulls, ())
 
-    def send(self, room: str, alert: Alert, env: Mapping[str, str]) -> None:
+    def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
         if self.refuse:
             raise self.refuse
         self.alerts.append((room, alert.key, alert.text))
+        self.senders.append(command)
 
     def board(self, *args: str) -> dict[str, object]:
         if self.refuse:
@@ -143,7 +146,11 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     assert trace["trigger"]["target"] == "enki"
 
 
-def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(world: World) -> None:
+def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command = "/usr/local/libexec/example-alert"
+    monkeypatch.setenv("SLIMEMOLD_ALERT_COMMAND", command)
     assert world.run() == 0
     approved = pull(requested=frozenset({"maintainer"}), reviews=(Review("rev", "APPROVED", "h1"),))
     world.pulls = (approved,)
@@ -151,7 +158,41 @@ def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(world: World) -> 
     assert world.alerts == [
         ("alerts", "n-pr-7-review", "o/n#7 waits for your review: https://github.com/o/n/pull/7")
     ]
+    assert world.senders == [command]
     assert world.dms == []
+
+
+def test_an_invalid_sender_path_does_not_spend_a_pending_room_notice_attempt(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.run() == 0
+    world.pulls = (
+        pull(requested=frozenset({"maintainer"}), reviews=(Review("rev", "APPROVED", "h1"),)),
+    )
+    world.refuse = ServiceError("fixture sender unavailable")
+    assert world.run() == 0
+    memory = world.state / poll_memory.NAME
+    pending = memory.read_bytes()
+    capsys.readouterr()
+
+    world.refuse = None
+    monkeypatch.setenv("SLIMEMOLD_ALERT_COMMAND", "relative")
+    assert world.run() == 1
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"], error["error"]) == (
+        "poll",
+        "error",
+        "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'",
+    )
+    assert memory.read_bytes() == pending
+    assert world.alerts == []
+
+    monkeypatch.delenv("SLIMEMOLD_ALERT_COMMAND")
+    assert world.run() == 0
+    assert world.alerts == [
+        ("alerts", "n-pr-7-review", "o/n#7 waits for your review: https://github.com/o/n/pull/7")
+    ]
+    assert world.memory().pending == ()
 
 
 def test_a_message_that_cannot_be_sent_is_tried_again_then_fails_the_run(

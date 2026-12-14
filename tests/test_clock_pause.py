@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -12,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import leftover_alerts, service_policy
+from slimemold import clock_install, leftover_alerts, service_policy
 from slimemold.cli import main
+from slimemold.clock_install import ClockInstallation
 from slimemold.nudge import State
 from slimemold.store import NAME, Entry, Page, append, connect, finished_after, read
 
@@ -51,6 +53,7 @@ def clock_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     )
     config.with_name("schedule.jsonl").write_text("")
     monkeypatch.setattr(service_policy, "service_home", lambda: home)
+    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", tmp_path / "system-agents")
     monkeypatch.setenv("HOME", str(tmp_path / "alternate-home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "alternate-config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "alternate-state"))
@@ -260,6 +263,55 @@ def without_nudges(clock_home: Path) -> None:
     config.write_text(config.read_text().replace('[nudge]\nmembers = ["sample"]\n', ""))
 
 
+@pytest.mark.parametrize("installed", [True, False])
+def test_service_subprocess_path_is_provisioned_not_inherited(
+    clock_home: Path, policy: Path, monkeypatch: pytest.MonkeyPatch, installed: bool
+) -> None:
+    path = "/usr/local/libexec/example:/usr/bin:/bin"
+    source = ClockInstallation("org.example.slimemold-tick", path) if installed else None
+    monkeypatch.setattr(clock_install, "discover", lambda home, uid: source)
+    monkeypatch.setenv("PATH", "/untrusted/caller/bin")
+    monkeypatch.setenv("GH_TOKEN", "fixture-not-a-credential")
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def sessions(
+        argv: list[str], *, env: dict[str, str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, env))
+        return subprocess.CompletedProcess(argv, 0, '{"status":"ok","sessions":[]}', "")
+
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", sessions)
+    assert main(["nudge", "--as-clock"]) == 0
+    assert calls == [
+        (
+            ["bellhop", "sessions", "--json"],
+            {
+                "HOME": str(clock_home.parents[3]),
+                "PATH": path if installed else os.defpath,
+                "LANG": "en_US.UTF-8",
+            },
+        )
+    ]
+
+
+def test_an_invalid_installed_path_fails_the_service_run_before_any_service_call(
+    clock_home: Path,
+    policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        clock_install,
+        "discover",
+        lambda home, uid: ClockInstallation("sample.clock", "/bin:relative"),
+    )
+    assert main(["nudge", "--as-clock", "--apply"]) == 1
+    error = json.loads(capsys.readouterr().err)
+    start, event, finish = (record.entry for record in read(clock_home / NAME).records)
+    assert (start.body["service"], event.body, finish.body["exit"]) == (True, error, 1)
+    assert error["error"] == "clock LaunchAgent PATH must contain only absolute directories"
+
+
 def test_a_service_nudge_prunes_runs_older_than_the_retention(
     clock_home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -415,6 +467,51 @@ def test_a_failed_service_run_is_alerted_once(alerting: Alerting) -> None:
     assert home == str(alerting.config.parents[1])
     last = read(alerting.store).records[-1].seq
     assert json.loads(alerting.position.read_text()) == {"after": last}
+
+
+def test_the_provisioned_alert_command_receives_the_legacy_wire_protocol(
+    alerting: Alerting, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom = tmp_path / "notification adapter"
+    shutil.copy(alerting.script, custom)
+    alerting.sender("exit 42")
+    monkeypatch.setenv(clock_install.ALERT_COMMAND, "/untrusted/caller/adapter")
+    monkeypatch.setattr(
+        clock_install,
+        "discover",
+        lambda home, uid: ClockInstallation(
+            "org.example.slimemold-tick", alert_command=str(custom)
+        ),
+    )
+    assert main(NUDGE) == 0
+    failed = alerting.failed_tick()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    arguments, text, home = alerting.messages()
+    assert arguments == f"send sample-room --from slimemold --key slimemold-run-{failed} --json"
+    assert text.startswith("clock-tick failed with exit 1")
+    assert home == str(alerting.config.parents[1])
+
+
+def test_an_invalid_alert_command_leaves_the_notice_pending(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    before = alerting.position.read_bytes()
+    alerting.failed_tick()
+    capsys.readouterr()
+    monkeypatch.setattr(
+        clock_install,
+        "discover",
+        lambda home, uid: ClockInstallation("org.example.slimemold-tick", alert_command="relative"),
+    )
+    assert main(NUDGE) == 0
+    event = json.loads(capsys.readouterr().err)
+    assert (event["event"], event["status"], event["error"]) == (
+        "alert",
+        "error",
+        "SLIMEMOLD_ALERT_COMMAND must be an absolute executable path without '..'",
+    )
+    assert alerting.position.read_bytes() == before
 
 
 def test_an_alert_that_cannot_be_sent_is_reported_and_tried_again(
