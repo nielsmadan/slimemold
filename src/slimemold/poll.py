@@ -94,6 +94,9 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
     if own := [name for name, value in allowed.items() if name in value or not value]:
         raise ValueError(f"reviewers.{own[0]}: expected other agents")
     listed = tuple(parse_repo(name, value) for name, value in repos.items())
+    short = [repo.slug.partition("/")[2].lower() for repo in listed]
+    if twice := sorted({name for name in short if short.count(name) > 1}):
+        raise ValueError(f"repo: two repositories are named {twice[0]}; alert keys would collide")
     authors = {a for r in listed if r.review == STEWARD for a in (r.lead, *r.owners) if a}
     if missing := sorted(authors - allowed.keys()):
         raise ValueError(f"reviewers.{missing[0]}: expected the stewards who may review it")
@@ -177,6 +180,7 @@ class RepoMemory:
     red_main: str | None = None
     merged_at: str = ""
     pulls: Mapping[int, Seen] = field(default_factory=dict)
+    red_main_told: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -247,6 +251,12 @@ def waits_for_niels(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> b
     return involved and ready and not decided_on_head(pull, niels)
 
 
+def owner_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
+    niels = review_by(pull, settings.niels)
+    asked = niels is None or niels.commit != pull.head or settings.niels in pull.requested
+    return asked and waits_for_niels(settings, repo, pull, seen)
+
+
 def observe_pull(
     settings: Settings, repo: Repo, pull: Pull, seen: Seen, turns: Mapping[str, int]
 ) -> tuple[list[Event], Seen, Mapping[str, int]]:
@@ -260,12 +270,13 @@ def observe_pull(
         events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert))
 
     if agent is not None:
+        allowed = settings.reviewers.get(agent, ())
         if (
             steward_first(repo, involved)
             and not pull.draft
             and pull.checks not in FAILED
             and not decided_on_head(pull, steward)
-            and seen.review_head != pull.head
+            and (seen.review_head != pull.head or seen.reviewer not in allowed)
         ):
             reviewer, turns = reviewer_for(settings, agent, seen, turns)
             if reviewer is None:
@@ -299,18 +310,25 @@ def observe_pull(
     requested = settings.niels in pull.requested
     renewed = seen.niels_renewed or (requested and not seen.niels_asked)
     seen = replace(seen, niels_asked=requested, niels_renewed=renewed)
-    due = niels is None or niels.commit != pull.head or requested
-    if (
-        waits_for_niels(settings, repo, pull, seen)
-        and due
-        and (renewed or seen.niels_head != pull.head)
-    ):
+    if owner_due(settings, repo, pull, seen) and (renewed or seen.niels_head != pull.head):
         round_ = seen.niels_rounds + 1
         name = repo.slug.partition("/")[2]
         key = f"{name}-pr-{pull.number}-review" + ("" if round_ == 1 else f"-{round_}")
         event("niels", str(round_), alert=key)
         seen = replace(seen, niels_head=pull.head, niels_rounds=round_, niels_renewed=False)
     return events, seen, turns
+
+
+def main_recipients(repo: Repo, known: RepoMemory, snapshot: Snapshot) -> tuple[str, ...]:
+    author = None if snapshot.main_pull is None else known.pulls.get(snapshot.main_pull)
+    agent = repo.lead or (author.agent if author else None)
+    return (agent,) if agent else repo.owners
+
+
+def told_of(memory: RepoMemory, event: Event) -> RepoMemory:
+    if event.kind != "red-main" or memory.red_main != event.mark:
+        return memory
+    return replace(memory, red_main_told=tuple(dict.fromkeys([*memory.red_main_told, *event.to])))
 
 
 def observe(
@@ -343,16 +361,78 @@ def observe(
         to = tuple(dict.fromkeys([*([agent] if agent else []), *repo.merged]))
         if to:
             events.append(Event("merged", repo.slug, merge.number, merge.at, to))
-    red_main = known.red_main
-    if snapshot.main_checks in FAILED and known.red_main != snapshot.main:
-        author = None if snapshot.main_pull is None else known.pulls.get(snapshot.main_pull)
-        agent = repo.lead or (author.agent if author else None)
-        events.append(
-            Event("red-main", repo.slug, None, snapshot.main, (agent,) if agent else repo.owners)
-        )
+    red_main, told = known.red_main, known.red_main_told
+    if snapshot.main_checks in FAILED:
+        told = told if red_main == snapshot.main else ()
+        due = tuple(name for name in main_recipients(repo, known, snapshot) if name not in told)
+        if due:
+            events.append(Event("red-main", repo.slug, None, snapshot.main, due))
         red_main = snapshot.main
-    remembered = RepoMemory(red_main, max([known.merged_at, *(m.at for m in whole)]), pulls)
+        told = main_recipients(repo, known, snapshot) if memory is None else told
+    remembered = RepoMemory(red_main, max([known.merged_at, *(m.at for m in whole)]), pulls, told)
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
+
+
+def pull_stands(settings: Settings, repo: Repo, pull: Pull, seen: Seen, event: Event) -> bool:
+    agent = repo.lead or seen.agent
+    steward, niels = review_by(pull, settings.review), review_by(pull, settings.niels)
+    if event.kind == "niels":
+        return owner_due(settings, repo, pull, seen) and str(seen.niels_rounds) == event.mark
+    if event.kind == "unclaimed":
+        return agent is None
+    held = {
+        "review": steward_first(repo, involves_niels(settings, repo, pull, seen))
+        and not pull.draft
+        and pull.checks not in FAILED
+        and not decided_on_head(pull, steward)
+        and event.to == ((seen.reviewer,) if seen.reviewer else ())
+        and seen.reviewer in settings.reviewers.get(agent or "", ()),
+        "changes": any(
+            review is not None and review.state == CHANGES and review.commit == pull.head
+            for review in (steward, niels)
+        ),
+        "red": pull.checks in FAILED,
+        "conflict": pull.mergeable == "CONFLICTING",
+    }
+    author = event.kind == "review" or event.to == ((agent,) if agent else ())
+    current = event.kind == "conflict" or pull.head == event.mark
+    return current and author and held.get(event.kind, False)
+
+
+def routed(repo: Repo, event: Event, claimant: str | None = None) -> bool:
+    allowed = {"merged": (repo.lead or claimant, *repo.merged), "unclaimed": repo.owners}
+    return event.kind not in allowed or all(name in allowed[event.kind] for name in event.to)
+
+
+def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
+    seen = memory.pulls.get(event.number) if event.number is not None else None
+    if seen is None or event.number is None:
+        return memory
+    undone = {
+        "review": replace(seen, review_head=None) if seen.review_head == event.mark else seen,
+        "red": replace(seen, red_head=None) if seen.red_head == event.mark else seen,
+        "conflict": replace(seen, conflicted=False),
+        "changes": replace(
+            seen, answered=tuple(a for a in seen.answered if not a.endswith(f":{event.mark}"))
+        ),
+        "niels": replace(seen, niels_head=None) if str(seen.niels_rounds) == event.mark else seen,
+    }
+    return replace(memory, pulls={**memory.pulls, event.number: undone.get(event.kind, seen)})
+
+
+def stands(
+    settings: Settings, repo: Repo, snapshot: Snapshot, memory: RepoMemory, event: Event
+) -> bool | None:
+    if event.kind == "merged":
+        return True
+    if event.kind == "red-main":
+        return snapshot.main == event.mark and snapshot.main_checks in FAILED
+    pull = next((pull for pull in snapshot.pulls if pull.number == event.number), None)
+    if pull is None:
+        return None if snapshot.truncated else False
+    if not pull.complete or (event.kind == "conflict" and pull.mergeable == "UNKNOWN"):
+        return None
+    return pull_stands(settings, repo, pull, memory.pulls.get(pull.number, Seen()), event)
 
 
 def with_claims(memory: RepoMemory, claims: Mapping[int, str]) -> RepoMemory:

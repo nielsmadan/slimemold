@@ -412,7 +412,7 @@ def test_a_merge_in_a_shared_repo_tells_its_claimer(settings: Settings) -> None:
     ]
 
 
-def test_a_red_main_wakes_the_lead_or_every_owner_once_per_commit(settings: Settings) -> None:
+def test_a_red_main_wakes_the_lead_or_every_owner_until_each_was_told(settings: Settings) -> None:
     assert sent(settings, "o/project", RepoMemory(), snap(checks="FAILURE")) == [
         ("red-main", None, ("lead-a",), None)
     ]
@@ -421,7 +421,17 @@ def test_a_red_main_wakes_the_lead_or_every_owner_once_per_commit(settings: Sett
     assert [(e.to, e.trigger_id) for e in first.events] == [
         (("enki", "brigid"), "poll:o/stewards:red-main:m1")
     ]
-    assert observe(settings, stewards, first.memory, {}, snap(checks="ERROR")).events == ()
+    again = observe(settings, stewards, first.memory, {}, snap(checks="ERROR"))
+    assert again.events == first.events
+    heard = replace(first.memory, red_main_told=("enki",))
+    partly = observe(settings, stewards, heard, {}, snap(checks="ERROR"))
+    assert [e.to for e in partly.events] == [("brigid",)]
+    everyone = replace(first.memory, red_main_told=("enki", "brigid"))
+    assert observe(settings, stewards, everyone, {}, snap(checks="ERROR")).events == ()
+    moved = replace(snap(checks="ERROR"), main="m2")
+    assert [e.to for e in observe(settings, stewards, everyone, {}, moved).events] == [
+        ("enki", "brigid")
+    ]
     produced = replace(snap(checks="FAILURE"), main_pull=7)
     assert sent(settings, "o/stewards", claimed("brigid"), produced)[0][2] == ("brigid",)
 
@@ -505,3 +515,10 @@ def test_survey_skips_what_does_not_fit_the_time_limit(settings: Settings) -> No
         ("skipped", "o/project"),
         ("skipped", "o/guarded"),
     ]
+
+
+def test_two_repositories_with_the_same_name_are_refused(tmp_path: Path) -> None:
+    path = tmp_path / "poll.toml"
+    path.write_text(CONFIG + '\n[repo."other/Project"]\nlead = "lead-a"\n')
+    with pytest.raises(ValueError, match="two repositories are named project"):
+        load_settings(path)

@@ -19,6 +19,7 @@ from slimemold.poll_memory import (
     load,
     save,
 )
+from slimemold.poll_memory import told as mark_told
 
 CONFIG = """
 dev = "dev"
@@ -309,3 +310,450 @@ def test_memory_that_is_not_json_is_refused(tmp_path: Path) -> None:
     path.write_text("{")
     with pytest.raises(ValueError, match="unreadable poll memory"):
         load(path)
+
+
+def step(settings: Settings, memory: Memory | None, views: Views, now: int = 1000) -> Round:
+    return advance(settings, memory, CLAIMS, reader(views), now)
+
+
+def after(settings: Settings, *views: Views) -> tuple[list[tuple[str | None, str]], list[object]]:
+    found = rounds(settings, *views)
+    ready = [(n.to, n.kind) for n in found.ready]
+    return ready, [line["trigger"] for line in found.lines if line["status"] == "withdrawn"]
+
+
+def project(*pulls: Pull, **more: object) -> Views:
+    return {"o/project": replace(snap(*pulls), **more)}  # type: ignore[arg-type]
+
+
+RED = pull(checks="FAILURE")
+WAITING = ("enki", "review")
+
+
+def test_a_queued_review_is_withdrawn_once_the_pull_request_is_the_owners_alone(
+    settings: Settings,
+) -> None:
+    alone = replace(settings, repos=tuple(replace(r, requested="alone") for r in settings.repos))
+    asked = pull(head="h2", requested=frozenset({"niels"}))
+    found = rounds(alone, project(), project(pull(head="h2")), project(asked))
+    assert [(n.to, n.kind) for n in found.memory.pending] == [(None, "niels")]
+    assert found.ready == found.memory.pending
+    assert [line["trigger"] for line in found.lines] == ["poll:o/project#7:review:h2"]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        pull(head="h3", draft=True),
+        pull(head="h2", reviews=(Review("rev", "APPROVED", "h2"),)),
+        pull(head="h2", draft=True),
+        None,
+    ],
+)
+def test_a_queued_review_that_no_longer_holds_is_withdrawn(
+    settings: Settings, later: Pull | None
+) -> None:
+    views = project(*([later] if later else []))
+    ready, withdrawn = after(settings, project(), project(pull(head="h2")), views)
+    assert (ready, withdrawn) == ([], ["poll:o/project#7:review:h2"])
+
+
+def test_a_queued_review_follows_the_head(settings: Settings) -> None:
+    found = rounds(settings, project(), project(pull(head="h2")), project(pull(head="h3")))
+    assert [n.trigger_id for n in found.ready] == ["poll:o/project#7:review:h3"]
+
+
+def test_a_queued_review_is_withdrawn_when_its_reviewer_may_no_longer_review(
+    settings: Settings,
+) -> None:
+    queued_once = rounds(settings, project(), project(pull(head="h2")))
+    moved = replace(settings, reviewers={**settings.reviewers, "lead-a": ("brigid",)})
+    found = step(moved, queued_once.memory, project(pull(head="h2")))
+    assert [line["status"] for line in found.lines] == ["withdrawn"]
+    assert [(n.to, n.kind) for n in found.ready] == [("brigid", "review")]
+
+
+@pytest.mark.parametrize(
+    ("first", "later", "kind"),
+    [
+        (RED, pull(), "red"),
+        (pull(mergeable="CONFLICTING"), pull(), "conflict"),
+        (
+            pull(reviews=(Review("rev", "CHANGES_REQUESTED", "h1"),)),
+            pull(reviews=(Review("rev", "DISMISSED", "h1"),)),
+            "changes",
+        ),
+    ],
+)
+def test_a_queued_author_notice_is_withdrawn_when_it_is_no_longer_true(
+    settings: Settings, first: Pull, later: Pull, kind: str
+) -> None:
+    ready, withdrawn = after(settings, project(), project(first), project(later))
+    assert f"poll:o/project#7:{kind}:h1" in withdrawn
+    assert ("lead-a", kind) not in ready
+
+
+@pytest.mark.parametrize(
+    "unsure",
+    [
+        project(pull(mergeable="UNKNOWN")),
+        project(replace(pull(mergeable="CONFLICTING"), complete=False)),
+        project(truncated=True),
+        {"o/project": Down("no route")},
+    ],
+)
+def test_a_notice_that_cannot_be_checked_this_run_waits(settings: Settings, unsure: Views) -> None:
+    queued_once = rounds(settings, project(), project(pull(mergeable="CONFLICTING")))
+    conflict = [n for n in queued_once.memory.pending if n.kind == "conflict"]
+    found = step(settings, replace(queued_once.memory, pending=tuple(conflict)), unsure)
+    assert found.memory.pending == tuple(conflict)
+    assert found.ready == ()
+
+
+def test_a_merge_is_sent_even_when_its_repo_was_not_read(settings: Settings) -> None:
+    merged = project(merges=(Merge(4, "dev", "2026-01-02T00:00:00Z"),))
+    found = rounds(settings, project(), merged, {"o/project": Down("no route")})
+    assert [(n.to, n.kind) for n in found.ready] == [("lead-a", "merged"), ("rollout", "merged")]
+
+
+def test_other_queued_notices_are_withdrawn_when_they_stop_being_true(settings: Settings) -> None:
+    stray = pull(number=9)
+    unclaimed = {"o/stewards": snap(stray)}
+    told = rounds(settings, {}, unclaimed, unclaimed, unclaimed)
+    assert [(n.to, n.kind) for n in told.ready] == [("enki", "unclaimed"), ("brigid", "unclaimed")]
+    claimed_now = advance(
+        settings, told.memory, {"o/stewards": {9: "brigid"}}, reader(unclaimed), 1000
+    )
+    assert [n.kind for n in claimed_now.ready] == ["review"]
+    waiting = {"o/guarded": snap(pull(number=3))}
+    reviewed = {"o/guarded": snap(pull(number=3, reviews=(Review("niels", "APPROVED", "h1"),)))}
+    assert after(settings, {}, waiting, reviewed) == ([], ["poll:o/guarded#3:niels:1"])
+    red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
+    assert after(settings, {}, red_main, {"o/project": replace(snap(), main="m2")}) == (
+        [],
+        ["poll:o/project:red-main:m1"],
+    )
+
+
+def test_a_standing_fault_fails_only_the_run_that_first_meets_it(settings: Settings) -> None:
+    bad: Views = {"o/project": ValueError("no GitHub token")}
+    worse: Views = {"o/project": ValueError("GitHub refused the query")}
+    memory = rounds(settings, {}).memory
+    failed = []
+    for views in (bad, bad, worse, {}, bad):
+        found = step(settings, memory, views)
+        failed.append(found.failed)
+        memory = found.memory
+    assert failed == [True, False, True, False, True]
+
+
+def test_a_cut_list_of_merges_fails_the_first_run_it_is_met(settings: Settings) -> None:
+    cut = project(merges_cut=True)
+    first = step(settings, rounds(settings, {}).memory, cut)
+    again = step(settings, first.memory, cut)
+    assert (first.failed, again.failed) == (True, False)
+    assert [line["status"] for line in again.lines] == ["incomplete"]
+
+
+def test_faults_survive_the_file(tmp_path: Path, settings: Settings) -> None:
+    found = rounds(settings, {}, {"o/project": ValueError("no GitHub token")})
+    save(tmp_path / "poll.json", found.memory)
+    assert load(tmp_path / "poll.json") == found.memory
+    assert found.memory.faults == {"o/project": "no GitHub token"}
+    odd = {**encode(found.memory), "faults": {"o/project": 1}}
+    (tmp_path / "poll.json").write_text(json.dumps(odd))
+    with pytest.raises(ValueError, match="unreadable poll memory"):
+        load(tmp_path / "poll.json")
+
+
+def test_a_queued_review_is_withdrawn_when_checks_fail_on_the_same_head(settings: Settings) -> None:
+    ready, withdrawn = after(
+        settings, project(), project(pull(head="h2")), project(pull(head="h2", checks="FAILURE"))
+    )
+    assert (ready, withdrawn) == ([("lead-a", "red")], ["poll:o/project#7:review:h2"])
+
+
+def test_an_earlier_round_for_the_owner_gives_way_to_the_next(settings: Settings) -> None:
+    first, second = ({"o/guarded": snap(pull(number=3, head=head))} for head in ("h1", "h2"))
+    found = rounds(settings, {}, first, second)
+    assert [n.key for n in found.ready] == ["guarded-pr-3-review-2"]
+    assert [line["trigger"] for line in found.lines] == ["poll:o/guarded#3:niels:1"]
+
+
+def test_a_queued_author_notice_is_withdrawn_when_the_lead_changes(settings: Settings) -> None:
+    queued_once = rounds(settings, project(), project(RED))
+    handed = replace(
+        settings,
+        repos=tuple(replace(r, lead="lead-b") if r.lead == "lead-a" else r for r in settings.repos),
+        reviewers={**settings.reviewers, "lead-b": ("enki",)},
+    )
+    found = step(handed, queued_once.memory, project(RED))
+    assert found.memory.pending == ()
+    assert [line["trigger"] for line in found.lines] == ["poll:o/project#7:red:h1"]
+
+
+def test_a_queued_review_is_withdrawn_when_nobody_may_review_anymore(settings: Settings) -> None:
+    queued_once = rounds(settings, project(), project(pull(head="h2")))
+    nobody = replace(settings, reviewers={"enki": ("brigid",), "brigid": ("enki",)})
+    found = step(nobody, queued_once.memory, project(pull(head="h2")))
+    assert found.memory.pending == ()
+    assert [(line["status"], line.get("kind")) for line in found.lines] == [
+        ("noted", "no-reviewer"),
+        ("withdrawn", None),
+    ]
+
+
+def test_a_fault_met_before_the_first_look_fails_only_one_run(settings: Settings) -> None:
+    bad: Views = {"o/project": ValueError("GitHub refused the query")}
+    memory: Memory | None = None
+    failed = []
+    for _ in range(3):
+        found = step(settings, memory, bad)
+        failed.append(found.failed)
+        memory = found.memory
+    assert failed == [True, False, False]
+
+
+def test_an_outage_alert_that_was_not_sent_is_withdrawn_when_github_answers(
+    settings: Settings,
+) -> None:
+    down: Views = {repo.slug: Down("no route") for repo in settings.repos}
+    memory = rounds(settings, {}).memory
+    for now in (1000, 1000 + OUTAGE):
+        memory = step(settings, memory, down, now).memory
+    assert [n.kind for n in memory.pending] == ["unreachable"]
+    back = step(settings, memory, {}, 9000)
+    assert (back.memory.pending, back.ready) == ((), ())
+    assert [line["status"] for line in back.lines] == ["withdrawn"]
+
+
+def test_an_owner_alert_is_withdrawn_when_he_comments_and_told_again_on_a_new_head(
+    settings: Settings,
+) -> None:
+    waiting = {"o/guarded": snap(pull(number=3))}
+    commented = pull(number=3, reviews=(Review("niels", "COMMENTED", "h1"),))
+    quiet = rounds(settings, {}, waiting, {"o/guarded": snap(commented)})
+    assert (quiet.memory.pending, quiet.ready) == ((), ())
+    again = step(settings, quiet.memory, {"o/guarded": snap(replace(commented, head="h2"))})
+    assert [n.key for n in again.ready] == ["guarded-pr-3-review-2"]
+
+
+def handed_to(settings: Settings, lead: str) -> Settings:
+    return replace(
+        settings,
+        repos=tuple(replace(r, lead=lead) if r.lead == "lead-a" else r for r in settings.repos),
+        reviewers={**settings.reviewers, lead: ("enki",)},
+    )
+
+
+def test_a_queued_merge_stops_for_recipients_no_longer_in_the_config(settings: Settings) -> None:
+    merged = project(merges=(Merge(4, "dev", "2026-01-02T00:00:00Z"),))
+    queued_once = rounds(settings, project(), merged)
+    found = step(handed_to(settings, "lead-b"), queued_once.memory, project())
+    assert [(n.to, n.kind) for n in found.ready] == [("rollout", "merged")]
+    delivered = replace(queued_once.memory, pending=queued_once.memory.pending[1:])
+    unwatched = replace(settings, repos=tuple(replace(r, merged=()) for r in settings.repos))
+    assert step(unwatched, delivered, project()).memory.pending == ()
+    gone = replace(settings, repos=tuple(r for r in settings.repos if r.slug != "o/project"))
+    assert step(gone, queued_once.memory, {}).memory.pending == ()
+
+
+def test_an_open_conflict_reaches_the_new_lead(settings: Settings) -> None:
+    conflicting = project(pull(mergeable="CONFLICTING", checks="PENDING"))
+    queued_once = rounds(settings, project(), conflicting)
+    moved = handed_to(settings, "lead-b")
+    first = step(moved, queued_once.memory, conflicting)
+    assert [n.to for n in first.memory.pending if n.kind == "conflict"] == []
+    second = step(moved, first.memory, conflicting)
+    assert [n.to for n in second.ready if n.kind == "conflict"] == ["lead-b"]
+
+
+def test_a_red_main_told_to_one_owner_is_not_told_again_when_another_leaves(
+    settings: Settings,
+) -> None:
+    red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
+    told = rounds(settings, {}, red_main)
+    assert [n.to for n in told.memory.pending] == ["enki", "brigid"]
+    heard = mark_told(told.memory, told.memory.pending[0])
+    delivered = replace(heard, pending=told.memory.pending[1:])
+    fewer = replace(
+        settings,
+        repos=tuple(replace(r, owners=("enki",)) if r.owners else r for r in settings.repos),
+    )
+    after_leaving = step(fewer, delivered, red_main)
+    assert after_leaving.memory.pending == ()
+    assert step(fewer, after_leaving.memory, red_main).memory.pending == ()
+
+
+def test_a_red_main_follows_a_changed_lead(settings: Settings) -> None:
+    red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
+    queued_once = rounds(settings, {}, red_main)
+    moved = handed_to(settings, "lead-b")
+    first = step(moved, queued_once.memory, red_main)
+    second = step(moved, first.memory, red_main)
+    assert [(n.to, n.kind) for n in second.ready] == [("lead-b", "red-main")]
+
+
+def test_a_claimant_outside_the_owners_keeps_its_merge_and_red_main(settings: Settings) -> None:
+    claims = {"o/stewards": {7: "lu-ban"}}
+    opened = {"o/stewards": snap(pull())}
+    merged = {
+        "o/stewards": replace(
+            snap(merges=(Merge(7, "dev", "2026-01-02T00:00:00Z"),)),
+            main="m2",
+            main_checks="FAILURE",
+            main_pull=7,
+        )
+    }
+    memory = advance(settings, None, claims, reader(opened), 1000).memory
+    found = advance(settings, memory, claims, reader(merged), 1000)
+    assert sorted((n.to, n.kind) for n in found.ready) == [
+        ("lu-ban", "merged"),
+        ("lu-ban", "red-main"),
+    ]
+
+
+def test_queued_notices_to_owners_who_left_are_withdrawn(settings: Settings) -> None:
+    stray = {"o/stewards": snap(pull(number=9))}
+    red_main = {"o/stewards": replace(snap(pull(number=9)), main_checks="FAILURE")}
+    told = rounds(settings, {}, stray, stray, red_main)
+    assert sorted({n.to for n in told.memory.pending if n.to}) == ["brigid", "enki"]
+    fewer = replace(
+        settings,
+        repos=tuple(replace(r, owners=("enki",)) if r.owners else r for r in settings.repos),
+    )
+    found = step(fewer, told.memory, red_main)
+    assert sorted({(n.to, n.kind) for n in found.memory.pending}) == [
+        ("enki", "red-main"),
+        ("enki", "unclaimed"),
+    ]
+
+
+def test_an_undelivered_notice_comes_back_when_its_cause_returns(settings: Settings) -> None:
+    def kinds(*views: Views) -> list[list[str]]:
+        memory: Memory | None = None
+        seen = []
+        for view in views:
+            found = step(settings, memory, view)
+            seen.append(sorted(n.kind for n in found.ready))
+            memory = found.memory
+        return seen
+
+    green, red = project(pull()), project(RED)
+    assert kinds(project(), red, green, red) == [[], ["red"], ["review"], ["red"]]
+    waiting = {"o/guarded": snap(pull(number=3))}
+    failing = {"o/guarded": snap(pull(number=3, checks="FAILURE"))}
+    assert kinds({}, waiting, failing, waiting) == [[], ["niels"], ["red"], ["niels"]]
+    main_red = {"o/guarded": replace(snap(), main_checks="FAILURE")}
+    assert kinds({}, main_red, {}, main_red) == [[], ["red-main"], [], ["red-main"]]
+
+
+def test_a_repo_whose_merges_were_cut_is_read_first_next_time(settings: Settings) -> None:
+    first = rounds(settings, {}).memory
+    cut = step(settings, first, {"o/guarded": replace(snap(), merges_cut=True)})
+    assert cut.memory.resume == "o/guarded"
+    asked: list[str] = []
+
+    def read(repo: Repo, since: str | None) -> Snapshot:
+        asked.append(repo.slug)
+        return snap()
+
+    again = advance(settings, cut.memory, CLAIMS, Reader(read, Down, lambda: False), 1000)
+    assert asked == ["o/guarded", "o/stewards", "o/project"]
+    assert again.memory.resume is None
+
+
+def test_a_red_main_reaches_the_owner_who_replaces_the_lead(settings: Settings) -> None:
+    red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
+    queued_once = rounds(settings, {}, red_main)
+    owned = replace(
+        settings,
+        repos=tuple(
+            replace(r, lead=None, owners=("brigid",)) if r.lead == "lead-a" else r
+            for r in settings.repos
+        ),
+    )
+    found = step(owned, queued_once.memory, red_main)
+    assert [(n.to, n.kind) for n in found.ready] == [("brigid", "red-main")]
+    assert [line["status"] for line in found.lines] == ["withdrawn"]
+
+
+def test_a_claim_on_another_pull_request_keeps_nobody_eligible(settings: Settings) -> None:
+    claims = {"o/stewards": {8: "lu-ban"}}
+    watched = replace(
+        settings,
+        repos=tuple(replace(r, merged=("lu-ban",)) if r.owners else r for r in settings.repos),
+    )
+    merged = {"o/stewards": snap(merges=(Merge(7, "dev", "2026-01-02T00:00:00Z"),))}
+    memory = advance(watched, None, claims, reader({}), 1000).memory
+    queued_once = advance(watched, memory, claims, reader(merged), 1000)
+    assert [(n.to, n.number) for n in queued_once.memory.pending] == [("lu-ban", 7)]
+    found = advance(settings, queued_once.memory, claims, reader(merged), 1000)
+    assert found.memory.pending == ()
+    red = {"o/stewards": replace(snap(), main_checks="FAILURE", main_pull=7)}
+    told_owners = advance(settings, memory, claims, reader(red), 1000)
+    fewer = replace(
+        settings,
+        repos=tuple(
+            replace(r, owners=("enki", "lu-ban")) if r.owners else r for r in settings.repos
+        ),
+    )
+    assert sorted(n.to or "" for n in told_owners.memory.pending) == ["brigid", "enki"]
+    assert sorted(
+        n.to or "" for n in advance(fewer, told_owners.memory, claims, reader(red), 1000).ready
+    ) == ["enki", "lu-ban"]
+
+
+def test_who_was_told_of_a_red_main_survives_the_file(tmp_path: Path, settings: Settings) -> None:
+    red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
+    found = rounds(settings, {}, red_main)
+    heard = mark_told(found.memory, found.memory.pending[0])
+    save(tmp_path / "poll.json", heard)
+    assert load(tmp_path / "poll.json") == heard
+    assert heard.repos["o/stewards"].red_main_told == ("enki",)
+
+
+def test_a_main_that_was_red_at_the_first_look_tells_nobody(settings: Settings) -> None:
+    red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
+    assert rounds(settings, red_main, red_main).memory.pending == ()
+
+
+def test_a_late_delivery_for_an_older_commit_does_not_count_for_the_new_one(
+    settings: Settings,
+) -> None:
+    red_main = {"o/stewards": replace(snap(), main_checks="FAILURE")}
+    old = rounds(settings, {}, red_main)
+    newer = step(
+        settings, old.memory, {"o/stewards": replace(snap(), main="m2", main_checks="FAILURE")}
+    )
+    late = mark_told(newer.memory, old.memory.pending[0])
+    assert late.repos["o/stewards"].red_main_told == ()
+
+
+def test_an_owner_who_stops_watching_merges_loses_the_queued_one(settings: Settings) -> None:
+    watching = replace(
+        settings,
+        repos=tuple(replace(r, merged=("enki",)) if r.owners else r for r in settings.repos),
+    )
+    merged = {"o/stewards": snap(merges=(Merge(9, "dev", "2026-01-02T00:00:00Z"),))}
+    queued_once = rounds(watching, {}, merged)
+    assert [(n.to, n.number) for n in queued_once.ready] == [("enki", 9)]
+    found = step(settings, queued_once.memory, merged)
+    assert (found.memory.pending, found.ready) == ((), ())
+
+
+def test_a_notice_whose_message_was_stored_is_kept_for_its_receipt(settings: Settings) -> None:
+    def stored(memory: Memory) -> Memory:
+        kept = tuple(replace(n, message="cb_0123456789ab") for n in memory.pending)
+        return replace(memory, pending=kept)
+
+    red_main = {"o/project": replace(snap(), main_checks="FAILURE")}
+    written = stored(rounds(settings, {}, red_main).memory)
+    green = step(settings, written, {})
+    assert (green.memory.pending, green.ready, green.lines) == (written.pending, (), ())
+    red_again = step(settings, green.memory, red_main)
+    assert (red_again.memory.pending, red_again.ready) == (written.pending, written.pending)
+    review = stored(rounds(settings, project(), project(pull(head="h2"))).memory)
+    red = step(settings, review, project(pull(head="h2", checks="FAILURE")))
+    again = step(settings, red.memory, project(pull(head="h2")))
+    assert again.memory.pending == review.pending

@@ -3,7 +3,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
-from slimemold.poll import Event, Repo, RepoMemory, Seen, Settings, Snapshot, observe, with_claims
+from slimemold.poll import (
+    Event,
+    Outcome,
+    Repo,
+    RepoMemory,
+    Seen,
+    Settings,
+    Snapshot,
+    forgotten,
+    main_recipients,
+    observe,
+    routed,
+    stands,
+    told_of,
+    with_claims,
+)
 from slimemold.sync import replace_file
 
 NAME = "poll.json"
@@ -33,8 +48,9 @@ NOTICE = {
     "mark": TEXT,
     "key": MAYBE_TEXT,
     "tries": COUNT,
+    "message": MAYBE_TEXT,
 }
-REPO = {"red_main": MAYBE_TEXT, "merged_at": TEXT, "pulls": (dict,)}
+REPO = {"red_main": MAYBE_TEXT, "merged_at": TEXT, "pulls": (dict,), "red_main_told": (list,)}
 MEMORY = {
     "version": COUNT,
     "repos": (dict,),
@@ -43,6 +59,7 @@ MEMORY = {
     "resume": MAYBE_TEXT,
     "unreachable_since": MAYBE_COUNT,
     "outage_told": FLAG,
+    "faults": (dict,),
 }
 Claims = Mapping[str, Mapping[int, str]]
 Line = dict[str, object]
@@ -57,6 +74,7 @@ class Notice:
     mark: str
     key: str | None = None
     tries: int = 0
+    message: str | None = None
 
     @property
     def trigger_id(self) -> str:
@@ -71,6 +89,7 @@ class Memory:
     resume: str | None = None
     unreachable_since: int | None = None
     outage_told: bool = False
+    faults: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -85,6 +104,44 @@ class Round:
     memory: Memory
     lines: tuple[Line, ...]
     failed: bool
+    ready: tuple[Notice, ...] = ()
+
+
+View = tuple[Repo, Snapshot, RepoMemory, RepoMemory]
+
+
+def as_event(notice: Notice) -> Event:
+    to = () if notice.to is None else (notice.to,)
+    return Event(notice.kind, notice.repo, notice.number, notice.mark, to, notice.key)
+
+
+YES, WAIT, GONE, MOVED = "yes", "wait", "gone", "moved"
+
+
+def verdict(
+    settings: Settings,
+    views: Mapping[str, View],
+    claims: Claims,
+    outage_since: int | None,
+    notice: Notice,
+) -> str:
+    if notice.kind == "unreachable":
+        return YES if outage_since is not None and str(outage_since) == notice.mark else GONE
+    repo = next((repo for repo in settings.repos if repo.slug == notice.repo), None)
+    if repo is None:
+        return GONE
+    claimant = claims.get(repo.slug, {}).get(notice.number or 0)
+    if not routed(repo, as_event(notice), claimant):
+        return MOVED
+    if notice.kind == "merged":
+        return YES
+    if notice.repo not in views:
+        return WAIT
+    _, snapshot, before, memory = views[notice.repo]
+    stands_now = stands(settings, repo, snapshot, memory, as_event(notice))
+    if notice.kind == "red-main" and notice.to not in main_recipients(repo, before, snapshot):
+        stands_now = False
+    return WAIT if stands_now is None else YES if stands_now else GONE
 
 
 def notices(event: Event) -> list[Notice]:
@@ -117,6 +174,102 @@ def outage(memory: Memory, read: int, unreachable: int, now: int) -> tuple[Memor
     return replace(memory, unreachable_since=since, outage_told=True), [told]
 
 
+def reported(repo: Repo, outcome: Outcome, snapshot: Snapshot) -> tuple[list[Line], list[Notice]]:
+    lines: list[Line] = []
+    if outcome.unread or snapshot.truncated or snapshot.merges_cut:
+        lines.append(
+            {
+                "event": "poll",
+                "status": "incomplete",
+                "repo": repo.slug,
+                "more_open": snapshot.truncated,
+                "more_merged": snapshot.merges_cut,
+                "unread": list(outcome.unread),
+            }
+        )
+    lines.extend(
+        {
+            "event": "poll",
+            "status": "noted",
+            "repo": repo.slug,
+            "kind": event.kind,
+            "number": event.number,
+            "trigger": event.trigger_id,
+        }
+        for event in outcome.events
+        if not notices(event)
+    )
+    return lines, [notice for event in outcome.events for notice in notices(event)]
+
+
+@dataclass
+class Survey:
+    repos: dict[str, RepoMemory]
+    turns: Mapping[str, int]
+    faults: dict[str, str]
+    lines: list[Line] = field(default_factory=list)
+    found: list[Notice] = field(default_factory=list)
+    views: dict[str, View] = field(default_factory=dict)
+    resume: str | None = None
+    failed: bool = False
+    answered: int = 0
+    silent: int = 0
+
+    def line(self, status: str, repo: Repo, **more: object) -> None:
+        self.lines.append({"event": "poll", "status": status, "repo": repo.slug, **more})
+
+    def fault(self, repo: Repo, reason: str | None) -> None:
+        self.failed = self.failed or (reason is not None and self.faults.get(repo.slug) != reason)
+        self.faults.pop(repo.slug, None)
+        if reason is not None:
+            self.faults[repo.slug] = reason
+
+
+CUT = "the list of merged pull requests is longer than was read"
+
+
+def surveyed(settings: Settings, known: Memory, claims: Claims, reader: Reader) -> Survey:
+    watched = {repo.slug for repo in settings.repos}
+    done = Survey(
+        {slug: memory for slug, memory in known.repos.items() if slug in watched},
+        known.turns,
+        {slug: fault for slug, fault in known.faults.items() if slug in watched},
+    )
+    for repo in in_turn(settings, known.resume):
+        if reader.expired():
+            done.resume = done.resume or repo.slug
+            done.line("skipped", repo)
+            continue
+        before = done.repos.get(repo.slug)
+        try:
+            snapshot = reader.read(repo, before.merged_at if before else None)
+        except reader.unreachable as exc:
+            done.silent += 1
+            done.line("unreachable", repo, error=str(exc))
+            continue
+        except ValueError as exc:
+            done.fault(repo, str(exc))
+            done.line("error", repo, error=str(exc))
+            continue
+        done.answered += 1
+        held = with_claims(before or RepoMemory(), claims.get(repo.slug, {}))
+        outcome = observe(settings, repo, held, done.turns, snapshot)
+        done.repos[repo.slug], done.turns = outcome.memory, outcome.turns
+        done.views[repo.slug] = (repo, snapshot, held, outcome.memory)
+        done.fault(repo, CUT if snapshot.merges_cut else None)
+        if snapshot.merges_cut:
+            done.resume = done.resume or repo.slug
+        if before is None:
+            done.line("baseline", repo)
+            for event in outcome.events:
+                done.repos[repo.slug] = told_of(done.repos[repo.slug], event)
+            continue
+        noted, sent = reported(repo, outcome, snapshot)
+        done.lines.extend(noted)
+        done.found.extend(sent)
+    return done
+
+
 def advance(
     settings: Settings,
     memory: Memory | None,
@@ -125,66 +278,58 @@ def advance(
     now: int,
 ) -> Round:
     known = memory or Memory()
-    repos = {
-        repo.slug: known.repos[repo.slug] for repo in settings.repos if repo.slug in known.repos
-    }
-    turns = known.turns
-    lines: list[Line] = []
-    found: list[Notice] = []
-    resume, failed, answered, silent = None, False, 0, 0
-
-    def line(status: str, repo: Repo, **more: object) -> None:
-        lines.append({"event": "poll", "status": status, "repo": repo.slug, **more})
-
-    for repo in in_turn(settings, known.resume):
-        if reader.expired():
-            resume = resume or repo.slug
-            line("skipped", repo)
-            continue
-        before = repos.get(repo.slug)
-        try:
-            snapshot = reader.read(repo, before.merged_at if before else None)
-        except reader.unreachable as exc:
-            silent += 1
-            line("unreachable", repo, error=str(exc))
-            continue
-        except ValueError as exc:
-            failed = True
-            line("error", repo, error=str(exc))
-            continue
-        answered += 1
-        held = with_claims(before or RepoMemory(), claims.get(repo.slug, {}))
-        outcome = observe(settings, repo, held, turns, snapshot)
-        repos[repo.slug], turns = outcome.memory, outcome.turns
-        if before is None:
-            line("baseline", repo)
-            continue
-        if outcome.unread or snapshot.truncated or snapshot.merges_cut:
-            line(
-                "incomplete",
-                repo,
-                more_open=snapshot.truncated,
-                more_merged=snapshot.merges_cut,
-                unread=list(outcome.unread),
-            )
-        for event in outcome.events:
-            sent = notices(event)
-            found.extend(sent)
-            if not sent:
-                line("noted", repo, kind=event.kind, number=event.number, trigger=event.trigger_id)
-    told = replace(known, outage_told=known.outage_told and not answered)
-    after, late = outage(told, answered, silent, now)
-    return Round(
-        replace(
-            after,
-            repos=repos,
-            turns=turns,
-            pending=queued(known.pending, [*found, *late]),
-            resume=resume,
-        ),
-        tuple(lines),
-        failed,
+    done = surveyed(settings, known, claims, reader)
+    told = replace(known, outage_told=known.outage_told and not done.answered)
+    after, late = outage(told, done.answered, done.silent, now)
+    waiting = queued(known.pending, [*done.found, *late])
+    found = judged(settings, done.views, claims, after.unreachable_since, waiting)
+    written = tuple(notice for notice in found[GONE] if notice.message)
+    dropped = [n for n in (*found[GONE], *found[MOVED]) if n not in written]
+    done.lines.extend(withdrawn(notice) for notice in dropped)
+    for notice in dropped:
+        if notice in found[GONE] and notice.repo in done.repos:
+            done.repos[notice.repo] = forgotten(done.repos[notice.repo], as_event(notice))
+    pending, ready = (*found[YES], *found[WAIT], *written), found[YES]
+    pending = tuple(n for n in waiting if n in pending)
+    remembered = replace(
+        after,
+        repos=done.repos,
+        turns=done.turns,
+        pending=pending,
+        resume=done.resume,
+        faults=done.faults,
     )
+    return Round(remembered, tuple(done.lines), done.failed, ready)
+
+
+def judged(
+    settings: Settings,
+    views: Mapping[str, View],
+    claims: Claims,
+    outage_since: int | None,
+    waiting: tuple[Notice, ...],
+) -> dict[str, tuple[Notice, ...]]:
+    verdicts = [(n, verdict(settings, views, claims, outage_since, n)) for n in waiting]
+    return {
+        found: tuple(notice for notice, said in verdicts if said == found)
+        for found in (YES, WAIT, GONE, MOVED)
+    }
+
+
+def told(memory: Memory, notice: Notice) -> Memory:
+    known = memory.repos.get(notice.repo)
+    if known is None:
+        return memory
+    return replace(memory, repos={**memory.repos, notice.repo: told_of(known, as_event(notice))})
+
+
+def withdrawn(notice: Notice) -> Line:
+    return {
+        "event": "poll",
+        "status": "withdrawn",
+        "repo": notice.repo,
+        "trigger": notice.trigger_id,
+    }
 
 
 def encode(memory: Memory) -> Line:
@@ -195,6 +340,7 @@ def encode(memory: Memory) -> Line:
                 "red_main": repo.red_main,
                 "merged_at": repo.merged_at,
                 "pulls": {str(n): asdict(repo.pulls[n]) for n in sorted(repo.pulls)},
+                "red_main_told": list(repo.red_main_told),
             }
             for slug, repo in memory.repos.items()
         },
@@ -203,6 +349,7 @@ def encode(memory: Memory) -> Line:
         "resume": memory.resume,
         "unreachable_since": memory.unreachable_since,
         "outage_told": memory.outage_told,
+        "faults": dict(memory.faults),
     }
 
 
@@ -234,6 +381,7 @@ def repo_memory(data: object) -> RepoMemory:
         fields.get("red_main"),  # type: ignore[arg-type]
         fields.get("merged_at", ""),  # type: ignore[arg-type]
         {int(number): seen(value) for number, value in pulls.items()},
+        texts(fields.get("red_main_told", [])),
     )
 
 
@@ -242,8 +390,13 @@ def decode(data: object) -> Memory:
     turns: dict[str, object] = fields.get("turns", {})  # type: ignore[assignment]
     repos: dict[str, object] = fields.get("repos", {})  # type: ignore[assignment]
     pending: list[object] = fields.get("pending", [])  # type: ignore[assignment]
-    if fields.get("version") != VERSION or any(type(turn) is not int for turn in turns.values()):
-        raise TypeError("unexpected version or turns")
+    faults: dict[str, object] = fields.get("faults", {})  # type: ignore[assignment]
+    if (
+        fields.get("version") != VERSION
+        or any(type(turn) is not int for turn in turns.values())
+        or any(type(reason) is not str for reason in faults.values())
+    ):
+        raise TypeError("unexpected version, turns or faults")
     return Memory(
         {slug: repo_memory(value) for slug, value in repos.items()},
         turns,  # type: ignore[arg-type]
@@ -251,6 +404,7 @@ def decode(data: object) -> Memory:
         fields.get("resume"),  # type: ignore[arg-type]
         fields.get("unreachable_since"),  # type: ignore[arg-type]
         fields.get("outage_told", False),  # type: ignore[arg-type]
+        faults,  # type: ignore[arg-type]
     )
 
 

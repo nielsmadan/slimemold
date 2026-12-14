@@ -245,7 +245,7 @@ An older build refuses `backlog` and `next` in `digest.toml`: it sends no digest
 
 ## GitHub poll
 
-`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. It sends nothing and remembers nothing yet. It is off until `poll.toml` exists beside the sync config:
+`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. With `--apply` it remembers what it found and tells them; the clock runs `slimemold poll --as-clock --apply` after the tick and the nudge. It is off until `poll.toml` exists beside the sync config:
 
 ```toml
 dev = "fleet-dev"
@@ -271,7 +271,7 @@ lead = "guarded-lead"
 review = "niels"
 ```
 
-`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `requested` says what happens to a pull request in a `steward` repository on which `niels` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent.
+`dev` and `review` are the GitHub accounts the agents write and review as, `niels` the person whose review protected changes wait for, and `alerts_room` the stagedoor room that reaches that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews) or `niels` (only that person reviews). `requested` says what happens to a pull request in a `steward` repository on which `niels` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent (the lead, or whoever claimed it). Two repositories may not share a name under different owners, since the room's keys use the name alone.
 
 Only pull requests opened by `dev` count. One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
 
@@ -282,7 +282,7 @@ Only pull requests opened by `dev` count. One line of JSON is printed per findin
 | `niels` | `niels` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
-| `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else every owner |
+| `red-main` | the default branch's head commit has failed checks | commit and recipient | the lead, else the agent of the pull request that produced it, else every owner |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
 
@@ -298,7 +298,27 @@ GitHub withdraws a review request as soon as the person reviews or comments. So 
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
-Each repository costs one GraphQL query over HTTPS. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped`. A run by a scheduler needs a hard limit from outside.
+### Sending
+
+With `--apply`, each finding is sent once:
+
+- **To an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
+- **To the room:** a pull request waiting for `niels` is one stagedoor message under its key, so a repeat is dropped there.
+- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is.
+- **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
+- **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `niels`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
+- **Failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. An agent that is not in `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
+- **Waiting:** nothing is sent to an agent whose scheduled restart is near, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
+- **Unclaimed:** the `owners` are told once, on the third run a pull request is still unclaimed.
+- **Faults:** a repository whose answer is refused or makes no sense fails the run, which the failed-run alert reports. The same fault on the next runs is only logged, so a standing fault alerts once.
+- **GitHub away:** an unreachable GitHub is a line in the log and the run succeeds. After an hour without any answer the room gets one message.
+- **History:** each sent finding is a row in the run history with its `trigger` ID, so `slimemold trace <trigger>` shows who was told.
+
+Without `--apply` the command changes nothing and prints what stands now, whether or not it was already reported.
+
+An older build knows neither `--apply` nor `requested`. Before going back to one, take the poll out of the clock's wrapper, or remove `poll.toml`. `poll.json` can stay.
+
+Each repository costs one GraphQL query over HTTPS, and more only to page back through merges after a long gap. Two limits apply, and neither is a deadline for the whole command: each wait on the network ends after 10 seconds, so one slow answer can take longer than that in total, and no new query is started once 45 seconds have passed, with the repositories not asked printed as `skipped` and read first on the next run. Checking receipts and sending share a further 60 seconds: receipts get the first half, then new messages go out, then the remaining receipts. After that nothing new is started, and receipts not reached are checked first on the next run. A run by a scheduler needs a hard limit from outside.
 
 The query reads the 50 most recently updated open pull requests, and 20 review requests and 20 reviewers' latest reviews for each. Where GitHub has more, the command prints an `incomplete` line for the repository: `more_open` when open pull requests were left out, and `unread` with the numbers of pull requests whose reviews were not all read. It prints no finding for an `unread` pull request, since one would rest on a review it did not see.
 

@@ -401,7 +401,7 @@ def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
     config = tmp_path / "poll.toml"
     config.write_text(
         'dev = "dev"\nreview = "rev"\nniels = "niels"\nalerts_room = "alerts"\n'
-        '[repo."o/n"]\nlead = "lead"\nreview = "niels"\n[repo."p/n"]\nlead = "lead"\nreview = "niels"\n'
+        '[repo."o/n"]\nlead = "lead"\nreview = "niels"\n[repo."p/m"]\nlead = "lead"\nreview = "niels"\n'
     )
     reply: Any = copy.deepcopy(REPLY)
     node = reply["data"]["repository"]["open"]["nodes"][0]
