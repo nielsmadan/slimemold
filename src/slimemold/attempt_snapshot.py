@@ -10,6 +10,7 @@ from uuid import UUID
 from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, checked_id
+from slimemold.launch_records import Kind
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import (
     Generation,
@@ -17,6 +18,7 @@ from slimemold.leftover_sessions import (
     companion,
     copy_snapshot_file,
     database_file,
+    positive_int,
     store_version,
 )
 
@@ -58,19 +60,54 @@ def members(launch: PinnedLaunch) -> dict[str, JSON]:
     return result
 
 
-def check_start(
-    attempt: str, start: tuple[str, str, str] | None, launch: PinnedLaunch | None
-) -> None:
-    if start is not None:
-        agent, harness, marker = start
-        if (
-            not valid_name(agent)
-            or harness not in ("codex", "pi")
-            or marker != (attempt if harness == "pi" else attempt[:8])
-            or (launch and launch.key[:2] != (agent, harness))
-            or (launch and harness == "codex" and launch.key[2] != marker)
-        ):
-            raise ValueError("inconsistent dispatch start marker")
+def start_evidence(
+    db: sqlite3.Connection,
+    attempt: str,
+    start: tuple[str, str, str] | None,
+    launch: PinnedLaunch | None,
+) -> JSON | None:
+    if start is None:
+        return None
+    agent, harness, marker = start
+    if (
+        not valid_name(agent)
+        or harness not in ("codex", "pi")
+        or marker != (attempt if harness == "pi" else attempt[:8])
+        or (launch and launch.key[:2] != (agent, harness))
+        or (launch and harness == "codex" and launch.key[2] != marker)
+    ):
+        raise ValueError("inconsistent dispatch start marker")
+    roots = {
+        Kind(role): Generation(positive_int(pid), positive_int(stamp))
+        for role, pid, stamp in db.execute(
+            "SELECT role,pid,started_at FROM attempt_roots WHERE attempt_id=?", (attempt,)
+        )
+    }
+    if any(role.harness != harness for role in roots) or len(set(roots.values())) != len(roots):
+        raise ValueError("inconsistent dispatch start roots")
+    return {
+        "agent": agent,
+        "harness": harness,
+        "token": marker,
+        "roots": {role.value: root.wire() for role, root in roots.items()},
+    }
+
+
+def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | None, int]]:
+    evidence: dict[str, tuple[str, str | None, int]] = {}
+    for attempt, session, delivered, answered, failure, stored_deadline in db.execute(
+        "SELECT attempt_id,session,delivered,answered,failure,deadline FROM attempt_readiness"
+    ):
+        deadline = positive_int(stored_deadline)
+        if failure is not None:
+            if not isinstance(failure, str) or not failure.strip():
+                raise ValueError("invalid dispatch readiness failure")
+            evidence[attempt] = ("failed", None, deadline)
+        elif delivered == 1 and answered == 1:
+            evidence[attempt] = ("verified", session, deadline)
+        else:
+            evidence[attempt] = ("pending", None, deadline)
+    return evidence
 
 
 def inventory(db: sqlite3.Connection) -> list[JSON]:
@@ -97,16 +134,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_starts" in tables
         else {}
     )
-    ready = (
-        dict(
-            db.execute(
-                "SELECT attempt_id,session FROM attempt_readiness "
-                "WHERE delivered=1 AND answered=1 AND failure IS NULL"
-            )
-        )
-        if "attempt_readiness" in tables
-        else {}
-    )
+    readiness = readiness_evidence(db) if "attempt_readiness" in tables else {}
     finishes = (
         dict(db.execute("SELECT attempt_id,receipt FROM attempt_finishes"))
         if "attempt_finishes" in tables
@@ -126,11 +154,11 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if not valid_name(project) or not valid_name(task):
             raise ValueError("invalid dispatch task identity")
         launch = stored(db, attempt) if ownership else None
-        check_start(attempt, starts.get(attempt), launch)
-        sid = ready.get(attempt)
+        start = start_evidence(db, attempt, starts.get(attempt), launch)
+        outcome, sid, deadline = readiness.get(attempt, ("unobserved", None, None))
         finish = finishes.get(attempt)
         state = "unknown"
-        if attempt in ready:
+        if outcome == "verified":
             if not isinstance(sid, str) or str(UUID(sid)) != sid or launch is None:
                 raise ValueError("verified readiness lacks a valid launch or native session")
             if launch.key[1] == "pi" and UUID(sid) != UUID(attempt):
@@ -147,7 +175,10 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
                 "attempt": attempt,
                 "state": state,
                 "state_at": None,
-                "start_marked": attempt in starts,
+                "start_marked": start is not None,
+                "start": start,
+                "readiness": outcome,
+                "readiness_deadline": deadline,
                 "launch_key": list(launch.key) if launch else None,
                 "native_session_id": sid,
                 "members": members(launch) if launch else {},

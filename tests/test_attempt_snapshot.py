@@ -65,6 +65,9 @@ def test_requests_are_not_attempts_and_a_start_intent_survives_without_pins(tmp_
         "native_session_id": None,
         "members": {},
         "start_marked": False,
+        "start": None,
+        "readiness": "unobserved",
+        "readiness_deadline": None,
     }
     assert plain["version"] != version
     with transaction(tmp_path, initialize=False) as db:
@@ -75,7 +78,8 @@ def test_requests_are_not_attempts_and_a_start_intent_survives_without_pins(tmp_
         )
     marked = snapshot(tmp_path)
     assert marked["version"] != plain["version"]
-    assert marked["attempts"] == [row | {"start_marked": True}]
+    start = {"agent": "worker", "harness": "pi", "token": attempt, "roots": {}}
+    assert marked["attempts"] == [row | {"start_marked": True, "start": start}]
 
 
 def test_lifecycle_and_exact_member_evidence(
@@ -90,12 +94,19 @@ def test_lifecycle_and_exact_member_evidence(
         r["member"]: {"member_id": r["member_id"], "owner": r["owner"], "child": r["child"]}
         for r in records
     }
-    assert (row["state"], row["native_session_id"]) == ("unknown", None)
+    assert (row["state"], row["native_session_id"], row["readiness"]) == (
+        "unknown",
+        None,
+        "unobserved",
+    )
     assert worker.check().state == "waiting"
-    assert snapshot(directory)["attempts"] == [row]
+    pending = row | {"readiness": "pending", "readiness_deadline": worker.deadline}
+    assert snapshot(directory)["attempts"] == [pending]
     assert worker.answer().state == "ready"
     live = snapshot(directory)
-    assert live["attempts"] == [row | {"state": "live", "native_session_id": worker.sid}]
+    assert live["attempts"] == [
+        pending | {"state": "live", "readiness": "verified", "native_session_id": worker.sid}
+    ]
     monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
     report = FinishReport("dropped", "Withdrawn", {"decision": "fixture"})
     receipt = finish_attempt(
@@ -117,7 +128,8 @@ def test_unconfirmed_delivery_and_failure_withhold_native_identity(worker: Worke
     assert (row["state"], row["native_session_id"]) == ("unknown", None)
     with transaction(worker.directory, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET delivered=1,failure='failed'")
-    assert snapshot(worker.directory)["attempts"] == [row]
+    assert row["readiness"] == "pending"
+    assert snapshot(worker.directory)["attempts"] == [row | {"readiness": "failed"}]
 
 
 def test_incomplete_pins_and_bad_ready_identity_fail_closed(worker: Worker) -> None:
@@ -308,3 +320,100 @@ def test_codex_launch_id_must_match_start_marker(
         different_id = f"{int(marker, 16) ^ 1:08x}"
         db.execute("UPDATE attempt_launches SET launch_id=?", (different_id,))
     assert read_snapshot(tmp_path) is None
+
+
+def test_start_roots_stay_with_their_own_role_and_attempt(tmp_path: Path) -> None:
+    pi = begin_attempt(tmp_path, record_request(tmp_path, REQ)).id
+    codex = begin_attempt(
+        tmp_path,
+        record_request(tmp_path, Request("project", "second", "lead", "profile", "Fixture")),
+    ).id
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.executemany(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)",
+            [(pi, "first", "pi", pi), (codex, "second", "codex", codex[:8])],
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            [(pi, "pi", 31, 170), (codex, "codex-server", 32, 180)],
+        )
+    partial = snapshot(tmp_path)
+    starts = {r["attempt"]: r["start"] for r in partial["attempts"]}
+    assert starts == {
+        pi: {
+            "harness": "pi",
+            "agent": "first",
+            "token": pi,
+            "roots": {"pi": {"pid": 31, "started_at": 170}},
+        },
+        codex: {
+            "harness": "codex",
+            "agent": "second",
+            "token": codex[:8],
+            "roots": {"codex-server": {"pid": 32, "started_at": 180}},
+        },
+    }
+    assert all(
+        r["launch_key"] is None and r["native_session_id"] is None for r in partial["attempts"]
+    )
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("INSERT INTO attempt_roots VALUES (?,?,?,?)", (codex, "codex-terminal", 33, 190))
+    complete = snapshot(tmp_path)
+    assert complete["version"] != partial["version"]
+    [row] = [r for r in complete["attempts"] if r["attempt"] == codex]
+    assert row["start"]["roots"] == {
+        "codex-server": {"pid": 32, "started_at": 180},
+        "codex-terminal": {"pid": 33, "started_at": 190},
+    }
+    assert row["state"] == "unknown"
+
+
+@pytest.mark.parametrize("role,pid,stamp", [("pi", 22, 400), ("codex-terminal", 21, 400)])
+def test_contradictory_roots_make_snapshot_unavailable(
+    tmp_path: Path, role: str, pid: int, stamp: int
+) -> None:
+    attempt = begin_attempt(tmp_path, record_request(tmp_path, REQ)).id
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)", (attempt, "worker", "codex", attempt[:8])
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            [(attempt, "codex-server", 21, 400), (attempt, role, pid, stamp)],
+        )
+    assert read_snapshot(tmp_path) is None
+
+
+def test_elapsed_deadline_stays_pending_until_writer_records_failure(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET deadline=1")
+    pending = snapshot(worker.directory)
+    [row] = pending["attempts"]
+    assert (row["readiness"], row["native_session_id"], row["readiness_deadline"]) == (
+        "pending",
+        None,
+        1,
+    )
+    assert worker.check().state == "failed"
+    failed = snapshot(worker.directory)
+    assert failed["version"] != pending["version"]
+    assert failed["attempts"] == [row | {"readiness": "failed"}]
+
+
+def test_empty_readiness_failure_is_inconsistent(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET failure=' '")
+    assert read_snapshot(worker.directory) is None
+
+
+def test_invalid_readiness_deadline_makes_evidence_unavailable(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET deadline=0")
+    assert read_snapshot(worker.directory) is None
