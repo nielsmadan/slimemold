@@ -367,6 +367,8 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 ## Spore task requests
 
+A spore is a coding agent session that works on one task using the model profile its requester chose, then exits when the task is done.
+
 From a bound fleet session, record the brief and requested model profile for one project task.
 
 ```sh
