@@ -61,7 +61,7 @@ from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
-from slimemold.leftover_sessions import inspect as leftover_sessions
+from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.nudge import (
     NudgeSettings,
     State,
