@@ -457,13 +457,42 @@ slimemold cycle status --json
 slimemold cycle status --repo ~/notes --split-repo ~/state.git ~/state
 ```
 
-`cycle status` answers one question: is anything of the fleet still running or unsaved? It reads and changes nothing, and runs no other program but `git`. It prints whether starts are paused, every session Bellhop has bound to an agent name, what the [leftover-session](#leftover-sessions) observation says, and every git worktree that holds work found on no remote: changed or untracked files, whatever git is configured to show, or commits that no remote branch contains. The worktrees are those of each configured working directory that is a checkout (`default_cwd` and each agent's `cwd`) and of the checkouts directly inside one; `--repo` adds another repository, and `--split-repo GIT_DIR WORK_TREE` one whose git directory is kept apart from its files.
+`cycle status` answers one question: is anything of the fleet still running or unsaved? It reads and changes nothing, and the only programs it runs are `git` and, for the leftover observation, `ps`. It prints whether starts are paused, every session Bellhop has bound to an agent name, what the [leftover-session](#leftover-sessions) observation says, and every git worktree that holds work found on no remote: changed or untracked files, whatever git is configured to show, or commits that no remote branch contains. The worktrees are those of each configured working directory that is a checkout (`default_cwd` and each agent's `cwd`) and of the checkouts directly inside one; `--repo` adds another repository, and `--split-repo GIT_DIR WORK_TREE` one whose git directory is kept apart from its files.
 
 The sessions are Bellhop's live bindings, read from its store the way `slimemold sessions` reads them. Bellhop itself is not asked, because its listing can start a delivery. So a session that has no binding is not in the answer, and the answer says so.
 
 It ends with what is open, or with `Nothing is open among what was checked.` Starts that are not paused count as open, since a message could start a session a moment later. What could not be read counts as open too, and is named on stderr: bindings that could not be read are not an empty list, and neither is a working directory that is missing. Below that it always lists what it does not check, so that nobody takes its answer for more than it is: sessions without a binding, whether the remotes still hold the branches (commits are compared with what was last fetched, and no remote is contacted), tmux servers and other processes the sessions left running, and repositories outside the configured working directories that no option named.
 
 With `--json` the same is one document with `schema_version` 1 and the keys `paused` (true, false, or null when the pause policy could not be read), `sessions`, `leftovers`, `worktrees`, `problems`, `unchecked` and `open`.
+
+### Bringing the fleet down
+
+```sh
+slimemold cycle shutdown                # ask every bound session to save and exit, wait up to 10 minutes
+slimemold cycle shutdown --wait 120     # wait 120 seconds
+```
+
+`cycle shutdown` is for the person who looks after the fleet. It asks each session Bellhop has bound to an agent to save its work and exit, and waits for their processes to end. It ends no session itself.
+
+**What stops an agent from running it.** One thing: the [pause](#service-pause). The command refuses unless the pause marker is set, and only the administrator can set it. It also refuses when standard input is not a terminal, when any bound session's process is among its parent processes (through any wrapper), and when it cannot establish who is calling. Those catch mistakes; they are not a barrier, since a process on the same account can give itself a terminal or detach from its parents. So a machine with no `pause_marker` in the clock policy cannot run the command at all. With the pause set, nothing restarts or wakes a session while the others leave.
+
+**What it sends.** It sends as the clock, to the agents that both the administrator's policy and the sync config's `clock_recipients` name; if they name none in common it refuses. Each session gets one stored Callboard message and one keyed Bellhop ring for exactly that session, through the same code a scheduled restart uses, with no replacement to follow. The message names the shutdown's ID and the session, says until when it is valid (12 hours from the shutdown's start), and asks the session to push its branches, save its memory and state, mark itself away and run its exit command.
+
+**The record.** `cycle.json` in the clock's state directory is written before anything is sent. It holds the shutdown's ID and, for each bound session, its agent, harness, bound process and how far asking it got. A session can check a request against it, though any process on the account can write that file, so it shows a request is consistent, not who made it. The record is what a later start reads to know what was running. Only one `cycle` command runs at a time.
+
+**What "ended" means.** A session has ended when the process Bellhop bound it to, identified by process ID and start time, is no longer running. The sessions and their processes are read from Bellhop's store, as [`cycle status`](#before-the-machine-goes-down) reads them; Bellhop itself is not asked, because its listing can start a delivery. A session whose binding records no process is asked like the others, but its end cannot be confirmed and the command says so. Other processes a session started are not looked at here: run `cycle status` afterwards.
+
+**The output.** One line per session, named by agent and the first eight characters of its session ID, each printed as soon as it is known: `asked, still running`, `ended`, or why it was not asked or its ring is not confirmed. Then the wait, with a line as each asked session ends. Sessions that were not asked are not waited for. After the wait the bound sessions are read once more: one bound meanwhile is named, is not asked in this run, and keeps the result at exit status 3. The last line says that all sessions have ended, or names those that have not and what to do next.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every recorded session has ended, or no bound session was found |
+| 1 | something failed: the installation, the policy or the record could not be read |
+| 2 | refused; nothing was read into the record and nothing was sent |
+| 3 | not finished: at least one session has not ended, was not asked, cannot be confirmed, or was bound during the run |
+| 130 | interrupted with Ctrl-C; the record is saved at every step, so running it again continues |
+
+**Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended and one that appeared meanwhile is asked. A session already rung is asked about again under the same key, for which Bellhop pushes nothing a second time and only reports what became of the first ring; if that ring failed, also after Bellhop first accepted it, it is tried again under a new key. A notice whose reply was lost or unreadable is looked up in the conversation before it is posted again. A session ID now bound to a different process than the one that was asked is asked anew. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
 
 ## Development
 

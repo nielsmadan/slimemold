@@ -17,6 +17,7 @@ from slimemold.sync import load_settings
 from slimemold.terminal import bound_sessions
 
 SCHEMA = 1
+SHUTDOWN_WAIT = 600
 GIT_TIMEOUT = 10
 TEXT_LIMIT = 60
 UNCHECKED = (
@@ -215,6 +216,13 @@ def git(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     )
 
 
+def seconds(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("expected zero or more seconds")
+    return value
+
+
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     cycle = commands.add_parser("cycle", help="bring the whole fleet down in order and back up")
     steps = cycle.add_subparsers(dest="cycle_command", required=True)
@@ -232,6 +240,16 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         default=[],
         metavar=("GIT_DIR", "WORK_TREE"),
         help="a repository whose git directory is kept apart from its files",
+    )
+    shutdown = steps.add_parser(
+        "shutdown", help="ask every fleet session to save and exit, and wait for them"
+    )
+    shutdown.add_argument(
+        "--wait",
+        type=seconds,
+        default=SHUTDOWN_WAIT,
+        metavar="SECONDS",
+        help=f"how long to wait for the asked sessions to end (default {SHUTDOWN_WAIT})",
     )
 
 
