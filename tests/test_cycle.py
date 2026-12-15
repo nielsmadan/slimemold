@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,12 @@ BOUND = {
     "birch": Binding("codex", None, None, None, None),
     "alder": Binding("claude", SID, None, None, None),
 }
+
+
+@pytest.fixture(autouse=True)
+def own_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
 
 
 def git(*argv: str, cwd: Path) -> str:
