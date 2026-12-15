@@ -6,17 +6,19 @@ import tempfile
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
-from slimemold import attempt_readiness, leftover_sessions
+from slimemold import attempt_readiness, attempt_start, leftover_sessions
 from slimemold.attempt_members import PinnedLaunch, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
-from slimemold.dispatch import Request, begin_attempt, record_request, transaction
+from slimemold.dispatch import NAME, Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
 from slimemold.self_exit import processes
 
@@ -398,18 +400,31 @@ os._exit(79)
     assert read_snapshot(f.directory) == snap
 
 
-def test_controller_readiness_commit_failure_prevents_launch(fixture: Fixture) -> None:
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        (
+            "CREATE TRIGGER fail_commit AFTER INSERT ON attempt_readiness "
+            "BEGIN INSERT INTO fault VALUES ('missing'); END"
+        ),
+        (
+            "CREATE TRIGGER fail_commit AFTER INSERT ON attempt_starts "
+            "BEGIN INSERT INTO fault VALUES ('missing'); END"
+        ),
+    ],
+    ids=["readiness", "start-marker"],
+)
+def test_controller_commit_failure_prevents_launch(fixture: Fixture, trigger: str) -> None:
     f = fixture
     with transaction(f.directory, initialize=False) as db:
         db.execute(attempt_readiness.SCHEMA)
+        db.execute(attempt_start.STARTS)
+        db.execute(attempt_start.ROOTS)
         db.execute(
             "CREATE TABLE fault (id TEXT REFERENCES requests(receipt) "
             "DEFERRABLE INITIALLY DEFERRED)"
         )
-        db.execute(
-            "CREATE TRIGGER fail_commit AFTER INSERT ON attempt_readiness "
-            "BEGIN INSERT INTO fault VALUES ('missing'); END"
-        )
+        db.execute(trigger)
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
         start_for_readiness(
             f.directory,
@@ -491,3 +506,35 @@ def test_controller_respects_failed_exchange_before_start(fixture: Fixture) -> N
         "failed",
         deadline,
     )
+
+
+def test_controller_checks_original_deadline_after_marker_commit(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    deadline = int(time.time()) + 300
+    attempt = begin_attempt(f.directory, f.receipt)
+    attempt_readiness.update(f.directory, attempt.id, deadline=deadline)
+    with transaction(f.directory, initialize=False) as db:
+        db.execute(attempt_start.STARTS)
+        db.execute(attempt_start.ROOTS)
+
+    with closing(sqlite3.connect(f.directory / NAME)) as reader:
+
+        def clock() -> int:
+            committed = reader.execute(
+                "SELECT 1 FROM attempt_starts WHERE attempt_id=?", (attempt.id,)
+            ).fetchone()
+            return deadline if committed else deadline - 1
+
+        launcher = replace(f.launcher("pi"), spawn=no_start)
+        with monkeypatch.context() as patch:
+            patch.setattr(attempt_start, "time", SimpleNamespace(time=clock))
+            result = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 30)
+        assert clock() == deadline
+    assert (result.attempt_id, result.launch) == (attempt.id, None)
+    assert start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 60) == result
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    [row] = snap["attempts"]
+    assert (row["start_marked"], row["readiness_deadline"]) == (True, deadline)

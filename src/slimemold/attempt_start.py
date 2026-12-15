@@ -192,6 +192,7 @@ def _start_waiting(
 ) -> StartResult:
     attempt_id = begin_attempt(directory, receipt).id
     launch_plan = None
+    saved_deadline = None
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
@@ -214,8 +215,9 @@ def _start_waiting(
         ).fetchone()
         if deadline is not None:
             exchange = load_exchange(db, attempt_id, deadline if row is None else None)
+            saved_deadline = exchange.deadline
             if row is None and (
-                exchange.result().state != "waiting" or time.time() >= exchange.deadline
+                exchange.result().state != "waiting" or time.time() >= saved_deadline
             ):
                 return StartResult(attempt_id, None)
         if row is None:
@@ -243,6 +245,8 @@ def _start_waiting(
                 )
             }
     if launch_plan is not None:
+        if saved_deadline is not None and time.time() >= saved_deadline:
+            return StartResult(attempt_id, None)
         roots = launch_roots(launcher, launch_plan)
         with transaction(directory, initialize=False) as db:
             db.executemany(
