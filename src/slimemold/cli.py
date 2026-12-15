@@ -26,6 +26,7 @@ from slimemold import (
     cycle_record,
     cycle_shutdown,
     cycle_start,
+    launch_retention,
     leftover_alerts,
     leftover_coverage,
     poll_memory,
@@ -598,7 +599,9 @@ def run_clock(args: argparse.Namespace) -> int:
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
     if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
-        prune_history(store, int(time.time()) - RETENTION)
+        before = int(time.time()) - RETENTION
+        prune_history(store, before)
+        prune_launches(paths.state_dir / "launches", before)
         send_alerts(paths, store)
         if policy_error is None:
             send_digest(paths, datetime.now())
@@ -792,6 +795,13 @@ def prune_history(store: Path, before: int) -> None:
     except STORE_ERRORS as exc:
         if not contended(exc):
             to_stderr(json.dumps(error_event("prune-history", exc)))
+
+
+def prune_launches(directory: Path, before: int) -> None:
+    try:
+        launch_retention.prune(directory, before)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        to_stderr(json.dumps(error_event("prune-launches", exc)))
 
 
 def clock_command(args: argparse.Namespace) -> int:
