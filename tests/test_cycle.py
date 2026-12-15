@@ -21,14 +21,16 @@ BOUND = {
 }
 
 
-NO_CONFIG = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+@pytest.fixture(autouse=True)
+def own_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
 
 
 def git(*argv: str, cwd: Path) -> str:
     done = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *argv],
         cwd=cwd,
-        env={**os.environ, **NO_CONFIG},
         capture_output=True,
         text=True,
         check=True,
