@@ -9,6 +9,7 @@ from slimemold import cycle, service_policy
 from slimemold.cli import main
 from slimemold.clock_io import ServiceError
 from slimemold.cycle import Session, Tree, lines, picture, repositories, session, split_tree, trees
+from slimemold.terminal import Binding
 
 CLEAR = {"status": "ok", "issues": [], "findings": []}
 ROW = {
@@ -90,10 +91,27 @@ def test_each_worktree_says_what_is_changed_and_what_is_on_no_remote(project: Pa
     assert [Path(item.path).name for item in cycle.unsaved(found)] == ["local"]
 
 
-def test_repositories_are_the_checkouts_directly_inside_the_given_places(project: Path) -> None:
+def test_repositories_are_the_given_places_and_the_checkouts_directly_inside_them(
+    project: Path,
+) -> None:
     work = project.parent
     (work / "notes").mkdir()
-    assert repositories([work, work, work / "missing"]) == [project.resolve()]
+    (work / "file.txt").write_text("not a directory\n")
+    assert repositories([work, work]) == ([project.resolve()], [])
+    assert repositories([project]) == ([project.resolve()], [])
+    found, problems = repositories([work / "missing", work / "file.txt", work])
+    assert found == [project.resolve()]
+    assert problems == [
+        f"{work / 'missing'}: No such file or directory",
+        f"{work / 'file.txt'}: Not a directory",
+    ]
+
+
+def test_untracked_files_count_even_when_git_is_told_to_hide_them(project: Path) -> None:
+    git("config", "status.showUntrackedFiles", "no", cwd=project)
+    (project / "new.txt").write_text("new\n")
+    found, problems = trees(project, cycle.git)
+    assert (by_name(found), problems) == ({"project": ("main", 1, 0)}, [])
 
 
 def test_a_place_git_cannot_read_is_a_problem_and_not_a_clean_answer(tmp_path: Path) -> None:
@@ -127,7 +145,12 @@ def test_a_repository_kept_apart_from_its_files_is_checked_too(tmp_path: Path) -
 def test_nothing_is_open_only_when_paused_down_saved_and_fully_read() -> None:
     quiet = picture([], True, CLEAR, [Tree("/w/clean", "main", 0, 0)], [])
     assert quiet["open"] == [] and quiet["worktrees"] == []
-    assert lines(quiet)[-1] == "Nothing is open: the fleet is down and saved."
+    assert quiet["unchecked"] == list(cycle.UNCHECKED)
+    assert lines(quiet)[-5:] == [
+        "Nothing is open among what was checked.",
+        "Not checked, look yourself:",
+        *(f"  {point}" for point in cycle.UNCHECKED),
+    ]
     assert picture([], False, CLEAR, [], [])["open"] == ["starts are not paused"]
     assert picture([], None, CLEAR, [], [])["open"] == ["starts are not paused"]
     busy = picture(
@@ -139,7 +162,7 @@ def test_nothing_is_open_only_when_paused_down_saved_and_fully_read() -> None:
     )
     assert busy["open"] == [
         "sessions still running: alder, birch",
-        "sessions that are not fleet agents: 1",
+        "sessions with no named binding: 1",
         "leftover observation is partial",
         "leftover sessions reported: 2",
         "worktrees holding work that is on no remote: 2",
@@ -164,14 +187,16 @@ def test_the_text_keeps_one_line_per_session_and_whole_paths() -> None:
         "Starts: not paused",
         "Sessions running: 2",
         f"  cedar  pi  idle  c  {'t' * 59}…",
-        "  not a fleet agent  pi  ?  0a0a0a0a",
+        "  no named binding  pi  ?  0a0a0a0a",
         "Worktrees with unsaved work: 1",
         f"  {long}  detached  2 changed, 1 commits on no remote",
         "Open:",
         "  starts are not paused",
         "  sessions still running: cedar",
-        "  sessions that are not fleet agents: 1",
+        "  sessions with no named binding: 1",
         "  worktrees holding work that is on no remote: 1",
+        "Not checked, look yourself:",
+        *(f"  {point}" for point in cycle.UNCHECKED),
     ]
 
 
@@ -186,9 +211,12 @@ def fleet(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
         'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
         'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n[homes]\n'
     )
-    monkeypatch.setattr(
-        cycle, "request", lambda *_: {"status": "ok", "sessions": [ROW], "warnings": []}
-    )
+
+    def listing(asked: tuple[str, ...], env: object, timeout: float) -> dict[str, object]:
+        assert asked == ("bellhop", "sessions", "--read-only")
+        return {"status": "ok", "sessions": [ROW], "warnings": []}
+
+    monkeypatch.setattr(cycle, "request", listing)
     monkeypatch.setattr(cycle, "leftover_sessions", lambda *_: CLEAR)
     monkeypatch.setattr(
         service_policy,
@@ -219,6 +247,7 @@ def test_status_prints_one_document_for_the_fleet(
             {"path": str(project.resolve()), "branch": "main", "changed": 1, "unpushed": 0}
         ],
         "problems": [f"{files.resolve()}: git could not read it"],
+        "unchecked": list(cycle.UNCHECKED),
         "open": [
             "sessions still running: alder",
             "worktrees holding work that is on no remote: 1",
@@ -245,6 +274,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
     )
     plain = tmp_path / "plain"
     plain.mkdir()
+    fleet.write_text(fleet.read_text().replace('default_cwd = "work"', 'default_cwd = "gone"'))
     assert main(["cycle", "status", "--config", str(fleet), "--repo", str(plain)]) == 0
     printed = capsys.readouterr()
     assert printed.out.splitlines() == [
@@ -254,10 +284,13 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
         "Open:",
         "  starts are not paused",
         "  leftover observation is unavailable",
-        "  could not be read: 2",
+        "  could not be read: 3",
+        "Not checked, look yourself:",
+        *(f"  {point}" for point in cycle.UNCHECKED),
     ]
     assert printed.err.splitlines() == [
         "problem: sessions unavailable: bellhop sessions: no route",
+        f"problem: {tmp_path / 'gone'}: No such file or directory",
         f"problem: {plain.resolve()}: git could not list its worktrees",
     ]
 
@@ -268,3 +301,35 @@ def test_status_fails_plainly_without_a_config(
     assert main(["cycle", "status", "--config", str(tmp_path / "none.toml")]) == 1
     printed = capsys.readouterr()
     assert printed.out == "" and printed.err.startswith("slimemold cycle status: ")
+
+
+def test_a_bellhop_without_a_read_only_listing_is_read_from_its_bindings_and_said(
+    fleet: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*_: object) -> object:
+        usage = {"code": "usage", "message": "unrecognized arguments: --read-only"}
+        raise ServiceError("bellhop sessions: unrecognized arguments", {"error": usage})
+
+    bindings = {
+        "birch": Binding("pi", None, None, None, None),
+        "alder": Binding("claude", str(ROW["session_id"]), None, None, None),
+    }
+    monkeypatch.setattr(cycle, "request", refused)
+    monkeypatch.setattr(cycle, "bound_sessions", lambda store: bindings)
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [(s["agent"], s["harness"], s["session_id"]) for s in document["sessions"]] == [
+        ("alder", "claude", ROW["session_id"]),
+        ("birch", "pi", "unknown"),
+    ]
+    assert document["problems"] == [cycle.BINDINGS_ONLY]
+    assert document["open"] == ["sessions still running: alder, birch", "could not be read: 1"]
+
+    def unreadable(store: object) -> object:
+        raise ValueError("unsupported Bellhop binding schema")
+
+    monkeypatch.setattr(cycle, "bound_sessions", unreadable)
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    assert json.loads(capsys.readouterr().out)["problems"] == [
+        "sessions unavailable: unsupported Bellhop binding schema"
+    ]

@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -9,16 +10,26 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from slimemold import service_policy
-from slimemold.bindings import BINDINGS_FILE
+from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import ServiceError, child_environment, identifier, inventory, request
 from slimemold.layout import load_agents, valid_name
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.sync import load_settings
+from slimemold.terminal import bound_sessions
 
 SCHEMA = 1
 GIT_TIMEOUT = 10
 SERVICE_TIMEOUT = 12
 TEXT_LIMIT = 60
+UNCHECKED = (
+    "whether the remotes still hold the branches: commits are compared with what was last fetched",
+    "tmux servers and other processes the sessions left running",
+    "repositories outside the configured working directories unless --repo or --split-repo names them",
+)
+BINDINGS_ONLY = (
+    "this Bellhop cannot list sessions without side effects; its live bindings were read "
+    "instead, which leaves out sessions that have none"
+)
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Document = dict[str, object]
 
@@ -61,15 +72,21 @@ def session(row: Mapping[str, object]) -> Session:
     )
 
 
-def repositories(directories: Sequence[Path]) -> list[Path]:
-    found = {
-        child.resolve()
-        for directory in directories
-        if directory.is_dir()
-        for child in directory.iterdir()
-        if (child / ".git").exists()
-    }
-    return sorted(found)
+def checkouts(place: Path) -> list[Path]:
+    if (place / ".git").exists():
+        return [place.resolve()]
+    return sorted(child.resolve() for child in place.iterdir() if (child / ".git").exists())
+
+
+def repositories(places: Sequence[Path]) -> tuple[list[Path], list[str]]:
+    found: dict[Path, None] = {}
+    problems: list[str] = []
+    for place in dict.fromkeys(places):
+        try:
+            found.update(dict.fromkeys(checkouts(place)))
+        except OSError as exc:
+            problems.append(f"{place}: {exc.strerror or exc}")
+    return list(found), problems
 
 
 def worktree_paths(listing: str) -> list[str]:
@@ -84,7 +101,7 @@ def branch_of(status: Sequence[str]) -> str | None:
 
 
 def tree(path: str, git: Sequence[str], run: Run) -> Tree:
-    status = run([*git, "status", "--porcelain=v2", "--branch"])
+    status = run([*git, "status", "--porcelain=v2", "--branch", "--untracked-files=all"])
     ahead = run([*git, "rev-list", "--count", "HEAD", "--not", "--remotes"])
     if status.returncode or not ahead.stdout.strip().isdecimal():
         raise ValueError("git could not read it")
@@ -134,7 +151,7 @@ def open_points(document: Mapping[str, object]) -> list[str]:
     others = sum(1 for item in sessions if not item["agent"])
     points = [
         *([f"sessions still running: {', '.join(sorted(fleet))}"] if fleet else []),
-        *([f"sessions that are not fleet agents: {others}"] if others else []),
+        *([f"sessions with no named binding: {others}"] if others else []),
         *(
             [f"leftover observation is {leftovers['status']}"]
             if leftovers["status"] != "ok" or leftovers["issues"]
@@ -172,6 +189,7 @@ def picture(
         },
         "worktrees": [asdict(item) for item in unsaved(found)],
         "problems": list(problems),
+        "unchecked": list(UNCHECKED),
     }
     return {**document, "open": open_points(document)}
 
@@ -191,7 +209,7 @@ def lines(document: Mapping[str, object]) -> list[str]:
     points: list[str] = document["open"]  # type: ignore[assignment]
     paused = {True: "paused", False: "not paused", None: "unknown"}[document["paused"]]  # type: ignore[index]
     running = [
-        f"  {shown(item['agent'] or 'not a fleet agent')}  {shown(item['harness'] or '?')}  "
+        f"  {shown(item['agent'] or 'no named binding')}  {shown(item['harness'] or '?')}  "
         f"{shown(item['phase'] or '?')}  {shown(item['session_id'])}  {shown(item['title'] or '')}".rstrip()
         for item in sessions
     ]
@@ -200,11 +218,16 @@ def lines(document: Mapping[str, object]) -> list[str]:
         f"{item['changed']} changed, {item['unpushed']} commits on no remote"
         for item in work
     ]
-    verdict = (
-        ["Nothing is open: the fleet is down and saved."]
-        if not points
-        else ["Open:", *(f"  {shown(point)}" for point in points)]
-    )
+    unchecked: list[str] = document["unchecked"]  # type: ignore[assignment]
+    verdict = [
+        *(
+            ["Nothing is open among what was checked."]
+            if not points
+            else ["Open:", *(f"  {shown(point)}" for point in points)]
+        ),
+        "Not checked, look yourself:",
+        *(f"  {point}" for point in unchecked),
+    ]
     return [
         f"Starts: {paused}",
         f"Sessions running: {len(sessions)}",
@@ -246,11 +269,31 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
 
 
+def lacks_read_only(error: ServiceError) -> bool:
+    detail = error.payload.get("error")
+    return isinstance(detail, dict) and detail.get("code") == "usage"
+
+
+def bound(env: Mapping[str, str]) -> list[Session]:
+    return [
+        Session(found.session_id or "unknown", agent, found.harness, None, None, None)
+        for agent, found in sorted(bound_sessions(binding_store(env)).items())
+    ]
+
+
 def observed_sessions(env: Mapping[str, str]) -> tuple[list[Session], list[str]]:
     try:
-        reply = request(("bellhop", "sessions"), child_environment(env), SERVICE_TIMEOUT)
+        asked = ("bellhop", "sessions", "--read-only")
+        reply = request(asked, child_environment(env), SERVICE_TIMEOUT)
         return [session(row) for row in inventory(reply, "sessions")], []
-    except (OSError, ValueError, ServiceError) as exc:
+    except ServiceError as exc:
+        if not lacks_read_only(exc):
+            return [], [f"sessions unavailable: {exc}"]
+    except (OSError, ValueError) as exc:
+        return [], [f"sessions unavailable: {exc}"]
+    try:
+        return bound(env), [BINDINGS_ONLY]
+    except (OSError, ValueError, sqlite3.Error) as exc:
         return [], [f"sessions unavailable: {exc}"]
 
 
@@ -281,7 +324,9 @@ def run_status(args: argparse.Namespace) -> int:
     decision = service_policy.installed_start_decision().decision
     paused = {"paused": True, "allowed": False}.get(decision)
     found: list[Tree] = []
-    for repository in dict.fromkeys([*repositories(places), *(p.resolve() for p in args.repo)]):
+    discovered, unread = repositories(places)
+    problems.extend(unread)
+    for repository in dict.fromkeys([*discovered, *(p.resolve() for p in args.repo)]):
         more, noted = trees(repository, git)
         found.extend(more)
         problems.extend(noted)
