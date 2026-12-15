@@ -1,5 +1,7 @@
+import json
 import os
 import sqlite3
+import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -117,6 +119,16 @@ def envelope(data: JSON, args: tuple[str, ...]) -> JSON:
     ):
         raise ValueError(f"incomplete {args[0]} {args[1]} response")
     return data
+
+
+def session_command(args: tuple[str, ...]) -> JSON:
+    result = subprocess.run(
+        args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12, check=True
+    )
+    reply = json.loads(result.stdout)
+    if not isinstance(reply, dict):
+        raise TypeError(f"{args[0]} {args[1]} returned an invalid response")
+    return reply
 
 
 def service(call: Call, *args: str) -> JSON:
