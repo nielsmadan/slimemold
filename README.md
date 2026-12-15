@@ -399,6 +399,26 @@ The JSON reply gives the startup `state`, a reason in `detail`, and the native `
 
 The command uses the clock store under `XDG_STATE_HOME` (default `~/.local/state`). It calls `answer_startup(directory, attempt_id, challenge, call)`, which checks the caller’s process ancestry, native session and joined handle. Retries reuse the challenge and deadline. To establish current liveness after a completed check, observe the process generations again.
 
+From the original dispatching lead's bound session, record a decision to drop an existing attempt:
+
+```sh
+slimemold spore drop ATTEMPT --reason "The upstream change made this task unnecessary."
+```
+
+The JSON contains `attempt` and `decision`; the reason (up to 16 KiB of UTF-8) stays in the decision
+record. Retry with the identical reason to get the same ID, including from the lead's current bound
+session after a restart. A different reason, an unbound caller or a different lead, an unknown
+attempt, or a new decision for an already finished attempt is refused.
+
+Like `spore answer`, `drop` uses the clock store under `XDG_STATE_HOME` (default
+`~/.local/state`). To exercise it in a fixture, put both the dispatch store
+(`slimemold/clock/dispatch.sqlite3`) and the Bellhop binding store (`bellhop/bellhop.sqlite`)
+under the disposable `XDG_STATE_HOME`.
+
+This records evidence for finish; it does not finish or stop the worker. The finish observer
+`slimemold.attempt_drop.observe_drop(directory, task)` matches the attempt, project, task and lead.
+The worker's `dropped` finish report references the ID under `decision`.
+
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
 | Report outcome | Evidence the fixture must supply independently |
