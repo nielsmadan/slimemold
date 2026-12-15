@@ -145,9 +145,11 @@ def add_poll(
         "--apply", action="store_true", help="remember and send; default previews what stands now"
     )
     poll.add_argument("--config", type=Path, help="poll config (interactive only)")
-    pr = commands.add_parser("pr", help="tell the poll which agent a pull request belongs to")
+    pr = commands.add_parser("pr", help="say that a pull request is the caller's")
     claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
-        "claim", help="record the calling fleet agent as a pull request's agent"
+        "claim",
+        help="record a pull request as the calling agent's, or as the calling dispatched "
+        "worker's in a repository that has a lead",
     )
     claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
     claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
@@ -959,16 +961,23 @@ def poll_config_path() -> Path:
 
 
 def run_spore_claim(args: argparse.Namespace) -> int:
+    return claim_for_attempt(args.url, "slimemold spore claim")
+
+
+def claim_for_attempt(url: str, said: str) -> int:
     try:
-        slug, number = pull_claims.parse(args.url)
+        slug, number = pull_claims.parse(url)
         settings = load_poll(poll_config_path())
         if settings is None:
             raise ValueError("the poll is off, so no repository is known")
         task, new = attempt_pulls.claim_pull(
             clock_state_dir(None), slug, number, settings, attempt_readiness.session_command
         )
+    except FileNotFoundError:
+        print(f"{said}: no dispatch attempt is on record on this machine", file=sys.stderr)
+        return 1
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
-        print(f"slimemold spore claim: {exc}", file=sys.stderr)
+        print(f"{said}: {exc}", file=sys.stderr)
         return 1
     status = "claimed" if new else "already-claimed"
     claim = {"attempt": task.attempt_id, "repo": slug.lower(), "number": number, "status": status}
@@ -1033,6 +1042,10 @@ def run_claim(args: argparse.Namespace) -> int:
         settings = load_poll(args.config)
         if settings is None:
             raise ValueError(f"the poll is off: {args.config} does not exist")
+        lead = next((r.lead for r in settings.repos if r.slug.lower() == slug.lower()), None)
+        if lead is not None:
+            owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
+            return claim_for_attempt(args.url, f"{owned}; only its dispatched worker claims one")
         agent = calling_agent()
         with pull_claims.locked(directory):
             held = pull_claims.load(directory / pull_claims.NAME)

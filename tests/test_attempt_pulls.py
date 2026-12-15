@@ -264,3 +264,50 @@ def test_the_spore_claim_command_needs_the_poll_config(
     assert capsys.readouterr().err == (
         "slimemold spore claim: the poll is off, so no repository is known\n"
     )
+
+
+@ONE_HARNESS
+def test_the_documented_pr_claim_reaches_the_same_claim_for_a_repository_with_a_lead(
+    installed: Worker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cli, "clock_state_dir", lambda given: given or installed.directory)
+    given = tmp_path / "given.toml"
+    given.write_text(CONFIG.replace('sibling"]\nlead = "lead"', 'sibling"]\nlead = "other-lead"'))
+    argv = ["pr", "claim", PULL, "--config", str(given), "--state-dir", str(tmp_path / "other")]
+    assert cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "attempt": installed.attempt,
+        "repo": "example/project",
+        "number": 12,
+        "status": "claimed",
+    }
+    assert cli.main(["spore", "claim", PULL]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already-claimed"
+    sibling = "https://github.com/example/sibling/pull/1"
+    assert cli.main(["pr", "claim", sibling, "--config", str(given)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold pr claim: pull requests in example/sibling belong to other-lead; only its "
+        "dispatched worker claims one: example/sibling is not the repository of this attempt's "
+        "task (project, dispatched by lead)\n"
+    )
+
+
+@ONE_HARNESS
+def test_a_config_named_on_the_command_line_cannot_widen_what_a_worker_may_claim(
+    installed: Worker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    strict = tmp_path / "installed.toml"
+    strict.write_text(CONFIG.replace('Project"]\nlead = "lead"', 'Project"]\nlead = "other-lead"'))
+    monkeypatch.setattr(cli, "poll_config_path", lambda: strict)
+    assert cli.main(["pr", "claim", PULL, "--config", str(tmp_path / "poll.toml")]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold pr claim: pull requests in example/project belong to lead; only its "
+        "dispatched worker claims one: example/project is not the repository of this attempt's "
+        "task (project, dispatched by lead)\n"
+    )

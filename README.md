@@ -307,7 +307,9 @@ In a repository with `owners`, the agent that opened a pull request says so, sin
 slimemold pr claim https://github.com/owner/slimemold/pull/12
 ```
 
-The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository has a `lead` (its pull requests are the lead's already), when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+
+All of that is for a repository with `owners`. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
 
 GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
 
@@ -461,6 +463,10 @@ dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claime
 the set again inside its own write, because a claim can arrive while it looks up evidence.
 The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
 no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
+
+`slimemold pr claim <url>` does the same for a repository that has a `lead`, so a worker and an
+agent use one command for "this pull request is mine". There its `--config` only decides that
+the repository has a lead, and `--state-dir` is not used.
 
 The claims are what the worker says is its own. They do not show that the list is complete,
 they do not change where the poll sends a pull request's findings, and there is no command to
