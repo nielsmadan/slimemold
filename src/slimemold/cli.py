@@ -18,6 +18,7 @@ from slimemold import (
     __version__,
     clock_install,
     cycle,
+    cycle_shutdown,
     leftover_alerts,
     leftover_coverage,
     poll_memory,
@@ -787,6 +788,41 @@ def calling_agent() -> str:
     return agent
 
 
+def at_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def run_cycle(args: argparse.Namespace) -> int:
+    if args.cycle_command == "status":
+        return cycle.run_status(args)
+    try:
+        agent: str | None = calling_agent()
+    except ValueError:
+        agent = None
+    try:
+        policy = service_policy.installed_policy()
+        decision = service_policy.pause_decision(policy.pause_marker).decision
+        if reason := cycle_shutdown.refusal(at_terminal(), agent, decision):
+            raise ValueError(reason)
+        service = argparse.Namespace(as_clock=True, config=None, schedule=None, state_dir=None)
+        paths = service_paths(clock_paths(service))
+        settings = load_settings(
+            paths.config_home / "slimemold/config.toml", account_home=paths.home
+        )
+        services = Services(paths.env, policy.recipients & settings.clock_recipients)
+        running = [
+            cycle_shutdown.running(row)
+            for row in inventory(services.call("bellhop", "sessions"), "sessions")
+        ]
+        console = cycle_shutdown.Console(print, time.time, time.sleep, args.wait)
+        return cycle_shutdown.shut_down(
+            services, paths.state_dir / cycle_shutdown.STATE, running, console, uuid4().hex[:12]
+        )
+    except (*service_policy.POLICY_ERRORS, ServiceError) as exc:
+        print(f"slimemold cycle shutdown: {exc}", file=sys.stderr)
+        return 1
+
+
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
@@ -1153,7 +1189,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dispatch": lambda: run_dispatch(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
-        "cycle": lambda: cycle.run_status(args),
+        "cycle": lambda: run_cycle(args),
     }
     if args.command in queries:
         return queries[args.command]()

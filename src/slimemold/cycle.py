@@ -233,6 +233,12 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         metavar=("GIT_DIR", "WORK_TREE"),
         help="a repository whose git directory is kept apart from its files",
     )
+    shutdown = steps.add_parser(
+        "shutdown", help="ask every fleet session to save and exit, and wait for them"
+    )
+    shutdown.add_argument(
+        "--wait", type=int, default=600, help="seconds to wait for the sessions to go"
+    )
 
 
 def observed_sessions(env: Mapping[str, str]) -> tuple[list[Session], list[str]]:
