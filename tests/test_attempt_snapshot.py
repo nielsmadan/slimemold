@@ -263,10 +263,11 @@ def test_start_marker_must_agree_with_pins(worker: Worker, conflict: str) -> Non
     assert read_snapshot(worker.directory) is None
 
 
-def test_pi_readiness_requires_its_own_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("harness", ["pi", "claude"])
+def test_readiness_requires_its_requested_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
-    worker = Worker(tmp_path, "pi", monkeypatch)
+    worker = Worker(tmp_path, harness, monkeypatch)
     assert worker.check().state == "waiting" and worker.answer().state == "ready"
     with transaction(tmp_path, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET session=?", (str(uuid4()),))
