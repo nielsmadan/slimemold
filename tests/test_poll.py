@@ -90,7 +90,7 @@ def test_a_missing_config_turns_the_poller_off(tmp_path: Path) -> None:
         (
             'review = "maintainer"',
             'review = "nobody"',
-            "review: expected 'steward' or 'maintainer'",
+            "review: expected 'steward', 'maintainer' or 'author'",
         ),
         ('brigid = ["enki"]', 'brigid = ["brigid"]', "reviewers.brigid: expected other agents"),
         ('lead-a = ["enki", "brigid"]', "", "reviewers.lead-a: expected the stewards"),
@@ -381,6 +381,10 @@ def test_merges_are_held_back_while_their_list_is_cut(settings: Settings) -> Non
     [
         ('owners = ["enki"]\nrequested = "first"', "requested: expected 'after' or 'alone'"),
         ('lead = "lead-b"\nreview = "maintainer"\nrequested = "alone"', "only where a steward"),
+        (
+            'lead = "lead-c"\nreview = "author"\nrequested = "alone"',
+            "only where a steward reviews; remove it",
+        ),
     ],
 )
 def test_requested_names_a_known_path(tmp_path: Path, table: str, message: str) -> None:
@@ -578,4 +582,101 @@ def test_two_repositories_with_the_same_name_are_refused(tmp_path: Path) -> None
     path = tmp_path / "poll.toml"
     path.write_text(CONFIG + '\n[repo."other/Project"]\nlead = "lead-a"\n')
     with pytest.raises(ValueError, match="two repositories are named project"):
+        load_settings(path)
+
+
+@pytest.fixture
+def own(tmp_path: Path) -> Settings:
+    path = tmp_path / "poll.toml"
+    path.write_text(CONFIG + '\n[repo."o/own"]\nlead = "lead-c"\nreview = "author"\n')
+    loaded = load_settings(path)
+    assert loaded is not None
+    return loaded
+
+
+def test_where_the_author_reviews_no_agent_is_asked_and_the_rest_is_still_told(
+    own: Settings,
+) -> None:
+    assert sent(own, "o/own", RepoMemory(), snap(pull())) == []
+    red = pull(checks="FAILURE", mergeable="CONFLICTING")
+    assert sent(own, "o/own", RepoMemory(), snap(red)) == [
+        ("red", 7, ("lead-c",), None),
+        ("conflict", 7, ("lead-c",), None),
+    ]
+    objected = pull(reviews=(Review("rev", "CHANGES_REQUESTED", "h1"),))
+    assert sent(own, "o/own", RepoMemory(), snap(objected)) == [("changes", 7, ("lead-c",), None)]
+
+
+def test_where_the_author_reviews_the_maintainer_is_told_when_asked_without_a_steward_first(
+    own: Settings,
+) -> None:
+    asked = pull(requested=frozenset({"maintainer"}))
+    first = observe(own, repo(own, "o/own"), RepoMemory(), {}, snap(asked))
+    assert [(e.kind, e.to, e.alert) for e in first.events] == [
+        ("maintainer", (), "own-pr-7-review")
+    ]
+    failing = replace(asked, checks="FAILURE")
+    assert [
+        e.kind for e in observe(own, repo(own, "o/own"), RepoMemory(), {}, snap(failing)).events
+    ] == ["red"]
+
+
+def test_where_the_author_reviews_a_request_withdrawn_before_the_head_is_ready_is_still_told(
+    own: Settings,
+) -> None:
+    asked = pull(requested=frozenset({"maintainer"}), checks="PENDING")
+    assert alerts(own, repo(own, "o/own"), asked, pull(checks="PENDING"), pull()) == [
+        [],
+        [],
+        ["own-pr-7-review"],
+    ]
+
+
+def test_shared_owners_who_review_their_own_work_are_asked_for_nothing_but_a_claim(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "poll.toml"
+    path.write_text(CONFIG + '\n[repo."o/own"]\nowners = ["enki", "brigid"]\nreview = "author"\n')
+    shared = load_settings(path)
+    assert shared is not None
+    assert sent(shared, "o/own", RepoMemory(), snap(pull())) == [("unclaimed", 7, (), None)]
+    earlier = claimed(reviewer="brigid", review_head="h0")
+    assert sent(shared, "o/own", earlier, snap(pull())) == []
+
+
+def test_without_a_steward_repository_the_reviewing_account_and_the_reviewers_can_go(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "poll.toml"
+    head = 'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+    path.write_text(head + '[repo."o/own"]\nlead = "lead-c"\nreview = "author"\n')
+    bare = load_settings(path)
+    assert bare is not None and bare.review is None and bare.reviewers == {}
+    objected = pull(reviews=(Review("maintainer", "CHANGES_REQUESTED", "h1"),))
+    assert sent(bare, "o/own", RepoMemory(), snap(objected)) == [("changes", 7, ("lead-c",), None)]
+    path.write_text(head + '[repo."o/own"]\nlead = "lead-c"\n')
+    with pytest.raises(
+        ValueError,
+        match=r"reviewers\.lead-c: expected the stewards who may review it, since o/own has "
+        r"review = 'steward' \(the default\); or set review = 'author' there",
+    ):
+        load_settings(path)
+    path.write_text(head + '[reviewers]\nlead-c = ["enki"]\n[repo."o/own"]\nlead = "lead-c"\n')
+    with pytest.raises(ValueError, match="review: expected a GitHub login"):
+        load_settings(path)
+
+
+def test_a_reviewing_account_left_in_the_config_is_still_read_and_still_checked(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "poll.toml"
+    head = 'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+    table = '[repo."o/own"]\nlead = "lead-c"\nreview = "author"\n'
+    path.write_text(head + 'review = "rev"\n' + table)
+    kept = load_settings(path)
+    assert kept is not None and kept.review == "rev"
+    objected = pull(reviews=(Review("rev", "CHANGES_REQUESTED", "h1"),))
+    assert sent(kept, "o/own", RepoMemory(), snap(objected)) == [("changes", 7, ("lead-c",), None)]
+    path.write_text(head + 'review = ""\n' + table)
+    with pytest.raises(ValueError, match="review: expected a GitHub login"):
         load_settings(path)
