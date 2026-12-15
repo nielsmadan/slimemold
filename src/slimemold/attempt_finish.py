@@ -97,7 +97,7 @@ def ready_caller(directory: Path) -> tuple[Task, str, PinnedLaunch]:
             "FROM attempts a JOIN requests q USING(receipt) JOIN attempt_readiness r USING(attempt_id) "
             "JOIN attempt_processes p USING(attempt_id) WHERE r.delivered=1 AND r.answered=1 "
             "AND r.failure IS NULL AND r.session IS NOT NULL AND "
-            "((p.role='pi' AND p.part='owner') OR (p.role='codex-server' AND p.part='child')) "
+            "((p.role='pi' AND p.part='owner') OR (p.role IN ('codex-server','claude') AND p.part='child')) "
             "AND p.pid IN (SELECT value FROM json_each(?))",
             (json.dumps(chain),),
         )

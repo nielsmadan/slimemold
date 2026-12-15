@@ -52,7 +52,7 @@ def accept_shutdown(
             "SELECT f.attempt_id,s.finish_receipt,r.session,p.started_at FROM attempt_shutdowns s "
             "JOIN attempt_finishes f ON f.receipt=s.finish_receipt "
             "JOIN attempt_readiness r USING(attempt_id) JOIN attempt_processes p USING(attempt_id) "
-            "WHERE s.accepted=0 AND p.pid=? AND p.part='owner' AND p.role IN ('pi','codex-server') "
+            "WHERE s.accepted=0 AND p.pid=? AND p.part='owner' AND p.role IN ('pi','codex-server','claude') "
             "AND NOT EXISTS (SELECT 1 FROM attempt_exits e WHERE e.finish_receipt=s.finish_receipt)",
             (pid,),
         ).fetchall()

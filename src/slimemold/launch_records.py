@@ -36,6 +36,14 @@ class Kind(StrEnum):
         return self.value.partition("-")[0]
 
 
+def dispatch_roles(harness: str) -> set[Kind]:
+    if harness == "codex":
+        return {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
+    if harness in ("pi", "claude"):
+        return {Kind(harness)}
+    raise ValueError("invalid dispatch harness")
+
+
 @dataclass(frozen=True)
 class Member:
     kind: Kind

@@ -40,9 +40,9 @@ class Worker:
         self.attempt = begin_attempt(directory, receipt).id
         self.deadline = int(time.time()) + 60
         self.harness = harness
-        self.sid = str(UUID(self.attempt)) if harness == "pi" else str(uuid4())
+        self.sid = str(UUID(self.attempt)) if harness != "codex" else str(uuid4())
         first_pid, stamp = first_process
-        self.native = first_pid + 1 if harness == "codex" else first_pid
+        self.native = first_pid if harness == "pi" else first_pid + 1
         self.table = {
             1: Process(0, STAMP, "/init"),
             os.getpid(): Process(self.native, stamp, "tool"),
@@ -53,8 +53,8 @@ class Worker:
         token = self.attempt[:8] if harness == "codex" else uuid4().hex
         launch = launch_records.Launch("worker", token, directory / "launches")
         for kind, pid in (
-            [(Kind.PI, first_pid)]
-            if harness == "pi"
+            [(Kind(harness), first_pid)]
+            if harness != "codex"
             else [(Kind.CODEX_SERVER, first_pid), (Kind.CODEX_TERMINAL, first_pid + 10)]
         ):
             self.table[pid] = Process(1, stamp, "fixture")
@@ -69,7 +69,7 @@ class Worker:
                 uuid4().hex,
                 pid,
                 child.pid if child else pid,
-                self.sid if kind == Kind.PI else None,
+                self.sid if harness != "codex" else None,
             )
             launch_records.started(launch, record, self.table)
         pin_launch(directory, self.attempt, ("worker", harness, token), members)
@@ -92,7 +92,11 @@ class Worker:
                 "agent": None,
                 "harness": harness,
                 "reachable": True,
-                "route": "pi-extension" if harness == "pi" else "codex-app-server",
+                "route": {
+                    "pi": "pi-extension",
+                    "codex": "codex-app-server",
+                    "claude": "claude-relay",
+                }[harness],
             }
         ]
         self.you_from = "session"

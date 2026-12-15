@@ -242,7 +242,7 @@ def test_damage_to_uncheckpointed_attempt_is_unavailable(tmp_path: Path, damage:
 @pytest.mark.parametrize("conflict", ["agent", "harness", "token"])
 def test_start_marker_must_agree_with_pins(worker: Worker, conflict: str) -> None:
     attempt = worker.attempt
-    marker = attempt if worker.harness == "pi" else attempt[:8]
+    marker = attempt[:8] if worker.harness == "codex" else attempt
     with transaction(worker.directory, initialize=False) as db:
         db.execute(STARTS)
         db.execute(ROOTS)

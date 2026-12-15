@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -204,4 +205,16 @@ def test_ended_record_cannot_be_pinned_even_while_process_exists(fixture: Fixtur
     launch_records.ended(launch, launch_records.Member(Kind.PI, f"{30:032x}", 30, 30), STAMP + 1)
     with pytest.raises(ValueError, match="differs from"):
         pin_launch(f.directory, f.attempt, PI, {Kind.PI: pi})
+    assert recover_launch(f.directory, f.attempt) is None
+
+
+def test_claude_pin_requires_its_requested_native_session(fixture: Fixture) -> None:
+    f = fixture
+    key = ("worker", "claude", "a" * 32)
+    seen, path = f.launch(key, Kind.CLAUDE, 10)
+    record = launch_records.read_member(path)
+    record["session_id"] = "00000000-0000-0000-0000-000000000000"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="different native session"):
+        pin_launch(f.directory, f.attempt, key, {Kind.CLAUDE: seen})
     assert recover_launch(f.directory, f.attempt) is None

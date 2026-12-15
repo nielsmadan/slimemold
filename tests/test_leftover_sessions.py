@@ -965,7 +965,7 @@ def ready(worker: Worker) -> None:
     assert worker.answer().state == "ready"
 
 
-def test_verified_dispatch_accounts_for_both_harnesses_and_only_their_launches(
+def test_verified_dispatch_accounts_for_all_harnesses_and_only_their_launches(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fleet.member(PI, Kind.PI, 20)
@@ -985,6 +985,7 @@ def test_verified_dispatch_accounts_for_both_harnesses_and_only_their_launches(
     ]
     ready(dispatch_worker(fleet, monkeypatch, "pi", owner=100))
     ready(dispatch_worker(fleet, monkeypatch, "codex", owner=200))
+    ready(dispatch_worker(fleet, monkeypatch, "claude", owner=300))
     before = (
         (fleet.clock / dispatch.NAME).read_bytes(),
         files(fleet.database.parent),
@@ -1150,7 +1151,7 @@ def waiting_attempt(fleet: Fleet) -> str:
 
 
 def mark_start(fleet: Fleet, attempt: str, harness: str) -> str:
-    token = attempt if harness == "pi" else attempt[:8]
+    token = attempt[:8] if harness == "codex" else attempt
     with dispatch.transaction(fleet.clock, initialize=False) as db:
         db.execute(STARTS)
         db.execute(ROOTS)
@@ -1183,15 +1184,16 @@ def test_another_codex_launch_is_not_claimed_by_a_start_marker(fleet: Fleet) -> 
 
 
 @pytest.mark.parametrize("native", ["matched", "unknown"])
-def test_possible_live_pi_start_withholds_only_during_startup_grace(
-    fleet: Fleet, native: str
+@pytest.mark.parametrize("kind", [Kind.PI, Kind.CLAUDE])
+def test_possible_session_start_withholds_only_during_startup_grace(
+    fleet: Fleet, native: str, kind: Kind
 ) -> None:
     fleet.member(PI, Kind.PI, 20, session=str(uuid4()))
     baseline = fleet.inspect()
-    token = mark_start(fleet, waiting_attempt(fleet), "pi")
+    token = mark_start(fleet, waiting_attempt(fleet), kind.harness)
     fleet.member(
         uuid4().hex,
-        Kind.PI,
+        kind,
         40,
         started=NOW - 119,
         session=str(UUID(token)) if native == "matched" else None,
@@ -1204,6 +1206,8 @@ def test_possible_live_pi_start_withholds_only_during_startup_grace(
     assert leftover_alerts.candidates(report, set()) == []
     assert len(leftover_alerts.candidates(fleet.inspect(now=NOW + 1), set())) == 2
     fleet.table.pop(40)
+    if kind is Kind.CLAUDE:
+        fleet.table.pop(41)
     assert fleet.inspect() == baseline
 
 
@@ -1395,7 +1399,7 @@ def test_expired_unpinned_start_still_checks_the_root_generation(
     assert fleet.inspect() == baseline
 
 
-@pytest.mark.parametrize("harness", ["pi", "codex"])
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude"])
 @pytest.mark.parametrize("outcome", ["failed", "expired"])
 def test_abandoned_readiness_leaves_exact_processes_alertable(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch, harness: str, outcome: str
@@ -1415,7 +1419,7 @@ def test_abandoned_readiness_leaves_exact_processes_alertable(
     assert (report["status"], report["issues"]) == ("ok", [])
     findings = report["findings"]
     assert isinstance(findings, list)
-    pids = (100,) if harness == "pi" else (100, 101, 110, 111)
+    pids = {"pi": (100,), "claude": (100, 101), "codex": (100, 101, 110, 111)}[harness]
     assert [(entry["agent"], entry["reason"], entry["processes"]) for entry in findings] == [
         (AGENT, "unbound", identities(20)),
         ("worker", "unbound", identities(*pids)),

@@ -91,7 +91,7 @@ def test_reused_or_missing_member_cannot_receive_a_new_close(
 ) -> None:
     assert request_shutdown(worker.directory, receipt) == "requested"
     monkeypatch.setattr(attempt_shutdown, "getpid", lambda: 10)
-    for pid in [10] if worker.harness == "pi" else [10, 11, 20, 21]:
+    for pid in {"pi": [10], "claude": [10, 11], "codex": [10, 11, 20, 21]}[worker.harness]:
         original = worker.table.pop(pid)
         assert accept_shutdown(worker.directory, lambda: worker.sid, pytest.fail) is None
         worker.table[pid] = replace(original, start=STAMP + timedelta(seconds=1))

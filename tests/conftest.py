@@ -41,7 +41,7 @@ def marker_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return directory
 
 
-@pytest.fixture(params=["pi", "codex"])
+@pytest.fixture(params=["pi", "codex", "claude"])
 def worker(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Worker:

@@ -17,7 +17,7 @@ from slimemold.attempt_members import (
 from slimemold.attempt_readiness import load_exchange
 from slimemold.codex_transport import control_path
 from slimemold.dispatch import Request, begin_attempt, transaction
-from slimemold.launch_records import Kind
+from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import Generation, LaunchKey, member, member_files
 from slimemold.self_exit import ancestors, processes
@@ -140,7 +140,7 @@ def launch_roots(launcher: FleetLauncher, launch: LaunchPlan) -> dict[Kind, Gene
 def reconcile(
     directory: Path, attempt_id: str, agent: str, harness: str, roots: Mapping[Kind, Generation]
 ) -> PinnedLaunch | None:
-    roles = {Kind.PI} if harness == "pi" else {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
+    roles = dispatch_roles(harness)
     if roots.keys() != roles:
         return None
     table = processes()
@@ -157,7 +157,7 @@ def reconcile(
             record = member(path)
             if record.kind not in roles or record.ended_at is not None:
                 continue
-            if harness == "pi" and record.session != str(UUID(attempt_id)):
+            if harness != "codex" and record.session != str(UUID(attempt_id)):
                 continue
             if not record.owner.live(table) or roots[record.kind].pid not in ancestors(
                 record.owner.pid, table
