@@ -18,6 +18,7 @@ from slimemold import (
     __version__,
     attempt_drop,
     attempt_finish,
+    attempt_pulls,
     attempt_readiness,
     clock_install,
     cycle,
@@ -170,6 +171,10 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     drop = actions.add_parser("drop", help="record the dispatching lead's drop decision")
     drop.add_argument("attempt", help="exact dispatch attempt ID")
     drop.add_argument("--reason", required=True, help="reason for dropping the attempt")
+    claim = actions.add_parser(
+        "claim", help="record a pull request of this task as the calling attempt's"
+    )
+    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
     finish = actions.add_parser("finish", help="report completion from the joined task session")
     finish.add_argument(
         "--dropped", required=True, metavar="DECISION", help="lead's drop decision ID"
@@ -948,6 +953,29 @@ def run_spore_drop(args: argparse.Namespace) -> int:
     return 0
 
 
+def poll_config_path() -> Path:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config_home / "slimemold" / "poll.toml"
+
+
+def run_spore_claim(args: argparse.Namespace) -> int:
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = load_poll(poll_config_path())
+        if settings is None:
+            raise ValueError("the poll is off, so no repository is known")
+        task, new = attempt_pulls.claim_pull(
+            clock_state_dir(None), slug, number, settings, attempt_readiness.session_command
+        )
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore claim: {exc}", file=sys.stderr)
+        return 1
+    status = "claimed" if new else "already-claimed"
+    claim = {"attempt": task.attempt_id, "repo": slug.lower(), "number": number, "status": status}
+    print(json.dumps(claim))
+    return 0
+
+
 def run_spore_finish(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
     report = attempt_finish.FinishReport("dropped", args.summary, {"decision": args.dropped})
@@ -966,7 +994,12 @@ def run_spore_finish(args: argparse.Namespace) -> int:
 
 
 def run_spore(args: argparse.Namespace) -> int:
-    commands = {"answer": run_spore_answer, "drop": run_spore_drop, "finish": run_spore_finish}
+    commands = {
+        "answer": run_spore_answer,
+        "claim": run_spore_claim,
+        "drop": run_spore_drop,
+        "finish": run_spore_finish,
+    }
     return commands[args.spore_action](args)
 
 

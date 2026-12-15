@@ -444,6 +444,28 @@ The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, fini
 
 The disposable Pi owner, Claude host or Codex server host calls `accept_shutdown(directory, current_session, request_close)` in its own process. Supply a function that reads the launcher's current native session ID and a short callback bound to that Pi session, Claude child or Codex pair’s original handles. Keep these handles fixed while queuing the close. The callback receives the finish receipt as its idempotency key and must coalesce a repeat if it queued the close before raising or losing the acknowledgment. It runs under the dispatch transaction and must return before waiting for exit or calling back into the store. Only an intact launch can accept a new request. If one Codex member has already exited, `verify_exit` reports the surviving processes.
 
+From the ready worker session, say which pull requests belong to the task as you open them:
+
+```sh
+slimemold spore claim https://github.com/owner/widgets/pull/12
+```
+
+It prints `{"attempt": "...", "repo": "owner/widgets", "number": 12, "status": "claimed"}`, with
+the repository in lower case. The caller is found as for `spore finish`, and the claim is kept in
+the clock store's `dispatch.sqlite3`, bound to the attempt. The pull request must be in the
+task's own repository: the one in the installed `poll.toml` whose name is the task's project and
+whose `lead` dispatched it. Claiming again answers `already-claimed`. A pull request another
+attempt holds is refused, and so is a new one once the attempt has finished or its lead has
+dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claimed URLs and
+`pull_holder(db, repo, number)` the task that holds one; a finish check that uses them reads
+the set again inside its own write, because a claim can arrive while it looks up evidence.
+The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
+no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
+
+The claims are what the worker says is its own. They do not show that the list is complete,
+they do not change where the poll sends a pull request's findings, and there is no command to
+give one back: a claim made by mistake stays until the row is removed from the store by hand.
+
 ### Reading dispatch attempts for health
 
 Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.
