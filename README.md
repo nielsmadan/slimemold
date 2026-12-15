@@ -379,7 +379,9 @@ A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory,
 | `diagnosed` | `Diagnosis` lists the findings required by the brief and maps each to its independently verified result. A missing result keeps the task unfinished. |
 | `dropped` | `Dropped` names the task’s lead and the recorded decision. The report references that decision under `decision`. |
 
-On the first matching report, the operation commits the report and returns its receipt. A retry from the same verified worker with identical content recovers the receipt, even if the original evidence source is offline. A different report for the attempt fails. The receipt records completion; shutdown and exit verification are separate lifecycle steps.
+On the first matching report, the operation commits the report and returns its receipt. A retry from the same verified worker with identical content recovers the receipt, even if the original evidence source is offline. A different report for the attempt fails. The receipt records completion.
+
+The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, finish_receipt)` to check the processes pinned to that receipt’s attempt. Its `ExitCheck.remaining` lists each original PID and start time still present. A partial Codex pair stays pending. A reused PID with a different start time belongs to a different process. Once every pinned generation is gone, the check saves the result and returns `exited=True`. A fresh controller can recover it from the receipt, even if the process table is then unavailable. Graceful shutdown is a separate step.
 
 ## At the terminal
 

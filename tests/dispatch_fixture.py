@@ -19,16 +19,22 @@ STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class Worker:
-    def __init__(self, directory: Path, harness: str, patch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        harness: str,
+        patch: pytest.MonkeyPatch,
+        *,
+        task: str = "work",
+        first_pid: int = 10,
+    ) -> None:
         self.directory = directory
-        receipt = record_request(
-            directory, Request("project", "work", "lead", "profile", "Fixture")
-        )
+        receipt = record_request(directory, Request("project", task, "lead", "profile", "Fixture"))
         self.attempt = begin_attempt(directory, receipt).id
         self.deadline = int(time.time()) + 60
         self.harness = harness
         self.sid = str(UUID(self.attempt)) if harness == "pi" else str(uuid4())
-        self.native = 11 if harness == "codex" else 10
+        self.native = first_pid + 1 if harness == "codex" else first_pid
         self.table = {
             1: Process(0, STAMP, "/init"),
             os.getpid(): Process(self.native, STAMP, "tool"),
@@ -39,9 +45,9 @@ class Worker:
         token = self.attempt[:8] if harness == "codex" else uuid4().hex
         launch = launch_records.Launch("worker", token, directory / "launches")
         for kind, pid in (
-            [(Kind.PI, 10)]
+            [(Kind.PI, first_pid)]
             if harness == "pi"
-            else [(Kind.CODEX_SERVER, 10), (Kind.CODEX_TERMINAL, 20)]
+            else [(Kind.CODEX_SERVER, first_pid), (Kind.CODEX_TERMINAL, first_pid + 10)]
         ):
             self.table[pid] = Process(1, STAMP, "fixture")
             owner = Generation(pid, int(STAMP.timestamp()))
