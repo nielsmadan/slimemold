@@ -36,15 +36,16 @@ root = Path.cwd()
 program, model, effort, prompt, *args = sys.argv[1:]
 agent = Path(prompt).stem
 pi = program == "fleet-pi"
-role = Kind.PI if pi else Kind.CODEX_SERVER if args[0] == "app-server" else Kind.CODEX_TERMINAL
-if pi:
+claude = program == "fleet-claude"
+role = Kind.PI if pi else Kind.CLAUDE if claude else Kind.CODEX_SERVER if args[0] == "app-server" else Kind.CODEX_TERMINAL
+if pi or claude:
     token = uuid4().hex
 else:
     pattern = re.compile(r"/codex-" + re.escape(agent) + r"-([0-9a-f]{6,64})[.]sock$")
     tokens = {match[1] for arg in args if (match := pattern.search(arg))}
     assert len(tokens) == 1
     token = tokens.pop()
-session = args[1] if pi else None
+session = args[1] if pi or claude else None
 launch = Launch(agent, token, root / "launches")
 owner = os.getpid()
 listener = socket.socket(socket.AF_UNIX) if role == Kind.CODEX_SERVER else None
@@ -77,6 +78,8 @@ class Fixture:
         self.receipt = record_request(path, REQUEST)
         self.role = path / "task-one.md"
         self.role.write_text("Fixture role.")
+        self.relay = path / "bellhop-mcp.json"
+        self.relay.write_text('{"mcpServers":{}}')
         self.calls: list[tuple[str, ...]] = []
         self.children: list[subprocess.Popen[bytes]] = []
 
@@ -99,6 +102,7 @@ class Fixture:
             self.role,
             self.directory,
             self.spawn,
+            self.relay,
         )
 
     def stop(self) -> None:
@@ -122,7 +126,7 @@ def no_start(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
     pytest.fail(f"unexpected second start of {args[0]}")
 
 
-@pytest.mark.parametrize("harness", ["pi", "codex"])
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude"])
 def test_racing_starts_and_recovery_from_original_fleet_processes(
     fixture: Fixture, harness: str
 ) -> None:
@@ -136,16 +140,27 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     prefix = (f"fleet-{harness}", "vendor/model", "medium", str(f.role))
     message = f"Task widgets/title from widgets-lead:\n{REQUEST.brief}"
     uri = f"unix://{f.directory}/codex-task-one-{expected[:8]}.sock"
-    assert f.calls == (
-        [(*prefix, "--session-id", str(UUID(expected)), message)]
-        if harness == "pi"
-        else [
+    if harness == "claude":
+        assert f.calls == [
+            (
+                *prefix,
+                "--session-id",
+                str(UUID(expected)),
+                "--mcp-config",
+                str(f.relay),
+                "--",
+                message,
+            )
+        ]
+    elif harness == "pi":
+        assert f.calls == [(*prefix, "--session-id", str(UUID(expected)), message)]
+    else:
+        assert f.calls == [
             (*prefix, "app-server", "--listen", uri),
             (*prefix, "--remote", uri, message + "\n\n"),
         ]
-    )
     (f.directory / "records").touch()
-    roles = [Kind.PI] if harness == "pi" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
+    roles = [Kind(harness)] if harness != "codex" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
     deadline = time.monotonic() + 8
     while not all((f.directory / f"{role}.seen").exists() for role in roles):
         assert time.monotonic() < deadline
@@ -158,7 +173,7 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     assert {(p.role, p.pid) for p in result.launch.processes if p.part == "owner"} == {
         (role, child.pid) for role, child in zip(roles, f.children, strict=True)
     }
-    assert len(result.launch.processes) == (1 if harness == "pi" else 4)
+    assert len(result.launch.processes) == {"pi": 1, "claude": 2, "codex": 4}[harness]
     f.stop()
     assert start_waiting(f.directory, receipt, retry) == result
 
@@ -328,7 +343,7 @@ def test_bad_codex_runtime_can_be_corrected_before_start(fixture: Fixture) -> No
     assert len(f.children) == 2
 
 
-@pytest.mark.parametrize("harness", ["pi", "codex"])
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude"])
 def test_controller_crash_after_pin_keeps_deadline_and_generations(
     fixture: Fixture, harness: str
 ) -> None:
@@ -350,7 +365,7 @@ def test_controller_crash_after_pin_keeps_deadline_and_generations(
     first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
     assert first.launch is None
     (f.directory / "records").touch()
-    roles = [Kind.PI] if harness == "pi" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
+    roles = [Kind(harness)] if harness != "codex" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
     until = time.monotonic() + 8
     while not all((f.directory / f"{role}.seen").exists() for role in roles):
         assert time.monotonic() < until
@@ -538,3 +553,24 @@ def test_controller_checks_original_deadline_after_marker_commit(
     assert snap is not None
     [row] = snap["attempts"]
     assert (row["start_marked"], row["readiness_deadline"]) == (True, deadline)
+
+
+@pytest.mark.parametrize("config", ["absent", "missing", "relative", "directory", "symlink"])
+def test_claude_requires_relay_config_before_spawning(fixture: Fixture, config: str) -> None:
+    link = fixture.directory / "link.json"
+    link.symlink_to(fixture.relay)
+    sources = {
+        "absent": None,
+        "missing": fixture.directory / "missing",
+        "relative": Path("relay.json"),
+        "directory": fixture.directory,
+        "symlink": link,
+    }
+    launcher = replace(
+        fixture.launcher("claude"), claude_mcp_config=sources[config], spawn=no_start
+    )
+    with pytest.raises(ValueError, match="Bellhop Claude MCP config"):
+        start_waiting(fixture.directory, fixture.receipt, launcher)
+    snapshot = read_snapshot(fixture.directory)
+    assert snapshot is not None
+    assert snapshot["attempts"][0]["start_marked"] is False
