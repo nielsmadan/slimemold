@@ -6,7 +6,14 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from slimemold import attempt_members, attempt_readiness, launch_records
+from slimemold import (
+    attempt_exit,
+    attempt_finish,
+    attempt_members,
+    attempt_readiness,
+    launch_records,
+)
+from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
 from slimemold.attempt_members import StartedMember, pin_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
@@ -26,7 +33,7 @@ class Worker:
         patch: pytest.MonkeyPatch,
         *,
         task: str = "work",
-        first_pid: int = 10,
+        first_process: tuple[int, datetime] = (10, STAMP),
     ) -> None:
         self.directory = directory
         receipt = record_request(directory, Request("project", task, "lead", "profile", "Fixture"))
@@ -34,10 +41,11 @@ class Worker:
         self.deadline = int(time.time()) + 60
         self.harness = harness
         self.sid = str(UUID(self.attempt)) if harness == "pi" else str(uuid4())
+        first_pid, stamp = first_process
         self.native = first_pid + 1 if harness == "codex" else first_pid
         self.table = {
             1: Process(0, STAMP, "/init"),
-            os.getpid(): Process(self.native, STAMP, "tool"),
+            os.getpid(): Process(self.native, stamp, "tool"),
         }
         patch.setattr(attempt_members, "processes", lambda: self.table)
         patch.setattr(attempt_readiness, "processes", lambda: self.table)
@@ -49,11 +57,11 @@ class Worker:
             if harness == "pi"
             else [(Kind.CODEX_SERVER, first_pid), (Kind.CODEX_TERMINAL, first_pid + 10)]
         ):
-            self.table[pid] = Process(1, STAMP, "fixture")
-            owner = Generation(pid, int(STAMP.timestamp()))
+            self.table[pid] = Process(1, stamp, "fixture")
+            owner = Generation(pid, int(stamp.timestamp()))
             child = None
             if kind != Kind.PI:
-                self.table[pid + 1] = Process(pid, STAMP, "fixture")
+                self.table[pid + 1] = Process(pid, stamp, "fixture")
                 child = Generation(pid + 1, owner.started_at)
             members[kind] = StartedMember(owner, child)
             record = launch_records.Member(
@@ -75,7 +83,7 @@ class Worker:
             "process": {
                 "pid": self.native,
                 "host": "fixture-host",
-                "startedAt": STAMP.isoformat(),
+                "startedAt": stamp.isoformat(),
             },
         }
         self.routes: list[JSON] = [
@@ -140,3 +148,17 @@ class Worker:
 
     def answer(self) -> Readiness:
         return answer_startup(self.directory, self.attempt, self.challenge, self.call)
+
+
+def finish_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+    report = FinishReport("dropped", "Withdrawn", {"decision": "fixture decision"})
+    return finish_attempt(
+        worker.directory,
+        report,
+        worker.call,
+        lambda task: Completion(task, Dropped(task.lead, "fixture decision")),
+    )

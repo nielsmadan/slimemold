@@ -17,7 +17,7 @@ from slimemold.leftover_sessions import (
     member_files,
     positive_int,
 )
-from slimemold.self_exit import processes
+from slimemold.self_exit import Process, processes
 
 LAUNCHES = """
 CREATE TABLE attempt_launches (
@@ -54,6 +54,15 @@ class ProcessPin(NamedTuple):
 class PinnedLaunch:
     key: LaunchKey
     processes: tuple[ProcessPin, ...]
+
+    def process_mismatch(self, table: Mapping[int, Process], *, phase: str) -> str | None:
+        owners = {p.role: p.pid for p in self.processes if p.part == "owner"}
+        for p in self.processes:
+            if not Generation(p.pid, p.started_at).live(table):
+                return f"a pinned process exited before {phase}"
+            if p.part == "child" and table[p.pid].parent != owners[p.role]:
+                return "a pinned process changed parent"
+        return None
 
 
 def expected_roles(key: LaunchKey) -> set[Kind]:
