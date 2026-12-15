@@ -514,6 +514,14 @@ slimemold cycle start --wait 600
 
 One agent's failure does not stop the others. The start message tells the agent that the fleet was shut down and is being started again, to read its memory and state, and that no task is assigned.
 
+**Run it alone.** Nothing keeps another starter away while it runs. Bellhop can open a second session for an agent when two callers start it at the same moment, so:
+
+- lift the pause and run `cycle start` as the very next command;
+- send the agents it names no message until its last line, since a message to an agent that is not running starts it;
+- keep the whole run clear of the clock's own starts of those agents. The clock can act on a scheduled `launch` or `restart` from five minutes before its time, and on a restart until its recovery has ended; staying clear from five minutes before each scheduled time until 45 minutes after it is a safe margin.
+
+Afterwards, check for an agent with two sessions. `slimemold sessions` shows one row per agent and plain `tmux ls` only its default server, so neither shows a duplicate. Read the agent's `tmux_target` and `session_id` from Bellhop's store as shown under "An agent that stays unclear" below, and list the panes on that socket with `tmux -S SOCKET list-panes -a`. The pane Bellhop has bound is the one to keep, whichever is newer. Look at what the other one holds before closing it, and close it by ending its session from inside, not by killing the pane.
+
 **The wait.** `--wait` (default 300 seconds) covers the requests and the wait together. Each request gets at most the time that is left, and once the time is over no further agent is started; such an agent is named and a rerun starts it. So `--wait 0` starts nothing. The command looks at the fleet every five seconds and prints each agent as it is `running`. A start Bellhop refused is not waited for. One look can take up to about 25 seconds when Bellhop is slow, so the run can end that much later than asked.
 
 **The result.** After the wait it looks once more, and only that look counts: an agent that came up and left again is not running. The last line says that all agents are running, or how many are, which are not back, which still run the earlier session and which could not be confirmed, each with its reason. That line is also sent to the [alerts](#alerts) room when one is configured, under a key of its own per run; a report that cannot be sent is said on stderr and does not change the result.
