@@ -22,7 +22,7 @@ from slimemold import (
     leftover_sessions,
     store,
 )
-from slimemold.attempt_snapshot import Version, read_version
+from slimemold.attempt_snapshot import Version, read_snapshot, read_version
 from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.health import JOBS
 from slimemold.launch_records import Kind
@@ -1046,6 +1046,39 @@ def test_dispatch_does_not_cover_conflicting_launch_evidence(
     assert leftover_alerts.candidates(report, set()) == []
 
 
+@pytest.mark.parametrize("problem", ["state", "pi-child", "extra-role", "shared-key", "shared-pin"])
+def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    ready(worker)
+    snapshot = read_snapshot(fleet.clock)
+    assert snapshot is not None
+    (attempt,) = snapshot["attempts"]
+    members = attempt["members"]
+    pi = members["pi"]
+    if problem == "state":
+        rows = [attempt | {"state": "unknown-state"}]
+    elif problem == "pi-child":
+        rows = [attempt | {"members": {"pi": pi | {"child": pi["owner"]}}}]
+    elif problem == "extra-role":
+        rows = [attempt | {"members": members | {"codex-server": pi}}]
+    else:
+        other = attempt | {"attempt": uuid4().hex, "task": "project/other"}
+        if problem == "shared-key":
+            owner = pi["owner"] | {"pid": worker.native + 1}
+            other = other | {"members": {"pi": pi | {"owner": owner}}}
+        else:
+            other = other | {"launch_key": ["another-worker", "pi", uuid4().hex]}
+        rows = [attempt, other]
+    broken = snapshot | {"attempts": rows}
+    monkeypatch.setattr(leftover_inventory, "read_snapshot", lambda *_args, **_kwargs: broken)
+    result = fleet.inspect()
+    assert result == {"status": "partial", "issues": ["dispatch_snapshot_invalid"], "findings": []}
+    assert leftover_alerts.candidates(result, set()) == []
+
+
 def test_a_pinned_worker_is_unresolved_until_readiness_is_answered(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1131,6 +1164,33 @@ def test_cleared_codex_server_leaves_exact_terminal_pins_reportable_after_record
         ],
     }
     assert len(leftover_alerts.candidates(result, set())) == 1
+
+
+def test_finished_attempt_with_no_live_pins_leaves_an_unrelated_alert_eligible(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    baseline = fleet.inspect()
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    finish_worker(worker, monkeypatch)
+    fleet.table.pop(worker.native)
+    assert fleet.inspect() == baseline
+    assert len(leftover_alerts.candidates(baseline, set())) == 1
+
+
+def test_an_end_record_and_a_still_live_ready_attempt_disagree(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    ready(worker)
+    (path,) = fleet.directory.glob("worker.*.pi.*.json")
+    row = leftover_sessions.member(path)
+    launch = launch_records.Launch("worker", row.key[2], fleet.directory)
+    record = launch_records.Member(Kind.PI, row.nonce, worker.native, worker.native, worker.sid)
+    launch_records.ended(launch, record, NOW - 10)
+    result = fleet.inspect()
+    assert result == {"status": "partial", "issues": ["dispatch_exit_unverified"], "findings": []}
+    assert leftover_alerts.candidates(result, set()) == []
 
 
 def test_verified_exit_requires_no_matching_live_pin(
