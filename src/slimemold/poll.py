@@ -9,7 +9,7 @@ from slimemold.layout import valid_name
 FAILED = ("FAILURE", "ERROR")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
 DECIDED = (APPROVED, CHANGES)
-STEWARD, MAINTAINER = "steward", "maintainer"
+STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
 TOP = {"dev", "review", "maintainer", "alerts_room", "reviewers", "repo"}
@@ -29,7 +29,7 @@ class Repo:
 @dataclass(frozen=True)
 class Settings:
     dev: str
-    review: str
+    review: str | None
     maintainer: str
     alerts_room: str
     reviewers: Mapping[str, tuple[str, ...]]
@@ -71,12 +71,12 @@ def parse_repo(name: str, value: object) -> Repo:
         raise ValueError(f"{key}.lead: expected an agent name")
     if (lead is None) == (not owners):
         raise ValueError(f"{key}: expected exactly one of lead and owners")
-    if review not in (STEWARD, MAINTAINER):
-        raise ValueError(f"{key}.review: expected {STEWARD!r} or {MAINTAINER!r}")
+    if review not in (STEWARD, MAINTAINER, AUTHOR):
+        raise ValueError(f"{key}.review: expected {STEWARD!r}, {MAINTAINER!r} or {AUTHOR!r}")
     if requested not in (AFTER, ALONE):
         raise ValueError(f"{key}.requested: expected {AFTER!r} or {ALONE!r}")
-    if review == MAINTAINER and "requested" in value:
-        raise ValueError(f"{key}.requested: only where a steward reviews")
+    if review != STEWARD and "requested" in value:
+        raise ValueError(f"{key}.requested: only where a steward reviews; remove it")
     merged = names(value.get("merged", []), f"{key}.merged")
     return Repo(name, lead, owners, review, merged, requested)
 
@@ -98,12 +98,17 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
     short = [repo.slug.partition("/")[2].lower() for repo in listed]
     if twice := sorted({name for name in short if short.count(name) > 1}):
         raise ValueError(f"repo: two repositories are named {twice[0]}; alert keys would collide")
-    authors = {a for r in listed if r.review == STEWARD for a in (r.lead, *r.owners) if a}
+    stewarded = {a: r.slug for r in listed if r.review == STEWARD for a in (r.lead, *r.owners) if a}
+    authors = set(stewarded)
     if missing := sorted(authors - allowed.keys()):
-        raise ValueError(f"reviewers.{missing[0]}: expected the stewards who may review it")
+        raise ValueError(
+            f"reviewers.{missing[0]}: expected the stewards who may review it, since "
+            f"{stewarded[missing[0]]} has review = {STEWARD!r} (the default); "
+            f"or set review = {AUTHOR!r} there"
+        )
     return Settings(
         login(data, "dev"),
-        login(data, "review"),
+        login(data, "review") if authors or "review" in data else None,
         login(data, "maintainer"),
         room,
         allowed,
@@ -213,7 +218,7 @@ class Outcome:
     unread: tuple[int, ...] = ()
 
 
-def review_by(pull: Pull, author: str) -> Review | None:
+def review_by(pull: Pull, author: str | None) -> Review | None:
     return next((review for review in pull.reviews if review.author == author), None)
 
 
@@ -275,7 +280,7 @@ def observe_pull(
     agent = repo.lead or seen.agent
     steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     involved = involves_maintainer(settings, repo, pull, seen)
-    seen = replace(seen, maintainer_involved=involved and repo.review == STEWARD)
+    seen = replace(seen, maintainer_involved=involved and repo.review != MAINTAINER)
 
     def event(kind: str, mark: str, to: Sequence[str] = (), alert: str | None = None) -> None:
         events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert))
