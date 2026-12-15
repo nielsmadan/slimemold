@@ -116,9 +116,9 @@ def finding_alert(finding: dict[str, object]) -> Alert:
     return Alert(f"{KEY_PREFIX}{key}", text, 0)
 
 
-def candidates(report: object, handled: AbstractSet[str]) -> list[Alert]:
+def complete_alerts(report: object) -> list[Alert] | None:
     if not isinstance(report, dict) or report.get("status") != "ok" or report.get("issues") != []:
-        return []
+        return None
     findings = report.get("findings")
     if (
         not isinstance(findings, list)
@@ -129,12 +129,22 @@ def candidates(report: object, handled: AbstractSet[str]) -> list[Alert]:
     alerts = [finding_alert(finding) for finding in findings]
     if len({alert.key for alert in alerts}) != len(alerts):
         raise ValueError("duplicate leftover finding")
-    return [alert for alert in alerts if alert.key not in handled]
+    return alerts
+
+
+def candidates(report: object, handled: AbstractSet[str]) -> list[Alert]:
+    return [alert for alert in complete_alerts(report) or () if alert.key not in handled]
+
+
+class ScanUnavailable(RuntimeError):
+    def __init__(self, issue: str, message: str):
+        super().__init__(message)
+        self.issue = issue
 
 
 def observe(directory: Path, store: Path, env: Mapping[str, str], timeout: float) -> object:
-    with tempfile.TemporaryDirectory(prefix="leftover-alert-", dir=directory.parent) as scratch:
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="leftover-alert-", dir=directory.parent) as scratch:
             code, printed, _ = exchange(
                 [
                     sys.executable,
@@ -149,11 +159,22 @@ def observe(directory: Path, store: Path, env: Mapping[str, str], timeout: float
                 None,
                 timeout,
             )
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("leftover-session observation timed out") from None
+    except subprocess.TimeoutExpired:
+        raise ScanUnavailable(
+            "observation_timeout", "leftover-session observation timed out"
+        ) from None
+    except OSError as exc:
+        raise ScanUnavailable(
+            "observation_failed", f"leftover-session observation failed: {exc}"
+        ) from exc
     if code != 0:
-        raise RuntimeError("leftover-session observation failed")
-    return json.loads(printed)
+        raise ScanUnavailable("observation_failed", "leftover-session observation failed")
+    try:
+        return json.loads(printed)
+    except (ValueError, RecursionError):
+        raise ScanUnavailable(
+            "observation_invalid", "invalid leftover-session observation"
+        ) from None
 
 
 if __name__ == "__main__":

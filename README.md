@@ -212,6 +212,18 @@ This uses the same room and three-message budget. Failed-run and history alerts 
 
 An existing finding can be reported when enabled. Each launch has one key even if its reason changes or it remains listed for days. Confirmed sends and permanent outcomes are kept in `leftover-alerts.json`, separate from the failed-run cursor. If a send fails without a permanent outcome, or the local index is lost, a still-verified launch can be retried under the same key for the sender to deduplicate. A damaged or full leftover index withholds new leftover alerts and leaves the index alone; failed-run alerts still go out. Removing the opt-in file stops these alerts without forgetting keys. Older builds ignore both new files.
 
+### Leftover-session coverage
+
+When individual leftover alerts are enabled, `leftover-coverage-alerts.toml` beside `alerts.toml` can separately opt in to a coverage notice:
+
+```toml
+enabled = true
+```
+
+On enabled service nudges, a sequence of partial or unavailable inventories can send one coverage notice after four hours. The notice names the latest status and issue codes, not individual leftovers. A scanner failure or timeout counts as unavailable. A skipped scan is not an observation: a gap longer than 15 minutes or a clock that goes backward restarts the four-hour count on the next incomplete scan. The notice uses the same room, lock, time limit and batch as the other alerts; failed-run and history alerts go first. The clock checks the pause policy again before sending.
+
+Only a complete inventory rearms the notice. The clock keeps the first and latest counted observations, one retry key and its outcome in `leftover-coverage-alerts.json`, separate from the individual alert keys. A gap does not change the key or rearm a settled notice. A failed send retries under that key when an incomplete scan still qualifies. Success and permanent outcomes settle the notice until coverage is complete. A damaged state file withholds coverage notices and is left for repair; it does not block individual alerts. Turning either opt-in off stops coverage notices without forgetting their state. Older builds ignore both coverage files.
+
 ## Daily digest
 
 The clock can send one summary a day. It is off until `digest.toml` exists beside the sync config:
