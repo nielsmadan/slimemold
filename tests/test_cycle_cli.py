@@ -7,11 +7,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from cycle_wire import CLOCK, Wire
+from cycle_wire import CLOCK, ID, Wire
 from slimemold import cli, clock_install, service_policy
 from slimemold.alerts import lock
 from slimemold.cli import main
-from slimemold.cycle_record import LOCK, NAME, load
+from slimemold.cycle_record import LOCK, NAME, Asked, Cycle, load, save
+from slimemold.cycle_shutdown import Console
+from slimemold.cycle_start import DONE
 from slimemold.self_exit import Process
 from test_terminal import BEGAN, STARTED, Bound, store
 
@@ -26,6 +28,7 @@ class Installed:
         self.state = self.home / ".local/state/slimemold/clock"
         self.marker = marker
         self.wire = Wire("alder", "birch")
+        self.reports: list[tuple[str, str]] = []
         self.table = {
             1: Process(0, BEGAN, "init"),
             os.getpid(): Process(1, BEGAN, "python"),
@@ -211,3 +214,187 @@ def test_a_negative_wait_is_not_accepted(capsys: pytest.CaptureFixture[str]) -> 
     with pytest.raises(SystemExit):
         main(["cycle", "shutdown", "--wait", "-5"])
     assert "expected zero or more seconds" in capsys.readouterr().err
+
+
+@pytest.fixture
+def stopped(installed: Installed, monkeypatch: pytest.MonkeyPatch) -> Installed:
+    installed.marker.unlink()
+    installed.state.mkdir(parents=True)
+    gone = (
+        Asked("alder", "0a0a0a0a-aaaa", "claude", 100, STARTED, "rung", "cb_00000000000a"),
+        Asked("birch", "0b0b0b0b-bbbb", "pi", 200, STARTED, "rung", "cb_00000000000b"),
+    )
+    save(installed.state / NAME, Cycle(ID, 1_797_494_400, gone))
+    installed.wire.before = lambda argv: None
+    installed.wire.stopped("alder", "0a0a0a0a-aaaa")
+    installed.wire.stopped("birch", "0b0b0b0b-bbbb")
+    (installed.home / ".config/slimemold/alerts.toml").write_text('room = "alerts"\n')
+    passed = [0.0]
+    monkeypatch.setattr(
+        cli,
+        "cycle_console",
+        lambda wait: Console(
+            print,
+            lambda: 0,
+            lambda: passed[0],
+            lambda s: passed.__setitem__(0, passed[0] + s),
+            wait,
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "send",
+        lambda room, alert, env, command=None: installed.reports.append((alert.key, alert.text)),
+    )
+    return installed
+
+
+def test_the_start_command_starts_the_recorded_agents_as_the_clock_and_reports_the_result(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[:5] == [
+        "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch.",
+        "alder: starting",
+        "alder: start requested",
+        "birch: starting",
+        "birch: start requested",
+    ]
+    assert printed[-1].startswith("Start after shutdown abcdef01: 0 of 2 agents are running; ")
+    assert stopped.wire.launched() == ["alder", "birch"]
+    assert stopped.wire.envs[0]["HOME"] == str(stopped.home)
+    ((key, text),) = stopped.reports
+    assert text == printed[-1]
+    assert key == "slimemold-cycle-start-" + stopped.wire.launches[0]["key"][-32:]
+    assert load(stopped.state / NAME) is not None
+
+
+def test_two_runs_report_under_different_keys_and_a_finished_start_puts_the_record_away(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    stopped.wire.running("alder", "new-alder")
+    stopped.wire.running("birch", "new-birch")
+    assert main(["cycle", "start", "--wait", "5"]) == 0
+    assert capsys.readouterr().out.splitlines()[-3:] == [
+        "alder: already running",
+        "birch: already running",
+        "Start after shutdown abcdef01: all 2 agents are running.",
+    ]
+    assert len({key for key, _ in stopped.reports}) == 2
+    assert (stopped.state / DONE).exists() and not (stopped.state / NAME).exists()
+
+
+def start_refused(capsys: pytest.CaptureFixture[str], stopped: Installed, reason: str) -> None:
+    assert main(["cycle", "start"]) == 2
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.startswith(f"slimemold cycle start: refused: {reason}")
+    assert stopped.wire.calls == [] and stopped.reports == []
+
+
+def test_the_start_command_refuses_while_starts_are_paused(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.marker.write_text("held")
+    start_refused(capsys, stopped, "starts are still paused (pause marker present)")
+
+
+def test_the_start_command_refuses_without_a_person_at_the_keyboard(
+    stopped: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    start_refused(capsys, stopped, "standard input is not a terminal")
+
+
+def test_the_start_command_refuses_from_inside_an_agents_session(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.table[os.getpid()] = Process(100, BEGAN, "python")
+    start_refused(capsys, stopped, "it was started from inside an agent's session (alder)")
+
+
+def test_the_start_command_refuses_when_nobody_may_be_started(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.config('["dusk"]')
+    start_refused(capsys, stopped, "no configured clock_recipients are allowed")
+
+
+def test_the_start_command_refuses_while_another_cycle_command_runs(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with lock(stopped.state / LOCK):
+        start_refused(capsys, stopped, "another cycle command is running")
+
+
+@pytest.mark.parametrize("command", ["shutdown", "start"])
+def test_both_commands_refuse_a_config_written_for_another_bellhop(
+    installed: Installed, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    path = installed.home / ".config/slimemold/config.toml"
+    path.write_text(path.read_text().replace("../bellhop/config.toml", "../other/config.toml"))
+    if command == "start":
+        installed.marker.unlink()
+    assert main(["cycle", command]) == 2
+    assert capsys.readouterr().err.startswith(
+        f"slimemold cycle {command}: refused: bellhop_config does not match"
+    )
+    assert installed.wire.calls == []
+
+
+def test_a_start_without_a_record_fails_and_reports_nothing(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (stopped.state / NAME).unlink()
+    assert main(["cycle", "start"]) == 1
+    assert capsys.readouterr().err.startswith("slimemold cycle start: no shutdown is on record in")
+    assert stopped.wire.calls == [] and stopped.reports == []
+
+
+def test_an_interrupted_start_keeps_the_record_and_says_to_run_it_again(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupted(argv: list[str]) -> None:
+        if argv[1] == "launch":
+            raise KeyboardInterrupt
+
+    stopped.wire.before = interrupted
+    assert main(["cycle", "start"]) == 130
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "slimemold cycle start: interrupted. Nothing is lost: run it again to continue."
+    )
+    assert load(stopped.state / NAME) is not None and stopped.reports == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "said"),
+    [
+        (RuntimeError("sender send timed out\x1b[2J after 10 seconds"), "sender send timed out?"),
+        (KeyboardInterrupt(), "interrupted"),
+    ],
+)
+def test_a_report_that_cannot_be_sent_is_said_and_does_not_change_the_result(
+    stopped: Installed,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    said: str,
+) -> None:
+    def broken(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(cli, "send", broken)
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line.startswith(f"slimemold cycle start: the report was not sent: {said}")
+
+
+def test_without_an_alerts_room_the_result_is_printed_and_nothing_is_sent(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (stopped.home / ".config/slimemold/alerts.toml").unlink()
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert capsys.readouterr().out.splitlines()[-1].startswith("Start after shutdown abcdef01: ")
+    assert stopped.reports == []

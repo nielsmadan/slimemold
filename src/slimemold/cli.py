@@ -21,6 +21,7 @@ from slimemold import (
     cycle_gate,
     cycle_record,
     cycle_shutdown,
+    cycle_start,
     leftover_alerts,
     leftover_coverage,
     poll_memory,
@@ -810,36 +811,86 @@ def cycle_caller(store: Path) -> str | None:
         raise Refused(f"it could not be established who is calling ({exc})") from None
 
 
-def run_cycle_shutdown(args: argparse.Namespace) -> int:
+@dataclass(frozen=True)
+class CycleClock:
+    paths: ClockPaths
+    store: Path
+    services: Services
+
+
+def cycle_clock(*, needs_pause: bool) -> CycleClock:
     paths = service_clock_paths()
     store = binding_store(paths.env)
     policy = service_policy.installed_policy()
     pause = service_policy.pause_decision(policy.pause_marker)
     agent = cycle_caller(store)
-    if reason := cycle_gate.refusal(sys.stdin.isatty(), agent, pause, paused=True):
+    if reason := cycle_gate.refusal(sys.stdin.isatty(), agent, pause, paused=needs_pause):
         raise Refused(reason)
     settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
     recipients = policy.recipients & settings.clock_recipients
     if not recipients:
         raise Refused("no configured clock_recipients are allowed by the installed policy")
-    console = cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, args.wait)
+    if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
+        raise Refused("bellhop_config does not match the current bellhop instance")
+    return CycleClock(paths, store, Services(paths.env, recipients))
 
-    def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
-        return terminal.bound_sessions(store), processes()
 
+@contextmanager
+def cycle_lock(paths: ClockPaths) -> Iterator[None]:
     paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         held = alerts_lock(paths.state_dir / cycle_record.LOCK)
     except BlockingIOError:
         raise Refused("another cycle command is running") from None
     with held:
+        yield
+
+
+def cycle_console(wait: float) -> cycle_shutdown.Console:
+    return cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, wait)
+
+
+def run_cycle_shutdown(args: argparse.Namespace) -> int:
+    clock = cycle_clock(needs_pause=True)
+
+    def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
+        return terminal.bound_sessions(clock.store), processes()
+
+    with cycle_lock(clock.paths):
         return cycle_shutdown.shut_down(
-            Services(paths.env, recipients), paths.state_dir, look, console, uuid4().hex
+            clock.services, clock.paths.state_dir, look, cycle_console(args.wait), uuid4().hex
         )
 
 
+def run_cycle_start(args: argparse.Namespace) -> int:
+    clock = cycle_clock(needs_pause=False)
+    run = uuid4().hex
+    with cycle_lock(clock.paths):
+        status, verdict = cycle_start.start(
+            clock.services, clock.paths.state_dir, cycle_console(args.wait), run
+        )
+    report_start(clock.paths, f"slimemold-cycle-start-{run}", verdict)
+    return status
+
+
+def report_start(paths: ClockPaths, key: str, text: str) -> None:
+    try:
+        room = load_room(paths.config_home / "slimemold/alerts.toml")
+        if room is not None:
+            send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
+    except KeyboardInterrupt:
+        print("slimemold cycle start: the report was not sent: interrupted", file=sys.stderr)
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError, Retained) as exc:
+        reason = cycle_record.plain(exc)
+        print(f"slimemold cycle start: the report was not sent: {reason}", file=sys.stderr)
+
+
 def run_cycle(args: argparse.Namespace) -> int:
-    commands = {"status": cycle.run_status, "shutdown": run_cycle_shutdown}
+    commands = {
+        "status": cycle.run_status,
+        "shutdown": run_cycle_shutdown,
+        "start": run_cycle_start,
+    }
     name = f"slimemold cycle {args.cycle_command}"
     try:
         return commands[args.cycle_command](args)

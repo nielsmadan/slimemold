@@ -106,14 +106,16 @@ def decode(text: str) -> Cycle:
     return Cycle(cycle_id, started_at, found)
 
 
-def load(path: Path) -> Cycle | None:
+SHUTDOWN_REMEDY = "Move it away to begin a new shutdown."
+
+
+def load(path: Path, remedy: str = SHUTDOWN_REMEDY) -> Cycle | None:
     try:
         raw = read_file(path, LIMIT, private=True)
         return None if raw is None else decode(raw.decode("utf-8"))
     except (ValueError, TypeError, RecursionError, OSError) as exc:
         raise ValueError(
-            f"{path}: unreadable cycle record ({plain(exc)}); it is left as it is. "
-            "Move it away to begin a new shutdown."
+            f"{path}: unreadable cycle record ({plain(exc)}); it is left as it is. {remedy}"
         ) from None
 
 

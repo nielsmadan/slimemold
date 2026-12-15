@@ -125,6 +125,15 @@ def pid_gone(pid: int) -> bool:
     return False
 
 
+def server_ended(pid: int, started: str | None) -> bool:
+    if pid_gone(pid):
+        return True
+    if started is None:
+        return False
+    current = processes().get(pid)
+    return current is not None and current.start != datetime.fromisoformat(started)
+
+
 def teardown_complete(env: Mapping[str, str], generation: CodexGeneration) -> bool:
     return generation in gone_in_round(env, {generation})
 
@@ -168,7 +177,7 @@ def gone_in_round(
 
 def server_gone(env: Mapping[str, str], agent: str, sid: str) -> bool:
     try:
-        pid, target, _, _ = recorded(env, agent, sid, "failed")
-        return pid_gone(pid) and pane_root(target, env) is None
+        pid, target, started, _ = recorded(env, agent, sid, "failed")
+        return server_ended(pid, started) and pane_root(target, env) is None
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError):
         return False
