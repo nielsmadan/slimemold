@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from slimemold.poll import (
+    Known,
     Merge,
     Pull,
     Repo,
@@ -535,6 +536,32 @@ def test_survey_reports_each_repo_and_keeps_going(settings: Settings) -> None:
         ("preview", "o/guarded"),
     ]
     assert lines[2]["kind"] == "maintainer" and lines[2]["alert"] == "guarded-pr-7-review"
+
+
+def test_survey_names_the_reviewer_already_asked_and_the_next_turn(settings: Settings) -> None:
+    def read(target: Repo) -> Snapshot:
+        return snap(pull(), pull(number=8)) if target.slug == "o/stewards" else snap()
+
+    claims = {"o/stewards": {7: "enki", 8: "enki"}}
+
+    def reviewers(known: Known) -> list[tuple[object, object]]:
+        lines, _ = survey(settings, read, RuntimeError, lambda: False, known)
+        return [(line["number"], line["to"]) for line in lines if line["kind"] == "review"]
+
+    assert reviewers(Known(claims)) == [(7, ["brigid"]), (8, ["lu-ban"])]
+    chosen = {"o/stewards": {7: Seen(reviewer="lu-ban")}}
+    assert reviewers(Known(claims, chosen, {"enki": 3})) == [
+        (7, ["lu-ban"]),
+        (8, ["lu-ban"]),
+    ]
+    elsewhere = {
+        "o/stewards": {7: Seen(reviewer="rollout")},
+        "o/project": {8: Seen(reviewer="brigid")},
+    }
+    assert reviewers(Known(claims, elsewhere)) == [
+        (7, ["brigid"]),
+        (8, ["lu-ban"]),
+    ]
 
 
 def test_survey_skips_what_does_not_fit_the_time_limit(settings: Settings) -> None:

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from slimemold.poll import (
     Event,
+    Known,
     Outcome,
     Repo,
     RepoMemory,
@@ -12,6 +13,7 @@ from slimemold.poll import (
     Settings,
     Snapshot,
     forgotten,
+    in_turn,
     main_recipients,
     observe,
     routed,
@@ -165,12 +167,6 @@ def assigned(pending: tuple[Notice, ...], repo: Repo, snapshot: Snapshot) -> tup
     ]
     written_first = sorted(waiting, key=lambda notice: notice.message is None)
     return tuple(notice.to for notice in written_first if notice.to is not None)
-
-
-def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
-    slugs = [repo.slug for repo in settings.repos]
-    start = slugs.index(resume) if resume in slugs else 0
-    return [*settings.repos[start:], *settings.repos[:start]]
 
 
 def outage(memory: Memory, read: int, unreachable: int, now: int) -> tuple[Memory, list[Notice]]:
@@ -423,6 +419,19 @@ def decode(data: object) -> Memory:
         fields.get("outage_told", False),  # type: ignore[arg-type]
         faults,  # type: ignore[arg-type]
     )
+
+
+def known(memory: Memory | None, claims: Claims) -> Known:
+    if memory is None:
+        return Known(claims)
+    pulls = {
+        slug: {
+            number: Seen(seen.agent, seen.reviewer, maintainer_involved=seen.maintainer_involved)
+            for number, seen in repo.pulls.items()
+        }
+        for slug, repo in memory.repos.items()
+    }
+    return Known(claims, pulls, memory.turns, memory.resume)
 
 
 def load(path: Path) -> Memory | None:

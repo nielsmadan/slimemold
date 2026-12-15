@@ -5,7 +5,18 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.poll import Merge, Pull, Repo, RepoMemory, Review, Seen, Settings, Snapshot
+from slimemold.poll import (
+    Known,
+    Merge,
+    Pull,
+    Repo,
+    RepoMemory,
+    Review,
+    Seen,
+    Settings,
+    Snapshot,
+    survey,
+)
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_memory import (
     OUTAGE,
@@ -17,6 +28,7 @@ from slimemold.poll_memory import (
     assigned,
     decode,
     encode,
+    known,
     load,
     save,
 )
@@ -813,3 +825,72 @@ def test_a_notice_whose_message_was_stored_is_kept_for_its_receipt(settings: Set
     red = step(settings, review, project(pull(head="h2", checks="FAILURE")))
     again = step(settings, red.memory, project(pull(head="h2")))
     assert again.memory.pending == review.pending
+
+
+SELECTING = """
+dev = "dev"
+review = "rev"
+maintainer = "maintainer"
+alerts_room = "alerts"
+
+[reviewers]
+lead = ["moss", "reed"]
+
+[repo."o/first"]
+lead = "lead"
+requested = "alone"
+
+[repo."o/second"]
+lead = "lead"
+"""
+Selected = dict[tuple[object, object], object]
+
+
+def selections(tmp_path: Path, memory: Memory, views: Mapping[str, Snapshot]) -> list[Selected]:
+    path = tmp_path / "selecting.toml"
+    path.write_text(SELECTING)
+    settings = load_poll(path)
+    assert settings is not None
+    lines, _ = survey(
+        settings, lambda repo: views.get(repo.slug, snap()), Down, lambda: False, known(memory, {})
+    )
+    preview: Selected = {
+        (line["repo"], line["number"]): line["to"] for line in lines if line.get("kind") == "review"
+    }
+    after = advance(settings, memory, {}, reader(views), 2000)
+    scheduled: Selected = {
+        (n.repo, n.number): [n.to] for n in after.memory.pending if n.kind == "review"
+    }
+    return [preview, scheduled]
+
+
+def test_the_preview_selects_as_the_next_run_after_a_withdrawn_maintainer_request(
+    tmp_path: Path,
+) -> None:
+    held = RepoMemory(pulls={7: Seen(maintainer_involved=True)})
+    memory = Memory({"o/first": held, "o/second": RepoMemory()})
+    views = {"o/first": snap(pull(), pull(number=8))}
+    expected: Selected = {("o/first", 8): ["moss"]}
+    assert selections(tmp_path, memory, views) == [expected, expected]
+
+
+def test_the_preview_selects_in_the_order_the_next_run_resumes_in(tmp_path: Path) -> None:
+    memory = Memory({"o/first": RepoMemory(), "o/second": RepoMemory()}, resume="o/second")
+    views = {"o/first": snap(pull()), "o/second": snap(pull(number=8))}
+    expected: Selected = {("o/second", 8): ["moss"], ("o/first", 7): ["reed"]}
+    assert selections(tmp_path, memory, views) == [expected, expected]
+
+
+def test_known_carries_what_decides_who_reviews() -> None:
+    stored = Seen("enki", "brigid", "h1", "h0", maintainer_involved=True, unclaimed=2)
+    memory = Memory(
+        {"o/stewards": RepoMemory(pulls={7: stored, 8: Seen()}), "o/project": RepoMemory()},
+        {"enki": 2},
+        resume="o/project",
+    )
+    claims = {"o/stewards": {8: "enki"}}
+    kept = {7: Seen("enki", "brigid", maintainer_involved=True), 8: Seen()}
+    assert known(memory, claims) == Known(
+        claims, {"o/stewards": kept, "o/project": {}}, {"enki": 2}, "o/project"
+    )
+    assert known(None, claims) == Known(claims)

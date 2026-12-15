@@ -782,7 +782,9 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
-        claims = pull_claims.load(clock_state_dir(state_dir) / pull_claims.NAME) if settings else {}
+        state = clock_state_dir(state_dir)
+        claims = pull_claims.load(state / pull_claims.NAME) if settings else {}
+        memory = poll_memory.load(state / poll_memory.NAME) if settings else None
         bots = updates.load_settings(config.with_name(updates.NAME)) if settings else None
     except (ValueError, OSError) as exc:
         to_stderr(json.dumps(error_event("poll", exc)))
@@ -800,7 +802,11 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
         return read[repo.slug]
 
     lines, failed = survey(
-        settings, reading, Unreachable, lambda: time.monotonic() >= deadline, claims
+        settings,
+        reading,
+        Unreachable,
+        lambda: time.monotonic() >= deadline,
+        poll_memory.known(memory, claims),
     )
     waiting = [
         updates.describe(item)

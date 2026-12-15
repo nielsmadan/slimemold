@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
-from slimemold import github
+from slimemold import github, poll_memory
 from slimemold.cli import main
-from slimemold.poll import Merge, Pull, Review
+from slimemold.poll import Merge, Pull, RepoMemory, Review, Seen
+from slimemold.poll_memory import Memory
 
 WHOLE = {"hasNextPage": False}
 NODE = {
@@ -456,6 +457,41 @@ def test_poll_reports_one_repo_as_unreachable_and_reads_the_next(
         ("preview", "o/n", "conflict"),
         ("preview", "o/n", "red-main"),
     ]
+
+
+def test_the_preview_names_the_reviewer_the_poll_remembers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "poll.toml"
+    config.write_text(
+        'dev = "dev"\nreview = "rev"\nmaintainer = "maintainer"\nalerts_room = "alerts"\n'
+        '[reviewers]\nlead = ["enki", "brigid"]\n[repo."o/n"]\nlead = "lead"\n'
+    )
+    reply: Any = copy.deepcopy(REPLY)
+    node = reply["data"]["repository"]["open"]["nodes"][0]
+    node["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
+    node["mergeable"] = "MERGEABLE"
+    whole = json.dumps(reply).encode()
+    monkeypatch.setenv("GH_TOKEN_O", "secret")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: closing(io.BytesIO(whole)))
+    state = tmp_path / "state"
+    state.mkdir()
+    command = ["poll", "--config", str(config), "--state-dir", str(state)]
+
+    def asked() -> list[object]:
+        assert main(command) == 0
+        lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        return [line["to"] for line in lines if line["kind"] == "review"]
+
+    assert asked() == [["enki"]]
+    remembered = Memory({"o/n": RepoMemory(pulls={node["number"]: Seen(reviewer="brigid")})})
+    poll_memory.save(state / poll_memory.NAME, remembered)
+    stored = (state / poll_memory.NAME).read_bytes()
+    assert asked() == [["brigid"]]
+    assert (state / poll_memory.NAME).read_bytes() == stored
+    (state / poll_memory.NAME).write_text("{")
+    assert main(command) == 1
+    assert capsys.readouterr().out == ""
 
 
 def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
