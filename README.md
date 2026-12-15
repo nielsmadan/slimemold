@@ -540,7 +540,7 @@ Afterwards, check for an agent with two sessions. `slimemold sessions` shows one
 
 ```sh
 sqlite3 -readonly ~/.local/state/bellhop/bellhop.sqlite \
-  "SELECT state, detail, tmux_target, pid, app_server_pid, process_started_at FROM bindings WHERE agent = 'lead-a'"
+  "SELECT state, detail, session_id, tmux_target, pid, app_server_pid, process_started_at FROM bindings WHERE agent = 'lead-a'"
 tmux -S /path/from/tmux_target list-panes -a   # is its pane still there?
 ps -o pid=,lstart=,comm= -p 12345              # is that process, started at that time, still there?
 ```
