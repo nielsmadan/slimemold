@@ -419,6 +419,17 @@ This records evidence for finish; it does not finish or stop the worker. The fin
 `slimemold.attempt_drop.observe_drop(directory, task)` matches the attempt, project, task and lead.
 The worker's `dropped` finish report references the ID under `decision`.
 
+From the ready worker session, use the decision ID returned to the lead to report a dropped task:
+
+```sh
+slimemold spore finish --dropped DECISION --summary 'Withdrawn by lead. Ran on Pi, openai, gpt-example.'
+```
+
+Include the harness, provider and model you used in the summary. The command identifies the
+attempt from the calling session and checks the decision against the dispatching lead’s record.
+It prints the finish receipt as JSON. If the reply is lost, repeat the same command to recover
+the receipt. Keep the session available for the controller to close.
+
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
 | Report outcome | Evidence the fixture must supply independently |
