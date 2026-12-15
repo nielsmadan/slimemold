@@ -17,6 +17,7 @@ from uuid import uuid4
 from slimemold import (
     __version__,
     attempt_drop,
+    attempt_finish,
     attempt_readiness,
     clock_install,
     cycle,
@@ -169,6 +170,13 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     drop = actions.add_parser("drop", help="record the dispatching lead's drop decision")
     drop.add_argument("attempt", help="exact dispatch attempt ID")
     drop.add_argument("--reason", required=True, help="reason for dropping the attempt")
+    finish = actions.add_parser("finish", help="report completion from the joined task session")
+    finish.add_argument(
+        "--dropped", required=True, metavar="DECISION", help="lead's drop decision ID"
+    )
+    finish.add_argument(
+        "--summary", required=True, help="outcome summary including harness, provider and model"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -940,8 +948,25 @@ def run_spore_drop(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_spore_finish(args: argparse.Namespace) -> int:
+    directory = clock_state_dir(None)
+    report = attempt_finish.FinishReport("dropped", args.summary, {"decision": args.dropped})
+    try:
+        receipt = attempt_finish.finish_attempt(
+            directory,
+            report,
+            attempt_readiness.session_command,
+            lambda task: attempt_drop.observe_drop(directory, task),
+        )
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore finish: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"receipt": receipt}))
+    return 0
+
+
 def run_spore(args: argparse.Namespace) -> int:
-    commands = {"answer": run_spore_answer, "drop": run_spore_drop}
+    commands = {"answer": run_spore_answer, "drop": run_spore_drop, "finish": run_spore_finish}
     return commands[args.spore_action](args)
 
 
