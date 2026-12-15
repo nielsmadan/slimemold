@@ -18,6 +18,8 @@ from slimemold import (
     __version__,
     clock_install,
     cycle,
+    cycle_gate,
+    cycle_record,
     cycle_shutdown,
     leftover_alerts,
     leftover_coverage,
@@ -92,7 +94,7 @@ from slimemold.poll_delivery import (
 from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.schedule import Job, parse_schedule
-from slimemold.self_exit import caller, processes, request_exit
+from slimemold.self_exit import Process, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
@@ -788,38 +790,67 @@ def calling_agent() -> str:
     return agent
 
 
-def at_terminal() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
+REFUSED = 2
+INTERRUPTED = 130
+
+
+class Refused(Exception):
+    pass
+
+
+def service_clock_paths() -> ClockPaths:
+    service = argparse.Namespace(as_clock=True, config=None, schedule=None, state_dir=None)
+    return service_paths(clock_paths(service))
+
+
+def cycle_caller(store: Path) -> str | None:
+    try:
+        return cycle_gate.calling_agent(store, os.getpid(), processes())
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise Refused(f"it could not be established who is calling ({exc})") from None
+
+
+def run_cycle_shutdown(args: argparse.Namespace) -> int:
+    paths = service_clock_paths()
+    store = binding_store(paths.env)
+    policy = service_policy.installed_policy()
+    pause = service_policy.pause_decision(policy.pause_marker)
+    agent = cycle_caller(store)
+    if reason := cycle_gate.refusal(sys.stdin.isatty(), agent, pause, paused=True):
+        raise Refused(reason)
+    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+    recipients = policy.recipients & settings.clock_recipients
+    if not recipients:
+        raise Refused("no configured clock_recipients are allowed by the installed policy")
+    console = cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, args.wait)
+
+    def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
+        return terminal.bound_sessions(store), processes()
+
+    paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        held = alerts_lock(paths.state_dir / cycle_record.LOCK)
+    except BlockingIOError:
+        raise Refused("another cycle command is running") from None
+    with held:
+        return cycle_shutdown.shut_down(
+            Services(paths.env, recipients), paths.state_dir, look, console, uuid4().hex
+        )
 
 
 def run_cycle(args: argparse.Namespace) -> int:
-    if args.cycle_command == "status":
-        return cycle.run_status(args)
+    commands = {"status": cycle.run_status, "shutdown": run_cycle_shutdown}
+    name = f"slimemold cycle {args.cycle_command}"
     try:
-        agent: str | None = calling_agent()
-    except ValueError:
-        agent = None
-    try:
-        policy = service_policy.installed_policy()
-        decision = service_policy.pause_decision(policy.pause_marker).decision
-        if reason := cycle_shutdown.refusal(at_terminal(), agent, decision):
-            raise ValueError(reason)
-        service = argparse.Namespace(as_clock=True, config=None, schedule=None, state_dir=None)
-        paths = service_paths(clock_paths(service))
-        settings = load_settings(
-            paths.config_home / "slimemold/config.toml", account_home=paths.home
-        )
-        services = Services(paths.env, policy.recipients & settings.clock_recipients)
-        running = [
-            cycle_shutdown.running(row)
-            for row in inventory(services.call("bellhop", "sessions"), "sessions")
-        ]
-        console = cycle_shutdown.Console(print, time.time, time.sleep, args.wait)
-        return cycle_shutdown.shut_down(
-            services, paths.state_dir / cycle_shutdown.STATE, running, console, uuid4().hex[:12]
-        )
-    except (*service_policy.POLICY_ERRORS, ServiceError) as exc:
-        print(f"slimemold cycle shutdown: {exc}", file=sys.stderr)
+        return commands[args.cycle_command](args)
+    except Refused as exc:
+        print(f"{name}: refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except KeyboardInterrupt:
+        print(f"{name}: interrupted. Nothing is lost: run it again to continue.", file=sys.stderr)
+        return INTERRUPTED
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"{name}: {cycle_record.plain(exc)}", file=sys.stderr)
         return 1
 
 

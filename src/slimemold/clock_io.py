@@ -269,7 +269,7 @@ class Services:
     def participants(self, agent: str, old: str) -> str:
         who = self.board("who")
         if not who.get("you"):
-            raise ServiceError("no joined Callboard sender for the restart notice")
+            raise ServiceError("no joined Callboard sender for the notice")
         sender = identifier(who["you"])
         people = rows(who, "participants")
         if self.clock_recipients is not None and (
@@ -302,27 +302,32 @@ class Services:
         return None
 
     def post(self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]) -> str:
-        self.check_recipient(slot.job.agent)
-        body = notice(slot, old)
-        sender = self.participants(slot.job.agent, old)
-        if recovering and (previous := self.previous(slot.job.agent, sender, body)):
+        return self.store_notice(slot.job.agent, old, notice(slot, old), recovering, before_write)
+
+    def store_notice(
+        self, agent: str, old: str, body: str, recovering: bool, before_write: Callable[[], None]
+    ) -> str:
+        self.check_recipient(agent)
+        sender = self.participants(agent, old)
+        if recovering and (previous := self.previous(agent, sender, body)):
             return previous
         before_write()
-        return message_id(
-            message_object(self.board("dm", slot.job.agent, body, "--no-ping")).get("id")
-        )
+        return message_id(message_object(self.board("dm", agent, body, "--no-ping")).get("id"))
 
     @property
     def sender(self) -> tuple[str, ...]:
         return ("--from", CLOCK) if self.clock_recipients is not None else ()
 
     def notify(self, old: str, key: str, message: str) -> None:
+        self.ring(old, key, f"Scheduled restart notice; read: callboard read {message_id(message)}")
+
+    def ring(self, old: str, key: str, text: str) -> None:
         try:
             response = self.call(
                 "bellhop",
                 "send",
                 identifier(old),
-                f"Scheduled restart notice; read: callboard read {message_id(message)}",
+                text,
                 "--key",
                 key,
                 *self.sender,
@@ -334,13 +339,13 @@ class Services:
                 and error.get("code") == "push_rejected"
                 and failed_notice(exc.payload.get("message"), old, key)
             ):
-                raise DeliveryFailed("restart notice delivery failed") from exc
+                raise DeliveryFailed("notice delivery failed") from exc
             raise
         stored = message_object(response)
         if failed_notice(stored, old, key):
-            raise DeliveryFailed("restart notice delivery failed")
+            raise DeliveryFailed("notice delivery failed")
         if stored.get("state") not in ("pending", "sent", "confirmed", "sending"):
-            raise ServiceError("unrecognized restart notice state")
+            raise ServiceError("unrecognized notice state")
 
     def launch(self, slot: Slot, intent: Intent) -> None:
         self.check_recipient(slot.job.agent)

@@ -468,17 +468,31 @@ With `--json` the same is one document with `schema_version` 1 and the keys `pau
 ### Bringing the fleet down
 
 ```sh
-slimemold cycle shutdown            # ask every bound session to save and exit, wait up to 10 minutes
-slimemold cycle shutdown --wait 120
+slimemold cycle shutdown                # ask every bound session to save and exit, wait up to 10 minutes
+slimemold cycle shutdown --wait 120     # wait 120 seconds
 ```
 
-`cycle shutdown` is for the person at the terminal. It refuses to run without a terminal, inside an agent's session, and unless starts are [paused](#service-pause): with the pause set, nothing restarts or wakes a session while the others leave.
+`cycle shutdown` is for the person who looks after the fleet. It asks each session Bellhop has bound to an agent to save its work and exit, and waits for their processes to end. It ends no session itself.
 
-It sends as the clock, to the agents both the administrator's policy and the sync config's `clock_recipients` allow. Each session Bellhop has bound to an agent gets one stored Callboard message and one keyed Bellhop ring for exactly that session, as a scheduled restart does, with no replacement to follow. The message names the shutdown's ID and the session, and asks it to push its branches, save its memory and state, mark itself away and run its exit command. A session can check the request against `cycle.json` in the clock's state directory, which is written before anything is sent and lists the ID and every session asked.
+**What stops an agent from running it.** One thing: the [pause](#service-pause). The command refuses unless the pause marker is set, and only the administrator can set it. It also refuses when standard input is not a terminal, when any bound session's process is among its parent processes (through any wrapper), and when it cannot establish who is calling. Those catch mistakes; they are not a barrier, since a process on the same account can give itself a terminal or detach from its parents. So a machine with no `pause_marker` in the clock policy cannot run the command at all. With the pause set, nothing restarts or wakes a session while the others leave.
 
-Then it waits, and prints a line each time a session has left Bellhop's list. It ends with `every asked session is gone` and exit status 0, or names the sessions still running and exits 3. It ends no session itself. Run again, it continues the same shutdown: sessions that have gone are marked, a session that appeared meanwhile is asked, one already rung is not rung twice, and a ring that failed is tried again under the same key. A session it may not message, or one without its Callboard participant, is listed as not asked with the reason. Sessions with no named binding are listed and left alone.
+**What it sends.** It sends as the clock, to the agents that both the administrator's policy and the sync config's `clock_recipients` name; if they name none in common it refuses. Each session gets one stored Callboard message and one keyed Bellhop ring for exactly that session, through the same code a scheduled restart uses, with no replacement to follow. The message names the shutdown's ID and the session, says until when it is valid (12 hours from the shutdown's start), and asks the session to push its branches, save its memory and state, mark itself away and run its exit command.
 
-`cycle.json` stays until the fleet is started again; it is what tells the start which sessions were running. A record that cannot be read stops the command before it sends anything, and is left as it is.
+**The record.** `cycle.json` in the clock's state directory is written before anything is sent. It holds the shutdown's ID and, for each bound session, its agent, harness, bound process and how far asking it got. A session can check a request against it, though any process on the account can write that file, so it shows a request is consistent, not who made it. The record is what a later start reads to know what was running. Only one `cycle` command runs at a time.
+
+**What "ended" means.** A session has ended when the process Bellhop bound it to, identified by process ID and start time, is no longer running. The sessions and their processes are read from Bellhop's store, as [`cycle status`](#before-the-machine-goes-down) reads them; Bellhop itself is not asked, because its listing can start a delivery. A session whose binding records no process is asked like the others, but its end cannot be confirmed and the command says so. Other processes a session started are not looked at here: run `cycle status` afterwards.
+
+**The output.** One line per session, named by agent and the first eight characters of its session ID, each printed as soon as it is known: `asked, still running`, `ended`, or why it was not asked or its ring is not confirmed. Then the wait, with a line as each asked session ends. Sessions that were not asked are not waited for. The last line says that all sessions have ended, or names those that have not and what to do next.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every recorded session has ended, or no bound session was found |
+| 1 | something failed: the installation, the policy or the record could not be read |
+| 2 | refused; nothing was read into the record and nothing was sent |
+| 3 | not finished: at least one session has not ended, was not asked, or cannot be confirmed |
+| 130 | interrupted with Ctrl-C; the record is saved at every step, so running it again continues |
+
+**Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended, one that appeared meanwhile is asked, one already rung is not rung twice. A ring Bellhop accepted and then failed is tried again under a new key, because Bellhop never pushes twice for one key. A notice whose reply was lost is looked up in the conversation before it is posted again. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
 
 ## Development
 

@@ -1,0 +1,28 @@
+from collections.abc import Mapping
+from pathlib import Path
+
+from slimemold.self_exit import Process, ancestors
+from slimemold.service_policy import StartDecision
+from slimemold.terminal import bound_sessions
+
+
+def calling_agent(store: Path, pid: int, table: Mapping[int, Process]) -> str | None:
+    chain = ancestors(pid, table)
+    bound = bound_sessions(store)
+    if any(binding.owner is None for binding in bound.values()):
+        raise ValueError("a live binding has no recorded process")
+    return next((agent for agent, binding in sorted(bound.items()) if binding.owner in chain), None)
+
+
+def refusal(typed: bool, agent: str | None, pause: StartDecision, *, paused: bool) -> str | None:
+    if not typed:
+        return "standard input is not a terminal; run it yourself from one"
+    if agent is not None:
+        return f"it was started from inside an agent's session ({agent}); run it yourself"
+    if pause.decision == "unavailable":
+        return f"the pause could not be checked ({pause.reason}); repair that first"
+    if paused and pause.decision != "paused":
+        return f"starts are not paused ({pause.reason}); set the pause first"
+    if not paused and pause.decision != "allowed":
+        return f"starts are still paused ({pause.reason}); lift the pause first"
+    return None

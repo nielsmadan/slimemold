@@ -1,440 +1,306 @@
-import json
-import time
+import os
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from slimemold import cli, cycle_shutdown, service_policy
-from slimemold.cli import main
-from slimemold.clock_io import EXIT_STEP, ServiceError
-from slimemold.cycle_shutdown import (
-    Asked,
-    Console,
-    Cycle,
-    Running,
-    load,
-    notice,
-    refusal,
-    running,
-    save,
-    shut_down,
-)
+from cycle_wire import CLOCK, ID, STARTED, A, B, C, Fleet
+from slimemold.clock_io import EXIT_STEP
+from slimemold.cycle_record import NAME, PREVIOUS, Asked, Cycle, load, save
+from slimemold.cycle_shutdown import CONTINUES_FOR, notice, ring_key, shut_down, step
 
-A, B, C, G = "0a0a0a0a", "0b0b0b0b", "0c0c0c0c", "0d0d0d0d"
-ALDER = Running(A, "alder", "A task")
-BIRCH = Running(B, "birch")
-CEDAR = Running(C, "cedar")
-GUEST = Running(G, None, "liaison")
-ID = "abcdef012345"
-CLOCK = ("--from", "slimemold-clock")
-
-
-class Fleet:
-    def __init__(self, *live: str, recipients: tuple[str, ...] = ("alder", "birch", "cedar")):
-        self.live = set(live)
-        self.recipients = recipients
-        self.sent: list[tuple[str, ...]] = []
-        self.rings_fail = False
-        self.lists_fail = 0
-        self.sender = CLOCK
-
-    def check_recipient(self, agent: str) -> None:
-        if agent not in self.recipients:
-            raise ValueError(f"{agent} is not in clock_recipients")
-
-    def participants(self, agent: str, old: str) -> str:
-        return "slimemold-clock"
-
-    def board(self, *args: str) -> dict[str, object]:
-        self.sent.append(("callboard", *args))
-        return {"message": {"id": f"cb_{len(self.sent):012x}"}}
-
-    def call(self, *args: str, timeout: float = 12) -> dict[str, object]:
-        self.sent.append(args)
-        if self.rings_fail:
-            raise ServiceError("bellhop send: no route")
-        return {"message": {"state": "sent"}}
-
-    def listed(self, timeout: float) -> frozenset[str]:
-        if self.lists_fail:
-            self.lists_fail -= 1
-            raise ServiceError("bellhop sessions timed out; outcome unknown")
-        return frozenset(self.live)
-
-
-class Clock:
-    def __init__(self, fleet: Fleet, leaving: dict[int, str] | None = None, wait: float = 300):
-        self.at = 1000.0
-        self.said: list[str] = []
-        self.fleet = fleet
-        self.leaving = leaving or {}
-        self.console = Console(self.said.append, lambda: self.at, self.sleep, wait)
-
-    def sleep(self, seconds: float) -> None:
-        self.at += seconds
-        for when, session_id in self.leaving.items():
-            if self.at >= when:
-                self.fleet.live.discard(session_id)
-
-
-def stored(path: Path) -> dict[str, tuple[object, ...]]:
-    cycle = load(path)
-    assert cycle is not None
-    return {s.agent: (s.message, s.rung, s.gone_at, s.problem) for s in cycle.sessions}
-
-
-def test_every_agent_session_is_asked_once_and_the_command_waits_for_each(tmp_path: Path) -> None:
-    fleet = Fleet(A, B, G)
-    clock = Clock(fleet, {1005: A, 1015: B})
-    state = tmp_path / "cycle.json"
-    assert shut_down(fleet, state, [BIRCH, GUEST, ALDER], clock.console, ID) == 0
-    assert fleet.sent == [
-        ("callboard", "dm", "alder", notice(ID, A), "--no-ping"),
-        (
-            "bellhop",
-            "send",
-            A,
-            "Fleet shutdown notice; read: callboard read cb_000000000001",
-            "--key",
-            f"cycle-{ID}-{A}",
-            *CLOCK,
-        ),
-        ("callboard", "dm", "birch", notice(ID, B), "--no-ping"),
-        (
-            "bellhop",
-            "send",
-            B,
-            "Fleet shutdown notice; read: callboard read cb_000000000003",
-            "--key",
-            f"cycle-{ID}-{B}",
-            *CLOCK,
-        ),
-    ]
-    assert clock.said == [
-        "no named binding, not asked: liaison",
-        "alder: asked, still running",
-        "birch: asked, still running",
-        "Waiting up to 300 seconds for these sessions to go.",
-        "alder: gone",
-        "birch: gone",
-        f"Fleet shutdown {ID}: every asked session is gone (last at Unix time 1015).",
-    ]
-    assert stored(state) == {
-        "alder": ("cb_000000000001", True, 1005, None),
-        "birch": ("cb_000000000003", True, 1015, None),
-    }
-    assert load(state) == Cycle(
-        ID,
-        1000,
-        (
-            Asked("alder", A, "cb_000000000001", True, 1005),
-            Asked("birch", B, "cb_000000000003", True, 1015),
-        ),
-    )
-
-
-def test_a_listed_session_is_read_and_an_agent_name_must_be_a_name() -> None:
-    row = {"session_id": A, "agent": "alder", "harness": "claude", "title": "A task"}
-    assert running(row) == ALDER
-    assert running({"session_id": G, "title": "a\x1bb"}) == Running(G, None)
-    with pytest.raises(ValueError, match="invalid agent name"):
-        running({**row, "agent": "Not A Name"})
-    with pytest.raises(ValueError, match="invalid agent name"):
-        running({**row, "agent": 7})
-    with pytest.raises(ValueError, match="invalid service identifier"):
-        running({**row, "session_id": "two words"})
-
-
-def test_the_notice_names_the_cycle_the_session_and_the_way_out() -> None:
-    body = notice(ID, A)
-    assert body.startswith(f"Fleet shutdown {ID} for session {A}. ")
-    assert "cycle.json" in body and EXIT_STEP in body and "Do not launch a replacement" in body
-    with pytest.raises(ValueError, match="invalid service identifier"):
-        notice(ID, "two words")
-
-
-def test_a_session_that_stays_ends_the_wait_and_is_named(tmp_path: Path) -> None:
-    fleet = Fleet(A, B)
-    clock = Clock(fleet, {1005: A}, wait=20)
-    assert shut_down(fleet, tmp_path / "cycle.json", [ALDER, BIRCH], clock.console, ID) == 3
-    assert clock.at == 1020
-    assert clock.said[-2:] == ["alder: gone", f"Fleet shutdown {ID}: still running: birch."]
-
-
-def test_an_agent_the_clock_may_not_message_is_not_asked_and_the_rest_are(tmp_path: Path) -> None:
-    fleet = Fleet(A, B, recipients=("birch",))
-    clock = Clock(fleet, {1005: B}, wait=10)
-    state = tmp_path / "cycle.json"
-    assert shut_down(fleet, state, [ALDER, BIRCH], clock.console, ID) == 3
-    assert [call[:3] for call in fleet.sent] == [
-        ("callboard", "dm", "birch"),
-        ("bellhop", "send", B),
-    ]
-    assert clock.said[:2] == [
-        "alder: not asked (alder is not in clock_recipients)",
-        "birch: asked, still running",
-    ]
-    assert stored(state)["alder"] == (None, False, None, "alder is not in clock_recipients")
-
-
-def test_a_ring_that_fails_keeps_the_stored_notice_and_a_rerun_rings_again(tmp_path: Path) -> None:
-    fleet = Fleet(A)
-    fleet.rings_fail = True
-    state = tmp_path / "cycle.json"
-    assert shut_down(fleet, state, [ALDER], Clock(fleet, wait=5).console, ID) == 3
-    assert stored(state) == {"alder": ("cb_000000000001", False, None, "bellhop send: no route")}
-    fleet.rings_fail = False
-    again = Clock(fleet, {1005: A})
-    assert shut_down(fleet, state, [ALDER], again.console, "ffffffffffff") == 0
-    assert [call[:2] for call in fleet.sent] == [
-        ("callboard", "dm"),
-        ("bellhop", "send"),
-        ("bellhop", "send"),
-    ]
-    assert fleet.sent[1] == fleet.sent[2]
-    assert stored(state) == {"alder": ("cb_000000000001", True, 1005, None)}
-
-
-def test_a_session_already_rung_is_not_asked_again(tmp_path: Path) -> None:
-    state = tmp_path / "cycle.json"
-    save(state, Cycle(ID, 900, (Asked("alder", A, "cb_00000000000a", True),)))
-    fleet = Fleet(A)
-    clock = Clock(fleet, {1005: A})
-    assert shut_down(fleet, state, [ALDER], clock.console, "ffffffffffff") == 0
-    assert fleet.sent == []
-    assert clock.said[:3] == [
-        "alder: asked, still running",
-        "Waiting up to 300 seconds for these sessions to go.",
-        "alder: gone",
-    ]
-
-
-def test_a_session_without_its_callboard_participant_is_not_asked(tmp_path: Path) -> None:
-    fleet = Fleet(A)
-
-    def absent(agent: str, old: str) -> str:
-        raise ValueError("no matching Callboard participant for the bound agent")
-
-    fleet.participants = absent  # type: ignore[method-assign]
-    state = tmp_path / "cycle.json"
-    assert shut_down(fleet, state, [ALDER], Clock(fleet, wait=5).console, ID) == 3
-    assert fleet.sent == []
-    assert stored(state)["alder"][3] == "no matching Callboard participant for the bound agent"
-
-
-def test_a_ring_bellhop_reports_as_failed_is_not_counted_as_rung(tmp_path: Path) -> None:
-    fleet = Fleet(A)
-    fleet.call = lambda *args, timeout=12: {"message": {"state": "failed"}}  # type: ignore[method-assign]
-    state = tmp_path / "cycle.json"
-    assert shut_down(fleet, state, [ALDER], Clock(fleet, wait=5).console, ID) == 3
-    assert stored(state) == {
-        "alder": (
-            "cb_000000000001",
-            False,
-            None,
-            "the notice was stored but its ring was not accepted",
-        )
-    }
-
-
-def test_the_stored_notice_is_on_record_before_the_ring_is_tried(tmp_path: Path) -> None:
-    fleet = Fleet(A)
-
-    def interrupted(*args: str, timeout: float = 12) -> dict[str, object]:
-        raise KeyboardInterrupt
-
-    fleet.call = interrupted  # type: ignore[method-assign]
-    state = tmp_path / "cycle.json"
-    with pytest.raises(KeyboardInterrupt):
-        shut_down(fleet, state, [ALDER], Clock(fleet).console, ID)
-    assert stored(state) == {"alder": ("cb_000000000001", False, None, None)}
-
-
-def test_a_rerun_keeps_the_cycle_marks_who_left_and_asks_only_new_sessions(tmp_path: Path) -> None:
-    state = tmp_path / "cycle.json"
-    save(state, Cycle(ID, 900, (Asked("alder", A, "cb_00000000000a", True), Asked("birch", B))))
-    fleet = Fleet(B, C)
-    clock = Clock(fleet, {1005: B, 1010: C})
-    assert shut_down(fleet, state, [BIRCH, CEDAR], clock.console, "ffffffffffff") == 0
-    assert [call[:3] for call in fleet.sent] == [
-        ("callboard", "dm", "birch"),
-        ("bellhop", "send", B),
-        ("callboard", "dm", "cedar"),
-        ("bellhop", "send", C),
-    ]
-    assert clock.said[:3] == [
-        "alder: gone",
-        "birch: asked, still running",
-        "cedar: asked, still running",
-    ]
-    cycle = load(state)
-    assert cycle is not None and (cycle.id, cycle.began) == (ID, 900)
-    assert stored(state)["alder"] == ("cb_00000000000a", True, 1000, None)
-
-
-def test_a_session_list_that_fails_is_said_and_asked_for_again(tmp_path: Path) -> None:
-    fleet = Fleet(A)
-    fleet.lists_fail = 1
-    clock = Clock(fleet, {1005: A})
-    assert shut_down(fleet, tmp_path / "cycle.json", [ALDER], clock.console, ID) == 0
-    assert clock.said[2:4] == [
-        "sessions could not be listed: bellhop sessions timed out; outcome unknown",
-        "alder: gone",
-    ]
-    assert clock.at == 1010
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "{",
-        "[]",
-        '{"version": 2, "id": "abcdef012345", "began": 1, "sessions": []}',
-        '{"version": 1, "id": "short", "began": 1, "sessions": []}',
-        '{"version": 1, "id": "abcdef012345", "began": -1, "sessions": []}',
-        '{"version": 1, "id": "abcdef012345", "began": 1, "sessions": [{"agent": "alder"}]}',
-    ],
-)
-def test_a_record_that_cannot_be_read_stops_the_command_and_is_left_alone(
-    tmp_path: Path, text: str
-) -> None:
-    state = tmp_path / "cycle.json"
-    state.write_text(text)
-    fleet = Fleet(A)
-    with pytest.raises(ValueError, match="unreadable cycle record"):
-        shut_down(fleet, state, [ALDER], Clock(fleet).console, ID)
-    assert state.read_text() == text and fleet.sent == []
-
-
-def test_a_record_must_name_each_session_once_with_usable_values(tmp_path: Path) -> None:
-    state = tmp_path / "cycle.json"
-    good: dict[str, object] = {"agent": "alder", "session_id": A, "message": None, "rung": False}
-    whole: dict[str, object] = {**good, "gone_at": None, "problem": None}
-
-    def written(*sessions: dict[str, object]) -> Path:
-        document = {"version": 1, "id": ID, "began": 1, "sessions": list(sessions)}
-        state.write_text(json.dumps(document))
-        return state
-
-    assert load(written(whole)) == Cycle(ID, 1, (Asked("alder", A),))
-    for odd in (
-        {**whole, "agent": "Not A Name"},
-        {**whole, "session_id": "two words"},
-        {**whole, "message": "not-an-id"},
-        {**whole, "rung": 1},
-        {**whole, "gone_at": -5},
-        {**whole, "gone_at": True},
-        {**whole, "problem": 7},
-        good,
-    ):
-        with pytest.raises(ValueError, match="unreadable cycle record"):
-            load(written(odd))
-    with pytest.raises(ValueError, match="recorded twice"):
-        load(written(whole, whole))
-    assert load(tmp_path / "missing.json") is None
-
-
-def test_it_runs_only_from_a_terminal_outside_any_agent_and_under_the_pause() -> None:
-    assert refusal(True, None, "paused") is None
-    assert refusal(False, None, "paused") == "run it yourself from a terminal"
-    inside = refusal(True, "alder", "paused")
-    assert inside is not None and inside.startswith("refusing inside an agent's session (alder)")
-    for decision in ("allowed", "unavailable"):
-        held = refusal(True, None, decision)
-        assert held is not None and held.startswith("starts are not paused")
+NEW = "f" * 32
+NEXT = "Run it again to continue; `slimemold attach NAME` shows a session."
 
 
 @pytest.fixture
-def installed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
-    config = tmp_path / "config/slimemold"
-    config.mkdir(parents=True)
-    (config / "config.toml").write_text(
-        'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
-        'bellhop_config = "bellhop.toml"\ndefault_cwd = "."\n'
-        'clock_recipients = ["alder", "birch"]\n[homes]\n'
-    )
-    fleet = Fleet(A, B)
-    rows = [
-        {"session_id": A, "agent": "alder", "harness": "claude"},
-        {"session_id": B, "agent": "birch", "harness": "pi"},
-    ]
-    seen: dict[str, object] = {}
-
-    def services(env: object, recipients: frozenset[str]) -> Fleet:
-        seen["recipients"] = recipients
-        fleet.recipients = tuple(recipients)
-        return fleet
-
-    def call(*args: str, timeout: float = 12) -> dict[str, object]:
-        if args == ("bellhop", "sessions"):
-            fleet.live.discard(A)
-            return {"status": "ok", "sessions": rows, "warnings": []}
-        fleet.sent.append(args)
-        return {"message": {"state": "sent"}}
-
-    fleet.call = call  # type: ignore[method-assign]
-    fleet.seen = seen  # type: ignore[attr-defined]
-    paths = SimpleNamespace(
-        home=tmp_path, config_home=tmp_path / "config", state_dir=tmp_path / "clock", env={}
-    )
-    policy = service_policy.ClockPolicy(frozenset({"alder", "cedar"}), tmp_path / "paused")
-    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
-    monkeypatch.setattr(
-        service_policy,
-        "pause_decision",
-        lambda marker: service_policy.StartDecision("paused", "pause marker present"),
-    )
-    monkeypatch.setattr(cli, "calling_agent", lambda: (_ for _ in ()).throw(ValueError("none")))
-    monkeypatch.setattr(cli, "at_terminal", lambda: True)
-    monkeypatch.setattr(cli, "clock_paths", lambda args: paths)
-    monkeypatch.setattr(cli, "service_paths", lambda found: found)
-    monkeypatch.setattr(cli, "Services", services)
-    monkeypatch.setattr(time, "sleep", lambda seconds: None)
-    return fleet
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
+    found = Fleet(tmp_path, "alder", "birch", "cedar")
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", found.wire)
+    return found
 
 
-def test_the_command_asks_only_whom_the_policy_and_the_config_both_allow(
-    installed: Fleet, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+def run(fleet: Fleet, new_id: str = ID) -> int:
+    return shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, new_id)
+
+
+def record(fleet: Fleet) -> dict[str, tuple[object, ...]]:
+    cycle = load(fleet.directory / NAME)
+    assert cycle is not None
+    return {s.session_id: (s.agent, s.state, s.message, s.attempt) for s in cycle.sessions}
+
+
+def test_each_bound_session_is_asked_once_and_the_command_waits_for_its_process(
+    fleet: Fleet,
 ) -> None:
-    assert main(["cycle", "shutdown", "--wait", "0"]) == 3
-    assert installed.seen["recipients"] == frozenset({"alder"})  # type: ignore[attr-defined]
-    printed = capsys.readouterr().out.splitlines()
-    assert printed[:2] == [
-        "alder: asked, still running",
-        "birch: not asked (birch is not in clock_recipients)",
+    fleet.bind("birch", B, 20, "pi")
+    fleet.bind("alder", A, 10)
+    fleet.leaving = {1005: 10, 1012: 20}
+    on_record: list[list[str]] = []
+
+    def before(argv: list[str]) -> None:
+        cycle = load(fleet.directory / NAME)
+        on_record.append([] if cycle is None else [cycle.id, *(s.agent for s in cycle.sessions)])
+
+    fleet.wire.before = before
+    assert run(fleet) == 0
+    cycle = Cycle(ID, 1000)
+    assert fleet.wire.sent() == [
+        ("callboard", "dm", "alder"),
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
+        ("callboard", "dm", "birch"),
+        ("bellhop", B, f"cycle:{ID}:{B}:0"),
     ]
-    cycle = load(tmp_path / "clock" / cycle_shutdown.STATE)
-    assert cycle is not None and [s.agent for s in cycle.sessions] == ["alder", "birch"]
+    posts = [call for call in fleet.wire.calls if call[3] == "dm"]
+    assert [call[5] for call in posts] == [notice(cycle, A), notice(cycle, B)]
+    rings = [call for call in fleet.wire.calls if call[0] == "bellhop"]
+    assert rings[0][3] == f"Fleet shutdown notice; read: callboard read {record(fleet)[A][2]}"
+    assert on_record[0] == [ID, "alder", "birch"]
+    assert fleet.said == [
+        "alder (0a0a0a0a): asked, still running",
+        "birch (0b0b0b0b): asked, still running",
+        "Waiting up to 60 seconds for 2 sessions to end.",
+        "alder (0a0a0a0a): ended",
+        "birch (0b0b0b0b): ended",
+        "Shutdown abcdef01: all 2 sessions have ended.",
+    ]
+    assert fleet.at == 1015
+    assert {key: value[1] for key, value in record(fleet).items()} == {A: "rung", B: "rung"}
+    stored = load(fleet.directory / NAME)
+    assert stored is not None and stored.sessions[0] == Asked(
+        "alder", A, "claude", 10, STARTED, "rung", "cb_000000000002", 0, 1000
+    )
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        ("terminal", "run it yourself from a terminal"),
-        ("agent", "refusing inside an agent's session (alder)"),
-        ("pause", "starts are not paused"),
-    ],
-)
-def test_the_command_refuses_and_sends_nothing(
-    installed: Fleet,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-    case: tuple[str, str],
+def test_the_notice_says_what_to_check_what_to_do_and_until_when() -> None:
+    body = notice(Cycle(ID, 1000), A)
+    assert body == (
+        f"Fleet shutdown {ID} for session {A}. The person who looks after this fleet is "
+        "shutting all of it down in order and asks every session to save and exit. Verify that "
+        "cycle.json under your configured scheduler state directory carries this ID and names "
+        "this session. Do not act if it does not, or if Unix time has reached "
+        f"{1000 + CONTINUES_FOR}. At a safe stopping point: commit and push your branches, save "
+        f"memory.md and state/current.md, mark yourself away on Callboard, then {EXIT_STEP} "
+        "Start no new work. Do not launch a replacement: the fleet is started again afterwards."
+    )
+    with pytest.raises(ValueError, match="invalid service identifier"):
+        notice(Cycle(ID, 1000), "two words")
+
+
+def test_a_session_that_stays_ends_the_wait_on_time_and_is_named_with_a_next_step(
+    fleet: Fleet,
 ) -> None:
-    change, said = case
-    if change == "terminal":
-        monkeypatch.setattr(cli, "at_terminal", lambda: False)
-    if change == "agent":
-        monkeypatch.setattr(cli, "calling_agent", lambda: "alder")
-    if change == "pause":
-        monkeypatch.setattr(
-            service_policy,
-            "pause_decision",
-            lambda marker: service_policy.StartDecision("allowed", "pause marker absent"),
-        )
-    assert main(["cycle", "shutdown"]) == 1
-    printed = capsys.readouterr()
-    assert printed.out == "" and printed.err.startswith(f"slimemold cycle shutdown: {said}")
-    assert installed.sent == [] and not (tmp_path / "clock").exists()
+    fleet.bind("alder", A, 10)
+    fleet.bind("birch", B, 20)
+    fleet.leaving = {1005: 10}
+    fleet.console = fleet.console.__class__(
+        fleet.said.append, lambda: fleet.at, lambda: fleet.at, fleet.sleep, 12
+    )
+    assert run(fleet) == 3
+    assert fleet.at == 1012
+    assert fleet.said[-2:] == [
+        "alder (0a0a0a0a): ended",
+        f"Shutdown abcdef01: not ended: birch (0b0b0b0b). {NEXT}",
+    ]
+
+
+def test_an_agent_the_clock_may_not_message_is_not_asked_and_not_waited_for(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.recipients = frozenset({"birch"})
+    assert run(fleet) == 3
+    assert fleet.wire.sent() == [] and fleet.at == 1000
+    assert fleet.said == [
+        "alder (0a0a0a0a): not asked: alder is not in clock_recipients",
+        f"Shutdown abcdef01: not ended: alder (0a0a0a0a). {NEXT}",
+    ]
+    assert record(fleet)[A][1:] == ("refused", None, 0)
+
+
+def test_a_session_without_its_callboard_participant_is_not_asked(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    del fleet.wire.joined["alder"]
+    assert run(fleet) == 3
+    assert fleet.wire.sent() == []
+    assert fleet.said[0] == (
+        "alder (0a0a0a0a): not asked: no matching Callboard participant for the bound agent"
+    )
+
+
+def test_a_ring_bellhop_stored_as_failed_is_tried_again_under_a_new_key(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.wire.rejecting = {A}
+    assert run(fleet) == 3
+    assert fleet.said[0] == "alder (0a0a0a0a): notice stored, ring failed: notice delivery failed"
+    assert record(fleet)[A][1:] == ("ring-failed", "cb_000000000002", 1)
+    assert fleet.at == 1000
+    fleet.leaving = {1005: 10}
+    assert run(fleet, NEW) == 0
+    assert fleet.wire.sent() == [
+        ("callboard", "dm", "alder"),
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
+        ("bellhop", A, f"cycle:{ID}:{A}:1"),
+    ]
+    assert record(fleet)[A][1:] == ("rung", "cb_000000000002", 1)
+
+
+def test_a_notice_whose_reply_was_lost_is_found_again_and_not_posted_twice(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.wire.losing_ack = {"alder"}
+    assert run(fleet) == 3
+    assert record(fleet)[A][1:3] == ("posting", None)
+    assert fleet.said[0] == (
+        "alder (0a0a0a0a): the notice may not have been stored: "
+        "callboard --as timed out; outcome unknown"
+    )
+    fleet.leaving = {1005: 10}
+    assert run(fleet, NEW) == 0
+    assert [call[:3] for call in fleet.wire.sent()] == [
+        ("callboard", "dm", "alder"),
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
+    ]
+    assert record(fleet)[A][1:3] == ("rung", "cb_000000000002")
+
+
+def test_a_stored_notice_is_not_rung_for_an_agent_no_longer_allowed(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    posted = Asked("alder", A, "claude", 10, STARTED, "posted", "cb_00000000000a", 0, 990)
+    save(fleet.directory / NAME, Cycle(ID, 990, (posted,)))
+    fleet.recipients = frozenset({"birch"})
+    assert run(fleet, NEW) == 3
+    assert fleet.wire.sent() == []
+    assert fleet.said[1] == (
+        "alder (0a0a0a0a): notice stored, ring not confirmed: alder is not in clock_recipients"
+    )
+    assert record(fleet)[A][1] == "posted"
+
+
+def test_a_rerun_continues_the_shutdown_and_rings_nobody_twice(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.bind("cedar", C, 30)
+    rung = Asked("alder", A, "claude", 10, STARTED, "rung", "cb_00000000000a", 0, 990)
+    gone = Asked("birch", B, "pi", 20, STARTED, "rung", "cb_00000000000b", 0, 990)
+    save(fleet.directory / NAME, Cycle(ID, 990, (rung, gone)))
+    fleet.leaving = {1005: 10, 1005.5: 30}
+    assert run(fleet, NEW) == 0
+    assert fleet.wire.sent() == [("callboard", "dm", "cedar"), ("bellhop", C, f"cycle:{ID}:{C}:0")]
+    assert fleet.said == [
+        "Continuing shutdown abcdef01.",
+        "alder (0a0a0a0a): asked, still running",
+        "birch (0b0b0b0b): ended",
+        "cedar (0c0c0c0c): asked, still running",
+        "Waiting up to 60 seconds for 2 sessions to end.",
+        "alder (0a0a0a0a): ended",
+        "cedar (0c0c0c0c): ended",
+        "Shutdown abcdef01: all 3 sessions have ended.",
+    ]
+
+
+def test_a_recorded_process_is_replaced_by_the_one_bellhop_binds_now(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    planted = Asked("alder", A, "claude", 999, STARTED, "rung", "cb_00000000000a", 0, 990)
+    save(fleet.directory / NAME, Cycle(ID, 990, (planted,)))
+    fleet.console = fleet.console.__class__(
+        fleet.said.append, lambda: fleet.at, lambda: fleet.at, fleet.sleep, 5
+    )
+    assert run(fleet, NEW) == 3
+    assert fleet.said[1] == "alder (0a0a0a0a): asked, still running"
+    stored = load(fleet.directory / NAME)
+    assert stored is not None and stored.sessions[0].pid == 10
+
+
+def test_a_session_whose_process_is_not_on_record_is_asked_and_never_called_ended(
+    fleet: Fleet,
+) -> None:
+    fleet.bind("alder", A, None)
+    fleet.console = fleet.console.__class__(
+        fleet.said.append, lambda: fleet.at, lambda: fleet.at, fleet.sleep, 5
+    )
+    assert run(fleet) == 3
+    assert fleet.wire.sent()[-1] == ("bellhop", A, f"cycle:{ID}:{A}:0")
+    assert fleet.said[0] == (
+        "alder (0a0a0a0a): asked, still running; its process is not on record, "
+        "so its end cannot be confirmed"
+    )
+    assert fleet.at == 1005
+
+
+def test_with_nothing_bound_nothing_is_asked_and_the_command_says_so(fleet: Fleet) -> None:
+    assert run(fleet) == 0
+    assert fleet.wire.calls == []
+    assert fleet.said == ["Shutdown abcdef01: no bound session was found, so nothing was asked."]
+
+
+def test_a_binding_without_a_session_id_is_named_and_keeps_the_result_open(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.bindings["birch"] = fleet.bindings["alder"].__class__("pi", None, None, 20, STARTED)
+    fleet.leaving = {1005: 10}
+    assert run(fleet) == 3
+    assert fleet.said[0] == "birch: bound without a session ID, cannot be asked"
+    assert fleet.said[-1] == "Shutdown abcdef01: all 1 sessions have ended."
+
+
+def test_an_old_record_is_put_aside_and_a_new_shutdown_begins(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.at = 1000 + CONTINUES_FOR
+    old = Cycle("1" * 32, 1000, (Asked("birch", B, "pi", 20, STARTED, "rung"),))
+    save(fleet.directory / NAME, old)
+    fleet.leaving = {fleet.at + 5: 10}
+    assert run(fleet) == 0
+    assert fleet.said[0] == "The record of shutdown 11111111 is old; it is now cycle.previous.json."
+    assert load(fleet.directory / PREVIOUS) == old
+    current = load(fleet.directory / NAME)
+    assert current is not None and (current.id, [s.agent for s in current.sessions]) == (
+        ID,
+        ["alder"],
+    )
+
+
+def test_a_process_list_that_fails_is_said_and_the_wait_still_ends(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.table_fails = 99
+    fleet.console = fleet.console.__class__(
+        fleet.said.append, lambda: fleet.at, lambda: fleet.at, fleet.sleep, 10
+    )
+    assert run(fleet) == 3
+    assert fleet.at == 1010
+    assert fleet.said[2] == "processes could not be listed: ps did not answer"
+
+
+def test_a_record_that_cannot_be_read_stops_the_command_before_it_sends(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    (fleet.directory / NAME).write_text("{")
+    os.chmod(fleet.directory / NAME, 0o600)
+    with pytest.raises(ValueError, match="unreadable cycle record"):
+        run(fleet)
+    assert fleet.wire.calls == [] and (fleet.directory / NAME).read_text() == "{"
+
+
+def test_what_a_session_needs_next_follows_from_its_record() -> None:
+    base = Asked("alder", A, "claude", 10, STARTED)
+    assert step(base) == "post"
+    assert step(Asked("alder", A, "claude", 10, STARTED, "posting")) == "post"
+    assert step(Asked("alder", A, "claude", 10, STARTED, "posted", "cb_00000000000a")) == "ring"
+    failed = Asked("alder", A, "claude", 10, STARTED, "ring-failed", "cb_00000000000a", 2)
+    assert step(failed) == "ring" and ring_key(ID, failed) == f"cycle:{ID}:{A}:2"
+    assert step(Asked("alder", A, "claude", 10, STARTED, "rung", "cb_00000000000a")) == "none"
+    assert CLOCK == "slimemold-clock"
+
+
+def test_a_process_id_reused_by_another_process_counts_as_ended(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.table[10] = fleet.table[10].__class__(1, fleet.table[1].start.replace(year=2028), "sh")
+    assert run(fleet) == 0
+    assert fleet.wire.calls == []
+    assert fleet.said[0] == "alder (0a0a0a0a): ended"
+
+
+def test_that_a_notice_is_being_posted_is_on_record_before_it_is_sent(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+
+    def interrupted(argv: list[str]) -> None:
+        if argv[3] == "dm":
+            raise KeyboardInterrupt
+
+    fleet.wire.before = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        run(fleet)
+    assert record(fleet)[A][1:3] == ("posting", None)
