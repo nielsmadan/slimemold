@@ -5,6 +5,7 @@ import re
 import socket
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from slimemold.self_exit import peer_pid
@@ -52,24 +53,27 @@ def parent_pid(pid: int) -> int:
     return int(result.stdout.strip())
 
 
-def connected_terminal(pid: int, server: int) -> bool:
+def connected_terminal(
+    pid: int, server: int, *, remaining: Callable[[], float] | None = None
+) -> bool:
     peers = {
         r.get("n", "").removeprefix("->")
-        for r in files(pid, "ftn", "-U")
+        for r in files(pid, "ftn", "-U", timeout=remaining() if remaining else 2)
         if r.get("t") == "unix" and re.fullmatch(r"->0x[0-9a-fA-F]+", r.get("n", ""))
     }
-    return bool(
-        peers.intersection(r.get("d") for r in files(server, "ftd", "-U") if r.get("t") == "unix")
-    )
+    if not peers:
+        return False
+    ends = files(server, "ftd", "-U", timeout=remaining() if remaining else 2)
+    return bool(peers.intersection(r.get("d") for r in ends if r.get("t") == "unix"))
 
 
-def files(pid: int, fields: str, *selection: str) -> list[dict[str, str]]:
+def files(pid: int, fields: str, *selection: str, timeout: float = 2) -> list[dict[str, str]]:
     report = subprocess.run(
         ["/usr/sbin/lsof", "-nP", "-a", "-p", str(pid), *selection, "-F" + fields],
         env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
         capture_output=True,
         text=True,
-        timeout=2,
+        timeout=timeout,
         check=True,
     )
     rows: list[dict[str, str]] = []

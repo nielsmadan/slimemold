@@ -42,7 +42,7 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 ## Self-exit on macOS
 
-After saving, call the no-argument **`slimemold.exit` tool in Codex**. In Pi and Claude Code, run `slimemold exit` as a standalone Bash tool call. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
+In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi and Claude Code sessions, run `slimemold exit` as a standalone Bash tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
 
 The caller must descend directly from a single live Bellhop schema-3 binding, optionally through system shells. The process start time must match. Inherited session IDs are ignored; the adapter socket is a discovery hint, not proof of ownership. Slime Mold checks its kernel-reported peer PID and matches the current native session ID. Missing adapters, stale or ambiguous bindings, and unknown schemas are refusals.
 
@@ -52,7 +52,7 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 - **Claude Code:** in the Slime Mold environment use `python -I -m slimemold.claude_host` in place of `claude`, followed by the usual arguments. It starts `claude` from the launcher's PATH and supplies its own `--settings` overlay. The supervisor receives native HTTP hook events on loopback and checks that the connecting socket belongs to the owned Claude process. The Bash tool's Unix socket only supplies receipts. A matching Bash result followed by a top-level `Stop` permits one `SIGTERM` to the owned child; if native hooks cannot connect, the request fails closed. Set other hooks in normal Claude settings, not a second `--settings` argument.
 - **Codex:** use the Slime Mold environment's `python -I -m slimemold.codex_host` for **both** final Codex invocations: the app-server and its matching remote terminal. Preserve Bellhop's arguments. The server registers the native `slimemold.exit` tool for that launch. It drains its own server, then the paired terminal owner closes its own child. Other steward launches are untouched. See [setup, tool approval and verification](docs/codex-restart.md).
 
-When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata, and the records don't affect self-exit or scheduler decisions.
+When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
 ## Scheduler
 
@@ -401,6 +401,8 @@ The JSON reply gives the startup `state`, a reason in `detail`, and the native `
 
 The command uses the clock store under `XDG_STATE_HOME` (default `~/.local/state`). It calls `answer_startup(directory, attempt_id, challenge, call)`, which checks the caller’s process ancestry, native session and joined handle. Retries reuse the challenge and deadline. To establish current liveness after a completed check, observe the process generations again.
 
+### Ending a dispatched task
+
 From the original dispatching lead's bound session, record a decision to drop an existing attempt:
 
 ```sh
@@ -444,7 +446,11 @@ On the first matching report, the operation commits the report and returns its r
 
 The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, finish_receipt)` to check the processes pinned to that receipt’s attempt. Its `ExitCheck.remaining` lists each original PID and start time still present. A partial Codex pair stays pending. A reused PID with a different start time belongs to a different process. Once every pinned generation is gone, the check saves the result and returns `exited=True`. A fresh controller can recover it from the receipt, even if the process table is then unavailable. To ask a fixture launcher to close its worker, call `slimemold.attempt_shutdown.request_shutdown(directory, finish_receipt)`. It returns `requested` once the request is stored, `accepted` once the launcher has queued a graceful close, and `exited` once exit verification confirms that every pinned generation is gone. Retrying with the receipt recovers the current state.
 
-The disposable Pi owner, Claude host or Codex server host calls `accept_shutdown(directory, current_session, request_close)` in its own process. Supply a function that reads the launcher's current native session ID and a short callback bound to that Pi session, Claude child or Codex pair’s original handles. Keep these handles fixed while queuing the close. The callback receives the finish receipt as its idempotency key and must coalesce a repeat if it queued the close before raising or losing the acknowledgment. It runs under the dispatch transaction and must return before waiting for exit or calling back into the store. Only an intact launch can accept a new request. If one Codex member has already exited, `verify_exit` reports the surviving processes.
+A fixture launcher can call `accept_shutdown(directory, current_session, request_close)` in its owner process. Supply a function that reads the current native session ID and a short callback bound to the launch's original handles. The callback receives the finish receipt as its idempotency key. Coalesce repeats if it queued the close before losing the acknowledgment. The callback runs under the dispatch transaction and must return before waiting for exit or calling back into the store.
+
+The Codex host uses the launcher roots in the dispatch store to pair the terminal with its own server. Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs. To accept a stored finish receipt, the host checks the native transport and all four pinned process generations, then asks HooklineSinker to match the receipt's native session to the pinned server. At the close boundary it checks the paired host connection and process exit watches again. These are separate observations. If observation times out or the store is busy, the next poll checks again. The host drains its own server, then lets the paired terminal host close its own terminal after a clean server exit. A partial pair cannot start a drain; `verify_exit` reports any survivors. If writing the acknowledgment fails after the drain was queued, the host retries the write without sending another signal. The controller may see `requested` followed by `exited` if the processes end before it sees a saved `accepted`.
+
+### Claiming pull requests
 
 From the ready worker session, say which pull requests belong to the task as you open them:
 
