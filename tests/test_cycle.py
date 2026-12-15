@@ -7,21 +7,17 @@ import pytest
 
 from slimemold import cycle, service_policy
 from slimemold.cli import main
-from slimemold.clock_io import ServiceError
-from slimemold.cycle import Session, Tree, lines, picture, repositories, session, split_tree, trees
+from slimemold.cycle import Session, Tree, lines, picture, repositories, split_tree, trees
 from slimemold.terminal import Binding
 
 CLEAR = {"status": "ok", "issues": [], "findings": []}
-ROW = {
-    "session_id": "5ebaba65-7677-47bd-b87e-b3c959cf800d",
-    "agent": "alder",
-    "harness": "claude",
-    "phase": "idle",
-    "reachable": True,
-    "title": "A task",
+SID = "5ebaba65-7677-47bd-b87e-b3c959cf800d"
+ALDER = Session("alder", "claude", SID)
+BIRCH = Session("birch", "codex", None)
+BOUND = {
+    "birch": Binding("codex", None, None, None, None),
+    "alder": Binding("claude", SID, None, None, None),
 }
-ALDER = Session(ROW["session_id"], "alder", "claude", "idle", True, "A task")  # type: ignore[arg-type]
-GUEST = Session("0a0a0a0a", None, "pi", None, None, None)
 
 
 def git(*argv: str, cwd: Path) -> str:
@@ -52,16 +48,6 @@ def project(tmp_path: Path) -> Path:
 
 def by_name(found: list[Tree]) -> dict[str, tuple[str | None, int, int]]:
     return {Path(item.path).name: (item.branch, item.changed, item.unpushed) for item in found}
-
-
-def test_a_session_row_is_read_and_an_agent_name_must_be_a_name() -> None:
-    assert session(ROW) == ALDER
-    odd = {"session_id": "0a0a0a0a", "harness": "pi", "reachable": "yes", "title": "a\x1bb"}
-    assert session(odd) == Session("0a0a0a0a", None, "pi", None, None, None)
-    with pytest.raises(ValueError, match="invalid agent name"):
-        session({**ROW, "agent": "Not A Name"})
-    with pytest.raises(ValueError, match="invalid service identifier"):
-        session({**ROW, "session_id": "two words"})
 
 
 def test_each_worktree_says_what_is_changed_and_what_is_on_no_remote(project: Path) -> None:
@@ -99,6 +85,9 @@ def test_repositories_are_the_given_places_and_the_checkouts_directly_inside_the
     (work / "file.txt").write_text("not a directory\n")
     assert repositories([work, work]) == ([project.resolve()], [])
     assert repositories([project]) == ([project.resolve()], [])
+    inner = project / "inner"
+    git("init", "-q", "-b", "main", str(inner), cwd=project)
+    assert repositories([project, work]) == ([project.resolve(), inner.resolve()], [])
     found, problems = repositories([work / "missing", work / "file.txt", work])
     assert found == [project.resolve()]
     assert problems == [
@@ -146,7 +135,7 @@ def test_nothing_is_open_only_when_paused_down_saved_and_fully_read() -> None:
     quiet = picture([], True, CLEAR, [Tree("/w/clean", "main", 0, 0)], [])
     assert quiet["open"] == [] and quiet["worktrees"] == []
     assert quiet["unchecked"] == list(cycle.UNCHECKED)
-    assert lines(quiet)[-5:] == [
+    assert lines(quiet)[3:] == [
         "Nothing is open among what was checked.",
         "Not checked, look yourself:",
         *(f"  {point}" for point in cycle.UNCHECKED),
@@ -154,22 +143,21 @@ def test_nothing_is_open_only_when_paused_down_saved_and_fully_read() -> None:
     assert picture([], False, CLEAR, [], [])["open"] == ["starts are not paused"]
     assert picture([], None, CLEAR, [], [])["open"] == ["starts are not paused"]
     busy = picture(
-        [GUEST, ALDER, Session("b", "birch", "codex", "working", True, None)],
+        [BIRCH, ALDER],
         True,
         {"status": "partial", "issues": ["launch_settling"], "findings": [{}, {}]},
         [Tree("/w/a", "a", 1, 0), Tree("/w/b", None, 0, 3)],
         ["/w/c: git could not read it"],
     )
     assert busy["open"] == [
-        "sessions still running: alder, birch",
-        "sessions with no named binding: 1",
+        "sessions still bound: alder, birch",
         "leftover observation is partial",
         "leftover sessions reported: 2",
         "worktrees holding work that is on no remote: 2",
         "could not be read: 1",
     ]
     running: list[dict[str, object]] = busy["sessions"]  # type: ignore[assignment]
-    assert [item["agent"] for item in running] == ["alder", "birch", None]
+    assert [item["agent"] for item in running] == ["alder", "birch"]
     assert busy["leftovers"] == {"status": "partial", "issues": ["launch_settling"], "findings": 2}
     unavailable = {"status": "unavailable", "issues": ["observation_failed"], "findings": []}
     assert picture([], True, unavailable, [], [])["open"] == ["leftover observation is unavailable"]
@@ -181,19 +169,17 @@ def test_nothing_is_open_only_when_paused_down_saved_and_fully_read() -> None:
 
 def test_the_text_keeps_one_line_per_session_and_whole_paths() -> None:
     long = "/w/" + "x" * 80
-    loud = Session("c", "cedar", "pi", "idle", True, "t" * 70)
-    printed = lines(picture([loud, GUEST], False, CLEAR, [Tree(long, None, 2, 1)], []))
+    printed = lines(picture([BIRCH, ALDER], False, CLEAR, [Tree(long, None, 2, 1)], []))
     assert printed == [
         "Starts: not paused",
-        "Sessions running: 2",
-        f"  cedar  pi  idle  c  {'t' * 59}…",
-        "  no named binding  pi  ?  0a0a0a0a",
+        "Sessions bound: 2",
+        f"  alder  claude  {SID}",
+        "  birch  codex  ?",
         "Worktrees with unsaved work: 1",
         f"  {long}  detached  2 changed, 1 commits on no remote",
         "Open:",
         "  starts are not paused",
-        "  sessions still running: cedar",
-        "  sessions with no named binding: 1",
+        "  sessions still bound: alder, birch",
         "  worktrees holding work that is on no remote: 1",
         "Not checked, look yourself:",
         *(f"  {point}" for point in cycle.UNCHECKED),
@@ -212,11 +198,7 @@ def fleet(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
         'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n[homes]\n'
     )
 
-    def listing(asked: tuple[str, ...], env: object, timeout: float) -> dict[str, object]:
-        assert asked == ("bellhop", "sessions", "--read-only")
-        return {"status": "ok", "sessions": [ROW], "warnings": []}
-
-    monkeypatch.setattr(cycle, "request", listing)
+    monkeypatch.setattr(cycle, "bound_sessions", lambda store: BOUND)
     monkeypatch.setattr(cycle, "leftover_sessions", lambda *_: CLEAR)
     monkeypatch.setattr(
         service_policy,
@@ -241,7 +223,10 @@ def test_status_prints_one_document_for_the_fleet(
     assert json.loads(printed.out) == {
         "schema_version": 1,
         "paused": True,
-        "sessions": [ROW],
+        "sessions": [
+            {"agent": "alder", "harness": "claude", "session_id": SID},
+            {"agent": "birch", "harness": "codex", "session_id": None},
+        ],
         "leftovers": {"status": "ok", "issues": [], "findings": 0},
         "worktrees": [
             {"path": str(project.resolve()), "branch": "main", "changed": 1, "unpushed": 0}
@@ -249,7 +234,7 @@ def test_status_prints_one_document_for_the_fleet(
         "problems": [f"{files.resolve()}: git could not read it"],
         "unchecked": list(cycle.UNCHECKED),
         "open": [
-            "sessions still running: alder",
+            "sessions still bound: alder, birch",
             "worktrees holding work that is on no remote: 1",
             "could not be read: 1",
         ],
@@ -260,12 +245,12 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
     fleet: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def down(*_: object) -> object:
-        raise ServiceError("bellhop sessions: no route")
+        raise ValueError("unsupported Bellhop binding schema")
 
     def broken(*_: object) -> object:
         raise RuntimeError("no store")
 
-    monkeypatch.setattr(cycle, "request", down)
+    monkeypatch.setattr(cycle, "bound_sessions", down)
     monkeypatch.setattr(cycle, "leftover_sessions", broken)
     monkeypatch.setattr(
         service_policy,
@@ -279,7 +264,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
     printed = capsys.readouterr()
     assert printed.out.splitlines() == [
         "Starts: unknown",
-        "Sessions running: 0",
+        "Sessions bound: 0",
         "Worktrees with unsaved work: 0",
         "Open:",
         "  starts are not paused",
@@ -289,7 +274,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
         *(f"  {point}" for point in cycle.UNCHECKED),
     ]
     assert printed.err.splitlines() == [
-        "problem: sessions unavailable: bellhop sessions: no route",
+        "problem: sessions unavailable: unsupported Bellhop binding schema",
         f"problem: {tmp_path / 'gone'}: No such file or directory",
         f"problem: {plain.resolve()}: git could not list its worktrees",
     ]
@@ -301,35 +286,3 @@ def test_status_fails_plainly_without_a_config(
     assert main(["cycle", "status", "--config", str(tmp_path / "none.toml")]) == 1
     printed = capsys.readouterr()
     assert printed.out == "" and printed.err.startswith("slimemold cycle status: ")
-
-
-def test_a_bellhop_without_a_read_only_listing_is_read_from_its_bindings_and_said(
-    fleet: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def refused(*_: object) -> object:
-        usage = {"code": "usage", "message": "unrecognized arguments: --read-only"}
-        raise ServiceError("bellhop sessions: unrecognized arguments", {"error": usage})
-
-    bindings = {
-        "birch": Binding("pi", None, None, None, None),
-        "alder": Binding("claude", str(ROW["session_id"]), None, None, None),
-    }
-    monkeypatch.setattr(cycle, "request", refused)
-    monkeypatch.setattr(cycle, "bound_sessions", lambda store: bindings)
-    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
-    document = json.loads(capsys.readouterr().out)
-    assert [(s["agent"], s["harness"], s["session_id"]) for s in document["sessions"]] == [
-        ("alder", "claude", ROW["session_id"]),
-        ("birch", "pi", "unknown"),
-    ]
-    assert document["problems"] == [cycle.BINDINGS_ONLY]
-    assert document["open"] == ["sessions still running: alder, birch", "could not be read: 1"]
-
-    def unreadable(store: object) -> object:
-        raise ValueError("unsupported Bellhop binding schema")
-
-    monkeypatch.setattr(cycle, "bound_sessions", unreadable)
-    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
-    assert json.loads(capsys.readouterr().out)["problems"] == [
-        "sessions unavailable: unsupported Bellhop binding schema"
-    ]

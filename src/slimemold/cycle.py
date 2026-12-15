@@ -11,24 +11,19 @@ from pathlib import Path
 
 from slimemold import service_policy
 from slimemold.bindings import BINDINGS_FILE, binding_store
-from slimemold.clock_io import ServiceError, child_environment, identifier, inventory, request
-from slimemold.layout import load_agents, valid_name
+from slimemold.layout import load_agents
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.sync import load_settings
 from slimemold.terminal import bound_sessions
 
 SCHEMA = 1
 GIT_TIMEOUT = 10
-SERVICE_TIMEOUT = 12
 TEXT_LIMIT = 60
 UNCHECKED = (
+    "sessions Bellhop has bound to no agent name: only its live bindings are read",
     "whether the remotes still hold the branches: commits are compared with what was last fetched",
     "tmux servers and other processes the sessions left running",
     "repositories outside the configured working directories unless --repo or --split-repo names them",
-)
-BINDINGS_ONLY = (
-    "this Bellhop cannot list sessions without side effects; its live bindings were read "
-    "instead, which leaves out sessions that have none"
 )
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Document = dict[str, object]
@@ -36,12 +31,9 @@ Document = dict[str, object]
 
 @dataclass(frozen=True)
 class Session:
-    session_id: str
-    agent: str | None
-    harness: str | None
-    phase: str | None
-    reachable: bool | None
-    title: str | None
+    agent: str
+    harness: str
+    session_id: str | None
 
 
 @dataclass(frozen=True)
@@ -52,30 +44,9 @@ class Tree:
     unpushed: int
 
 
-def text(row: Mapping[str, object], key: str) -> str | None:
-    value = row.get(key)
-    return value if isinstance(value, str) and value.isprintable() else None
-
-
-def session(row: Mapping[str, object]) -> Session:
-    agent = text(row, "agent")
-    if agent is not None and not valid_name(agent):
-        raise ValueError("invalid agent name in the session inventory")
-    reachable = row.get("reachable")
-    return Session(
-        identifier(row.get("session_id")),
-        agent,
-        text(row, "harness"),
-        text(row, "phase"),
-        reachable if isinstance(reachable, bool) else None,
-        text(row, "title"),
-    )
-
-
 def checkouts(place: Path) -> list[Path]:
-    if (place / ".git").exists():
-        return [place.resolve()]
-    return sorted(child.resolve() for child in place.iterdir() if (child / ".git").exists())
+    inside = sorted(child.resolve() for child in place.iterdir() if (child / ".git").exists())
+    return [*([place.resolve()] if (place / ".git").exists() else []), *inside]
 
 
 def repositories(places: Sequence[Path]) -> tuple[list[Path], list[str]]:
@@ -147,11 +118,9 @@ def open_points(document: Mapping[str, object]) -> list[str]:
     leftovers: Mapping[str, object] = document["leftovers"]  # type: ignore[assignment]
     work: list[Mapping[str, object]] = document["worktrees"]  # type: ignore[assignment]
     problems: list[str] = document["problems"]  # type: ignore[assignment]
-    fleet = [str(item["agent"]) for item in sessions if item["agent"]]
-    others = sum(1 for item in sessions if not item["agent"])
+    bound = [str(item["agent"]) for item in sessions]
     points = [
-        *([f"sessions still running: {', '.join(sorted(fleet))}"] if fleet else []),
-        *([f"sessions with no named binding: {others}"] if others else []),
+        *([f"sessions still bound: {', '.join(bound)}"] if bound else []),
         *(
             [f"leftover observation is {leftovers['status']}"]
             if leftovers["status"] != "ok" or leftovers["issues"]
@@ -179,9 +148,7 @@ def picture(
     document: Document = {
         "schema_version": SCHEMA,
         "paused": paused,
-        "sessions": [
-            asdict(item) for item in sorted(listed, key=lambda s: (s.agent or "~", s.session_id))
-        ],
+        "sessions": [asdict(item) for item in sorted(listed, key=lambda s: s.agent)],
         "leftovers": {
             "status": leftovers.get("status"),
             "issues": leftovers.get("issues"),
@@ -209,8 +176,7 @@ def lines(document: Mapping[str, object]) -> list[str]:
     points: list[str] = document["open"]  # type: ignore[assignment]
     paused = {True: "paused", False: "not paused", None: "unknown"}[document["paused"]]  # type: ignore[index]
     running = [
-        f"  {shown(item['agent'] or 'no named binding')}  {shown(item['harness'] or '?')}  "
-        f"{shown(item['phase'] or '?')}  {shown(item['session_id'])}  {shown(item['title'] or '')}".rstrip()
+        f"  {shown(item['agent'])}  {shown(item['harness'])}  {shown(item['session_id'] or '?')}"
         for item in sessions
     ]
     holding = [
@@ -230,7 +196,7 @@ def lines(document: Mapping[str, object]) -> list[str]:
     ]
     return [
         f"Starts: {paused}",
-        f"Sessions running: {len(sessions)}",
+        f"Sessions bound: {len(sessions)}",
         *running,
         f"Worktrees with unsaved work: {len(work)}",
         *holding,
@@ -269,32 +235,12 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
 
 
-def lacks_read_only(error: ServiceError) -> bool:
-    detail = error.payload.get("error")
-    return isinstance(detail, dict) and detail.get("code") == "usage"
-
-
-def bound(env: Mapping[str, str]) -> list[Session]:
-    return [
-        Session(found.session_id or "unknown", agent, found.harness, None, None, None)
-        for agent, found in sorted(bound_sessions(binding_store(env)).items())
-    ]
-
-
 def observed_sessions(env: Mapping[str, str]) -> tuple[list[Session], list[str]]:
     try:
-        asked = ("bellhop", "sessions", "--read-only")
-        reply = request(asked, child_environment(env), SERVICE_TIMEOUT)
-        return [session(row) for row in inventory(reply, "sessions")], []
-    except ServiceError as exc:
-        if not lacks_read_only(exc):
-            return [], [f"sessions unavailable: {exc}"]
-    except (OSError, ValueError) as exc:
-        return [], [f"sessions unavailable: {exc}"]
-    try:
-        return bound(env), [BINDINGS_ONLY]
+        found = bound_sessions(binding_store(env))
     except (OSError, ValueError, sqlite3.Error) as exc:
         return [], [f"sessions unavailable: {exc}"]
+    return [Session(agent, item.harness, item.session_id) for agent, item in found.items()], []
 
 
 def observed_leftovers(env: Mapping[str, str], now: int) -> dict[str, object]:
