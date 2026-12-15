@@ -50,6 +50,7 @@ class LaunchPlan:
     server: tuple[str, ...]
     terminal: tuple[str, ...]
     socket: Path | None
+    terminal_role: Kind
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class FleetLauncher:
     role: Path
     runtime: Path
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
+    claude_mcp_config: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -66,8 +68,14 @@ class StartResult:
     launch: PinnedLaunch | None
 
 
-def plan(
-    request: Request, attempt_id: str, profile: Profile, role: Path, runtime: Path
+def plan(  # noqa: PLR0913
+    request: Request,
+    attempt_id: str,
+    profile: Profile,
+    role: Path,
+    runtime: Path,
+    *,
+    claude_mcp_config: Path | None = None,
 ) -> LaunchPlan:
     if (
         not role.is_absolute()
@@ -76,18 +84,38 @@ def plan(
         or role.is_symlink()
     ):
         raise ValueError("expected an absolute task role file named for the worker")
-    if profile.harness not in ("codex", "pi") or not all(
+    if profile.harness not in ("codex", "pi", "claude") or not all(
         value.strip() and value.isprintable() and not value.startswith("-")
         for value in (profile.model, profile.effort)
     ):
         raise ValueError("invalid dispatch launcher profile")
     args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
     message = f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
+    if profile.harness == "claude":
+        if (
+            claude_mcp_config is None
+            or not claude_mcp_config.is_absolute()
+            or not claude_mcp_config.is_file()
+            or claude_mcp_config.is_symlink()
+        ):
+            raise ValueError("expected an absolute Bellhop Claude MCP config file")
+        terminal = (
+            *args,
+            "--session-id",
+            str(UUID(attempt_id)),
+            "--mcp-config",
+            str(claude_mcp_config),
+            "--",
+            message,
+        )
+        return LaunchPlan((), terminal, None, Kind.CLAUDE)
     if profile.harness == "pi":
         provider, _, model = profile.model.partition("/")
         if not provider.strip() or not model.strip():
             raise ValueError("expected a Pi provider/model")
-        return LaunchPlan((), (*args, "--session-id", str(UUID(attempt_id)), message), None)
+        return LaunchPlan(
+            (), (*args, "--session-id", str(UUID(attempt_id)), message), None, Kind.PI
+        )
     if (
         not runtime.is_absolute()
         or not runtime.is_dir()
@@ -106,6 +134,7 @@ def plan(
         # The fleet launcher scans every argument for a socket-name suffix.
         (*args, "--remote", uri, message + "\n\n"),
         socket,
+        Kind.CODEX_TERMINAL,
     )
 
 
@@ -133,7 +162,7 @@ def launch_roots(launcher: FleetLauncher, launch: LaunchPlan) -> dict[Kind, Gene
             return roots
     terminal = generation(launcher.spawn(launch.terminal))
     if terminal is not None:
-        roots[Kind.CODEX_TERMINAL if launch.socket is not None else Kind.PI] = terminal
+        roots[launch.terminal_role] = terminal
     return roots
 
 
@@ -228,9 +257,16 @@ def _start_waiting(
             if request.profile not in launcher.profiles:
                 raise ValueError("unknown dispatch launcher profile")
             profile = launcher.profiles[request.profile]
-            launch_plan = plan(request, attempt_id, profile, launcher.role, launcher.runtime)
+            launch_plan = plan(
+                request,
+                attempt_id,
+                profile,
+                launcher.role,
+                launcher.runtime,
+                claude_mcp_config=launcher.claude_mcp_config,
+            )
             agent, harness = launcher.role.stem, profile.harness
-            token = attempt_id if harness == "pi" else attempt_id[:8]
+            token = attempt_id[:8] if harness == "codex" else attempt_id
             db.execute(
                 "INSERT INTO attempt_starts VALUES (?,?,?,?)",
                 (attempt_id, agent, harness, token),
