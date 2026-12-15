@@ -3,16 +3,20 @@ import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
 from types import FrameType
 
 
-def readable(child: subprocess.Popen[bytes], *streams: socket.socket) -> list[socket.socket]:
+def readable(
+    child: subprocess.Popen[bytes], *streams: socket.socket, timeout: float | None = None
+) -> list[socket.socket]:
     if child.poll() is not None:
         return []
     if sys.platform != "darwin":
-        return select.select(list(streams), [], [], 0.25)[0]
+        return select.select(
+            list(streams), [], [], 0.25 if timeout is None else min(0.25, timeout)
+        )[0]
     with closing(select.kqueue()) as queue:
         watches = [
             select.kevent(s.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)
@@ -27,11 +31,35 @@ def readable(child: subprocess.Popen[bytes], *streams: socket.socket) -> list[so
             )
         )
         try:
-            events = queue.control(watches, len(watches), None)
+            events = queue.control(watches, len(watches), timeout)
         except ProcessLookupError:
             return []
         ready = {event.ident for event in events if event.filter == select.KQ_FILTER_READ}
         return [s for s in streams if s.fileno() in ready]
+
+
+@contextmanager
+def watch_exits(pids: Sequence[int]) -> Iterator[Callable[[], bool]]:
+    if sys.platform != "darwin":
+        raise ValueError("unsupported platform for process exit watch")
+    with closing(select.kqueue()) as queue:
+        watches = [
+            select.kevent(
+                pid,
+                filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )
+            for pid in pids
+        ]
+        ended = bool(queue.control(watches, len(watches), 0))
+
+        def any_exited() -> bool:
+            nonlocal ended
+            ended = ended or bool(queue.control([], len(watches), 0))
+            return ended
+
+        yield any_exited
 
 
 @contextmanager

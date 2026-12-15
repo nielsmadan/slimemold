@@ -10,16 +10,19 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from slimemold import codex_host as host
 from slimemold import codex_tool
+from slimemold.codex_dispatch import DispatchHost
 from slimemold.codex_exit import CodexGeneration, capture, teardown_complete
 from slimemold.codex_pane import pane_root
 from slimemold.codex_tool import respond
 from slimemold.codex_transport import control_path, native_tool, paired_pipes
+from slimemold.dispatch import Request, record_request
 from slimemold.self_exit import Process
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
@@ -59,7 +62,8 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> host.Launch:
     monkeypatch.setattr("slimemold.codex_exit.processes", lambda: table)
     monkeypatch.setattr(host, "pane_root", lambda *_: 10)
     monkeypatch.setattr(host, "connected_terminal", lambda p, s: p == 21 and s == 42)
-    monkeypatch.setattr(host, "readable", lambda child, *streams: list(streams))
+    monkeypatch.setattr(host, "readable", lambda child, *streams, **_: list(streams))
+    monkeypatch.setattr(host, "accept_pinned_shutdown", pytest.fail)
     monkeypatch.setattr("slimemold.codex_exit.paired_terminal", lambda *_: 21)
     monkeypatch.setattr(host, "native_tool", lambda p, s: p == 50 and s == 42)
     return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)})
@@ -77,7 +81,14 @@ def registered(launch: host.Launch, patch: pytest.MonkeyPatch) -> Iterator[socke
         yield ui
 
 
-def test_owned_root_can_drain_once(launch: host.Launch, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("store_exists", [False, True])
+def test_owned_root_can_drain_once(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, store_exists: bool
+) -> None:
+    directory = tmp_path / "slimemold/clock"
+    launch.dispatch = DispatchHost(directory, ("a", "codex", "00000042"))
+    if store_exists:
+        record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
     tool, peer = socket.socketpair()
     with tool, peer, registered(launch, monkeypatch):
         tool.settimeout(2)
@@ -154,8 +165,13 @@ def test_owner_protocol_acks_only_the_bound_native_request(
     monkeypatch.chdir(tmp_path)
     channel = Path("control")
     assert isinstance(launch.child, Mock)
-    launch.child.poll.side_effect = [None, None, 0] if thread == "root" else [None, 0]
-    launch.child.returncode = 0
+    results = iter([None, None, 0] if thread == "root" else [None, 0])
+
+    def poll() -> int | None:
+        launch.child.returncode = next(results)
+        return launch.child.returncode
+
+    launch.child.poll.side_effect = poll
     with (
         host.control_listener(channel) as listener,
         registered(launch, monkeypatch) as ui,
@@ -173,6 +189,22 @@ def test_owner_protocol_acks_only_the_bound_native_request(
             assert json.loads(client.recv(128)) == {"status": "refused"}
             assert ui.recv(128) == b""
     assert not channel.exists()
+
+
+def test_control_frame_has_one_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 0.0
+
+    def trickle(_size: int) -> bytes:
+        nonlocal now
+        now += 1.1
+        return b"{"
+
+    conn = Mock(spec=socket.socket)
+    conn.recv.side_effect = trickle
+    monkeypatch.setattr(host, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(TimeoutError):
+        host.control_message(conn)
+    assert conn.recv.call_count == 2
 
 
 def test_channel_cleanup_preserves_replacement(

@@ -5,6 +5,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 from slimemold import codex_tool, self_exit
-from slimemold.child_io import forward_stop, readable
+from slimemold.child_io import forward_stop, readable, watch_exits
 from slimemold.codex_exit import CodexGeneration
 from slimemold.journal import Intent, Journal
 
@@ -150,4 +151,27 @@ def test_idle_owner_wakes_on_child_exit_without_socket_traffic() -> None:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
         assert readable(child, sock) == []
+        assert child.wait(timeout=2) == 0
+
+
+def test_exit_watch_refuses_without_darwin_process_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with (
+        pytest.raises(ValueError, match="unsupported platform for process exit watch"),
+        watch_exits((os.getpid(),)),
+    ):
+        pass
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process event queue")
+def test_exit_watch_notices_a_fixture_child_before_it_is_reaped() -> None:
+    with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+        assert child.stdin is not None
+        with watch_exits((child.pid,)) as exited:
+            assert not exited()
+            child.stdin.close()
+            deadline = time.monotonic() + 2
+            while not exited() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert exited()
         assert child.wait(timeout=2) == 0

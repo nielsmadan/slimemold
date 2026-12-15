@@ -31,14 +31,14 @@ class Owner:
 SHELLS = {"/bin/bash", "/bin/zsh", "/bin/sh"}
 
 
-def processes() -> dict[int, Process]:
+def processes(*, timeout: float = 3) -> dict[int, Process]:
     report = subprocess.run(
         ["/bin/ps", "-axo", "pid=,ppid=,lstart=,comm="],
         env={"LC_ALL": "C", "TZ": "UTC0"},
         capture_output=True,
         check=True,
         text=True,
-        timeout=3,
+        timeout=timeout,
     )
     table = {}
     for line in report.stdout.splitlines():
