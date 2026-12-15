@@ -164,14 +164,14 @@ def checkpoint_copy(db: sqlite3.Connection, wal_size: int) -> None:
         raise ValueError("dispatch WAL could not be fully recovered")
 
 
-def read_snapshot(directory: Path) -> Snapshot | None:
+def read_snapshot(directory: Path, *, scratch_dir: Path | None = None) -> Snapshot | None:
     path = directory / NAME
     try:
         source = source_version(path)
         attempts: list[JSON] = []
         if source is not None:
             database, wal, _ = source
-            with TemporaryDirectory(prefix="slimemold-dispatch-") as scratch:
+            with TemporaryDirectory(prefix="slimemold-dispatch-", dir=scratch_dir) as scratch:
                 copy = Path(scratch) / NAME
                 copy_snapshot_file(path, copy, database)
                 query = "?mode=ro&immutable=1"

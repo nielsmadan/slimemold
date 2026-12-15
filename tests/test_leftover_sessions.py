@@ -4,13 +4,26 @@ import sqlite3
 import subprocess
 import time
 from contextlib import closing
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
-from slimemold import cli, launch_records, leftover_alerts, leftover_sessions, store
+from dispatch_fixture import Worker, finish_worker
+from slimemold import (
+    attempt_exit,
+    cli,
+    dispatch,
+    launch_records,
+    leftover_alerts,
+    leftover_inventory,
+    leftover_sessions,
+    store,
+)
+from slimemold.attempt_snapshot import Version, read_snapshot, read_version
+from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.health import JOBS
 from slimemold.launch_records import Kind
 from slimemold.self_exit import Process
@@ -123,7 +136,7 @@ class Fleet:
         return server
 
     def inspect(self) -> dict[str, object]:
-        return leftover_sessions.inspect(self.directory, self.database, NOW)
+        return leftover_inventory.inspect(self.directory, self.database, NOW)
 
 
 @pytest.fixture
@@ -133,7 +146,7 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
     with closing(sqlite3.connect(result.database)) as db:
         db.executescript(SCHEMA)
     result.database.chmod(0o600)
-    monkeypatch.setattr(leftover_sessions, "processes", lambda: result.table)
+    monkeypatch.setattr(leftover_inventory, "processes", lambda: result.table)
     return result
 
 
@@ -489,7 +502,7 @@ def test_changes_during_sampling_withhold_the_report(
             launch_records.ended(launch, member, NOW)
         return fleet.table
 
-    monkeypatch.setattr(leftover_sessions, "processes", sample)
+    monkeypatch.setattr(leftover_inventory, "processes", sample)
     assert fleet.inspect() == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
 
 
@@ -703,7 +716,7 @@ def test_timed_out_process_sample_is_unavailable(
     def timed_out() -> dict[int, Process]:
         raise subprocess.TimeoutExpired("ps", 3)
 
-    monkeypatch.setattr(leftover_sessions, "processes", timed_out)
+    monkeypatch.setattr(leftover_inventory, "processes", timed_out)
     assert fleet.inspect() == {
         "status": "unavailable",
         "issues": ["process_snapshot_unavailable"],
@@ -927,3 +940,344 @@ def test_health_cli_does_not_join_different_state_roots(
     args = ["health", "--json", "--state-dir", str(isolated), "--launchd-label", "no.such.label"]
     assert cli.main(args) == 0
     assert "leftover_sessions" not in json.loads(capsys.readouterr().out)
+
+
+def dispatch_worker(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, harness: str, *, owner: int = 100
+) -> Worker:
+    worker = Worker(
+        fleet.clock,
+        harness,
+        monkeypatch,
+        task=harness,
+        first_process=(owner, datetime.fromtimestamp(START, UTC)),
+    )
+    fleet.table.update(worker.table)
+    return worker
+
+
+def ready(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+
+
+def test_verified_dispatch_accounts_for_both_harnesses_and_only_their_launches(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    baseline = fleet.inspect()
+    alerts = leftover_alerts.candidates(baseline, set())
+    assert len(alerts) == 1
+    assert baseline["findings"] == [
+        {
+            "id": finding_id("pi", 20),
+            "agent": AGENT,
+            "harness": "pi",
+            "launch_id": PI,
+            "session_id": None,
+            "reason": "unbound",
+            "processes": identities(20),
+        }
+    ]
+    ready(dispatch_worker(fleet, monkeypatch, "pi", owner=100))
+    ready(dispatch_worker(fleet, monkeypatch, "codex", owner=200))
+    before = (
+        (fleet.clock / dispatch.NAME).read_bytes(),
+        files(fleet.database.parent),
+        files(fleet.directory),
+    )
+    report = fleet.inspect()
+    assert report == baseline
+    assert leftover_alerts.candidates(report, set()) == alerts
+    assert (
+        (fleet.clock / dispatch.NAME).read_bytes(),
+        files(fleet.database.parent),
+        files(fleet.directory),
+    ) == before
+    assert {path.name for path in fleet.clock.iterdir()} == {dispatch.NAME, "launches"}
+
+
+def test_a_shared_handle_does_not_make_another_launch_part_of_dispatch(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = launch_records.Launch("worker", PI, fleet.directory)
+    fleet.table[20] = process(20, START)
+    launch_records.started(launch, launch_records.Member(Kind.PI, PI, 20, 20), fleet.table)
+    baseline = fleet.inspect()
+    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    ready(dispatch_worker(fleet, monkeypatch, "pi"))
+    assert fleet.inspect() == baseline
+
+
+@pytest.mark.parametrize(
+    ("role", "conflict"),
+    [
+        ("pi", "record-session"),
+        ("pi", "binding-session"),
+        ("pi", "launch-key"),
+        ("pi", "generation"),
+        ("codex-terminal", "nonce"),
+    ],
+)
+def test_dispatch_does_not_cover_conflicting_launch_evidence(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, role: str, conflict: str
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, Kind(role).harness)
+    ready(worker)
+    (path,) = fleet.directory.glob(f"worker.*.{role}.*.json")
+    row = json.loads(path.read_bytes())
+    if conflict == "record-session":
+        row["session_id"] = str(uuid4())
+    elif conflict == "binding-session":
+        fleet.bind("pi", "live", worker.native, "another-session", agent="worker")
+    elif conflict == "nonce":
+        row["member_id"] = uuid4().hex
+    elif conflict == "launch-key":
+        row["launch_id"] = uuid4().hex
+    else:
+        row["owner"]["started_at"] = START + 1
+        fleet.table[worker.native] = replace(
+            fleet.table[worker.native], start=datetime.fromtimestamp(START + 1, UTC)
+        )
+    name = "{agent}.{launch_id}.{member}.{member_id}.json".format(**row)
+    path.rename(path.with_name(name)).write_text(json.dumps(row))
+    report = fleet.inspect()
+    assert (report["status"], report["issues"]) == ("partial", ["dispatch_identity_conflict"])
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+@pytest.mark.parametrize("problem", ["state", "pi-child", "extra-role", "shared-key", "shared-pin"])
+def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    ready(worker)
+    snapshot = read_snapshot(fleet.clock)
+    assert snapshot is not None
+    (attempt,) = snapshot["attempts"]
+    members = attempt["members"]
+    pi = members["pi"]
+    if problem == "state":
+        rows = [attempt | {"state": "unknown-state"}]
+    elif problem == "pi-child":
+        rows = [attempt | {"members": {"pi": pi | {"child": pi["owner"]}}}]
+    elif problem == "extra-role":
+        rows = [attempt | {"members": members | {"codex-server": pi}}]
+    else:
+        other = attempt | {"attempt": uuid4().hex, "task": "project/other"}
+        if problem == "shared-key":
+            owner = pi["owner"] | {"pid": worker.native + 1}
+            other = other | {"members": {"pi": pi | {"owner": owner}}}
+        else:
+            other = other | {"launch_key": ["another-worker", "pi", uuid4().hex]}
+        rows = [attempt, other]
+    broken = snapshot | {"attempts": rows}
+    monkeypatch.setattr(leftover_inventory, "read_snapshot", lambda *_args, **_kwargs: broken)
+    result = fleet.inspect()
+    assert result == {"status": "partial", "issues": ["dispatch_snapshot_invalid"], "findings": []}
+    assert leftover_alerts.candidates(result, set()) == []
+
+
+def test_a_pinned_worker_is_unresolved_until_readiness_is_answered(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    assert worker.check().state == "waiting"
+    report = fleet.inspect()
+    assert (report["status"], report["issues"]) == ("partial", ["dispatch_start_unverified"])
+    assert leftover_alerts.candidates(report, set()) == []
+    assert worker.answer().state == "ready"
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_begin_only_is_not_a_lost_start(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    baseline = fleet.inspect()
+    receipt = dispatch.record_request(
+        fleet.clock, dispatch.Request("project", "task", "lead", "profile", "Fixture")
+    )
+    assert fleet.inspect() == baseline
+    attempt = dispatch.begin_attempt(fleet.clock, receipt).id
+    assert fleet.inspect() == baseline
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?, ?, ?, ?)", (attempt, "worker", "pi", attempt)
+        )
+    report = fleet.inspect()
+    assert report == {**baseline, "status": "partial", "issues": ["dispatch_start_unverified"]}
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+def test_a_ready_codex_attempt_with_a_missing_terminal_child_is_partial(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    original = fleet.inspect()
+    ready(dispatch_worker(fleet, monkeypatch, "codex"))
+    fleet.table.pop(111)
+    report = fleet.inspect()
+    assert report == {**original, "status": "partial", "issues": ["dispatch_exit_unverified"]}
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+def test_cleared_codex_server_leaves_exact_terminal_pins_reportable_after_recorded_end(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "codex")
+    finish_worker(worker, monkeypatch)
+    draining = {"status": "partial", "issues": ["dispatch_exit_unverified"], "findings": []}
+    assert fleet.inspect() == draining
+    for pid in (100, 101):
+        fleet.table.pop(pid)
+    assert fleet.inspect() == draining
+    (path,) = fleet.directory.glob("worker.*.codex-server.*.json")
+    server = leftover_sessions.member(path)
+    launch = launch_records.Launch(server.key[0], server.key[2], fleet.directory)
+    record = launch_records.Member(Kind.CODEX_SERVER, server.nonce, 100, 101, None)
+    launch_records.ended(launch, record, NOW - 1)
+    assert fleet.inspect() == {
+        "status": "partial",
+        "issues": ["launch_settling"],
+        "findings": [],
+    }
+    row = launch_records.read_member(path)
+    path.write_text(json.dumps({**row, "ended_at": NOW - 10}))
+    fleet.table.pop(110)
+    expected = server.key[0]
+    result = fleet.inspect()
+    assert result == {
+        "status": "ok",
+        "issues": [],
+        "findings": [
+            {
+                "id": f"{expected}.codex.{server.nonce}",
+                "agent": expected,
+                "harness": "codex",
+                "launch_id": server.key[2],
+                "session_id": None,
+                "reason": "ended",
+                "processes": identities(111),
+            }
+        ],
+    }
+    assert len(leftover_alerts.candidates(result, set())) == 1
+
+
+def test_finished_attempt_with_no_live_pins_leaves_an_unrelated_alert_eligible(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    baseline = fleet.inspect()
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    finish_worker(worker, monkeypatch)
+    fleet.table.pop(worker.native)
+    assert fleet.inspect() == baseline
+    assert len(leftover_alerts.candidates(baseline, set())) == 1
+
+
+def test_an_end_record_and_a_still_live_ready_attempt_disagree(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    ready(worker)
+    (path,) = fleet.directory.glob("worker.*.pi.*.json")
+    row = leftover_sessions.member(path)
+    launch = launch_records.Launch("worker", row.key[2], fleet.directory)
+    record = launch_records.Member(Kind.PI, row.nonce, worker.native, worker.native, worker.sid)
+    launch_records.ended(launch, record, NOW - 10)
+    result = fleet.inspect()
+    assert result == {"status": "partial", "issues": ["dispatch_exit_unverified"], "findings": []}
+    assert leftover_alerts.candidates(result, set()) == []
+
+
+def test_verified_exit_requires_no_matching_live_pin(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "codex")
+    receipt = finish_worker(worker, monkeypatch)
+    survivor = fleet.table[111]
+    for pid in (100, 101, 110, 111):
+        worker.table.pop(pid)
+        fleet.table.pop(pid)
+    assert attempt_exit.verify_exit(fleet.clock, receipt).exited
+    fleet.table[111] = replace(survivor, start=survivor.start + timedelta(seconds=1))
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+    fleet.table[111] = survivor
+    result = fleet.inspect()
+    assert (result["status"], result["issues"]) == ("partial", ["dispatch_exit_conflict"])
+    assert leftover_alerts.candidates(result, set()) == []
+
+
+def test_dispatch_appearing_mid_scan_withholds_alerts(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+
+    def start_store() -> dict[int, Process]:
+        dispatch.record_request(
+            fleet.clock, dispatch.Request("project", "task", "lead", "profile", "Fixture")
+        )
+        return fleet.table
+
+    monkeypatch.setattr(leftover_inventory, "processes", start_store)
+    result = fleet.inspect()
+    assert result == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
+    assert leftover_alerts.candidates(result, set()) == []
+
+
+@pytest.mark.parametrize("change", ["revision", "incarnation", "unavailable"])
+def test_final_dispatch_version_remains_opaque(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    ready(dispatch_worker(fleet, monkeypatch, "pi"))
+    version = read_version(fleet.clock)
+    assert version is not None
+    if change == "revision":
+        later: Version | None = {**version, "revision": version["revision"] + 1}
+    elif change == "incarnation":
+        later = {**version, "incarnation": "replacement"}
+    else:
+        later = None
+    monkeypatch.setattr(leftover_inventory, "read_version", lambda path: later)
+    report = fleet.inspect()
+    assert report == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+def test_damaged_dispatch_snapshot_is_partial_in_both_consumers(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.member(PI, Kind.PI, 20)
+    ready(dispatch_worker(fleet, monkeypatch, "pi"))
+    job_history(fleet.clock / store.NAME)
+    monkeypatch.setenv("XDG_STATE_HOME", str(fleet.root))
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    args = ["health", "--json", "--launchd-label", "no.such.label"]
+    assert cli.main(args) == 0
+    baseline = json.loads(capsys.readouterr().out)
+    inventory = baseline.pop("leftover_sessions")
+    assert inventory["status"] == "ok"
+    assert [finding["id"] for finding in inventory["findings"]] == [finding_id("pi", 20)]
+    path = fleet.clock / dispatch.NAME
+    path.write_bytes(b"not a SQLite store")
+    path.chmod(0o600)
+    before = path.read_bytes()
+    expected: dict[str, object] = {
+        "status": "partial",
+        "issues": ["dispatch_snapshot_unavailable"],
+        "findings": [],
+    }
+    assert cli.main(args) == 0
+    after = json.loads(capsys.readouterr().out)
+    assert after.pop("leftover_sessions") == expected
+    assert after == baseline
+    report = leftover_alerts.observe(
+        fleet.directory, fleet.database, {"HOME": str(fleet.root), "PATH": "/usr/bin:/bin"}, 5
+    )
+    assert report == expected
+    assert leftover_alerts.candidates(report, set()) == []
+    assert path.read_bytes() == before
