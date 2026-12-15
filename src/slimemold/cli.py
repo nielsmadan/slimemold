@@ -147,7 +147,7 @@ def add_poll(
 
 
 def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    dispatch = commands.add_parser("dispatch", help="record a waiting implementer request")
+    dispatch = commands.add_parser("dispatch", help="record a waiting spore request")
     dispatch.add_argument("--project", required=True, help="project name")
     dispatch.add_argument("--task", required=True, help="stable task key within the project")
     dispatch.add_argument("--profile", required=True, help="requested model profile")
