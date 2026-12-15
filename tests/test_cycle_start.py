@@ -5,7 +5,7 @@ import pytest
 
 from cycle_wire import ID, STARTED, A, B, Fleet
 from slimemold.cycle_record import NAME, Asked, Cycle, load, save
-from slimemold.cycle_start import DONE, prompt, start
+from slimemold.cycle_start import ALONE, DONE, prompt, start
 
 GONE = Cycle(
     ID,
@@ -15,7 +15,7 @@ GONE = Cycle(
         Asked("birch", B, "pi", 20, STARTED, "rung", "cb_00000000000b", 0, 950),
     ),
 )
-HEAD = "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch."
+HEAD = "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch." + ALONE
 ALL_BACK = "Start after shutdown abcdef01: all 2 agents are running."
 NEXT = (
     " Run this again once it is clear. An agent whose state stays unclear has to be "
@@ -204,7 +204,7 @@ def test_an_agent_the_clock_may_not_start_is_left_out_and_does_not_hold_the_resu
     fleet.recipients = frozenset({"birch"})
     assert run(fleet) == 0
     assert fleet.wire.launched() == ["birch"]
-    assert fleet.said[0] == "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: birch."
+    assert fleet.said[0] == "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: birch." + ALONE
     assert fleet.said[-1] == (
         "Start after shutdown abcdef01: all 1 agents are running. "
         "Left out, not in clock_recipients: alder."
@@ -274,6 +274,13 @@ def test_stalled_requests_get_only_the_time_that_is_left_and_then_no_more_are_ma
     assert run(fleet) == 3
     assert fleet.wire.launched() == ["alder"]
     assert fleet.at == 1012
+    assert [call[1] for call in fleet.wire.calls] == [
+        "agents",
+        "sessions",
+        "launch",
+        "agents",
+        "sessions",
+    ]
     assert fleet.said[1:4] == [
         "alder: starting",
         (

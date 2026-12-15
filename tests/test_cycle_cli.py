@@ -13,7 +13,7 @@ from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.cycle_record import LOCK, NAME, Asked, Cycle, load, save
 from slimemold.cycle_shutdown import Console
-from slimemold.cycle_start import DONE
+from slimemold.cycle_start import ALONE, DONE
 from slimemold.self_exit import Process
 from test_terminal import BEGAN, STARTED, Bound, store
 
@@ -255,7 +255,7 @@ def test_the_start_command_starts_the_recorded_agents_as_the_clock_and_reports_t
     assert main(["cycle", "start", "--wait", "5"]) == 3
     printed = capsys.readouterr().out.splitlines()
     assert printed[:5] == [
-        "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch.",
+        "Start after shutdown abcdef01 of 2026-12-17 08:00 UTC: alder, birch." + ALONE,
         "alder: starting",
         "alder: start requested",
         "birch: starting",

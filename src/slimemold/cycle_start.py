@@ -12,6 +12,7 @@ from slimemold.cycle_shutdown import EXIT_UNFINISHED, POLL, Console
 DONE = "cycle.done.json"
 LOOK_ERRORS = (ServiceError, ValueError, KeyError, OSError, subprocess.SubprocessError)
 NO_RECORD_REMEDY = "Without it this command starts nothing; start the agents by hand."
+ALONE = " Send them no message until the last line: a second start can open a second session."
 Presence = Literal["back", "earlier", "absent", "unclear"]
 Reply = Literal["requested", "failed", "unknown"]
 
@@ -141,9 +142,9 @@ def verdict(cycle: Cycle, final: Mapping[str, Observed], left_out: Sequence[str]
 def waited(
     services: Starter, cycle: Cycle, waiting: Sequence[str], console: Console, deadline: float
 ) -> None:
-    if not waiting:
-        return
     left = max(0, int(deadline - console.elapsed()))
+    if not waiting or left <= 0:
+        return
     console.say(f"Waiting up to {left} seconds for {len(waiting)} agents to be running.")
     pending = list(waiting)
     while True:
@@ -168,6 +169,7 @@ def start(services: Starter, directory: Path, console: Console, run: str) -> tup
     begun = datetime.fromtimestamp(cycle.started_at, UTC).strftime("%Y-%m-%d %H:%M UTC")
     console.say(
         f"Start after shutdown {cycle.id[:8]} of {begun}: {', '.join(names) or 'no agent'}."
+        f"{ALONE if names else ''}"
     )
     deadline = console.elapsed() + console.wait
     first = looked(services, cycle, names)
