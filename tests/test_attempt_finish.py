@@ -3,7 +3,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -22,7 +22,8 @@ from slimemold.attempt_finish import (
     Task,
     finish_attempt,
 )
-from slimemold.dispatch import transaction
+from slimemold.clock_io import JSON
+from slimemold.dispatch import NAME, transaction
 from slimemold.self_exit import Process
 
 PULL = "https://github.com/example/widgets/pull/12"
@@ -271,8 +272,9 @@ def test_worker_and_observer_cannot_both_omit_a_requirement(ready: Worker, kind:
         finish_attempt(ready.directory, report, ready.call, lambda t: Completion(t, evidence))
 
 
-def test_session_moves_while_finish_waits_for_another_writer(
-    ready: Worker, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("blocker", ["BEGIN", "BEGIN IMMEDIATE"], ids=["reader", "writer"])
+def test_session_moves_while_finish_waits_for_a_database_lock(
+    ready: Worker, monkeypatch: pytest.MonkeyPatch, blocker: str
 ) -> None:
     w = ready
     evidence_checked = False
@@ -285,13 +287,17 @@ def test_session_moves_while_finish_waits_for_another_writer(
 
     @contextmanager
     def contend(
-        directory: Path, *, initialize: bool, timeout: float = 5.0
+        directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
     ) -> Iterator[sqlite3.Connection]:
         nonlocal contended
         if evidence_checked and not contended:
-            with transaction(directory, initialize=False):
+            with closing(sqlite3.connect(directory / NAME)) as peer:
+                peer.execute(blocker)
+                peer.execute("SELECT receipt FROM requests").fetchall()
                 try:
-                    with transaction(directory, initialize=initialize, timeout=timeout) as db:
+                    with transaction(
+                        directory, initialize=initialize, timeout=timeout, exclusive=exclusive
+                    ) as db:
                         yield db
                 except sqlite3.OperationalError as exc:
                     assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
@@ -299,7 +305,9 @@ def test_session_moves_while_finish_waits_for_another_writer(
                     contended = True
                     raise
         else:
-            with transaction(directory, initialize=initialize, timeout=timeout) as db:
+            with transaction(
+                directory, initialize=initialize, timeout=timeout, exclusive=exclusive
+            ) as db:
                 yield db
 
     monkeypatch.setattr(attempt_finish, "transaction", contend)
@@ -308,6 +316,44 @@ def test_session_moves_while_finish_waits_for_another_writer(
     assert contended
     w.people[0]["route"] = w.sid
     assert finish_attempt(w.directory, replace(REPORT, summary="After rejoining."), w.call, merges)
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+def test_finish_times_out_without_repeated_session_checks_while_a_reader_holds_the_lock(
+    ready: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(sqlite3.connect(ready.directory / NAME)) as reader:
+
+        def observe(task: Task) -> Completion:
+            reader.execute("BEGIN")
+            reader.execute("SELECT receipt FROM requests").fetchall()
+            return merges(task)
+
+        checks = 0
+
+        def call(args: tuple[str, ...]) -> JSON:
+            nonlocal checks
+            if reader.in_transaction and args == ("callboard", "who", "--json"):
+                checks += 1
+                assert checks == 1
+            return ready.call(args)
+
+        @contextmanager
+        def short_wait(
+            directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
+        ) -> Iterator[sqlite3.Connection]:
+            with transaction(
+                directory, initialize=initialize, timeout=min(timeout, 0.05), exclusive=exclusive
+            ) as db:
+                yield db
+
+        monkeypatch.setattr(attempt_finish, "transaction", short_wait)
+        with pytest.raises(sqlite3.OperationalError) as error:
+            finish_attempt(ready.directory, REPORT, call, observe)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        assert checks == 1
+    receipt = finish_attempt(ready.directory, REPORT, ready.call, merges)
+    assert finish_attempt(ready.directory, REPORT, ready.call, unexpected) == receipt
 
 
 @pytest.mark.parametrize("worker", ["codex"], indirect=True)

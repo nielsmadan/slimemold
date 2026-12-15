@@ -124,14 +124,16 @@ def finish_writer(
         while True:
             verify_caller_session(call, launch, task.attempt_id, session)
             try:
-                db = stack.enter_context(transaction(directory, initialize=False, timeout=0))
+                db = stack.enter_context(
+                    transaction(directory, initialize=False, timeout=0, exclusive=True)
+                )
                 break
             except sqlite3.OperationalError as exc:
                 remaining = expires - time.monotonic()
                 if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or remaining <= 0:
                     raise
-                # A session observation made before a lock wait must be refreshed.
-                with transaction(directory, initialize=False, timeout=remaining):
+                # Acquire the commit lock before trusting a fresh session observation.
+                with transaction(directory, initialize=False, timeout=remaining, exclusive=True):
                     pass
         verify_process_caller(launch, phase="finish")
         yield db

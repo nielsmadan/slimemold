@@ -59,7 +59,7 @@ def read_brief(path: Path) -> str:
 
 @contextmanager
 def transaction(
-    directory: Path, *, initialize: bool, timeout: float = 5.0
+    directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
 ) -> Iterator[sqlite3.Connection]:
     path = directory / NAME
     flags = os.O_RDWR | os.O_NOFOLLOW
@@ -74,7 +74,7 @@ def transaction(
         db,
     ):
         db.execute("PRAGMA foreign_keys = ON")
-        db.execute("BEGIN IMMEDIATE")
+        db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if (
             initialize
