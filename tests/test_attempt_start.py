@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -11,10 +12,13 @@ from uuid import UUID
 
 import pytest
 
-from slimemold.attempt_members import PinnedLaunch
-from slimemold.attempt_start import FleetLauncher, Profile, start_waiting
+from slimemold import attempt_readiness, leftover_sessions
+from slimemold.attempt_members import PinnedLaunch, recover_launch
+from slimemold.attempt_snapshot import read_snapshot
+from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
+from slimemold.self_exit import processes
 
 REQUEST = Request(
     "widgets", "title", "widgets-lead", "routine", "Check /tmp/codex-task-one-deadbeef.sock"
@@ -320,3 +324,170 @@ def test_bad_codex_runtime_can_be_corrected_before_start(fixture: Fixture) -> No
     runtime.chmod(0o700)
     assert start_waiting(f.directory, f.receipt, replace(launcher, runtime=runtime)).launch is None
     assert len(f.children) == 2
+
+
+@pytest.mark.parametrize("harness", ["pi", "codex"])
+def test_controller_crash_after_pin_keeps_deadline_and_generations(
+    fixture: Fixture, harness: str
+) -> None:
+    f = fixture
+    deadline = int(time.time()) + 300
+
+    def spawn(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
+        snap = read_snapshot(f.directory)
+        assert snap is not None
+        [row] = snap["attempts"]
+        assert (row["start_marked"], row["readiness"], row["readiness_deadline"]) == (
+            True,
+            "pending",
+            deadline,
+        )
+        return f.spawn(args)
+
+    launcher = replace(f.launcher(harness), spawn=spawn)
+    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    assert first.launch is None
+    (f.directory / "records").touch()
+    roles = [Kind.PI] if harness == "pi" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
+    until = time.monotonic() + 8
+    while not all((f.directory / f"{role}.seen").exists() for role in roles):
+        assert time.monotonic() < until
+        time.sleep(0.02)
+
+    crash = """
+import os, sys
+from pathlib import Path
+from slimemold.attempt_start import FleetLauncher, start_for_readiness
+def refuse(args):
+    raise AssertionError(args)
+directory = Path(sys.argv[1])
+launcher = FleetLauncher({}, directory / "task-one.md", directory, refuse)
+result = start_for_readiness(directory, sys.argv[2], launcher, deadline=int(sys.argv[3]))
+assert result.launch is not None
+os._exit(79)
+"""
+    stopped = subprocess.run(
+        [sys.executable, "-c", crash, str(f.directory), f.receipt, str(deadline + 30)],
+        check=False,
+        timeout=10,
+    )
+    assert stopped.returncode == 79
+    pins = recover_launch(f.directory, first.attempt_id)
+    assert pins is not None
+    assert {p.pid for p in pins.processes if p.part == "owner"} == {c.pid for c in f.children}
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    [row] = snap["attempts"]
+    assert (row["readiness"], row["readiness_deadline"]) == ("pending", deadline)
+    members = [leftover_sessions.member(p) for p in (f.directory / "launches").iterdir()]
+    table = processes()
+    before = leftover_sessions.classify(members, {}, table, deadline - 1, attempts=[row])
+    assert before["issues"] == ["dispatch_start_unverified"]
+    at = leftover_sessions.classify(members, {}, table, deadline, attempts=[row])
+    assert (at["status"], at["issues"]) == ("ok", [])
+    findings = at["findings"]
+    assert isinstance(findings, list)
+    [finding] = findings
+    assert (finding["reason"], finding["launch_id"]) == ("unbound", pins.key[2])
+    assert {p["pid"] for p in finding["processes"]} == {p.pid for p in pins.processes}
+
+    retry = start_for_readiness(
+        f.directory, f.receipt, replace(launcher, spawn=no_start), deadline=deadline + 60
+    )
+    assert (retry.attempt_id, retry.launch) == (first.attempt_id, pins)
+    assert read_snapshot(f.directory) == snap
+
+
+def test_controller_readiness_commit_failure_prevents_launch(fixture: Fixture) -> None:
+    f = fixture
+    with transaction(f.directory, initialize=False) as db:
+        db.execute(attempt_readiness.SCHEMA)
+        db.execute(
+            "CREATE TABLE fault (id TEXT REFERENCES requests(receipt) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+        db.execute(
+            "CREATE TRIGGER fail_commit AFTER INSERT ON attempt_readiness "
+            "BEGIN INSERT INTO fault VALUES ('missing'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        start_for_readiness(
+            f.directory,
+            f.receipt,
+            replace(f.launcher("pi"), spawn=no_start),
+            deadline=int(time.time()) + 300,
+        )
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    [row] = snap["attempts"]
+    assert (row["start_marked"], row["readiness"]) == (False, "unobserved")
+    with transaction(f.directory, initialize=False) as db:
+        db.execute("DROP TRIGGER fail_commit")
+    result = start_for_readiness(
+        f.directory, f.receipt, f.launcher("pi"), deadline=int(time.time()) + 300
+    )
+    assert result.attempt_id == row["attempt"] and len(f.children) == 1
+
+
+def test_expired_controller_start_cannot_be_extended_on_retry(fixture: Fixture) -> None:
+    f = fixture
+    launcher = replace(f.launcher("pi"), spawn=no_start)
+    deadline = int(time.time()) - 1
+    original = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    assert (
+        start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 300) == original
+    )
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    [row] = snap["attempts"]
+    assert (row["start_marked"], row["readiness_deadline"]) == (False, deadline)
+
+
+def test_controller_refuses_start_with_missing_original_deadline(fixture: Fixture) -> None:
+    f = fixture
+    result = start_waiting(f.directory, f.receipt, f.launcher("pi"))
+    assert result.launch is None
+    launcher = replace(f.launcher("pi"), spawn=no_start)
+    with pytest.raises(ValueError, match="initialized startup check"):
+        start_for_readiness(f.directory, f.receipt, launcher, deadline=int(time.time()) + 300)
+    (f.directory / "records").touch()
+    wait_for_pi_record(f.directory)
+    assert start_waiting(f.directory, f.receipt, launcher).launch is not None
+    with pytest.raises(ValueError, match="initialized startup check"):
+        start_for_readiness(f.directory, f.receipt, launcher, deadline=int(time.time()) + 300)
+
+
+@pytest.mark.parametrize("deadline", [0, -1, True])
+def test_controller_requires_a_positive_integer_deadline(fixture: Fixture, deadline: int) -> None:
+    with pytest.raises(ValueError, match="positive readiness deadline"):
+        start_for_readiness(
+            fixture.directory,
+            fixture.receipt,
+            replace(fixture.launcher("pi"), spawn=no_start),
+            deadline=deadline,
+        )
+
+
+def test_controller_respects_failed_exchange_before_start(fixture: Fixture) -> None:
+    f = fixture
+    attempt = begin_attempt(f.directory, f.receipt)
+    deadline = int(time.time()) + 300
+    failed = attempt_readiness.update(
+        f.directory,
+        attempt.id,
+        deadline=deadline,
+        change=lambda exchange: replace(exchange, failure="fixture startup failure"),
+    )
+    assert failed.result().state == "failed"
+    result = start_for_readiness(
+        f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 30
+    )
+    assert (result.attempt_id, result.launch) == (attempt.id, None)
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    [row] = snap["attempts"]
+    assert (row["start_marked"], row["readiness"], row["readiness_deadline"]) == (
+        False,
+        "failed",
+        deadline,
+    )
