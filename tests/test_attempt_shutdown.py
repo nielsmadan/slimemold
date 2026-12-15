@@ -47,8 +47,13 @@ def test_lost_replies_and_concurrent_controllers(worker: Worker, receipt: str) -
             replies = list(
                 pool.map(lambda _: accept_shutdown(directory, session, queued.append), range(2))
             )
-        assert replies.count(receipt) == replies.count(None) == 1
+        if replies == [None, None]:
+            assert queued == []
+            assert accept_shutdown(directory, lambda: worker.sid, queued.append) == receipt
+        else:
+            assert replies.count(receipt) == replies.count(None) == 1
         assert queued == [receipt]
+        assert accept_shutdown(directory, lambda: worker.sid, pytest.fail) is None
     assert request_shutdown(directory, receipt) == "accepted"
     if worker.harness == "codex":
         del worker.table[20]
