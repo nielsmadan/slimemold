@@ -85,7 +85,11 @@ def test_a_claim_records_the_calling_agent_once(
     "case",
     [
         ("brigid", URL, "o/shared#7 is already claimed by enki"),
-        ("enki", "https://github.com/o/project/pull/3", "belong to lead; nothing to claim"),
+        (
+            "enki",
+            "https://github.com/o/project/pull/3",
+            "belong to lead; only its dispatched worker claims one: no dispatch attempt is on record",
+        ),
         ("enki", "https://github.com/o/other/pull/3", "o/other is not a repository the poll"),
         ("enki", "https://github.com/o/shared/pull/0", "expected https://github.com/"),
         ("enki", "https://example.com/o/shared/pull/7", "expected https://github.com/"),
@@ -102,6 +106,8 @@ def test_a_claim_is_refused_and_changes_nothing(
 ) -> None:
     agent, url, message = case
     state = tmp_path / "state"
+    monkeypatch.setattr(cli, "clock_state_dir", lambda given: given or state)
+    monkeypatch.setattr(cli, "poll_config_path", lambda: config)
     calling(monkeypatch, "enki")
     assert run(config, state) == 0
     before = (state / claims.NAME).read_text()
