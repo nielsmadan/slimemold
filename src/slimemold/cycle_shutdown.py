@@ -23,7 +23,8 @@ from slimemold.terminal import Binding
 POLL = 5
 CONTINUES_FOR = 12 * 60 * 60
 EXIT_UNFINISHED = 3
-Step = Literal["none", "post", "ring"]
+DELIVERY = ("state", "message", "attempt", "asked_at", "detail")
+Step = Literal["post", "ring"]
 Seen = Literal["ended", "running", "unverified"]
 Look = Callable[[], tuple[Mapping[str, Binding], Mapping[int, Process]]]
 
@@ -70,8 +71,6 @@ def seen(item: Asked, table: Mapping[int, Process]) -> Seen:
 
 
 def step(item: Asked) -> Step:
-    if item.state == "rung":
-        return "none"
     return "post" if item.message is None else "ring"
 
 
@@ -120,15 +119,25 @@ def rung(services: Clock, cycle: Cycle, item: Asked, *, checked: bool) -> Asked:
 def asked(services: Clock, cycle: Cycle, item: Asked, keep: Callable[[Asked], None]) -> Asked:
     current = item
     if step(item) == "post":
+        attempted: list[Asked] = []
+
+        def marking(marked: Asked) -> None:
+            attempted.append(marked)
+            keep(marked)
+
         try:
-            current = posted(services, cycle, item, keep)
+            current = posted(services, cycle, item, marking)
         except ServiceError as exc:
             return replace(item, state="posting", detail=plain(exc))
         except ValueError as exc:
-            return replace(item, state="refused", detail=plain(exc))
+            unsure = bool(attempted) or item.state == "posting"
+            return replace(item, state="posting" if unsure else "refused", detail=plain(exc))
         keep(current)
     try:
-        return rung(services, cycle, current, checked=current is not item)
+        after = rung(services, cycle, current, checked=current is not item)
+        if item.state == "rung" and after.state == "ring-failed":
+            return rung(services, cycle, after, checked=True)
+        return after
     except (ServiceError, ValueError) as exc:
         return replace(current, detail=plain(exc))
 
@@ -148,9 +157,14 @@ def line(item: Asked, state: Seen) -> str:
     return f"{label(item)}: {words}{unverified if state == 'unverified' else ''}"
 
 
-def verdict(cycle: Cycle, states: Mapping[str, Seen]) -> str:
+def verdict(cycle: Cycle, states: Mapping[str, Seen], arrived: bool) -> str:
     left = [item for item in cycle.sessions if states[item.session_id] != "ended"]
     short = cycle.id[:8]
+    if arrived and not left:
+        return (
+            f"Shutdown {short}: the recorded sessions have ended, but the bound sessions "
+            "changed meanwhile. Run it again to continue."
+        )
     if not cycle.sessions:
         return f"Shutdown {short}: no bound session was found, so nothing was asked."
     if not left:
@@ -201,23 +215,34 @@ def waited(
         console.sleep(min(POLL, left))
 
 
+def generation(item: Asked) -> tuple[int | None, str | None]:
+    return item.pid, item.process_started_at
+
+
+def rebound(old: Asked, live: Asked) -> Asked:
+    if generation(old) == generation(live) or old.state == "listed":
+        return replace(live, **{f: getattr(old, f) for f in DELIVERY})
+    return replace(live, attempt=old.attempt + 1)
+
+
 def refreshed(cycle: Cycle, found: Sequence[Asked]) -> Cycle:
     live = {item.session_id: item for item in found}
     return replace(
         cycle,
         sessions=tuple(
-            replace(
-                old,
-                agent=live[old.session_id].agent,
-                harness=live[old.session_id].harness,
-                pid=live[old.session_id].pid,
-                process_started_at=live[old.session_id].process_started_at,
-            )
-            if old.session_id in live
-            else old
+            rebound(old, live[old.session_id]) if old.session_id in live else old
             for old in cycle.sessions
         ),
     )
+
+
+def late(cycle: Cycle, bindings: Mapping[str, Binding]) -> list[str]:
+    known = {(item.session_id, generation(item)) for item in cycle.sessions}
+    return [
+        f"{label(item)}: bound after the sessions were asked; not asked"
+        for item in listed(bindings)[0]
+        if (item.session_id, generation(item)) not in known
+    ]
 
 
 def kept(directory: Path, cycle: Cycle, changed: Asked) -> None:
@@ -233,7 +258,7 @@ def shut_down(services: Clock, directory: Path, look: Look, console: Console, ne
         console.say(problem)
     states: dict[str, Seen] = {item.session_id: seen(item, table) for item in cycle.sessions}
     for item in cycle.sessions:
-        if states[item.session_id] == "ended" or step(item) == "none":
+        if states[item.session_id] == "ended":
             console.say(line(item, states[item.session_id]))
             continue
 
@@ -243,6 +268,12 @@ def shut_down(services: Clock, directory: Path, look: Look, console: Console, ne
         save(directory / NAME, cycle)
         console.say(line(after, states[item.session_id]))
     final = waited(cycle, look, console, states)
-    console.say(verdict(cycle, final))
-    done = not problems and all(state == "ended" for state in final.values())
+    try:
+        arrived = late(cycle, look()[0])
+    except (OSError, ValueError) as exc:
+        arrived = [f"the bound sessions could not be read again: {plain(exc)}"]
+    for problem in arrived:
+        console.say(problem)
+    console.say(verdict(cycle, final, bool(arrived)))
+    done = not problems and not arrived and all(state == "ended" for state in final.values())
     return 0 if done else EXIT_UNFINISHED

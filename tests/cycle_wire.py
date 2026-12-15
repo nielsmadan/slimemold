@@ -30,6 +30,8 @@ class Wire:
         self.rings: dict[str, dict[str, object]] = {}
         self.rejecting: set[str] = set()
         self.losing_ack: set[str] = set()
+        self.garbling: set[str] = set()
+        self.queueing: set[str] = set()
         self.before: Callable[[list[str]], None] = lambda argv: None
 
     def __call__(self, argv: list[str], *, env: dict[str, str], **kwargs: object) -> Reply:
@@ -62,6 +64,9 @@ class Wire:
             "body": body,
         }
         messages.append(message)
+        if agent in self.garbling:
+            self.garbling.discard(agent)
+            return subprocess.CompletedProcess(argv, 0, '{"status": "ok", "mess', "")
         if agent in self.losing_ack:
             self.losing_ack.discard(agent)
             raise subprocess.TimeoutExpired(argv, 12)
@@ -73,7 +78,9 @@ class Wire:
         session, key = argv[2], argv[5]
         if key not in self.rings:
             state = "failed" if session in self.rejecting else "sent"
+            state = "pending" if session in self.queueing else state
             self.rejecting.discard(session)
+            self.queueing.discard(session)
             target = {"kind": "session", "session_id": session}
             self.rings[key] = {"state": state, "key": key, "target": target}
         stored = self.rings[key]

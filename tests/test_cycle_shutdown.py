@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,8 @@ from cycle_wire import CLOCK, ID, STARTED, A, B, C, Fleet
 from slimemold.clock_io import EXIT_STEP
 from slimemold.cycle_record import NAME, PREVIOUS, Asked, Cycle, load, save
 from slimemold.cycle_shutdown import CONTINUES_FOR, notice, ring_key, shut_down, step
+from slimemold.self_exit import Process
+from slimemold.terminal import Binding
 
 NEW = "f" * 32
 NEXT = "Run it again to continue; `slimemold attach NAME` shows a session."
@@ -173,7 +176,9 @@ def test_a_stored_notice_is_not_rung_for_an_agent_no_longer_allowed(fleet: Fleet
     assert record(fleet)[A][1] == "posted"
 
 
-def test_a_rerun_continues_the_shutdown_and_rings_nobody_twice(fleet: Fleet) -> None:
+def test_a_rerun_continues_the_shutdown_and_reuses_the_key_of_a_ring_already_made(
+    fleet: Fleet,
+) -> None:
     fleet.bind("alder", A, 10)
     fleet.bind("cedar", C, 30)
     rung = Asked("alder", A, "claude", 10, STARTED, "rung", "cb_00000000000a", 0, 990)
@@ -181,7 +186,11 @@ def test_a_rerun_continues_the_shutdown_and_rings_nobody_twice(fleet: Fleet) -> 
     save(fleet.directory / NAME, Cycle(ID, 990, (rung, gone)))
     fleet.leaving = {1005: 10, 1005.5: 30}
     assert run(fleet, NEW) == 0
-    assert fleet.wire.sent() == [("callboard", "dm", "cedar"), ("bellhop", C, f"cycle:{ID}:{C}:0")]
+    assert fleet.wire.sent() == [
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
+        ("callboard", "dm", "cedar"),
+        ("bellhop", C, f"cycle:{ID}:{C}:0"),
+    ]
     assert fleet.said == [
         "Continuing shutdown abcdef01.",
         "alder (0a0a0a0a): asked, still running",
@@ -194,17 +203,17 @@ def test_a_rerun_continues_the_shutdown_and_rings_nobody_twice(fleet: Fleet) -> 
     ]
 
 
-def test_a_recorded_process_is_replaced_by_the_one_bellhop_binds_now(fleet: Fleet) -> None:
+def test_a_session_bound_to_a_new_process_under_its_old_id_is_asked_anew(fleet: Fleet) -> None:
     fleet.bind("alder", A, 10)
-    planted = Asked("alder", A, "claude", 999, STARTED, "rung", "cb_00000000000a", 0, 990)
-    save(fleet.directory / NAME, Cycle(ID, 990, (planted,)))
-    fleet.console = fleet.console.__class__(
-        fleet.said.append, lambda: fleet.at, lambda: fleet.at, fleet.sleep, 5
-    )
+    earlier = Asked("alder", A, "claude", 999, STARTED, "rung", "cb_00000000000a", 0, 990)
+    save(fleet.directory / NAME, Cycle(ID, 990, (earlier,)))
+    fleet.console = replace(fleet.console, wait=5)
     assert run(fleet, NEW) == 3
+    assert fleet.wire.sent() == [("callboard", "dm", "alder"), ("bellhop", A, f"cycle:{ID}:{A}:1")]
     assert fleet.said[1] == "alder (0a0a0a0a): asked, still running"
     stored = load(fleet.directory / NAME)
     assert stored is not None and stored.sessions[0].pid == 10
+    assert stored.sessions[0].message != "cb_00000000000a"
 
 
 def test_a_session_whose_process_is_not_on_record_is_asked_and_never_called_ended(
@@ -281,7 +290,7 @@ def test_what_a_session_needs_next_follows_from_its_record() -> None:
     assert step(Asked("alder", A, "claude", 10, STARTED, "posted", "cb_00000000000a")) == "ring"
     failed = Asked("alder", A, "claude", 10, STARTED, "ring-failed", "cb_00000000000a", 2)
     assert step(failed) == "ring" and ring_key(ID, failed) == f"cycle:{ID}:{A}:2"
-    assert step(Asked("alder", A, "claude", 10, STARTED, "rung", "cb_00000000000a")) == "none"
+    assert step(Asked("alder", A, "claude", 10, STARTED, "rung", "cb_00000000000a")) == "ring"
     assert CLOCK == "slimemold-clock"
 
 
@@ -304,3 +313,76 @@ def test_that_a_notice_is_being_posted_is_on_record_before_it_is_sent(fleet: Fle
     with pytest.raises(KeyboardInterrupt):
         run(fleet)
     assert record(fleet)[A][1:3] == ("posting", None)
+
+
+def test_a_ring_bellhop_queued_and_later_failed_is_found_and_tried_again_on_a_rerun(
+    fleet: Fleet,
+) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.wire.queueing = {A}
+    fleet.console = replace(fleet.console, wait=5)
+    assert run(fleet) == 3
+    assert record(fleet)[A][1::2] == ("rung", 0)
+    fleet.wire.rings[f"cycle:{ID}:{A}:0"]["state"] = "failed"
+    fleet.wire.calls.clear()
+    assert run(fleet) == 3
+    assert fleet.wire.sent() == [
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
+        ("bellhop", A, f"cycle:{ID}:{A}:1"),
+    ]
+    assert record(fleet)[A][1::2] == ("rung", 1)
+
+
+def test_a_session_bound_during_the_wait_keeps_the_result_open_and_is_asked_on_a_rerun(
+    fleet: Fleet,
+) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.leaving = {1005: 10}
+
+    def cedar_starts(seconds: float) -> None:
+        fleet.sleep(seconds)
+        fleet.bind("cedar", C, 30)
+
+    fleet.console = replace(fleet.console, sleep=cedar_starts)
+    assert run(fleet) == 3
+    assert fleet.said[-2] == "cedar (0c0c0c0c): bound after the sessions were asked; not asked"
+    assert fleet.said[-1] == (
+        "Shutdown abcdef01: the recorded sessions have ended, but the bound sessions changed "
+        "meanwhile. Run it again to continue."
+    )
+    assert [call for call in fleet.wire.sent() if "cedar" in call or C in call] == []
+    fleet.console = replace(fleet.console, sleep=fleet.sleep, wait=0)
+    assert run(fleet) == 3
+    assert fleet.wire.sent()[-2:] == [
+        ("callboard", "dm", "cedar"),
+        ("bellhop", C, f"cycle:{ID}:{C}:0"),
+    ]
+
+
+def test_a_notice_stored_with_a_broken_reply_stays_uncertain_and_is_not_posted_twice(
+    fleet: Fleet,
+) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.wire.garbling = {"alder"}
+    fleet.console = replace(fleet.console, wait=0)
+    assert run(fleet) == 3
+    assert record(fleet)[A][1] == "posting"
+    assert fleet.said[0].startswith("alder (0a0a0a0a): the notice may not have been stored: ")
+    assert run(fleet) == 3
+    assert [call[1] for call in fleet.wire.sent()] == ["dm", A]
+    assert record(fleet)[A][1] == "rung"
+
+
+def test_when_the_bindings_cannot_be_read_at_the_end_the_result_stays_open(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    del fleet.table[10]
+    looks: list[int] = []
+
+    def look() -> tuple[dict[str, Binding], dict[int, Process]]:
+        looks.append(1)
+        if len(looks) > 1:
+            raise OSError("store is locked")
+        return fleet.look()
+
+    assert shut_down(fleet.services(), fleet.directory, look, fleet.console, ID) == 3
+    assert fleet.said[-2] == "the bound sessions could not be read again: store is locked"

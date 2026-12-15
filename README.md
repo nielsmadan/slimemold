@@ -482,17 +482,17 @@ slimemold cycle shutdown --wait 120     # wait 120 seconds
 
 **What "ended" means.** A session has ended when the process Bellhop bound it to, identified by process ID and start time, is no longer running. The sessions and their processes are read from Bellhop's store, as [`cycle status`](#before-the-machine-goes-down) reads them; Bellhop itself is not asked, because its listing can start a delivery. A session whose binding records no process is asked like the others, but its end cannot be confirmed and the command says so. Other processes a session started are not looked at here: run `cycle status` afterwards.
 
-**The output.** One line per session, named by agent and the first eight characters of its session ID, each printed as soon as it is known: `asked, still running`, `ended`, or why it was not asked or its ring is not confirmed. Then the wait, with a line as each asked session ends. Sessions that were not asked are not waited for. The last line says that all sessions have ended, or names those that have not and what to do next.
+**The output.** One line per session, named by agent and the first eight characters of its session ID, each printed as soon as it is known: `asked, still running`, `ended`, or why it was not asked or its ring is not confirmed. Then the wait, with a line as each asked session ends. Sessions that were not asked are not waited for. After the wait the bound sessions are read once more: one bound meanwhile is named, is not asked in this run, and keeps the result at exit status 3. The last line says that all sessions have ended, or names those that have not and what to do next.
 
 | Exit status | Meaning |
 |---|---|
 | 0 | every recorded session has ended, or no bound session was found |
 | 1 | something failed: the installation, the policy or the record could not be read |
 | 2 | refused; nothing was read into the record and nothing was sent |
-| 3 | not finished: at least one session has not ended, was not asked, or cannot be confirmed |
+| 3 | not finished: at least one session has not ended, was not asked, cannot be confirmed, or was bound during the run |
 | 130 | interrupted with Ctrl-C; the record is saved at every step, so running it again continues |
 
-**Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended, one that appeared meanwhile is asked, one already rung is not rung twice. A ring Bellhop accepted and then failed is tried again under a new key, because Bellhop never pushes twice for one key. A notice whose reply was lost is looked up in the conversation before it is posted again. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
+**Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended and one that appeared meanwhile is asked. A session already rung is asked about again under the same key, for which Bellhop pushes nothing a second time and only reports what became of the first ring; if that ring failed, also after Bellhop first accepted it, it is tried again under a new key. A notice whose reply was lost or unreadable is looked up in the conversation before it is posted again. A session ID now bound to a different process than the one that was asked is asked anew. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
 
 ## Development
 
