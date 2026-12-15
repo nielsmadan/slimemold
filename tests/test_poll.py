@@ -549,11 +549,16 @@ def test_survey_names_the_reviewer_already_asked_and_the_next_turn(settings: Set
         return [(line["number"], line["to"]) for line in lines if line["kind"] == "review"]
 
     assert reviewers(Known(claims)) == [(7, ["brigid"]), (8, ["lu-ban"])]
-    assert reviewers(Known(claims, {"o/stewards": {7: "lu-ban"}}, {"enki": 3})) == [
+    chosen = {"o/stewards": {7: Seen(reviewer="lu-ban")}}
+    assert reviewers(Known(claims, chosen, {"enki": 3})) == [
         (7, ["lu-ban"]),
         (8, ["lu-ban"]),
     ]
-    assert reviewers(Known(claims, {"o/stewards": {7: "rollout"}, "o/project": {8: "brigid"}})) == [
+    elsewhere = {
+        "o/stewards": {7: Seen(reviewer="rollout")},
+        "o/project": {8: Seen(reviewer="brigid")},
+    }
+    assert reviewers(Known(claims, elsewhere)) == [
         (7, ["brigid"]),
         (8, ["lu-ban"]),
     ]

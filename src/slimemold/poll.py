@@ -482,8 +482,15 @@ def describe(event: Event) -> dict[str, object]:
 @dataclass(frozen=True)
 class Known:
     claims: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
-    reviewers: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    pulls: Mapping[str, Mapping[int, Seen]] = field(default_factory=dict)
     turns: Mapping[str, int] = field(default_factory=dict)
+    resume: str | None = None
+
+
+def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
+    slugs = [repo.slug for repo in settings.repos]
+    start = slugs.index(resume) if resume in slugs else 0
+    return [*settings.repos[start:], *settings.repos[:start]]
 
 
 def survey(
@@ -496,7 +503,7 @@ def survey(
     lines: list[dict[str, object]] = []
     turns = known.turns
     failed = False
-    for repo in settings.repos:
+    for repo in in_turn(settings, known.resume):
         if expired():
             lines.append({"event": "poll", "status": "skipped", "repo": repo.slug})
             continue
@@ -512,12 +519,9 @@ def survey(
             lines.append({"event": "poll", "status": "error", "repo": repo.slug, "error": str(exc)})
             continue
         merged = max((merge.at for merge in snapshot.merges), default="")
-        chosen = {
-            number: Seen(reviewer=name)
-            for number, name in known.reviewers.get(repo.slug, {}).items()
-        }
         memory = with_claims(
-            RepoMemory(merged_at=merged, pulls=chosen), known.claims.get(repo.slug, {})
+            RepoMemory(merged_at=merged, pulls=known.pulls.get(repo.slug, {})),
+            known.claims.get(repo.slug, {}),
         )
         outcome = observe(settings, repo, memory, turns, snapshot)
         turns = outcome.turns
