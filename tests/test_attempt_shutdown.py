@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -34,14 +35,17 @@ def test_lost_replies_and_concurrent_controllers(worker: Worker, receipt: str) -
     with ThreadPoolExecutor(2) as pool:
         states = list(pool.map(lambda _: request_shutdown(directory, receipt), range(2)))
     assert states == ["requested", "requested"]
+    observed = Barrier(2, timeout=5)
+
+    def session() -> str:
+        observed.wait()
+        return worker.sid
+
     with pytest.MonkeyPatch.context() as m:
         m.setattr(attempt_shutdown, "getpid", lambda: 10)
         with ThreadPoolExecutor(2) as pool:
             replies = list(
-                pool.map(
-                    lambda _: accept_shutdown(directory, lambda: worker.sid, queued.append),
-                    range(2),
-                )
+                pool.map(lambda _: accept_shutdown(directory, session, queued.append), range(2))
             )
         assert replies.count(receipt) == replies.count(None) == 1
         assert queued == [receipt]
