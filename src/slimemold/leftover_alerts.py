@@ -11,6 +11,7 @@ import tomllib
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
+from typing import TypeGuard
 
 from slimemold.alerts import Alert, exchange
 from slimemold.layout import valid_name
@@ -116,8 +117,12 @@ def finding_alert(finding: dict[str, object]) -> Alert:
     return Alert(f"{KEY_PREFIX}{key}", text, 0)
 
 
+def complete(report: object) -> TypeGuard[dict[str, object]]:
+    return isinstance(report, dict) and report.get("status") == "ok" and report.get("issues") == []
+
+
 def candidates(report: object, handled: AbstractSet[str]) -> list[Alert]:
-    if not isinstance(report, dict) or report.get("status") != "ok" or report.get("issues") != []:
+    if not complete(report):
         return []
     findings = report.get("findings")
     if (
