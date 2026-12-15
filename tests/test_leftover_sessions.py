@@ -1078,6 +1078,9 @@ def test_dispatch_does_not_cover_conflicting_launch_evidence(
         "missing-deadline",
         "missing-start-evidence",
         "wrong-root-role",
+        "start-key-mismatch",
+        "verified-unknown-state",
+        "verified-no-session",
     ],
 )
 def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
@@ -1091,27 +1094,7 @@ def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
     (attempt,) = snapshot["attempts"]
     members = attempt["members"]
     pi = members["pi"]
-    if problem == "state":
-        rows = [attempt | {"state": "unknown-state"}]
-    elif problem == "deadline":
-        rows = [attempt | {"readiness_deadline": True}]
-    elif problem == "missing-deadline":
-        rows = [attempt | {"readiness_deadline": None}]
-    elif problem == "missing-start-evidence":
-        rows = [attempt | {"start_marked": True}]
-    elif problem == "wrong-root-role":
-        start = {
-            "agent": "worker",
-            "harness": "pi",
-            "token": worker.attempt,
-            "roots": {"codex-server": pi["owner"]},
-        }
-        rows = [attempt | {"start_marked": True, "start": start}]
-    elif problem == "pi-child":
-        rows = [attempt | {"members": {"pi": pi | {"child": pi["owner"]}}}]
-    elif problem == "extra-role":
-        rows = [attempt | {"members": members | {"codex-server": pi}}]
-    else:
+    if problem in ("shared-key", "shared-pin"):
         other = attempt | {"attempt": uuid4().hex, "task": "project/other"}
         if problem == "shared-key":
             owner = pi["owner"] | {"pid": worker.native + 1}
@@ -1119,6 +1102,26 @@ def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
         else:
             other = other | {"launch_key": ["another-worker", "pi", uuid4().hex]}
         rows = [attempt, other]
+    elif problem in ("wrong-root-role", "start-key-mismatch"):
+        start = {
+            "agent": "another-worker" if problem == "start-key-mismatch" else "worker",
+            "harness": "pi",
+            "token": worker.attempt,
+            "roots": {"codex-server": pi["owner"]} if problem == "wrong-root-role" else {},
+        }
+        rows = [attempt | {"start_marked": True, "start": start}]
+    else:
+        projections: dict[str, dict[str, object]] = {
+            "state": {"state": "unknown-state"},
+            "deadline": {"readiness_deadline": True},
+            "missing-deadline": {"readiness_deadline": None},
+            "missing-start-evidence": {"start_marked": True},
+            "pi-child": {"members": {"pi": pi | {"child": pi["owner"]}}},
+            "extra-role": {"members": members | {"codex-server": pi}},
+            "verified-unknown-state": {"state": "unknown"},
+            "verified-no-session": {"native_session_id": None},
+        }
+        rows = [attempt | projections[problem]]
     broken = snapshot | {"attempts": rows}
     monkeypatch.setattr(leftover_inventory, "read_snapshot", lambda *_args, **_kwargs: broken)
     result = fleet.inspect()
@@ -1170,51 +1173,86 @@ def test_a_lost_start_without_live_evidence_leaves_unrelated_alerts_eligible(fle
 def test_another_codex_launch_is_not_claimed_by_a_start_marker(fleet: Fleet) -> None:
     attempt = waiting_attempt(fleet)
     fleet.codex(OLD if attempt[:8] != OLD else NEW, 20)
+    settling = fleet.inspect(now=START + 119)
     baseline = fleet.inspect()
     mark_start(fleet, attempt, "codex")
+    assert fleet.inspect(now=START + 119) == settling
     report = fleet.inspect()
     assert report == baseline
     assert len(leftover_alerts.candidates(report, set())) == 1
 
 
 @pytest.mark.parametrize("native", ["matched", "unknown"])
-def test_lost_pi_start_with_a_possible_live_launch_withholds_alerts(
+def test_possible_live_pi_start_withholds_only_during_startup_grace(
     fleet: Fleet, native: str
 ) -> None:
     fleet.member(PI, Kind.PI, 20, session=str(uuid4()))
     baseline = fleet.inspect()
     token = mark_start(fleet, waiting_attempt(fleet), "pi")
     fleet.member(
-        uuid4().hex, Kind.PI, 40, session=str(UUID(token)) if native == "matched" else None
+        uuid4().hex,
+        Kind.PI,
+        40,
+        started=NOW - 119,
+        session=str(UUID(token)) if native == "matched" else None,
     )
     report = fleet.inspect()
-    assert (report["status"], report["issues"]) == ("partial", ["dispatch_start_unverified"])
+    assert (report["status"], report["issues"]) == (
+        "partial",
+        ["dispatch_start_unverified", "launch_settling"],
+    )
     assert leftover_alerts.candidates(report, set()) == []
+    assert len(leftover_alerts.candidates(fleet.inspect(now=NOW + 1), set())) == 2
     fleet.table.pop(40)
     assert fleet.inspect() == baseline
 
 
+def test_a_pi_start_marker_does_not_match_another_agents_session(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "pi")
+    sid = str(UUID(token))
+    fleet.table[40] = process(40, START)
+    launch_records.started(
+        launch_records.Launch("different-agent", PI, fleet.directory),
+        launch_records.Member(Kind.PI, PI, 40, 40, sid),
+        fleet.table,
+    )
+    fleet.bind("pi", "live", 40, sid, agent="different-agent")
+    assert fleet.inspect(now=START + 119) == {"status": "ok", "issues": [], "findings": []}
+
+
+def record_root(fleet: Fleet, attempt: str, kind: Kind, pid: int, started: int) -> None:
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute("INSERT INTO attempt_roots VALUES (?, ?, ?, ?)", (attempt, kind, pid, started))
+
+
 @pytest.mark.parametrize("has_root", [False, True], ids=["lost-spawn-reply", "one-root"])
-def test_lost_codex_start_with_only_a_live_server_is_uncertain(
+def test_a_lone_codex_server_from_an_unpinned_start_alerts_after_grace(
     fleet: Fleet, has_root: bool
 ) -> None:
     fleet.member(PI, Kind.PI, 20)
     baseline = fleet.inspect()
     attempt = waiting_attempt(fleet)
     token = mark_start(fleet, attempt, "codex")
-    fleet.member(token, Kind.CODEX_SERVER, 40)
-    if has_root:
-        with dispatch.transaction(fleet.clock, initialize=False) as db:
-            db.execute(
-                "INSERT INTO attempt_roots VALUES (?, ?, ?, ?)",
-                (attempt, Kind.CODEX_SERVER, 40, START),
-            )
-    report = fleet.inspect()
-    assert (report["status"], report["issues"]) == (
-        "partial",
-        ["dispatch_start_unverified", "incomplete_codex_launch"],
+    fleet.table.update({40: process(40, NOW - 130), 41: process(41, NOW - 119, 40)})
+    launch_records.started(
+        launch_records.Launch(AGENT, token, fleet.directory),
+        launch_records.Member(Kind.CODEX_SERVER, f"{40:032x}", 40, 41),
+        fleet.table,
     )
-    findings = report["findings"]
+    if has_root:
+        record_root(fleet, attempt, Kind.CODEX_SERVER, 40, NOW - 130)
+    report = fleet.inspect()
+    assert report == {
+        **baseline,
+        "status": "partial",
+        "issues": ["dispatch_start_unverified", "incomplete_codex_launch", "launch_settling"],
+    }
+    assert leftover_alerts.candidates(report, set()) == []
+    fleet.table.pop(40)
+    assert fleet.inspect() == report
+    settled = fleet.inspect(now=NOW + 1)
+    assert (settled["status"], settled["issues"]) == ("ok", [])
+    findings = settled["findings"]
     assert isinstance(findings, list)
     assert findings[0] == {
         "id": finding_id("codex", 40),
@@ -1223,15 +1261,116 @@ def test_lost_codex_start_with_only_a_live_server_is_uncertain(
         "launch_id": token,
         "session_id": None,
         "reason": "unbound",
-        "processes": identities(40, 41),
+        "processes": identities(41, started=NOW - 119),
     }
     assert findings[1:] == baseline["findings"]
-    assert leftover_alerts.candidates(report, set()) == []
-    fleet.table.pop(40)
-    surviving = fleet.inspect()
-    assert (surviving["status"], surviving["issues"]) == ("partial", report["issues"])
+    assert len(leftover_alerts.candidates(settled, set())) == 2
     fleet.table.pop(41)
     assert fleet.inspect() == baseline
+
+
+def test_a_later_terminal_extends_unpinned_startup_grace(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    fleet.member(token, Kind.CODEX_SERVER, 40, started=NOW - 140)
+    fleet.member(token, Kind.CODEX_TERMINAL, 50, started=NOW - 119)
+    report = fleet.inspect()
+    assert report == {
+        "status": "partial",
+        "issues": ["dispatch_start_unverified", "launch_settling"],
+        "findings": [],
+    }
+    mature = fleet.inspect(now=NOW + 1)
+    findings = mature["findings"]
+    assert isinstance(findings, list)
+    assert [finding["processes"] for finding in findings] == [
+        identities(40, 41, started=NOW - 140) + identities(50, 51, started=NOW - 119)
+    ]
+    assert len(leftover_alerts.candidates(mature, set())) == 1
+
+
+def test_a_settled_lone_server_uses_ordinary_binding_rules(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    sid = str(uuid4())
+    fleet.member(token, Kind.CODEX_SERVER, 40, session=sid)
+    fleet.bind("codex", "live", 41, sid)
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
+def test_a_settled_lone_server_still_observes_normal_exit_grace(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    launch, server = fleet.member(token, Kind.CODEX_SERVER, 40)
+    launch_records.ended(launch, server, NOW - 1)
+    fleet.table.pop(41)
+    assert fleet.inspect() == {"status": "partial", "issues": ["launch_settling"], "findings": []}
+    report = fleet.inspect(now=NOW + leftover_sessions.EXIT_GRACE)
+    findings = report["findings"]
+    assert isinstance(findings, list)
+    assert [(entry["reason"], entry["processes"]) for entry in findings] == [
+        ("ended", identities(40)),
+    ]
+    assert len(leftover_alerts.candidates(report, set())) == 1
+
+
+def test_a_settled_start_does_not_clear_another_incomplete_codex_cohort(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    fleet.member(token, Kind.CODEX_SERVER, 40)
+    other = OLD if token != OLD else NEW
+    fleet.member(other, Kind.CODEX_SERVER, 50)
+    report = fleet.inspect()
+    assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
+    assert leftover_alerts.candidates(report, set()) == []
+    fleet.table.pop(50)
+    fleet.table.pop(51)
+    assert len(leftover_alerts.candidates(fleet.inspect(), set())) == 1
+
+
+def test_a_settled_marker_does_not_explain_a_terminal_only_record(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    fleet.member(token, Kind.CODEX_TERMINAL, 40)
+    report = fleet.inspect()
+    assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+def test_a_settled_marker_does_not_explain_two_server_records_with_one_key(fleet: Fleet) -> None:
+    token = mark_start(fleet, waiting_attempt(fleet), "codex")
+    fleet.member(token, Kind.CODEX_SERVER, 40)
+    fleet.member(token, Kind.CODEX_SERVER, 50)
+    report = fleet.inspect()
+    assert report == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
+    assert leftover_alerts.candidates(report, set()) == []
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "server-ancestor",
+        "unrelated-server",
+        "unrecorded-terminal",
+        "unrelated-child",
+        "unreadable-tree",
+    ],
+)
+def test_a_lone_server_needs_consistent_live_root_evidence(fleet: Fleet, root: str) -> None:
+    attempt = waiting_attempt(fleet)
+    token = mark_start(fleet, attempt, "codex")
+    fleet.member(token, Kind.CODEX_SERVER, 40)
+    role = Kind.CODEX_TERMINAL if root == "unrecorded-terminal" else Kind.CODEX_SERVER
+    record_root(fleet, attempt, role, 30, START)
+    fleet.table[1] = process(1, START, 0)
+    fleet.table[30] = process(30, START)
+    if root in ("server-ancestor", "unrelated-child"):
+        fleet.table[40] = process(40, START, 30)
+    if root == "unrelated-child":
+        fleet.table[41] = process(41, START)
+    if root == "unreadable-tree":
+        fleet.table[40] = process(40, START, 42)
+    if root == "server-ancestor":
+        assert len(leftover_alerts.candidates(fleet.inspect(), set())) == 1
+    else:
+        report = fleet.inspect()
+        assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
+        assert leftover_alerts.candidates(report, set()) == []
 
 
 def test_expired_unpinned_start_still_checks_the_root_generation(
@@ -1243,18 +1382,16 @@ def test_expired_unpinned_start_still_checks_the_root_generation(
     mark_start(fleet, attempt, "codex")
     monkeypatch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: NOW - 1))
     attempt_readiness.update(fleet.clock, attempt, deadline=NOW)
-    with dispatch.transaction(fleet.clock, initialize=False) as db:
-        db.execute(
-            "INSERT INTO attempt_roots VALUES (?, ?, ?, ?)",
-            (attempt, Kind.CODEX_SERVER, 40, START),
-        )
-    fleet.table[40] = process(40, START)
+    record_root(fleet, attempt, Kind.CODEX_SERVER, 40, NOW - 119)
+    fleet.table[40] = process(40, NOW - 119)
     assert fleet.inspect() == {
         **baseline,
         "status": "partial",
         "issues": ["dispatch_start_unverified"],
     }
-    fleet.table[40] = process(40, START + 1)
+    assert fleet.inspect(now=NOW + 1) == baseline
+    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    fleet.table[40] = process(40, NOW - 118)
     assert fleet.inspect() == baseline
 
 
