@@ -154,6 +154,15 @@ def test_idle_owner_wakes_on_child_exit_without_socket_traffic() -> None:
         assert child.wait(timeout=2) == 0
 
 
+def test_exit_watch_refuses_without_darwin_process_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    with (
+        pytest.raises(ValueError, match="unsupported platform for process exit watch"),
+        watch_exits((os.getpid(),)),
+    ):
+        pass
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process event queue")
 def test_exit_watch_notices_a_fixture_child_before_it_is_reaped() -> None:
     with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:

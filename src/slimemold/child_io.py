@@ -40,6 +40,8 @@ def readable(
 
 @contextmanager
 def watch_exits(pids: Sequence[int]) -> Iterator[Callable[[], bool]]:
+    if sys.platform != "darwin":
+        raise ValueError("unsupported platform for process exit watch")
     with closing(select.kqueue()) as queue:
         watches = [
             select.kevent(
