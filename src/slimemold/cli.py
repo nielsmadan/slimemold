@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from slimemold import (
     __version__,
+    attempt_readiness,
     clock_install,
     cycle,
     cycle_gate,
@@ -158,6 +159,12 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     dispatch.add_argument("--profile", required=True, help="requested model profile")
     dispatch.add_argument("--brief", type=Path, required=True, help="UTF-8 task brief")
     dispatch.add_argument("--state-dir", type=Path, help="clock state directory")
+
+    spore = commands.add_parser("spore", help="report from a dispatched task session")
+    actions = spore.add_subparsers(dest="spore_action", required=True)
+    answer = actions.add_parser("answer", help="answer the startup challenge from this session")
+    answer.add_argument("attempt", help="attempt ID in the startup check")
+    answer.add_argument("challenge", help="challenge in the startup check")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -905,6 +912,18 @@ def run_cycle(args: argparse.Namespace) -> int:
         return 1
 
 
+def run_spore_answer(args: argparse.Namespace) -> int:
+    try:
+        result = attempt_readiness.answer_startup(
+            clock_state_dir(None), args.attempt, args.challenge, attempt_readiness.session_command
+        )
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore answer: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"state": result.state, "detail": result.detail, "session": result.session}))
+    return int(result.state == "failed")
+
+
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
@@ -1269,6 +1288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
         "dispatch": lambda: run_dispatch(args),
+        "spore": lambda: run_spore_answer(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
         "cycle": lambda: run_cycle(args),

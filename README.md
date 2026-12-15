@@ -389,7 +389,15 @@ The lower-level fixture API `start_waiting(directory, receipt, launcher)` remain
 
 After a fixture pins the launch, call `slimemold.attempt_readiness.check_readiness(directory, attempt_id, deadline, call)`. The check uses the saved deadline, or initializes it on the first check of a lower-level fixture. Supply a fixture command runner that returns the JSON responses for Callboard, Hooklinesinker and Bellhop from isolated state. Once the task handle joins Callboard, the check matches its full native session ID to the live Pi process, Claude child or Codex app-server child. It sends a keyed startup challenge through Bellhop to that session.
 
-The fixture worker receives the challenge and calls `answer_startup(directory, attempt_id, challenge, call)` from the harness process or a descendant. This verifies the caller’s process ancestry, native session and joined handle. Both a confirmed delivery and the worker’s verified answer must arrive before the deadline. Polling returns a `Readiness` with `state` (`waiting`, `ready` or `failed`), a reason in `detail`, and the session ID once assigned. Retries reuse the challenge and deadline. A completed check is a historical startup outcome. To establish current liveness, observe the process generations again.
+From the joined task session, answer the startup check with the attempt ID and challenge in the message:
+
+```sh
+slimemold spore answer ATTEMPT CHALLENGE
+```
+
+The JSON reply gives the startup `state`, a reason in `detail`, and the native `session` ID. A reply of `waiting` means the answer was recorded and the controller still needs to confirm delivery. Repeat the command from the same session to read the outcome. A reply of `ready` means both the verified answer and delivery confirmation arrived before the deadline. A failed check or an invalid answer exits nonzero.
+
+The command uses the clock store under `XDG_STATE_HOME` (default `~/.local/state`). It calls `answer_startup(directory, attempt_id, challenge, call)`, which checks the caller’s process ancestry, native session and joined handle. Retries reuse the challenge and deadline. To establish current liveness after a completed check, observe the process generations again.
 
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
