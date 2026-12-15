@@ -986,6 +986,13 @@ def test_no_leftover_send_starts_after_the_observation_spends_the_budget(
 
 
 FOUR_HOURS = 4 * 60 * 60
+FIFTEEN_MINUTES = 15 * 60
+
+
+def scan_through(clock: Callable[[int], None], start: int, through: int) -> None:
+    for offset in (*range(start, through, FIFTEEN_MINUTES), through):
+        clock(offset)
+        assert main(NUDGE) == 0
 
 
 @pytest.fixture
@@ -1027,9 +1034,7 @@ def test_coverage_alert_ages_and_rearms_only_after_complete_coverage(
     alerting: Alerting, leftover_reported: dict[str, object], coverage_clock: Callable[[int], None]
 ) -> None:
     first_seen = datetime.fromtimestamp(time.time(), UTC)
-    assert main(NUDGE) == 0
-    coverage_clock(FOUR_HOURS - 1)
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     assert alerting.keys() == []
 
     coverage_clock(FOUR_HOURS)
@@ -1038,7 +1043,8 @@ def test_coverage_alert_ages_and_rearms_only_after_complete_coverage(
     (first,) = alerting.keys()
     assert first.startswith("slimemold-leftover-coverage-")
     assert alerting.messages()[1] == (
-        f"Leftover-session coverage is partial, first observed {first_seen:%Y-%m-%d %H:%M} UTC. "
+        "Leftover-session coverage is partial. "
+        f"Incomplete coverage first observed {first_seen:%Y-%m-%d %H:%M} UTC. "
         "Issues: incomplete_codex_launch, unmatched_live_binding. Individual leftover alerts "
         "are withheld. See slimemold health --json."
     )
@@ -1047,18 +1053,14 @@ def test_coverage_alert_ages_and_rearms_only_after_complete_coverage(
     leftover_reported.update(status="unavailable", issues=["binding_snapshot_unavailable"])
     assert main(NUDGE) == 0
     leftover_reported.update(status="partial", issues=["inventory_changed"])
-    assert main(NUDGE) == 0
-    coverage_clock(3 * FOUR_HOURS)
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 2 * FOUR_HOURS, 3 * FOUR_HOURS)
     assert alerting.keys() == [first]
 
     second_seen = datetime.fromtimestamp(time.time(), UTC)
     leftover_reported.update(leftover_report())
     assert main(NUDGE) == 0
     leftover_reported.update(status="partial", issues=["incomplete_codex_launch"])
-    assert main(NUDGE) == 0
-    coverage_clock(4 * FOUR_HOURS - 1)
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 3 * FOUR_HOURS, 4 * FOUR_HOURS - 1)
     assert alerting.keys() == [first]
     coverage_clock(4 * FOUR_HOURS)
     assert main(NUDGE) == 0
@@ -1066,25 +1068,72 @@ def test_coverage_alert_ages_and_rearms_only_after_complete_coverage(
     assert first_again == first and second != first
     assert second.startswith("slimemold-leftover-coverage-")
     assert alerting.messages()[4].startswith(
-        f"Leftover-session coverage is partial, first observed {second_seen:%Y-%m-%d %H:%M} UTC."
+        "Leftover-session coverage is partial. "
+        f"Incomplete coverage first observed {second_seen:%Y-%m-%d %H:%M} UTC."
     )
 
 
-def test_unavailable_inventory_does_not_start_the_coverage_timer(
-    alerting: Alerting, leftover_reported: dict[str, object], coverage_clock: Callable[[int], None]
+@pytest.mark.parametrize("final_status", ["unavailable", "partial"])
+def test_unavailable_scans_count_toward_one_incomplete_episode(
+    final_status: str,
+    alerting: Alerting,
+    leftover_reported: dict[str, object],
+    coverage_clock: Callable[[int], None],
 ) -> None:
     leftover_reported.update(status="unavailable", issues=["binding_snapshot_unavailable"])
-    assert main(NUDGE) == 0
-    assert not alerting.store.with_name(leftover_coverage.STATE).exists()
-    coverage_clock(FOUR_HOURS)
-    first_seen = datetime.fromtimestamp(time.time(), UTC)
-    leftover_reported.update(status="partial", issues=["incomplete_codex_launch"])
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     assert alerting.keys() == []
-    coverage_clock(2 * FOUR_HOURS)
+    issue = (
+        "incomplete_codex_launch" if final_status == "partial" else "binding_snapshot_unavailable"
+    )
+    leftover_reported.update(status=final_status, issues=[issue])
+    coverage_clock(FOUR_HOURS)
     assert main(NUDGE) == 0
-    assert alerting.messages()[1].startswith(
-        f"Leftover-session coverage is partial, first observed {first_seen:%Y-%m-%d %H:%M} UTC."
+    (key,) = alerting.keys()
+    assert key.startswith("slimemold-leftover-coverage-")
+    assert alerting.messages()[1].startswith(f"Leftover-session coverage is {final_status}.")
+    assert f"Issues: {issue}." in alerting.messages()[1]
+
+
+def test_scanner_timeouts_are_reported_as_unavailable_coverage(
+    alerting: Alerting,
+    coverage_clock: Callable[[int], None],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def timed_out(*args: object) -> object:
+        raise leftover_alerts.ScanUnavailable("observation_timeout", "observation timed out")
+
+    monkeypatch.setattr(leftover_alerts, "observe", timed_out)
+    capsys.readouterr()
+    scan_through(coverage_clock, 0, FOUR_HOURS)
+    (key,) = alerting.keys()
+    assert key.startswith("slimemold-leftover-coverage-")
+    assert alerting.messages()[1].startswith("Leftover-session coverage is unavailable.")
+    assert "Issues: observation_timeout." in alerting.messages()[1]
+    errors = capsys.readouterr().err.splitlines()
+    assert errors and {json.loads(line)["error"] for line in errors} == {"observation timed out"}
+
+
+def test_the_coverage_timer_restarts_after_a_gap_with_the_opt_in_off(
+    alerting: Alerting, coverage_clock: Callable[[int], None]
+) -> None:
+    assert main(NUDGE) == 0
+    opt_in = alerting.config / leftover_coverage.CONFIG
+    opt_in.unlink()
+    resumed = FOUR_HOURS + 1
+    coverage_clock(resumed)
+    assert main(NUDGE) == 0
+    opt_in.write_text("enabled = true\n")
+    since = datetime.fromtimestamp(time.time(), UTC)
+    scan_through(coverage_clock, resumed, resumed + FOUR_HOURS - 1)
+    assert alerting.keys() == []
+    coverage_clock(resumed + FOUR_HOURS)
+    assert main(NUDGE) == 0
+    (key,) = alerting.keys()
+    assert key.startswith("slimemold-leftover-coverage-")
+    assert (
+        f"Incomplete coverage first observed {since:%Y-%m-%d %H:%M} UTC." in alerting.messages()[1]
     )
 
 
@@ -1094,18 +1143,14 @@ def test_an_invalid_complete_inventory_cannot_rearm_the_coverage_alert(
     coverage_clock: Callable[[int], None],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(NUDGE) == 0
-    coverage_clock(FOUR_HOURS)
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS)
     (key,) = alerting.keys()
     capsys.readouterr()
     leftover_reported.update(status="ok", issues=[], findings=[None])
     assert main(NUDGE) == 0
     assert json.loads(capsys.readouterr().err)["error"] == "invalid leftover findings"
     leftover_reported.update(leftover_report(1), status="partial", issues=["inventory_changed"])
-    assert main(NUDGE) == 0
-    coverage_clock(2 * FOUR_HOURS)
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, FOUR_HOURS, 2 * FOUR_HOURS)
     assert alerting.keys() == [key]
 
 
@@ -1115,7 +1160,7 @@ def test_coverage_alert_retries_the_key_and_keeps_a_permanent_outcome(
     coverage_clock: Callable[[int], None],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     coverage_clock(FOUR_HOURS)
     record = alerting.record.splitlines()[0]
     alerting.sender(f"{record}\necho lost acknowledgment >&2\nexit 3")
@@ -1132,6 +1177,9 @@ def test_coverage_alert_retries_the_key_and_keeps_a_permanent_outcome(
     reply = json.dumps({"ok": False, "error": kept})
     alerting.sender(f"{record}\necho '{reply}'\nexit 3")
     leftover_reported.update(issues=["inventory_changed"])
+    scan_through(coverage_clock, 2 * FOUR_HOURS, 3 * FOUR_HOURS - 1)
+    assert alerting.keys() == [key]
+    coverage_clock(3 * FOUR_HOURS)
     assert main(NUDGE) == 0
     event = json.loads(capsys.readouterr().err)
     assert (event["event"], event["status"], event["key"]) == ("alert", "uncertain", key)
@@ -1144,7 +1192,7 @@ def test_coverage_alert_retries_the_key_and_keeps_a_permanent_outcome(
 def test_coverage_alert_shares_the_failed_run_budget(
     alerting: Alerting, coverage_clock: Callable[[int], None]
 ) -> None:
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     coverage_clock(FOUR_HOURS)
     failed = [f"slimemold-run-{alerting.failed_tick()}" for _ in range(4)]
     assert main(NUDGE) == 0
@@ -1162,7 +1210,7 @@ def test_coverage_alert_rechecks_pause_after_observation(
     marker_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     coverage_clock(FOUR_HOURS)
     marker = marker_dir / "paused"
     set_marker(policy, marker)
@@ -1181,24 +1229,30 @@ def test_coverage_alert_rechecks_pause_after_observation(
     assert key.startswith("slimemold-leftover-coverage-")
 
 
+@pytest.mark.parametrize("scan_seconds", [34.0, 40.0])
 def test_due_coverage_alert_waits_if_the_scan_spends_the_budget(
     alerting: Alerting,
     leftover_reported: dict[str, object],
     coverage_clock: Callable[[int], None],
     monkeypatch: pytest.MonkeyPatch,
+    scan_seconds: float,
 ) -> None:
-    assert main(NUDGE) == 0
+    scan_through(coverage_clock, 0, FOUR_HOURS - 1)
     coverage_clock(FOUR_HOURS)
     elapsed = 0.0
 
     def observe(*args: object) -> object:
         nonlocal elapsed
-        elapsed += 40
+        elapsed += scan_seconds
         return leftover_reported
+
+    def unexpected_send(*args: object, **kwargs: object) -> None:
+        pytest.fail("sender called after the scan spent the budget")
 
     with monkeypatch.context() as slow:
         slow.setattr(leftover_alerts, "observe", observe)
         slow.setattr("slimemold.cli.time.monotonic", lambda: elapsed)
+        slow.setattr("slimemold.cli.send", unexpected_send)
         assert main(NUDGE) == 0
     assert alerting.keys() == []
     assert main(NUDGE) == 0

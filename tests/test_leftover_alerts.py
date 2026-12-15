@@ -33,7 +33,8 @@ def test_timing_out_the_worker_removes_its_private_snapshot(
         raise subprocess.TimeoutExpired(argv, timeout)
 
     monkeypatch.setattr(leftover_alerts, "exchange", interrupted)
-    with pytest.raises(RuntimeError, match="leftover-session observation timed out"):
+    with pytest.raises(leftover_alerts.ScanUnavailable, match="observation timed out") as failure:
         leftover_alerts.observe(launches, tmp_path / "bellhop.sqlite", {}, 0.1)
+    assert failure.value.issue == "observation_timeout"
     assert list(tmp_path.iterdir()) == [launches]
     assert record.read_text() == "fixture"

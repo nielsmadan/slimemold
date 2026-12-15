@@ -686,11 +686,21 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
     timeout = min(leftover_alerts.SCAN_TIMEOUT, alert_time_left(deadline))
     if timeout <= 0:
         return
-    report = leftover_alerts.observe(
-        paths.state_dir / "launches", binding_store(paths.env), paths.env, timeout
-    )
-    candidates = leftover_alerts.candidates(report, set())
-    deliver_leftover_coverage(paths, room, report, deadline)
+    try:
+        report = leftover_alerts.observe(
+            paths.state_dir / "launches", binding_store(paths.env), paths.env, timeout
+        )
+        candidates = leftover_alerts.complete_alerts(report)
+    except (leftover_alerts.ScanUnavailable, ValueError) as exc:
+        to_stderr(json.dumps(error_event("alert", exc)))
+        issue = (
+            exc.issue if isinstance(exc, leftover_alerts.ScanUnavailable) else "observation_invalid"
+        )
+        report = {"status": "unavailable", "issues": [issue]}
+        candidates = None
+    deliver_leftover_coverage(paths, room, report, deadline, complete=candidates is not None)
+    if candidates is None:
+        return
     state = paths.state_dir / leftover_alerts.STATE
     handled = leftover_alerts.load_handled(state)
     for alert in [candidate for candidate in candidates if candidate.key not in handled][:slots]:
@@ -707,14 +717,10 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
 
 
 def deliver_leftover_coverage(
-    paths: ClockPaths, room: str, report: object, deadline: float
+    paths: ClockPaths, room: str, report: object, deadline: float, *, complete: bool
 ) -> None:
     try:
         if not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_coverage.CONFIG):
-            return
-        issues = leftover_coverage.partial_issues(report)
-        complete = leftover_alerts.complete(report)
-        if not complete and not issues:
             return
         state = paths.state_dir / leftover_coverage.STATE
         episode = leftover_coverage.load(state)
@@ -722,18 +728,27 @@ def deliver_leftover_coverage(
             if episode is not None:
                 leftover_coverage.save(state, None)
             return
+        try:
+            observation = leftover_coverage.incomplete(report)
+        except ValueError as exc:
+            to_stderr(json.dumps(error_event("leftover-coverage-alert", exc)))
+            observation = leftover_coverage.Incomplete("unavailable", ("observation_invalid",))
         now = int(time.time())
-        if episode is None:
-            leftover_coverage.save(state, leftover_coverage.Episode(now, uuid4().hex))
-            return
-        alert = leftover_coverage.due_alert(episode, now, issues)
+        observed = (
+            leftover_coverage.Episode(now, now, uuid4().hex)
+            if episode is None
+            else leftover_coverage.advance(episode, now)
+        )
+        if observed != episode:
+            leftover_coverage.save(state, observed)
+        alert = leftover_coverage.due_alert(observed, observation)
         if alert is None or service_policy.installed_start_decision().decision != "allowed":
             return
         timeout = alert_time_left(deadline)
         if timeout <= 0:
             return
         deliver_one_alert(paths, room, alert, timeout=timeout)
-        leftover_coverage.save(state, replace(episode, handled=True))
+        leftover_coverage.save(state, replace(observed, handled=True))
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
         to_stderr(json.dumps(error_event("leftover-coverage-alert", exc)))
 
