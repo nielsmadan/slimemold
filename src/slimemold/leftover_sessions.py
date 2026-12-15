@@ -4,17 +4,18 @@ import sqlite3
 import stat
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
 from typing import Literal, NamedTuple
+from uuid import UUID
 
 from slimemold.launch_records import Kind, check_directory, read_member, session_id
 from slimemold.layout import valid_name
-from slimemold.self_exit import Process
+from slimemold.self_exit import Process, ancestors
 
 MEMBER_LIMIT = 4096
 BINDING_LIMIT = 2048
@@ -326,11 +327,12 @@ def consistent_pair(cohort: Sequence[Member]) -> bool:
 
 def observed_launches(
     members: Sequence[Member], table: Mapping[int, Process]
-) -> tuple[list[Launch], set[str]]:
+) -> tuple[list[Launch], set[LaunchKey], set[str]]:
     cohorts: dict[LaunchKey, list[Member]] = defaultdict(list)
     for item in members:
         cohorts[item.key].append(item)
     issues: set[str] = set()
+    incomplete: set[LaunchKey] = set()
     launches = []
     claims: Counter[Generation] = Counter()
     for key, cohort in sorted(cohorts.items()):
@@ -346,7 +348,7 @@ def observed_launches(
             issues.add("ambiguous_launch")
             continue
         if key[1] == "codex" and roles.keys() != {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}:
-            issues.add("incomplete_codex_launch")
+            incomplete.add(key)
         latest_end = max(
             (item.ended_at for item in cohort if item.ended_at is not None), default=None
         )
@@ -363,7 +365,7 @@ def observed_launches(
     distinct = [launch for launch in launches if all(claims[g] == 1 for g in launch.live)]
     if len(distinct) != len(launches):
         issues.add("ambiguous_process")
-    return distinct, issues
+    return distinct, incomplete, issues
 
 
 def reconcile(
@@ -398,12 +400,22 @@ class DispatchMember:
 
 
 @dataclass(frozen=True)
+class DispatchStart:
+    agent: str
+    harness: str
+    token: str
+    roots: Mapping[Kind, Generation]
+
+
+@dataclass(frozen=True)
 class DispatchAttempt:
     key: LaunchKey | None
     state: str
     session: str | None
     members: Mapping[Kind, DispatchMember]
-    start_marked: bool
+    start: DispatchStart | None
+    readiness: str
+    readiness_deadline: int | None
 
     @property
     def generations(self) -> frozenset[Generation]:
@@ -426,35 +438,82 @@ def dispatch_member(role: Kind, row: object) -> DispatchMember:
     )
 
 
+def dispatch_start(row: object) -> DispatchStart | None:
+    if row is None:
+        return None
+    if not isinstance(row, dict):
+        raise TypeError("invalid dispatch start marker")
+    agent, harness, token, roots = (row[name] for name in ("agent", "harness", "token", "roots"))
+    width = 8 if harness == "codex" else 32
+    if (
+        not isinstance(agent, str)
+        or not valid_name(agent)
+        or harness not in ("pi", "codex")
+        or not isinstance(token, str)
+        or not re.fullmatch(rf"[0-9a-f]{{{width}}}", token)
+        or not isinstance(roots, dict)
+        or any(Kind(role).harness != harness for role in roots)
+    ):
+        raise ValueError("invalid dispatch start evidence")
+    return DispatchStart(
+        agent, harness, token, {Kind(role): generation(root) for role, root in roots.items()}
+    )
+
+
 def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
-    state, start_marked, key, members = (
-        row[name] for name in ("state", "start_marked", "launch_key", "members")
+    state, start_marked, key, members, readiness = (
+        row[name] for name in ("state", "start_marked", "launch_key", "members", "readiness")
     )
     session = native_session(row["native_session_id"])
+    start = dispatch_start(row["start"])
+    deadline = row["readiness_deadline"]
+    readiness_deadline = None if deadline is None else positive_int(deadline)
     if (
         not isinstance(state, str)
         or state not in {"unknown", "live", "finish_requested", "verified_exit"}
         or not isinstance(start_marked, bool)
+        or start_marked != (start is not None)
         or not isinstance(members, dict)
+        or not isinstance(readiness, str)
+        or readiness not in {"unobserved", "pending", "failed", "verified"}
+        or (readiness == "unobserved") != (readiness_deadline is None)
+        or (readiness == "verified") != (state != "unknown")
+        or (readiness == "verified") != (session is not None)
     ):
         raise ValueError("invalid dispatch attempt")
-    if key is None and state == "unknown" and session is None and not members:
-        return DispatchAttempt(None, state, None, {}, start_marked)
+    if key is None and state == "unknown" and not members:
+        return DispatchAttempt(None, state, None, {}, start, readiness, readiness_deadline)
     if not isinstance(key, list):
         raise TypeError("invalid dispatch launch key")
     agent, harness, launch = key
     if not isinstance(agent, str) or not isinstance(launch, str) or harness not in ("pi", "codex"):
         raise ValueError("invalid dispatch launch key")
     roles = {Kind.PI} if harness == "pi" else {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
-    if members.keys() != roles or (state != "unknown" and session is None):
+    if members.keys() != roles:
         raise ValueError("incomplete dispatch launch")
+    if start is not None and (
+        (start.agent, start.harness) != (agent, harness)
+        or (harness == "codex" and start.token != launch)
+    ):
+        raise ValueError("dispatch start differs from the launch")
     return DispatchAttempt(
         (agent, harness, launch),
         state,
         session,
         {role: dispatch_member(role, members[role]) for role in roles},
-        start_marked,
+        start,
+        readiness,
+        readiness_deadline,
     )
+
+
+def matches_pins(launch: Launch, attempt: DispatchAttempt) -> bool:
+    return attempt.members == {
+        member.kind: DispatchMember(
+            member.nonce, member.owner, None if member.kind is Kind.PI else member.harness_process
+        )
+        for member in launch.members
+    }
 
 
 def matches_dispatch(launch: Launch, attempt: DispatchAttempt, binding: Binding | None) -> bool:
@@ -465,38 +524,98 @@ def matches_dispatch(launch: Launch, attempt: DispatchAttempt, binding: Binding 
             or (member.kind.harness == "codex" and member.session is None)
             for member in launch.members
         )
-        and attempt.members
-        == {
-            member.kind: DispatchMember(
-                member.nonce,
-                member.owner,
-                None if member.kind is Kind.PI else member.harness_process,
-            )
-            for member in launch.members
-        }
+        and matches_pins(launch, attempt)
     )
+
+
+def can_report_lone_server(
+    launch: Launch, roots: Mapping[Kind, Generation], table: Mapping[int, Process]
+) -> bool:
+    if (
+        launch.primary.kind is not Kind.CODEX_SERVER
+        or len(launch.members) != 1
+        or Kind.CODEX_TERMINAL in roots
+    ):
+        return False
+    server = roots.get(Kind.CODEX_SERVER)
+    if server is None:
+        return True
+    try:
+        return all(pin == server or server.pid in ancestors(pin.pid, table) for pin in launch.live)
+    except ValueError:
+        return False
+
+
+def pi_start_times(launches: Iterable[Launch]) -> dict[tuple[str, str | None], int]:
+    latest: dict[tuple[str, str | None], int] = {}
+    for launch in launches:
+        if launch.primary.kind is Kind.PI:
+            key = launch.key[0], launch.primary.session
+            latest[key] = max(latest.get(key, 0), launch.latest_start)
+    return latest
+
+
+def unpinned_start_coverage(
+    starts: Sequence[DispatchStart],
+    by_key: Mapping[LaunchKey, Launch],
+    table: Mapping[int, Process],
+    now: int,
+) -> tuple[set[LaunchKey], set[str]]:
+    if not starts:
+        return set(), set()
+    pi_times = pi_start_times(by_key.values())
+    settled_servers: set[LaunchKey] = set()
+    issues: set[str] = set()
+    for start in starts:
+        live_roots = {role: root for role, root in start.roots.items() if root.live(table)}
+        latest_root = max((root.started_at for root in live_roots.values()), default=0)
+        launch = (
+            by_key.get((start.agent, "codex", start.token)) if start.harness == "codex" else None
+        )
+        if start.harness == "pi":
+            latest_record = max(
+                pi_times.get((start.agent, sid), 0) for sid in (str(UUID(start.token)), None)
+            )
+        else:
+            latest_record = launch.latest_start if launch is not None else 0
+        latest_start = max(latest_root, latest_record)
+        if latest_start and now - latest_start < STARTUP_GRACE:
+            issues.add("dispatch_start_unverified")
+        elif launch is not None and can_report_lone_server(launch, live_roots, table):
+            settled_servers.add(launch.key)
+    return settled_servers, issues
+
+
+def unready_dispatch_issue(attempt: DispatchAttempt, launch: Launch | None, now: int) -> str | None:
+    deadline = attempt.readiness_deadline
+    if attempt.readiness != "failed" and (deadline is None or now < deadline):
+        return "dispatch_start_unverified"
+    if launch is None or not matches_pins(launch, attempt):
+        return "dispatch_identity_conflict"
+    return None
 
 
 def dispatch_coverage(
     rows: Sequence[Mapping[str, object]],
     launches: Sequence[Launch],
-    bindings: Mapping[str, Binding],
-    matched: Mapping[str, Launch],
+    bound_launches: Mapping[LaunchKey, Binding],
     table: Mapping[int, Process],
-) -> tuple[set[LaunchKey], set[str]]:
+    now: int,
+) -> tuple[set[LaunchKey], set[LaunchKey], set[str]]:
     attempts = [dispatch_attempt(row) for row in rows]
     launch_keys = [attempt.key for attempt in attempts if attempt.key is not None]
     all_pins = [pin for attempt in attempts for pin in attempt.generations]
     if len(set(launch_keys)) != len(launch_keys) or len(set(all_pins)) != len(all_pins):
         raise ValueError("overlapping dispatch attempts")
     by_key = {launch.key: launch for launch in launches}
+    starts = [
+        attempt.start for attempt in attempts if attempt.key is None and attempt.start is not None
+    ]
+    settled_servers, issues = unpinned_start_coverage(starts, by_key, table, now)
     accounted: set[LaunchKey] = set()
-    issues: set[str] = set()
     for attempt in attempts:
         key = attempt.key
         if key is None:
-            if attempt.start_marked:
-                issues.add("dispatch_start_unverified")
             continue
         pins = attempt.generations
         live = {pin for pin in pins if pin.live(table)}
@@ -508,10 +627,10 @@ def dispatch_coverage(
         if not live and launch is None:
             continue
         if attempt.state == "unknown":
-            issues.add("dispatch_start_unverified")
+            if issue := unready_dispatch_issue(attempt, launch, now):
+                issues.add(issue)
             continue
-        binding = bindings[key[0]] if launch is not None and matched.get(key[0]) == launch else None
-        if launch is None or not matches_dispatch(launch, attempt, binding):
+        if launch is None or not matches_dispatch(launch, attempt, bound_launches.get(key)):
             issues.add("dispatch_identity_conflict")
             continue
         if launch.ended():
@@ -519,7 +638,7 @@ def dispatch_coverage(
         if attempt.state != "live" or live != pins or launch.latest_end is not None:
             issues.add("dispatch_exit_unverified")
         accounted.add(key)
-    return accounted, issues
+    return accounted, settled_servers, issues
 
 
 def report(
@@ -536,13 +655,20 @@ def classify(
     *,
     attempts: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object]:
-    launches, issues = observed_launches(members, table)
+    launches, incomplete, issues = observed_launches(members, table)
     launches, matched, coverage = reconcile(launches, current)
     issues.update(coverage)
+    bound_launches = {launch.key: current[agent] for agent, launch in matched.items()}
+    if incomplete:
+        issues.add("incomplete_codex_launch")
     try:
-        accounted, dispatch_issues = dispatch_coverage(attempts, launches, current, matched, table)
+        accounted, settled_servers, dispatch_issues = dispatch_coverage(
+            attempts, launches, bound_launches, table, now
+        )
     except (KeyError, TypeError, ValueError):
         return report("partial", issues | {"dispatch_snapshot_invalid"})
+    if incomplete and incomplete <= settled_servers:
+        issues.remove("incomplete_codex_launch")
     issues.update(dispatch_issues)
     findings = []
     for launch in launches:
