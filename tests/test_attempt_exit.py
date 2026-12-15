@@ -43,7 +43,7 @@ def test_another_receipt_cannot_verify_this_exit(worker: Worker, receipt: str) -
 def test_each_original_generation_keeps_the_attempt_pending(
     worker: Worker, receipt: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    origins = {10} if worker.harness == "pi" else {10, 11, 20, 21}
+    origins = {"pi": {10}, "claude": {10, 11}, "codex": {10, 11, 20, 21}}[worker.harness]
     first = verify_exit(worker.directory, receipt)
     assert not first.exited
     assert {pin.pid for pin in first.remaining} == origins

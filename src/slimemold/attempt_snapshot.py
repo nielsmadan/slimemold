@@ -71,8 +71,8 @@ def start_evidence(
     agent, harness, marker = start
     if (
         not valid_name(agent)
-        or harness not in ("codex", "pi")
-        or marker != (attempt if harness == "pi" else attempt[:8])
+        or harness not in ("codex", "pi", "claude")
+        or marker != (attempt[:8] if harness == "codex" else attempt)
         or (launch and launch.key[:2] != (agent, harness))
         or (launch and harness == "codex" and launch.key[2] != marker)
     ):
@@ -161,8 +161,8 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if outcome == "verified":
             if not isinstance(sid, str) or str(UUID(sid)) != sid or launch is None:
                 raise ValueError("verified readiness lacks a valid launch or native session")
-            if launch.key[1] == "pi" and UUID(sid) != UUID(attempt):
-                raise ValueError("Pi session differs from its attempt")
+            if launch.key[1] != "codex" and UUID(sid) != UUID(attempt):
+                raise ValueError("native session differs from its attempt")
             state = "live"
         if attempt in finishes:
             checked_id(finish, "finish receipt")

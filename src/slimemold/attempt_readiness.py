@@ -127,7 +127,7 @@ def harness_process(launch: PinnedLaunch) -> ProcessPin:
     return next(
         p
         for p in launch.processes
-        if p.role == Kind.PI or (p.role == Kind.CODEX_SERVER and p.part == "child")
+        if p.role == Kind.PI or (p.role in (Kind.CODEX_SERVER, Kind.CLAUDE) and p.part == "child")
     )
 
 
@@ -194,8 +194,8 @@ def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: boo
         canonical = None
     if not canonical or sid != canonical or sum(p.get("route") == sid for p in people) != 1:
         raise RouteMismatch("task handle has no unique native route")
-    if harness == "pi" and sid != str(UUID(attempt)):
-        raise RouteMismatch("task handle routes to a different Pi session")
+    if harness != "codex" and sid != str(UUID(attempt)):
+        raise RouteMismatch(f"task handle routes to a different {harness.capitalize()} session")
     if caller:
         who = service(call, "bellhop", "whoami").get("session")
         if (
@@ -232,8 +232,12 @@ def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> s
         raise RouteMismatch("native session has a different Bellhop route")
     if routes[0].get("reachable") is not True:
         return None
-    expected_route = "pi-extension" if harness == "pi" else "codex-app-server"
-    if routes[0].get("route") != expected_route:
+    transports = {
+        "pi": ("pi-extension",),
+        "codex": ("codex-app-server",),
+        "claude": ("claude-relay", "claude-socket"),
+    }
+    if routes[0].get("route") not in transports[harness]:
         raise RouteMismatch("unexpected Bellhop transport for the native session")
     return sid
 

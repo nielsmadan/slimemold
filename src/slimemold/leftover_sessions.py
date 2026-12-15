@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 from uuid import UUID
 
-from slimemold.launch_records import Kind, check_directory, read_member, session_id
+from slimemold.launch_records import Kind, check_directory, dispatch_roles, read_member, session_id
 from slimemold.layout import valid_name
 from slimemold.self_exit import Process, ancestors
 
@@ -448,7 +448,7 @@ def dispatch_start(row: object) -> DispatchStart | None:
     if (
         not isinstance(agent, str)
         or not valid_name(agent)
-        or harness not in ("pi", "codex")
+        or harness not in ("pi", "codex", "claude")
         or not isinstance(token, str)
         or not re.fullmatch(rf"[0-9a-f]{{{width}}}", token)
         or not isinstance(roots, dict)
@@ -486,9 +486,13 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     if not isinstance(key, list):
         raise TypeError("invalid dispatch launch key")
     agent, harness, launch = key
-    if not isinstance(agent, str) or not isinstance(launch, str) or harness not in ("pi", "codex"):
+    if (
+        not isinstance(agent, str)
+        or not isinstance(launch, str)
+        or harness not in ("pi", "codex", "claude")
+    ):
         raise ValueError("invalid dispatch launch key")
-    roles = {Kind.PI} if harness == "pi" else {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
+    roles = dispatch_roles(harness)
     if members.keys() != roles:
         raise ValueError("incomplete dispatch launch")
     if start is not None and (
@@ -546,11 +550,11 @@ def can_report_lone_server(
         return False
 
 
-def pi_start_times(launches: Iterable[Launch]) -> dict[tuple[str, str | None], int]:
-    latest: dict[tuple[str, str | None], int] = {}
+def session_start_times(launches: Iterable[Launch]) -> dict[tuple[str, str, str | None], int]:
+    latest: dict[tuple[str, str, str | None], int] = {}
     for launch in launches:
-        if launch.primary.kind is Kind.PI:
-            key = launch.key[0], launch.primary.session
+        if launch.primary.kind in (Kind.PI, Kind.CLAUDE):
+            key = launch.key[0], launch.key[1], launch.primary.session
             latest[key] = max(latest.get(key, 0), launch.latest_start)
     return latest
 
@@ -563,7 +567,7 @@ def unpinned_start_coverage(
 ) -> tuple[set[LaunchKey], set[str]]:
     if not starts:
         return set(), set()
-    pi_times = pi_start_times(by_key.values())
+    session_times = session_start_times(by_key.values())
     settled_servers: set[LaunchKey] = set()
     issues: set[str] = set()
     for start in starts:
@@ -572,9 +576,10 @@ def unpinned_start_coverage(
         launch = (
             by_key.get((start.agent, "codex", start.token)) if start.harness == "codex" else None
         )
-        if start.harness == "pi":
+        if start.harness != "codex":
             latest_record = max(
-                pi_times.get((start.agent, sid), 0) for sid in (str(UUID(start.token)), None)
+                session_times.get((start.agent, start.harness, sid), 0)
+                for sid in (str(UUID(start.token)), None)
             )
         else:
             latest_record = launch.latest_start if launch is not None else 0

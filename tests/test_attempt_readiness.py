@@ -1,11 +1,14 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 
 from dispatch_fixture import STAMP, Worker
+from slimemold import attempt_readiness
+from slimemold.attempt_members import recover_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
 from slimemold.self_exit import Process
@@ -237,8 +240,8 @@ def test_handle_cannot_move_to_another_thread_after_challenge_is_bound(
     ("field", "value", "reason"),
     [
         ("agent", "another-worker", "native session has a different Bellhop route"),
-        ("harness", "claude", "native session has a different Bellhop route"),
-        ("route", "claude-relay", "unexpected Bellhop transport for the native session"),
+        ("harness", "other", "native session has a different Bellhop route"),
+        ("route", "other", "unexpected Bellhop transport for the native session"),
     ],
 )
 def test_bellhop_must_route_to_the_unnamed_session_of_the_expected_harness(
@@ -270,11 +273,11 @@ def test_join_requires_one_agent_handle_for_the_route(worker: Worker, another_ha
     assert worker.keys == []
 
 
-@pytest.mark.parametrize("worker", ["pi"], indirect=True)
-def test_pi_reports_must_name_the_session_requested_at_launch(worker: Worker) -> None:
+@pytest.mark.parametrize("worker", ["pi", "claude"], indirect=True)
+def test_reports_must_name_the_session_requested_at_launch(worker: Worker) -> None:
     worker.move_handle_to(str(uuid4()))
     assert worker.check() == Readiness(
-        "failed", "task handle routes to a different Pi session", None
+        "failed", f"task handle routes to a different {worker.harness.capitalize()} session", None
     )
     assert worker.keys == []
 
@@ -336,3 +339,31 @@ def test_unrecognized_delivery_state_cannot_confirm_an_answer(
     assert worker.check() == Readiness(
         "failed", "startup delivery was not confirmed by deadline", worker.sid
     )
+
+
+@pytest.mark.parametrize("worker", ["claude"], indirect=True)
+def test_claude_socket_route_needs_confirmed_delivery_and_answer(worker: Worker) -> None:
+    worker.routes[0]["route"] = "claude-socket"
+    worker.confirmation = "sent"
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "waiting"
+    worker.confirmation = "confirmed"
+    assert worker.check().state == "ready"
+
+
+@pytest.mark.parametrize("worker", ["claude"], indirect=True)
+def test_claude_report_cannot_name_the_launcher_host(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = recover_launch(worker.directory, worker.attempt)
+    assert launch is not None
+    host = worker.table[worker.native].parent
+    worker.report["process"]["pid"] = host
+    host_first = replace(
+        launch, processes=tuple(sorted(launch.processes, key=lambda pin: pin.pid != host))
+    )
+    monkeypatch.setattr(attempt_readiness, "recover_launch", lambda *_: host_first)
+    assert worker.check() == Readiness(
+        "failed", "native session does not uniquely match the pinned harness process", None
+    )
+    assert worker.keys == []

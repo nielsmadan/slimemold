@@ -242,7 +242,7 @@ def test_damage_to_uncheckpointed_attempt_is_unavailable(tmp_path: Path, damage:
 @pytest.mark.parametrize("conflict", ["agent", "harness", "token"])
 def test_start_marker_must_agree_with_pins(worker: Worker, conflict: str) -> None:
     attempt = worker.attempt
-    marker = attempt if worker.harness == "pi" else attempt[:8]
+    marker = attempt[:8] if worker.harness == "codex" else attempt
     with transaction(worker.directory, initialize=False) as db:
         db.execute(STARTS)
         db.execute(ROOTS)
@@ -263,10 +263,11 @@ def test_start_marker_must_agree_with_pins(worker: Worker, conflict: str) -> Non
     assert read_snapshot(worker.directory) is None
 
 
-def test_pi_readiness_requires_its_own_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("harness", ["pi", "claude"])
+def test_readiness_requires_its_requested_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
 ) -> None:
-    worker = Worker(tmp_path, "pi", monkeypatch)
+    worker = Worker(tmp_path, harness, monkeypatch)
     assert worker.check().state == "waiting" and worker.answer().state == "ready"
     with transaction(tmp_path, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET session=?", (str(uuid4()),))

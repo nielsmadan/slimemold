@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -5,10 +6,11 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 
-from slimemold import attempt_members, launch_records
+from slimemold import attempt_members, attempt_start, launch_records
 from slimemold.attempt_members import StartedMember, pin_launch, recover_launch
 from slimemold.dispatch import NAME, Request, begin_attempt, record_request
 from slimemold.launch_records import Kind
@@ -205,3 +207,35 @@ def test_ended_record_cannot_be_pinned_even_while_process_exists(fixture: Fixtur
     with pytest.raises(ValueError, match="differs from"):
         pin_launch(f.directory, f.attempt, PI, {Kind.PI: pi})
     assert recover_launch(f.directory, f.attempt) is None
+
+
+def test_claude_pin_requires_its_requested_native_session(fixture: Fixture) -> None:
+    f = fixture
+    key = ("worker", "claude", "a" * 32)
+    seen, path = f.launch(key, Kind.CLAUDE, 10)
+    record = launch_records.read_member(path)
+    record["session_id"] = "00000000-0000-0000-0000-000000000000"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="different native session"):
+        pin_launch(f.directory, f.attempt, key, {Kind.CLAUDE: seen})
+    assert recover_launch(f.directory, f.attempt) is None
+
+
+def test_reconcile_selects_the_requested_claude_session_under_the_start_root(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    f.table[1] = Process(0, datetime.fromtimestamp(STAMP, UTC), "root")
+    expected = ("worker", "claude", "a" * 32)
+    neighbor = ("worker", "claude", "b" * 32)
+    for key, pid, session in ((expected, 10, str(UUID(f.attempt))), (neighbor, 20, str(uuid4()))):
+        _, path = f.launch(key, Kind.CLAUDE, pid)
+        record = launch_records.read_member(path)
+        record["session_id"] = session
+        path.write_text(json.dumps(record))
+    monkeypatch.setattr(attempt_start, "processes", lambda: f.table)
+    launch = attempt_start.reconcile(
+        f.directory, f.attempt, "worker", "claude", {Kind.CLAUDE: Generation(1, STAMP)}
+    )
+    assert launch is not None and launch.key == expected
+    assert {pin.pid for pin in launch.processes} == {10, 11}

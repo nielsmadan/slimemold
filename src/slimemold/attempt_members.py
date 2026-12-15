@@ -4,9 +4,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
+from uuid import UUID
 
 from slimemold.dispatch import checked_id, transaction
-from slimemold.launch_records import Kind
+from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import (
     Generation,
@@ -69,11 +70,10 @@ def expected_roles(key: LaunchKey) -> set[Kind]:
     agent, harness, launch_id = key
     if not valid_name(agent):
         raise ValueError("invalid launch agent")
-    if harness == "pi" and re.fullmatch(r"[0-9a-f]{32}", launch_id):
-        return {Kind.PI}
-    if harness == "codex" and re.fullmatch(r"[0-9a-f]{8}", launch_id):
-        return {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
-    raise ValueError("invalid dispatch launch key")
+    width = 8 if harness == "codex" else 32
+    if not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch_id):
+        raise ValueError("invalid dispatch launch key")
+    return dispatch_roles(harness)
 
 
 def checked_launch(key: LaunchKey, pins: tuple[ProcessPin, ...]) -> PinnedLaunch:
@@ -103,7 +103,9 @@ def match_member(record: Member, started: StartedMember) -> list[ProcessPin]:
     ]
 
 
-def observe(directory: Path, key: LaunchKey, started: Mapping[Kind, StartedMember]) -> PinnedLaunch:
+def observe(
+    directory: Path, key: LaunchKey, started: Mapping[Kind, StartedMember], attempt: str
+) -> PinnedLaunch:
     roles = expected_roles(key)
     if roles != started.keys():
         raise ValueError("incomplete launcher observation")
@@ -118,6 +120,8 @@ def observe(directory: Path, key: LaunchKey, started: Mapping[Kind, StartedMembe
         raise ValueError("incomplete or duplicate launch members")
     if any(r.key != key for r in records) or not consistent_pair(records):
         raise ValueError("inconsistent launch members")
+    if key[1] == "claude" and records[0].session != str(UUID(attempt)):
+        raise ValueError("Claude launch record names a different native session")
     pins = tuple(pin for record in records for pin in match_member(record, started[record.kind]))
     result = checked_launch(key, pins)
     table = processes()
@@ -183,7 +187,7 @@ def pin_launch(
     checked_id(attempt_id, "attempt ID")
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
-        launch = observe(directory / "launches", key, started)
+        launch = observe(directory / "launches", key, started, attempt_id)
         if has_ownership_tables(db):
             previous = stored(db, attempt_id)
             if previous is not None:
