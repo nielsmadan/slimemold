@@ -59,22 +59,33 @@ def read_brief(path: Path) -> str:
 
 @contextmanager
 def transaction(
-    directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
+    directory: Path,
+    *,
+    initialize: bool,
+    timeout: float = 5.0,
+    exclusive: bool = False,
+    read_only: bool = False,
 ) -> Iterator[sqlite3.Connection]:
+    if read_only and (initialize or exclusive):
+        raise ValueError("a read-only dispatch transaction cannot initialize or lock exclusively")
     path = directory / NAME
-    flags = os.O_RDWR | os.O_NOFOLLOW
+    flags = (os.O_RDONLY if read_only else os.O_RDWR) | os.O_NOFOLLOW
     if initialize:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags |= os.O_CREAT
     os.close(os.open(path, flags, 0o600))
+    mode = "ro" if read_only else "rw"
     with (
         closing(
-            sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
+            sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=timeout)
         ) as db,
         db,
     ):
         db.execute("PRAGMA foreign_keys = ON")
-        db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
+        if read_only:
+            db.execute("BEGIN")
+        else:
+            db.execute("BEGIN EXCLUSIVE" if exclusive else "BEGIN IMMEDIATE")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if (
             initialize

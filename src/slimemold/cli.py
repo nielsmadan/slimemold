@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from slimemold import (
     __version__,
+    attempt_drop,
     attempt_readiness,
     clock_install,
     cycle,
@@ -160,11 +161,14 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     dispatch.add_argument("--brief", type=Path, required=True, help="UTF-8 task brief")
     dispatch.add_argument("--state-dir", type=Path, help="clock state directory")
 
-    spore = commands.add_parser("spore", help="report from a dispatched task session")
+    spore = commands.add_parser("spore", help="report on a dispatched task attempt")
     actions = spore.add_subparsers(dest="spore_action", required=True)
     answer = actions.add_parser("answer", help="answer the startup challenge from this session")
     answer.add_argument("attempt", help="attempt ID in the startup check")
     answer.add_argument("challenge", help="challenge in the startup check")
+    drop = actions.add_parser("drop", help="record the dispatching lead's drop decision")
+    drop.add_argument("attempt", help="exact dispatch attempt ID")
+    drop.add_argument("--reason", required=True, help="reason for dropping the attempt")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -924,6 +928,23 @@ def run_spore_answer(args: argparse.Namespace) -> int:
     return int(result.state == "failed")
 
 
+def run_spore_drop(args: argparse.Namespace) -> int:
+    try:
+        decision = attempt_drop.record_drop(
+            clock_state_dir(None), args.attempt, args.reason, calling_agent
+        )
+    except STORE_ERRORS as exc:
+        print(f"slimemold spore drop: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"attempt": args.attempt, "decision": decision}))
+    return 0
+
+
+def run_spore(args: argparse.Namespace) -> int:
+    commands = {"answer": run_spore_answer, "drop": run_spore_drop}
+    return commands[args.spore_action](args)
+
+
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
@@ -1288,7 +1309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
         "dispatch": lambda: run_dispatch(args),
-        "spore": lambda: run_spore_answer(args),
+        "spore": lambda: run_spore(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
         "cycle": lambda: run_cycle(args),
