@@ -10,7 +10,6 @@ from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch, 
 from slimemold.clock_io import JSON, inventory, message_object, rows
 from slimemold.dispatch import checked_id, transaction
 from slimemold.launch_records import Kind
-from slimemold.leftover_sessions import Generation
 from slimemold.self_exit import Process, ancestors, processes
 
 Call = Callable[[tuple[str, ...]], JSON]
@@ -129,12 +128,8 @@ def harness_process(launch: PinnedLaunch) -> ProcessPin:
 
 def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process]:
     table = processes()
-    owners = {p.role: p.pid for p in launch.processes if p.part == "owner"}
-    for p in launch.processes:
-        if not Generation(p.pid, p.started_at).live(table):
-            raise RouteMismatch(f"a pinned process exited before {phase}")
-        if p.part == "child" and table[p.pid].parent != owners[p.role]:
-            raise RouteMismatch("a pinned process changed parent")
+    if reason := launch.process_mismatch(table, phase=phase):
+        raise RouteMismatch(reason)
     return table
 
 

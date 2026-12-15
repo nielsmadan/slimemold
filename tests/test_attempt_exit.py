@@ -5,38 +5,23 @@ from uuid import uuid4
 
 import pytest
 
-from dispatch_fixture import STAMP, Worker
-from slimemold import attempt_exit, attempt_finish
+from dispatch_fixture import STAMP, Worker, finish_worker
+from slimemold import attempt_exit
 from slimemold.attempt_exit import ExitCheck, verify_exit
-from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
 from slimemold.dispatch import transaction
 from slimemold.self_exit import Process
 
 
-def finish(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
-    monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
-    assert worker.check().state == "waiting"
-    assert worker.answer().state == "ready"
-    report = FinishReport("dropped", "Withdrawn", {"decision": "fixture decision"})
-    return finish_attempt(
-        worker.directory,
-        report,
-        worker.call,
-        lambda task: Completion(task, Dropped(task.lead, "fixture decision")),
-    )
-
-
 @pytest.fixture
 def receipt(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
-    return finish(worker, monkeypatch)
+    return finish_worker(worker, monkeypatch)
 
 
 def test_one_exit_preserves_the_other_finished_workers_pins(
     worker: Worker, receipt: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    other = Worker(worker.directory, "pi", monkeypatch, task="other", first_pid=30)
-    other_receipt = finish(other, monkeypatch)
+    other = Worker(worker.directory, "pi", monkeypatch, task="other", first_process=(30, STAMP))
+    other_receipt = finish_worker(other, monkeypatch)
     assert verify_exit(worker.directory, receipt).exited
     live = verify_exit(worker.directory, other_receipt)
     assert live.finish_receipt == other_receipt
