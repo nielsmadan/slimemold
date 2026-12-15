@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from dispatch_fixture import Worker
+from dispatch_fixture import Worker, finish_worker
 from slimemold import attempt_exit, attempt_finish, attempt_snapshot
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
@@ -203,6 +203,7 @@ def test_unsafe_or_inconsistent_store_cannot_hide_attempts(tmp_path: Path, probl
 @pytest.mark.parametrize("damage", ["header", "frame", "truncated"])
 def test_damage_to_uncheckpointed_attempt_is_unavailable(tmp_path: Path, damage: str) -> None:
     receipt = record_request(tmp_path, REQ)
+    second = record_request(tmp_path, Request("project", "second", "lead", "profile", "Fixture"))
     path = tmp_path / NAME
     copied = tmp_path / "copy"
     copied.mkdir()
@@ -211,9 +212,10 @@ def test_damage_to_uncheckpointed_attempt_is_unavailable(tmp_path: Path, damage:
         writer.execute("BEGIN")
         writer.execute("SELECT receipt FROM requests").fetchall()
         attempt = begin_attempt(tmp_path, receipt)
+        later = begin_attempt(tmp_path, second)
         for name in (NAME, NAME + "-wal"):
             shutil.copy2(tmp_path / name, copied / name)
-    assert [r["attempt"] for r in snapshot(copied)["attempts"]] == [attempt.id]
+    assert {r["attempt"] for r in snapshot(copied)["attempts"]} == {attempt.id, later.id}
     wal = copied / (NAME + "-wal")
     data = bytearray(wal.read_bytes())
     if damage == "truncated":
@@ -256,4 +258,53 @@ def test_pi_readiness_requires_its_own_session(
     assert worker.check().state == "waiting" and worker.answer().state == "ready"
     with transaction(tmp_path, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET session=?", (str(uuid4()),))
+    assert read_snapshot(tmp_path) is None
+
+
+def test_finished_attempt_with_unverified_readiness_is_unavailable(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finish_worker(worker, monkeypatch)
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET answered=0")
+    assert read_snapshot(worker.directory) is None
+
+
+def test_verified_readiness_without_a_pinned_launch_is_unavailable(worker: Worker) -> None:
+    assert worker.check().state == "waiting" and worker.answer().state == "ready"
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("DELETE FROM attempt_processes")
+        db.execute("DELETE FROM attempt_launches")
+    assert read_snapshot(worker.directory) is None
+
+
+def test_start_schema_requires_both_tables(tmp_path: Path) -> None:
+    begin_attempt(tmp_path, record_request(tmp_path, REQ))
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(STARTS)
+    assert read_snapshot(tmp_path) is None
+
+
+def test_attempt_tables_without_attempts_are_unavailable(tmp_path: Path) -> None:
+    record_request(tmp_path, REQ)
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+    assert read_snapshot(tmp_path) is None
+
+
+def test_codex_launch_id_must_match_start_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Worker(tmp_path, "codex", monkeypatch)
+    marker = worker.attempt[:8]
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)",
+            (worker.attempt, "worker", "codex", marker),
+        )
+        different_id = f"{int(marker, 16) ^ 1:08x}"
+        db.execute("UPDATE attempt_launches SET launch_id=?", (different_id,))
     assert read_snapshot(tmp_path) is None
