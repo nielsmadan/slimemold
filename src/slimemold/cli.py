@@ -17,6 +17,7 @@ from uuid import uuid4
 from slimemold import (
     __version__,
     clock_install,
+    cycle,
     leftover_alerts,
     leftover_coverage,
     poll_memory,
@@ -193,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_dispatch(commands)
     terminal.add_parsers(commands)
+    cycle.add_parsers(commands)
     add_poll(commands, config_home)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
@@ -1151,6 +1153,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dispatch": lambda: run_dispatch(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
+        "cycle": lambda: cycle.run_status(args),
     }
     if args.command in queries:
         return queries[args.command]()

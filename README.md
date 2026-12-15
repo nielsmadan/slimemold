@@ -449,6 +449,18 @@ The JSON document has `schema_version` 1, a `sessions` list with the same fields
 
 `attach NAME` takes an agent's exact name and replaces itself with `tmux -S <socket> attach-session -t <session ID>`, for the recorded server and the ID tmux gives the verified session. It refuses a name that is not an agent, has no tmux session, or whose tmux session could not be verified, and does not wait for hooklinesinker. Without a name it needs a terminal, lists only the sessions that can be attached to, and takes the number shown; the choice is verified again after you answer, and refused when the session changed in the meantime or could not be checked again; the message says which.
 
+### Before the machine goes down
+
+```sh
+slimemold cycle status
+slimemold cycle status --json
+slimemold cycle status --repo ~/notes --split-repo ~/state.git ~/state
+```
+
+`cycle status` answers one question: is anything of the fleet still running or unsaved? It reads and changes nothing. It prints whether starts are paused, every session Bellhop lists (a session that belongs to no agent is shown as `not a fleet agent`), what the [leftover-session](#leftover-sessions) observation says, and every git worktree that holds work found on no remote: changed or untracked files, or commits that no remote branch contains. The worktrees are those of the repositories directly inside `default_cwd` and each agent's `cwd`; `--repo` adds another repository, and `--split-repo GIT_DIR WORK_TREE` one whose git directory is kept apart from its files.
+
+It ends with `Nothing is open: the fleet is down and saved.` or with the list of what is open. Starts that are not paused count as open, since a message could start a session a moment later. What could not be read counts as open too, and is named on stderr: a session list Bellhop did not answer for is not an empty one. With `--json` the same is one document with `schema_version` 1 and the keys `paused` (true, false, or null when the pause policy could not be read), `sessions`, `leftovers`, `worktrees`, `problems` and `open`.
+
 ## Development
 
 ```

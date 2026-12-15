@@ -1,0 +1,298 @@
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from slimemold import service_policy
+from slimemold.bindings import BINDINGS_FILE
+from slimemold.clock_io import ServiceError, child_environment, identifier, inventory, request
+from slimemold.layout import load_agents, valid_name
+from slimemold.leftover_inventory import inspect as leftover_sessions
+from slimemold.sync import load_settings
+
+SCHEMA = 1
+GIT_TIMEOUT = 10
+SERVICE_TIMEOUT = 12
+TEXT_LIMIT = 60
+Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Document = dict[str, object]
+
+
+@dataclass(frozen=True)
+class Session:
+    session_id: str
+    agent: str | None
+    harness: str | None
+    phase: str | None
+    reachable: bool | None
+    title: str | None
+
+
+@dataclass(frozen=True)
+class Tree:
+    path: str
+    branch: str | None
+    changed: int
+    unpushed: int
+
+
+def text(row: Mapping[str, object], key: str) -> str | None:
+    value = row.get(key)
+    return value if isinstance(value, str) and value.isprintable() else None
+
+
+def session(row: Mapping[str, object]) -> Session:
+    agent = text(row, "agent")
+    if agent is not None and not valid_name(agent):
+        raise ValueError("invalid agent name in the session inventory")
+    reachable = row.get("reachable")
+    return Session(
+        identifier(row.get("session_id")),
+        agent,
+        text(row, "harness"),
+        text(row, "phase"),
+        reachable if isinstance(reachable, bool) else None,
+        text(row, "title"),
+    )
+
+
+def repositories(directories: Sequence[Path]) -> list[Path]:
+    found = {
+        child.resolve()
+        for directory in directories
+        if directory.is_dir()
+        for child in directory.iterdir()
+        if (child / ".git").exists()
+    }
+    return sorted(found)
+
+
+def worktree_paths(listing: str) -> list[str]:
+    return [
+        line.removeprefix("worktree ") for line in listing.split("\0") if line[:9] == "worktree "
+    ]
+
+
+def branch_of(status: Sequence[str]) -> str | None:
+    head = next((line[14:] for line in status if line.startswith("# branch.head ")), None)
+    return None if head in (None, "(detached)") else head
+
+
+def tree(path: str, git: Sequence[str], run: Run) -> Tree:
+    status = run([*git, "status", "--porcelain=v2", "--branch"])
+    ahead = run([*git, "rev-list", "--count", "HEAD", "--not", "--remotes"])
+    if status.returncode or not ahead.stdout.strip().isdecimal():
+        raise ValueError("git could not read it")
+    lines = status.stdout.splitlines()
+    changed = sum(1 for line in lines if line and not line.startswith("#"))
+    return Tree(path, branch_of(lines), changed, int(ahead.stdout))
+
+
+def trees(repository: Path, run: Run) -> tuple[list[Tree], list[str]]:
+    try:
+        listed = run(["git", "-C", str(repository), "worktree", "list", "--porcelain", "-z"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], [f"{repository}: {exc}"]
+    if listed.returncode:
+        return [], [f"{repository}: git could not list its worktrees"]
+    found: list[Tree] = []
+    problems: list[str] = []
+    for path in worktree_paths(listed.stdout):
+        more, noted = checked(path, ["git", "-C", path], run)
+        found.extend(more)
+        problems.extend(noted)
+    return found, problems
+
+
+def checked(path: str, git: Sequence[str], run: Run) -> tuple[list[Tree], list[str]]:
+    try:
+        return [tree(path, git, run)], []
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return [], [f"{path}: {exc}"]
+
+
+def split_tree(git_dir: Path, work_tree: Path, run: Run) -> tuple[list[Tree], list[str]]:
+    git = ["git", "--git-dir", str(git_dir), "--work-tree", str(work_tree)]
+    return checked(str(work_tree), git, run)
+
+
+def unsaved(found: Sequence[Tree]) -> list[Tree]:
+    return [item for item in found if item.changed or item.unpushed]
+
+
+def open_points(document: Mapping[str, object]) -> list[str]:
+    sessions: list[Mapping[str, object]] = document["sessions"]  # type: ignore[assignment]
+    leftovers: Mapping[str, object] = document["leftovers"]  # type: ignore[assignment]
+    work: list[Mapping[str, object]] = document["worktrees"]  # type: ignore[assignment]
+    problems: list[str] = document["problems"]  # type: ignore[assignment]
+    fleet = [str(item["agent"]) for item in sessions if item["agent"]]
+    others = sum(1 for item in sessions if not item["agent"])
+    points = [
+        *([f"sessions still running: {', '.join(sorted(fleet))}"] if fleet else []),
+        *([f"sessions that are not fleet agents: {others}"] if others else []),
+        *(
+            [f"leftover observation is {leftovers['status']}"]
+            if leftovers["status"] != "ok" or leftovers["issues"]
+            else []
+        ),
+        *(
+            [f"leftover sessions reported: {leftovers['findings']}"]
+            if leftovers["findings"]
+            else []
+        ),
+        *([f"worktrees holding work that is on no remote: {len(work)}"] if work else []),
+        *([f"could not be read: {len(problems)}"] if problems else []),
+    ]
+    return points if document["paused"] is True else ["starts are not paused", *points]
+
+
+def picture(
+    listed: Sequence[Session],
+    paused: bool | None,
+    leftovers: Mapping[str, object],
+    found: Sequence[Tree],
+    problems: Sequence[str],
+) -> Document:
+    findings = leftovers.get("findings")
+    document: Document = {
+        "schema_version": SCHEMA,
+        "paused": paused,
+        "sessions": [
+            asdict(item) for item in sorted(listed, key=lambda s: (s.agent or "~", s.session_id))
+        ],
+        "leftovers": {
+            "status": leftovers.get("status"),
+            "issues": leftovers.get("issues"),
+            "findings": len(findings) if isinstance(findings, list) else 0,
+        },
+        "worktrees": [asdict(item) for item in unsaved(found)],
+        "problems": list(problems),
+    }
+    return {**document, "open": open_points(document)}
+
+
+def printable(value: object) -> str:
+    return "".join(ch if ch.isprintable() else "?" for ch in str(value))
+
+
+def shown(value: object) -> str:
+    cleaned = printable(value)
+    return cleaned if len(cleaned) <= TEXT_LIMIT else cleaned[: TEXT_LIMIT - 1] + "…"
+
+
+def lines(document: Mapping[str, object]) -> list[str]:
+    sessions: list[Mapping[str, object]] = document["sessions"]  # type: ignore[assignment]
+    work: list[Mapping[str, object]] = document["worktrees"]  # type: ignore[assignment]
+    points: list[str] = document["open"]  # type: ignore[assignment]
+    paused = {True: "paused", False: "not paused", None: "unknown"}[document["paused"]]  # type: ignore[index]
+    running = [
+        f"  {shown(item['agent'] or 'not a fleet agent')}  {shown(item['harness'] or '?')}  "
+        f"{shown(item['phase'] or '?')}  {shown(item['session_id'])}  {shown(item['title'] or '')}".rstrip()
+        for item in sessions
+    ]
+    holding = [
+        f"  {printable(item['path'])}  {shown(item['branch'] or 'detached')}  "
+        f"{item['changed']} changed, {item['unpushed']} commits on no remote"
+        for item in work
+    ]
+    verdict = (
+        ["Nothing is open: the fleet is down and saved."]
+        if not points
+        else ["Open:", *(f"  {shown(point)}" for point in points)]
+    )
+    return [
+        f"Starts: {paused}",
+        f"Sessions running: {len(sessions)}",
+        *running,
+        f"Worktrees with unsaved work: {len(work)}",
+        *holding,
+        *verdict,
+    ]
+
+
+def git(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(
+        list(argv),
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        capture_output=True,
+        text=True,
+        timeout=GIT_TIMEOUT,
+        check=False,
+    )
+
+
+def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    cycle = commands.add_parser("cycle", help="bring the whole fleet down in order and back up")
+    steps = cycle.add_subparsers(dest="cycle_command", required=True)
+    status = steps.add_parser("status", help="show what still runs and what is not saved")
+    status.add_argument("--config", type=Path, help="sync config to load")
+    status.add_argument("--json", action="store_true", help="print one JSON document")
+    status.add_argument(
+        "--repo", type=Path, action="append", default=[], help="another repository to check"
+    )
+    status.add_argument(
+        "--split-repo",
+        type=Path,
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("GIT_DIR", "WORK_TREE"),
+        help="a repository whose git directory is kept apart from its files",
+    )
+
+
+def observed_sessions(env: Mapping[str, str]) -> tuple[list[Session], list[str]]:
+    try:
+        reply = request(("bellhop", "sessions"), child_environment(env), SERVICE_TIMEOUT)
+        return [session(row) for row in inventory(reply, "sessions")], []
+    except (OSError, ValueError, ServiceError) as exc:
+        return [], [f"sessions unavailable: {exc}"]
+
+
+def observed_leftovers(env: Mapping[str, str], now: int) -> dict[str, object]:
+    state_home = Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    try:
+        return leftover_sessions(
+            state_home / "slimemold/clock/launches", state_home / BINDINGS_FILE, now
+        )
+    except Exception:  # noqa: BLE001
+        return {"status": "unavailable", "issues": ["observation_failed"], "findings": []}
+
+
+def run_status(args: argparse.Namespace) -> int:
+    home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    config: Path = args.config or home / "slimemold/config.toml"
+    try:
+        settings = load_settings(config)
+        agents = load_agents(settings.agents_dir)
+    except (OSError, ValueError) as exc:
+        print(f"slimemold cycle status: {exc}", file=sys.stderr)
+        return 1
+    places = [
+        settings.default_cwd,
+        *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd),
+    ]
+    listed, problems = observed_sessions(os.environ)
+    decision = service_policy.installed_start_decision().decision
+    paused = {"paused": True, "allowed": False}.get(decision)
+    found: list[Tree] = []
+    for repository in dict.fromkeys([*repositories(places), *(p.resolve() for p in args.repo)]):
+        more, noted = trees(repository, git)
+        found.extend(more)
+        problems.extend(noted)
+    for git_dir, work_tree in args.split_repo:
+        more, noted = split_tree(git_dir.resolve(), work_tree.resolve(), git)
+        found.extend(more)
+        problems.extend(noted)
+    document = picture(
+        listed, paused, observed_leftovers(os.environ, int(time.time())), found, problems
+    )
+    print(json.dumps(document) if args.json else "\n".join(lines(document)))
+    for problem in [] if args.json else problems:
+        print(f"problem: {printable(problem)}", file=sys.stderr)
+    return 0
