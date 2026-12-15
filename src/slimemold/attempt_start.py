@@ -6,7 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from slimemold.attempt_members import PinnedLaunch, StartedMember, pin_launch, recover_launch
+from slimemold.attempt_members import (
+    PinnedLaunch,
+    StartedMember,
+    has_ownership_tables,
+    pin_launch,
+    require_attempt,
+    stored,
+)
+from slimemold.attempt_readiness import load_exchange
 from slimemold.codex_transport import control_path
 from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind
@@ -168,11 +176,30 @@ def reconcile(
 
 
 def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> StartResult:
+    return _start_waiting(directory, receipt, launcher, deadline=None)
+
+
+def start_for_readiness(
+    directory: Path, receipt: str, launcher: FleetLauncher, *, deadline: int
+) -> StartResult:
+    if type(deadline) is not int or deadline <= 0:
+        raise ValueError("expected a positive readiness deadline")
+    return _start_waiting(directory, receipt, launcher, deadline=deadline)
+
+
+def _start_waiting(
+    directory: Path, receipt: str, launcher: FleetLauncher, *, deadline: int | None
+) -> StartResult:
     attempt_id = begin_attempt(directory, receipt).id
-    if existing := recover_launch(directory, attempt_id):
-        return StartResult(attempt_id, existing)
     launch_plan = None
+    saved_deadline = None
     with transaction(directory, initialize=False) as db:
+        require_attempt(db, attempt_id)
+        existing = stored(db, attempt_id) if has_ownership_tables(db) else None
+        if existing:
+            if deadline is not None:
+                load_exchange(db, attempt_id, None)
+            return StartResult(attempt_id, existing)
         table_count = db.execute(
             "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
             "name IN ('attempt_starts','attempt_roots')"
@@ -186,6 +213,13 @@ def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> Sta
             "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
             (attempt_id,),
         ).fetchone()
+        if deadline is not None:
+            exchange = load_exchange(db, attempt_id, deadline if row is None else None)
+            saved_deadline = exchange.deadline
+            if row is None and (
+                exchange.result().state != "waiting" or time.time() >= saved_deadline
+            ):
+                return StartResult(attempt_id, None)
         if row is None:
             data = db.execute(
                 "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
@@ -211,6 +245,8 @@ def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> Sta
                 )
             }
     if launch_plan is not None:
+        if saved_deadline is not None and time.time() >= saved_deadline:
+            return StartResult(attempt_id, None)
         roots = launch_roots(launcher, launch_plan)
         with transaction(directory, initialize=False) as db:
             db.executemany(

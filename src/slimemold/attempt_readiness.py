@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -52,6 +53,25 @@ class Exchange:
         return Readiness("waiting", detail, self.session)
 
 
+def load_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
+    db.execute(SCHEMA)
+    row = db.execute(
+        "SELECT deadline, challenge, session, delivered, answered, failure "
+        "FROM attempt_readiness WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is not None:
+        return Exchange(*row)
+    if type(deadline) is not int or deadline <= 0:
+        raise ValueError("expected an initialized startup check and a positive deadline")
+    exchange = Exchange(deadline, uuid4().hex, None, False, False, None)
+    db.execute(
+        "INSERT INTO attempt_readiness VALUES (?,?,?,NULL,0,0,NULL)",
+        (attempt, deadline, exchange.challenge),
+    )
+    return exchange
+
+
 def update(
     directory: Path,
     attempt: str,
@@ -62,22 +82,7 @@ def update(
     checked_id(attempt, "attempt ID")
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt)
-        db.execute(SCHEMA)
-        row = db.execute(
-            "SELECT deadline, challenge, session, delivered, answered, failure "
-            "FROM attempt_readiness WHERE attempt_id=?",
-            (attempt,),
-        ).fetchone()
-        if row is None:
-            if type(deadline) is not int or deadline <= 0:
-                raise ValueError("expected an initialized startup check and a positive deadline")
-            exchange = Exchange(deadline, uuid4().hex, None, False, False, None)
-            db.execute(
-                "INSERT INTO attempt_readiness VALUES (?,?,?,NULL,0,0,NULL)",
-                (attempt, deadline, exchange.challenge),
-            )
-        else:
-            exchange = Exchange(*row)
+        exchange = load_exchange(db, attempt, deadline)
         if exchange.result().state != "waiting":
             return exchange
         if time.time() >= exchange.deadline:
