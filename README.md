@@ -385,6 +385,21 @@ The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, fini
 
 The disposable Pi owner or Codex server host calls `accept_shutdown(directory, current_session, request_close)` in its own process. Supply a function that reads the launcher's current native session ID and a short callback bound to that Pi session or that Codex pair’s original handles. Keep these handles fixed while queuing the close. The callback receives the finish receipt as its idempotency key and must coalesce a repeat if it queued the close before raising or losing the acknowledgment. It runs under the dispatch transaction and must return before waiting for exit or calling back into the store. Only an intact launch can accept a new request. If one Codex member has already exited, `verify_exit` reports the surviving processes.
 
+### Reading dispatch attempts for health
+
+Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.
+
+Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the current store format, which has no durable transition timestamps.
+
+| State | Evidence |
+|---|---|
+| `unknown` | Readiness has yet to establish ownership, or it failed. The native session ID is null. |
+| `live` | A delivered startup challenge and verified answer identify the full native session at readiness. Health must match current processes independently. |
+| `finish_requested` | A durable finish receipt exists. Processes can still be running during shutdown. |
+| `verified_exit` | Exit verification recorded all pinned process generations gone. |
+
+After collecting health evidence, compare `read_version(clock_dir)` with the original snapshot’s entire version. A failed read or different token gives incomplete coverage. The recheck reads file metadata only and is meaningful after a successful snapshot. Treat the token fields as opaque and compare for equality. An atomic replacement changes the file identity. Commits from older writers, in-place rewrites, and WAL changes also invalidate the token. The reader opens SQLite only on private copies, leaving source files and sidecars untouched. The producer returns unavailable if SQLite cannot checkpoint the entire copied WAL, including when a reset leaves unused frames at its end. The database and WAL together must fit within the 64 MiB snapshot limit. Restore a WAL database and its matching sidecars together with writers stopped.
+
 ## At the terminal
 
 Commands for the person looking after the fleet.

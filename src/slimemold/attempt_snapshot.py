@@ -1,0 +1,199 @@
+import hashlib
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TypedDict
+from uuid import UUID
+
+from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
+from slimemold.clock_io import JSON
+from slimemold.dispatch import NAME, checked_id
+from slimemold.layout import valid_name
+from slimemold.leftover_sessions import (
+    Generation,
+    StoreVersion,
+    companion,
+    copy_snapshot_file,
+    database_file,
+    store_version,
+)
+
+
+class Version(TypedDict):
+    incarnation: str
+    revision: int
+
+
+class Snapshot(TypedDict):
+    version: Version
+    attempts: list[JSON]
+
+
+def source_version(path: Path) -> StoreVersion | None:
+    if database_file(path) is None:
+        if any(database_file(companion(path, suffix)) for suffix in ("-wal", "-journal", "-shm")):
+            raise ValueError("orphaned dispatch database sidecar")
+        return None
+    return store_version(path)
+
+
+def token(source: StoreVersion | None) -> Version:
+    if source is None:
+        return {"incarnation": "absent", "revision": 0}
+    db, _, _ = source
+    fingerprint = hashlib.sha256(json.dumps(source).encode()).digest()
+    return {
+        "incarnation": f"{db.device}:{db.inode}",
+        "revision": int.from_bytes(fingerprint, "big"),
+    }
+
+
+def members(launch: PinnedLaunch) -> dict[str, JSON]:
+    result: dict[str, JSON] = {}
+    for pin in launch.processes:
+        role = result.setdefault(pin.role.value, {"member_id": pin.nonce, "child": None})
+        role[pin.part] = Generation(pin.pid, pin.started_at).wire()
+    return result
+
+
+def check_start(
+    attempt: str, start: tuple[str, str, str] | None, launch: PinnedLaunch | None
+) -> None:
+    if start is not None:
+        agent, harness, marker = start
+        if (
+            not valid_name(agent)
+            or harness not in ("codex", "pi")
+            or marker != (attempt if harness == "pi" else attempt[:8])
+            or (launch and launch.key[:2] != (agent, harness))
+            or (launch and harness == "codex" and launch.key[2] != marker)
+        ):
+            raise ValueError("inconsistent dispatch start marker")
+
+
+def inventory(db: sqlite3.Connection) -> list[JSON]:
+    if db.execute("PRAGMA user_version").fetchone() != (1,):
+        raise ValueError("unsupported dispatch schema")
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    db.execute("SELECT project,task,lead,profile,brief,receipt FROM requests LIMIT 0")
+    ownership = has_ownership_tables(db)
+    if ("attempt_starts" in tables) != ("attempt_roots" in tables):
+        raise ValueError("incomplete dispatch start schema")
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("inconsistent dispatch relationships")
+    if "attempts" not in tables:
+        if any(name.startswith("attempt_") for name in tables):
+            raise ValueError("dispatch attempts table is missing")
+        return []
+    starts = (
+        {
+            attempt: (agent, harness, marker)
+            for attempt, agent, harness, marker in db.execute(
+                "SELECT attempt_id,agent,harness,token FROM attempt_starts"
+            )
+        }
+        if "attempt_starts" in tables
+        else {}
+    )
+    ready = (
+        dict(
+            db.execute(
+                "SELECT attempt_id,session FROM attempt_readiness "
+                "WHERE delivered=1 AND answered=1 AND failure IS NULL"
+            )
+        )
+        if "attempt_readiness" in tables
+        else {}
+    )
+    finishes = (
+        dict(db.execute("SELECT attempt_id,receipt FROM attempt_finishes"))
+        if "attempt_finishes" in tables
+        else {}
+    )
+    exits = (
+        {r[0] for r in db.execute("SELECT finish_receipt FROM attempt_exits")}
+        if "attempt_exits" in tables
+        else set()
+    )
+    result: list[JSON] = []
+    for attempt, project, task in db.execute(
+        "SELECT a.attempt_id,r.project,r.task FROM attempts a "
+        "JOIN requests r USING(receipt) ORDER BY a.attempt_id"
+    ):
+        checked_id(attempt, "attempt ID")
+        if not valid_name(project) or not valid_name(task):
+            raise ValueError("invalid dispatch task identity")
+        launch = stored(db, attempt) if ownership else None
+        check_start(attempt, starts.get(attempt), launch)
+        sid = ready.get(attempt)
+        finish = finishes.get(attempt)
+        state = "unknown"
+        if attempt in ready:
+            if not isinstance(sid, str) or str(UUID(sid)) != sid or launch is None:
+                raise ValueError("verified readiness lacks a valid launch or native session")
+            if launch.key[1] == "pi" and UUID(sid) != UUID(attempt):
+                raise ValueError("Pi session differs from its attempt")
+            state = "live"
+        if attempt in finishes:
+            checked_id(finish, "finish receipt")
+            if state != "live":
+                raise ValueError("finished attempt lacks verified readiness")
+            state = "verified_exit" if finish in exits else "finish_requested"
+        result.append(
+            {
+                "task": f"{project}/{task}",
+                "attempt": attempt,
+                "state": state,
+                "state_at": None,
+                "start_marked": attempt in starts,
+                "launch_key": list(launch.key) if launch else None,
+                "native_session_id": sid,
+                "members": members(launch) if launch else {},
+            }
+        )
+    return result
+
+
+def checkpoint_copy(db: sqlite3.Connection, wal_size: int) -> None:
+    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    busy, frames, applied = db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    # SQLite can silently ignore damaged frames when it rebuilds a WAL index.
+    if busy or frames <= 0 or frames != applied or wal_size != 32 + frames * (24 + page_size):
+        raise ValueError("dispatch WAL could not be fully recovered")
+
+
+def read_snapshot(directory: Path) -> Snapshot | None:
+    path = directory / NAME
+    try:
+        source = source_version(path)
+        attempts: list[JSON] = []
+        if source is not None:
+            database, wal, _ = source
+            with TemporaryDirectory(prefix="slimemold-dispatch-") as scratch:
+                copy = Path(scratch) / NAME
+                copy_snapshot_file(path, copy, database)
+                query = "?mode=ro&immutable=1"
+                if wal is not None and wal.size:
+                    copy_snapshot_file(companion(path, "-wal"), companion(copy, "-wal"), wal)
+                    query = "?mode=rw"
+                with closing(sqlite3.connect(copy.as_uri() + query, uri=True)) as db:
+                    db.execute("PRAGMA trusted_schema=OFF")
+                    if wal is not None and wal.size:
+                        checkpoint_copy(db, wal.size)
+                    db.execute("PRAGMA query_only=ON")
+                    db.execute("BEGIN")
+                    attempts = inventory(db)
+        if source != source_version(path):
+            return None
+        return {"version": token(source), "attempts": attempts}
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return None
+
+
+def read_version(directory: Path) -> Version | None:
+    try:
+        return token(source_version(directory / NAME))
+    except (OSError, ValueError):
+        return None
