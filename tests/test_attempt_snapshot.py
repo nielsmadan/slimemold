@@ -67,6 +67,7 @@ def test_requests_are_not_attempts_and_a_start_intent_survives_without_pins(tmp_
         "start_marked": False,
         "start": None,
         "readiness": "unobserved",
+        "readiness_deadline": None,
     }
     assert plain["version"] != version
     with transaction(tmp_path, initialize=False) as db:
@@ -99,11 +100,12 @@ def test_lifecycle_and_exact_member_evidence(
         "unobserved",
     )
     assert worker.check().state == "waiting"
-    assert snapshot(directory)["attempts"] == [row | {"readiness": "pending"}]
+    pending = row | {"readiness": "pending", "readiness_deadline": worker.deadline}
+    assert snapshot(directory)["attempts"] == [pending]
     assert worker.answer().state == "ready"
     live = snapshot(directory)
     assert live["attempts"] == [
-        row | {"state": "live", "readiness": "verified", "native_session_id": worker.sid}
+        pending | {"state": "live", "readiness": "verified", "native_session_id": worker.sid}
     ]
     monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
     report = FinishReport("dropped", "Withdrawn", {"decision": "fixture"})
@@ -392,7 +394,11 @@ def test_elapsed_deadline_stays_pending_until_writer_records_failure(worker: Wor
         db.execute("UPDATE attempt_readiness SET deadline=1")
     pending = snapshot(worker.directory)
     [row] = pending["attempts"]
-    assert (row["readiness"], row["native_session_id"]) == ("pending", None)
+    assert (row["readiness"], row["native_session_id"], row["readiness_deadline"]) == (
+        "pending",
+        None,
+        1,
+    )
     assert worker.check().state == "failed"
     failed = snapshot(worker.directory)
     assert failed["version"] != pending["version"]
@@ -403,4 +409,11 @@ def test_empty_readiness_failure_is_inconsistent(worker: Worker) -> None:
     assert worker.check().state == "waiting"
     with transaction(worker.directory, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET failure=' '")
+    assert read_snapshot(worker.directory) is None
+
+
+def test_invalid_readiness_deadline_makes_evidence_unavailable(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    with transaction(worker.directory, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET deadline=0")
     assert read_snapshot(worker.directory) is None

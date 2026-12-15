@@ -393,7 +393,7 @@ Each row names the task as `project/task`, the attempt ID, the launch key (agent
 
 The `start` field is null until a launcher records its intent. It then contains `agent`, `harness`, the stored `token`, and `roots` keyed by launcher role. Each recorded root gives the launcher PID and start time. A partial Codex launch may have only a server root. If spawning raises before the launcher persists the roots, the map can be empty even while the server is running. For Codex the token is the eight-character launch ID. For Pi it is the full attempt ID in hex, which corresponds to the native UUID. Pi member files have a separate launch ID.
 
-The `readiness` field is `unobserved` when no readiness row exists, `pending` while the exchange is incomplete, `failed` after a recorded failure, or `verified` after confirmed delivery and answer. Only verified readiness publishes a native session ID. Reading these fields leaves launcher and readiness records untouched, including after a deadline passes.
+The `readiness` field is `unobserved` when no readiness row exists, `pending` while the exchange is incomplete, `failed` after a recorded failure, or `verified` after confirmed delivery and answer. The adjacent `readiness_deadline` is the row’s absolute deadline in Unix seconds, or null when no row exists. A consumer can recognize an expired pending exchange by comparing its observation time to this deadline. Only verified readiness publishes a native session ID. Reading these fields leaves launcher and readiness records untouched, including after a deadline passes.
 
 | State | Evidence |
 |---|---|

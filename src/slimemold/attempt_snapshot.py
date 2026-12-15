@@ -93,19 +93,20 @@ def start_evidence(
     }
 
 
-def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | None]]:
-    evidence: dict[str, tuple[str, str | None]] = {}
-    for attempt, session, delivered, answered, failure in db.execute(
-        "SELECT attempt_id,session,delivered,answered,failure FROM attempt_readiness"
+def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | None, int]]:
+    evidence: dict[str, tuple[str, str | None, int]] = {}
+    for attempt, session, delivered, answered, failure, stored_deadline in db.execute(
+        "SELECT attempt_id,session,delivered,answered,failure,deadline FROM attempt_readiness"
     ):
+        deadline = positive_int(stored_deadline)
         if failure is not None:
             if not isinstance(failure, str) or not failure.strip():
                 raise ValueError("invalid dispatch readiness failure")
-            evidence[attempt] = ("failed", None)
+            evidence[attempt] = ("failed", None, deadline)
         elif delivered == 1 and answered == 1:
-            evidence[attempt] = ("verified", session)
+            evidence[attempt] = ("verified", session, deadline)
         else:
-            evidence[attempt] = ("pending", None)
+            evidence[attempt] = ("pending", None, deadline)
     return evidence
 
 
@@ -154,7 +155,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             raise ValueError("invalid dispatch task identity")
         launch = stored(db, attempt) if ownership else None
         start = start_evidence(db, attempt, starts.get(attempt), launch)
-        outcome, sid = readiness.get(attempt, ("unobserved", None))
+        outcome, sid, deadline = readiness.get(attempt, ("unobserved", None, None))
         finish = finishes.get(attempt)
         state = "unknown"
         if outcome == "verified":
@@ -177,6 +178,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
                 "start_marked": start is not None,
                 "start": start,
                 "readiness": outcome,
+                "readiness_deadline": deadline,
                 "launch_key": list(launch.key) if launch else None,
                 "native_session_id": sid,
                 "members": members(launch) if launch else {},
