@@ -1,11 +1,14 @@
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 
 from dispatch_fixture import STAMP, Worker
+from slimemold import attempt_readiness
+from slimemold.attempt_members import recover_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
 from slimemold.self_exit import Process
@@ -346,3 +349,21 @@ def test_claude_socket_route_needs_confirmed_delivery_and_answer(worker: Worker)
     assert worker.answer().state == "waiting"
     worker.confirmation = "confirmed"
     assert worker.check().state == "ready"
+
+
+@pytest.mark.parametrize("worker", ["claude"], indirect=True)
+def test_claude_report_cannot_name_the_launcher_host(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch = recover_launch(worker.directory, worker.attempt)
+    assert launch is not None
+    host = worker.table[worker.native].parent
+    worker.report["process"]["pid"] = host
+    host_first = replace(
+        launch, processes=tuple(sorted(launch.processes, key=lambda pin: pin.pid != host))
+    )
+    monkeypatch.setattr(attempt_readiness, "recover_launch", lambda *_: host_first)
+    assert worker.check() == Readiness(
+        "failed", "native session does not uniquely match the pinned harness process", None
+    )
+    assert worker.keys == []

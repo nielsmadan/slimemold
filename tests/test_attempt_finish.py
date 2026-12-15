@@ -388,3 +388,12 @@ def test_changed_session_cannot_recover_the_original_receipt(ready: Worker) -> N
         finish_attempt(ready.directory, REPORT, ready.call, unexpected)
     ready.people[0]["route"] = ready.sid
     assert finish_attempt(ready.directory, REPORT, ready.call, unexpected) == receipt
+
+
+@pytest.mark.parametrize("worker", ["claude"], indirect=True)
+def test_claude_host_sibling_cannot_report_for_the_native_child(ready: Worker) -> None:
+    ready.table[os.getpid()] = replace(
+        ready.table[os.getpid()], parent=ready.table[ready.native].parent
+    )
+    with pytest.raises(ValueError, match="caller does not own exactly one ready dispatch attempt"):
+        finish_attempt(ready.directory, REPORT, ready.call, unexpected)
