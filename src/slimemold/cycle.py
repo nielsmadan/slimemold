@@ -18,6 +18,7 @@ from slimemold.terminal import bound_sessions
 
 SCHEMA = 1
 SHUTDOWN_WAIT = 600
+START_WAIT = 300
 GIT_TIMEOUT = 10
 TEXT_LIMIT = 60
 UNCHECKED = (
@@ -250,6 +251,19 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         default=SHUTDOWN_WAIT,
         metavar="SECONDS",
         help=f"how long to wait for the asked sessions to end (default {SHUTDOWN_WAIT})",
+    )
+    start = steps.add_parser(
+        "start",
+        help="start the agents the shutdown recorded",
+        description="Start the agents recorded in the shutdown's cycle.json that are not "
+        "running. Starts must not be paused. Exit status 3 means not every agent is running.",
+    )
+    start.add_argument(
+        "--wait",
+        type=seconds,
+        default=START_WAIT,
+        metavar="SECONDS",
+        help=f"how long the requests and the wait may take together (default {START_WAIT})",
     )
 
 

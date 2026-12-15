@@ -22,6 +22,7 @@ START_PROMPT = (
 )
 HISTORY_LIMIT = 100
 CLOCK = "slimemold-clock"
+LAUNCH_TIMEOUT = 105
 EXIT_STEP = (
     "in Codex call the no-argument slimemold.exit tool; otherwise run `slimemold exit` "
     "as a standalone Bash tool call. If unavailable or refused, defer."
@@ -348,21 +349,41 @@ class Services:
             raise ServiceError("unrecognized notice state")
 
     def launch(self, slot: Slot, intent: Intent) -> None:
-        self.check_recipient(slot.job.agent)
         cause = launch_cause(slot, intent)
+        self.request_start(slot.job.agent, cause=cause, key=cause, prompt=START_PROMPT)
+
+    def request_start(
+        self, agent: str, *, cause: str, key: str, prompt: str, within: float | None = None
+    ) -> None:
+        self.check_recipient(agent)
         self.call(
             "bellhop",
             "launch",
-            slot.job.agent,
+            agent,
             "--cause",
             cause,
             *self.sender,
             "--key",
-            cause,
+            key,
             "--prompt",
-            START_PROMPT,
-            timeout=105,
+            prompt,
+            *(() if within is None else ("--no-wait",)),
+            timeout=LAUNCH_TIMEOUT if within is None else min(within, LAUNCH_TIMEOUT),
         )
+
+    def views(self, names: Sequence[str]) -> dict[str, Snapshot | str]:
+        agents, sessions = self.call("bellhop", "agents"), self.call("bellhop", "sessions")
+
+        def view(agent: str) -> Snapshot | str:
+            try:
+                self.check_recipient(agent)
+                return snapshot(
+                    agent, agents, sessions, lambda sid: server_gone(self.env, agent, sid)
+                )
+            except (ServiceError, ValueError, KeyError) as exc:
+                return str(exc) or type(exc).__name__
+
+        return {agent: view(agent) for agent in names}
 
 
 def launch_cause(slot: Slot, intent: Intent) -> str:

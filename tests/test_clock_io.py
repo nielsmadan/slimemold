@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from slimemold.clock_io import (
 from slimemold.codex_exit import server_gone
 from slimemold.journal import Intent
 from slimemold.schedule import Cron, Job, Slot
+from slimemold.self_exit import Process
 
 SLOT = Slot(Job("test", "restart", Cron.parse("30 10 * * *")), 12345678)
 MSG = "cb_0123456789ab"
@@ -105,6 +107,29 @@ def test_codex_probe_needs_matching_server_proof(
         assert server_gone(env, "test", "old")
         assert not server_gone(env, "test", "different")
     monkeypatch.setattr(os, "kill", lambda *_: None)
+    assert not server_gone(env, "test", "old")
+
+
+def test_a_codex_server_whose_process_id_another_process_now_holds_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"HOME": str(tmp_path), "XDG_STATE_HOME": str(tmp_path)}
+    (tmp_path / "bellhop").mkdir()
+    conn = sqlite3.connect(tmp_path / "bellhop/bellhop.sqlite")
+    conn.executescript(
+        "CREATE TABLE meta (key,value);INSERT INTO meta VALUES('schema_version','3');CREATE TABLE bindings (app_server_pid,agent,session_id,harness,state,detail,tmux_target,process_started_at,app_server_socket); INSERT INTO bindings VALUES(6789,'test','old','codex','failed','app server exited','-S /test/tmux test:%1','2027-01-15T07:00:00+00:00',NULL); INSERT INTO bindings VALUES(6789,'test','bare','codex','failed','app server exited','-S /test/tmux test:%1',NULL,NULL);"
+    )
+    conn.close()
+    began = datetime(2027, 1, 15, 7, tzinfo=UTC)
+    table = {6789: Process(1, began, "codex")}
+    monkeypatch.setattr(os, "kill", lambda *_: None)
+    monkeypatch.setattr("slimemold.codex_exit.pane_root", lambda *_: None)
+    monkeypatch.setattr("slimemold.codex_exit.processes", lambda: table)
+    assert not server_gone(env, "test", "old")
+    table[6789] = Process(1, began.replace(hour=9), "mdworker")
+    assert server_gone(env, "test", "old")
+    assert not server_gone(env, "test", "bare")
+    del table[6789]
     assert not server_gone(env, "test", "old")
 
 

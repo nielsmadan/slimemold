@@ -494,6 +494,57 @@ slimemold cycle shutdown --wait 120     # wait 120 seconds
 
 **Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended and one that appeared meanwhile is asked. A session already rung is asked about again under the same key, for which Bellhop pushes nothing a second time and only reports what became of the first ring; if that ring failed, also after Bellhop first accepted it, it is tried again under a new key. A notice whose reply was lost or unreadable is looked up in the conversation before it is posted again. A session ID now bound to a different process than the one that was asked is asked anew. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
 
+### Starting the fleet again
+
+```sh
+slimemold cycle start               # start the agents the shutdown recorded; the whole run takes up to about 5 minutes
+slimemold cycle start --wait 600
+```
+
+`cycle start` is for the same person, after the machine is up and they have logged in. It starts the agents whose sessions the shutdown recorded and that are not running, and reports which are running at the end.
+
+**What it needs.** The shutdown's record, `cycle.json`; without one it starts nothing. Starts must not be paused: lift the [pause](#service-pause) first. It refuses for the same reasons about its caller as `cycle shutdown`, and those are again no barrier against a process on the same account; unlike the shutdown, no administrator-set marker stands behind this command. It gives such a process nothing it could not do with Bellhop directly.
+
+**What it does.** Its first line names the shutdown, when it began and the agents in scope. An agent the clock may not message (not in `clock_recipients`) is left out and named in the result; it does not hold the result open. Then the command asks Bellhop once for all agents and sessions; unlike the shutdown it has to, because only Bellhop knows whether a binding is still usable. For each agent:
+
+- a new, reachable session is `already running` and left alone;
+- the session the shutdown recorded, still running, is not started and is not counted as running: close it or let it finish, then run the command again;
+- an unclear state (Bellhop did not answer, a binding is still starting, or an earlier start failed in a way that may have left something behind) is `not started`, with the reason;
+- an agent whose session has plainly ended is started through Bellhop, as the clock starts one, without waiting for it to be ready. `starting` is printed before the request and its outcome after: `start requested`, `start failed` with Bellhop's reason, or `no clear reply`.
+
+One agent's failure does not stop the others. The start message tells the agent that the fleet was shut down and is being started again, to read its memory and state, and that no task is assigned.
+
+**The wait.** `--wait` (default 300 seconds) covers the requests and the wait together. Each request gets at most the time that is left, and once the time is over no further agent is started; such an agent is named and a rerun starts it. So `--wait 0` starts nothing. The command looks at the fleet every five seconds and prints each agent as it is `running`. A start Bellhop refused is not waited for. One look can take up to about 25 seconds when Bellhop is slow, so the run can end that much later than asked.
+
+**The result.** After the wait it looks once more, and only that look counts: an agent that came up and left again is not running. The last line says that all agents are running, or how many are, which are not back, which still run the earlier session and which could not be confirmed, each with its reason. That line is also sent to the [alerts](#alerts) room when one is configured, under a key of its own per run; a report that cannot be sent is said on stderr and does not change the result.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every agent in scope runs in a new session, or the shutdown recorded none; the record is now `cycle.done.json` |
+| 1 | something failed: no record, or the installation, the policy or the record could not be read |
+| 2 | refused; nothing was started |
+| 3 | not finished: at least one agent is not running, still runs its earlier session, or could not be confirmed; the record stays |
+| 130 | interrupted with Ctrl-C; the record stays, so running it again continues |
+
+**Running it again** starts the agents that are plainly not running, each under a new random Bellhop key. An agent whose state stays unclear is never started by this command; it has to be checked and started by hand, as below. The record has no end of life for starting, so the first line is the place to check that it is the shutdown you mean.
+
+**An agent that stays unclear.** The result gives Bellhop's state and reason for it. `slimemold attach` shows live sessions only, so for a binding that is `failed` or stuck in `starting`, read what Bellhop recorded and check that nothing of it is left:
+
+```sh
+sqlite3 -readonly ~/.local/state/bellhop/bellhop.sqlite \
+  "SELECT state, detail, tmux_target, pid, app_server_pid, process_started_at FROM bindings WHERE agent = 'lead-a'"
+tmux -S /path/from/tmux_target list-panes -a   # is its pane still there?
+ps -o pid=,lstart=,comm= -p 12345              # is that process, started at that time, still there?
+```
+
+When the pane and the process are gone, or the process ID now belongs to a process started at another time, start the agent with a first message. A Codex agent cannot be started without one:
+
+```sh
+bellhop launch lead-a --from slimemold-clock --prompt "Start after the fleet shutdown. Consult your standing instructions."
+```
+
+When something of the old session is still there, attach to its tmux pane and close it first.
+
 ## Development
 
 ```
