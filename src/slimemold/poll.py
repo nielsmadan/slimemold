@@ -479,15 +479,22 @@ def describe(event: Event) -> dict[str, object]:
     }
 
 
+@dataclass(frozen=True)
+class Known:
+    claims: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    reviewers: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    turns: Mapping[str, int] = field(default_factory=dict)
+
+
 def survey(
     settings: Settings,
     read: Callable[[Repo], Snapshot],
     unreachable: type[Exception],
     expired: Callable[[], bool],
-    claims: Mapping[str, Mapping[int, str]] | None = None,
+    known: Known = Known(),
 ) -> tuple[list[dict[str, object]], bool]:
     lines: list[dict[str, object]] = []
-    turns: Mapping[str, int] = {}
+    turns = known.turns
     failed = False
     for repo in settings.repos:
         if expired():
@@ -505,7 +512,13 @@ def survey(
             lines.append({"event": "poll", "status": "error", "repo": repo.slug, "error": str(exc)})
             continue
         merged = max((merge.at for merge in snapshot.merges), default="")
-        memory = with_claims(RepoMemory(merged_at=merged), (claims or {}).get(repo.slug, {}))
+        chosen = {
+            number: Seen(reviewer=name)
+            for number, name in known.reviewers.get(repo.slug, {}).items()
+        }
+        memory = with_claims(
+            RepoMemory(merged_at=merged, pulls=chosen), known.claims.get(repo.slug, {})
+        )
         outcome = observe(settings, repo, memory, turns, snapshot)
         turns = outcome.turns
         if outcome.unread or snapshot.truncated:

@@ -297,6 +297,8 @@ The agent is found the way `slimemold exit` finds its caller: the one live Bellh
 
 GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
 
+The preview reads `poll.json` without changing it and names the reviewer the poll has already asked for a pull request, and for one it has not seen yet the reviewer whose turn is next. Everything else it prints as a first run would, whether or not it was sent before.
+
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles, branch names and other text from GitHub never appear in a finding.
 
 ### Dependency updates

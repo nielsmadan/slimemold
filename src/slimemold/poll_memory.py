@@ -5,6 +5,7 @@ from pathlib import Path
 
 from slimemold.poll import (
     Event,
+    Known,
     Outcome,
     Repo,
     RepoMemory,
@@ -423,6 +424,16 @@ def decode(data: object) -> Memory:
         fields.get("outage_told", False),  # type: ignore[arg-type]
         faults,  # type: ignore[arg-type]
     )
+
+
+def known(memory: Memory | None, claims: Claims) -> Known:
+    if memory is None:
+        return Known(claims)
+    reviewers = {
+        slug: {number: seen.reviewer for number, seen in repo.pulls.items() if seen.reviewer}
+        for slug, repo in memory.repos.items()
+    }
+    return Known(claims, reviewers, memory.turns)
 
 
 def load(path: Path) -> Memory | None:

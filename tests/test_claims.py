@@ -8,6 +8,7 @@ import pytest
 from slimemold import claims, cli
 from slimemold.cli import main
 from slimemold.poll import (
+    Known,
     Pull,
     Repo,
     RepoMemory,
@@ -167,7 +168,7 @@ def test_the_preview_routes_a_claimed_pull_request(config: Path) -> None:
         pulls = (red, replace(red, number=8)) if repo.slug == "o/shared" else ()
         return Snapshot("m1", "SUCCESS", None, pulls, ())
 
-    lines, _ = survey(settings, read, RuntimeError, lambda: False, {"o/shared": {7: "enki"}})
+    lines, _ = survey(settings, read, RuntimeError, lambda: False, Known({"o/shared": {7: "enki"}}))
     assert [(line["kind"], line["number"], line["to"]) for line in lines] == [
         ("red", 7, ["enki"]),
         ("unclaimed", 8, []),

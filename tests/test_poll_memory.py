@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.poll import Merge, Pull, Repo, RepoMemory, Review, Seen, Settings, Snapshot
+from slimemold.poll import Known, Merge, Pull, Repo, RepoMemory, Review, Seen, Settings, Snapshot
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_memory import (
     OUTAGE,
@@ -17,6 +17,7 @@ from slimemold.poll_memory import (
     assigned,
     decode,
     encode,
+    known,
     load,
     save,
 )
@@ -813,3 +814,18 @@ def test_a_notice_whose_message_was_stored_is_kept_for_its_receipt(settings: Set
     red = step(settings, review, project(pull(head="h2", checks="FAILURE")))
     again = step(settings, red.memory, project(pull(head="h2")))
     assert again.memory.pending == review.pending
+
+
+def test_known_carries_the_claims_and_the_remembered_reviewers_and_turns() -> None:
+    memory = Memory(
+        {
+            "o/stewards": RepoMemory(pulls={7: Seen(reviewer="brigid"), 8: Seen(agent="enki")}),
+            "o/project": RepoMemory(),
+        },
+        {"enki": 2},
+    )
+    claims = {"o/stewards": {8: "enki"}}
+    assert known(memory, claims) == Known(
+        claims, {"o/stewards": {7: "brigid"}, "o/project": {}}, {"enki": 2}
+    )
+    assert known(None, claims) == Known(claims)
