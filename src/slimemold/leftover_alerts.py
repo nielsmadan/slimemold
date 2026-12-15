@@ -14,7 +14,8 @@ from pathlib import Path
 
 from slimemold.alerts import Alert, exchange
 from slimemold.layout import valid_name
-from slimemold.leftover_sessions import FINDING_LIMIT, HARNESSES, generation, inspect
+from slimemold.leftover_inventory import inspect
+from slimemold.leftover_sessions import FINDING_LIMIT, HARNESSES, generation
 from slimemold.sync import replace_file
 
 CONFIG = "leftover-alerts.toml"

@@ -139,7 +139,7 @@ Trace looks up exact message IDs and request keys in the current and previous Be
 
 ## Health
 
-`slimemold health --json` prints the [health report](docs/health-contract.md) from the run history and restart journal. Its separate `leftover_sessions` observation reports recorded launches that outlive or do not match their binding. It does not write to fleet state.
+`slimemold health --json` prints the [health report](docs/health-contract.md) from the run history and restart journal. Its separate `leftover_sessions` observation reports recorded launches that outlive their recorded end or have no matching binding or verified dispatch attempt. A finish receipt is not proof of process exit. Unverifiable dispatch evidence or a store change during sampling makes coverage partial and withholds leftover alerts. Health does not write to fleet state.
 
 - **Jobs.** `clock-tick` and `clock-nudge`, each expected every 300 seconds. Only runs the clock service made count; a `tick` or `nudge` someone applied by hand is not the scheduled job.
 - **Healthy** means a run finished with exit 0 within the last two intervals and, for `clock-tick`, launchd's last exit status is 0 when it is known. `reason` says which of these failed.

@@ -2,7 +2,6 @@ import os
 import re
 import sqlite3
 import stat
-import subprocess
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
@@ -15,7 +14,7 @@ from typing import Literal, NamedTuple
 
 from slimemold.launch_records import Kind, check_directory, read_member, session_id
 from slimemold.layout import valid_name
-from slimemold.self_exit import Process, processes
+from slimemold.self_exit import Process
 
 MEMBER_LIMIT = 4096
 BINDING_LIMIT = 2048
@@ -81,6 +80,7 @@ class Binding:
 class Launch:
     key: LaunchKey
     primary: Member
+    members: tuple[Member, ...]
     live: tuple[Generation, ...]
     latest_start: int
     latest_end: int | None
@@ -351,7 +351,14 @@ def observed_launches(
             (item.ended_at for item in cohort if item.ended_at is not None), default=None
         )
         launches.append(
-            Launch(key, primary, live, max(g.started_at for g in generations), latest_end)
+            Launch(
+                key,
+                primary,
+                tuple(cohort),
+                live,
+                max(g.started_at for g in generations),
+                latest_end,
+            )
         )
     distinct = [launch for launch in launches if all(claims[g] == 1 for g in launch.live)]
     if len(distinct) != len(launches):
@@ -383,6 +390,138 @@ def reconcile(
     return distinct, matched, issues
 
 
+@dataclass(frozen=True)
+class DispatchMember:
+    nonce: str
+    owner: Generation
+    child: Generation | None
+
+
+@dataclass(frozen=True)
+class DispatchAttempt:
+    key: LaunchKey | None
+    state: str
+    session: str | None
+    members: Mapping[Kind, DispatchMember]
+    start_marked: bool
+
+    @property
+    def generations(self) -> frozenset[Generation]:
+        return frozenset(
+            pin
+            for member in self.members.values()
+            for pin in (member.owner, member.child)
+            if pin is not None
+        )
+
+
+def dispatch_member(role: Kind, row: object) -> DispatchMember:
+    if not isinstance(row, dict) or not isinstance(nonce := row.get("member_id"), str):
+        raise TypeError("invalid dispatch member")
+    child = row["child"]
+    if role is Kind.PI and child is not None:
+        raise ValueError("dispatch Pi member has a child")
+    return DispatchMember(
+        nonce, generation(row["owner"]), None if role is Kind.PI else generation(child)
+    )
+
+
+def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
+    state, start_marked, key, members = (
+        row[name] for name in ("state", "start_marked", "launch_key", "members")
+    )
+    session = native_session(row["native_session_id"])
+    if (
+        not isinstance(state, str)
+        or state not in {"unknown", "live", "finish_requested", "verified_exit"}
+        or not isinstance(start_marked, bool)
+        or not isinstance(members, dict)
+    ):
+        raise ValueError("invalid dispatch attempt")
+    if key is None and state == "unknown" and session is None and not members:
+        return DispatchAttempt(None, state, None, {}, start_marked)
+    if not isinstance(key, list):
+        raise TypeError("invalid dispatch launch key")
+    agent, harness, launch = key
+    if not isinstance(agent, str) or not isinstance(launch, str) or harness not in ("pi", "codex"):
+        raise ValueError("invalid dispatch launch key")
+    roles = {Kind.PI} if harness == "pi" else {Kind.CODEX_SERVER, Kind.CODEX_TERMINAL}
+    if members.keys() != roles or (state != "unknown" and session is None):
+        raise ValueError("incomplete dispatch launch")
+    return DispatchAttempt(
+        (agent, harness, launch),
+        state,
+        session,
+        {role: dispatch_member(role, members[role]) for role in roles},
+        start_marked,
+    )
+
+
+def matches_dispatch(launch: Launch, attempt: DispatchAttempt, binding: Binding | None) -> bool:
+    return (
+        (binding is None or binding.session == attempt.session)
+        and all(
+            member.session == attempt.session
+            or (member.kind.harness == "codex" and member.session is None)
+            for member in launch.members
+        )
+        and attempt.members
+        == {
+            member.kind: DispatchMember(
+                member.nonce,
+                member.owner,
+                None if member.kind is Kind.PI else member.harness_process,
+            )
+            for member in launch.members
+        }
+    )
+
+
+def dispatch_coverage(
+    rows: Sequence[Mapping[str, object]],
+    launches: Sequence[Launch],
+    bindings: Mapping[str, Binding],
+    matched: Mapping[str, Launch],
+    table: Mapping[int, Process],
+) -> tuple[set[LaunchKey], set[str]]:
+    attempts = [dispatch_attempt(row) for row in rows]
+    launch_keys = [attempt.key for attempt in attempts if attempt.key is not None]
+    all_pins = [pin for attempt in attempts for pin in attempt.generations]
+    if len(set(launch_keys)) != len(launch_keys) or len(set(all_pins)) != len(all_pins):
+        raise ValueError("overlapping dispatch attempts")
+    by_key = {launch.key: launch for launch in launches}
+    accounted: set[LaunchKey] = set()
+    issues: set[str] = set()
+    for attempt in attempts:
+        key = attempt.key
+        if key is None:
+            if attempt.start_marked:
+                issues.add("dispatch_start_unverified")
+            continue
+        pins = attempt.generations
+        live = {pin for pin in pins if pin.live(table)}
+        if attempt.state == "verified_exit":
+            if live:
+                issues.add("dispatch_exit_conflict")
+            continue
+        launch = by_key.get(key)
+        if not live and launch is None:
+            continue
+        if attempt.state == "unknown":
+            issues.add("dispatch_start_unverified")
+            continue
+        binding = bindings[key[0]] if launch is not None and matched.get(key[0]) == launch else None
+        if launch is None or not matches_dispatch(launch, attempt, binding):
+            issues.add("dispatch_identity_conflict")
+            continue
+        if launch.ended():
+            continue
+        if attempt.state != "live" or live != pins or launch.latest_end is not None:
+            issues.add("dispatch_exit_unverified")
+        accounted.add(key)
+    return accounted, issues
+
+
 def report(
     status: Status, issues: set[str], findings: Sequence[dict[str, object]] = ()
 ) -> dict[str, object]:
@@ -394,12 +533,21 @@ def classify(
     current: Mapping[str, Binding],
     table: Mapping[int, Process],
     now: int,
+    *,
+    attempts: Sequence[Mapping[str, object]] = (),
 ) -> dict[str, object]:
     launches, issues = observed_launches(members, table)
     launches, matched, coverage = reconcile(launches, current)
     issues.update(coverage)
+    try:
+        accounted, dispatch_issues = dispatch_coverage(attempts, launches, current, matched, table)
+    except (KeyError, TypeError, ValueError):
+        return report("partial", issues | {"dispatch_snapshot_invalid"})
+    issues.update(dispatch_issues)
     findings = []
     for launch in launches:
+        if launch.key in accounted:
+            continue
         agent = launch.key[0]
         binding = current.get(agent)
         active = matched.get(agent)
@@ -419,35 +567,3 @@ def classify(
     if len(findings) > FINDING_LIMIT:
         issues.add("finding_limit")
     return report("partial" if issues else "ok", issues, findings[:FINDING_LIMIT])
-
-
-def inspect(
-    directory: Path, store: Path, now: int, *, scratch_dir: Path | None = None
-) -> dict[str, object]:
-    try:
-        files = member_files(directory)
-        if not files:
-            raise ValueError("no launch records")
-    except (OSError, ValueError):
-        return report("unavailable", {"launch_records_unavailable"})
-    try:
-        members = [member(path) for path in files]
-    except (OSError, TypeError, ValueError, RecursionError):
-        return report("partial", {"unreadable_launch_record"})
-    try:
-        source, current = snapshot_bindings(store, scratch_dir=scratch_dir)
-    except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
-        return report("unavailable", {"binding_snapshot_unavailable"})
-    try:
-        table = processes()
-        if os.getpid() not in table:
-            raise ValueError("incomplete process snapshot")
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return report("unavailable", {"process_snapshot_unavailable"})
-    try:
-        stable = source == store_version(store) and files == member_files(directory)
-    except (OSError, ValueError):
-        stable = False
-    if not stable:
-        return report("partial", {"inventory_changed"})
-    return classify(members, current, table, now)
