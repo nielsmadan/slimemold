@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,10 +21,14 @@ BOUND = {
 }
 
 
+NO_CONFIG = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+
 def git(*argv: str, cwd: Path) -> str:
     done = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *argv],
         cwd=cwd,
+        env={**os.environ, **NO_CONFIG},
         capture_output=True,
         text=True,
         check=True,
