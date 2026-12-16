@@ -62,43 +62,64 @@ def require_diagnosis(db: sqlite3.Connection, task: Task) -> None:
         raise ValueError("a task with claimed pull requests cannot finish as a diagnosis")
 
 
+def ready_task(db: sqlite3.Connection, attempt: str, lead: str) -> Task:
+    if not exists(db, "attempt_readiness"):
+        raise ValueError("expected a ready dispatch attempt")
+    row = db.execute(
+        "SELECT r.project,r.task,r.lead FROM attempts a JOIN requests r USING(receipt) "
+        "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND "
+        "v.session IS NOT NULL AND v.delivered=1 AND v.answered=1 AND v.failure IS NULL",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("expected a ready dispatch attempt")
+    task = Task(attempt, *row)
+    if task.lead != lead:
+        raise ValueError("only the dispatching lead can accept this attempt")
+    return task
+
+
+def prior_acceptance(db: sqlite3.Connection, task: Task) -> tuple[str, str, int] | None:
+    if not exists(db, "attempt_acceptances"):
+        return None
+    row = db.execute(
+        "SELECT lead,outcome,evidence,accepted_at FROM attempt_acceptances WHERE attempt_id=?",
+        (task.attempt_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if row[0] != task.lead:
+        raise ValueError("stored acceptance belongs to another lead")
+    return row[1], row[2], row[3]
+
+
+def save_acceptance(db: sqlite3.Connection, task: Task, outcome: str, evidence: str) -> int:
+    db.execute(SCHEMA)
+    db.execute(PULLS)
+    db.execute(FREEZE_CLAIMS)
+    when = int(time.time())
+    db.execute(
+        "INSERT INTO attempt_acceptances VALUES (?,?,?,?,?)",
+        (task.attempt_id, task.lead, when, outcome, evidence),
+    )
+    return when
+
+
 def accept_diagnosis(
     directory: Path, attempt: str, rows: Sequence[Sequence[str]], caller: Callable[[], str]
 ) -> int:
     checked_id(attempt, "attempt ID")
     evidence = json.dumps(findings(rows, with_sources=True), sort_keys=True)
     with lead_writer(directory, caller) as (db, lead):
-        if not exists(db, "attempt_readiness"):
-            raise ValueError("expected a ready dispatch attempt")
-        row = db.execute(
-            "SELECT r.project,r.task,r.lead FROM attempts a JOIN requests r USING(receipt) "
-            "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND "
-            "v.session IS NOT NULL AND v.delivered=1 AND v.answered=1 AND v.failure IS NULL",
-            (attempt,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("expected a ready dispatch attempt")
-        task = Task(attempt, *row)
-        if task.lead != lead:
-            raise ValueError("only the dispatching lead can accept this attempt")
-        db.execute(SCHEMA)
-        prior = db.execute(
-            "SELECT lead,accepted_at,outcome,evidence FROM attempt_acceptances WHERE attempt_id=?",
-            (attempt,),
-        ).fetchone()
+        task = ready_task(db, attempt, lead)
+        prior = prior_acceptance(db, task)
         if prior is not None:
-            if (prior[0], prior[2], prior[3]) != (lead, "diagnosed", evidence):
+            outcome, stored, when = prior
+            if (outcome, stored) != ("diagnosed", evidence):
                 raise ValueError("attempt already has a different acceptance")
-            return int(prior[1])
+            return when
         require_diagnosis(db, task)
-        db.execute(PULLS)
-        db.execute(FREEZE_CLAIMS)
-        when = int(time.time())
-        db.execute(
-            "INSERT INTO attempt_acceptances VALUES (?,?,?,?,?)",
-            (attempt, lead, when, "diagnosed", evidence),
-        )
-        return when
+        return save_acceptance(db, task, "diagnosed", evidence)
 
 
 def observe_diagnosis(db: sqlite3.Connection, task: Task) -> Completion | None:
