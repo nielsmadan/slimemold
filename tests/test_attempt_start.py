@@ -138,7 +138,10 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
         results = list(pool.map(lambda _: start_waiting(f.directory, receipt, launcher), range(2)))
     assert [(r.attempt_id, r.launch) for r in results] == [(expected, None)] * 2
     prefix = (f"fleet-{harness}", "vendor/model", "medium", str(f.role))
-    message = f"Task widgets/title from widgets-lead:\n{REQUEST.brief}"
+    message = (
+        "Your assigned Callboard handle is task-one.\n"
+        f"Task widgets/title from widgets-lead:\n{REQUEST.brief}"
+    )
     uri = f"unix://{f.directory}/codex-task-one-{expected[:8]}.sock"
     if harness == "claude":
         assert f.calls == [
