@@ -526,7 +526,7 @@ The JSON document has `schema_version` 1, a `sessions` list with the same fields
 
 `attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
 
-For an unmanaged session, give its exact local Callboard handle, not its tmux name. The handle must be joined to one live session reported by hooklinesinker, and the reported process and its start time must match the pane on the reported tmux socket. Attach rechecks the conversation, pane and stores and refuses changed or overlapping bindings. These checks and the attach are separate observations. The lookup does not run Bellhop or Callboard commands, start a session, or rebind one.
+For an unmanaged session, give its exact local Callboard handle, not its tmux name. The handle must be joined to one live session reported by hooklinesinker, and the reported process and its start time must match the pane on the reported tmux socket. A session reached via SSH can still be local: its reported process host and SSH destination must both match this machine. Attach rechecks the conversation, pane and stores and refuses changed or overlapping bindings. These checks and the attach are separate observations. The lookup does not run Bellhop or Callboard commands, start a session, or rebind one.
 
 If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
 

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -498,14 +499,27 @@ def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | str:
     return (binding.target.socket, session) if session and session == shown_session else CHANGED
 
 
-def native_binding(harness: str, route: str, record: Record) -> Binding | None:
-    if (
-        record.get("running") is not True
-        or "remoteHost" not in record
-        or record["remoteHost"] is not None
-    ):
-        return None
+def local_report(record: Record, process: Record, hostname: str) -> bool:
+    label = record.get("remoteHost")
+    if label is None:
+        return "remoteHost" in record
+    if not isinstance(label, str):
+        return False
+    user, _, host = label.rpartition("@")
+    short = hostname.partition(".")[0]
+    return bool(
+        user
+        and label.isprintable()
+        and short.lower() not in ("", "localhost")
+        and host == short
+        and text(process, "host") == hostname
+    )
+
+
+def native_binding(harness: str, route: str, record: Record, hostname: str) -> Binding | None:
     tmux, process = part(record, "tmux"), part(record, "process")
+    if record.get("running") is not True or not local_report(record, process, hostname):
+        return None
     socket, session, pane = (text(tmux, key) for key in ("socket", "sessionName", "pane"))
     pid, started = process.get("pid"), text(process, "startedAt")
     if (
@@ -538,7 +552,10 @@ def reported_binding(name: str, route: str, run: Run) -> Binding | None:
         for record in items
         if record.get("running") is not False
     ]
-    return native_binding(matches[0][0], route, matches[0][1]) if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    harness, record = matches[0]
+    return native_binding(harness, route, record, socket.gethostname())
 
 
 def native_place(name: str, binding: Binding, run: Run) -> tuple[str, str] | None:
