@@ -199,6 +199,7 @@ class Fleet:
         self.said: list[str] = []
         self.leaving: dict[float, int] = {}
         self.table_fails = 0
+        self.failure: Exception = OSError("ps did not answer")
         self.console = Console(self.said.append, lambda: self.at, lambda: self.at, self.sleep, wait)
         self.recipients = frozenset(agents)
         self.wire.took = self.passed
@@ -221,7 +222,7 @@ class Fleet:
     def look(self) -> tuple[dict[str, Binding], dict[int, Process]]:
         if self.table_fails and self.at > 1000:
             self.table_fails -= 1
-            raise OSError("ps did not answer")
+            raise self.failure
         return dict(self.bindings), dict(self.table)
 
     def services(self) -> Services:

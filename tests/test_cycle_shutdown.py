@@ -1,4 +1,6 @@
 import os
+import sqlite3
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
@@ -386,3 +388,22 @@ def test_when_the_bindings_cannot_be_read_at_the_end_the_result_stays_open(fleet
 
     assert shut_down(fleet.services(), fleet.directory, look, fleet.console, ID) == 3
     assert fleet.said[-2] == "the bound sessions could not be read again: store is locked"
+
+
+@pytest.mark.parametrize(
+    ("failure", "said"),
+    [
+        (sqlite3.OperationalError("database is locked"), "database is locked"),
+        (subprocess.TimeoutExpired("ps", 3), "Command 'ps' timed out after 3 seconds"),
+    ],
+)
+def test_a_locked_store_or_a_slow_process_list_does_not_end_the_run_without_its_verdict(
+    fleet: Fleet, failure: Exception, said: str
+) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.table_fails = 99
+    fleet.failure = failure
+    assert run(fleet) == 3
+    assert fleet.said[2] == f"processes could not be listed: {said}"
+    assert fleet.said[-2] == f"the bound sessions could not be read again: {said}"
+    assert fleet.said[-1].startswith("Shutdown abcdef01: not ended: alder (0a0a0a0a).")
