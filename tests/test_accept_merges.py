@@ -123,3 +123,32 @@ def test_a_rebound_caller_cannot_recover_the_historical_acceptance(
     with pytest.raises(ValueError, match="calling lead changed"):
         accept_merges.accept_merges(ready.directory, ready.attempt, list(PROOF), caller, config)
     assert observe.call_count == 1
+
+
+def test_configuration_revision_belongs_to_the_file_actually_opened(
+    ready: Worker, config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = config.with_name("active.toml")
+    reassigned = config.with_name("reassigned.toml")
+    reassigned.write_text(config.read_text().replace('lead="lead"', 'lead="other"'))
+    link.symlink_to(reassigned)
+    original_open = Path.open
+
+    def swap_for_read(path: Path, mode: str = "r", **kwargs: str | None) -> object:
+        assert path == link
+        link.unlink()
+        link.symlink_to(config)
+        try:
+            return original_open(link, mode, encoding=kwargs.get("encoding"))
+        finally:
+            link.unlink()
+            link.symlink_to(reassigned)
+
+    monkeypatch.setattr(Path, "open", swap_for_read)
+    monkeypatch.setattr(
+        accept_merges, "observe_merged", Mock(return_value=PullRequests(frozenset(PROOF), PROOF))
+    )
+    with pytest.raises(ValueError, match="configuration changed"):
+        accept_merges.accept_merges(
+            ready.directory, ready.attempt, list(PROOF), lambda: "lead", link
+        )

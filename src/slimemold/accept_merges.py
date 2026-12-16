@@ -1,5 +1,7 @@
 import json
+import os
 import sqlite3
+import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -10,7 +12,7 @@ from slimemold.attempt_merges import observe_merged
 from slimemold.attempt_pulls import claimed_pulls, closed
 from slimemold.claims import parse
 from slimemold.dispatch import checked_id, transaction
-from slimemold.poll import load_settings
+from slimemold.poll import Settings, parse_settings
 
 
 def canonical_pull(url: str) -> str:
@@ -38,12 +40,17 @@ def candidate(
     return task
 
 
-def config_revision(path: Path) -> tuple[int, int, int] | None:
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return None
+def revision(info: os.stat_result) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def scoped_settings(path: Path) -> tuple[Settings, tuple[int, int, int]]:
+    try:
+        with path.open("rb") as source:
+            stamp = revision(os.fstat(source.fileno()))
+            return parse_settings(tomllib.load(source)), stamp
+    except FileNotFoundError:
+        raise ValueError("the poll is off, so no repository is known") from None
 
 
 def accept_merges(
@@ -61,10 +68,7 @@ def accept_merges(
     if isinstance(initial, int):
         return initial
 
-    revision = config_revision(config)
-    settings = load_settings(config)
-    if settings is None:
-        raise ValueError("the poll is off, so no repository is known")
+    settings, stamp = scoped_settings(config)
     observed = observe_merged(initial, required, settings)
     evidence = json.dumps(dict(observed.merge_commits), sort_keys=True)
     with lead_writer(directory, caller) as (db, current_lead):
@@ -75,7 +79,11 @@ def accept_merges(
             return current
         if current != initial:
             raise ValueError("the dispatch task changed during merge observation")
-        if config_revision(config) != revision:
+        try:
+            latest = revision(config.stat())
+        except FileNotFoundError:
+            latest = None
+        if latest != stamp:
             raise ValueError(
                 "the poll configuration changed during merge observation; retry acceptance"
             )
