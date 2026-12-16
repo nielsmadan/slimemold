@@ -305,22 +305,34 @@ def test_codex_server_exits_while_waiting_for_its_socket(
         assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
-def test_a_partial_codex_start_is_never_replayed(fixture: Fixture) -> None:
+@pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt], ids=["refused", "interrupted"])
+def test_a_partial_codex_start_is_never_replayed(
+    fixture: Fixture, failure: type[BaseException]
+) -> None:
     f = fixture
     (f.directory / "records").touch()
+    attempt = begin_attempt(f.directory, f.receipt).id
 
     def partial(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
         if "--remote" in args:
-            raise OSError("fixture terminal unavailable")
+            with transaction(f.directory, initialize=False, read_only=True) as db:
+                assert db.execute(
+                    "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (attempt,)
+                ).fetchall() == [(Kind.CODEX_SERVER, f.children[0].pid)]
+            raise failure("fixture terminal unavailable")
         return f.spawn(args)
 
     launcher = replace(f.launcher("codex"), spawn=partial)
-    with pytest.raises(OSError, match="fixture terminal unavailable"):
+    with pytest.raises(failure, match="fixture terminal unavailable"):
         start_waiting(f.directory, f.receipt, launcher)
     result = start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start))
     assert result.launch is None
     assert len(f.children) == 1
     assert f.children[0].poll() is None
+    with transaction(f.directory, initialize=False) as db:
+        assert db.execute(
+            "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (result.attempt_id,)
+        ).fetchall() == [(Kind.CODEX_SERVER, f.children[0].pid)]
 
 
 def test_missing_start_marker_table_cannot_authorize_another_launch(fixture: Fixture) -> None:
