@@ -4,7 +4,7 @@ import sqlite3
 import stat
 import tempfile
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
@@ -216,15 +216,21 @@ def companion(path: Path, suffix: str) -> Path:
     return path.with_name(path.name + suffix)
 
 
-def store_version(path: Path) -> StoreVersion:
+def store_files(path: Path) -> StoreVersion:
     database = database_file(path)
     wal = database_file(companion(path, "-wal"))
     journal = database_file(companion(path, "-journal"))
     if database is None or (journal is not None and journal.size):
         raise ValueError("Bellhop database is missing or needs journal recovery")
+    return database, wal, journal
+
+
+def store_version(path: Path) -> StoreVersion:
+    source = store_files(path)
+    database, wal, _ = source
     if database.size + (wal.size if wal is not None else 0) > STORE_LIMIT:
         raise ValueError("Bellhop database snapshot exceeds size limit")
-    return database, wal, journal
+    return source
 
 
 def copy_snapshot_file(path: Path, target: Path, source: FileVersion) -> None:
@@ -289,9 +295,12 @@ def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
 
 @contextmanager
 def readable_store(
-    path: Path, *, scratch_dir: Path | None = None
+    path: Path,
+    *,
+    scratch_dir: Path | None = None,
+    probe: Callable[[Path], StoreVersion] = store_version,
 ) -> Iterator[tuple[StoreVersion, Path, bool]]:
-    source = store_version(path)
+    source = probe(path)
     database, wal, _ = source
     # SQLite's ordinary read-only open can write WAL sidecars.
     if wal is None or not wal.size:
@@ -306,7 +315,7 @@ def readable_store(
         snapshot = Path(directory) / path.name
         copy_snapshot_file(path, snapshot, database)
         copy_snapshot_file(companion(path, "-wal"), companion(snapshot, "-wal"), wal)
-        if source != store_version(path):
+        if source != probe(path):
             raise ValueError("Bellhop database changed while taking snapshot")
         yield source, snapshot, False
 
