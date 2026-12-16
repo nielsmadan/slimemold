@@ -63,11 +63,7 @@ class Launch:
         return self.directory / f"{self.agent}.{self.id}.{member.kind}.{member.id}.json"
 
 
-def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
-    agent, launch = env.get(AGENT, ""), env.get(LAUNCH, "")
-    width = 8 if kind.harness == "codex" else 32
-    if not valid_name(agent) or not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch):
-        return None
+def clock_directory(env: Mapping[str, str]) -> Path | None:
     if state := env.get("XDG_STATE_HOME"):
         root = Path(state)
     else:
@@ -76,9 +72,16 @@ def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
         except RuntimeError:
             return None
         root = home / ".local/state"
-    if not root.is_absolute():
+    return root / "slimemold/clock" if root.is_absolute() else None
+
+
+def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
+    agent, launch = env.get(AGENT, ""), env.get(LAUNCH, "")
+    width = 8 if kind.harness == "codex" else 32
+    if not valid_name(agent) or not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch):
         return None
-    return Launch(agent, launch, root / "slimemold/clock/launches")
+    directory = clock_directory(env)
+    return Launch(agent, launch, directory / "launches") if directory is not None else None
 
 
 def harness_env(env: Mapping[str, str]) -> dict[str, str]:
