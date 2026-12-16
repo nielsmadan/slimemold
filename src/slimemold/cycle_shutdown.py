@@ -1,3 +1,5 @@
+import sqlite3
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -23,6 +25,7 @@ from slimemold.terminal import Binding
 POLL = 5
 CONTINUES_FOR = 12 * 60 * 60
 EXIT_UNFINISHED = 3
+LOOK_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 DELIVERY = ("state", "message", "attempt", "asked_at", "detail")
 Step = Literal["post", "ring"]
 Seen = Literal["ended", "running", "unverified"]
@@ -201,7 +204,7 @@ def waited(
     while True:
         try:
             table = look()[1]
-        except (OSError, ValueError) as exc:
+        except LOOK_ERRORS as exc:
             console.say(f"processes could not be listed: {plain(exc)}")
         else:
             for item in waiting:
@@ -270,7 +273,7 @@ def shut_down(services: Clock, directory: Path, look: Look, console: Console, ne
     final = waited(cycle, look, console, states)
     try:
         arrived = late(cycle, look()[0])
-    except (OSError, ValueError) as exc:
+    except LOOK_ERRORS as exc:
         arrived = [f"the bound sessions could not be read again: {plain(exc)}"]
     for problem in arrived:
         console.say(problem)
