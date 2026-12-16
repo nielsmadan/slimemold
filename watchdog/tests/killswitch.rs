@@ -65,6 +65,34 @@ fn pausing_again_keeps_the_first_record_and_reruns_the_commands() {
 }
 
 #[test]
+fn a_marker_with_fields_the_watchdog_does_not_know_is_read_as_the_pause_it_records() {
+    let fake = Fake::new("0.2.0");
+    let config = fake.config();
+    let written = serde_json::json!({
+        "by": "admin",
+        "at": DEPLOYED,
+        "reason": null,
+        "request": "shutdown",
+        "id": "5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f",
+    });
+    fs::write(fake.marker(), written.to_string()).unwrap();
+    assert_eq!(
+        killswitch::status(&config, DEPLOYED + 60).unwrap().paused,
+        Some(Pause {
+            by: "admin".into(),
+            at: DEPLOYED,
+            reason: None
+        })
+    );
+    let again = killswitch::pause(&config, "niels", None, DEPLOYED + 60).unwrap();
+    assert_eq!(
+        again.lines[0],
+        "already paused by admin since 2027-01-15T08:00:00Z; pause commands run again"
+    );
+    assert_eq!(pause_record(&fake), written);
+}
+
+#[test]
 fn pause_needs_no_readable_state() {
     let fake = Fake::new("0.2.0");
     let config = fake.config();

@@ -98,6 +98,8 @@ Install and activate the clock LaunchAgent separately from `sync`. For automatic
 
 The clock reads `pause_marker` only from the administrator's clock policy. Without the key there is no pause switch. If configured, the path must be absolute. A marker of any type, including a dangling symlink, holds service `tick` and `nudge`. So does a directory the shared user can change or whose safety cannot be established. A held invocation reports `status: "paused"` and why, then exits 0 without dispatching, sending a nudge or advancing its rotation. The event's `decision` is `paused` for a confirmed marker or `unavailable` when it could not be checked. An unavailable directory needs repair; resuming does not fix it. The check is at command entry; it does not stop work already admitted or running. Interactive tick and nudge remain available.
 
+One thing the service tick still does under a confirmed pause is a shutdown the marker asks for: see [a shutdown on request](#a-shutdown-on-request).
+
 `slimemold policy start-check --json` is a read-only check for the fleet launcher. It prints one object with integer `schema_version: 1`, a `decision` and a string `reason`. Continue only on exit 0 with `allowed`; exit 75 with `paused` is a hold. Any other reply, timeout, or exit/decision mismatch is unavailable and also holds the start. In particular, exit 69 with `unavailable` means the policy or marker location could not be verified. The check uses the installed policy with no caller override.
 
 Before enabling the switch, confirm the upgrade and rollback order with the administrator. The recipient-only policy works with the previous clock reader; a policy with `pause_marker` does not. Before adding the key, verify the deployed checker, both guards, and a compatible rollback target. The protected marker directory must already exist and be readable by the shared user. Use the watchdog's authorized [resume operation](watchdog/README.md#kill-switch) to clear a pause. Check the launcher and Callboard logs for holds and retry only the intended wakes; resuming does not replay them.
@@ -588,6 +590,33 @@ slimemold cycle shutdown --wait 120     # wait 120 seconds
 | 130 | interrupted with Ctrl-C; the record is saved at every step, so running it again continues |
 
 **Running it again** continues the same shutdown for 12 hours: a session that has ended is shown as ended and one that appeared meanwhile is asked. A session already rung is asked about again under the same key, for which Bellhop pushes nothing a second time and only reports what became of the first ring; if that ring failed, also after Bellhop first accepted it, it is tried again under a new key. A notice whose reply was lost or unreadable is looked up in the conversation before it is posted again. A session ID now bound to a different process than the one that was asked is asked anew. Before a stored notice is rung, the agent is checked again against the allowed recipients. A record older than 12 hours is moved to `cycle.previous.json` and a new shutdown begins. A record that cannot be read stops the command before it sends anything and is left as it is; move it away to begin anew.
+
+### A shutdown on request
+
+The administrator can have the clock do the asking, with nobody at a terminal, by putting the request into the pause marker itself. The marker is then one JSON object of at most 4096 bytes: the pause record the [health contract](docs/health-contract.md#pause-marker) describes, with two fields added:
+
+```json
+{"by": "admin", "at": 1800000000, "reason": "power off", "request": "shutdown", "id": "5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f"}
+```
+
+`at` is the Unix time the marker was written, and the request counts from it: write the marker anew to ask during a pause that already stands. `id` is 32 lowercase hexadecimal digits, new for each request. The marker must be a regular file the shared user can read, does not own and cannot write, through its mode bits or an access control list, and that neither group nor others can write. Write it by rename, with mode 0644. A marker that does not mention a request is a pause and nothing more, whatever it holds and whoever may write it. The one exception is a marker the clock may not read: it cannot tell whether that one asks, so it reports it on every tick.
+
+While that marker exists, each applied service tick does what `cycle shutdown --wait 0` does: it records the shutdown in `cycle.json`, dated from `at`, asks every bound session that is still running, and reads which have ended. It does not wait. Sessions not asked yet come first; a tick stops asking further sessions once it has spent two minutes, and the next tick goes on from there. This repeats on every tick until the marker is removed or `at` is 12 hours old, also after every session has ended: a session someone starts during the pause is asked as well. It ends no session: one that does not leave stays until someone closes it.
+
+Removing the marker stops the asking; it does not take back a notice already sent. A session that reads its notice later still acts on it, until 12 hours after `at`.
+
+Each such tick prints one `cycle-request` event after its `paused` event and writes it to the run history, where `slimemold log` shows it. It carries `request` (the request's `id`, when the marker could be read as one) and a `status`:
+
+- `ended`: every recorded session has ended. `cycle` is the ID of the shutdown in `cycle.json` and in the notices, and `sessions` how many it records, which is 0 when none was bound.
+- `unfinished`: as `ended`, with `not_ended`, one object per session that has not ended (`agent`, `session`, `asked` as `cycle.json` records it, and `process`: `running` or `unverified`), `problems`, what stood in the way, such as a binding without a session ID, and `reason`, both in a few words.
+- `busy-lock`: another `cycle` command is running; the next tick tries again.
+- `refused`: nobody may be asked, and `reason` says why.
+- `ignored`: `reason` says why: `at` is in the future or 12 hours old, a field is not as described above, the marker mentions a request but is not one JSON object within the size limit, the clock may not read the marker, or the shared user or others could have written it.
+- `error`: asking failed, and `error` says how. This one is printed on stderr. The next tick takes the request up again; sessions already asked stay asked.
+
+Preview, nudge and poll never act on a request. If a shutdown a person began is still recorded, the request continues that record: `cycle` then differs from `request`, and the notices keep the earlier ID and its 12 hours. While a tick is asking, a `cycle` command typed by hand is refused with `another cycle command is running`; run it again a moment later. The sessions are started again as after any shutdown: lift the pause and run `cycle start`.
+
+Two limits. The watchdog's own `pause` boots out the clock's LaunchAgent where its example configuration is used, and then no tick runs to serve a request: a request needs a pause that leaves the clock loaded. And `cycle.json` and these events are written by the shared user, so they tell another account what the clock saw, not that the sessions are gone: check the processes before powering off.
 
 ### Starting the fleet again
 

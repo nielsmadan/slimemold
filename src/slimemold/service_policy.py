@@ -111,18 +111,64 @@ def pause_decision(marker: Path | None) -> StartDecision:
     if marker is None:
         return StartDecision("allowed", "pause marker not configured")
     try:
-        uid = getuid()
-        directory = protected_marker_directory(marker.parent, uid)
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        directory, fd = marker_directory(marker)
     except POLICY_ERRORS as exc:
         return StartDecision("unavailable", f"cannot trust pause marker directory: {exc}")
     try:
-        require_protected_directory(directory, fstat(fd), uid)
+        require_protected_directory(directory, fstat(fd), getuid())
         return marker_status(fd, marker.name)
     except POLICY_ERRORS as exc:
         return StartDecision("unavailable", f"cannot check pause marker: {exc}")
     finally:
         os.close(fd)
+
+
+def marker_directory(marker: Path) -> tuple[Path, int]:
+    directory = protected_marker_directory(marker.parent, getuid())
+    return directory, os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+@dataclass(frozen=True)
+class MarkerFile:
+    raw: bytes
+    whole: bool
+    writable: bool
+
+
+def still_there(marker: Path, opened: os.stat_result) -> bool:
+    try:
+        found = lstat(marker)
+    except OSError:
+        return False
+    return (found.st_dev, found.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+def marker_file(marker: Path, limit: int) -> MarkerFile | None:
+    uid = getuid()
+    directory, held = marker_directory(marker)
+    try:
+        require_protected_directory(directory, fstat(held), uid)
+        fd = os.open(marker.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=held)
+    except PermissionError:
+        raise ValueError("the clock may not read the pause marker") from None
+    except OSError:
+        return None
+    finally:
+        os.close(held)
+    try:
+        attrs = fstat(fd)
+        if not stat.S_ISREG(attrs.st_mode):
+            return None
+        raw = os.read(fd, limit + 1)
+        writable = (
+            attrs.st_uid == uid
+            or bool(attrs.st_mode & 0o022)
+            or access(marker, os.W_OK)
+            or not still_there(marker, attrs)
+        )
+    finally:
+        os.close(fd)
+    return MarkerFile(raw[:limit], len(raw) <= limit, writable)
 
 
 def marker_status(directory: int, name: str) -> StartDecision:
