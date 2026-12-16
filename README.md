@@ -506,13 +506,15 @@ After collecting health evidence, compare `read_version(clock_dir)` with the ori
 Commands for the person looking after the fleet.
 
 ```sh
-slimemold sessions          # the fleet's sessions and what each is doing
+slimemold sessions          # managed and unmanaged sessions and what each is doing
 slimemold sessions --json   # the same as one JSON document
 slimemold attach lead-a     # attach to that session's tmux session
 slimemold attach            # pick one from a numbered menu
 ```
 
-`sessions` lists every agent in the sync config's `agents_dir`, in name order. An agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
+`sessions` lists every configured agent in name order, then the live unmanaged sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
+
+An unmanaged row requires a running local report and a matching process ID and start time, with no overlapping live Bellhop conversation, process or pane. It uses the unique local Callboard handle if available, otherwise the reported tmux session name or conversation ID. A session can be listed without being attachable, including one running outside tmux. Local sessions opened over SSH count; remote machines, stale process reports and sessions the reporter does not know about are not included.
 
 | `state` | Meaning |
 |---|---|
@@ -522,7 +524,7 @@ slimemold attach            # pick one from a numbered menu
 
 The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded, and the process Bellhop bound is still running inside that pane with the start time it recorded. A tmux session that merely has the agent's name does not count, and neither does one recreated under the same name or on a restarted server. A window linked into a second tmux session is still found under the session Bellhop recorded. When any of this cannot be checked (tmux did not answer, the binding names no full route, the bound process is not found), the column shows `?`.
 
-The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form problems go to stderr. Bellhop's store is read from a snapshot, so listing writes nothing beside it.
+The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`managed` is true or false; `attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form the `KIND` column marks managed and unmanaged sessions, and problems go to stderr. The Bellhop and Callboard store reads do not write beside the databases.
 
 `attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
 
@@ -530,7 +532,7 @@ For an unmanaged session, give its exact local Callboard handle, not its tmux na
 
 If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
 
-Without a name it needs a terminal, lists managed sessions that can be attached to, and takes the number shown. The choice is verified again after you answer; the message says if it changed or could not be checked again.
+Without a name it needs a terminal, lists verified attachable sessions of either kind, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
 
 ### Before the machine goes down
 
@@ -540,13 +542,13 @@ slimemold cycle status --json
 slimemold cycle status --repo ~/notes --split-repo ~/state.git ~/state
 ```
 
-`cycle status` answers one question: is anything of the fleet still running or unsaved? It reads and changes nothing, and the only programs it runs are `git` and, for the leftover observation, `ps`. It prints whether starts are paused, every session Bellhop has bound to an agent name, what the [leftover-session](#leftover-sessions) observation says, and every git worktree that holds work found on no remote: changed or untracked files, whatever git is configured to show, or commits that no remote branch contains. The worktrees are those of each configured working directory that is a checkout (`default_cwd` and each agent's `cwd`) and of the checkouts directly inside one; `--repo` adds another repository, and `--split-repo GIT_DIR WORK_TREE` one whose git directory is kept apart from its files.
+`cycle status` answers one question: is anything still running or unsaved? It changes nothing. It prints whether starts are paused, every live Bellhop binding and verified local unmanaged session, what the [leftover-session](#leftover-sessions) observation says, and every git worktree that holds work found on no remote: changed or untracked files, whatever git is configured to show, or commits that no remote branch contains. The worktrees are those of each configured working directory that is a checkout (`default_cwd` and each agent's `cwd`) and of the checkouts directly inside one; `--repo` adds another repository, and `--split-repo GIT_DIR WORK_TREE` one whose git directory is kept apart from its files.
 
-The sessions are Bellhop's live bindings, read from its store the way `slimemold sessions` reads them. Bellhop itself is not asked, because its listing can start a delivery. So a session that has no binding is not in the answer, and the answer says so.
+It uses the same session discovery as `slimemold sessions`, without probing tmux panes. Bellhop itself is not asked, because its listing can start a delivery. Unmanaged sessions are shown separately and count as still open, but are never targets of `cycle shutdown` or `cycle start`.
 
-It ends with what is open, or with `Nothing is open among what was checked.` Starts that are not paused count as open, since a message could start a session a moment later. What could not be read counts as open too, and is named on stderr: bindings that could not be read are not an empty list, and neither is a working directory that is missing. Below that it always lists what it does not check, so that nobody takes its answer for more than it is: sessions without a binding, whether the remotes still hold the branches (commits are compared with what was last fetched, and no remote is contacted), tmux servers and other processes the sessions left running, and repositories outside the configured working directories that no option named.
+It ends with what is open, or with `Nothing is open among what was checked.` Starts that are not paused count as open, since a message could start a session a moment later. What could not be read counts as open too, and is named on stderr: an unavailable reporter, unreadable bindings or a missing working directory are not an empty list. Below that it always lists what it does not check: unmanaged sessions that the reporter cannot show or whose local process could not be verified, whether the remotes still hold the branches (commits are compared with what was last fetched, and no remote is contacted), tmux servers and other processes the sessions left running, and repositories outside the configured working directories that no option named.
 
-With `--json` the same is one document with `schema_version` 1 and the keys `paused` (true, false, or null when the pause policy could not be read), `sessions`, `leftovers`, `worktrees`, `problems`, `unchecked` and `open`.
+With `--json` the same is one document with `schema_version` 1 and the keys `paused` (true, false, or null when the pause policy could not be read), `sessions` (live bindings as before), `unmanaged_sessions`, `leftovers`, `worktrees`, `problems`, `unchecked` and `open`. In `unmanaged_sessions`, the `agent` field is the session's display name.
 
 ### Bringing the fleet down
 

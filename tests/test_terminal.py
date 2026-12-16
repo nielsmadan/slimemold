@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -369,10 +370,10 @@ def test_the_table_lines_up_and_keeps_each_session_on_one_line() -> None:
         Row("cedar", "pi", "not running", False),
     ]
     assert table(listed, NOW) == [
-        "SESSION  HARNESS  STATE                    SINCE  CONTEXT  TMUX  TITLE",
-        "alder    claude   working                  1m     41%      yes   Fix the title",
-        "birch    codex    idle (rate_limit_error)  3h              ?",
-        "cedar    pi       not running",
+        "SESSION  HARNESS  STATE                    SINCE  CONTEXT  TMUX  KIND     TITLE",
+        "alder    claude   working                  1m     41%      yes   managed  Fix the title",
+        "birch    codex    idle (rate_limit_error)  3h              ?     managed",
+        "cedar    pi       not running                                    managed",
     ]
 
 
@@ -579,10 +580,10 @@ def callboard_store(root: Path, *participants: Participant) -> Path:
     return path
 
 
-def native(**fields: object) -> dict[str, object]:
+def native(session_id: str = "s3", **fields: object) -> dict[str, object]:
     return record(
         "pi",
-        "s3",
+        session_id,
         **{
             "running": True,
             "remoteHost": None,
@@ -591,6 +592,115 @@ def native(**fields: object) -> dict[str, object]:
             **fields,
         },
     )
+
+
+def test_sessions_lists_verified_unmanaged_sessions_with_and_without_tmux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    callboard = callboard_store(tmp_path, DESK)
+    before = callboard.read_bytes()
+    monkeypatch.setattr(socket, "gethostname", lambda: SSH_HOST)
+    alive = RUNNING | {
+        300: Process(1, BEGAN, "agent"),
+        301: Process(90, BEGAN, "agent"),
+        302: Process(1, BEGAN, "agent"),
+    }
+    monkeypatch.setattr(terminal, "processes", lambda: alive)
+    answers = Answers(
+        envelope(
+            native(
+                remoteHost=SSH_LABEL, process={"pid": 200, "startedAt": STARTED, "host": SSH_HOST}
+            ),
+            native("standalone", tmux=None, process={"pid": 300, "startedAt": STARTED}),
+            native("stale", process={"pid": 200, "startedAt": "2027-01-15T07:01:00Z"}),
+            native("foreign", remoteHost="dev@elsewhere"),
+            native("bound-owner", process={"pid": 100, "startedAt": STARTED}),
+            native(
+                "bound-pane",
+                tmux={"socket": MAIN, "pane": "%1"},
+                process={"pid": 301, "startedAt": STARTED},
+            ),
+            native("s1", tmux=None, process={"pid": 302, "startedAt": STARTED}),
+            native("ended", running=False),
+        ),
+        main="%1 90 $4 alder\n",
+        other="%7 190 $8 local-project\n",
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [
+        (item["name"], item["managed"], item["session_id"], item["attachable"])
+        for item in document["sessions"]
+    ] == [
+        ("alder", True, "s1", True),
+        ("desk", False, "s3", True),
+        ("standalone", False, "standalone", False),
+    ]
+    assert document["problems"] == []
+    assert main(["sessions", "--config", str(config)]) == 0
+    printed = capsys.readouterr()
+    assert [
+        (line.split()[0], "unmanaged" in line.split()) for line in printed.out.splitlines()[1:]
+    ] == [
+        ("alder", False),
+        ("desk", True),
+        ("standalone", True),
+    ]
+    assert {item.name: item.read_bytes() for item in callboard.parent.iterdir()} == {
+        callboard.name: before
+    }
+
+
+def test_sessions_shows_known_processes_but_marks_unmanaged_attach_uncertain_on_partial_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    answers = Answers(
+        envelope(native(), problems=["one source could not be read"]),
+        main="%1 90 $4 alder\n",
+        other="%7 190 $8 local-project\n",
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [(s["name"], s["managed"], s["attachable"]) for s in document["sessions"]] == [
+        ("alder", True, True),
+        ("local-project", False, None),
+    ]
+    assert document["problems"] == ["one source could not be read"]
+
+
+def test_unmanaged_reports_with_the_same_conversation_id_cannot_be_picked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet(tmp_path, monkeypatch, agents=())
+    (tmp_path / "agents").mkdir()
+    answers = Answers(
+        envelope(
+            native(),
+            native(
+                process={"pid": 100, "startedAt": STARTED},
+                tmux={
+                    "socket": MAIN,
+                    "pane": "%1",
+                    "sessionName": "other-project",
+                },
+            ),
+        ),
+        main="%1 90 $4 other-project\n",
+        other="%7 190 $8 local-project\n",
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [(s["name"], s["attachable"]) for s in document["sessions"]] == [
+        ("local-project", None),
+        ("other-project", None),
+    ]
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == "slimemold attach: no verified attachable session\n"
 
 
 def test_attach_opens_the_unmanaged_session_joined_to_the_handle(
@@ -1160,6 +1270,198 @@ def test_the_menu_takes_the_number_shown_even_when_a_session_is_named_like_one(
     assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
 
 
+def unmanaged_menu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, joined: bool
+) -> tuple[Path, Answers]:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    if joined:
+        callboard_store(tmp_path, DESK)
+    answers = Answers(
+        envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n"
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "2")
+    return config, answers
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_the_menu_attaches_to_the_verified_unmanaged_session_by_number(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    joined: bool,
+) -> None:
+    label = "desk" if joined else "local-project"
+    config, _ = unmanaged_menu(tmp_path, monkeypatch, joined=joined)
+    main(["attach", "--config", str(config)])
+    printed = capsys.readouterr()
+    assert [line.split()[:2] for line in printed.out.splitlines()[1:]] == [
+        ["1", "alder"],
+        ["2", label],
+    ]
+    assert "unmanaged" in printed.out.splitlines()[2].split()
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+
+
+def test_the_menu_warns_about_a_partial_report_before_offering_managed_choices(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=True)
+    answers.states = envelope(native(), problems=["one source could not be read"])
+
+    def typed(_: str) -> str:
+        printed = capsys.readouterr()
+        assert printed.err == "problem: one source could not be read\n"
+        assert [line.split()[:2] for line in printed.out.splitlines()[1:]] == [["1", "alder"]]
+        return "1"
+
+    monkeypatch.setattr("builtins.input", typed)
+    main(["attach", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+
+
+def test_two_running_conversations_on_one_process_do_not_offer_an_unmanaged_attach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=True)
+    answers.states = envelope(
+        native(),
+        native(
+            "second-conversation", tmux=None, process={"pid": 200, "startedAt": BEGAN.isoformat()}
+        ),
+    )
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [(s["session_id"], s["attachable"]) for s in document["sessions"]] == [
+        ("s1", True),
+        ("s3", None),
+        ("second-conversation", None),
+    ]
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == "slimemold attach: cannot verify a tmux session for 'desk'\n"
+    assert attached == []
+
+
+def test_the_menu_refuses_if_the_picked_process_reports_another_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=False)
+
+    def typed(_: str) -> str:
+        answers.states = envelope(native(), native("competing"))
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: cannot verify a tmux session for 'local-project'\n"
+    )
+    assert attached == []
+
+
+def test_the_menu_distinguishes_same_named_native_sessions_on_distinct_sockets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, agents=())
+    (tmp_path / "agents").mkdir()
+    literal_name = "local-project [s2]"
+    monkeypatch.setattr(terminal, "processes", lambda: RUNNING | {300: Process(1, BEGAN, "agent")})
+    answers = Answers(
+        envelope(
+            native(),
+            native(
+                "s2",
+                process={"pid": 100, "startedAt": STARTED},
+                tmux={"socket": MAIN, "pane": "%1", "sessionName": "local-project"},
+            ),
+            native(
+                "s4",
+                process={"pid": 300, "startedAt": STARTED},
+                tmux={"socket": MAIN, "pane": "%2", "sessionName": literal_name},
+            ),
+        ),
+        main=f"%1 90 $4 local-project\n%2 300 $5 {literal_name}\n",
+        other="%7 190 $8 local-project\n",
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "2")
+    main(["attach", "--config", str(config)])
+    head, *entries = capsys.readouterr().out.splitlines()
+    name, harness = head.index("SESSION"), head.index("HARNESS")
+    conversation, title = head.index("CONVERSATION"), head.index("TITLE")
+    assert [
+        (line[:name].strip(), line[name:harness].strip(), line[conversation:title].strip())
+        for line in entries
+    ] == [("1", "local-project", "s2"), ("2", "local-project", "s3"), ("3", literal_name, "s4")]
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+
+
+def test_the_menu_refuses_if_the_shown_handle_now_points_elsewhere(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=True)
+
+    def typed(_: str) -> str:
+        path = tmp_path / "data/callboard/callboard.sqlite"
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE participants SET route='next' WHERE handle='desk'")
+        answers.states = envelope(native("next"))
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert (
+        capsys.readouterr().err
+        == "slimemold attach: 'desk' changed while you chose; run it again\n"
+    )
+    assert attached == []
+
+
+@pytest.mark.parametrize("changed", ["process", "tmux"])
+def test_the_menu_will_not_attach_to_a_replacement_with_the_same_name_and_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    changed: str,
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=False)
+
+    def typed(_: str) -> str:
+        if changed == "tmux":
+            answers.panes[OTHER] = ["%7 190 $9 local-project\n"]
+        else:
+            alive = {**RUNNING, 201: Process(190, BEGAN, "agent")}
+            monkeypatch.setattr(terminal, "processes", lambda: alive)
+            answers.states = envelope(native(process={"pid": 201, "startedAt": STARTED}))
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: 'local-project' changed while you chose; run it again\n"
+    )
+    assert attached == []
+
+
 @pytest.mark.parametrize(
     "answer", ["0", "3", "alder", "²", "", "9" * 5000, EOFError, KeyboardInterrupt]
 )
@@ -1245,7 +1547,7 @@ def test_attach_without_a_name_needs_a_terminal_and_something_to_attach_to(
     assert capsys.readouterr().err == "slimemold attach: name a session, or run it in a terminal\n"
     monkeypatch.setattr(terminal, "command", Answers(envelope()))
     assert main(["attach", "--config", str(config)]) == 1
-    assert capsys.readouterr().err == "slimemold attach: no session has a tmux session\n"
+    assert capsys.readouterr().err == "slimemold attach: no verified attachable session\n"
 
 
 def test_attach_says_so_when_tmux_cannot_be_started(

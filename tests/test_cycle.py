@@ -1,14 +1,17 @@
 import json
 import os
 import subprocess
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from slimemold import cycle, service_policy
+from slimemold import cycle, service_policy, terminal
 from slimemold.cli import main
 from slimemold.cycle import Session, Tree, lines, picture, repositories, split_tree, trees
+from slimemold.self_exit import Process
 from slimemold.terminal import Binding
 
 CLEAR = {"status": "ok", "issues": [], "findings": []}
@@ -205,7 +208,14 @@ def fleet(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
         'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n[homes]\n'
     )
 
-    monkeypatch.setattr(cycle, "bound_sessions", lambda store: BOUND)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(terminal, "bound_sessions", lambda store: BOUND)
+    monkeypatch.setattr(terminal, "processes", dict)
+    monkeypatch.setattr(
+        terminal,
+        "command",
+        lambda argv: subprocess.CompletedProcess(argv, 0, '{"protocol":1,"sessions":[]}', ""),
+    )
     monkeypatch.setattr(cycle, "leftover_sessions", lambda *_: CLEAR)
     monkeypatch.setattr(
         service_policy,
@@ -234,6 +244,7 @@ def test_status_prints_one_document_for_the_fleet(
             {"agent": "alder", "harness": "claude", "session_id": SID},
             {"agent": "birch", "harness": "codex", "session_id": None},
         ],
+        "unmanaged_sessions": [],
         "leftovers": {"status": "ok", "issues": [], "findings": 0},
         "worktrees": [
             {"path": str(project.resolve()), "branch": "main", "changed": 1, "unpushed": 0}
@@ -248,6 +259,65 @@ def test_status_prints_one_document_for_the_fleet(
     }
 
 
+def test_status_counts_a_verified_unmanaged_session_as_open_without_probing_tmux(
+    fleet: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    began = datetime(2027, 1, 15, 7, tzinfo=UTC)
+    monkeypatch.setattr(terminal, "processes", lambda: {200: Process(1, began, "agent")})
+
+    def reporter(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        assert argv == ["hooklinesinker", "sessions", "--json"]
+        data = {
+            "protocol": 1,
+            "sessions": [
+                {
+                    "protocol": 1,
+                    "agent": "pi",
+                    "running": True,
+                    "remoteHost": None,
+                    "session": {"id": "outside"},
+                    "process": {"pid": 200, "startedAt": began.isoformat()},
+                    "tmux": {"socket": "/srv/desk/socket", "pane": "%7", "sessionName": "desk"},
+                }
+            ],
+        }
+        return subprocess.CompletedProcess(argv, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(terminal, "command", reporter)
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [item["agent"] for item in document["sessions"]] == ["alder", "birch"]
+    assert document["unmanaged_sessions"] == [
+        {"agent": "desk", "harness": "pi", "session_id": "outside"},
+    ]
+    assert document["open"] == [
+        "sessions still bound: alder, birch",
+        "unmanaged sessions still running: desk",
+    ]
+    assert main(["cycle", "status", "--config", str(fleet)]) == 0
+    printed = capsys.readouterr()
+    assert "Unmanaged sessions: 1\n  desk  pi  outside\n" in printed.out
+    assert printed.err == ""
+
+
+def test_status_keeps_independent_evidence_when_the_reporter_prints_invalid_bytes(
+    fleet: Path, project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / "new.txt").write_text("new\n")
+
+    def bad_encoding(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        assert argv == ["hooklinesinker", "sessions", "--json"]
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(terminal, "command", bad_encoding)
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert [item["agent"] for item in output["sessions"]] == ["alder", "birch"]
+    assert output["worktrees"][0]["changed"] == 1
+    assert output["problems"] == ["the session reporter's output could not be decoded"]
+    assert "could not be read: 1" in output["open"]
+
+
 def test_status_reports_what_it_could_not_read_and_still_answers(
     fleet: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -257,7 +327,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
     def broken(*_: object) -> object:
         raise RuntimeError("no store")
 
-    monkeypatch.setattr(cycle, "bound_sessions", down)
+    monkeypatch.setattr(terminal, "bound_sessions", down)
     monkeypatch.setattr(cycle, "leftover_sessions", broken)
     monkeypatch.setattr(
         service_policy,
@@ -281,7 +351,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
         *(f"  {point}" for point in cycle.UNCHECKED),
     ]
     assert printed.err.splitlines() == [
-        "problem: sessions unavailable: unsupported Bellhop binding schema",
+        "problem: bindings unavailable: unsupported Bellhop binding schema",
         f"problem: {tmp_path / 'gone'}: No such file or directory",
         f"problem: {plain.resolve()}: git could not list its worktrees",
     ]

@@ -8,7 +8,8 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -82,6 +83,26 @@ class Row:
     tool: str | None = None
     problem: str | None = None
     context_percent: int | None = None
+    managed: bool = True
+
+
+@dataclass(frozen=True)
+class Unmanaged:
+    row: Row
+    binding: Binding
+    tmux_id: str | None
+    handle: str | None
+
+
+@dataclass(frozen=True)
+class Inventory:
+    seen: Seen
+    managed: list[Row]
+    unmanaged: list[Unmanaged]
+    problems: list[str]
+
+    def rows(self) -> list[Row]:
+        return [*self.managed, *(item.row for item in self.unmanaged)]
 
 
 def text(data: Mapping[str, object], key: str) -> str | None:
@@ -109,13 +130,28 @@ def target(value: object) -> Target | None:
             return None
 
 
+def process_identity(binding: Binding) -> tuple[int, datetime] | None:
+    if binding.owner is None or binding.started_at is None:
+        return None
+    try:
+        return binding.owner, datetime.fromisoformat(binding.started_at)
+    except ValueError:
+        return None
+
+
+def process_matches(binding: Binding, table: Table) -> bool:
+    identity = process_identity(binding)
+    if identity is None:
+        return False
+    owner, began = identity
+    process = table.get(owner)
+    return process is not None and process.start == began
+
+
 def same_generation(binding: Binding, pane: Pane, table: Table) -> bool:
-    process = table.get(binding.owner) if binding.owner is not None else None
-    if process is None or binding.owner is None or binding.started_at is None:
+    if binding.owner is None or not process_matches(binding, table):
         return False
     try:
-        if datetime.fromisoformat(binding.started_at) != process.start:
-            return False
         return pane.root in ancestors(binding.owner, table)
     except ValueError:
         return False
@@ -171,10 +207,16 @@ def row(agent: Agent, seen: Seen, reported: Reported) -> Row:
     record = its_record(binding, reported)
     if record is None:
         return Row(agent.name, binding.harness, UNKNOWN, reach, binding.session_id, binding.target)
+    return reported_row(agent.name, binding, record, reach, managed=True)
+
+
+def reported_row(
+    name: str, binding: Binding, record: Record, reach: bool | None, *, managed: bool
+) -> Row:
     session, activity = part(record, "session"), part(record, "activity")
     percent = activity.get("contextPercent")
     return Row(
-        agent.name,
+        name,
         binding.harness,
         text(record, "phase") or UNKNOWN,
         reach,
@@ -186,6 +228,7 @@ def row(agent: Agent, seen: Seen, reported: Reported) -> Row:
         text(activity, "tool"),
         text(activity, "problem"),
         percent if type(percent) is int else None,
+        managed,
     )
 
 
@@ -239,6 +282,8 @@ def reported_sessions(
 ) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
     try:
         result = run(["hooklinesinker", "sessions", "--json"])
+    except UnicodeError:
+        return {}, ["the session reporter's output could not be decoded"]
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, [f"session states unavailable: {exc}"]
     found, problems = decoded(result.stdout, strict=strict)
@@ -252,7 +297,7 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
         result = run(["tmux", "-S", socket, "list-panes", "-a", "-F", PANE_FORMAT])
     except subprocess.TimeoutExpired:
         return None, f"tmux probe timed out on {socket}"
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
         return None, f"tmux on {socket} unavailable: {exc}"
     if result.returncode != 0:
         stopped = {
@@ -281,13 +326,16 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
     return panes, None
 
 
-def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed], list[str]]:
-    sockets = sorted({binding.target.socket for binding in bound.values() if binding.target})
-    read = {socket: panes_on(socket, run) for socket in sockets}
+def panes_at(sockets: Iterable[str], run: Run) -> tuple[dict[str, Listed], list[str]]:
+    read = {socket: panes_on(socket, run) for socket in sorted(set(sockets))}
     return (
         {socket: panes for socket, (panes, _) in read.items()},
         [problem for _, problem in read.values() if problem],
     )
+
+
+def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed], list[str]]:
+    return panes_at((item.target.socket for item in bound.values() if item.target), run)
 
 
 def binding_snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
@@ -348,7 +396,7 @@ def shown(value: str) -> str:
     return "".join(char if char.isprintable() else " " for char in value)
 
 
-def table(listed: Sequence[Row], now: float) -> list[str]:
+def table(listed: Sequence[Row], now: float, *, show_ids: bool = False) -> list[str]:
     reach = {True: "yes", False: "", None: "?"}
     cells = [
         tuple(
@@ -360,12 +408,15 @@ def table(listed: Sequence[Row], now: float) -> list[str]:
                 age(item.observed_at, now),
                 "" if item.context_percent is None else f"{item.context_percent}%",
                 reach[item.attachable],
+                "managed" if item.managed else "unmanaged",
+                *((item.session_id or "",) if show_ids else ()),
                 item.title or "",
             )
         )
         for item in listed
     ]
-    head = ("SESSION", "HARNESS", "STATE", "SINCE", "CONTEXT", "TMUX", "TITLE")
+    head: tuple[str, ...] = ("SESSION", "HARNESS", "STATE", "SINCE", "CONTEXT", "TMUX", "KIND")
+    head += ("CONVERSATION", "TITLE") if show_ids else ("TITLE",)
     widths = [max(len(line[column]) for line in (head, *cells)) for column in range(len(head))]
     return [
         "  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)).rstrip()
@@ -379,7 +430,7 @@ def command(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     )
 
 
-def looked(env: Mapping[str, str], run: Run) -> tuple[Seen, list[str]]:
+def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tuple[Seen, list[str]]:
     problems: list[str] = []
     bound: dict[str, Binding] | None
     try:
@@ -387,7 +438,7 @@ def looked(env: Mapping[str, str], run: Run) -> tuple[Seen, list[str]]:
     except (OSError, ValueError, sqlite3.Error) as exc:
         bound = None
         problems.append(f"bindings unavailable: {exc}")
-    panes, noted = tmux_panes(bound or {}, run)
+    panes, noted = tmux_panes(bound or {}, run) if probe_panes else ({}, [])
     try:
         running: Table = processes()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -397,15 +448,61 @@ def looked(env: Mapping[str, str], run: Run) -> tuple[Seen, list[str]]:
 
 
 def observed(
-    agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, states: bool = True
-) -> tuple[list[Row], Seen, list[str]]:
-    seen, problems = looked(env, run)
-    reported, heard = reported_sessions(run) if states else ({}, [])
-    return rows(agents, seen, reported), seen, [*problems, *heard]
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, probe_panes: bool = True
+) -> Inventory:
+    seen, problems = looked(env, run, probe_panes=probe_panes)
+    reported, heard = reported_sessions(run, strict=True)
+    problems.extend(heard)
+    native = native_sessions(reported, socket.gethostname())
+    bound = seen.bound
+    candidates = [
+        (route, binding, record)
+        for route, binding, record in native
+        if bound is not None
+        and process_matches(binding, seen.table)
+        and not overlaps_binding(binding, bound, reported_tmux=part(record, "tmux"))
+    ]
+    if not candidates:
+        return Inventory(seen, rows(agents, seen, reported), [], problems)
+    reserved = {*(agent.name for agent in agents), *(seen.bound or {})}
+    handles, roster_problems = local_handles(env, reserved)
+    problems.extend(roster_problems)
+    sockets = {
+        item.target.socket
+        for _, item, _ in candidates
+        if item.target and item.target.socket not in seen.panes
+    }
+    panes, pane_problems = panes_at(sockets, run) if probe_panes and not heard else ({}, [])
+    problems.extend(pane_problems)
+    seen = Seen(seen.bound, {**seen.panes, **panes}, seen.table)
+    counts = Counter(
+        route
+        for (_, route), items in reported.items()
+        for item in items
+        if item.get("running") is not False
+    )
+    owners = Counter(process_identity(binding) for _, binding, _ in native)
+    outside = [
+        unmanaged_row(
+            (route, binding, record),
+            handles.get(route),
+            seen,
+            unique=not heard and counts[route] == 1 and owners[process_identity(binding)] == 1,
+        )
+        for route, binding, record in candidates
+    ]
+    return Inventory(
+        seen,
+        rows(agents, seen, reported),
+        sorted(
+            outside, key=lambda item: (item.row.name, item.row.harness, item.row.session_id or "")
+        ),
+        problems,
+    )
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    sessions = commands.add_parser("sessions", help="list the fleet's sessions and their state")
+    sessions = commands.add_parser("sessions", help="list local sessions and their state")
     sessions.add_argument("--config", type=Path, help="sync config to load")
     sessions.add_argument("--json", action="store_true", help="print one JSON document")
     attach = commands.add_parser("attach", help="attach to a session's tmux session")
@@ -427,22 +524,26 @@ def configured_agents(args: argparse.Namespace, env: Mapping[str, str]) -> list[
 
 def run_sessions(args: argparse.Namespace) -> int:
     try:
-        listed, _, problems = observed(configured_agents(args, os.environ), os.environ, command)
+        view = observed(configured_agents(args, os.environ), os.environ, command)
     except (OSError, ValueError) as exc:
         print(f"slimemold sessions: {exc}", file=sys.stderr)
         return 1
     if args.json:
         document = {
             "schema_version": 1,
-            "sessions": [asdict(item) for item in listed],
-            "problems": problems,
+            "sessions": [asdict(item) for item in view.rows()],
+            "problems": view.problems,
         }
         print(json.dumps(document))
         return 0
-    print("\n".join(table(listed, time.time())))
+    print("\n".join(table(view.rows(), time.time())))
+    print_problems(view.problems)
+    return 0
+
+
+def print_problems(problems: Sequence[str]) -> None:
     for problem in problems:
         print(f"problem: {shown(problem)}", file=sys.stderr)
-    return 0
 
 
 def refusal(listed: Sequence[Row], name: str) -> str:
@@ -455,7 +556,8 @@ def refusal(listed: Sequence[Row], name: str) -> str:
 
 
 def picked(open_now: Sequence[Row], now: float) -> Row | None:
-    lines = table(open_now, now)
+    names = {shown(item.name) for item in open_now}
+    lines = table(open_now, now, show_ids=len(names) < len(open_now))
     print("\n".join(f"{'' if n == 0 else n:>3}  {line}" for n, line in enumerate(lines)))
     try:
         answer = input("attach to (number): ").strip()
@@ -477,7 +579,7 @@ def choice(listed: Sequence[Row], name: str | None) -> Row | None:
             print(f"slimemold attach: {refusal(listed, name)}", file=sys.stderr)
         return named
     if not open_now:
-        print("slimemold attach: no session has a tmux session", file=sys.stderr)
+        print("slimemold attach: no verified attachable session", file=sys.stderr)
         return None
     if not sys.stdin.isatty():
         print("slimemold attach: name a session, or run it in a terminal", file=sys.stderr)
@@ -516,12 +618,8 @@ def local_report(record: Record, process: Record, hostname: str) -> bool:
     )
 
 
-def native_binding(harness: str, route: str, record: Record, hostname: str) -> Binding | None:
-    tmux, process = part(record, "tmux"), part(record, "process")
-    if record.get("running") is not True or not local_report(record, process, hostname):
-        return None
+def native_target(tmux: Record) -> Target | None:
     socket, session, pane = (text(tmux, key) for key in ("socket", "sessionName", "pane"))
-    pid, started = process.get("pid"), text(process, "startedAt")
     if (
         not socket
         or not socket.isprintable()
@@ -530,12 +628,83 @@ def native_binding(harness: str, route: str, record: Record, hostname: str) -> B
         or not session.isprintable()
         or not pane
         or re.fullmatch(r"%[0-9]+", pane) is None
-        or type(pid) is not int
-        or pid <= 0
-        or started is None
     ):
         return None
-    return Binding(harness, route, Target(socket, session, pane), pid, started)
+    return Target(socket, session, pane)
+
+
+def native_binding(harness: str, route: str, record: Record, hostname: str) -> Binding | None:
+    process = part(record, "process")
+    if record.get("running") is not True or not local_report(record, process, hostname):
+        return None
+    pid, started = process.get("pid"), text(process, "startedAt")
+    if type(pid) is not int or pid <= 0 or started is None:
+        return None
+    return Binding(harness, route, native_target(part(record, "tmux")), pid, started)
+
+
+def same_pane(place: Target | None, sock: str | None, pane: str | None) -> bool:
+    return (
+        place is not None
+        and place.pane == pane
+        and sock is not None
+        and sock.isprintable()
+        and Path(sock).is_absolute()
+        and os.path.realpath(place.socket) == os.path.realpath(sock)
+    )
+
+
+def overlaps_binding(
+    binding: Binding, bound: Mapping[str, Binding], *, reported_tmux: Record | None = None
+) -> bool:
+    sock = binding.target.socket if binding.target else text(reported_tmux or {}, "socket")
+    pane = binding.target.pane if binding.target else text(reported_tmux or {}, "pane")
+    return binding.session_id in bound or any(
+        item.session_id == binding.session_id
+        or item.owner == binding.owner
+        or same_pane(item.target, sock, pane)
+        for item in bound.values()
+    )
+
+
+def native_sessions(reported: Reported, hostname: str) -> list[tuple[str, Binding, Record]]:
+    return [
+        (route, binding, record)
+        for (harness, route), items in reported.items()
+        for record in items
+        if (binding := native_binding(harness, route, record, hostname)) is not None
+    ]
+
+
+def local_handles(env: Mapping[str, str], reserved: set[str]) -> tuple[dict[str, str], list[str]]:
+    try:
+        roster = callboard_routes.snapshot(env)
+    except (OSError, ValueError) as exc:
+        return {}, [str(exc)]
+    if roster is None:
+        return {}, []
+    counts = Counter(roster.routes.values())
+    return {
+        route: handle
+        for handle, route in roster.routes.items()
+        if handle not in reserved and counts[route] == 1
+    }, []
+
+
+def unmanaged_row(
+    candidate: tuple[str, Binding, Record],
+    handle: str | None,
+    seen: Seen,
+    *,
+    unique: bool,
+) -> Unmanaged:
+    route, binding, record = candidate
+    name = handle or (binding.target.session if binding.target else route)
+    session, reach = tmux_session(binding, seen.panes, seen.table)
+    if binding.target is None and record.get("tmux") is None:
+        reach = False
+    row = reported_row(name, binding, record, reach if unique else None, managed=False)
+    return Unmanaged(row, binding, session, handle)
 
 
 def reported_binding(name: str, route: str, run: Run) -> Binding | None:
@@ -555,7 +724,18 @@ def reported_binding(name: str, route: str, run: Run) -> Binding | None:
     if len(matches) != 1:
         return None
     harness, record = matches[0]
-    return native_binding(harness, route, record, socket.gethostname())
+    hostname = socket.gethostname()
+    binding = native_binding(harness, route, record, hostname)
+    identity = process_identity(binding) if binding is not None else None
+    if (
+        identity is None
+        or sum(
+            process_identity(item) == identity for _, item, _ in native_sessions(reported, hostname)
+        )
+        != 1
+    ):
+        return None
+    return binding
 
 
 def native_place(name: str, binding: Binding, run: Run) -> tuple[str, str] | None:
@@ -571,16 +751,19 @@ def native_place(name: str, binding: Binding, run: Run) -> tuple[str, str] | Non
     return (socket, session) if session is not None else None
 
 
-def unmanaged_target(name: str, env: Mapping[str, str], run: Run) -> tuple[str, str]:
-    roster = callboard_routes.snapshot(env) if valid_name(name) else None
-    if roster is None or name not in roster.routes:
-        raise ValueError(f"no session is named {name!r}")
-    route = roster.routes[name]
-    if sum(other == route for other in roster.routes.values()) != 1:
-        raise ValueError(f"{name!r} does not have a unique Callboard route")
+def verified_unmanaged_target(
+    name: str,
+    route: str,
+    env: Mapping[str, str],
+    run: Run,
+    *,
+    expected: Unmanaged | None = None,
+) -> tuple[str, str]:
     binding = reported_binding(name, route, run)
     if binding is None or (chosen := native_place(name, binding, run)) is None:
         raise ValueError(f"cannot verify a tmux session for {name!r}")
+    if expected is not None and (binding, chosen[1]) != (expected.binding, expected.tmux_id):
+        raise ValueError(f"{name!r} {CHANGED}; run it again")
     if reported_binding(name, route, run) != binding:
         raise ValueError(f"the session for {name!r} changed while checking; run it again")
     store = binding_store(env)
@@ -588,19 +771,40 @@ def unmanaged_target(name: str, env: Mapping[str, str], run: Run) -> tuple[str, 
         source, bound = binding_snapshot(store)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
-    if (
-        name in bound
-        or route in bound
-        or any(item.session_id == route or item.owner == binding.owner for item in bound.values())
-    ):
+    named = expected is None or expected.handle is not None
+    if (named and name in bound) or overlaps_binding(binding, bound):
         raise ValueError(f"{name!r} does not identify an unmanaged session")
     if native_place(name, binding, run) != chosen:
         raise ValueError(f"the tmux session for {name!r} changed while checking; run it again")
     if not bindings_unchanged(store, source):
         raise ValueError(f"Bellhop bindings changed while checking {name!r}; run it again")
+    return chosen
+
+
+def unmanaged_target(
+    name: str, env: Mapping[str, str], run: Run, *, expected: Unmanaged | None = None
+) -> tuple[str, str]:
+    roster = callboard_routes.snapshot(env) if valid_name(name) else None
+    route = roster.routes.get(name) if roster is not None else None
+    if expected is not None and route != expected.binding.session_id:
+        raise ValueError(f"{name!r} {CHANGED}; run it again")
+    if roster is None or route is None:
+        raise ValueError(f"no session is named {name!r}")
+    if sum(other == route for other in roster.routes.values()) != 1:
+        raise ValueError(f"{name!r} does not have a unique Callboard route")
+    chosen = verified_unmanaged_target(name, route, env, run, expected=expected)
     if not roster.unchanged():
         raise ValueError(f"Callboard handles changed while checking {name!r}; run it again")
     return chosen
+
+
+def menu_target(item: Unmanaged, env: Mapping[str, str], run: Run) -> tuple[str, str]:
+    if item.handle is not None:
+        return unmanaged_target(item.handle, env, run, expected=item)
+    route = item.binding.session_id
+    if route is None:
+        raise ValueError(f"{item.row.name!r} {UNCHECKED}; run it again")
+    return verified_unmanaged_target(item.row.name, route, env, run, expected=item)
 
 
 def attachment(
@@ -608,15 +812,24 @@ def attachment(
 ) -> tuple[str, str] | None:
     name: str | None = args.name
     agents = configured_agents(args, env)
-    if name is not None and all(agent.name != name for agent in agents):
-        return unmanaged_target(name, env, run)
-    listed, seen, problems = observed(agents, env, run, states=name is None)
-    chosen = choice(listed, name)
+    if name is not None:
+        if all(agent.name != name for agent in agents):
+            return unmanaged_target(name, env, run)
+        seen, problems = looked(env, run)
+        view = Inventory(seen, rows(agents, seen, {}), [], problems)
+    else:
+        view = observed(agents, env, run)
+    if name is None:
+        print_problems(view.problems)
+    chosen = choice(view.rows(), name)
     if chosen is None:
-        for problem in problems:
-            print(f"problem: {shown(problem)}", file=sys.stderr)
+        if name is not None:
+            print_problems(view.problems)
         return None
-    found = place(chosen.name, seen, seen if name is not None else looked(env, run)[0])
+    outside = next((item for item in view.unmanaged if item.row is chosen), None)
+    if outside is not None:
+        return menu_target(outside, env, run)
+    found = place(chosen.name, view.seen, view.seen if name is not None else looked(env, run)[0])
     if isinstance(found, str):
         print(f"slimemold attach: {chosen.name} {found}; run it again", file=sys.stderr)
         return None
