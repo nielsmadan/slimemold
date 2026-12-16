@@ -454,6 +454,14 @@ attempt from the calling session and checks the decision against the dispatching
 It prints the finish receipt as JSON. If the reply is lost, repeat the same command to recover
 the receipt. Keep the session available for the controller to close.
 
+For a coding task, the dispatching lead checks the result against the brief and supplies the full set of accepted PRs on the ready attempt. Repeat `--merged` for each PR.
+
+```sh
+slimemold spore accept ATTEMPT --merged https://github.com/example/widgets/pull/12
+```
+
+The command matches the set to the worker’s PR claims and reads each merge commit from GitHub using the lead’s `gh` login. It records acceptance after confirming the bound lead, task and claims again. An open PR, changed claims, a poll configuration edit during observation or an unavailable observation leaves the task unaccepted. Repeating an accepted set returns its original timestamp even when GitHub is unavailable.
+
 For a diagnosis task, the dispatching lead checks every finding required by the brief against an independently inspected source. From its bound session, it records the complete set on the ready attempt. Each `--diagnosed` takes a finding ID, the checked result and a source reference. The lead determines which findings the brief requires. Together the finding fields can contain up to 16,384 UTF-8 bytes.
 
 ```sh

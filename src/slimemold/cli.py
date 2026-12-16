@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from slimemold import (
     __version__,
+    accept_merges,
     attempt_accept,
     attempt_drop,
     attempt_finish,
@@ -184,13 +185,16 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "claim", help="record a pull request of this task as the calling attempt's"
     )
     claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
-    accept = actions.add_parser("accept", help="record the dispatching lead's checked findings")
+    accept = actions.add_parser("accept", help="record the dispatching lead's checked result")
     accept.add_argument("attempt", help="exact dispatch attempt ID")
-    accept.add_argument(
+    accepted = accept.add_mutually_exclusive_group(required=True)
+    accepted.add_argument(
+        "--merged", action="append", metavar="PR_URL", help="repeat for every accepted PR"
+    )
+    accepted.add_argument(
         "--diagnosed",
         nargs=3,
         action="append",
-        required=True,
         metavar=("ID", "RESULT", "SOURCE"),
         help="repeat for every checked finding",
     )
@@ -1052,9 +1056,15 @@ def claim_for_attempt(url: str, said: str) -> int:
 
 def run_spore_accept(args: argparse.Namespace) -> int:
     try:
-        when = attempt_accept.accept_diagnosis(
-            clock_state_dir(None), args.attempt, args.diagnosed, calling_agent
-        )
+        directory = clock_state_dir(None)
+        if args.merged is not None:
+            when = accept_merges.accept_merges(
+                directory, args.attempt, args.merged, calling_agent, poll_config_path()
+            )
+        else:
+            when = attempt_accept.accept_diagnosis(
+                directory, args.attempt, args.diagnosed, calling_agent
+            )
     except STORE_ERRORS as exc:
         print(f"slimemold spore accept: {exc}", file=sys.stderr)
         return 1
