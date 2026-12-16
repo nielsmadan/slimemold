@@ -1,0 +1,76 @@
+import os
+import stat
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
+
+from slimemold.attempt_start import FleetLauncher, Profile
+from slimemold.codex_spawn import CodexSpawner
+from slimemold.dispatch import Request
+from slimemold.layout import read_source, required_string
+from slimemold.sync import load_settings, replace_file
+
+PRIVATE_MODE = 0o700
+UNIX_PATH_BYTES = 104
+
+
+def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
+    value = env.get("BELLHOP_RUNTIME_DIR")
+    if not value:
+        try:
+            configured = tomllib.loads(config.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            configured = {}
+        value = configured.get("runtime_dir", f"/tmp/bellhop-{os.getuid()}")  # noqa: S108
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ValueError("expected an absolute Bellhop runtime directory")
+    path = Path(value)
+    info = path.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != PRIVATE_MODE
+    ):
+        raise ValueError("expected a private Bellhop runtime directory with mode 0700")
+    return path
+
+
+def launcher_for(
+    directory: Path, env: Mapping[str, str], request: Request, attempt: str
+) -> FleetLauncher:
+    config_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    settings = load_settings(config_home / "slimemold/config.toml")
+    root = settings.agents_dir
+    spores = root / "spores"
+    entry = tomllib.loads(read_source(spores / "profiles.toml")).get(request.profile)
+    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
+        raise ValueError(f"unknown or invalid dispatch profile: {request.profile}")
+    profile = Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+    if profile.harness != "codex":
+        raise ValueError("spore start currently supports Codex profiles")
+    home = settings.homes.get("codex")
+    if home is None or not home.is_dir():
+        raise ValueError("expected a configured Codex home")
+    wrapper = settings.wrapper_dir / "fleet-codex"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        raise ValueError("expected an executable fleet-codex in the configured wrapper directory")
+    runtime = runtime_directory(config_home / "bellhop/config.toml", env)
+    name = f"spore-{attempt}"
+    endpoint = runtime / f"codex-{name}-{attempt[:8]}.tmux"
+    if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
+        raise ValueError("the Bellhop runtime path is too long for the Codex terminal socket")
+    launcher = CodexSpawner(
+        directory,
+        settings.default_cwd,
+        {
+            **env,
+            "PATH": os.pathsep.join((str(settings.wrapper_dir), env.get("PATH", os.defpath))),
+            "CODEX_HOME": str(home),
+            "BELLHOP_RUNTIME_DIR": str(runtime),
+        },
+    )
+    role = directory / "spores" / f"{name}.md"
+    layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
+    prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
+    replace_file(role, prompt + "\n", durable=True)
+    return FleetLauncher({request.profile: profile}, role, runtime, launcher)

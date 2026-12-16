@@ -125,11 +125,14 @@ def record_request(directory: Path, request: Request) -> str:
         return receipt
 
 
-def begin_attempt(directory: Path, receipt: str) -> Attempt:
+def begin_attempt(directory: Path, receipt: str, *, lead: str | None = None) -> Attempt:
     checked_id(receipt, "receipt")
     with transaction(directory, initialize=False) as db:
-        if not db.execute("SELECT 1 FROM requests WHERE receipt = ?", (receipt,)).fetchone():
+        owner = db.execute("SELECT lead FROM requests WHERE receipt = ?", (receipt,)).fetchone()
+        if owner is None:
             raise ValueError("unknown dispatch receipt")
+        if lead is not None and lead != owner[0]:
+            raise ValueError("only the dispatching lead can start this receipt")
         db.execute("""
             CREATE TABLE IF NOT EXISTS attempts (
                 receipt TEXT PRIMARY KEY REFERENCES requests(receipt),

@@ -383,7 +383,15 @@ slimemold dispatch --project widgets --task fix-title --profile routine --brief 
 
 The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
-The dispatch command records intent and returns the receipt.
+The dispatching lead can start a Codex request and advance its startup check from the same bound agent, including after a session restart:
+
+```sh
+slimemold spore start RECEIPT
+```
+
+Run it again with the same receipt while the JSON `state` is `waiting`. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
+
+For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and Codex home. The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
 
 A controller advances one receipt with `slimemold.attempt_start.advance_startup(directory, receipt, launcher, call, deadline=...)`. On success the call returns the attempt ID and its current status. If a service command raises an error, retry with the same receipt. A hold on a new start returns a `StartDecision` with the reason. A previously admitted attempt continues its handshake during a hold. Its `Readiness` state is `waiting`, `ready` or `failed`. Retry a waiting receipt to reconcile the original launch and confirm its startup challenge. A ready result records the completed handshake. Supply the process spawner and service command runner for the same environment as the dispatch store. The runner for the installed services is `slimemold.attempt_readiness.session_command`.
 
