@@ -20,6 +20,7 @@ from slimemold import (
     attempt_finish,
     attempt_pulls,
     attempt_readiness,
+    attempt_shutdown,
     attempt_start,
     clock_install,
     cycle,
@@ -188,6 +189,10 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
     finish.add_argument(
         "--summary", required=True, help="outcome summary including harness, provider and model"
+    )
+    close = actions.add_parser("close", help="request and verify a Codex spore's graceful exit")
+    close.add_argument(
+        "receipt", metavar="FINISH_RECEIPT", help="receipt returned by slimemold spore finish"
     )
 
 
@@ -1045,6 +1050,16 @@ def run_spore_finish(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_spore_close(args: argparse.Namespace) -> int:
+    try:
+        state = attempt_shutdown.close_codex(clock_state_dir(None), args.receipt, calling_agent)
+    except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
+        print(f"slimemold spore close: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"receipt": args.receipt, "state": state}))
+    return 0
+
+
 def run_spore(args: argparse.Namespace) -> int:
     commands = {
         "start": run_spore_start,
@@ -1052,6 +1067,7 @@ def run_spore(args: argparse.Namespace) -> int:
         "claim": run_spore_claim,
         "drop": run_spore_drop,
         "finish": run_spore_finish,
+        "close": run_spore_close,
     }
     return commands[args.spore_action](args)
 
