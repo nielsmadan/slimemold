@@ -208,6 +208,13 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         metavar=("ID", "RESULT"),
         help="repeat for every finding reported by the worker",
     )
+    outcome.add_argument(
+        "--merged",
+        nargs=2,
+        action="append",
+        metavar=("URL", "SHA"),
+        help="repeat for each accepted pull request and its full merge commit",
+    )
     finish.add_argument(
         "--summary", required=True, help="outcome summary including harness, provider and model"
     )
@@ -1074,16 +1081,22 @@ def run_spore_accept(args: argparse.Namespace) -> int:
 
 def run_spore_finish(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
+    observe: (
+        Callable[[attempt_finish.Task], attempt_finish.Completion | None]
+        | attempt_finish.StoredObservation
+    )
     try:
-        if args.diagnosed is not None:
+        if args.merged is not None:
+            report = attempt_finish.FinishReport(
+                "merged", args.summary, attempt_accept.merge_report(args.merged)
+            )
+            observe = attempt_finish.StoredObservation(attempt_accept.observe_merged_acceptance)
+        elif args.diagnosed is not None:
             checked = attempt_accept.findings(args.diagnosed, with_sources=False)
             report = attempt_finish.FinishReport(
                 "diagnosed", args.summary, {k: v[0] for k, v in checked.items()}
             )
-            observe: (
-                Callable[[attempt_finish.Task], attempt_finish.Completion | None]
-                | attempt_finish.StoredObservation
-            ) = attempt_finish.StoredObservation(attempt_accept.observe_diagnosis)
+            observe = attempt_finish.StoredObservation(attempt_accept.observe_diagnosis)
         else:
             report = attempt_finish.FinishReport(
                 "dropped", args.summary, {"decision": args.dropped}
