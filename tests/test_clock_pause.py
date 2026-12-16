@@ -317,17 +317,29 @@ def test_an_invalid_installed_path_fails_the_service_run_before_any_service_call
 
 
 def test_a_service_nudge_prunes_runs_older_than_the_retention(
-    clock_home: Path, policy: Path, capsys: pytest.CaptureFixture[str]
+    clock_home: Path,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     without_nudges(clock_home)
     seed_old_history(clock_home)
+    launch_prunes: list[Path] = []
+
+    def prune_launches(directory: Path, before: int) -> None:
+        assert run_ids(clock_home)[:2] == ["last_month", "last_month"]
+        launch_prunes.append(directory)
+
+    monkeypatch.setattr("slimemold.cli.launch_retention.prune", prune_launches)
     assert main(["nudge", "--as-clock", "--apply"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "disabled"
-    assert run_ids(clock_home)[:2] == ["last_month", "last_month"]
     assert len(set(run_ids(clock_home))) == 2
+    assert launch_prunes == [clock_home / "launches"]
 
 
-@pytest.mark.parametrize("args", [["tick", "--as-clock", "--apply"], ["nudge", "--apply"]])
+@pytest.mark.parametrize(
+    "args", [["tick", "--as-clock", "--apply"], ["nudge", "--apply"], ["nudge", "--as-clock"]]
+)
 def test_only_the_service_nudge_prunes(
     args: list[str], clock_home: Path, policy: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -336,8 +348,14 @@ def test_only_the_service_nudge_prunes(
     monkeypatch.setenv("HOME", str(clock_home.parents[3]))
     monkeypatch.delenv("XDG_CONFIG_HOME")
     monkeypatch.delenv("XDG_STATE_HOME")
+    launch_prunes: list[Path] = []
+    monkeypatch.setattr(
+        "slimemold.cli.launch_retention.prune",
+        lambda directory, before: launch_prunes.append(directory),
+    )
     assert main(args) == 0
     assert run_ids(clock_home)[:4] == ["old", "old", "old_manual", "old_manual"]
+    assert launch_prunes == []
 
 
 def test_a_store_that_is_busy_after_the_nudge_is_left_for_the_next_run(
@@ -377,6 +395,26 @@ def test_a_failed_prune_is_reported_without_failing_the_nudge(
     error = json.loads(capsys.readouterr().err)
     assert (error["event"], error["status"]) == ("prune-history", "error")
     assert "malformed" in error["error"]
+
+
+def test_a_failed_launch_prune_does_not_skip_alert_handling(
+    clock_home: Path,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    checked: list[Path] = []
+
+    def unavailable(*args: object) -> None:
+        raise subprocess.TimeoutExpired("fixture process observation", 3)
+
+    monkeypatch.setattr("slimemold.cli.launch_retention.prune", unavailable)
+    monkeypatch.setattr("slimemold.cli.send_alerts", lambda paths, store: checked.append(store))
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("prune-launches", "error")
+    assert checked == [clock_home / NAME]
 
 
 def test_a_store_the_run_could_not_write_is_not_pruned(

@@ -183,12 +183,13 @@ def version(info: os.stat_result) -> FileVersion:
     return FileVersion(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def member_files(directory: Path) -> dict[Path, FileVersion]:
+def member_files(directory: Path, *, limit: int | None = None) -> dict[Path, FileVersion]:
     check_directory(directory)
+    bound = MEMBER_LIMIT if limit is None else limit
     with os.scandir(directory) as entries:
-        selected = list(islice(entries, MEMBER_LIMIT + 1))
-    if len(selected) > MEMBER_LIMIT:
-        raise ValueError("launch record limit reached")
+        selected = list(islice(entries, bound + 1))
+    if len(selected) > bound:
+        raise ValueError(f"launch record limit reached: {directory} (entry limit: {bound})")
     return {
         Path(entry.path): version(entry.stat(follow_symlinks=False))
         for entry in selected
