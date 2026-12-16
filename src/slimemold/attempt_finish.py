@@ -154,8 +154,33 @@ def prior_receipt(db: sqlite3.Connection, attempt: str, encoded: str) -> str | N
     return checked_id(row[1], "finish receipt")
 
 
+@dataclass(frozen=True)
+class StoredObservation:
+    read: Callable[[sqlite3.Connection, Task], Completion | None]
+
+
+def record_report(
+    db: sqlite3.Connection,
+    task: Task,
+    report: FinishReport,
+    observed: Completion | None,
+    encoded: str,
+) -> str:
+    verify_evidence(task, report, observed)
+    receipt = uuid4().hex
+    db.execute(SCHEMA)
+    db.execute(
+        "INSERT INTO attempt_finishes(attempt_id, receipt, report) VALUES(?,?,?)",
+        (task.attempt_id, receipt, encoded),
+    )
+    return receipt
+
+
 def finish_attempt(
-    directory: Path, report: FinishReport, call: Call, observe: Callable[[Task], Completion | None]
+    directory: Path,
+    report: FinishReport,
+    call: Call,
+    observe: Callable[[Task], Completion | None] | StoredObservation,
 ) -> str:
     task, session, launch = ready_caller(directory)
     report = FinishReport(report.outcome, report.summary, dict(report.evidence))
@@ -169,15 +194,10 @@ def finish_attempt(
     with finish_writer(directory, task, session, launch, call) as db:
         if receipt := prior_receipt(db, task.attempt_id, encoded):
             return receipt
+        if isinstance(observe, StoredObservation):
+            return record_report(db, task, report, observe.read(db, task), encoded)
     evidence = observe(task)
     with finish_writer(directory, task, session, launch, call) as db:
         if receipt := prior_receipt(db, task.attempt_id, encoded):
             return receipt
-        verify_evidence(task, report, evidence)
-        receipt = uuid4().hex
-        db.execute(SCHEMA)
-        db.execute(
-            "INSERT INTO attempt_finishes(attempt_id, receipt, report) VALUES(?,?,?)",
-            (task.attempt_id, receipt, encoded),
-        )
-        return receipt
+        return record_report(db, task, report, evidence, encoded)

@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from slimemold import (
     __version__,
+    attempt_accept,
     attempt_drop,
     attempt_finish,
     attempt_pulls,
@@ -183,9 +184,25 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "claim", help="record a pull request of this task as the calling attempt's"
     )
     claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    accept = actions.add_parser("accept", help="record the dispatching lead's checked findings")
+    accept.add_argument("attempt", help="exact dispatch attempt ID")
+    accept.add_argument(
+        "--diagnosed",
+        nargs=3,
+        action="append",
+        required=True,
+        metavar=("ID", "RESULT", "SOURCE"),
+        help="repeat for every checked finding",
+    )
     finish = actions.add_parser("finish", help="report completion from the joined task session")
-    finish.add_argument(
-        "--dropped", required=True, metavar="DECISION", help="lead's drop decision ID"
+    outcome = finish.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--dropped", metavar="DECISION", help="lead's drop decision ID")
+    outcome.add_argument(
+        "--diagnosed",
+        nargs=2,
+        action="append",
+        metavar=("ID", "RESULT"),
+        help="repeat for every finding reported by the worker",
     )
     finish.add_argument(
         "--summary", required=True, help="outcome summary including harness, provider and model"
@@ -1033,15 +1050,37 @@ def claim_for_attempt(url: str, said: str) -> int:
     return 0
 
 
+def run_spore_accept(args: argparse.Namespace) -> int:
+    try:
+        when = attempt_accept.accept_diagnosis(
+            clock_state_dir(None), args.attempt, args.diagnosed, calling_agent
+        )
+    except STORE_ERRORS as exc:
+        print(f"slimemold spore accept: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"attempt": args.attempt, "accepted_at": when}))
+    return 0
+
+
 def run_spore_finish(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
-    report = attempt_finish.FinishReport("dropped", args.summary, {"decision": args.dropped})
     try:
+        if args.diagnosed is not None:
+            checked = attempt_accept.findings(args.diagnosed, with_sources=False)
+            report = attempt_finish.FinishReport(
+                "diagnosed", args.summary, {k: v[0] for k, v in checked.items()}
+            )
+            observe: (
+                Callable[[attempt_finish.Task], attempt_finish.Completion | None]
+                | attempt_finish.StoredObservation
+            ) = attempt_finish.StoredObservation(attempt_accept.observe_diagnosis)
+        else:
+            report = attempt_finish.FinishReport(
+                "dropped", args.summary, {"decision": args.dropped}
+            )
+            observe = partial(attempt_drop.observe_drop, directory)
         receipt = attempt_finish.finish_attempt(
-            directory,
-            report,
-            attempt_readiness.session_command,
-            lambda task: attempt_drop.observe_drop(directory, task),
+            directory, report, attempt_readiness.session_command, observe
         )
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore finish: {exc}", file=sys.stderr)
@@ -1067,6 +1106,7 @@ def run_spore(args: argparse.Namespace) -> int:
         "claim": run_spore_claim,
         "drop": run_spore_drop,
         "finish": run_spore_finish,
+        "accept": run_spore_accept,
         "close": run_spore_close,
     }
     return commands[args.spore_action](args)
