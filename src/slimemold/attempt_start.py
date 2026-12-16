@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping
@@ -6,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from slimemold import service_policy
 from slimemold.attempt_members import (
     PinnedLaunch,
     StartedMember,
@@ -14,7 +16,7 @@ from slimemold.attempt_members import (
     require_attempt,
     stored,
 )
-from slimemold.attempt_readiness import load_exchange
+from slimemold.attempt_readiness import create_exchange, load_exchange, saved_exchange
 from slimemold.codex_transport import control_path
 from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind, dispatch_roles
@@ -66,6 +68,7 @@ class FleetLauncher:
 class StartResult:
     attempt_id: str
     launch: PinnedLaunch | None
+    held: service_policy.StartDecision | None = None
 
 
 def plan(  # noqa: PLR0913
@@ -219,6 +222,25 @@ def start_for_readiness(
     return _start_waiting(directory, receipt, launcher, deadline=deadline)
 
 
+def readiness_deadline(
+    db: sqlite3.Connection, attempt: str, deadline: int, *, marked: bool
+) -> int | StartResult:
+    if marked:
+        return load_exchange(db, attempt, None).deadline
+    existing = saved_exchange(db, attempt)
+    if existing is not None and (
+        existing.result().state != "waiting" or time.time() >= existing.deadline
+    ):
+        return StartResult(attempt, None)
+    decision = service_policy.installed_start_decision()
+    if decision.decision != "allowed":
+        return StartResult(attempt, None, decision)
+    exchange = existing or create_exchange(db, attempt, deadline)
+    if time.time() >= exchange.deadline:
+        return StartResult(attempt, None)
+    return exchange.deadline
+
+
 def _start_waiting(
     directory: Path, receipt: str, launcher: FleetLauncher, *, deadline: int | None
 ) -> StartResult:
@@ -246,12 +268,10 @@ def _start_waiting(
             (attempt_id,),
         ).fetchone()
         if deadline is not None:
-            exchange = load_exchange(db, attempt_id, deadline if row is None else None)
-            saved_deadline = exchange.deadline
-            if row is None and (
-                exchange.result().state != "waiting" or time.time() >= saved_deadline
-            ):
-                return StartResult(attempt_id, None)
+            readiness = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
+            if isinstance(readiness, StartResult):
+                return readiness
+            saved_deadline = readiness
         if row is None:
             data = db.execute(
                 "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)

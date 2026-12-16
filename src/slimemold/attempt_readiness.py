@@ -55,15 +55,17 @@ class Exchange:
         return Readiness("waiting", detail, self.session)
 
 
-def load_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
+def saved_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
     db.execute(SCHEMA)
     row = db.execute(
         "SELECT deadline, challenge, session, delivered, answered, failure "
         "FROM attempt_readiness WHERE attempt_id=?",
         (attempt,),
     ).fetchone()
-    if row is not None:
-        return Exchange(*row)
+    return Exchange(*row) if row is not None else None
+
+
+def create_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected an initialized startup check and a positive deadline")
     exchange = Exchange(deadline, uuid4().hex, None, False, False, None)
@@ -72,6 +74,10 @@ def load_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) ->
         (attempt, deadline, exchange.challenge),
     )
     return exchange
+
+
+def load_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
+    return saved_exchange(db, attempt) or create_exchange(db, attempt, deadline)
 
 
 def update(

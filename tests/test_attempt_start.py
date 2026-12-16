@@ -10,11 +10,12 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from uuid import UUID
 
 import pytest
 
-from slimemold import attempt_readiness, attempt_start, leftover_sessions
+from slimemold import attempt_readiness, attempt_start, leftover_sessions, service_policy
 from slimemold.attempt_members import PinnedLaunch, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
@@ -113,7 +114,12 @@ class Fixture:
 
 
 @pytest.fixture
-def fixture() -> Iterator[Fixture]:
+def fixture(monkeypatch: pytest.MonkeyPatch) -> Iterator[Fixture]:
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
     with tempfile.TemporaryDirectory(prefix="task-", dir="/tmp") as directory:
         result = Fixture(Path(directory))
         try:
@@ -416,6 +422,73 @@ os._exit(79)
     )
     assert (retry.attempt_id, retry.launch) == (first.attempt_id, pins)
     assert read_snapshot(f.directory) == snap
+
+
+@pytest.mark.parametrize("decision", ["paused", "unavailable"])
+def test_controller_retries_a_held_receipt_after_admission(
+    fixture: Fixture, decision: Literal["paused", "unavailable"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    deadline = int(time.time()) + 300
+    hold = service_policy.StartDecision(decision, "fixture start held")
+    with monkeypatch.context() as patch:
+        patch.setattr(service_policy, "installed_start_decision", lambda: hold)
+        held = start_for_readiness(
+            f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline
+        )
+        assert held.held == hold
+        snap = read_snapshot(f.directory)
+        assert snap is not None
+        [row] = snap["attempts"]
+        assert (row["start_marked"], row["readiness_deadline"]) == (False, None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resumed = list(
+            pool.map(
+                lambda _: start_for_readiness(
+                    f.directory, f.receipt, f.launcher("pi"), deadline=deadline + 60
+                ),
+                range(2),
+            )
+        )
+    assert all(result.attempt_id == held.attempt_id and result.held is None for result in resumed)
+    assert len(f.children) == 1
+    (f.directory / "records").touch()
+    wait_for_pi_record(f.directory)
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: hold)
+    recovered = start_for_readiness(
+        f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 120
+    )
+    assert recovered.launch is not None and recovered.held is None
+    snap = read_snapshot(f.directory)
+    assert snap is not None
+    assert snap["attempts"][0]["readiness_deadline"] == deadline + 60
+
+
+@pytest.mark.parametrize("state", ["waiting", "failed", "expired"])
+def test_hold_preserves_an_unmarked_readiness_exchange(
+    fixture: Fixture, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    attempt = begin_attempt(f.directory, f.receipt)
+    deadline = int(time.time()) + (-60 if state == "expired" else 60)
+    with transaction(f.directory, initialize=False) as db:
+        original = attempt_readiness.load_exchange(db, attempt.id, deadline)
+        if state == "failed":
+            db.execute(
+                "UPDATE attempt_readiness SET failure='earlier failure' WHERE attempt_id=?",
+                (attempt.id,),
+            )
+            original = attempt_readiness.load_exchange(db, attempt.id, None)
+    hold = service_policy.StartDecision("paused", "fixture pause")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: hold)
+    result = start_for_readiness(
+        f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 300
+    )
+    assert result.held == (hold if state == "waiting" else None)
+    assert result.launch is None
+    with transaction(f.directory, initialize=False) as db:
+        assert attempt_readiness.load_exchange(db, attempt.id, None) == original
 
 
 @pytest.mark.parametrize(
