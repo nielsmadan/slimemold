@@ -1562,3 +1562,49 @@ def test_attach_says_so_when_tmux_cannot_be_started(
     monkeypatch.setattr(os, "execvp", missing)
     assert main(["attach", "alder", "--config", str(config)]) == 1
     assert capsys.readouterr().err == "slimemold attach: tmux did not start: tmux\n"
+
+
+def test_a_pane_is_closed_only_by_tmux_itself_and_only_while_it_holds_the_expected_process() -> (
+    None
+):
+    ran: list[list[str]] = []
+
+    replies = [
+        (0, "closed\n", ""),
+        (0, "kept\n", ""),
+        (1, "", "no server\n"),
+        (0, "", ""),
+        (1, "closed\n", "lost server\n"),
+    ]
+
+    def run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        ran.append(list(argv))
+        return subprocess.CompletedProcess(argv, *replies[len(ran) - 1])
+
+    assert [terminal.close_pane("/run/tmux/fleet", "%7", 4242, run) for _ in replies] == [
+        (True, ""),
+        (False, ""),
+        (None, "tmux on /run/tmux/fleet exited 1: no server"),
+        (None, "tmux on /run/tmux/fleet exited 0: "),
+        (None, "tmux on /run/tmux/fleet exited 1: lost server"),
+    ]
+    assert ran[0] == [
+        "tmux",
+        "-S",
+        "/run/tmux/fleet",
+        "if-shell",
+        "-t",
+        "%7",
+        "-F",
+        "#{==:#{pane_pid},4242}",
+        "display-message -p closed ; kill-pane -t %7",
+        "display-message -p kept",
+    ]
+
+    def slow(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(argv, 10)
+
+    assert terminal.close_pane("/run/tmux/fleet", "%7", 4242, slow) == (
+        None,
+        "tmux on /run/tmux/fleet did not answer",
+    )

@@ -22,6 +22,7 @@ from slimemold import (
     attempt_readiness,
     clock_install,
     cycle,
+    cycle_force,
     cycle_gate,
     cycle_record,
     cycle_shutdown,
@@ -72,7 +73,7 @@ from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
-from slimemold.layout import valid_name
+from slimemold.layout import load_agents, valid_name
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.nudge import (
     NudgeSettings,
@@ -852,6 +853,9 @@ class CycleClock:
     paths: ClockPaths
     store: Path
     services: Services
+    marker: Path | None
+    default_cwd: Path
+    agents_dir: Path
 
 
 def cycle_clock(*, needs_pause: bool) -> CycleClock:
@@ -868,7 +872,14 @@ def cycle_clock(*, needs_pause: bool) -> CycleClock:
         raise Refused("no configured clock_recipients are allowed by the installed policy")
     if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
         raise Refused("bellhop_config does not match the current bellhop instance")
-    return CycleClock(paths, store, Services(paths.env, recipients))
+    return CycleClock(
+        paths,
+        store,
+        Services(paths.env, recipients),
+        policy.pause_marker,
+        settings.default_cwd,
+        settings.agents_dir,
+    )
 
 
 @contextmanager
@@ -887,15 +898,41 @@ def cycle_console(wait: float) -> cycle_shutdown.Console:
 
 
 def run_cycle_shutdown(args: argparse.Namespace) -> int:
+    ending = args.force or args.force_unseen
+    if ending and args.wait < cycle_force.LEAST_WAIT:
+        raise Refused(
+            f"--force and --force-unseen need --wait of at least {cycle_force.LEAST_WAIT} "
+            f"seconds: a session gets {cycle_force.FORCE_AFTER} seconds with its notice, and "
+            "the notice takes time to arrive"
+        )
     clock = cycle_clock(needs_pause=True)
 
     def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
         return terminal.bound_sessions(clock.store), processes()
 
+    directory = clock.paths.state_dir
+    console = cycle_console(args.wait)
+    edges = cycle_force.Edges(
+        look=look,
+        processes=processes,
+        panes=partial(terminal.panes_on, run=terminal.command),
+        close=partial(terminal.close_pane, run=terminal.command),
+        pause=lambda: service_policy.pause_decision(clock.marker),
+        unsaved=lambda: cycle.held_work(
+            cycle.places(clock.default_cwd, load_agents(clock.agents_dir)), cycle.git
+        ),
+        own=os.getpid(),
+    )
+    forcing = cycle_force.Forcing(edges, directory, console, args.force_unseen)
+    options = cycle_shutdown.Options(
+        uuid4().hex,
+        partial(cycle_force.surviving, forcing=forcing),
+        partial(cycle_force.force_all, forcing=forcing) if ending else None,
+    )
     with cycle_lock(clock.paths):
-        return cycle_shutdown.shut_down(
-            clock.services, clock.paths.state_dir, look, cycle_console(args.wait), uuid4().hex
-        )
+        if ending:
+            cycle_force.load(directory / cycle_force.NAME)
+        return cycle_shutdown.shut_down(clock.services, directory, look, console, options)
 
 
 def run_cycle_start(args: argparse.Namespace) -> int:
@@ -934,7 +971,14 @@ def run_cycle(args: argparse.Namespace) -> int:
         print(f"{name}: refused: {exc}", file=sys.stderr)
         return REFUSED
     except KeyboardInterrupt:
-        print(f"{name}: interrupted. Nothing is lost: run it again to continue.", file=sys.stderr)
+        ending = getattr(args, "force", False) or getattr(args, "force_unseen", False)
+        lost = (
+            "The lines above say who was ended by force and whether one was being ended. "
+            "Run it again to continue."
+            if ending
+            else "Nothing is lost: run it again to continue."
+        )
+        print(f"{name}: interrupted. {lost}", file=sys.stderr)
         return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
         print(f"{name}: {cycle_record.plain(exc)}", file=sys.stderr)
