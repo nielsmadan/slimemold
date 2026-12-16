@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -127,10 +128,32 @@ def envelope(data: JSON, args: tuple[str, ...]) -> JSON:
     return data
 
 
+def rejected_push(reply: JSON) -> bool:
+    error = reply.get("error")
+    message = reply.get("message")
+    return (
+        type(reply.get("schema_version")) is int
+        and reply["schema_version"] == 1
+        and reply.get("status") == "error"
+        and not reply.get("warnings", [])
+        and isinstance(error, dict)
+        and error.get("code") == "push_rejected"
+        and isinstance(message, dict)
+        and message.get("state") == "failed"
+    )
+
+
 def session_command(args: tuple[str, ...]) -> JSON:
     result = subprocess.run(
-        args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12, check=True
+        args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12, check=False
     )
+    if result.returncode:
+        if result.returncode == 1 and args[:2] == ("bellhop", "send"):
+            with suppress(json.JSONDecodeError):
+                reply = json.loads(result.stdout)
+                if isinstance(reply, dict) and rejected_push(reply):
+                    return reply
+        result.check_returncode()
     reply = json.loads(result.stdout)
     if not isinstance(reply, dict):
         raise TypeError(f"{args[0]} {args[1]} returned an invalid response")
@@ -239,7 +262,7 @@ def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> s
         raise RouteMismatch("a named Bellhop agent overlaps the task handle or native route")
     routes = [
         r
-        for r in inventory(service(call, "bellhop", "sessions"), "sessions")
+        for r in inventory(service(call, "bellhop", "sessions", "--session", sid), "sessions")
         if r.get("session_id") == sid
     ]
     if not routes:
@@ -273,12 +296,7 @@ def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge:
     )
     args = ("bellhop", "send", "--key", key, sid, body, "--json")
     response = call(args)
-    error = response.get("error")
-    rejected = (
-        response.get("status") == "error"
-        and isinstance(error, dict)
-        and error.get("code") == "push_rejected"
-    )
+    rejected = rejected_push(response)
     if not rejected:
         envelope(response, args)
     msg = message_object(response)

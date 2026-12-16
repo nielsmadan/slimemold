@@ -1,16 +1,20 @@
+import json
 import os
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from dispatch_fixture import STAMP, Worker
-from slimemold import attempt_readiness
+from slimemold import attempt_readiness, attempt_start
 from slimemold.attempt_members import recover_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
+from slimemold.dispatch import transaction
 from slimemold.self_exit import Process
 
 
@@ -32,6 +36,33 @@ def test_both_orders_require_a_confirmed_delivery_and_answer(
     assert ready == Readiness("ready", "startup reply verified", w.sid)
     assert w.check() == ready
     assert len(set(w.keys)) == 1
+
+
+def test_receipt_recovers_the_startup_challenge_after_pin(worker: Worker) -> None:
+    w = worker
+    with transaction(w.directory, initialize=False) as db:
+        attempt_readiness.load_exchange(db, w.attempt, w.deadline)
+
+    def refuse(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
+        pytest.fail(f"unexpected second launch: {args[0]}")
+
+    launcher = attempt_start.FleetLauncher({}, w.directory / "worker.md", w.directory, refuse)
+
+    def advance() -> attempt_start.StartupProgress:
+        return attempt_start.advance_startup(
+            w.directory, w.receipt, launcher, w.call, deadline=w.deadline + 60
+        )
+
+    w.confirmation = "sent"
+    first = advance()
+    assert first.attempt_id == w.attempt
+    assert first.status == Readiness("waiting", "waiting for startup reply", w.sid)
+    assert w.answer() == Readiness("waiting", "waiting for delivery confirmation", w.sid)
+    w.confirmation = "confirmed"
+    ready = advance()
+    assert ready.status == Readiness("ready", "startup reply verified", w.sid)
+    assert advance() == ready
+    assert len(w.keys) == 2 and len(set(w.keys)) == 1
 
 
 def test_racing_checks_reuse_one_delivery_key(worker: Worker) -> None:
@@ -122,14 +153,24 @@ def test_lost_delivery_receipt_reuses_challenge_after_answer(worker: Worker) -> 
     assert len(w.keys) == 2 and len(set(w.keys)) == 1
 
 
-def test_rejected_receipt_persists_delivery_failure(worker: Worker) -> None:
+def test_rejected_receipt_persists_delivery_failure(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
     w = worker
+    bellhop = w.directory / "bellhop"
+    bellhop.write_text(
+        "#!/bin/sh\nprintf '%s' \"$FIXTURE_BELLHOP_REPLY\"\nexit 1\n", encoding="utf-8"
+    )
+    bellhop.chmod(0o700)
+    monkeypatch.setenv("PATH", str(w.directory))
 
     def reject(args: tuple[str, ...]) -> JSON:
         data = w.call(args)
         if args[:2] == ("bellhop", "send"):
             data.update(status="error", error={"code": "push_rejected"})
             data["message"]["state"] = "failed"
+            monkeypatch.setenv("FIXTURE_BELLHOP_REPLY", json.dumps(data))
+            return attempt_readiness.session_command(args)
         return data
 
     assert check_readiness(w.directory, w.attempt, w.deadline, reject) == Readiness(
@@ -137,6 +178,54 @@ def test_rejected_receipt_persists_delivery_failure(worker: Worker) -> None:
     )
     assert w.check().state == "failed"
     assert len(w.keys) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("no_route", "failed", 1, 1),
+        ("push_rejected", "confirmed", 1, 1),
+        ("push_rejected", "failed", 2, 1),
+        ("push_rejected", "failed", 1, 2),
+    ],
+)
+def test_send_command_preserves_other_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: tuple[str, str, int, int]
+) -> None:
+    code, state, version, exit_code = case
+    reply = {
+        "schema_version": version,
+        "status": "error",
+        "error": {"code": code},
+        "message": {"state": state},
+    }
+    tool = tmp_path / "bellhop"
+    tool.write_text(f"#!/bin/sh\nprintf '%s' '{json.dumps(reply)}'\nexit {exit_code}\n")
+    tool.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        attempt_readiness.session_command(("bellhop", "send", "--json"))
+    assert error.value.returncode == exit_code
+
+
+@pytest.mark.parametrize("output", ["", "truncated", "[]"])
+def test_unreadable_failed_send_keeps_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    tool = tmp_path / "bellhop"
+    tool.write_text(
+        "#!/bin/sh\nprintf '%s' \"$FIXTURE_REPLY\"\necho 'store unavailable' >&2\nexit 1\n"
+    )
+    tool.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("FIXTURE_REPLY", output)
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        attempt_readiness.session_command(("bellhop", "send", "--json"))
+    assert (error.value.returncode, error.value.stdout, error.value.stderr) == (
+        1,
+        output,
+        "store unavailable\n",
+    )
 
 
 def test_exit_during_confirmation_cannot_complete_early_answer(worker: Worker) -> None:

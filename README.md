@@ -383,7 +383,9 @@ slimemold dispatch --project widgets --task fix-title --profile routine --brief 
 
 The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
-The receipt records intent. Launch admission and startup verification are pending, so every request stays waiting.
+The dispatch command records intent and returns the receipt.
+
+A controller advances one receipt with `slimemold.attempt_start.advance_startup(directory, receipt, launcher, call, deadline=...)`. On success the call returns the attempt ID and its current status. If a service command raises an error, retry with the same receipt. A hold on a new start returns a `StartDecision` with the reason. A previously admitted attempt continues its handshake during a hold. Its `Readiness` state is `waiting`, `ready` or `failed`. Retry a waiting receipt to reconcile the original launch and confirm its startup challenge. A ready result records the completed handshake. Supply the process spawner and service command runner for the same environment as the dispatch store. The runner for the installed services is `slimemold.attempt_readiness.session_command`.
 
 For lifecycle fixtures, `slimemold.dispatch.begin_attempt(directory, receipt)` commits one pre-launch attempt ID for an existing request. The call that creates the row returns `created=True` after commit. A retry, including after a lost reply, returns the same ID with `created=False`. The ID lets a caller reconcile an ambiguous start. The preceding build can still read and write requests in a database containing the optional `attempts` table.
 
