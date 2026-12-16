@@ -36,8 +36,10 @@ class Worker:
         first_process: tuple[int, datetime] = (10, STAMP),
     ) -> None:
         self.directory = directory
-        receipt = record_request(directory, Request("project", task, "lead", "profile", "Fixture"))
-        self.attempt = begin_attempt(directory, receipt).id
+        self.receipt = record_request(
+            directory, Request("project", task, "lead", "profile", "Fixture")
+        )
+        self.attempt = begin_attempt(directory, self.receipt).id
         self.deadline = int(time.time()) + 60
         self.harness = harness
         self.sid = str(UUID(self.attempt)) if harness != "codex" else str(uuid4())
@@ -118,7 +120,7 @@ class Worker:
                 **ok,
                 "session": {"session_id": self.sid, "harness": self.harness, "agent": None},
             }
-        if args == ("bellhop", "sessions", "--json"):
+        if args == ("bellhop", "sessions", "--session", self.sid, "--json"):
             return {
                 **ok,
                 "sessions": self.routes,
