@@ -209,17 +209,21 @@ def notice(slot: Slot, old: str) -> str:
     )
 
 
-def failed_notice(msg: object, sid: str, key: str) -> bool:
-    if not isinstance(msg, dict):
-        return False
+def to_session(msg: Mapping[str, object], sid: str) -> bool:
     target = msg.get("target")
     return (
-        msg.get("state") == "failed"
-        and msg.get("key") == key
-        and isinstance(target, dict)
+        isinstance(target, dict)
         and target.get("kind") == "session"
         and target.get("session_id") == sid
     )
+
+
+def addressed(msg: object, sid: str, key: str) -> bool:
+    return isinstance(msg, dict) and msg.get("key") == key and to_session(msg, sid)
+
+
+def failed_notice(msg: object, sid: str, key: str) -> bool:
+    return isinstance(msg, dict) and msg.get("state") == "failed" and addressed(msg, sid, key)
 
 
 @dataclass(frozen=True)
@@ -322,7 +326,7 @@ class Services:
     def notify(self, old: str, key: str, message: str) -> None:
         self.ring(old, key, f"Scheduled restart notice; read: callboard read {message_id(message)}")
 
-    def ring(self, old: str, key: str, text: str) -> None:
+    def ring(self, old: str, key: str, text: str) -> str | None:
         try:
             response = self.call(
                 "bellhop",
@@ -347,6 +351,32 @@ class Services:
             raise DeliveryFailed("notice delivery failed")
         if stored.get("state") not in ("pending", "sent", "confirmed", "sending"):
             raise ServiceError("unrecognized notice state")
+        ring = stored.get("id")
+        if not isinstance(ring, str) or not addressed(stored, old, key):
+            return None
+        try:
+            return identifier(ring)
+        except ValueError:
+            return None
+
+    def confirmed_rings(self, session_of: Mapping[str, str]) -> frozenset[str]:
+        if not session_of:
+            return frozenset()
+        listed = self.call("bellhop", "status", *(identifier(ring) for ring in session_of))
+        warnings = listed.get("warnings", [])
+        if not isinstance(warnings, list):
+            raise ServiceError("bellhop status: invalid warnings")
+        unchecked = [w for w in warnings if not str(w).startswith("unknown message id ")]
+        if unchecked:
+            raise ServiceError(f"bellhop status: {unchecked[0]}")
+        return frozenset(
+            ring
+            for message in rows(listed, "messages")
+            if isinstance(ring := message.get("id"), str)
+            and message.get("state") == "confirmed"
+            and ring in session_of
+            and to_session(message, session_of[ring])
+        )
 
     def launch(self, slot: Slot, intent: Intent) -> None:
         cause = launch_cause(slot, intent)
