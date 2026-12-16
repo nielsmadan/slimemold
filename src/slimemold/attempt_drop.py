@@ -87,6 +87,15 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
         return decision
 
 
+def dropped(db: sqlite3.Connection, attempt: str) -> bool:
+    table = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_drops'")
+    return (
+        table.fetchone() is not None
+        and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", (attempt,)).fetchone()
+        is not None
+    )
+
+
 def observe_drop(directory: Path, task: Task) -> Completion | None:
     with transaction(directory, initialize=False, read_only=True) as db:
         if not db.execute(

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import stat
 import tomllib
@@ -25,6 +26,7 @@ def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
     if not isinstance(value, str) or not Path(value).is_absolute():
         raise ValueError("expected an absolute Bellhop runtime directory")
     path = Path(value)
+    path.mkdir(mode=PRIVATE_MODE, exist_ok=True)
     info = path.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -40,6 +42,9 @@ def launcher_for(
 ) -> FleetLauncher:
     config_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     settings = load_settings(config_home / "slimemold/config.toml")
+    bellhop_config = config_home / "bellhop/config.toml"
+    if bellhop_config.resolve() != settings.bellhop_config.resolve():
+        raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
     spores = root / "spores"
     entry = tomllib.loads(read_source(spores / "profiles.toml")).get(request.profile)
@@ -54,7 +59,7 @@ def launcher_for(
     wrapper = settings.wrapper_dir / "fleet-codex"
     if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
         raise ValueError("expected an executable fleet-codex in the configured wrapper directory")
-    runtime = runtime_directory(config_home / "bellhop/config.toml", env)
+    runtime = runtime_directory(bellhop_config, env)
     name = f"spore-{attempt}"
     endpoint = runtime / f"codex-{name}-{attempt[:8]}.tmux"
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
@@ -69,8 +74,10 @@ def launcher_for(
             "BELLHOP_RUNTIME_DIR": str(runtime),
         },
     )
-    role = directory / "spores" / f"{name}.md"
     layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
     prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
+    # Concurrent preparations may read different revisions of the role.
+    revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    role = directory / "spores" / revision / f"{name}.md"
     replace_file(role, prompt + "\n", durable=True)
     return FleetLauncher({request.profile: profile}, role, runtime, launcher)

@@ -3,13 +3,16 @@ import os
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 
-from slimemold import cli, service_policy
-from slimemold.dispatch import Request, record_request
-from slimemold.spore_start import runtime_directory
+from slimemold import attempt_drop, attempt_start, cli, service_policy
+from slimemold.dispatch import Request, begin_attempt, record_request
+from slimemold.spore_start import launcher_for, runtime_directory
 
 REQUEST = Request("widgets", "task", "lead", "normal", "Measure the title.")
 
@@ -63,7 +66,7 @@ def test_lead_can_recover_a_partial_start_without_the_launcher_config(
     config = directory.parent / "config.toml"
     config.write_text(
         'agents_dir="../agents"\nprompt_dir="prompts"\nwrapper_dir="../bin"\n'
-        'bellhop_config="bellhop.toml"\ndefault_cwd=".."\n[homes]\ncodex=".."\n'
+        'bellhop_config="../bellhop/config.toml"\ndefault_cwd=".."\n[homes]\ncodex=".."\n'
     )
     monkeypatch.setattr(
         service_policy,
@@ -83,12 +86,14 @@ def test_lead_can_recover_a_partial_start_without_the_launcher_config(
         while not calls.exists():
             assert time.monotonic() < deadline
             time.sleep(0.01)
-        role = directory / "spores" / f"spore-{held['attempt']}.md"
+        args_used = json.loads(calls.read_text())
+        role = Path(args_used[2])
+        assert role.is_relative_to(directory / "spores")
+        assert role.name == f"spore-{held['attempt']}.md"
         assert (
             role.read_text()
             == "# AGENTS.md\n\nFleet rules.\n\n# spores/AGENTS.md\n\nWorker role.\n"
         )
-        args_used = json.loads(calls.read_text())
         assert args_used[:5] == ["example", "low", str(role), "app-server", "--listen"]
         config.unlink()
         assert cli.main(args) == 0
@@ -96,11 +101,69 @@ def test_lead_can_recover_a_partial_start_without_the_launcher_config(
         assert len(calls.read_text().splitlines()) == 1
 
 
-def test_runtime_directory_follows_bellhop_config_and_checks_ownership(tmp_path: Path) -> None:
+def test_fresh_start_requires_matching_bellhop_config(tmp_path: Path) -> None:
+    config = tmp_path / "slimemold"
+    config.mkdir()
+    (config / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nwrapper_dir="bin"\n'
+        'bellhop_config="other.toml"\ndefault_cwd="."\n[homes]\ncodex="."\n'
+    )
+    with pytest.raises(ValueError, match="bellhop_config does not match"):
+        launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
+
+
+def test_first_start_creates_the_configured_private_runtime(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
-    config.write_text(f"runtime_dir={json.dumps(str(tmp_path))}\n")
-    tmp_path.chmod(0o700)
-    assert runtime_directory(config, {}) == tmp_path
-    tmp_path.chmod(0o755)
+    runtime = tmp_path / "run"
+    config.write_text(f"runtime_dir={json.dumps(str(runtime))}\n")
+    assert runtime_directory(config, {}) == runtime
+    assert runtime.stat().st_mode & 0o777 == 0o700
+    runtime.chmod(0o755)
     with pytest.raises(ValueError, match="mode 0700"):
         runtime_directory(config, {})
+
+
+def test_dropped_attempt_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
+    directory = tmp_path / "slimemold/clock"
+    receipt = record_request(directory, REQUEST)
+    attempt = begin_attempt(directory, receipt)
+    attempt_drop.record_drop(directory, attempt.id, "Superseded", lambda: REQUEST.lead)
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert "dropped this attempt before startup" in capsys.readouterr().err
+
+
+def test_preparation_frees_the_writer_and_rechecks_pause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decision = service_policy.StartDecision("allowed", "fixture")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
+    preparing = Event()
+    release = Event()
+
+    def prepare(_request: Request, _attempt: str) -> attempt_start.FleetLauncher:
+        preparing.set()
+        assert release.wait(8)
+        return attempt_start.FleetLauncher(
+            {}, tmp_path / "role.md", tmp_path, lambda _: pytest.fail("start during hold")
+        )
+
+    receipt = record_request(tmp_path, REQUEST)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            attempt_start.start_for_readiness,
+            tmp_path,
+            receipt,
+            prepare,
+            deadline=int(time.time()) + 60,
+        )
+        assert preparing.wait(3)
+        try:
+            record_request(tmp_path, replace(REQUEST, task="other"))
+            decision = service_policy.StartDecision("paused", "hold during preparation")
+        finally:
+            release.set()
+        assert future.result(timeout=3).held == decision

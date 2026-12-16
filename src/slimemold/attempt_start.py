@@ -5,9 +5,11 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import overload
 from uuid import UUID
 
 from slimemold import service_policy
+from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
     StartedMember,
@@ -299,6 +301,52 @@ def _start_waiting(
     lead: str | None = None,
 ) -> StartResult:
     attempt_id = begin_attempt(directory, receipt, lead=lead).id
+    if isinstance(source, FleetLauncher):
+        launcher = source
+    else:
+        pending = _try_start(directory, receipt, attempt_id, None, deadline)
+        if isinstance(pending, StartResult):
+            return pending
+        launcher = source(pending, attempt_id)
+    return _try_start(directory, receipt, attempt_id, launcher, deadline)
+
+
+def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] | None:
+    table_count = db.execute(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
+        "name IN ('attempt_starts','attempt_roots')"
+    ).fetchone()[0]
+    if table_count == 1:
+        raise ValueError("incomplete dispatch start schema")
+    if table_count == 0:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+    row = db.execute(
+        "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
+        (attempt_id,),
+    ).fetchone()
+    return (row[0], row[1]) if row is not None else None
+
+
+@overload
+def _try_start(
+    directory: Path, receipt: str, attempt_id: str, launcher: FleetLauncher, deadline: int | None
+) -> StartResult: ...
+
+
+@overload
+def _try_start(
+    directory: Path, receipt: str, attempt_id: str, launcher: None, deadline: int | None
+) -> StartResult | Request: ...
+
+
+def _try_start(
+    directory: Path,
+    receipt: str,
+    attempt_id: str,
+    launcher: FleetLauncher | None,
+    deadline: int | None,
+) -> StartResult | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
     saved_deadline = None
     with transaction(directory, initialize=False) as db:
@@ -308,19 +356,9 @@ def _start_waiting(
             if deadline is not None:
                 load_exchange(db, attempt_id, None)
             return StartResult(attempt_id, existing)
-        table_count = db.execute(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
-            "name IN ('attempt_starts','attempt_roots')"
-        ).fetchone()[0]
-        if table_count == 1:
-            raise ValueError("incomplete dispatch start schema")
-        if table_count == 0:
-            db.execute(STARTS)
-            db.execute(ROOTS)
-        row = db.execute(
-            "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
-            (attempt_id,),
-        ).fetchone()
+        row = recorded_start(db, attempt_id)
+        if row is None and dropped(db, attempt_id):
+            raise ValueError("the lead dropped this attempt before startup")
         if deadline is not None:
             readiness = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
             if isinstance(readiness, StartResult):
@@ -331,7 +369,10 @@ def _start_waiting(
                 "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
             ).fetchone()
             request = Request(*data)
-            launcher = source(request, attempt_id) if callable(source) else source
+            if launcher is None:
+                # Bind the deadline and start marker together after preparation.
+                db.rollback()
+                return request
             if request.profile not in launcher.profiles:
                 raise ValueError("unknown dispatch launcher profile")
             profile = launcher.profiles[request.profile]
