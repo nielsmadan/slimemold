@@ -454,6 +454,22 @@ attempt from the calling session and checks the decision against the dispatching
 It prints the finish receipt as JSON. If the reply is lost, repeat the same command to recover
 the receipt. Keep the session available for the controller to close.
 
+For a diagnosis task, the dispatching lead checks every finding required by the brief against an independently inspected source. From its bound session, it records the complete set on the ready attempt. Each `--diagnosed` takes a finding ID, the checked result and a source reference. The lead determines which findings the brief requires. Together the finding fields can contain up to 16,384 UTF-8 bytes.
+
+```sh
+slimemold spore accept ATTEMPT --diagnosed cause 'Timer expired' 'trace.log:4' \
+  --diagnosed effect 'Job skipped' 'jobs.log:3'
+```
+
+The ready worker reports the same finding IDs and results from its joined session. The source references stay with the lead’s acceptance.
+
+```sh
+slimemold spore finish --diagnosed cause 'Timer expired' --diagnosed effect 'Job skipped' \
+  --summary 'Verified the timeout and skipped job. Ran on Codex, example-provider, example-model.'
+```
+
+The lead can replay identical acceptance to recover its original time. The recorded set is final. A task with a claimed PR requires a coding outcome or a drop. Acceptance closes further PR claims. A later lead drop takes precedence while the task is unfinished. On a matching report, the worker gets the ordinary finish receipt for `spore close`.
+
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
 | Report outcome | Evidence the fixture must supply independently |
