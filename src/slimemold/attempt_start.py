@@ -158,35 +158,37 @@ def generation(child: subprocess.Popen[bytes]) -> Generation | None:
     return Generation(child.pid, int(observed.start.timestamp()))
 
 
+def record_root(directory: Path, attempt_id: str, role: Kind, root: Generation) -> None:
+    with transaction(directory, initialize=False) as db:
+        db.execute(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            (attempt_id, role, root.pid, root.started_at),
+        )
+
+
 def launch_roots(
     directory: Path, attempt_id: str, launcher: FleetLauncher, launch: LaunchPlan
 ) -> dict[Kind, Generation]:
-    roots: dict[Kind, Generation] = {}
-    try:
-        if launch.socket is not None:
-            server = launcher.spawn(launch.server)
-            host = generation(server)
-            if host is None:
+    roots = {}
+    if launch.socket is not None:
+        server = launcher.spawn(launch.server)
+        host = generation(server)
+        if host is None:
+            return {}
+        record_root(directory, attempt_id, Kind.CODEX_SERVER, host)
+        roots[Kind.CODEX_SERVER] = host
+        deadline = time.monotonic() + 15
+        while not launch.socket.is_socket():
+            if server.poll() is not None or time.monotonic() >= deadline:
                 return roots
-            roots[Kind.CODEX_SERVER] = host
-            deadline = time.monotonic() + 15
-            while not launch.socket.is_socket():
-                if server.poll() is not None or time.monotonic() >= deadline:
-                    return roots
-                time.sleep(0.05)
-            if server.poll() is not None:
-                return roots
-        terminal = generation(launcher.spawn(launch.terminal))
-        if terminal is not None:
-            roots[launch.terminal_role] = terminal
-        return roots
-    finally:
-        if roots:
-            with transaction(directory, initialize=False) as db:
-                db.executemany(
-                    "INSERT INTO attempt_roots VALUES (?,?,?,?)",
-                    [(attempt_id, kind, root.pid, root.started_at) for kind, root in roots.items()],
-                )
+            time.sleep(0.05)
+        if server.poll() is not None:
+            return roots
+    terminal = generation(launcher.spawn(launch.terminal))
+    if terminal is not None:
+        record_root(directory, attempt_id, launch.terminal_role, terminal)
+        roots[launch.terminal_role] = terminal
+    return roots
 
 
 def reconcile(

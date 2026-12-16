@@ -215,7 +215,7 @@ class CodexSpawner:
             finally:
                 if script is not None:
                     script.unlink(missing_ok=True)
-                if source is not None and socket_id(sock) == source:
-                    sock.unlink(missing_ok=True)
+            if source is not None and socket_id(sock) == source:
+                sock.unlink(missing_ok=True)
             raise
         return root
