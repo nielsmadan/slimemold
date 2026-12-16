@@ -90,7 +90,10 @@ def plan(  # noqa: PLR0913
     ):
         raise ValueError("invalid dispatch launcher profile")
     args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
-    message = f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
+    message = (
+        f"Your assigned Callboard handle is {role.stem}.\n"
+        f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
+    )
     if profile.harness == "claude":
         if (
             claude_mcp_config is None
