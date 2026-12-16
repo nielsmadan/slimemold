@@ -24,7 +24,7 @@ def install_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     command.chmod(0o700)
     tmux = wrapper / "tmux"
-    tmux.write_text("#!/bin/sh\nexit 1\n")
+    tmux.write_text('#!/bin/sh\n[ "$*" = "-N -V" ]\n')
     tmux.chmod(0o700)
     monkeypatch.setenv("PATH", str(wrapper) + os.pathsep + os.defpath)
 
