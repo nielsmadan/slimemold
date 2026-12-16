@@ -7,8 +7,9 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -58,14 +59,15 @@ try:
         "tmux": os.environ.get("TMUX"), "pid": os.getpid(), "child": child.pid,
         "tty": [os.isatty(fd) for fd in (0, 1, 2)],
         "inherited_extra": "FIXTURE_EXTRA" in os.environ,
+        "codex_home": os.environ.get("CODEX_HOME"),
     }))
     deadline = time.monotonic() + 16
-    while not (folder / "record").exists() and time.monotonic() < deadline:
+    while folder.is_dir() and not (folder / "record").exists() and time.monotonic() < deadline:
         time.sleep(.025)
     if (folder / "record").exists():
         started(launch, Member(role, uuid4().hex, os.getpid(), child.pid), processes())
         (folder / (role + ".ready")).touch()
-    while not (folder / "stop").exists() and time.monotonic() < deadline:
+    while folder.is_dir() and not (folder / "stop").exists() and time.monotonic() < deadline:
         time.sleep(.025)
 finally:
     child.terminate()
@@ -132,6 +134,7 @@ def fixture() -> Iterator[Fixture]:
             "PATH": os.pathsep.join(paths),
             "HOME": str(root),
             "XDG_STATE_HOME": str(state_home),
+            "CODEX_HOME": str(root / "codex-home"),
             "TERM": "xterm-256color",
             "TMUX": "/controller/socket,1234,0",
             "TMUX_PANE": "%7",
@@ -142,6 +145,8 @@ def fixture() -> Iterator[Fixture]:
         finally:
             (work / "record").touch()
             (work / "stop").touch()
+            observed = [work / f"{path.stem}.ended" for path in work.glob("codex-*.json")]
+            wait_until(lambda: all(path.is_file() for path in observed))
 
 
 def wait_until(predicate: Callable[[], bool]) -> None:
@@ -155,12 +160,28 @@ def never_spawn(_: tuple[str, ...]) -> subprocess.Popen[bytes]:
     pytest.fail("the existing receipt must not launch again")
 
 
+def observe_pair(f: Fixture, roles: list[Kind]) -> tuple[dict[str, Any], dict[str, Any]]:
+    observations = [f.work / (kind + ".json") for kind in roles]
+    wait_until(lambda: all(path.is_file() for path in observations))
+    server, terminal = [json.loads(path.read_text()) for path in observations]
+    assert (server["tty"], terminal["tty"]) == ([False] * 3, [True] * 3)
+    assert [row["cwd"] for row in (server, terminal)] == [str(f.work)] * 2
+    assert [row["clock"] for row in (server, terminal)] == [str(f.state)] * 2
+    assert [row["inherited_extra"] for row in (server, terminal)] == [False, False]
+    assert [row["codex_home"] for row in (server, terminal)] == [f.env["CODEX_HOME"]] * 2
+    return server, terminal
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="private tmux fixture needs tmux")
-def test_pair_is_pinned_and_recoverable_after_its_controller_exits(fixture: Fixture) -> None:
+@pytest.mark.parametrize("replace_socket", [False, True], ids=["socket-owned", "socket-replaced"])
+def test_pair_is_pinned_and_recoverable_after_its_controller_exits(
+    fixture: Fixture, *, replace_socket: bool
+) -> None:
     f = fixture
-    receipt = record_request(f.state, REQUEST)
+    request = replace(REQUEST, brief=REQUEST.brief.ljust(16_384, "'"))
+    receipt = record_request(f.state, request)
     attempt = begin_attempt(f.state, receipt).id
-    launch = plan(REQUEST, attempt, PROFILE, f.role, f.runtime)
+    launch = plan(request, attempt, PROFILE, f.role, f.runtime)
     assert launch.socket is not None
     sock = launch.socket.with_suffix(".tmux")
     controller = subprocess.run(
@@ -185,19 +206,14 @@ def test_pair_is_pinned_and_recoverable_after_its_controller_exits(fixture: Fixt
     status = json.loads(controller.stdout)
     assert (status["attempt"], status["pinned"]) == (attempt, False)
     roles = [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
-    observations = {kind: f.work / (kind + ".json") for kind in roles}
     try:
-        wait_until(lambda: all(path.is_file() for path in observations.values()))
-        server, terminal = [json.loads(observations[kind].read_text()) for kind in roles]
+        server, terminal = observe_pair(f, roles)
         assert (server["argv"], terminal["argv"]) == (
             list(launch.server[1:]),
             list(launch.terminal[1:]),
         )
-        assert (server["tty"], terminal["tty"]) == ([False] * 3, [True] * 3)
-        assert [row["cwd"] for row in (server, terminal)] == [str(f.work)] * 2
-        assert [row["clock"] for row in (server, terminal)] == [str(f.state)] * 2
-        assert [row["inherited_extra"] for row in (server, terminal)] == [False, False]
         assert (server["tmux"], terminal["tmux"].split(",")[0]) == (None, str(sock))
+        assert list(f.runtime.glob(".pane-*")) == []
         with transaction(f.state, initialize=False, read_only=True) as db:
             roots = recorded_roots(db, (f.role.stem, "codex", attempt[:8]))
         assert roots is not None and set(roots) == set(roles)
@@ -220,11 +236,18 @@ def test_pair_is_pinned_and_recoverable_after_its_controller_exits(fixture: Fixt
             for kind, member in zip(roles, (server, terminal), strict=True)
             for part, field in (("owner", "pid"), ("child", "child"))
         }
+        if replace_socket:
+            sock.unlink()
+            sock.write_bytes(b"replacement entry")
     finally:
         (f.work / "stop").touch()
         (f.work / "record").touch()
         wait_until(lambda: all((f.work / (kind + ".ended")).exists() for kind in roles))
-        wait_until(lambda: not sock.exists())
+    wait_until(lambda: not roots[Kind.CODEX_TERMINAL].live(processes()))
+    if replace_socket:
+        assert sock.read_bytes() == b"replacement entry"
+    else:
+        assert not sock.exists()
     assert start_waiting(f.state, receipt, retry) == result
 
 
@@ -236,15 +259,28 @@ def test_constructor_refuses_a_mismatched_clock_state(fixture: Fixture) -> None:
 def test_refuses_to_replace_an_existing_terminal_endpoint(fixture: Fixture) -> None:
     f = fixture
     stub_tmux = f.root / "bin/tmux"
-    shim(stub_tmux, "exit 97")
+    shim(stub_tmux, 'test "$*" = "-N -V"')
     spawn = CodexSpawner(f.state, f.work, f.env)
-    launch = plan(REQUEST, "abcd1234", PROFILE, f.role, f.runtime)
+    receipt = record_request(f.state, REQUEST)
+    attempt = begin_attempt(f.state, receipt).id
+    launch = plan(REQUEST, attempt, PROFILE, f.role, f.runtime)
     assert launch.socket is not None
     sock = launch.socket.with_suffix(".tmux")
     sock.write_bytes(b"existing endpoint")
-    with pytest.raises(FileExistsError, match="terminal socket already exists"):
-        spawn(launch.terminal)
+    launcher = FleetLauncher({"normal": PROFILE}, f.role, f.runtime, never_spawn)
+    with pytest.raises(ValueError, match="dispatch endpoint already exists"):
+        start_waiting(f.state, receipt, launcher)
+    for argv in (launch.server, launch.terminal):
+        with pytest.raises(FileExistsError, match="terminal socket already exists"):
+            spawn(argv)
     assert sock.read_bytes() == b"existing endpoint"
+
+
+def test_refuses_a_tmux_without_no_start_support(fixture: Fixture) -> None:
+    f = fixture
+    shim(f.root / "bin/tmux", "exit 97")
+    with pytest.raises(ValueError, match="expected tmux with -N support"):
+        CodexSpawner(f.state, f.work, f.env)
 
 
 def test_requires_tmux_before_starting_a_pair(fixture: Fixture) -> None:
@@ -287,3 +323,4 @@ def test_reaps_its_own_server_when_pane_setup_fails(
     (root,) = roots
     assert calls[-2:] == ["display-message", "set-option"]
     assert root.poll() is not None and not sock.exists()
+    assert list(f.runtime.glob(".pane-*")) == []

@@ -24,7 +24,7 @@ from slimemold.attempt_readiness import (
     load_exchange,
     saved_exchange,
 )
-from slimemold.codex_transport import control_path
+from slimemold.codex_transport import control_path, terminal_socket
 from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.layout import valid_name
@@ -139,7 +139,7 @@ def plan(  # noqa: PLR0913
         raise ValueError("expected an existing absolute Codex runtime directory")
     socket = runtime / f"codex-{role.stem}-{attempt_id[:8]}.sock"
     channel = control_path(socket)
-    if os.path.lexists(socket) or os.path.lexists(channel):
+    if any(os.path.lexists(path) for path in (socket, channel, terminal_socket(socket))):
         raise ValueError("dispatch endpoint already exists")
     uri = f"unix://{socket}"
     return LaunchPlan(
@@ -158,25 +158,35 @@ def generation(child: subprocess.Popen[bytes]) -> Generation | None:
     return Generation(child.pid, int(observed.start.timestamp()))
 
 
-def launch_roots(launcher: FleetLauncher, launch: LaunchPlan) -> dict[Kind, Generation]:
-    roots = {}
-    if launch.socket is not None:
-        server = launcher.spawn(launch.server)
-        host = generation(server)
-        if host is None:
-            return {}
-        roots[Kind.CODEX_SERVER] = host
-        deadline = time.monotonic() + 15
-        while not launch.socket.is_socket():
-            if server.poll() is not None or time.monotonic() >= deadline:
+def launch_roots(
+    directory: Path, attempt_id: str, launcher: FleetLauncher, launch: LaunchPlan
+) -> dict[Kind, Generation]:
+    roots: dict[Kind, Generation] = {}
+    try:
+        if launch.socket is not None:
+            server = launcher.spawn(launch.server)
+            host = generation(server)
+            if host is None:
                 return roots
-            time.sleep(0.05)
-        if server.poll() is not None:
-            return roots
-    terminal = generation(launcher.spawn(launch.terminal))
-    if terminal is not None:
-        roots[launch.terminal_role] = terminal
-    return roots
+            roots[Kind.CODEX_SERVER] = host
+            deadline = time.monotonic() + 15
+            while not launch.socket.is_socket():
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    return roots
+                time.sleep(0.05)
+            if server.poll() is not None:
+                return roots
+        terminal = generation(launcher.spawn(launch.terminal))
+        if terminal is not None:
+            roots[launch.terminal_role] = terminal
+        return roots
+    finally:
+        if roots:
+            with transaction(directory, initialize=False) as db:
+                db.executemany(
+                    "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+                    [(attempt_id, kind, root.pid, root.started_at) for kind, root in roots.items()],
+                )
 
 
 def reconcile(
@@ -329,10 +339,5 @@ def _start_waiting(
     if launch_plan is not None:
         if saved_deadline is not None and time.time() >= saved_deadline:
             return StartResult(attempt_id, None)
-        roots = launch_roots(launcher, launch_plan)
-        with transaction(directory, initialize=False) as db:
-            db.executemany(
-                "INSERT INTO attempt_roots VALUES (?,?,?,?)",
-                [(attempt_id, kind, root.pid, root.started_at) for kind, root in roots.items()],
-            )
+        roots = launch_roots(directory, attempt_id, launcher, launch_plan)
     return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))

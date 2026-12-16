@@ -321,6 +321,10 @@ def test_a_partial_codex_start_is_never_replayed(fixture: Fixture) -> None:
     assert result.launch is None
     assert len(f.children) == 1
     assert f.children[0].poll() is None
+    with transaction(f.directory, initialize=False) as db:
+        assert db.execute(
+            "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (result.attempt_id,)
+        ).fetchall() == [(Kind.CODEX_SERVER, f.children[0].pid)]
 
 
 def test_missing_start_marker_table_cannot_authorize_another_launch(fixture: Fixture) -> None:
