@@ -1,13 +1,15 @@
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from slimemold.attempt_drop import lead_writer
-from slimemold.attempt_finish import Completion, Diagnosis, Task
+from slimemold.attempt_finish import Completion, Diagnosis, PullRequests, Task
 from slimemold.attempt_pulls import SCHEMA as PULLS
 from slimemold.attempt_pulls import claimed_pulls, closed, exists
+from slimemold.claims import parse
 from slimemold.dispatch import checked_id
 
 SCHEMA = """
@@ -122,20 +124,68 @@ def accept_diagnosis(
         return save_acceptance(db, task, "diagnosed", evidence)
 
 
-def observe_diagnosis(db: sqlite3.Connection, task: Task) -> Completion | None:
-    require_diagnosis(db, task)
+def _accepted_evidence(db: sqlite3.Connection, task: Task, outcome: str) -> str | None:
     if not exists(db, "attempt_acceptances"):
         return None
     row = db.execute(
         "SELECT c.evidence FROM attempt_acceptances c JOIN attempts a USING(attempt_id) "
         "JOIN requests r USING(receipt) WHERE c.attempt_id=? AND c.lead=r.lead "
-        "AND r.lead=? AND r.project=? AND r.task=? AND c.outcome='diagnosed'",
-        (task.attempt_id, task.lead, task.project, task.task),
+        "AND r.lead=? AND r.project=? AND r.task=? AND c.outcome=?",
+        (task.attempt_id, task.lead, task.project, task.task, outcome),
     ).fetchone()
-    if row is None:
+    return None if row is None else str(row[0])
+
+
+def observe_diagnosis(db: sqlite3.Connection, task: Task) -> Completion | None:
+    require_diagnosis(db, task)
+    encoded = _accepted_evidence(db, task, "diagnosed")
+    if encoded is None:
         return None
-    evidence = json.loads(row[0])
+    evidence = json.loads(encoded)
     if not isinstance(evidence, dict) or not all(isinstance(v, list) for v in evidence.values()):
         raise ValueError("invalid diagnosis acceptance")
     checked = findings([[k, *v] for k, v in evidence.items()], with_sources=True)
     return Completion(task, Diagnosis(frozenset(checked), {k: v[0] for k, v in checked.items()}))
+
+
+def merge_report(rows: Sequence[Sequence[str]]) -> dict[str, str]:
+    commits: dict[str, str] = {}
+    for url, oid in rows:
+        slug, number = parse(url)
+        canonical = f"https://github.com/{slug.lower()}/pull/{number}"
+        if canonical in commits:
+            raise ValueError(f"{canonical}: duplicate pull request")
+        if not isinstance(oid, str) or not re.fullmatch(r"[a-f0-9]{40}", oid) or oid == "0" * 40:
+            raise ValueError(f"{canonical}: expected a full lower-case merge commit SHA")
+        commits[canonical] = oid
+    if not commits:
+        raise ValueError("expected at least one merged pull request")
+    return commits
+
+
+def _unique_evidence(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate keys in stored merge evidence")
+    return result
+
+
+def observe_merged_acceptance(db: sqlite3.Connection, task: Task) -> Completion | None:
+    if reason := closed(db, task):
+        raise ValueError(f"this attempt {reason}")
+    encoded = _accepted_evidence(db, task, "merged")
+    if encoded is None:
+        return None
+    try:
+        evidence = json.loads(encoded, object_pairs_hook=_unique_evidence)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid merged acceptance") from None
+    if not isinstance(evidence, dict):
+        raise TypeError("invalid merged acceptance")
+    commits = merge_report(tuple(evidence.items()))
+    if commits.keys() != evidence.keys():
+        raise ValueError("merged acceptance must use canonical pull request URLs")
+    claimed = claimed_pulls(db, task)
+    if claimed != commits.keys():
+        raise ValueError("merged acceptance must match the attempt's current claimed pull requests")
+    return Completion(task, PullRequests(claimed, commits))

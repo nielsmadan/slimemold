@@ -478,6 +478,19 @@ slimemold spore finish --diagnosed cause 'Timer expired' --diagnosed effect 'Job
 
 The lead can replay identical acceptance to recover its original time. The recorded set is final. A task with a claimed PR requires a coding outcome or a drop. Acceptance closes further PR claims. A later lead drop takes precedence while the task is unfinished. On a matching report, the worker gets the ordinary finish receipt for `spore close`.
 
+For a coding task, once the dispatching lead has recorded the complete PR acceptance, the
+ready worker reports each accepted pull request and its full merge commit, not the PR's head:
+
+```sh
+slimemold spore finish --merged https://github.com/owner/widgets/pull/12 0123456789abcdef0123456789abcdef01234567 \
+  --merged https://github.com/owner/widgets/pull/13 89abcdef0123456789abcdef0123456789abcdef \
+  --summary 'Merged both changes. Ran on Codex, example-provider, example-model.'
+```
+
+The command canonicalizes the URLs and requires the complete accepted map to match both the report
+and the worker's current claimed PRs. A drop recorded before finish takes precedence. The worker's
+command does not contact GitHub. Repeat the same report to recover the original finish receipt.
+
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
 | Report outcome | Evidence the fixture must supply independently |
