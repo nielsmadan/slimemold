@@ -196,6 +196,27 @@ def test_the_text_keeps_one_line_per_session_and_whole_paths() -> None:
     ]
 
 
+def test_a_binding_whose_process_has_ended_is_named_apart_and_is_not_still_bound() -> None:
+    stale = {"status": "partial", "issues": ["unmatched_live_binding", "odd"], "findings": []}
+    left = picture([BIRCH, Session("alder", "claude", SID, ended=True)], True, stale, [], [])
+    assert left["sessions"] == [{"agent": "birch", "harness": "codex", "session_id": None}]
+    assert left["ended_sessions"] == [{"agent": "alder", "harness": "claude", "session_id": SID}]
+    assert left["open"] == ["sessions still bound: birch", "leftover observation is partial"]
+    assert lines(left)[:7] == [
+        "Starts: paused",
+        "Sessions bound: 1",
+        "  birch  codex  ?",
+        "Bindings whose process has ended: 1",
+        f"  alder  claude  {SID}",
+        "Leftover observation: partial (unmatched_live_binding, odd)",
+        "Worktrees with unsaved work: 0",
+    ]
+    unavailable = {"status": "unavailable", "issues": [], "findings": []}
+    assert lines(picture([], True, unavailable, [], []))[2] == "Leftover observation: unavailable"
+    settled = {"status": "ok", "issues": ["odd"], "findings": []}
+    assert lines(picture([], True, settled, [], []))[2] == "Leftover observation: ok (odd)"
+
+
 @pytest.fixture
 def fleet(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     folder = tmp_path / "agents" / "alder"
@@ -244,6 +265,7 @@ def test_status_prints_one_document_for_the_fleet(
             {"agent": "alder", "harness": "claude", "session_id": SID},
             {"agent": "birch", "harness": "codex", "session_id": None},
         ],
+        "ended_sessions": [],
         "unmanaged_sessions": [],
         "leftovers": {"status": "ok", "issues": [], "findings": 0},
         "worktrees": [
@@ -342,6 +364,7 @@ def test_status_reports_what_it_could_not_read_and_still_answers(
     assert printed.out.splitlines() == [
         "Starts: unknown",
         "Sessions bound: 0",
+        "Leftover observation: unavailable (observation_failed)",
         "Worktrees with unsaved work: 0",
         "Open:",
         "  starts are not paused",
@@ -363,3 +386,34 @@ def test_status_fails_plainly_without_a_config(
     assert main(["cycle", "status", "--config", str(tmp_path / "none.toml")]) == 1
     printed = capsys.readouterr()
     assert printed.out == "" and printed.err.startswith("slimemold cycle status: ")
+
+
+def test_status_tells_a_running_bound_process_from_one_that_has_ended(
+    fleet: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    began = datetime(2027, 1, 15, 7, tzinfo=UTC)
+    later = datetime(2027, 1, 15, 9, tzinfo=UTC)
+    bound = {
+        "alder": Binding("claude", SID, None, 200, began.isoformat()),
+        "birch": Binding("codex", "gone", None, 300, began.isoformat()),
+        "cedar": Binding("pi", "reused", None, 400, began.isoformat()),
+        "dogwood": Binding("pi", "unrecorded", None, None, None),
+    }
+    table = {
+        os.getpid(): Process(1, began, "status"),
+        200: Process(1, began, "agent"),
+        400: Process(1, later, "another"),
+    }
+    monkeypatch.setattr(terminal, "bound_sessions", lambda store: bound)
+    monkeypatch.setattr(terminal, "processes", lambda: table)
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert [item["agent"] for item in document["sessions"]] == ["alder", "dogwood"]
+    assert [item["agent"] for item in document["ended_sessions"]] == ["birch", "cedar"]
+    assert document["open"] == ["sessions still bound: alder, dogwood"]
+
+    monkeypatch.setattr(terminal, "processes", lambda: {200: Process(1, began, "agent")})
+    assert main(["cycle", "status", "--json", "--config", str(fleet)]) == 0
+    partial = json.loads(capsys.readouterr().out)
+    assert [item["agent"] for item in partial["sessions"]] == [*bound]
+    assert partial["ended_sessions"] == []

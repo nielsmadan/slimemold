@@ -19,6 +19,10 @@ def control_path(endpoint: Path) -> Path:
     return endpoint.parent / f".sm-{digest}.sock"
 
 
+def terminal_socket(endpoint: Path) -> Path:
+    return endpoint.with_suffix(".tmux")
+
+
 def paired_terminal(endpoint: Path, parent: int) -> int | None:
     channel = control_path(endpoint)
     with socket.socket(socket.AF_UNIX) as conn:
