@@ -1,20 +1,19 @@
 import argparse
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import cast
 
-from slimemold import service_policy
-from slimemold.bindings import BINDINGS_FILE, binding_store
-from slimemold.layout import load_agents
+from slimemold import service_policy, terminal
+from slimemold.bindings import BINDINGS_FILE
+from slimemold.layout import Agent, load_agents
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.sync import load_settings
-from slimemold.terminal import bound_sessions
 
 SCHEMA = 1
 SHUTDOWN_WAIT = 600
@@ -22,7 +21,7 @@ START_WAIT = 300
 GIT_TIMEOUT = 10
 TEXT_LIMIT = 60
 UNCHECKED = (
-    "sessions Bellhop has bound to no agent name: only its live bindings are read",
+    "unmanaged sessions not reported by hooklinesinker or not verified against a local process",
     "whether the remotes still hold the branches: commits are compared with what was last fetched",
     "tmux servers and other processes the sessions left running",
     "repositories outside the configured working directories unless --repo or --split-repo names them",
@@ -36,6 +35,7 @@ class Session:
     agent: str
     harness: str
     session_id: str | None
+    managed: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,9 +120,12 @@ def open_points(document: Mapping[str, object]) -> list[str]:
     leftovers: Mapping[str, object] = document["leftovers"]  # type: ignore[assignment]
     work: list[Mapping[str, object]] = document["worktrees"]  # type: ignore[assignment]
     problems: list[str] = document["problems"]  # type: ignore[assignment]
+    unmanaged = cast(list[Mapping[str, object]], document["unmanaged_sessions"])
     bound = [str(item["agent"]) for item in sessions]
+    outside = [str(item["agent"]) for item in unmanaged]
     points = [
         *([f"sessions still bound: {', '.join(bound)}"] if bound else []),
+        *([f"unmanaged sessions still running: {', '.join(outside)}"] if outside else []),
         *(
             [f"leftover observation is {leftovers['status']}"]
             if leftovers["status"] != "ok" or leftovers["issues"]
@@ -139,6 +142,10 @@ def open_points(document: Mapping[str, object]) -> list[str]:
     return points if document["paused"] is True else ["starts are not paused", *points]
 
 
+def session_fields(item: Session) -> dict[str, str | None]:
+    return {"agent": item.agent, "harness": item.harness, "session_id": item.session_id}
+
+
 def picture(
     listed: Sequence[Session],
     paused: bool | None,
@@ -147,10 +154,12 @@ def picture(
     problems: Sequence[str],
 ) -> Document:
     findings = leftovers.get("findings")
+    ordered = sorted(listed, key=lambda item: item.agent)
     document: Document = {
         "schema_version": SCHEMA,
         "paused": paused,
-        "sessions": [asdict(item) for item in sorted(listed, key=lambda s: s.agent)],
+        "sessions": [session_fields(item) for item in ordered if item.managed],
+        "unmanaged_sessions": [session_fields(item) for item in ordered if not item.managed],
         "leftovers": {
             "status": leftovers.get("status"),
             "issues": leftovers.get("issues"),
@@ -172,15 +181,18 @@ def shown(value: object) -> str:
     return cleaned if len(cleaned) <= TEXT_LIMIT else cleaned[: TEXT_LIMIT - 1] + "…"
 
 
+def session_line(item: Mapping[str, object]) -> str:
+    return f"  {shown(item['agent'])}  {shown(item['harness'])}  {shown(item['session_id'] or '?')}"
+
+
 def lines(document: Mapping[str, object]) -> list[str]:
     sessions: list[Mapping[str, object]] = document["sessions"]  # type: ignore[assignment]
     work: list[Mapping[str, object]] = document["worktrees"]  # type: ignore[assignment]
     points: list[str] = document["open"]  # type: ignore[assignment]
     paused = {True: "paused", False: "not paused", None: "unknown"}[document["paused"]]  # type: ignore[index]
-    running = [
-        f"  {shown(item['agent'])}  {shown(item['harness'])}  {shown(item['session_id'] or '?')}"
-        for item in sessions
-    ]
+    unmanaged = cast(list[Mapping[str, object]], document["unmanaged_sessions"])
+    running = [session_line(item) for item in sessions]
+    outside = [session_line(item) for item in unmanaged]
     holding = [
         f"  {printable(item['path'])}  {shown(item['branch'] or 'detached')}  "
         f"{item['changed']} changed, {item['unpushed']} commits on no remote"
@@ -198,8 +210,9 @@ def lines(document: Mapping[str, object]) -> list[str]:
     ]
     return [
         f"Starts: {paused}",
-        f"Sessions bound: {len(sessions)}",
+        f"Sessions bound: {len(running)}",
         *running,
+        *([f"Unmanaged sessions: {len(outside)}", *outside] if outside else []),
         f"Worktrees with unsaved work: {len(work)}",
         *holding,
         *verdict,
@@ -267,12 +280,19 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
 
 
-def observed_sessions(env: Mapping[str, str]) -> tuple[list[Session], list[str]]:
-    try:
-        found = bound_sessions(binding_store(env))
-    except (OSError, ValueError, sqlite3.Error) as exc:
-        return [], [f"sessions unavailable: {exc}"]
-    return [Session(agent, item.harness, item.session_id) for agent, item in found.items()], []
+def observed_sessions(
+    agents: Sequence[Agent], env: Mapping[str, str]
+) -> tuple[list[Session], list[str]]:
+    view = terminal.observed(agents, env, terminal.command, probe_panes=False)
+    bound = [
+        Session(agent, item.harness, item.session_id)
+        for agent, item in (view.seen.bound or {}).items()
+    ]
+    outside = [
+        Session(item.row.name, item.binding.harness, item.binding.session_id, managed=False)
+        for item in view.unmanaged
+    ]
+    return [*bound, *outside], view.problems
 
 
 def observed_leftovers(env: Mapping[str, str], now: int) -> dict[str, object]:
@@ -298,7 +318,7 @@ def run_status(args: argparse.Namespace) -> int:
         settings.default_cwd,
         *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd),
     ]
-    listed, problems = observed_sessions(os.environ)
+    listed, problems = observed_sessions(agents, os.environ)
     decision = service_policy.installed_start_decision().decision
     paused = {"paused": True, "allowed": False}.get(decision)
     found: list[Tree] = []
