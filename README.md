@@ -375,7 +375,7 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 A spore is a coding agent session that works on one task using the model profile its requester chose, then exits when the task is done.
 
-From a bound fleet session, record the brief and requested model profile for one project task.
+From a bound fleet session, record the brief and model profile for one project task. Substitute a profile from the fleet’s `spores/profiles.toml` for `routine` in this example.
 
 ```sh
 slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
@@ -383,7 +383,15 @@ slimemold dispatch --project widgets --task fix-title --profile routine --brief 
 
 The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
-The dispatch command records intent and returns the receipt.
+The dispatching lead can start a Codex request and advance its startup check from the same bound agent, including after a session restart.
+
+```sh
+slimemold spore start RECEIPT
+```
+
+Run it again with the same receipt while the JSON `state` is `waiting`. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
+
+For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and Codex home. The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. On a first launch, Slime Mold creates Bellhop’s private runtime directory if it is missing. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
 
 A controller advances one receipt with `slimemold.attempt_start.advance_startup(directory, receipt, launcher, call, deadline=...)`. On success the call returns the attempt ID and its current status. If a service command raises an error, retry with the same receipt. A hold on a new start returns a `StartDecision` with the reason. A previously admitted attempt continues its handshake during a hold. Its `Readiness` state is `waiting`, `ready` or `failed`. Retry a waiting receipt to reconcile the original launch and confirm its startup challenge. A ready result records the completed handshake. Supply the process spawner and service command runner for the same environment as the dispatch store. The runner for the installed services is `slimemold.attempt_readiness.session_command`.
 
@@ -395,7 +403,7 @@ A fixture controller starts a waiting receipt with `slimemold.attempt_start.star
 
 Before marking a new start, the controller checks the installed start policy. A paused or unavailable policy returns the decision and reason in `result.held`. Retry the receipt after the hold clears. A fresh request can take a new deadline. An attempt with a saved readiness exchange keeps its original deadline and outcome. Recovery of a marked start continues during a hold. Each fleet launcher checks the policy again before executing the harness. A launcher refusal after the start marker commits leaves the attempt pending for reconciliation.
 
-The controller commits the initial readiness exchange and the start marker together before invoking the launcher. If the write fails, the caller can retry the same receipt. A retry recovers the original deadline and process pins, including after the controller exits immediately after pinning. The controller checks the saved deadline again after commit. If the deadline has passed by then, the marker stays committed, the launcher receives zero calls, and a retry recovers the same attempt. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. For Claude, set the launcher's `claude_mcp_config` to the absolute path of Bellhop’s installed or exported `bellhop-mcp.json`. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process, Claude host and child, or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries. The dispatch CLI continues to record requests only.
+The controller commits the initial readiness exchange and the start marker together before invoking the launcher. If the write fails, the caller can retry the same receipt. A retry recovers the original deadline and process pins, including after the controller exits immediately after pinning. The controller checks the saved deadline again after commit. If the deadline has passed by then, the marker stays committed, the launcher receives zero calls, and a retry recovers the same attempt. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. For Claude, set the launcher's `claude_mcp_config` to the absolute path of Bellhop’s installed or exported `bellhop-mcp.json`. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process, Claude host and child, or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries.
 
 For Codex, pass `slimemold.codex_spawn.CodexSpawner(directory, cwd, env)` as the `spawn` callable, using the same `directory` as `advance_startup`. Supply `fleet-codex` and tmux 3.2 or newer on `PATH`, the configured `CODEX_HOME`, and `BELLHOP_RUNTIME_DIR` matching the launch plan's runtime directory if the launcher uses it. Use a private runtime directory whose path and contents cannot be replaced by untrusted users, including through filesystem ACLs. The app-server starts separately; the terminal runs on its own foreground tmux server, which is the terminal's recorded launcher root. This keeps ancestry verifiable after the controller returns. Its `.tmux` socket sits beside the Codex endpoint, is never reused, and is removed when the terminal ends normally if the socket still belongs to that launch. The terminal reads its arguments from a private file it removes before executing the launcher. If terminal setup fails after the app-server has started, the controller retains the observed server root, propagates the error, and does not start a second pair for the same receipt.
 
@@ -431,7 +439,7 @@ Like `spore answer`, `drop` uses the clock store under `XDG_STATE_HOME` (default
 (`slimemold/clock/dispatch.sqlite3`) and the Bellhop binding store (`bellhop/bellhop.sqlite`)
 under the disposable `XDG_STATE_HOME`.
 
-This records evidence for finish; it does not finish or stop the worker. The finish observer
+A drop recorded before admission prevents a later start. After admission, the decision supplies evidence for the worker’s finish report. The finish observer
 `slimemold.attempt_drop.observe_drop(directory, task)` matches the attempt, project, task and lead.
 The worker's `dropped` finish report references the ID under `decision`.
 

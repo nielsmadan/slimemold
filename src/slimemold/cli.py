@@ -20,6 +20,7 @@ from slimemold import (
     attempt_finish,
     attempt_pulls,
     attempt_readiness,
+    attempt_start,
     clock_install,
     cycle,
     cycle_gate,
@@ -32,6 +33,7 @@ from slimemold import (
     poll_memory,
     queries,
     service_policy,
+    spore_start,
     terminal,
     trace_links,
     triggers,
@@ -168,6 +170,8 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
 
     spore = commands.add_parser("spore", help="report on a dispatched task attempt")
     actions = spore.add_subparsers(dest="spore_action", required=True)
+    start = actions.add_parser("start", help="advance startup for the calling lead's receipt")
+    start.add_argument("receipt", help="receipt returned by slimemold dispatch")
     answer = actions.add_parser("answer", help="answer the startup challenge from this session")
     answer.add_argument("attempt", help="attempt ID in the startup check")
     answer.add_argument("challenge", help="challenge in the startup check")
@@ -941,6 +945,35 @@ def run_cycle(args: argparse.Namespace) -> int:
         return 1
 
 
+def run_spore_start(args: argparse.Namespace) -> int:
+    directory = clock_state_dir(None)
+    try:
+        lead = calling_agent()
+        progress = attempt_start.advance_startup(
+            directory,
+            args.receipt,
+            partial(spore_start.launcher_for, directory, os.environ),
+            attempt_readiness.session_command,
+            deadline=int(time.time()) + 300,
+            lead=lead,
+        )
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore start: {exc}", file=sys.stderr)
+        return 1
+    status = progress.status
+    state: str
+    if isinstance(status, service_policy.StartDecision):
+        state, detail, session = status.decision, status.reason, None
+    else:
+        state, detail, session = status.state, status.detail, status.session
+    print(
+        json.dumps(
+            {"attempt": progress.attempt_id, "state": state, "detail": detail, "session": session}
+        )
+    )
+    return int(state in ("failed", "unavailable"))
+
+
 def run_spore_answer(args: argparse.Namespace) -> int:
     try:
         result = attempt_readiness.answer_startup(
@@ -1014,6 +1047,7 @@ def run_spore_finish(args: argparse.Namespace) -> int:
 
 def run_spore(args: argparse.Namespace) -> int:
     commands = {
+        "start": run_spore_start,
         "answer": run_spore_answer,
         "claim": run_spore_claim,
         "drop": run_spore_drop,

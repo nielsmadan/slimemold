@@ -5,9 +5,11 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import overload
 from uuid import UUID
 
 from slimemold import service_policy
+from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
     StartedMember,
@@ -69,6 +71,9 @@ class FleetLauncher:
     runtime: Path
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     claude_mcp_config: Path | None = None
+
+
+type LauncherSource = FleetLauncher | Callable[[Request, str], FleetLauncher]
 
 
 @dataclass(frozen=True)
@@ -234,11 +239,16 @@ def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> Sta
 
 
 def start_for_readiness(
-    directory: Path, receipt: str, launcher: FleetLauncher, *, deadline: int
+    directory: Path,
+    receipt: str,
+    launcher: LauncherSource,
+    *,
+    deadline: int,
+    lead: str | None = None,
 ) -> StartResult:
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected a positive readiness deadline")
-    return _start_waiting(directory, receipt, launcher, deadline=deadline)
+    return _start_waiting(directory, receipt, launcher, deadline=deadline, lead=lead)
 
 
 @dataclass(frozen=True)
@@ -247,10 +257,16 @@ class StartupProgress:
     status: service_policy.StartDecision | Readiness
 
 
-def advance_startup(
-    directory: Path, receipt: str, launcher: FleetLauncher, call: Call, *, deadline: int
+def advance_startup(  # noqa: PLR0913
+    directory: Path,
+    receipt: str,
+    launcher: LauncherSource,
+    call: Call,
+    *,
+    deadline: int,
+    lead: str | None = None,
 ) -> StartupProgress:
-    start = start_for_readiness(directory, receipt, launcher, deadline=deadline)
+    start = start_for_readiness(directory, receipt, launcher, deadline=deadline, lead=lead)
     if start.held is not None:
         return StartupProgress(start.attempt_id, start.held)
     status = check_readiness(directory, start.attempt_id, deadline, call)
@@ -277,10 +293,61 @@ def readiness_deadline(
 
 
 def _start_waiting(
-    directory: Path, receipt: str, launcher: FleetLauncher, *, deadline: int | None
+    directory: Path,
+    receipt: str,
+    source: LauncherSource,
+    *,
+    deadline: int | None,
+    lead: str | None = None,
 ) -> StartResult:
-    attempt_id = begin_attempt(directory, receipt).id
-    launch_plan = None
+    attempt_id = begin_attempt(directory, receipt, lead=lead).id
+    if isinstance(source, FleetLauncher):
+        launcher = source
+    else:
+        pending = _try_start(directory, receipt, attempt_id, None, deadline)
+        if isinstance(pending, StartResult):
+            return pending
+        launcher = source(pending, attempt_id)
+    return _try_start(directory, receipt, attempt_id, launcher, deadline)
+
+
+def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] | None:
+    table_count = db.execute(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
+        "name IN ('attempt_starts','attempt_roots')"
+    ).fetchone()[0]
+    if table_count == 1:
+        raise ValueError("incomplete dispatch start schema")
+    if table_count == 0:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+    row = db.execute(
+        "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
+        (attempt_id,),
+    ).fetchone()
+    return (row[0], row[1]) if row is not None else None
+
+
+@overload
+def _try_start(
+    directory: Path, receipt: str, attempt_id: str, launcher: FleetLauncher, deadline: int | None
+) -> StartResult: ...
+
+
+@overload
+def _try_start(
+    directory: Path, receipt: str, attempt_id: str, launcher: None, deadline: int | None
+) -> StartResult | Request: ...
+
+
+def _try_start(
+    directory: Path,
+    receipt: str,
+    attempt_id: str,
+    launcher: FleetLauncher | None,
+    deadline: int | None,
+) -> StartResult | Request:
+    launch: tuple[FleetLauncher, LaunchPlan] | None = None
     saved_deadline = None
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
@@ -289,19 +356,9 @@ def _start_waiting(
             if deadline is not None:
                 load_exchange(db, attempt_id, None)
             return StartResult(attempt_id, existing)
-        table_count = db.execute(
-            "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
-            "name IN ('attempt_starts','attempt_roots')"
-        ).fetchone()[0]
-        if table_count == 1:
-            raise ValueError("incomplete dispatch start schema")
-        if table_count == 0:
-            db.execute(STARTS)
-            db.execute(ROOTS)
-        row = db.execute(
-            "SELECT agent, harness FROM attempt_starts WHERE attempt_id=?",
-            (attempt_id,),
-        ).fetchone()
+        row = recorded_start(db, attempt_id)
+        if row is None and dropped(db, attempt_id):
+            raise ValueError("the lead dropped this attempt before startup")
         if deadline is not None:
             readiness = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
             if isinstance(readiness, StartResult):
@@ -312,6 +369,10 @@ def _start_waiting(
                 "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
             ).fetchone()
             request = Request(*data)
+            if launcher is None:
+                # Bind the deadline and start marker together after preparation.
+                db.rollback()
+                return request
             if request.profile not in launcher.profiles:
                 raise ValueError("unknown dispatch launcher profile")
             profile = launcher.profiles[request.profile]
@@ -323,6 +384,7 @@ def _start_waiting(
                 launcher.runtime,
                 claude_mcp_config=launcher.claude_mcp_config,
             )
+            launch = (launcher, launch_plan)
             agent, harness = launcher.role.stem, profile.harness
             token = attempt_id[:8] if harness == "codex" else attempt_id
             db.execute(
@@ -338,8 +400,8 @@ def _start_waiting(
                     (attempt_id,),
                 )
             }
-    if launch_plan is not None:
+    if launch is not None:
         if saved_deadline is not None and time.time() >= saved_deadline:
             return StartResult(attempt_id, None)
-        roots = launch_roots(directory, attempt_id, launcher, launch_plan)
+        roots = launch_roots(directory, attempt_id, *launch)
     return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))
