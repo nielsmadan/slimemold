@@ -25,14 +25,15 @@ def joined(
         "hooklinesinker": ["sessions"],
     }.items():
         command = services / name
-        command.write_text(
-            '#!/bin/sh\n[ "$#" = 2 ] && [ "$2" = "--json" ] || exit 1\nexec /bin/cat "$0.$1.json"\n'
-        )
-        command.chmod(0o700)
+        cases = []
         for action in actions:
-            (services / f"{name}.{action}.json").write_text(
-                json.dumps(worker.call((name, action, "--json")))
-            )
+            options = ("--session", worker.sid) if (name, action) == ("bellhop", "sessions") else ()
+            args = (action, *options, "--json")
+            cases.append(f'  "{" ".join(args)}") exec /bin/cat "$0.{action}.json" ;;')
+            (services / f"{name}.{action}.json").write_text(json.dumps(worker.call((name, *args))))
+        script = ["#!/bin/sh", 'case "$*" in', *cases, "  *) exit 1 ;;", "esac"]
+        command.write_text("\n".join(script) + "\n")
+        command.chmod(0o700)
     monkeypatch.setenv("PATH", str(services))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     return worker

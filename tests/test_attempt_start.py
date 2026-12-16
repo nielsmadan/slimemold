@@ -19,6 +19,7 @@ from slimemold import attempt_readiness, attempt_start, leftover_sessions, servi
 from slimemold.attempt_members import PinnedLaunch, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
+from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
 from slimemold.self_exit import processes
@@ -422,6 +423,42 @@ os._exit(79)
     )
     assert (retry.attempt_id, retry.launch) == (first.attempt_id, pins)
     assert read_snapshot(f.directory) == snap
+
+
+def test_advancing_receipt_waits_through_hold_and_expires_an_unpinned_start(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    deadline = int(time.time()) + 60
+
+    def no_message(args: tuple[str, ...]) -> JSON:
+        pytest.fail(f"unexpected readiness lookup: {args[:2]}")
+
+    def advance() -> attempt_start.StartupProgress:
+        return attempt_start.advance_startup(
+            f.directory, f.receipt, f.launcher("pi"), no_message, deadline=deadline
+        )
+
+    hold = service_policy.StartDecision("paused", "fixture hold")
+    with monkeypatch.context() as patch:
+        patch.setattr(service_policy, "installed_start_decision", lambda: hold)
+        held = advance()
+        assert held.status == hold
+        assert not f.calls
+        with transaction(f.directory, initialize=False) as db:
+            assert attempt_readiness.saved_exchange(db, held.attempt_id) is None
+    started = advance()
+    assert started.attempt_id == held.attempt_id
+    assert started.status == attempt_readiness.Readiness(
+        "waiting", "waiting for joined session", None
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: deadline))
+        expired = advance()
+    assert expired.status == attempt_readiness.Readiness(
+        "failed", "no verified join by deadline", None
+    )
+    assert len(f.calls) == 1
 
 
 @pytest.mark.parametrize("decision", ["paused", "unavailable"])

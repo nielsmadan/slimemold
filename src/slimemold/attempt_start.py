@@ -16,7 +16,14 @@ from slimemold.attempt_members import (
     require_attempt,
     stored,
 )
-from slimemold.attempt_readiness import create_exchange, load_exchange, saved_exchange
+from slimemold.attempt_readiness import (
+    Call,
+    Readiness,
+    check_readiness,
+    create_exchange,
+    load_exchange,
+    saved_exchange,
+)
 from slimemold.codex_transport import control_path
 from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind, dispatch_roles
@@ -220,6 +227,22 @@ def start_for_readiness(
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected a positive readiness deadline")
     return _start_waiting(directory, receipt, launcher, deadline=deadline)
+
+
+@dataclass(frozen=True)
+class StartupProgress:
+    attempt_id: str
+    status: service_policy.StartDecision | Readiness
+
+
+def advance_startup(
+    directory: Path, receipt: str, launcher: FleetLauncher, call: Call, *, deadline: int
+) -> StartupProgress:
+    start = start_for_readiness(directory, receipt, launcher, deadline=deadline)
+    if start.held is not None:
+        return StartupProgress(start.attempt_id, start.held)
+    status = check_readiness(directory, start.attempt_id, deadline, call)
+    return StartupProgress(start.attempt_id, status)
 
 
 def readiness_deadline(
