@@ -562,6 +562,8 @@ def test_attach_uses_the_bound_socket_when_another_server_has_the_same_name(
 
 Participant = tuple[str, str, str | None, str | None, str | None]
 DESK: Participant = ("desk", "agent", "s3", None, None)
+SSH_HOST = "workstation.example.test"
+SSH_LABEL = "dev@workstation"
 
 
 def callboard_store(root: Path, *participants: Participant) -> Path:
@@ -607,6 +609,54 @@ def test_attach_opens_the_unmanaged_session_joined_to_the_handle(
         ["hooklinesinker", "sessions", "--json"],
         ["tmux", "-S", OTHER, "list-panes", "-a", "-F", terminal.PANE_FORMAT],
     ]
+    assert {item.name: item.read_bytes() for item in store.parent.iterdir()} == {store.name: before}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (SSH_LABEL, SSH_HOST, STARTED, 190, True),
+        ("dev@elsewhere", SSH_HOST, STARTED, 190, False),
+        (SSH_LABEL, "workstation.other.test", STARTED, 190, False),
+        (SSH_LABEL, None, STARTED, 190, False),
+        ("workstation", SSH_HOST, STARTED, 190, False),
+        (SSH_LABEL, SSH_HOST, "2027-01-15T07:00:01Z", 190, False),
+        (SSH_LABEL, SSH_HOST, STARTED, 90, False),
+    ],
+    ids=[
+        "local",
+        "foreign-label",
+        "short-host-collision",
+        "no-process-host",
+        "malformed",
+        "reused-pid",
+        "wrong-pane-root",
+    ],
+)
+def test_attach_requires_local_host_and_live_pane_for_an_ssh_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attached: list[list[str]],
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[str, str | None, str, int, bool],
+) -> None:
+    label, host, start, root, accepted = case
+    config = fleet(tmp_path, monkeypatch)
+    store = callboard_store(tmp_path, DESK)
+    before = store.read_bytes()
+    monkeypatch.setattr("socket.gethostname", lambda: SSH_HOST)
+    ssh = native(remoteHost=label, process={"pid": 200, "startedAt": start, "host": host})
+    read = Answers(envelope({**ssh, "agent": "claude"}), other=f"%7 {root} $8 local-project\n")
+    monkeypatch.setattr(terminal, "command", read)
+    status = main(["attach", "desk", "--config", str(config)])
+    if accepted:
+        assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+    else:
+        assert status == 1
+        assert (
+            capsys.readouterr().err == "slimemold attach: cannot verify a tmux session for 'desk'\n"
+        )
+        assert attached == []
     assert {item.name: item.read_bytes() for item in store.parent.iterdir()} == {store.name: before}
 
 
