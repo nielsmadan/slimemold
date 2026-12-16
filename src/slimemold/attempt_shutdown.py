@@ -7,7 +7,7 @@ from typing import Literal
 
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_members import PinnedLaunch, stored
-from slimemold.dispatch import transaction
+from slimemold.dispatch import checked_id, transaction
 from slimemold.leftover_sessions import Generation
 from slimemold.self_exit import processes
 
@@ -21,7 +21,42 @@ CREATE TABLE IF NOT EXISTS attempt_shutdowns (
 type ShutdownState = Literal["requested", "accepted", "exited"]
 
 
+def close_codex(directory: Path, finish_receipt: str, caller: Callable[[], str]) -> ShutdownState:
+    checked_id(finish_receipt, "finish receipt")
+    lead = caller()
+    with transaction(directory, initialize=False, read_only=True) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_finishes'"
+        ).fetchone():
+            raise ValueError("unknown dispatch finish receipt")
+        row = db.execute(
+            "SELECT q.lead, l.harness FROM attempt_finishes f "
+            "JOIN attempts a USING(attempt_id) JOIN requests q ON q.receipt=a.receipt "
+            "JOIN attempt_launches l USING(attempt_id) WHERE f.receipt=?",
+            (finish_receipt,),
+        ).fetchone()
+    if row is None:
+        raise ValueError("unknown dispatch finish receipt")
+    owner, harness = row
+    if owner != lead:
+        raise ValueError("only the dispatching lead can close this receipt")
+    if harness != "codex":
+        raise ValueError("spore close currently requires a Codex spore")
+
+    def confirm_lead() -> None:
+        if caller() != lead:
+            raise ValueError("the calling lead changed while waiting to close this receipt")
+
+    return _request_shutdown(directory, finish_receipt, confirm_lead=confirm_lead)
+
+
 def request_shutdown(directory: Path, finish_receipt: str) -> ShutdownState:
+    return _request_shutdown(directory, finish_receipt)
+
+
+def _request_shutdown(
+    directory: Path, finish_receipt: str, *, confirm_lead: Callable[[], None] | None = None
+) -> ShutdownState:
     if verify_exit(directory, finish_receipt).exited:
         return "exited"
     with transaction(directory, initialize=False) as db:
@@ -29,6 +64,8 @@ def request_shutdown(directory: Path, finish_receipt: str) -> ShutdownState:
             "SELECT 1 FROM attempt_exits WHERE finish_receipt=?", (finish_receipt,)
         ).fetchone():
             return "exited"
+        if confirm_lead is not None:
+            confirm_lead()
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO attempt_shutdowns(finish_receipt) VALUES (?) "

@@ -470,6 +470,24 @@ A fixture launcher can call `accept_shutdown(directory, current_session, request
 
 The Codex host uses the launcher roots in the dispatch store to pair the terminal with its own server. Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs. To accept a stored finish receipt, the host checks the native transport and all four pinned process generations, then asks HooklineSinker to match the receipt's native session to the pinned server. At the close boundary it checks the paired host connection and process exit watches again. These are separate observations. If observation times out or the store is busy, the next poll checks again. The host drains its own server, then lets the paired terminal host close its own terminal after a clean server exit. A partial pair cannot start a drain; `verify_exit` reports any survivors. If writing the acknowledgment fails after the drain was queued, the host retries the write without sending another signal. The controller may see `requested` followed by `exited` if the processes end before it sees a saved `accepted`.
 
+### Closing a finished Codex spore
+
+From the dispatching lead's bound session, pass the receipt returned by `spore finish`:
+
+```sh
+slimemold spore close FINISH_RECEIPT
+```
+
+The JSON contains `receipt` and `state`. `requested` means the request is stored for the
+Codex host; `accepted` means the host queued the graceful close. Neither proves exit. Only
+`exited` means the controller verified every original pinned process generation is gone.
+The command returns after one check. Retry with the same finish receipt while pending or
+after a restart; the current bound session of the same lead can recover the saved result.
+
+The command uses the same clock and Bellhop stores under `XDG_STATE_HOME` as `spore drop`.
+It refuses other callers, unknown finish receipts and non-Codex attempts. It does not start
+a session or force one to quit.
+
 ### Claiming pull requests
 
 From the ready worker session, say which pull requests belong to the task as you open them:
