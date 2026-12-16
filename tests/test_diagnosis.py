@@ -124,3 +124,13 @@ def test_finding_limit_counts_utf8_bytes_across_rows() -> None:
     }
     with pytest.raises(ValueError, match="UTF-8 bytes"):
         attempt_accept.findings([["a", value], ["b", "cde"]], with_sources=False)
+
+
+def test_observer_scopes_reference_to_the_full_task(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(worker, monkeypatch)
+    attempt_accept.accept_diagnosis(worker.directory, worker.attempt, ROWS, lambda: "lead")
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        other = attempt_finish.Task(worker.attempt, "project", "unrelated", "lead")
+        assert attempt_accept.observe_diagnosis(db, other) is None

@@ -106,8 +106,10 @@ def observe_diagnosis(db: sqlite3.Connection, task: Task) -> Completion | None:
     if not exists(db, "attempt_acceptances"):
         return None
     row = db.execute(
-        "SELECT evidence FROM attempt_acceptances WHERE attempt_id=? AND lead=? AND outcome='diagnosed'",
-        (task.attempt_id, task.lead),
+        "SELECT c.evidence FROM attempt_acceptances c JOIN attempts a USING(attempt_id) "
+        "JOIN requests r USING(receipt) WHERE c.attempt_id=? AND c.lead=r.lead "
+        "AND r.lead=? AND r.project=? AND r.task=? AND c.outcome='diagnosed'",
+        (task.attempt_id, task.lead, task.project, task.task),
     ).fetchone()
     if row is None:
         return None
