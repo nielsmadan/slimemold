@@ -13,14 +13,16 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from slimemold import callboard_routes
 from slimemold.bindings import binding_store
-from slimemold.layout import Agent, load_agents
-from slimemold.leftover_sessions import readable_store, store_version
+from slimemold.layout import Agent, load_agents, valid_name
+from slimemold.leftover_sessions import StoreVersion, readable_store, store_version
 from slimemold.self_exit import Process, ancestors, processes
 from slimemold.sync import load_settings
 
 PROTOCOL = 1
 STATE_TIMEOUT = 10
+DIAGNOSTIC_CHARS = 200
 MENU_DIGITS = 4
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
 CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
@@ -202,7 +204,9 @@ def speaks(data: Mapping[str, object]) -> bool:
     return type(version) is int and version == PROTOCOL
 
 
-def decoded(printed: str) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
+def decoded(
+    printed: str, *, strict: bool = False
+) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
     try:
         envelope = json.loads(printed)
     except ValueError:
@@ -213,21 +217,30 @@ def decoded(printed: str) -> tuple[dict[tuple[str, str], list[Record]], list[str
     if not isinstance(listed, list) or not isinstance(problems, list):
         return {}, ["the session reporter's answer has an unexpected shape"]
     found: dict[tuple[str, str], list[Record]] = {}
+    invalid = False
     for record in listed:
         if not isinstance(record, dict) or not speaks(record):
+            invalid = True
             continue
-        agent, session_id = record.get("agent"), part(record, "session").get("id")
-        if isinstance(agent, str) and isinstance(session_id, str):
+        agent, session_id = text(record, "agent"), text(part(record, "session"), "id")
+        if agent and session_id:
             found.setdefault((agent, session_id), []).append(record)
-    return found, [said(problem) for problem in problems]
+        else:
+            invalid = True
+    noted = [said(problem) for problem in problems]
+    if strict and invalid:
+        noted.append("the reporter returned an invalid session")
+    return found, noted
 
 
-def reported_sessions(run: Run) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
+def reported_sessions(
+    run: Run, *, strict: bool = False
+) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
     try:
         result = run(["hooklinesinker", "sessions", "--json"])
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, [f"session states unavailable: {exc}"]
-    found, problems = decoded(result.stdout)
+    found, problems = decoded(result.stdout, strict=strict)
     if result.returncode != 0:
         problems.append(f"the session reporter exited {result.returncode}")
     return found, problems
@@ -236,6 +249,8 @@ def reported_sessions(run: Run) -> tuple[dict[tuple[str, str], list[Record]], li
 def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
     try:
         result = run(["tmux", "-S", socket, "list-panes", "-a", "-F", PANE_FORMAT])
+    except subprocess.TimeoutExpired:
+        return None, f"tmux probe timed out on {socket}"
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"tmux on {socket} unavailable: {exc}"
     if result.returncode != 0:
@@ -274,7 +289,7 @@ def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed
     )
 
 
-def bound_sessions(store: Path) -> dict[str, Binding]:
+def binding_snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
     with readable_store(store) as (source, readable, immutable):
         uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
@@ -292,7 +307,7 @@ def bound_sessions(store: Path) -> dict[str, Binding]:
     typed = all(isinstance(value, str) for line in found for value in line[:2])
     if not typed or len(set(names)) != len(names):
         raise ValueError("unexpected Bellhop binding")
-    return {
+    return source, {
         agent: Binding(
             harness,
             session_id if isinstance(session_id, str) else None,
@@ -302,6 +317,17 @@ def bound_sessions(store: Path) -> dict[str, Binding]:
         )
         for agent, harness, session_id, place, owner, started in found
     }
+
+
+def bound_sessions(store: Path) -> dict[str, Binding]:
+    return binding_snapshot(store)[1]
+
+
+def bindings_unchanged(store: Path, source: StoreVersion) -> bool:
+    try:
+        return store_version(store) == source
+    except (OSError, ValueError):
+        return False
 
 
 def age(observed_at: str | None, now: float) -> str:
@@ -370,9 +396,8 @@ def looked(env: Mapping[str, str], run: Run) -> tuple[Seen, list[str]]:
 
 
 def observed(
-    config: Path, env: Mapping[str, str], run: Run, *, states: bool = True
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, states: bool = True
 ) -> tuple[list[Row], Seen, list[str]]:
-    agents = load_agents(load_settings(config).agents_dir)
     seen, problems = looked(env, run)
     reported, heard = reported_sessions(run) if states else ({}, [])
     return rows(agents, seen, reported), seen, [*problems, *heard]
@@ -384,7 +409,7 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     sessions.add_argument("--json", action="store_true", help="print one JSON document")
     attach = commands.add_parser("attach", help="attach to a session's tmux session")
     attach.add_argument(
-        "name", nargs="?", help="session to attach to; without it, pick from a menu"
+        "name", nargs="?", help="agent name or Callboard handle; without it, pick from a menu"
     )
     attach.add_argument("--config", type=Path, help="sync config to load")
 
@@ -395,9 +420,13 @@ def config_path(args: argparse.Namespace, env: Mapping[str, str]) -> Path:
     return chosen or home / "slimemold/config.toml"
 
 
+def configured_agents(args: argparse.Namespace, env: Mapping[str, str]) -> list[Agent]:
+    return load_agents(load_settings(config_path(args, env)).agents_dir)
+
+
 def run_sessions(args: argparse.Namespace) -> int:
     try:
-        listed, _, problems = observed(config_path(args, os.environ), os.environ, command)
+        listed, _, problems = observed(configured_agents(args, os.environ), os.environ, command)
     except (OSError, ValueError) as exc:
         print(f"slimemold sessions: {exc}", file=sys.stderr)
         return 1
@@ -469,25 +498,123 @@ def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | str:
     return (binding.target.socket, session) if session and session == shown_session else CHANGED
 
 
-def run_attach(args: argparse.Namespace) -> int:
-    name: str | None = args.name
-    try:
-        listed, seen, problems = observed(
-            config_path(args, os.environ), os.environ, command, states=name is None
+def native_binding(harness: str, route: str, record: Record) -> Binding | None:
+    if (
+        record.get("running") is not True
+        or "remoteHost" not in record
+        or record["remoteHost"] is not None
+    ):
+        return None
+    tmux, process = part(record, "tmux"), part(record, "process")
+    socket, session, pane = (text(tmux, key) for key in ("socket", "sessionName", "pane"))
+    pid, started = process.get("pid"), text(process, "startedAt")
+    if (
+        not socket
+        or not socket.isprintable()
+        or not Path(socket).is_absolute()
+        or not session
+        or not session.isprintable()
+        or not pane
+        or re.fullmatch(r"%[0-9]+", pane) is None
+        or type(pid) is not int
+        or pid <= 0
+        or started is None
+    ):
+        return None
+    return Binding(harness, route, Target(socket, session, pane), pid, started)
+
+
+def reported_binding(name: str, route: str, run: Run) -> Binding | None:
+    reported, problems = reported_sessions(run, strict=True)
+    if problems:
+        problem = shown(problems[0][:DIAGNOSTIC_CHARS])
+        raise ValueError(
+            f"cannot verify a session for {name!r}: incomplete session report: {problem}"
         )
-    except (OSError, ValueError) as exc:
-        print(f"slimemold attach: {exc}", file=sys.stderr)
-        return 1
+    matches = [
+        (harness, record)
+        for (harness, sid), items in reported.items()
+        if sid == route
+        for record in items
+        if record.get("running") is not False
+    ]
+    return native_binding(matches[0][0], route, matches[0][1]) if len(matches) == 1 else None
+
+
+def native_place(name: str, binding: Binding, run: Run) -> tuple[str, str] | None:
+    if binding.target is None:
+        return None
+    socket = binding.target.socket
+    listed, problem = panes_on(socket, run)
+    if problem is not None:
+        raise ValueError(
+            f"cannot verify a tmux session for {name!r}: {shown(problem[:DIAGNOSTIC_CHARS])}"
+        )
+    session, _ = tmux_session(binding, {socket: listed}, processes())
+    return (socket, session) if session is not None else None
+
+
+def unmanaged_target(name: str, env: Mapping[str, str], run: Run) -> tuple[str, str]:
+    roster = callboard_routes.snapshot(env) if valid_name(name) else None
+    if roster is None or name not in roster.routes:
+        raise ValueError(f"no session is named {name!r}")
+    route = roster.routes[name]
+    if sum(other == route for other in roster.routes.values()) != 1:
+        raise ValueError(f"{name!r} does not have a unique Callboard route")
+    binding = reported_binding(name, route, run)
+    if binding is None or (chosen := native_place(name, binding, run)) is None:
+        raise ValueError(f"cannot verify a tmux session for {name!r}")
+    if reported_binding(name, route, run) != binding:
+        raise ValueError(f"the session for {name!r} changed while checking; run it again")
+    store = binding_store(env)
+    try:
+        source, bound = binding_snapshot(store)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
+    if (
+        name in bound
+        or route in bound
+        or any(item.session_id == route or item.owner == binding.owner for item in bound.values())
+    ):
+        raise ValueError(f"{name!r} does not identify an unmanaged session")
+    if native_place(name, binding, run) != chosen:
+        raise ValueError(f"the tmux session for {name!r} changed while checking; run it again")
+    if not bindings_unchanged(store, source):
+        raise ValueError(f"Bellhop bindings changed while checking {name!r}; run it again")
+    if not roster.unchanged():
+        raise ValueError(f"Callboard handles changed while checking {name!r}; run it again")
+    return chosen
+
+
+def attachment(
+    args: argparse.Namespace, env: Mapping[str, str], run: Run
+) -> tuple[str, str] | None:
+    name: str | None = args.name
+    agents = configured_agents(args, env)
+    if name is not None and all(agent.name != name for agent in agents):
+        return unmanaged_target(name, env, run)
+    listed, seen, problems = observed(agents, env, run, states=name is None)
     chosen = choice(listed, name)
     if chosen is None:
         for problem in problems:
             print(f"problem: {shown(problem)}", file=sys.stderr)
-        return 1
-    found = place(chosen.name, seen, seen if name is not None else looked(os.environ, command)[0])
+        return None
+    found = place(chosen.name, seen, seen if name is not None else looked(env, run)[0])
     if isinstance(found, str):
         print(f"slimemold attach: {chosen.name} {found}; run it again", file=sys.stderr)
+        return None
+    return found
+
+
+def run_attach(args: argparse.Namespace) -> int:
+    try:
+        chosen = attachment(args, os.environ, command)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"slimemold attach: {exc}", file=sys.stderr)
         return 1
-    socket, session = found
+    if chosen is None:
+        return 1
+    socket, session = chosen
     try:
         os.execvp("tmux", ["tmux", "-S", socket, "attach-session", "-t", session])  # noqa: S606
     except OSError as exc:

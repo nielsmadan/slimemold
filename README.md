@@ -524,7 +524,13 @@ The other columns are how long ago that state was seen, how full the context is 
 
 The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form problems go to stderr. Bellhop's store is read from a snapshot, so listing writes nothing beside it.
 
-`attach NAME` takes an agent's exact name and replaces itself with `tmux -S <socket> attach-session -t <session ID>`, for the recorded server and the ID tmux gives the verified session. It refuses a name that is not an agent, has no tmux session, or whose tmux session could not be verified, and does not wait for hooklinesinker. Without a name it needs a terminal, lists only the sessions that can be attached to, and takes the number shown; the choice is verified again after you answer, and refused when the session changed in the meantime or could not be checked again; the message says which.
+`attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
+
+For an unmanaged session, give its exact local Callboard handle, not its tmux name. The handle must be joined to one live session reported by hooklinesinker, and the reported process and its start time must match the pane on the reported tmux socket. Attach rechecks the conversation, pane and stores and refuses changed or overlapping bindings. These checks and the attach are separate observations. The lookup does not run Bellhop or Callboard commands, start a session, or rebind one.
+
+If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
+
+Without a name it needs a terminal, lists managed sessions that can be attached to, and takes the number shown. The choice is verified again after you answer; the message says if it changed or could not be checked again.
 
 ### Before the machine goes down
 

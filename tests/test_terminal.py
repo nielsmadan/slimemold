@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import leftover_sessions, terminal
+from slimemold import callboard_routes, leftover_sessions, terminal
 from slimemold.cli import main
 from slimemold.layout import Agent
 from slimemold.self_exit import Process
@@ -470,6 +470,7 @@ def fleet(
     )
     store(tmp_path / "state/bellhop/bellhop.sqlite", *bindings)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setattr(terminal, "processes", lambda: RUNNING)
     return config
 
@@ -557,6 +558,493 @@ def test_attach_uses_the_bound_socket_when_another_server_has_the_same_name(
     monkeypatch.setattr(terminal, "command", run)
     main(["attach", "alder", "--config", str(config)])
     assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$9"]]
+
+
+Participant = tuple[str, str, str | None, str | None, str | None]
+DESK: Participant = ("desk", "agent", "s3", None, None)
+
+
+def callboard_store(root: Path, *participants: Participant) -> Path:
+    path = root / "data/callboard/callboard.sqlite"
+    path.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE participants (handle TEXT PRIMARY KEY, kind TEXT, route TEXT, "
+            "pruned_at TEXT, peer TEXT)"
+        )
+        db.executemany("INSERT INTO participants VALUES (?, ?, ?, ?, ?)", participants)
+    path.chmod(0o600)
+    return path
+
+
+def native(**fields: object) -> dict[str, object]:
+    return record(
+        "pi",
+        "s3",
+        **{
+            "running": True,
+            "remoteHost": None,
+            "process": {"pid": 200, "startedAt": STARTED},
+            "tmux": {"socket": OTHER, "pane": "%7", "sessionName": "local-project"},
+            **fields,
+        },
+    )
+
+
+def test_attach_opens_the_unmanaged_session_joined_to_the_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    store = callboard_store(tmp_path, DESK)
+    read = Answers(envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n")
+    monkeypatch.setattr(terminal, "command", read)
+    before = store.read_bytes()
+    main(["attach", "desk", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+    assert read.calls == [
+        ["hooklinesinker", "sessions", "--json"],
+        ["tmux", "-S", OTHER, "list-panes", "-a", "-F", terminal.PANE_FORMAT],
+        ["hooklinesinker", "sessions", "--json"],
+        ["tmux", "-S", OTHER, "list-panes", "-a", "-F", terminal.PANE_FORMAT],
+    ]
+    assert {item.name: item.read_bytes() for item in store.parent.iterdir()} == {store.name: before}
+
+
+def test_attach_reads_the_current_handle_from_wal_without_changing_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    path = callboard_store(tmp_path, ("desk", "agent", "old-session", None, None))
+    bellhop_size = (tmp_path / "state/bellhop/bellhop.sqlite").stat().st_size
+    monkeypatch.setattr(leftover_sessions, "STORE_LIMIT", max(bellhop_size, path.stat().st_size))
+    monkeypatch.setattr(
+        terminal, "command", Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    )
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("UPDATE participants SET route = 's3' WHERE handle = 'desk'")
+        writer.commit()
+        before = {item.name: item.read_bytes() for item in path.parent.iterdir()}
+        assert (
+            len(before[path.name]) + len(before["callboard.sqlite-wal"])
+            > leftover_sessions.STORE_LIMIT
+        )
+        main(["attach", "desk", "--config", str(config)])
+        assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+        assert {item.name: item.read_bytes() for item in path.parent.iterdir()} == before
+
+
+def test_the_quiet_callboard_roster_does_not_need_a_copy_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = callboard_store(tmp_path, DESK)
+    before = path.read_bytes()
+    smaller = len(before) - 1
+    monkeypatch.setattr(leftover_sessions, "STORE_LIMIT", smaller)
+    monkeypatch.setattr(callboard_routes, "WAL_COPY_LIMIT", smaller)
+    roster = callboard_routes.snapshot({"XDG_DATA_HOME": str(tmp_path / "data")})
+    assert roster is not None
+    assert roster.routes == {"desk": "s3"}
+    assert roster.unchanged()
+    assert {item.name: item.read_bytes() for item in path.parent.iterdir()} == {path.name: before}
+
+
+def test_attach_reports_when_the_callboard_wal_copy_would_exceed_its_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    path = callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    monkeypatch.setattr(terminal, "command", answers)
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("UPDATE participants SET route = 'new' WHERE handle = 'desk'")
+        writer.commit()
+        before = {item.name: item.read_bytes() for item in path.parent.iterdir()}
+        limit = len(before[path.name]) + len(before["callboard.sqlite-wal"]) - 1
+        monkeypatch.setattr(callboard_routes, "WAL_COPY_LIMIT", limit)
+        assert main(["attach", "desk", "--config", str(config)]) == 1
+        assert capsys.readouterr().err == (
+            f"slimemold attach: Callboard handles unavailable: database and WAL exceed {limit} bytes\n"
+        )
+        assert {item.name: item.read_bytes() for item in path.parent.iterdir()} == before
+    assert answers.calls == []
+    assert attached == []
+
+
+@pytest.mark.parametrize(
+    "participants",
+    [
+        (("desk", "agent", "s3", STARTED, None),),
+        (("desk", "human", None, None, None),),
+        (("desk", "agent", "s3", None, "elsewhere"),),
+    ],
+    ids=["pruned", "human", "federated"],
+)
+def test_attach_needs_an_active_local_agent_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    participants: tuple[Participant, ...],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, *participants)
+    report = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    monkeypatch.setattr(terminal, "command", report)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == "slimemold attach: no session is named 'desk'\n"
+    assert report.calls == []
+    assert attached == []
+
+
+def test_attach_does_not_choose_between_handles_with_the_same_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK, ("also-desk", "agent", "s3", None, None))
+    monkeypatch.setattr(
+        terminal, "command", Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    )
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert (
+        capsys.readouterr().err
+        == "slimemold attach: 'desk' does not have a unique Callboard route\n"
+    )
+    assert attached == []
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        envelope(native(remoteHost="elsewhere")),
+        envelope(native(running=False)),
+        envelope(native(tmux={"pane": "%7", "sessionName": "local-project"})),
+        envelope(native(process={"pid": 200, "startedAt": "2027-01-15T07:00:01Z"})),
+        envelope(native(), {**native(), "agent": "claude"}),
+        envelope(native(), {**native(), "protocol": 2}),
+        envelope(native(), problems=["one ledger entry was unreadable"]),
+    ],
+    ids=[
+        "remote",
+        "ended",
+        "no-socket",
+        "reused-pid",
+        "duplicate",
+        "partial-row",
+        "partial-report",
+    ],
+)
+def test_attach_refuses_unverified_native_evidence_for_a_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    report: str,
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    monkeypatch.setattr(terminal, "command", Answers(report, other="%7 190 $8 local-project\n"))
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert "cannot verify" in capsys.readouterr().err
+    assert attached == []
+
+
+def test_attach_will_not_switch_to_a_different_route_during_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    path = callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("UPDATE participants SET route = 'new-session' WHERE handle = 'desk'")
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert (
+        capsys.readouterr().err
+        == "slimemold attach: Callboard handles changed while checking 'desk'; run it again\n"
+    )
+    assert attached == []
+
+
+def test_attach_refuses_a_foreground_conversation_replaced_during_the_pane_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            answers.states = envelope(native(session={"id": "forked"}))
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the session for 'desk' changed while checking; run it again\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "panes",
+    ["%8 90 $8 local-project\n%7 190 $9 moved\n", "%7 190 $9 local-project\n"],
+    ids=["pane-moved", "session-replaced"],
+)
+def test_attach_refuses_a_tmux_target_changed_during_the_second_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    panes: str,
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "hooklinesinker" and answers.calls:
+            answers.panes[OTHER] = [panes]
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the tmux session for 'desk' changed while checking; run it again\n"
+    )
+
+
+def test_attach_refuses_a_process_generation_changed_during_the_second_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "hooklinesinker" and answers.calls:
+            replaced = {**RUNNING, 200: Process(190, BEGAN.replace(second=1), "agent")}
+            monkeypatch.setattr(terminal, "processes", lambda: replaced)
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the tmux session for 'desk' changed while checking; run it again\n"
+    )
+
+
+def test_attach_refuses_a_child_that_exits_during_the_final_pane_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        result = answers(argv)
+        if argv[0] == "tmux" and sum(call[0] == "tmux" for call in answers.calls) == 2:
+            survivors = {pid: process for pid, process in RUNNING.items() if pid != 200}
+            monkeypatch.setattr(terminal, "processes", lambda: survivors)
+        return result
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the tmux session for 'desk' changed while checking; run it again\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (1, "'desk' does not identify an unmanaged session"),
+        (2, "Bellhop bindings changed while checking 'desk'; run it again"),
+    ],
+    ids=["first-pane-probe", "final-pane-probe"],
+)
+def test_attach_refuses_a_bellhop_binding_added_during_a_pane_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    case: tuple[int, str],
+) -> None:
+    probe, reason = case
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    path = tmp_path / "state/bellhop/bellhop.sqlite"
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        result = answers(argv)
+        if argv[0] == "tmux" and sum(call[0] == "tmux" for call in answers.calls) == probe:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("new-binding", "pi", "s3", "live", None, 200, None, STARTED),
+                )
+        return result
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == f"slimemold attach: {reason}\n"
+
+
+def test_attach_explains_a_missing_session_reporter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+
+    def missing(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        assert argv[0] == "hooklinesinker"
+        raise FileNotFoundError("hooklinesinker not found")
+
+    monkeypatch.setattr(terminal, "command", missing)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: cannot verify a session for 'desk': incomplete session report: "
+        "session states unavailable: hooklinesinker not found\n"
+    )
+    assert attached == []
+
+
+def test_attach_bounds_and_sanitizes_a_reporter_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    report = envelope(native(), problems=["ledger\n\x1b" + "x" * 500, "another problem"])
+    monkeypatch.setattr(terminal, "command", Answers(report))
+    monkeypatch.setattr(terminal, "DIAGNOSTIC_CHARS", 10)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: cannot verify a session for 'desk': incomplete session report: ledger  xx\n"
+    )
+
+
+def test_attach_explains_a_failed_tmux_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()))
+    answers.failing[OTHER] = (1, "unrecognised failure")
+    monkeypatch.setattr(terminal, "command", answers)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        f"slimemold attach: cannot verify a tmux session for 'desk': tmux on {OTHER} exited 1\n"
+    )
+    assert attached == []
+
+
+def test_attach_names_a_tmux_timeout_before_the_socket_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    socket = f"/srv/tmux/{'long-' * 16}sock"
+    answers = Answers(
+        envelope(native(tmux={"socket": socket, "pane": "%7", "sessionName": "work"}))
+    )
+
+    def timed_out(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            raise subprocess.TimeoutExpired(list(argv), 10)
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", timed_out)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        f"slimemold attach: cannot verify a tmux session for 'desk': tmux probe timed out on {socket}\n"
+    )
+    assert attached == []
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        ("desk", "pi", "different", "live", None, 100, None, STARTED),
+        ("retired-agent-name", "pi", "s3", "live", None, 100, None, STARTED),
+        ("retired-agent-name", "pi", "different", "live", None, 200, None, STARTED),
+    ],
+    ids=["name", "session", "process"],
+)
+def test_attach_does_not_treat_a_bellhop_binding_as_unmanaged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    bound: Bound,
+) -> None:
+    config = fleet(tmp_path, monkeypatch, bound)
+    callboard_store(tmp_path, DESK)
+    monkeypatch.setattr(
+        terminal, "command", Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    )
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert (
+        capsys.readouterr().err
+        == "slimemold attach: 'desk' does not identify an unmanaged session\n"
+    )
+    assert attached == []
+
+
+def test_attach_does_not_fall_back_for_a_configured_agent_without_a_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    callboard_store(tmp_path, ("birch", "agent", "s3", None, None))
+    answers = Answers(
+        envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n"
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    assert main(["attach", "birch", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == "slimemold attach: birch has no tmux session\n"
+    assert answers.calls == [["tmux", "-S", MAIN, "list-panes", "-a", "-F", terminal.PANE_FORMAT]]
+    assert attached == []
 
 
 PANE_ONLY: Bound = ("alder", "claude", "s1", "live", "%1", 100, None, STARTED)

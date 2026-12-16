@@ -1,0 +1,77 @@
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+from slimemold.layout import valid_name
+from slimemold.leftover_sessions import StoreVersion, readable_store, store_files
+
+WAL_COPY_LIMIT = 256 * 1024 * 1024
+
+
+class SnapshotTooLarge(ValueError):
+    pass
+
+
+def roster_version(path: Path) -> StoreVersion:
+    source = store_files(path)
+    database, wal, _ = source
+    if wal is not None and wal.size and database.size + wal.size > WAL_COPY_LIMIT:
+        raise SnapshotTooLarge(
+            f"Callboard handles unavailable: database and WAL exceed {WAL_COPY_LIMIT} bytes"
+        )
+    return source
+
+
+@dataclass(frozen=True)
+class Roster:
+    path: Path
+    version: StoreVersion
+    routes: Mapping[str, str]
+
+    def unchanged(self) -> bool:
+        try:
+            return roster_version(self.path) == self.version
+        except (OSError, ValueError):
+            return False
+
+
+def snapshot(env: Mapping[str, str]) -> Roster | None:
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    data = Path(env.get("XDG_DATA_HOME") or home / ".local/share")
+    if not data.is_absolute():
+        raise ValueError("XDG_DATA_HOME must be absolute to read Callboard handles")
+    path = data / "callboard/callboard.sqlite"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    try:
+        with readable_store(path, probe=roster_version) as (version, readable, immutable):
+            uri = readable.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                db.execute("PRAGMA query_only = ON")
+                db.execute("PRAGMA trusted_schema = OFF")
+                found = db.execute(
+                    "SELECT handle, route FROM participants WHERE kind = 'agent' "
+                    "AND peer IS NULL AND pruned_at IS NULL AND route IS NOT NULL"
+                ).fetchall()
+        if roster_version(path) != version:
+            raise ValueError("store changed during read")
+    except SnapshotTooLarge:
+        raise
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError("Callboard handles unavailable") from exc
+    routes: dict[str, str] = {}
+    for handle, route in found:
+        if (
+            not isinstance(handle, str)
+            or not valid_name(handle)
+            or handle in routes
+            or not isinstance(route, str)
+            or not route
+        ):
+            raise ValueError("unexpected Callboard participant")
+        routes[handle] = route
+    return Roster(path, version, routes)
