@@ -36,6 +36,7 @@ class Session:
     harness: str
     session_id: str | None
     managed: bool = True
+    ended: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,7 +159,8 @@ def picture(
     document: Document = {
         "schema_version": SCHEMA,
         "paused": paused,
-        "sessions": [session_fields(item) for item in ordered if item.managed],
+        "sessions": [session_fields(i) for i in ordered if i.managed and not i.ended],
+        "ended_sessions": [session_fields(i) for i in ordered if i.ended],
         "unmanaged_sessions": [session_fields(item) for item in ordered if not item.managed],
         "leftovers": {
             "status": leftovers.get("status"),
@@ -192,6 +194,14 @@ def lines(document: Mapping[str, object]) -> list[str]:
     paused = {True: "paused", False: "not paused", None: "unknown"}[document["paused"]]  # type: ignore[index]
     unmanaged = cast(list[Mapping[str, object]], document["unmanaged_sessions"])
     running = [session_line(item) for item in sessions]
+    gone = [
+        session_line(item) for item in cast(list[Mapping[str, object]], document["ended_sessions"])
+    ]
+    leftovers = cast(Mapping[str, object], document["leftovers"])
+    codes = ", ".join(printable(code) for code in cast(list[object], leftovers["issues"] or []))
+    observation = f"Leftover observation: {printable(leftovers['status'])}" + (
+        f" ({codes})" if codes else ""
+    )
     outside = [session_line(item) for item in unmanaged]
     holding = [
         f"  {printable(item['path'])}  {shown(item['branch'] or 'detached')}  "
@@ -212,7 +222,9 @@ def lines(document: Mapping[str, object]) -> list[str]:
         f"Starts: {paused}",
         f"Sessions bound: {len(running)}",
         *running,
+        *([f"Bindings whose process has ended: {len(gone)}", *gone] if gone else []),
         *([f"Unmanaged sessions: {len(outside)}", *outside] if outside else []),
+        *([observation] if leftovers["status"] != "ok" or codes else []),
         f"Worktrees with unsaved work: {len(work)}",
         *holding,
         *verdict,
@@ -280,12 +292,25 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
 
 
+def process_ended(binding: terminal.Binding, table: terminal.Table, own: int) -> bool:
+    return (
+        own in table
+        and terminal.process_identity(binding) is not None
+        and not terminal.process_matches(binding, table)
+    )
+
+
 def observed_sessions(
-    agents: Sequence[Agent], env: Mapping[str, str]
+    agents: Sequence[Agent], env: Mapping[str, str], own: int
 ) -> tuple[list[Session], list[str]]:
     view = terminal.observed(agents, env, terminal.command, probe_panes=False)
     bound = [
-        Session(agent, item.harness, item.session_id)
+        Session(
+            agent,
+            item.harness,
+            item.session_id,
+            ended=process_ended(item, view.seen.table, own),
+        )
         for agent, item in (view.seen.bound or {}).items()
     ]
     outside = [
@@ -318,7 +343,7 @@ def run_status(args: argparse.Namespace) -> int:
         settings.default_cwd,
         *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd),
     ]
-    listed, problems = observed_sessions(agents, os.environ)
+    listed, problems = observed_sessions(agents, os.environ, os.getpid())
     decision = service_policy.installed_start_decision().decision
     paused = {"paused": True, "allowed": False}.get(decision)
     found: list[Tree] = []
