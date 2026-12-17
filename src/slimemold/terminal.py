@@ -523,7 +523,7 @@ DispatchLabel = tuple[Generation, str]
 DispatchLabels = Mapping[tuple[str, str], DispatchLabel]
 
 
-def dispatch_labels(snapshot: Snapshot) -> DispatchLabels:
+def dispatch_labels(snapshot: Snapshot, table: Table) -> DispatchLabels:
     claims: Counter[tuple[str, str]] = Counter()
     found: dict[tuple[str, str], DispatchLabel] = {}
     for raw in snapshot["attempts"]:
@@ -542,7 +542,7 @@ def dispatch_labels(snapshot: Snapshot) -> DispatchLabels:
         role = Kind.CODEX_SERVER if harness == "codex" else Kind(harness)
         member = attempt.members[role]
         pin = member.owner if role == Kind.PI else member.child
-        if pin is not None:
+        if pin is not None and pin.live(table):
             found[key] = (pin, task)
     return {key: label for key, label in found.items() if claims[key] == 1}
 
@@ -576,7 +576,7 @@ def session_listing(
     unavailable = [*view.problems, "dispatch session identities unavailable"]
     if clock is None or snapshot is None or snapshot["version"] != version:
         return view.rows(), unavailable
-    labels = dispatch_labels(snapshot)
+    labels = dispatch_labels(snapshot, view.seen.table)
     candidates = [(item, spore_label(item, labels)) for item in view.unmanaged]
     if not any(label is not None for _, label in candidates):
         return view.rows(), view.problems

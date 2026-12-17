@@ -10,6 +10,7 @@ import pytest
 from dispatch_fixture import Worker, finish_worker
 from slimemold import cycle, terminal
 from slimemold.attempt_exit import verify_exit
+from slimemold.attempt_snapshot import Snapshot, read_snapshot
 from slimemold.cli import main
 from slimemold.dispatch import NAME, Request, record_request
 from slimemold.self_exit import Process
@@ -118,11 +119,19 @@ def test_a_native_report_stays_separate_without_a_unique_exact_pin(
         reported.append(report | {"process": {"pid": 200, "startedAt": BEGAN.isoformat()}})
         seen_ids.append(worker.sid)
     run.states = envelope(*reported)
+    samples = 0
 
+    def sample() -> dict[int, Process]:
+        nonlocal samples
+        samples += 1
+        return RUNNING | worker.table
+
+    monkeypatch.setattr(terminal, "processes", sample)
     (rows, []) = listing(config, capsys)
     assert [(row["name"], row["session_id"], row.get("task")) for row in rows] == [
         (sid, sid, None) for sid in sorted(seen_ids)
     ]
+    assert samples == 1
 
 
 def test_two_attempts_claiming_the_same_native_session_do_not_relabel_it(
@@ -172,6 +181,22 @@ def test_a_spore_pin_is_rechecked_after_discovery(
         assert problems == ["dispatch process verification unavailable: process table unavailable"]
     else:
         assert problems == []
+
+
+def test_a_spore_that_exits_during_snapshot_copy_keeps_its_native_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, worker, _ = setup(tmp_path, monkeypatch)
+    ready(worker)
+
+    def read_then_exit(directory: Path) -> Snapshot | None:
+        snapshot = read_snapshot(directory)
+        del worker.table[worker.native]
+        return snapshot
+
+    monkeypatch.setattr(terminal, "read_snapshot", read_then_exit)
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown["session_id"], shown.get("task")) == (worker.sid, worker.sid, None)
 
 
 def test_a_managed_only_listing_does_not_copy_the_dispatch_store(
