@@ -138,25 +138,86 @@ def test_two_attempts_claiming_the_same_native_session_do_not_relabel_it(
     assert (shown["name"], shown.get("task")) == (worker.sid, None)
 
 
-def test_a_snapshot_change_withholds_names_only_until_the_next_read(
+@pytest.mark.parametrize("event", ["exit", "reuse", "unreadable"])
+def test_a_spore_pin_is_rechecked_after_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], event: str
+) -> None:
+    config, worker, run = setup(tmp_path, monkeypatch)
+    ready(worker)
+    seen_report = False
+
+    def report_then_change(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal seen_report
+        result = run(argv)
+        if argv[0] == "hooklinesinker":
+            seen_report = True
+            if event == "exit":
+                del worker.table[worker.native]
+            elif event == "reuse":
+                worker.table[worker.native] = Process(
+                    1, BEGAN + timedelta(seconds=1), "new process"
+                )
+        return result
+
+    def sample() -> dict[int, Process]:
+        if seen_report and event == "unreadable":
+            raise OSError("process table unavailable")
+        return RUNNING | worker.table
+
+    monkeypatch.setattr(terminal, "command", report_then_change)
+    monkeypatch.setattr(terminal, "processes", sample)
+    ([shown], problems) = listing(config, capsys)
+    assert (shown["name"], shown["session_id"], shown.get("task")) == (worker.sid, worker.sid, None)
+    if event == "unreadable":
+        assert problems == ["dispatch process verification unavailable: process table unavailable"]
+    else:
+        assert problems == []
+
+
+def test_a_managed_only_listing_does_not_copy_the_dispatch_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config, worker, run = setup(tmp_path, monkeypatch)
     ready(worker)
+    run.states = envelope()
+
+    def unexpected(_: Path) -> None:
+        pytest.fail("a dispatch snapshot cannot identify any row in a managed-only listing")
+
+    monkeypatch.setattr(terminal, "read_snapshot", unexpected)
+    assert listing(config, capsys) == ([], [])
+
+
+@pytest.mark.parametrize("phase", ["report", "recheck"])
+def test_a_snapshot_change_withholds_names_only_until_the_next_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], phase: str
+) -> None:
+    config, worker, run = setup(tmp_path, monkeypatch)
+    ready(worker)
+    seen_report = False
+
+    def write_request() -> None:
+        record_request(worker.directory, Request("project", "next", "lead", "profile", "Brief"))
 
     def changed(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal seen_report
         if argv[0] == "hooklinesinker":
-            record_request(worker.directory, Request("project", "next", "lead", "profile", "Brief"))
+            seen_report = True
+            if phase == "report":
+                write_request()
         return run(argv)
 
-    monkeypatch.setattr(terminal, "command", changed)
-    ([shown], [problem]) = listing(config, capsys)
-    assert (shown["name"], shown.get("task"), problem) == (
-        worker.sid,
-        None,
-        "dispatch session identities unavailable",
-    )
-    monkeypatch.setattr(terminal, "command", run)
+    def changed_sample() -> dict[int, Process]:
+        if seen_report and phase == "recheck":
+            write_request()
+        return RUNNING | worker.table
+
+    with monkeypatch.context() as during:
+        during.setattr(terminal, "command", changed)
+        during.setattr(terminal, "processes", changed_sample)
+        ([shown], problems) = listing(config, capsys)
+    assert (shown["name"], shown.get("task")) == (worker.sid, None)
+    assert problems == ["dispatch session identities unavailable"]
     ([shown], []) = listing(config, capsys)
     assert (shown["name"], shown.get("task")) == ("project/work", "project/work")
 
