@@ -579,15 +579,17 @@ After collecting health evidence, compare `read_version(clock_dir)` with the ori
 Commands for the person looking after the fleet.
 
 ```sh
-slimemold sessions          # managed and unmanaged sessions and what each is doing
+slimemold sessions          # configured agents, dispatched spores, and other local sessions
 slimemold sessions --json   # the same as one JSON document
 slimemold attach lead-a     # attach to that session's tmux session
 slimemold attach            # pick one from a numbered menu
 ```
 
-`sessions` lists every configured agent in name order, then the live unmanaged sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
+`sessions` lists every configured agent in name order, then the other live sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
 
 An unmanaged row requires a running local report and a matching process ID and start time, with no overlapping live Bellhop conversation, process or pane. It uses the unique local Callboard handle if available, otherwise the reported tmux session name or conversation ID. A session can be listed without being attachable, including one running outside tmux. Local sessions opened over SSH count; remote machines, stale process reports and sessions the reporter does not know about are not included.
+
+A dispatched worker appears as `spore` under its `project/task` when one verified dispatch matches the reported harness, native session ID, and live pinned harness process. Without a unique match, the row keeps its unmanaged name and kind. The task label is for `sessions` and does not change attach names or which agents the cycle can stop or start.
 
 | `state` | Meaning |
 |---|---|
@@ -597,7 +599,7 @@ An unmanaged row requires a running local report and a matching process ID and s
 
 The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded, and the process Bellhop bound is still running inside that pane with the start time it recorded. A tmux session that merely has the agent's name does not count, and neither does one recreated under the same name or on a restarted server. A window linked into a second tmux session is still found under the session Bellhop recorded. When any of this cannot be checked (tmux did not answer, the binding names no full route, the bound process is not found), the column shows `?`.
 
-The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`managed` is true or false; `attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form the `KIND` column marks managed and unmanaged sessions, and problems go to stderr. The Bellhop and Callboard store reads do not write beside the databases.
+The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted, and `problems`: whatever kept part of the picture from being read. `managed` is true only for configured agent rows, `task` is the verified `project/task` for a spore or null, `attachable` is true, false or null, and `tmux` holds the recorded socket, session and pane. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. Problems go to stderr in the plain form. The Bellhop, Callboard, and dispatch stores are read without changing their databases or sidecars.
 
 `attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
 
@@ -605,7 +607,7 @@ For an unmanaged session, give its exact local Callboard handle, not its tmux na
 
 If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
 
-Without a name it needs a terminal, lists verified attachable sessions of either kind, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
+Without a name it needs a terminal, lists verified attachable sessions under their existing local or agent names, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
 
 ### Before the machine goes down
 
