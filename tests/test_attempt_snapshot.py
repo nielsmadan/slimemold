@@ -11,6 +11,7 @@ from dispatch_fixture import Worker, finish_worker
 from slimemold import attempt_exit, attempt_finish, attempt_snapshot
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
+from slimemold.attempt_pulls import SCHEMA as PULLS
 from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
 from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.dispatch import NAME, Request, begin_attempt, record_request, transaction
@@ -58,7 +59,9 @@ def test_requests_are_not_attempts_and_a_start_intent_survives_without_pins(tmp_
     [row] = plain["attempts"]
     assert row == {
         "task": "project/work",
+        "lead": "lead",
         "attempt": attempt,
+        "pulls": [],
         "state": "unknown",
         "state_at": None,
         "launch_key": None,
@@ -418,3 +421,59 @@ def test_invalid_readiness_deadline_makes_evidence_unavailable(worker: Worker) -
     with transaction(worker.directory, initialize=False) as db:
         db.execute("UPDATE attempt_readiness SET deadline=0")
     assert read_snapshot(worker.directory) is None
+
+
+def test_each_attempt_carries_its_lead_and_the_pull_requests_it_claimed(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = worker.directory
+    other_receipt = record_request(directory, Request("second", "work", "boss", "profile", "Brief"))
+    other = begin_attempt(directory, other_receipt).id
+    before = snapshot(directory)
+    with transaction(directory, initialize=False) as db:
+        db.execute(PULLS)
+    assert snapshot(directory)["attempts"] == before["attempts"]
+    with transaction(directory, initialize=False) as db:
+        db.executemany(
+            "INSERT INTO attempt_pulls(repo, number, attempt_id) VALUES(?,?,?)",
+            [
+                ("example/project", 13, worker.attempt),
+                ("example/second", 7, other),
+                ("example/project", 12, worker.attempt),
+            ],
+        )
+    claimed = snapshot(directory)
+    assert claimed["version"] != before["version"]
+    held = [
+        {"repo": "example/project", "number": 12},
+        {"repo": "example/project", "number": 13},
+    ]
+    assert {row["attempt"]: (row["lead"], row["pulls"]) for row in claimed["attempts"]} == {
+        worker.attempt: ("lead", held),
+        other: ("boss", [{"repo": "example/second", "number": 7}]),
+    }
+    finish_worker(worker, monkeypatch)
+    [finished] = [r for r in snapshot(directory)["attempts"] if r["attempt"] == worker.attempt]
+    assert (finished["state"], finished["pulls"]) == ("finish_requested", held)
+
+
+@pytest.mark.parametrize("problem", ["repo", "number", "attempt", "lead"])
+def test_an_invalid_claim_or_lead_makes_the_snapshot_unavailable(
+    tmp_path: Path, problem: str
+) -> None:
+    attempt = begin_attempt(tmp_path, record_request(tmp_path, REQ)).id
+    row = {
+        "repo": ("Example/Project", 12, attempt),
+        "number": ("example/project", 0, attempt),
+        "attempt": ("example/project", 12, uuid4().hex),
+        "lead": ("example/project", 12, attempt),
+    }[problem]
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("CREATE TABLE attempt_pulls (repo TEXT, number INTEGER, attempt_id TEXT) STRICT")
+        db.execute("INSERT INTO attempt_pulls VALUES(?,?,?)", ("example/project", 12, attempt))
+    assert snapshot(tmp_path)["attempts"][0]["pulls"] == [{"repo": "example/project", "number": 12}]
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("UPDATE attempt_pulls SET repo=?, number=?, attempt_id=?", row)
+        if problem == "lead":
+            db.execute("UPDATE requests SET lead='Not A Name'")
+    assert read_snapshot(tmp_path) is None
