@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -21,6 +22,8 @@ from slimemold.leftover_sessions import (
     positive_int,
     store_version,
 )
+
+CLAIMED_REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
 
 
 class Version(TypedDict):
@@ -110,6 +113,18 @@ def readiness_evidence(db: sqlite3.Connection) -> dict[str, tuple[str, str | Non
     return evidence
 
 
+def pull_claims(db: sqlite3.Connection) -> dict[str, list[JSON]]:
+    held: dict[str, list[JSON]] = {}
+    for attempt, repo, number, known in db.execute(
+        "SELECT p.attempt_id,p.repo,p.number,a.attempt_id IS NOT NULL FROM attempt_pulls p "
+        "LEFT JOIN attempts a ON a.attempt_id=p.attempt_id ORDER BY p.repo,p.number"
+    ):
+        if not known or CLAIMED_REPO.fullmatch(repo) is None:
+            raise ValueError("invalid dispatch pull claim")
+        held.setdefault(attempt, []).append({"repo": repo, "number": positive_int(number)})
+    return held
+
+
 def inventory(db: sqlite3.Connection) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
@@ -145,13 +160,14 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_exits" in tables
         else set()
     )
+    pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     result: list[JSON] = []
-    for attempt, project, task in db.execute(
-        "SELECT a.attempt_id,r.project,r.task FROM attempts a "
+    for attempt, project, task, lead in db.execute(
+        "SELECT a.attempt_id,r.project,r.task,r.lead FROM attempts a "
         "JOIN requests r USING(receipt) ORDER BY a.attempt_id"
     ):
         checked_id(attempt, "attempt ID")
-        if not valid_name(project) or not valid_name(task):
+        if not valid_name(project) or not valid_name(task) or not valid_name(lead):
             raise ValueError("invalid dispatch task identity")
         launch = stored(db, attempt) if ownership else None
         start = start_evidence(db, attempt, starts.get(attempt), launch)
@@ -172,6 +188,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         result.append(
             {
                 "task": f"{project}/{task}",
+                "lead": lead,
                 "attempt": attempt,
                 "state": state,
                 "state_at": None,
@@ -182,6 +199,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
                 "launch_key": list(launch.key) if launch else None,
                 "native_session_id": sid,
                 "members": members(launch) if launch else {},
+                "pulls": pulls.get(attempt, []),
             }
         )
     return result
