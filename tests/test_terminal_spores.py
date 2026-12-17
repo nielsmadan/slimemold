@@ -1,0 +1,191 @@
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from dispatch_fixture import Worker, finish_worker
+from slimemold import cycle, terminal
+from slimemold.attempt_exit import verify_exit
+from slimemold.cli import main
+from slimemold.dispatch import NAME, Request, record_request
+from slimemold.self_exit import Process
+from test_terminal import ALDER, ALDER_LIVE, BEGAN, RUNNING, Answers, envelope, fleet
+
+
+def setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str = "codex"
+) -> tuple[Path, Worker, Answers]:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    worker = Worker(
+        tmp_path / "state/slimemold/clock", harness, monkeypatch, first_process=(500, BEGAN)
+    )
+    run = Answers(envelope(worker.report), main="%1 90 $4 alder\n")
+    monkeypatch.setattr(terminal, "command", run)
+    monkeypatch.setattr(terminal, "processes", lambda: RUNNING | worker.table)
+    return config, worker, run
+
+
+def ready(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+
+
+def listing(
+    config: Path, capsys: pytest.CaptureFixture[str]
+) -> tuple[list[dict[str, object]], list[str]]:
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    printed = capsys.readouterr()
+    document = json.loads(printed.out)
+    assert printed.err == "" and document["schema_version"] == 1
+    rows: list[dict[str, object]] = document["sessions"]
+    problems: list[str] = document["problems"]
+    assert (rows[0]["name"], rows[0]["managed"]) == ("alder", True)
+    return rows[1:], problems
+
+
+@pytest.mark.parametrize("harness", ["codex", "pi", "claude"])
+def test_only_a_verified_spore_is_listed_by_task_in_json_and_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    harness: str,
+) -> None:
+    config, worker, _ = setup(tmp_path, monkeypatch, harness)
+    assert worker.check().state == "waiting"
+    ([pending], []) = listing(config, capsys)
+    assert (pending["name"], pending.get("task")) == (worker.sid, None)
+    assert worker.answer().state == "ready"
+    before = {p.name: p.read_bytes() for p in worker.directory.iterdir() if p.is_file()}
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task"), shown["session_id"], shown["managed"]) == (
+        "project/work",
+        "project/work",
+        worker.sid,
+        False,
+    )
+    assert main(["sessions", "--config", str(config)]) == 0
+    printed = capsys.readouterr()
+    assert printed.out.splitlines()[-1].split() == ["project/work", harness, "unknown", "spore"]
+    assert printed.err == ""
+    assert {p.name: p.read_bytes() for p in worker.directory.iterdir() if p.is_file()} == before
+
+
+def test_a_finished_spore_keeps_its_label_while_its_reported_process_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, worker, _ = setup(tmp_path, monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    del worker.table[worker.native + 10]
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown["session_id"]) == ("project/work", worker.sid)
+
+    worker.table = {pid: worker.table[pid] for pid in (1, os.getpid())}
+    assert verify_exit(worker.directory, receipt).exited
+    assert listing(config, capsys) == ([], [])
+
+
+@pytest.mark.parametrize("case", ["reuse", "sid", "harness", "terminal", "two-ids", "two-owners"])
+def test_a_native_report_stays_separate_without_a_unique_exact_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    config, worker, run = setup(tmp_path, monkeypatch)
+    ready(worker)
+    report = worker.report
+    reported = [report]
+    seen_ids = [worker.sid]
+    if case == "reuse":
+        start = BEGAN + timedelta(seconds=1)
+        worker.table[worker.native] = Process(worker.native - 1, start, "replacement")
+        reported = [report | {"process": {"pid": worker.native, "startedAt": start.isoformat()}}]
+    elif case == "sid":
+        reported = [report | {"session": {"id": "another-session"}}]
+        seen_ids = ["another-session"]
+    elif case == "harness":
+        reported = [report | {"agent": "pi"}]
+    elif case == "terminal":
+        reported = [
+            report | {"process": {"pid": worker.native + 10, "startedAt": BEGAN.isoformat()}}
+        ]
+    elif case == "two-ids":
+        reported.append(report | {"session": {"id": "another-session"}})
+        seen_ids.append("another-session")
+    else:
+        reported.append(report | {"process": {"pid": 200, "startedAt": BEGAN.isoformat()}})
+        seen_ids.append(worker.sid)
+    run.states = envelope(*reported)
+
+    (rows, []) = listing(config, capsys)
+    assert [(row["name"], row["session_id"], row.get("task")) for row in rows] == [
+        (sid, sid, None) for sid in sorted(seen_ids)
+    ]
+
+
+def test_two_attempts_claiming_the_same_native_session_do_not_relabel_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, worker, _ = setup(tmp_path, monkeypatch)
+    ready(worker)
+    other = Worker(worker.directory, "codex", monkeypatch, task="other", first_process=(600, BEGAN))
+    other.move_handle_to(worker.sid)
+    ready(other)
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task")) == (worker.sid, None)
+
+
+def test_a_snapshot_change_withholds_names_only_until_the_next_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, worker, run = setup(tmp_path, monkeypatch)
+    ready(worker)
+
+    def changed(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "hooklinesinker":
+            record_request(worker.directory, Request("project", "next", "lead", "profile", "Brief"))
+        return run(argv)
+
+    monkeypatch.setattr(terminal, "command", changed)
+    ([shown], [problem]) = listing(config, capsys)
+    assert (shown["name"], shown.get("task"), problem) == (
+        worker.sid,
+        None,
+        "dispatch session identities unavailable",
+    )
+    monkeypatch.setattr(terminal, "command", run)
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task")) == ("project/work", "project/work")
+
+
+def test_corrupt_dispatch_store_does_not_hide_the_native_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, worker, _ = setup(tmp_path, monkeypatch)
+    (worker.directory / NAME).write_bytes(b"not a database")
+
+    ([shown], [problem]) = listing(config, capsys)
+    assert (shown["name"], shown.get("task"), problem) == (
+        worker.sid,
+        None,
+        "dispatch session identities unavailable",
+    )
+
+
+def test_cycle_observation_does_not_turn_a_spore_into_a_bound_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, worker, _ = setup(tmp_path, monkeypatch)
+    ready(worker)
+
+    sessions, problems = cycle.observed_sessions([ALDER], os.environ, worker.native)
+    assert (sessions, problems) == (
+        [
+            cycle.Session("alder", "claude", "s1"),
+            cycle.Session(worker.sid, "codex", worker.sid, managed=False),
+        ],
+        [],
+    )
