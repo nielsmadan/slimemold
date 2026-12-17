@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from cycle_wire import CLOCK, ID, Wire
+from dispatch_fixture import Worker
 from slimemold import cli, clock_install, cycle_shutdown, service_policy
 from slimemold.alerts import lock
 from slimemold.cli import main
@@ -83,9 +84,15 @@ def installed(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch)
     return found
 
 
-def test_the_command_asks_the_fleet_as_the_clock_from_the_service_environment(
-    installed: Installed, capsys: pytest.CaptureFixture[str]
+def test_the_command_asks_only_bound_recipients_as_the_clock_from_the_service_environment(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    spore = Worker(installed.state, "codex", monkeypatch, first_process=(500, BEGAN))
+    assert spore.check().state == "waiting"
+    assert spore.answer().state == "ready"
+    pinned = {pid: process for pid, process in spore.table.items() if pid not in (1, os.getpid())}
+    installed.table.update(pinned)
+
     assert main(["cycle", "shutdown", "--wait", "0"]) == 0
     printed = capsys.readouterr()
     assert printed.err == ""
@@ -113,6 +120,7 @@ def test_the_command_asks_the_fleet_as_the_clock_from_the_service_environment(
     }
     record = load(installed.state / NAME)
     assert record is not None and [s.pid for s in record.sessions] == [100, 200]
+    assert {pid: installed.table[pid] for pid in pinned} == pinned
     assert len(record.id) == 32
 
 

@@ -11,14 +11,22 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 from slimemold import callboard_routes
+from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
 from slimemold.bindings import binding_store
+from slimemold.launch_records import Kind, clock_directory, state_home
 from slimemold.layout import Agent, load_agents, valid_name
-from slimemold.leftover_sessions import StoreVersion, readable_store, store_version
+from slimemold.leftover_sessions import (
+    Generation,
+    StoreVersion,
+    dispatch_attempt,
+    readable_store,
+    store_version,
+)
 from slimemold.self_exit import Process, ancestors, processes
 from slimemold.sync import load_settings
 
@@ -84,6 +92,13 @@ class Row:
     problem: str | None = None
     context_percent: int | None = None
     managed: bool = True
+    task: str | None = None
+
+    @property
+    def kind(self) -> str:
+        if self.task is not None:
+            return "spore"
+        return "managed" if self.managed else "unmanaged"
 
 
 @dataclass(frozen=True)
@@ -92,6 +107,7 @@ class Unmanaged:
     binding: Binding
     tmux_id: str | None
     handle: str | None
+    unique: bool
 
 
 @dataclass(frozen=True)
@@ -408,7 +424,7 @@ def table(listed: Sequence[Row], now: float, *, show_ids: bool = False) -> list[
                 age(item.observed_at, now),
                 "" if item.context_percent is None else f"{item.context_percent}%",
                 reach[item.attachable],
-                "managed" if item.managed else "unmanaged",
+                item.kind,
                 *((item.session_id or "",) if show_ids else ()),
                 item.title or "",
             )
@@ -494,11 +510,84 @@ def observed(
     return Inventory(
         seen,
         rows(agents, seen, reported),
-        sorted(
-            outside, key=lambda item: (item.row.name, item.row.harness, item.row.session_id or "")
-        ),
+        sorted(outside, key=lambda item: row_order(item.row)),
         problems,
     )
+
+
+def row_order(item: Row) -> tuple[str, str, str]:
+    return item.name, item.harness, item.session_id or ""
+
+
+DispatchLabel = tuple[Generation, str]
+DispatchLabels = Mapping[tuple[str, str], DispatchLabel]
+
+
+def dispatch_labels(snapshot: Snapshot, table: Table) -> DispatchLabels:
+    claims: Counter[tuple[str, str]] = Counter()
+    found: dict[tuple[str, str], DispatchLabel] = {}
+    for raw in snapshot["attempts"]:
+        attempt = dispatch_attempt(raw)
+        task = text(raw, "task")
+        if (
+            attempt.state not in ("live", "finish_requested")
+            or attempt.key is None
+            or attempt.session is None
+            or task is None
+        ):
+            continue
+        harness = attempt.key[1]
+        key = (harness, attempt.session)
+        claims[key] += 1
+        role = Kind.CODEX_SERVER if harness == "codex" else Kind(harness)
+        member = attempt.members[role]
+        pin = member.owner if role == Kind.PI else member.child
+        if pin is not None and pin.live(table):
+            found[key] = (pin, task)
+    return {key: label for key, label in found.items() if claims[key] == 1}
+
+
+def spore_label(item: Unmanaged, labels: DispatchLabels) -> DispatchLabel | None:
+    binding = item.binding
+    if not item.unique or binding.session_id is None:
+        return None
+    label = labels.get((binding.harness, binding.session_id))
+    return label if label is not None and binding.owner == label[0].pid else None
+
+
+def spore_row(item: Unmanaged, label: DispatchLabel | None, table: Table) -> Row:
+    if label is not None:
+        pin, task = label
+        if pin.live(table) and process_matches(item.binding, table):
+            return replace(item.row, name=task, task=task)
+    return item.row
+
+
+def session_listing(
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run
+) -> tuple[list[Row], list[str]]:
+    root = state_home(env)
+    clock = clock_directory(root) if root is not None else None
+    version = read_version(clock) if clock is not None else None
+    view = observed(agents, env, run)
+    if not any(item.unique for item in view.unmanaged):
+        return view.rows(), view.problems
+    snapshot = read_snapshot(clock) if clock is not None and version is not None else None
+    unavailable = [*view.problems, "dispatch session identities unavailable"]
+    if clock is None or snapshot is None or snapshot["version"] != version:
+        return view.rows(), unavailable
+    labels = dispatch_labels(snapshot, view.seen.table)
+    candidates = [(item, spore_label(item, labels)) for item in view.unmanaged]
+    if not any(label is not None for _, label in candidates):
+        return view.rows(), view.problems
+    try:
+        current = processes()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return view.rows(), [*view.problems, f"dispatch process verification unavailable: {exc}"]
+    if read_version(clock) != version:
+        return view.rows(), unavailable
+    outside = sorted((spore_row(item, label, current) for item, label in candidates), key=row_order)
+    return [*view.managed, *outside], view.problems
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -524,20 +613,20 @@ def configured_agents(args: argparse.Namespace, env: Mapping[str, str]) -> list[
 
 def run_sessions(args: argparse.Namespace) -> int:
     try:
-        view = observed(configured_agents(args, os.environ), os.environ, command)
+        listed, problems = session_listing(configured_agents(args, os.environ), os.environ, command)
     except (OSError, ValueError) as exc:
         print(f"slimemold sessions: {exc}", file=sys.stderr)
         return 1
     if args.json:
         document = {
             "schema_version": 1,
-            "sessions": [asdict(item) for item in view.rows()],
-            "problems": view.problems,
+            "sessions": [asdict(item) for item in listed],
+            "problems": problems,
         }
         print(json.dumps(document))
         return 0
-    print("\n".join(table(view.rows(), time.time())))
-    print_problems(view.problems)
+    print("\n".join(table(listed, time.time())))
+    print_problems(problems)
     return 0
 
 
@@ -704,7 +793,7 @@ def unmanaged_row(
     if binding.target is None and record.get("tmux") is None:
         reach = False
     row = reported_row(name, binding, record, reach if unique else None, managed=False)
-    return Unmanaged(row, binding, session, handle)
+    return Unmanaged(row, binding, session, handle, unique)
 
 
 def reported_binding(name: str, route: str, run: Run) -> Binding | None:

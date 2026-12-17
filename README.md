@@ -377,7 +377,7 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 A spore is a coding agent session that works on one task using the model profile its requester chose, then exits when the task is done.
 
-From a bound fleet session, record the brief and requested model profile for one project task.
+From a bound fleet session, record the brief and model profile for one project task. Substitute a profile from the fleet’s `spores/profiles.toml` for `routine` in this example.
 
 ```sh
 slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
@@ -385,7 +385,15 @@ slimemold dispatch --project widgets --task fix-title --profile routine --brief 
 
 The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
-The dispatch command records intent and returns the receipt.
+The dispatching lead can start a Codex request and advance its startup check from the same bound agent, including after a session restart.
+
+```sh
+slimemold spore start RECEIPT
+```
+
+Run it again with the same receipt while the JSON `state` is `waiting`. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
+
+For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and Codex home. The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. On a first launch, Slime Mold creates Bellhop’s private runtime directory if it is missing. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
 
 A controller advances one receipt with `slimemold.attempt_start.advance_startup(directory, receipt, launcher, call, deadline=...)`. On success the call returns the attempt ID and its current status. If a service command raises an error, retry with the same receipt. A hold on a new start returns a `StartDecision` with the reason. A previously admitted attempt continues its handshake during a hold. Its `Readiness` state is `waiting`, `ready` or `failed`. Retry a waiting receipt to reconcile the original launch and confirm its startup challenge. A ready result records the completed handshake. Supply the process spawner and service command runner for the same environment as the dispatch store. The runner for the installed services is `slimemold.attempt_readiness.session_command`.
 
@@ -397,7 +405,7 @@ A fixture controller starts a waiting receipt with `slimemold.attempt_start.star
 
 Before marking a new start, the controller checks the installed start policy. A paused or unavailable policy returns the decision and reason in `result.held`. Retry the receipt after the hold clears. A fresh request can take a new deadline. An attempt with a saved readiness exchange keeps its original deadline and outcome. Recovery of a marked start continues during a hold. Each fleet launcher checks the policy again before executing the harness. A launcher refusal after the start marker commits leaves the attempt pending for reconciliation.
 
-The controller commits the initial readiness exchange and the start marker together before invoking the launcher. If the write fails, the caller can retry the same receipt. A retry recovers the original deadline and process pins, including after the controller exits immediately after pinning. The controller checks the saved deadline again after commit. If the deadline has passed by then, the marker stays committed, the launcher receives zero calls, and a retry recovers the same attempt. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. For Claude, set the launcher's `claude_mcp_config` to the absolute path of Bellhop’s installed or exported `bellhop-mcp.json`. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process, Claude host and child, or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries. The dispatch CLI continues to record requests only.
+The controller commits the initial readiness exchange and the start marker together before invoking the launcher. If the write fails, the caller can retry the same receipt. A retry recovers the original deadline and process pins, including after the controller exits immediately after pinning. The controller checks the saved deadline again after commit. If the deadline has passed by then, the marker stays committed, the launcher receives zero calls, and a retry recovers the same attempt. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. For Claude, set the launcher's `claude_mcp_config` to the absolute path of Bellhop’s installed or exported `bellhop-mcp.json`. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process, Claude host and child, or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries.
 
 For Codex, pass `slimemold.codex_spawn.CodexSpawner(directory, cwd, env)` as the `spawn` callable, using the same `directory` as `advance_startup`. Supply `fleet-codex` and tmux 3.2 or newer on `PATH`, the configured `CODEX_HOME`, and `BELLHOP_RUNTIME_DIR` matching the launch plan's runtime directory if the launcher uses it. Use a private runtime directory whose path and contents cannot be replaced by untrusted users, including through filesystem ACLs. The app-server starts separately; the terminal runs on its own foreground tmux server, which is the terminal's recorded launcher root. This keeps ancestry verifiable after the controller returns. Its `.tmux` socket sits beside the Codex endpoint, is never reused, and is removed when the terminal ends normally if the socket still belongs to that launch. The terminal reads its arguments from a private file it removes before executing the launcher. If terminal setup fails after the app-server has started, the controller retains the observed server root, propagates the error, and does not start a second pair for the same receipt.
 
@@ -433,7 +441,7 @@ Like `spore answer`, `drop` uses the clock store under `XDG_STATE_HOME` (default
 (`slimemold/clock/dispatch.sqlite3`) and the Bellhop binding store (`bellhop/bellhop.sqlite`)
 under the disposable `XDG_STATE_HOME`.
 
-This records evidence for finish; it does not finish or stop the worker. The finish observer
+A drop recorded before admission prevents a later start. After admission, the decision supplies evidence for the worker’s finish report. The finish observer
 `slimemold.attempt_drop.observe_drop(directory, task)` matches the attempt, project, task and lead.
 The worker's `dropped` finish report references the ID under `decision`.
 
@@ -447,6 +455,43 @@ Include the harness, provider and model you used in the summary. The command ide
 attempt from the calling session and checks the decision against the dispatching lead’s record.
 It prints the finish receipt as JSON. If the reply is lost, repeat the same command to recover
 the receipt. Keep the session available for the controller to close.
+
+For a coding task, the dispatching lead checks the result against the brief and supplies the full set of accepted PRs on the ready attempt. Repeat `--merged` for each PR.
+
+```sh
+slimemold spore accept ATTEMPT --merged https://github.com/example/widgets/pull/12
+```
+
+The command matches the set to the worker’s PR claims and reads each merge commit from GitHub using the lead’s `gh` login. It records acceptance after confirming the bound lead, task and claims again. An open PR, changed claims, a poll configuration edit during observation or an unavailable observation leaves the task unaccepted. Repeating an accepted set returns its original timestamp even when GitHub is unavailable.
+
+For a diagnosis task, the dispatching lead checks every finding required by the brief against an independently inspected source. From its bound session, it records the complete set on the ready attempt. Each `--diagnosed` takes a finding ID, the checked result and a source reference. The lead determines which findings the brief requires. Together the finding fields can contain up to 16,384 UTF-8 bytes.
+
+```sh
+slimemold spore accept ATTEMPT --diagnosed cause 'Timer expired' 'trace.log:4' \
+  --diagnosed effect 'Job skipped' 'jobs.log:3'
+```
+
+The ready worker reports the same finding IDs and results from its joined session. The source references stay with the lead’s acceptance.
+
+```sh
+slimemold spore finish --diagnosed cause 'Timer expired' --diagnosed effect 'Job skipped' \
+  --summary 'Verified the timeout and skipped job. Ran on Codex, example-provider, example-model.'
+```
+
+The lead can replay identical acceptance to recover its original time. The recorded set is final. A task with a claimed PR requires a coding outcome or a drop. Acceptance closes further PR claims. A later lead drop takes precedence while the task is unfinished. On a matching report, the worker gets the ordinary finish receipt for `spore close`.
+
+For a coding task, once the dispatching lead has recorded the complete PR acceptance, the
+ready worker reports each accepted pull request and its full merge commit, not the PR's head:
+
+```sh
+slimemold spore finish --merged https://github.com/owner/widgets/pull/12 0123456789abcdef0123456789abcdef01234567 \
+  --merged https://github.com/owner/widgets/pull/13 89abcdef0123456789abcdef0123456789abcdef \
+  --summary 'Merged both changes. Ran on Codex, example-provider, example-model.'
+```
+
+The command canonicalizes the URLs and requires the complete accepted map to match both the report
+and the worker's current claimed PRs. A drop recorded before finish takes precedence. The worker's
+command does not contact GitHub. Repeat the same report to recover the original finish receipt.
 
 A ready worker fixture calls `slimemold.attempt_finish.finish_attempt(directory, report, call, observe)` to record completion. The caller supplies a `FinishReport` with an outcome, summary and evidence map. Dispatch resolves the attempt from the caller’s process ancestry and verifies its live joined session. The fixture provides the isolated command runner and an independent `observe(task)` adapter, which looks up evidence for the supplied attempt, project, task and lead.
 
@@ -463,6 +508,24 @@ The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, fini
 A fixture launcher can call `accept_shutdown(directory, current_session, request_close)` in its owner process. Supply a function that reads the current native session ID and a short callback bound to the launch's original handles. The callback receives the finish receipt as its idempotency key. Coalesce repeats if it queued the close before losing the acknowledgment. The callback runs under the dispatch transaction and must return before waiting for exit or calling back into the store.
 
 The Codex host uses the launcher roots in the dispatch store to pair the terminal with its own server. Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs. To accept a stored finish receipt, the host checks the native transport and all four pinned process generations, then asks HooklineSinker to match the receipt's native session to the pinned server. At the close boundary it checks the paired host connection and process exit watches again. These are separate observations. If observation times out or the store is busy, the next poll checks again. The host drains its own server, then lets the paired terminal host close its own terminal after a clean server exit. A partial pair cannot start a drain; `verify_exit` reports any survivors. If writing the acknowledgment fails after the drain was queued, the host retries the write without sending another signal. The controller may see `requested` followed by `exited` if the processes end before it sees a saved `accepted`.
+
+### Closing a finished Codex spore
+
+From the dispatching lead's bound session, pass the receipt returned by `spore finish`:
+
+```sh
+slimemold spore close FINISH_RECEIPT
+```
+
+The JSON contains `receipt` and `state`. `requested` means the request is stored for the
+Codex host; `accepted` means the host queued the graceful close. Neither proves exit. Only
+`exited` means the controller verified every original pinned process generation is gone.
+The command returns after one check. Retry with the same finish receipt while pending or
+after a restart; the current bound session of the same lead can recover the saved result.
+
+The command uses the same clock and Bellhop stores under `XDG_STATE_HOME` as `spore drop`.
+It refuses other callers, unknown finish receipts and non-Codex attempts. It does not start
+a session or force one to quit.
 
 ### Claiming pull requests
 
@@ -498,6 +561,8 @@ Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing laun
 
 Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the current store format, which has no durable transition timestamps.
 
+Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the repository in lower case, ordered by repository and number. `pulls` is empty before the first claim, and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether that session still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the whole snapshot unavailable.
+
 The `start` field is null until a launcher records its intent. It then contains `agent`, `harness`, the stored `token`, and `roots` keyed by launcher role. Each recorded root gives the launcher PID and start time. A partial Codex launch may have only a server root. If spawning raises before the launcher persists the roots, the map can be empty even while the server is running. For Codex the token is the eight-character launch ID. For Pi and Claude it is the full attempt ID in hex, which corresponds to the native UUID. Their member files have a separate launch ID.
 
 The `readiness` field is `unobserved` when no readiness row exists, `pending` while the exchange is incomplete, `failed` after a recorded failure, or `verified` after confirmed delivery and answer. The adjacent `readiness_deadline` is the row’s absolute deadline in Unix seconds, or null when no row exists. A consumer can recognize an expired pending exchange by comparing its observation time to this deadline. Only verified readiness publishes a native session ID. Reading these fields leaves launcher and readiness records untouched, including after a deadline passes.
@@ -516,15 +581,17 @@ After collecting health evidence, compare `read_version(clock_dir)` with the ori
 Commands for the person looking after the fleet.
 
 ```sh
-slimemold sessions          # managed and unmanaged sessions and what each is doing
+slimemold sessions          # configured agents, dispatched spores, and other local sessions
 slimemold sessions --json   # the same as one JSON document
 slimemold attach lead-a     # attach to that session's tmux session
 slimemold attach            # pick one from a numbered menu
 ```
 
-`sessions` lists every configured agent in name order, then the live unmanaged sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
+`sessions` lists every configured agent in name order, then the other live sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.
 
 An unmanaged row requires a running local report and a matching process ID and start time, with no overlapping live Bellhop conversation, process or pane. It uses the unique local Callboard handle if available, otherwise the reported tmux session name or conversation ID. A session can be listed without being attachable, including one running outside tmux. Local sessions opened over SSH count; remote machines, stale process reports and sessions the reporter does not know about are not included.
+
+A dispatched worker appears as `spore` under its `project/task` when one verified dispatch matches the reported harness, native session ID, and live pinned harness process. Without a unique match, the row keeps its unmanaged name and kind. The task label is for `sessions` and does not change attach names or which agents the cycle can stop or start.
 
 | `state` | Meaning |
 |---|---|
@@ -534,7 +601,7 @@ An unmanaged row requires a running local report and a matching process ID and s
 
 The other columns are how long ago that state was seen, how full the context is where the harness reports it, whether the session can be attached to (`yes`, blank, or `?` when tmux could not be asked), and the conversation's title. A session can be attached to when the tmux pane Bellhop recorded for it still exists in the tmux session it recorded, on the tmux server it recorded, and the process Bellhop bound is still running inside that pane with the start time it recorded. A tmux session that merely has the agent's name does not count, and neither does one recreated under the same name or on a restarted server. A window linked into a second tmux session is still found under the session Bellhop recorded. When any of this cannot be checked (tmux did not answer, the binding names no full route, the bound process is not found), the column shows `?`.
 
-The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted (`managed` is true or false; `attachable` is true, false or null; `tmux` holds the recorded socket, session and pane), and `problems`: whatever kept part of the picture from being read. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. In the plain form the `KIND` column marks managed and unmanaged sessions, and problems go to stderr. The Bellhop and Callboard store reads do not write beside the databases.
+The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted, and `problems`: whatever kept part of the picture from being read. `managed` is true only for configured agent rows, `task` is the verified `project/task` for a spore or null, `attachable` is true, false or null, and `tmux` holds the recorded socket, session and pane. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. Problems go to stderr in the plain form. The Bellhop, Callboard, and dispatch stores are read without changing their databases or sidecars.
 
 `attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
 
@@ -542,7 +609,7 @@ For an unmanaged session, give its exact local Callboard handle, not its tmux na
 
 If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
 
-Without a name it needs a terminal, lists verified attachable sessions of either kind, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
+Without a name it needs a terminal, lists verified attachable sessions under their existing local or agent names, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
 
 ### Before the machine goes down
 

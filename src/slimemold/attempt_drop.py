@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS attempt_drops (
 
 
 @contextmanager
-def drop_writer(
+def lead_writer(
     directory: Path, caller: Callable[[], str]
 ) -> Iterator[tuple[sqlite3.Connection, str]]:
     lead = caller()
@@ -38,7 +38,7 @@ def drop_writer(
                 with transaction(directory, initialize=False, timeout=remaining, exclusive=True):
                     pass
             if caller() != lead:
-                raise ValueError("the calling lead changed while waiting to record the drop")
+                raise ValueError("the calling lead changed while waiting to record the decision")
         yield db, lead
 
 
@@ -48,7 +48,7 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
         raise ValueError(f"drop reason exceeds {MAX_REASON_BYTES} UTF-8 bytes")
     if not reason.strip() or "\0" in reason:
         raise ValueError("drop reason must contain text and no NUL")
-    with drop_writer(directory, caller) as (db, lead):
+    with lead_writer(directory, caller) as (db, lead):
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         row = (
             db.execute(
@@ -85,6 +85,15 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
             (attempt, decision, reason),
         )
         return decision
+
+
+def dropped(db: sqlite3.Connection, attempt: str) -> bool:
+    table = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_drops'")
+    return (
+        table.fetchone() is not None
+        and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", (attempt,)).fetchone()
+        is not None
+    )
 
 
 def observe_drop(directory: Path, task: Task) -> Completion | None:

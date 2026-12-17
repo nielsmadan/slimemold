@@ -1,3 +1,5 @@
+import json
+import os
 import shutil
 import signal
 import socket
@@ -16,7 +18,7 @@ from uuid import uuid4
 import pytest
 
 from dispatch_fixture import STAMP, Worker, finish_worker
-from slimemold import attempt_exit, attempt_shutdown, codex_dispatch
+from slimemold import attempt_exit, attempt_shutdown, cli, codex_dispatch
 from slimemold import codex_host as host
 from slimemold.attempt_shutdown import request_shutdown
 from slimemold.attempt_start import ROOTS, STARTS
@@ -27,6 +29,20 @@ from slimemold.launch_records import AGENT, LAUNCH
 from slimemold.self_exit import Process
 
 SERVER_OWNER, SERVER, TERMINAL_OWNER, TERMINAL = 10, 11, 20, 21
+
+CLOSE_WITH_SNAPSHOT = """
+import json, os, sys
+from datetime import datetime
+from slimemold import attempt_exit, cli
+from slimemold.self_exit import Process
+
+parent = int(sys.argv[1])
+table = {pid: Process(ppid, datetime.fromisoformat(start), exe)
+         for pid, ppid, start, exe in json.load(sys.stdin)}
+table[os.getpid()] = Process(parent, table[parent].start, 'slimemold')
+cli.processes = attempt_exit.processes = lambda: table
+raise SystemExit(cli.main(sys.argv[2:]))
+"""
 
 
 @dataclass
@@ -77,7 +93,8 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     with closing(sqlite3.connect(db_path)) as db, db:
         db.executescript(
             "CREATE TABLE meta(key,value); INSERT INTO meta VALUES('schema_version','3');"
-            "CREATE TABLE bindings(agent,harness,state,session_id,app_server_pid,app_server_socket,tmux_target);"
+            "CREATE TABLE bindings(agent,harness,state,session_id,app_server_pid,"
+            "app_server_socket,tmux_target,pid,process_started_at);"
         )
     receipt = finish_worker(worker, monkeypatch)
     monkeypatch.setattr(host, "os", SimpleNamespace(getpid=lambda: SERVER_OWNER))
@@ -110,6 +127,158 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     child.poll.side_effect = lambda: child.returncode
     launch = host.Launch(child, path, db_path, env, codex_dispatch.dispatch_host(path, env))
     return Case(worker, launch, child, receipt, native, transport)
+
+
+def bind_lead(case: Case, pid: int, name: str) -> None:
+    case.worker.table[pid] = Process(1, STAMP, "fixture lead")
+    with closing(sqlite3.connect(case.launch.db)) as db, db:
+        db.execute(
+            "INSERT INTO bindings(agent,harness,state,session_id,pid,process_started_at) "
+            "VALUES (?,'pi','live',?,?,?)",
+            (name, f"{name}-{pid}", pid, STAMP.isoformat()),
+        )
+
+
+def invoke_close(case: Case, parent: int, receipt: str) -> subprocess.CompletedProcess[str]:
+    snapshot = [
+        (pid, p.parent, p.start.isoformat(), p.executable) for pid, p in case.worker.table.items()
+    ]
+    return subprocess.run(
+        [sys.executable, "-I", "-c", CLOSE_WITH_SNAPSHOT, str(parent), "spore", "close", receipt],
+        env={"PATH": os.defpath, "XDG_STATE_HOME": case.launch.env["XDG_STATE_HOME"]},
+        input=json.dumps(snapshot),
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=8,
+    )
+
+
+def test_spore_close_recovers_the_original_receipt_after_a_lead_restart(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = case.worker.directory
+    table = case.worker.table
+    neighbor = Worker(directory, "codex", monkeypatch, task="neighbor", first_process=(70, STAMP))
+    neighbor_receipt = finish_worker(neighbor, monkeypatch)
+    witness = {pid: p for pid, p in neighbor.table.items() if pid not in table}
+    table.update(witness)
+    bind_lead(case, 50, "lead")
+
+    def close(parent: int, state: str) -> None:
+        reply = invoke_close(case, parent, case.receipt)
+        assert reply.returncode == 0, reply.stderr
+        assert json.loads(reply.stdout) == {"receipt": case.receipt, "state": state}
+
+    close(50, "requested")
+    with closing(sqlite3.connect(case.launch.db)) as db, db:
+        db.execute("UPDATE bindings SET state='ended' WHERE agent='lead'")
+    del table[50]
+    bind_lead(case, 51, "lead")
+    close(51, "requested")
+
+    with case.registered():
+        case.poll()
+        case.poll()
+    case.child.send_signal.assert_called_once_with(signal.SIGHUP)
+    close(51, "accepted")
+
+    del table[SERVER_OWNER], table[SERVER], table[TERMINAL_OWNER]
+    table[TERMINAL] = Process(1, STAMP, "surviving terminal")
+    close(51, "accepted")
+    with transaction(directory, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT finish_receipt FROM attempt_exits").fetchall() == []
+
+    del table[TERMINAL]
+    table[SERVER] = Process(1, STAMP.replace(day=2), "unrelated reused pid")
+    close(51, "exited")
+    close(51, "exited")
+    bind_lead(case, 60, "another-lead")
+    refused = invoke_close(case, 60, case.receipt)
+    assert refused.returncode == 1
+    assert "only the dispatching lead" in refused.stderr
+    case.child.send_signal.assert_called_once_with(signal.SIGHUP)
+    with transaction(directory, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT finish_receipt, accepted FROM attempt_shutdowns").fetchall() == [
+            (case.receipt, 1)
+        ]
+        assert db.execute("SELECT finish_receipt FROM attempt_exits").fetchall() == [
+            (case.receipt,)
+        ]
+        assert db.execute(
+            "SELECT attempt_id FROM attempt_finishes WHERE receipt=?", (neighbor_receipt,)
+        ).fetchone() == (neighbor.attempt,)
+    assert {pid: table[pid] for pid in witness} == witness
+
+
+@pytest.mark.parametrize(
+    ("caller", "kind", "reason"),
+    [
+        (1, "finish", "no fleet agent's session is calling"),
+        (60, "finish", "only the dispatching lead"),
+        (50, "dispatch", "unknown dispatch finish receipt"),
+        (50, "attempt", "unknown dispatch finish receipt"),
+        (50, "pi", "requires a Codex spore"),
+    ],
+)
+def test_spore_close_refuses_before_recording_shutdown_or_exit(
+    case: Case, monkeypatch: pytest.MonkeyPatch, caller: int, kind: str, reason: str
+) -> None:
+    bind_lead(case, 50, "lead")
+    bind_lead(case, 60, "another-lead")
+    receipts = {
+        "finish": case.receipt,
+        "dispatch": case.worker.receipt,
+        "attempt": case.worker.attempt,
+    }
+    if kind == "pi":
+        directory = case.worker.directory
+        worker = Worker(directory, "pi", monkeypatch, task="pi-task", first_process=(70, STAMP))
+        receipts["pi"] = finish_worker(worker, monkeypatch)
+        case.worker.table.update(
+            {pid: p for pid, p in worker.table.items() if pid not in case.worker.table}
+        )
+    reply = invoke_close(case, caller, receipts[kind])
+    assert reply.returncode == 1
+    assert reason in reply.stderr
+    with transaction(case.worker.directory, initialize=False, read_only=True) as db:
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN ('attempt_shutdowns', 'attempt_exits')"
+            ).fetchall()
+            == []
+        )
+
+
+def test_spore_close_rechecks_the_lead_after_waiting_for_the_writer(
+    case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bind_lead(case, 50, "lead")
+    case.worker.table[os.getpid()] = Process(50, STAMP, "fixture tool")
+    monkeypatch.setenv("XDG_STATE_HOME", case.launch.env["XDG_STATE_HOME"])
+    monkeypatch.setattr(cli, "processes", lambda: case.worker.table)
+
+    @contextmanager
+    def lose_binding(
+        path: Path, *, initialize: bool, read_only: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        if not read_only:
+            with transaction(path, initialize=False):
+                with (
+                    pytest.raises(sqlite3.OperationalError, match="database is locked"),
+                    transaction(path, initialize=False, timeout=0),
+                ):
+                    pytest.fail("the writer is already held")
+                with closing(sqlite3.connect(case.launch.db)) as db, db:
+                    db.execute("UPDATE bindings SET state='ended' WHERE agent='lead'")
+        with transaction(path, initialize=initialize, read_only=read_only) as db:
+            yield db
+
+    monkeypatch.setattr(attempt_shutdown, "transaction", lose_binding)
+    assert cli.main(["spore", "close", case.receipt]) == 1
+    assert "no fleet agent's session is calling" in capsys.readouterr().err
+    with transaction(case.worker.directory, initialize=False, read_only=True) as db:
+        assert attempt_shutdown.pending(db, SERVER_OWNER) == []
 
 
 def test_idle_host_finds_its_close_and_keeps_exit_pending(
@@ -285,7 +454,8 @@ def test_uncertain_dispatch_does_not_fall_back_to_valid_named_binding(
     directory = case.worker.directory
     with closing(sqlite3.connect(case.launch.db)) as db, db:
         db.execute(
-            "INSERT INTO bindings VALUES ('worker','codex','live',?,?,?,?)",
+            "INSERT INTO bindings(agent,harness,state,session_id,app_server_pid,app_server_socket,"
+            "tmux_target) VALUES ('worker','codex','live',?,?,?,?)",
             (case.worker.sid, SERVER, str(case.launch.endpoint), "fixture"),
         )
     monkeypatch.setattr(host, "pane_root", lambda *_: 1)
