@@ -13,6 +13,7 @@ from slimemold.cycle_record import (
     PREVIOUS,
     Asked,
     Cycle,
+    State,
     load,
     plain,
     save,
@@ -32,6 +33,26 @@ Seen = Literal["ended", "running", "unverified"]
 Look = Callable[[], tuple[Mapping[str, Binding], Mapping[int, Process]]]
 
 
+@dataclass(frozen=True)
+class Left:
+    agent: str
+    session_id: str
+    asked: State
+    process: Seen
+
+
+@dataclass(frozen=True)
+class Outcome:
+    cycle: str
+    sessions: int
+    not_ended: tuple[Left, ...]
+    problems: tuple[str, ...]
+
+    @property
+    def done(self) -> bool:
+        return not self.not_ended and not self.problems
+
+
 class Clock(Protocol):
     def check_recipient(self, agent: str) -> None: ...
     def participants(self, agent: str, old: str) -> str: ...
@@ -48,6 +69,8 @@ class Console:
     elapsed: Callable[[], float]
     sleep: Callable[[float], None]
     wait: float
+    ask_within: float | None = None
+    counts_from: int | None = None
 
 
 def listed(bindings: Mapping[str, Binding]) -> tuple[list[Asked], list[str]]:
@@ -182,14 +205,15 @@ def verdict(cycle: Cycle, states: Mapping[str, Seen], arrived: bool) -> str:
 def begun(directory: Path, console: Console, new_id: str) -> Cycle:
     now = int(console.now())
     found = load(directory / NAME)
+    since = now if console.counts_from is None else console.counts_from
     if found is None:
-        return Cycle(new_id, now)
+        return Cycle(new_id, since)
     if now - found.started_at < CONTINUES_FOR:
         console.say(f"Continuing shutdown {found.id[:8]}.")
         return found
     (directory / NAME).replace(directory / PREVIOUS)
     console.say(f"The record of shutdown {found.id[:8]} is old; it is now {PREVIOUS}.")
-    return Cycle(new_id, now)
+    return Cycle(new_id, since)
 
 
 def waited(
@@ -252,7 +276,10 @@ def kept(directory: Path, cycle: Cycle, changed: Asked) -> None:
     save(directory / NAME, updated(cycle, changed))
 
 
-def shut_down(services: Clock, directory: Path, look: Look, console: Console, new_id: str) -> int:
+def shut_down(
+    services: Clock, directory: Path, look: Look, console: Console, new_id: str
+) -> Outcome:
+    began = console.elapsed()
     bindings, table = look()
     found, problems = listed(bindings)
     cycle = with_new(refreshed(begun(directory, console, new_id), found), found)
@@ -260,9 +287,12 @@ def shut_down(services: Clock, directory: Path, look: Look, console: Console, ne
     for problem in problems:
         console.say(problem)
     states: dict[str, Seen] = {item.session_id: seen(item, table) for item in cycle.sessions}
-    for item in cycle.sessions:
+    for item in sorted(cycle.sessions, key=lambda item: item.state == "rung"):
         if states[item.session_id] == "ended":
             console.say(line(item, states[item.session_id]))
+            continue
+        if console.ask_within is not None and console.elapsed() - began >= console.ask_within:
+            console.say(f"{label(item)}: left for the next run, asking took too long")
             continue
 
         after = asked(services, cycle, item, partial(kept, directory, cycle))
@@ -278,5 +308,9 @@ def shut_down(services: Clock, directory: Path, look: Look, console: Console, ne
     for problem in arrived:
         console.say(problem)
     console.say(verdict(cycle, final, bool(arrived)))
-    done = not problems and not arrived and all(state == "ended" for state in final.values())
-    return 0 if done else EXIT_UNFINISHED
+    left = tuple(
+        Left(item.agent, item.session_id, item.state, final[item.session_id])
+        for item in cycle.sessions
+        if final[item.session_id] != "ended"
+    )
+    return Outcome(cycle.id, len(final), left, (*problems, *arrived))

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import service_policy
-from slimemold.service_policy import ClockPolicy, pause_decision, read_policy
+from slimemold.service_policy import ClockPolicy, MarkerFile, pause_decision, read_policy
 
 
 def test_installed_policy_checks_file_and_directory_before_accepting_recipients(
@@ -131,3 +131,101 @@ def test_a_directory_alias_loop_holds_work(marker_dir: Path) -> None:
     result = pause_decision(alias / "paused")
     assert result.decision == "unavailable"
     assert "too many directory symlinks" in result.reason
+
+
+def written(marker_dir: Path, content: bytes = b"{}") -> Path:
+    marker = marker_dir / "paused"
+    marker.write_bytes(content)
+    marker.chmod(0o644)
+    return marker
+
+
+def test_the_marker_is_read_up_to_a_limit_and_says_whether_that_was_all_of_it(
+    marker_dir: Path,
+) -> None:
+    assert service_policy.marker_file(marker_dir / "paused", 8) is None
+    marker = written(marker_dir, b"12345678")
+    assert service_policy.marker_file(marker, 8) == MarkerFile(b"12345678", True, False)
+    assert service_policy.marker_file(marker, 7) == MarkerFile(b"1234567", False, False)
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o646, 0o666])
+def test_a_marker_group_or_others_may_write_is_marked_writable(mode: int, marker_dir: Path) -> None:
+    marker = written(marker_dir)
+    marker.chmod(mode)
+    found = service_policy.marker_file(marker, 8)
+    assert found is not None and found.writable
+
+
+def test_a_marker_the_shared_user_owns_or_may_write_by_other_means_is_marked_writable(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = written(marker_dir)
+    monkeypatch.setattr(
+        service_policy, "access", lambda path, mode: path == marker and mode == os.W_OK
+    )
+    found = service_policy.marker_file(marker, 8)
+    assert found is not None and found.writable
+    monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
+    owner = marker.stat().st_uid
+    monkeypatch.setattr(service_policy, "getuid", lambda: owner)
+    monkeypatch.setattr(service_policy, "require_protected_directory", lambda *args: None)
+    found = service_policy.marker_file(marker, 8)
+    assert found is not None and found.writable
+
+
+def test_a_marker_replaced_while_it_is_checked_is_not_trusted(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = written(marker_dir)
+
+    def replaced(path: Path, mode: int) -> bool:
+        if path == marker:
+            marker.unlink()
+            marker.write_bytes(b"{}")
+        return False
+
+    monkeypatch.setattr(service_policy, "access", replaced)
+    found = service_policy.marker_file(marker, 8)
+    assert found is not None and found.writable
+
+    def removed(path: Path, mode: int) -> bool:
+        if path == marker:
+            marker.unlink()
+        return False
+
+    monkeypatch.setattr(service_policy, "access", removed)
+    found = service_policy.marker_file(written(marker_dir), 8)
+    assert found is not None and found.writable
+
+
+def test_a_marker_that_is_no_regular_file_holds_nothing_and_one_the_clock_may_not_read_says_so(
+    marker_dir: Path,
+) -> None:
+    marker = marker_dir / "paused"
+    os.mkfifo(marker)
+    assert service_policy.marker_file(marker, 8) is None
+    marker.unlink()
+    marker.symlink_to(written(marker_dir).rename(marker_dir / "elsewhere"))
+    assert service_policy.marker_file(marker, 8) is None
+    marker.unlink()
+    written(marker_dir).chmod(0)
+    with pytest.raises(ValueError, match="the clock may not read the pause marker"):
+        service_policy.marker_file(marker, 8)
+
+
+def test_the_open_directory_is_rechecked_before_the_marker_is_read(
+    marker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = written(marker_dir)
+    inside = marker_dir.stat().st_ino
+
+    def changed_permissions(fd: int) -> os.stat_result:
+        attrs = os.fstat(fd)
+        if attrs.st_ino != inside:
+            return attrs
+        return os.stat_result((attrs.st_mode | stat.S_IWGRP, *tuple(attrs)[1:]))
+
+    monkeypatch.setattr(service_policy, "fstat", changed_permissions)
+    with pytest.raises(ValueError, match="is not protected from writes"):
+        service_policy.marker_file(marker, 8)

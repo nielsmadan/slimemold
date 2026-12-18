@@ -1,7 +1,10 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,13 +12,16 @@ import pytest
 
 from cycle_wire import CLOCK, ID, Wire
 from dispatch_fixture import Worker
-from slimemold import cli, clock_install, service_policy
+from slimemold import cli, clock_install, cycle_shutdown, service_policy
 from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.cycle_record import LOCK, NAME, Asked, Cycle, load, save
 from slimemold.cycle_shutdown import Console
 from slimemold.cycle_start import ALONE, DONE
+from slimemold.queries import action, outcome_class
 from slimemold.self_exit import Process
+from slimemold.store import NAME as HISTORY
+from slimemold.store import Record, read
 from test_terminal import BEGAN, STARTED, Bound, store
 
 ALDER: Bound = ("alder", "claude", "0a0a0a0a-aaaa", "live", None, 100, None, STARTED)
@@ -406,3 +412,415 @@ def test_without_an_alerts_room_the_result_is_printed_and_nothing_is_sent(
     assert main(["cycle", "start", "--wait", "5"]) == 3
     assert capsys.readouterr().out.splitlines()[-1].startswith("Start after shutdown abcdef01: ")
     assert stopped.reports == []
+
+
+REQUEST = "cd" * 16
+TICK = ["tick", "--as-clock", "--apply"]
+ALDER_LEFT = {"agent": "alder", "session": "0a0a0a0a-aaaa", "asked": "rung", "process": "running"}
+BIRCH_LEFT = {"agent": "birch", "session": "0b0b0b0b-bbbb", "asked": "rung", "process": "running"}
+
+
+def ask(installed: Installed, **changes: object) -> int:
+    at = int(time.time()) - 5
+    document = {"by": "admin", "at": at, "reason": None, "request": "shutdown", "id": REQUEST}
+    installed.marker.write_text(json.dumps({**document, **changes}))
+    installed.marker.chmod(0o644)
+    return at
+
+
+def ticked(capsys: pytest.CaptureFixture[str]) -> tuple[list[dict[str, object]], str]:
+    before = int(time.time())
+    assert main(TICK) == 0
+    printed = capsys.readouterr()
+    events = [json.loads(line) for line in printed.out.splitlines()]
+    assert all(before <= event.pop("at") <= int(time.time()) for event in events)
+    return events, printed.err
+
+
+def paused_only(events: list[dict[str, object]]) -> bool:
+    return [(e["event"], e["status"]) for e in events] == [("tick", "paused")]
+
+
+def stored(installed: Installed) -> list[list[str]]:
+    return [call for call in installed.wire.calls if call[:4] == ["callboard", "--as", CLOCK, "dm"]]
+
+
+def logged(installed: Installed) -> list[dict[str, object]]:
+    bodies = [dict(r.entry.body) for r in read(installed.state / HISTORY).records]
+    return [{k: v for k, v in body.items() if k != "at"} for body in bodies]
+
+
+def test_a_paused_tick_asks_the_fleet_when_the_marker_requests_it_with_nobody_at_a_keyboard(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(time, "sleep", lambda seconds: pytest.fail("the tick waited"))
+    installed.wire.before = lambda argv: None
+    at = ask(installed)
+    events, err = ticked(capsys)
+    assert err == ""
+    assert events[0]["status"] == "paused"
+    assert events[1] == {
+        "event": "cycle-request",
+        "request": REQUEST,
+        "status": "unfinished",
+        "reason": "not ended: alder, birch",
+        "cycle": REQUEST,
+        "sessions": 2,
+        "not_ended": [ALDER_LEFT, BIRCH_LEFT],
+        "problems": [],
+    }
+    assert len(stored(installed)) == 2
+    record = load(installed.state / NAME)
+    assert record is not None and (record.id, record.started_at) == (REQUEST, at)
+    assert [s.agent for s in record.sessions] == ["alder", "birch"]
+    assert events[1] in logged(installed)
+
+
+def test_a_served_request_reports_the_sessions_ended_and_asks_nobody_again(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    events, _ = ticked(capsys)
+    ended = {
+        "event": "cycle-request",
+        "request": REQUEST,
+        "status": "ended",
+        "cycle": REQUEST,
+        "sessions": 2,
+        "not_ended": [],
+        "problems": [],
+    }
+    assert events[1] == ended and len(stored(installed)) == 2
+    calls = len(installed.wire.calls)
+    events, _ = ticked(capsys)
+    assert events[1] == ended and len(installed.wire.calls) == calls
+
+
+def test_a_request_with_nothing_bound_ends_at_once_and_a_binding_without_a_session_is_named(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    database = installed.home / ".local/state/bellhop/bellhop.sqlite"
+    database.unlink()
+    store(database)
+    events, _ = ticked(capsys)
+    assert (events[1]["status"], events[1]["sessions"]) == ("ended", 0)
+    database.unlink()
+    store(database, ("alder", "claude", None, "live", None, 100, None, STARTED))
+    events, _ = ticked(capsys)
+    assert (events[1]["status"], events[1]["not_ended"]) == ("unfinished", [])
+    assert events[1]["problems"] == ["alder: bound without a session ID, cannot be asked"]
+    assert events[1]["reason"] == "alder: bound without a session ID, cannot be asked"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["", "held", json.dumps({"by": "admin", "at": 1, "reason": "deploy"})],
+)
+@pytest.mark.parametrize("mode", [0o644, 0o666])
+def test_a_marker_that_asks_for_nothing_is_a_plain_pause_whoever_may_write_it(
+    mode: int, content: str, installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.marker.write_text(content + " " * 5000)
+    installed.marker.chmod(mode)
+    events, err = ticked(capsys)
+    assert paused_only(events) and err == ""
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo"])
+def test_a_marker_that_is_no_regular_file_is_a_plain_pause(
+    kind: str, installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    request = installed.marker.read_text()
+    installed.marker.unlink()
+    if kind == "symlink":
+        target = installed.marker.with_name("elsewhere")
+        target.write_text(request)
+        installed.marker.symlink_to(target)
+    elif kind == "directory":
+        installed.marker.mkdir()
+    else:
+        os.mkfifo(installed.marker)
+    events, err = ticked(capsys)
+    assert paused_only(events) and err == ""
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+def ignored(reason: str, **more: object) -> dict[str, object]:
+    return {"event": "cycle-request", **more, "status": "ignored", "reason": reason}
+
+
+@pytest.mark.parametrize(
+    ("spoil", "reason"),
+    [
+        (lambda m: m.chmod(0), "the clock may not read the pause marker"),
+        (lambda m: m.chmod(0o664), "the shared user or others could have written the pause marker"),
+        (lambda m: m.chmod(0o646), "the shared user or others could have written the pause marker"),
+        (
+            lambda m: m.write_text(m.read_text()[:-1] + ",}"),
+            "a request must be one JSON object of at most 4096 bytes",
+        ),
+        (
+            lambda m: m.write_text(m.read_text() + " " * 4096),
+            "a request must be one JSON object of at most 4096 bytes",
+        ),
+    ],
+)
+def test_a_request_that_cannot_be_read_or_trusted_is_named_and_asks_nobody(
+    spoil: Callable[[Path], object],
+    reason: str,
+    installed: Installed,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ask(installed)
+    spoil(installed.marker)
+    events, err = ticked(capsys)
+    assert events[1] == ignored(reason) and err == ""
+    assert events[1] in logged(installed)
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"request": "start"}, "unknown request 'start'"),
+        ({"id": "CD" * 16}, "id must be 32 lowercase hexadecimal digits"),
+        ({"at": "now"}, "at must be a time in whole seconds"),
+    ],
+)
+def test_a_malformed_request_is_ignored_with_the_field_at_fault(
+    changes: dict[str, object],
+    reason: str,
+    installed: Installed,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ask(installed, **changes)
+    events, _ = ticked(capsys)
+    assert events[1] == ignored(reason)
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+@pytest.mark.parametrize(
+    ("age", "reason"),
+    [
+        (13 * 60 * 60, "the marker is older than a shutdown notice stays valid"),
+        (-60, "the marker is dated in the future"),
+    ],
+)
+def test_a_request_outside_its_time_is_ignored_and_named(
+    age: int, reason: str, installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed, at=int(time.time()) - age)
+    events, _ = ticked(capsys)
+    assert events[1] == ignored(reason, request=REQUEST)
+    assert installed.wire.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["nudge", "--as-clock", "--apply"], ["poll", "--as-clock", "--apply"], ["tick", "--as-clock"]],
+)
+def test_only_the_applied_service_tick_acts_on_a_request(
+    argv: list[str], installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    assert main(argv) == 0
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [(e["event"], e["status"]) for e in events] == [(argv[0], "paused")]
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+def test_a_request_is_gone_with_its_marker(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+    installed.marker.unlink()
+    ran: list[str] = []
+
+    def ran_tick(*args: object) -> int:
+        ran.append("tick")
+        return 0
+
+    monkeypatch.setattr(cli, "run_tick", ran_tick)
+    assert main(TICK) == 0
+    assert ran == ["tick"] and "cycle-request" not in capsys.readouterr().out
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+def test_a_request_is_not_served_while_the_pause_cannot_be_confirmed(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+    unknown = service_policy.StartDecision("unavailable", "cannot check pause marker: no access")
+    monkeypatch.setattr(service_policy, "pause_decision", lambda marker: unknown)
+    events, err = ticked(capsys)
+    assert [(e["event"], e["decision"]) for e in events] == [("tick", "unavailable")] and err == ""
+    assert installed.wire.calls == [] and not (installed.state / NAME).exists()
+
+
+def test_a_request_waits_while_a_cycle_command_holds_the_lock(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    installed.state.mkdir(parents=True)
+    with lock(installed.state / LOCK):
+        events, _ = ticked(capsys)
+    assert events[1] == {"event": "cycle-request", "request": REQUEST, "status": "busy-lock"}
+    assert installed.wire.calls == []
+
+
+def test_a_request_is_refused_by_name_when_nobody_may_be_asked(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    installed.config('["dusk"]')
+    events, _ = ticked(capsys)
+    assert (events[1]["request"], events[1]["status"]) == (REQUEST, "refused")
+    assert "no configured clock_recipients are allowed" in str(events[1]["reason"])
+    assert installed.wire.calls == []
+
+
+def failed(capsys: pytest.CaptureFixture[str], installed: Installed) -> dict[str, object]:
+    events, err = ticked(capsys)
+    assert paused_only(events)
+    problem = dict(json.loads(err))
+    del problem["at"]
+    assert (problem["event"], problem["request"], problem["status"]) == (
+        "cycle-request",
+        REQUEST,
+        "error",
+    )
+    assert problem in logged(installed)
+    return problem
+
+
+def test_a_failure_before_anyone_is_asked_is_an_error_and_the_next_tick_starts_over(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+    installed.wire.before = lambda argv: None
+
+    def stuck() -> dict[int, Process]:
+        raise subprocess.TimeoutExpired("ps", 3)
+
+    monkeypatch.setattr(cli, "processes", stuck)
+    assert "timed out" in str(failed(capsys, installed)["error"])
+    assert installed.wire.calls == []
+    monkeypatch.setattr(cli, "processes", lambda: dict(installed.table))
+    events, _ = ticked(capsys)
+    assert events[1]["status"] == "unfinished" and len(stored(installed)) == 2
+
+
+def test_a_record_that_cannot_be_read_or_written_is_an_error_not_a_crash(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+    installed.state.mkdir(parents=True)
+    (installed.state / NAME).write_text("not a record")
+    (installed.state / NAME).chmod(0o600)
+    assert "unreadable cycle record" in str(failed(capsys, installed)["error"])
+    (installed.state / NAME).unlink()
+
+    def full(*args: object, **kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cycle_shutdown, "save", full)
+    assert "No space left" in str(failed(capsys, installed)["error"])
+    assert installed.wire.calls == []
+
+
+def test_a_failure_part_way_leaves_the_asked_sessions_asked_and_the_next_tick_asks_the_rest(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+
+    def breaks_for_birch(argv: list[str]) -> None:
+        if argv[0] == "bellhop" and argv[2] == "0b0b0b0b-bbbb":
+            raise OSError("bellhop could not be started")
+
+    installed.wire.before = breaks_for_birch
+    failed(capsys, installed)
+    record = load(installed.state / NAME)
+    assert record is not None
+    assert {s.agent: s.state for s in record.sessions} == {"alder": "rung", "birch": "posted"}
+    installed.wire.before = lambda argv: None
+    events, _ = ticked(capsys)
+    assert events[1]["not_ended"] == [ALDER_LEFT, BIRCH_LEFT]
+    assert len(stored(installed)) == 2
+
+
+def test_a_history_that_cannot_be_written_does_not_undo_a_served_request(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+
+    def locked(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(cli, "record_observation", locked)
+    assert main(TICK) == 0
+    printed = capsys.readouterr()
+    assert [json.loads(line)["status"] for line in printed.out.splitlines()] == ["paused", "ended"]
+    assert [json.loads(line)["event"] for line in printed.err.splitlines()] == [
+        "pause-history",
+        "cycle-request-history",
+    ]
+
+
+def test_a_request_joins_a_shutdown_a_person_began_and_asks_nobody_twice(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.wire.before = lambda argv: None
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 3
+    capsys.readouterr()
+    by_hand = load(installed.state / NAME)
+    assert by_hand is not None and by_hand.id != REQUEST
+    ask(installed)
+    events, _ = ticked(capsys)
+    assert (events[1]["request"], events[1]["cycle"]) == (REQUEST, by_hand.id)
+    assert events[1]["status"] == "unfinished" and len(stored(installed)) == 2
+
+
+def test_a_tick_that_has_spent_its_time_asking_leaves_the_rest_for_the_next(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask(installed)
+    installed.wire.before = lambda argv: None
+    monkeypatch.setattr(cli, "REQUEST_ASKS_WITHIN", -1)
+    events, _ = ticked(capsys)
+    assert events[1]["not_ended"] == [
+        {**ALDER_LEFT, "asked": "listed"},
+        {**BIRCH_LEFT, "asked": "listed"},
+    ]
+    assert installed.wire.calls == []
+    monkeypatch.setattr(cli, "REQUEST_ASKS_WITHIN", 3600)
+    events, _ = ticked(capsys)
+    assert events[1]["not_ended"] == [ALDER_LEFT, BIRCH_LEFT]
+
+
+def test_the_log_shows_a_request_with_its_outcome_and_who_is_left(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    installed.wire.before = lambda argv: None
+    ticked(capsys)
+    shown = [
+        outcome_of(record)
+        for record in read(installed.state / HISTORY).records
+        if record.entry.body.get("event") == "cycle-request"
+    ]
+    assert shown == [("unfinished", "pending", "not ended: alder, birch")]
+    assert [outcome_class(status) for status in ("ended", "ignored", "refused", "busy-lock")] == [
+        "ok",
+        "skipped",
+        "error",
+        "skipped",
+    ]
+
+
+def outcome_of(record: Record) -> tuple[object, object, object]:
+    shown = action(record)
+    return shown["outcome"], shown["outcome_class"], shown["detail"]

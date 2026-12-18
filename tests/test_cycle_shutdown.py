@@ -9,7 +9,15 @@ import pytest
 from cycle_wire import CLOCK, ID, STARTED, A, B, C, Fleet
 from slimemold.clock_io import EXIT_STEP
 from slimemold.cycle_record import NAME, PREVIOUS, Asked, Cycle, load, save
-from slimemold.cycle_shutdown import CONTINUES_FOR, notice, ring_key, shut_down, step
+from slimemold.cycle_shutdown import (
+    CONTINUES_FOR,
+    Left,
+    Outcome,
+    notice,
+    ring_key,
+    shut_down,
+    step,
+)
 from slimemold.self_exit import Process
 from slimemold.terminal import Binding
 
@@ -25,7 +33,8 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
 
 
 def run(fleet: Fleet, new_id: str = ID) -> int:
-    return shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, new_id)
+    done = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, new_id).done
+    return 0 if done else 3
 
 
 def record(fleet: Fleet) -> dict[str, tuple[object, ...]]:
@@ -189,15 +198,15 @@ def test_a_rerun_continues_the_shutdown_and_reuses_the_key_of_a_ring_already_mad
     fleet.leaving = {1005: 10, 1005.5: 30}
     assert run(fleet, NEW) == 0
     assert fleet.wire.sent() == [
-        ("bellhop", A, f"cycle:{ID}:{A}:0"),
         ("callboard", "dm", "cedar"),
         ("bellhop", C, f"cycle:{ID}:{C}:0"),
+        ("bellhop", A, f"cycle:{ID}:{A}:0"),
     ]
     assert fleet.said == [
         "Continuing shutdown abcdef01.",
+        "cedar (0c0c0c0c): asked, still running",
         "alder (0a0a0a0a): asked, still running",
         "birch (0b0b0b0b): ended",
-        "cedar (0c0c0c0c): asked, still running",
         "Waiting up to 60 seconds for 2 sessions to end.",
         "alder (0a0a0a0a): ended",
         "cedar (0c0c0c0c): ended",
@@ -386,7 +395,7 @@ def test_when_the_bindings_cannot_be_read_at_the_end_the_result_stays_open(fleet
             raise OSError("store is locked")
         return fleet.look()
 
-    assert shut_down(fleet.services(), fleet.directory, look, fleet.console, ID) == 3
+    assert not shut_down(fleet.services(), fleet.directory, look, fleet.console, ID).done
     assert fleet.said[-2] == "the bound sessions could not be read again: store is locked"
 
 
@@ -407,3 +416,79 @@ def test_a_locked_store_or_a_slow_process_list_does_not_end_the_run_without_its_
     assert fleet.said[2] == f"processes could not be listed: {said}"
     assert fleet.said[-2] == f"the bound sessions could not be read again: {said}"
     assert fleet.said[-1].startswith("Shutdown abcdef01: not ended: alder (0a0a0a0a).")
+
+
+def test_the_outcome_names_who_has_not_ended_and_what_stood_in_the_way(fleet: Fleet) -> None:
+    fleet.bind("alder", A, 10)
+    fleet.bind("birch", B, 20)
+    fleet.bindings["cedar"] = Binding("pi", None, None, 30, STARTED)
+    fleet.leaving = {1005: 10}
+    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, ID)
+    assert (outcome.done, outcome.cycle, outcome.sessions) == (False, ID, 2)
+    assert outcome.not_ended == (Left("birch", B, "rung", "running"),)
+    assert outcome.problems == ("cedar: bound without a session ID, cannot be asked",)
+    fleet.table.pop(20)
+    del fleet.bindings["cedar"]
+    again = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, ID)
+    assert again == Outcome(ID, 2, (), ()) and again.done
+
+
+def test_a_pass_with_a_time_budget_leaves_the_sessions_it_did_not_reach_for_the_next(
+    fleet: Fleet,
+) -> None:
+    for agent, session, pid in [("alder", A, 10), ("birch", B, 20), ("cedar", C, 30)]:
+        fleet.bind(agent, session, pid)
+    fleet.wire.cost = 20
+    brief = replace(fleet.console, wait=0, ask_within=120)
+    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    assert [(left.agent, left.asked) for left in outcome.not_ended] == [
+        ("alder", "rung"),
+        ("birch", "rung"),
+        ("cedar", "listed"),
+    ]
+    assert f"cedar ({C[:8]}): left for the next run, asking took too long" in fleet.said
+    roomy = replace(brief, ask_within=121)
+    del fleet.bindings["cedar"]
+    fleet.bind("dogwood", "0d0d0d0d-dddd", 40)
+    fleet.wire.joined["dogwood"] = "dogwood"
+    fleet.recipients = frozenset({*fleet.recipients, "dogwood"})
+    shut_down(fleet.services(), fleet.directory, fleet.look, roomy, ID)
+    assert record(fleet)["0d0d0d0d-dddd"][1] == "rung"
+
+
+def test_a_session_never_asked_comes_before_one_that_is_rung_again(fleet: Fleet) -> None:
+    for agent, session, pid in [("alder", A, 10), ("birch", B, 20), ("cedar", C, 30)]:
+        fleet.bind(agent, session, pid)
+    fleet.wire.cost = 50
+    brief = replace(fleet.console, wait=0, ask_within=120)
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    assert {s: state[1] for s, state in record(fleet).items()} == {
+        A: "rung",
+        B: "listed",
+        C: "listed",
+    }
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    assert {s: state[1] for s, state in record(fleet).items()} == {
+        A: "rung",
+        B: "rung",
+        C: "listed",
+    }
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    assert {state[1] for state in record(fleet).values()} == {"rung"}
+
+
+def test_a_shutdown_that_counts_from_an_earlier_time_dates_its_record_and_notice_from_it(
+    fleet: Fleet,
+) -> None:
+    fleet.bind("alder", A, 10)
+    earlier = replace(fleet.console, wait=0, counts_from=400)
+    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, ID)
+    cycle = load(fleet.directory / NAME)
+    assert cycle is not None and cycle.started_at == 400
+    assert f"Unix time has reached {400 + CONTINUES_FOR}" in notice(cycle, A)
+    save(fleet.directory / NAME, Cycle(NEW, 500))
+    fleet.at = 500 + CONTINUES_FOR
+    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, ID)
+    after, before = load(fleet.directory / NAME), load(fleet.directory / PREVIOUS)
+    assert after is not None and (after.id, after.started_at) == (ID, 400)
+    assert before is not None and before.id == NEW

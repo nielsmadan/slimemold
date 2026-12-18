@@ -28,6 +28,7 @@ from slimemold import (
     cycle,
     cycle_gate,
     cycle_record,
+    cycle_request,
     cycle_shutdown,
     cycle_start,
     launch_retention,
@@ -615,6 +616,8 @@ def run_clock(args: argparse.Namespace) -> int:
             decision = service_policy.pause_decision(policy.pause_marker)
             if decision.decision != "allowed":
                 report_pause(args.command, store, decision, apply=args.apply)
+                if decision.decision == "paused" and args.command == "tick" and args.apply:
+                    serve_cycle_request(policy, store)
                 return 0
             recipients = policy.recipients
         try:
@@ -867,8 +870,14 @@ def calling_agent() -> str:
 REFUSED = 2
 INTERRUPTED = 130
 
+REQUEST_ASKS_WITHIN = 120
+
 
 class Refused(Exception):
+    pass
+
+
+class CycleBusy(Refused):
     pass
 
 
@@ -899,6 +908,11 @@ def cycle_clock(*, needs_pause: bool) -> CycleClock:
     agent = cycle_caller(store)
     if reason := cycle_gate.refusal(sys.stdin.isatty(), agent, pause, paused=needs_pause):
         raise Refused(reason)
+    return cycle_services(paths, policy)
+
+
+def cycle_services(paths: ClockPaths, policy: service_policy.ClockPolicy) -> CycleClock:
+    store = binding_store(paths.env)
     settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
     recipients = policy.recipients & settings.clock_recipients
     if not recipients:
@@ -914,7 +928,7 @@ def cycle_lock(paths: ClockPaths) -> Iterator[None]:
     try:
         held = alerts_lock(paths.state_dir / cycle_record.LOCK)
     except BlockingIOError:
-        raise Refused("another cycle command is running") from None
+        raise CycleBusy("another cycle command is running") from None
     with held:
         yield
 
@@ -923,16 +937,117 @@ def cycle_console(wait: float) -> cycle_shutdown.Console:
     return cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, wait)
 
 
-def run_cycle_shutdown(args: argparse.Namespace) -> int:
-    clock = cycle_clock(needs_pause=True)
-
+def asked_to_leave(
+    clock: CycleClock, console: cycle_shutdown.Console, new_id: str
+) -> cycle_shutdown.Outcome:
     def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
         return terminal.bound_sessions(clock.store), processes()
 
     with cycle_lock(clock.paths):
         return cycle_shutdown.shut_down(
-            clock.services, clock.paths.state_dir, look, cycle_console(args.wait), uuid4().hex
+            clock.services, clock.paths.state_dir, look, console, new_id
         )
+
+
+def run_cycle_shutdown(args: argparse.Namespace) -> int:
+    clock = cycle_clock(needs_pause=True)
+    outcome = asked_to_leave(clock, cycle_console(args.wait), uuid4().hex)
+    return 0 if outcome.done else cycle_shutdown.EXIT_UNFINISHED
+
+
+def unspoken(text: str) -> None:
+    return None
+
+
+def marker_request(policy: service_policy.ClockPolicy) -> cycle_request.Request | None:
+    if policy.pause_marker is None:
+        return None
+    found = service_policy.marker_file(policy.pause_marker, cycle_request.LIMIT)
+    request = None if found is None else cycle_request.parsed(found.raw, found.whole)
+    if request is not None and found is not None and found.writable:
+        raise ValueError("the shared user or others could have written the pause marker")
+    return request
+
+
+def left_behind(outcome: cycle_shutdown.Outcome) -> dict[str, object]:
+    return {
+        "status": "unfinished",
+        "reason": cycle_record.plain(
+            "; ".join(
+                [
+                    *(
+                        [f"not ended: {', '.join(i.agent for i in outcome.not_ended)}"]
+                        if outcome.not_ended
+                        else []
+                    ),
+                    *outcome.problems,
+                ]
+            )
+        ),
+    }
+
+
+def asked_on_request(
+    policy: service_policy.ClockPolicy, request: cycle_request.Request
+) -> dict[str, object]:
+    console = cycle_shutdown.Console(
+        say=unspoken,
+        now=time.time,
+        elapsed=time.monotonic,
+        sleep=time.sleep,
+        wait=0,
+        ask_within=REQUEST_ASKS_WITHIN,
+        counts_from=request.at,
+    )
+    try:
+        clock = cycle_services(service_clock_paths(), policy)
+        outcome = asked_to_leave(clock, console, request.id)
+    except CycleBusy:
+        return {"status": "busy-lock"}
+    except Refused as exc:
+        return {"status": "refused", "reason": cycle_record.plain(exc)}
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        return {"status": "error", "error": cycle_record.plain(exc)}
+    return {
+        **({"status": "ended"} if outcome.done else left_behind(outcome)),
+        "cycle": outcome.cycle,
+        "sessions": outcome.sessions,
+        "not_ended": [
+            {"agent": i.agent, "session": i.session_id, "asked": i.asked, "process": i.process}
+            for i in outcome.not_ended
+        ],
+        "problems": list(outcome.problems),
+    }
+
+
+def requested_shutdown(policy: service_policy.ClockPolicy, now: int) -> dict[str, object] | None:
+    try:
+        request = marker_request(policy)
+    except ValueError as exc:
+        return {"status": "ignored", "reason": cycle_record.plain(exc)}
+    except OSError as exc:
+        return {"status": "error", "error": cycle_record.plain(exc)}
+    if request is None:
+        return None
+    if reason := cycle_request.refusal(request, now):
+        return {"request": request.id, "status": "ignored", "reason": reason}
+    return {"request": request.id, **asked_on_request(policy, request)}
+
+
+def serve_cycle_request(policy: service_policy.ClockPolicy, store: Path) -> None:
+    found = requested_shutdown(policy, int(time.time()))
+    if found is None:
+        return
+    now = int(time.time())
+    event = stamp({"event": "cycle-request", **found}, now)
+    if found["status"] == "error":
+        to_stderr(json.dumps(event))
+    else:
+        STDOUT.write(event)
+    try:
+        record_observation(store, now, event)
+    except STORE_ERRORS as exc:
+        to_stderr(json.dumps(error_event("cycle-request-history", exc)))
 
 
 def run_cycle_start(args: argparse.Namespace) -> int:
