@@ -46,7 +46,9 @@ workflow call, covered by `tests/test_release.py`.
 - Fleet cycle: `cycle.py` is `cycle status`; `cycle_shutdown.py` asks every bound session to save
   and exit and `cycle_start.py` starts them again, both over the record in `cycle_record.py`;
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request
-  from the pause marker, which the paused service tick serves.
+  from the pause marker, which the paused service tick serves; `cycle_request_start.py`
+  is the note of a served request and the steps by which the ticks after the pause start that
+  shutdown's agents once.
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist

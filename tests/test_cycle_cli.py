@@ -12,7 +12,14 @@ import pytest
 
 from cycle_wire import CLOCK, ID, Wire
 from dispatch_fixture import Worker
-from slimemold import cli, clock_install, cycle_shutdown, service_policy
+from slimemold import (
+    cli,
+    clock_install,
+    cycle_request_start,
+    cycle_shutdown,
+    health,
+    service_policy,
+)
 from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.cycle_record import LOCK, NAME, Asked, Cycle, load, save
@@ -824,3 +831,266 @@ def test_the_log_shows_a_request_with_its_outcome_and_who_is_left(
 def outcome_of(record: Record) -> tuple[object, object, object]:
     shown = action(record)
     return shown["outcome"], shown["outcome_class"], shown["detail"]
+
+
+NOTE = cycle_request_start.NAME
+ALL_BACK = "Start after shutdown abcdef01: all 2 agents are running."
+
+
+@pytest.fixture
+def requested(stopped: Installed, monkeypatch: pytest.MonkeyPatch) -> Installed:
+    cycle_request_start.arm(stopped.state / NOTE, ID)
+
+    def ran_tick(*args: object) -> int:
+        stopped.reports.append(("tick", f"ran after {len(stopped.wire.launches)} launches"))
+        return 0
+
+    monkeypatch.setattr(cli, "run_tick", ran_tick)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    return stopped
+
+
+def start_events(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [event for event in events if event["event"] == "cycle-start"]
+
+
+def test_a_served_request_arms_the_start_for_its_shutdown_and_starts_nobody_while_paused(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask(installed)
+    events, _ = ticked(capsys)
+    assert "start" not in events[1]
+    assert cycle_request_start.load(installed.state / NOTE) == cycle_request_start.Note(REQUEST)
+    assert installed.wire.launched() == []
+
+
+def test_a_request_that_joins_an_earlier_shutdown_arms_the_start_for_that_shutdown(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.state.mkdir(parents=True)
+    save(installed.state / NAME, Cycle(ID, int(time.time()) - 60))
+    ask(installed)
+    ticked(capsys)
+    assert cycle_request_start.load(installed.state / NOTE) == cycle_request_start.Note(ID)
+
+
+def test_a_start_that_cannot_be_armed_is_said_in_the_request_event(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(path: Path, note: cycle_request_start.Note) -> None:
+        raise OSError("no space left")
+
+    monkeypatch.setattr(cycle_request_start, "save", full)
+    ask(installed)
+    events, err = ticked(capsys)
+    assert events[1]["status"] == "ended" and err == ""
+    assert events[1]["start"] == "not noted: no space left"
+    assert events[1] in logged(installed)
+
+
+def test_the_tick_after_the_pause_asks_the_agents_within_its_run_and_a_later_one_reports_them(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events, err = ticked(capsys)
+    assert start_events(events) == [{"event": "cycle-start", "cycle": ID, "status": "requested"}]
+    assert err == "" and requested.wire.launched() == ["alder", "birch"]
+    assert requested.wire.envs[0]["HOME"] == str(requested.home)
+    assert requested.reports == [("tick", "ran after 2 launches")]
+    rows = [r.entry for r in read(requested.state / HISTORY).records]
+    (asked,) = [e for e in rows if e.body.get("event") == "cycle-start"]
+    (began,) = [e for e in rows if e.kind == "run-start"]
+    assert asked.run_id == began.run_id and began.body["job"] == "clock-tick"
+
+    requested.wire.settle()
+    events, _ = ticked(capsys)
+    assert start_events(events) == [
+        {"event": "cycle-start", "cycle": ID, "status": "back", "reason": ALL_BACK}
+    ]
+    ((key, text),) = [report for report in requested.reports if report[0] != "tick"]
+    assert key.startswith("slimemold-cycle-start-") and text.endswith(ALL_BACK)
+    assert text.startswith("The clock's start after the requested shutdown is complete. ")
+    assert (requested.state / DONE).exists() and not (requested.state / NOTE).exists()
+    events, _ = ticked(capsys)
+    assert start_events(events) == [] and len(requested.wire.launches) == 2
+
+
+def test_a_tick_between_the_asking_and_the_agents_return_says_nothing_and_asks_nobody(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ticked(capsys)
+    events, _ = ticked(capsys)
+    assert start_events(events) == [] and len(requested.wire.launches) == 2
+    assert (requested.state / NOTE).exists()
+
+
+def test_a_pause_set_while_the_tick_starts_keeps_the_remaining_agents_down(
+    requested: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def pause_at_the_first_launch(argv: list[str]) -> None:
+        if argv[1] == "launch":
+            requested.marker.write_text("held")
+
+    requested.wire.before = pause_at_the_first_launch
+    events, _ = ticked(capsys)
+    assert start_events(events)[0]["status"] == "requested"
+    assert requested.wire.launched() == ["alder"]
+
+
+def test_nobody_is_started_while_the_pause_cannot_be_checked(
+    requested: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = service_policy.StartDecision("unavailable", "cannot read clock policy")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: unknown)
+    events, _ = ticked(capsys)
+    assert start_events(events)[0]["status"] == "requested"
+    assert requested.wire.launched() == []
+
+
+def test_a_shutdown_nobody_requested_is_not_started_by_the_clock(
+    stopped: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "run_tick", lambda *args: 0)
+    events, _ = ticked(capsys)
+    assert start_events(events) == [] and stopped.wire.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["nudge", "--as-clock", "--apply"], ["poll", "--as-clock", "--apply"], ["tick", "--as-clock"]],
+)
+def test_only_the_applied_service_tick_starts_after_a_request(
+    argv: list[str], requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("run_nudge", "run_poll_job"):
+        monkeypatch.setattr(cli, name, lambda *args: 0)
+    main(argv)
+    assert requested.wire.launched() == []
+    assert cycle_request_start.load(requested.state / NOTE) == cycle_request_start.Note(ID)
+
+
+@pytest.mark.parametrize("decision", ["paused", "unavailable"])
+def test_a_tick_that_may_not_start_leaves_the_note_and_starts_nobody(
+    decision: str, requested: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = service_policy.StartDecision(decision, "as the test says")  # type: ignore[arg-type]
+    monkeypatch.setattr(service_policy, "pause_decision", lambda marker: found)
+    assert main(TICK) == 0
+    assert requested.wire.calls == []
+    assert cycle_request_start.load(requested.state / NOTE) == cycle_request_start.Note(ID)
+
+
+def test_a_start_by_hand_takes_over_from_the_clock(
+    requested: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert not (requested.state / NOTE).exists() and load(requested.state / NAME) is not None
+    capsys.readouterr()
+    events, _ = ticked(capsys)
+    assert start_events(events) == [] and len(requested.wire.launches) == 2
+
+
+def test_the_start_waits_while_a_cycle_command_holds_the_lock(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with lock(requested.state / LOCK):
+        events, _ = ticked(capsys)
+    assert start_events(events) == [{"event": "cycle-start", "status": "busy-lock"}]
+    assert requested.wire.launched() == []
+    events, _ = ticked(capsys)
+    assert start_events(events)[0]["status"] == "requested"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("config", "refused", "no configured clock_recipients are allowed"),
+        ("record", "failed", "unreadable cycle record"),
+        ("services", "failed", "not as expected"),
+    ],
+)
+def test_a_start_that_cannot_be_made_is_reported_once_and_not_tried_again(
+    case: tuple[str, str, str],
+    requested: Installed,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broken, status, reason = case
+
+    def unexpected(*args: object) -> None:
+        raise TypeError("not as expected")
+
+    if broken == "config":
+        requested.config('["dusk"]')
+    elif broken == "record":
+        (requested.state / NAME).write_text("{")
+    else:
+        monkeypatch.setattr(cli, "cycle_services", unexpected)
+    events, _ = ticked(capsys)
+    (event,) = start_events(events)
+    assert event["status"] == status and reason in str(event["reason"])
+    (text,) = [text for key, text in requested.reports if key != "tick"]
+    assert text.startswith("The clock's start after the requested shutdown failed: ")
+    assert text.endswith("Run `slimemold cycle start` to see which agents are running.")
+    assert ("tick", "ran after 0 launches") in requested.reports
+    assert not (requested.state / NOTE).exists()
+    events, _ = ticked(capsys)
+    assert start_events(events) == [] and requested.wire.launched() == []
+
+
+def test_a_result_that_cannot_be_reported_is_said_as_an_event_on_stderr(
+    requested: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested.wire.running("alder", "new-alder")
+    requested.wire.running("birch", "new-birch")
+
+    def unsent(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("the room did not answer")
+
+    monkeypatch.setattr(cli, "send", unsent)
+    events, err = ticked(capsys)
+    assert start_events(events)[0]["status"] == "back"
+    problem = json.loads(err)
+    assert (problem["event"], problem["status"], problem["error"]) == (
+        "cycle-start-report",
+        "error",
+        "the room did not answer",
+    )
+
+
+def test_the_log_shows_how_a_start_after_a_request_went(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ticked(capsys)
+    requested.wire.settle()
+    ticked(capsys)
+    shown = [
+        outcome_of(record)
+        for record in read(requested.state / HISTORY).records
+        if record.entry.body.get("event") == "cycle-start"
+    ]
+    assert shown == [("requested", "pending", None), ("back", "ok", ALL_BACK)]
+
+
+def test_the_log_counts_a_start_that_failed_as_an_error_and_the_run_as_healthy(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (requested.state / NAME).write_text("{")
+    ticked(capsys)
+    records = read(requested.state / HISTORY).records
+    (failed,) = [r for r in records if r.entry.body.get("event") == "cycle-start"]
+    assert outcome_of(failed)[:2] == ("failed", "error")
+    assert health.reported_error(failed.entry.body) is None
+
+
+def test_a_start_by_hand_goes_on_when_the_note_is_a_directory(
+    requested: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    (requested.state / NOTE).unlink()
+    (requested.state / NOTE).mkdir()
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert requested.wire.launched() == ["alder", "birch"]
+    capsys.readouterr()
+    events, _ = ticked(capsys)
+    assert start_events(events) == []

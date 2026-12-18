@@ -681,7 +681,7 @@ Each such tick prints one `cycle-request` event after its `paused` event and wri
 - `ignored`: `reason` says why: `at` is in the future or 12 hours old, a field is not as described above, the marker mentions a request but is not one JSON object within the size limit, the clock may not read the marker, or the shared user or others could have written it.
 - `error`: asking failed, and `error` says how. This one is printed on stderr. The next tick takes the request up again; sessions already asked stay asked.
 
-Preview, nudge and poll never act on a request. If a shutdown a person began is still recorded, the request continues that record: `cycle` then differs from `request`, and the notices keep the earlier ID and its 12 hours. While a tick is asking, a `cycle` command typed by hand is refused with `another cycle command is running`; run it again a moment later. The sessions are started again as after any shutdown: lift the pause and run `cycle start`.
+Preview, nudge and poll never act on a request. If a shutdown a person began is still recorded, the request continues that record: `cycle` then differs from `request`, and the notices keep the earlier ID and its 12 hours. While a tick is asking, a `cycle` command typed by hand is refused with `another cycle command is running`; run it again a moment later. Once the pause is lifted the clock starts the sessions again by itself: see [the start after a shutdown on request](#the-start-after-a-shutdown-on-request).
 
 Two limits. The watchdog's own `pause` boots out the clock's LaunchAgent where its example configuration is used, and then no tick runs to serve a request: a request needs a pause that leaves the clock loaded. And `cycle.json` and these events are written by the shared user, so they tell another account what the clock saw, not that the sessions are gone: check the processes before powering off.
 
@@ -743,6 +743,31 @@ bellhop launch lead-a --from slimemold-clock --prompt "Start after the fleet shu
 ```
 
 When something of the old session is still there, attach to its tmux pane and close it first.
+
+### The start after a shutdown on request
+
+A shutdown the pause marker asked for needs no `cycle start`. While a tick serves the request it keeps a note of the shutdown's ID, `cycle.requested.json`, next to `cycle.json`. This holds as well when the request continued a shutdown a person had begun. Once starts are allowed again, because the marker was removed or the machine came up without it, the applied service ticks do in steps what `cycle start` does in one run, each step at the beginning of the tick's run and before its scheduled work:
+
+1. The first tick marks the note as asked and then starts the agents the shutdown recorded that are plainly not running, as `cycle start` does. It spends at most two minutes on the requests, checks before each one that starts are still allowed, and does not wait for the agents.
+2. Each later tick only looks at the fleet. It asks nobody: once the note is marked, no agent is asked again, whatever came of the first step.
+3. When every agent runs in a new session, or 300 seconds after the asking, the note is removed and the result is reported. After that no tick goes on with it, and `cycle start` is the way to continue.
+
+A shutdown begun with `cycle shutdown` that no request joined leaves no note and is started by hand as before. Running `cycle start` by hand removes the note first: the person takes over, and the clock asks nobody for that shutdown again. Removing `cycle.requested.json` by hand calls the automatic start off. The note has no end of life: a machine that stays off for a week is started when it comes up. A request served again for the same shutdown, after the pause was lifted and set anew before the result was in, makes the note new: the agents that are then not running are asked once more when that pause ends.
+
+Each step that has something to say writes one `cycle-start` event into the tick's run. It carries a `status` and, for `requested`, `back`, `overdue` and an `ignored` note that could be read, `cycle`, the shutdown's ID:
+
+- `requested`: the first step was made. Agents not started then are not started later: those that still ran their earlier session or whose state was unclear, those whose turn came after the two minutes or after starts were paused again, and those whose start Bellhop refused.
+- `back`: every agent in scope runs in a new session, or the shutdown recorded none, and the record is now `cycle.done.json`. `reason` is the last line `cycle start` would have printed, which says how many agents run.
+- `overdue`: 300 seconds after the asking at least one agent is not running, still runs its earlier session or could not be confirmed; `reason` is that last line. The record stays for `cycle start`.
+- `refused` or `failed`: the start could not be made or carried through, and `reason` says why. The note is removed. If it could not be removed, `reason` begins with `its note stays`, nothing is sent, and the next tick tries again. A `failed` start is not an `error` of the tick: the tick's own work goes on and its run stays healthy, so the alert and `slimemold log` are where it shows.
+- `ignored`: the note was dropped and nothing was started, because `cycle.json` is gone or records another shutdown, or because the note could not be read.
+- `busy-lock`: another `cycle` command is running; the next tick tries again.
+
+`back`, `overdue`, `refused` and `failed` are also sent to the [alerts](#alerts) room when one is configured, each as one line that names the clock's start and, where something is open, says to run `slimemold cycle start`. A line that cannot be sent is a `cycle-start-report` error event on stderr.
+
+When the note cannot be written while a request is served, that tick's `cycle-request` event carries one more field, `start`, with the text `not noted:` and the reason. Nothing else reports it: no start follows that shutdown, and it is started by hand.
+
+Three limits. Nothing keeps another starter away while a tick starts the agents, as with `cycle start`: a message to an agent that is not back yet can open a second session for it, so after an `overdue` start check for duplicates as described above. A tick that is killed while it asks leaves the note marked as asked, so the agents it did not reach are named in the `overdue` result and are not started. And the note and `cycle.json` are files of the shared user: a process on that account can write both, also before it exits, and have the clock start the configured agents the record names once starts are allowed, or remove the note and so call the start off. The first gives it nothing it could not do with Bellhop directly.
 
 ## Development
 

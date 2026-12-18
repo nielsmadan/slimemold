@@ -1,5 +1,5 @@
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -12,6 +12,7 @@ from slimemold.cycle_shutdown import EXIT_UNFINISHED, POLL, Console
 DONE = "cycle.done.json"
 LOOK_ERRORS = (ServiceError, ValueError, KeyError, OSError, subprocess.SubprocessError)
 NO_RECORD_REMEDY = "Without it this command starts nothing; start the agents by hand."
+AGAIN = "Run this again"
 ALONE = " Send them no message until the last line: a second start can open a second session."
 Presence = Literal["back", "earlier", "absent", "unclear"]
 Reply = Literal["requested", "failed", "unknown"]
@@ -134,7 +135,7 @@ def verdict(cycle: Cycle, final: Mapping[str, Observed], left_out: Sequence[str]
     back = sum(seen.presence == "back" for seen in final.values())
     return (
         f"{head}: {back} of {len(final)} agents are running; {open_}. "
-        "Run this again once it is clear. An agent whose state stays unclear has to be "
+        f"{AGAIN} once it is clear. An agent whose state stays unclear has to be "
         f"checked and started by hand; the README says how.{out}"
     )
 
@@ -159,7 +160,13 @@ def waited(
         console.sleep(min(POLL, left))
 
 
-def start(services: Starter, directory: Path, console: Console, run: str) -> tuple[int, str]:
+def start(
+    services: Starter,
+    directory: Path,
+    console: Console,
+    run: str,
+    held: Callable[[], str | None] = lambda: None,
+) -> tuple[int, str]:
     cycle = load(directory / NAME, NO_RECORD_REMEDY)
     if cycle is None:
         done = " The last start completed." if (directory / DONE).exists() else ""
@@ -171,6 +178,8 @@ def start(services: Starter, directory: Path, console: Console, run: str) -> tup
         f"Start after shutdown {cycle.id[:8]} of {begun}: {', '.join(names) or 'no agent'}."
         f"{ALONE if names else ''}"
     )
+    budget = console.wait if console.ask_within is None else console.ask_within
+    asking = console.elapsed() + budget
     deadline = console.elapsed() + console.wait
     first = looked(services, cycle, names)
     waiting: list[str] = []
@@ -178,9 +187,12 @@ def start(services: Starter, directory: Path, console: Console, run: str) -> tup
         if first[agent].presence != "absent":
             console.say(first_line(agent, first[agent]))
             continue
-        left = deadline - console.elapsed()
+        left = asking - console.elapsed()
         if left < 1:
-            console.say(f"{agent}: not started: the wait of {int(console.wait)} seconds is over")
+            console.say(f"{agent}: not started: the wait of {int(budget)} seconds is over")
+            continue
+        if reason := held():
+            console.say(f"{agent}: not started: {reason}")
             continue
         console.say(f"{agent}: starting")
         reply, detail = requested(services, cycle, agent, run, left)
