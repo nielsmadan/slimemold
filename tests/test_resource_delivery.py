@@ -1,0 +1,538 @@
+import sqlite3
+import stat
+from collections import deque
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from slimemold import resource_cases, resource_cases_store, resource_delivery, resource_history
+from slimemold.alerts import lock
+from slimemold.clock_io import CLOCK, JSON, ServiceError, Services
+from slimemold.resource_sample import ProcessReading, Sample
+
+CPU = "resource-" + "1" * 32
+MEMORY = "resource-" + "2" * 32
+MONITOR = "resource-monitor"
+START = 100_000
+NUDGE = 300
+
+
+@dataclass
+class Bellhop:
+    calls: list[tuple[str, ...]] = field(default_factory=list)
+    receipts: dict[str, JSON] = field(default_factory=dict)
+    states: deque[str] = field(default_factory=deque)
+    lose_acknowledgement: bool = False
+    before_call: Callable[[], None] | None = None
+    now: int = START
+
+    def call(self, *args: str, timeout: float = 12) -> JSON:
+        assert 0 < timeout <= resource_delivery.DELIVERY_SECONDS
+        self.calls.append(args)
+        if self.before_call is not None:
+            self.before_call()
+        if args[:2] == ("bellhop", "status"):
+            message = next(item for item in self.receipts.values() if item["id"] == args[2])
+            self.advance(message)
+            return {"messages": [message]}
+        assert args[:3] == ("bellhop", "launch", MONITOR)
+        assert "--no-wait" in args
+        assert args[args.index("--from") + 1] == CLOCK
+        key = args[args.index("--key") + 1]
+        assert args[args.index("--cause") + 1] == key
+        if key not in self.receipts:
+            message = {
+                "id": f"bh_{len(self.receipts) + 1:012x}",
+                "key": key,
+                "sender": CLOCK,
+                "target": {"kind": "agent", "agent": MONITOR},
+            }
+            self.advance(message)
+            self.receipts[key] = message
+        message = self.receipts[key]
+        if self.lose_acknowledgement:
+            self.lose_acknowledgement = False
+            raise ServiceError("Bellhop reply lost")
+        if message["state"] == "failed":
+            raise ServiceError("launch failed", {"message": message})
+        return {"message": message}
+
+    def advance(self, message: JSON) -> None:
+        message["state"] = self.states.popleft() if self.states else "sent"
+        if message["state"] == "sent":
+            message["sent_at"] = datetime.fromtimestamp(self.now, UTC).isoformat()
+
+
+@dataclass
+class Scenario:
+    config: Path
+    clock: Path
+    services: Services
+    bellhop: Bellhop
+    findings: list[JSON] = field(default_factory=list)
+    recent: list[JSON] = field(default_factory=list)
+    checks: tuple[resource_cases.CaseCheck, ...] = ()
+    tracked: frozenset[str] = frozenset()
+    issues: list[str] = field(default_factory=list)
+    pressure: str = "normal"
+    reading_age: int | None = 0
+
+    @property
+    def readings(self) -> Path:
+        return self.clock / "resources/readings.sqlite3"
+
+    @property
+    def ledger(self) -> Path:
+        return self.readings.with_name("delivery.sqlite3")
+
+    def report(self, path: Path) -> dict[str, object]:
+        assert path == self.readings
+        latest = (
+            None
+            if self.reading_age is None
+            else {
+                "at": self.bellhop.now - self.reading_age,
+                "pressure": self.pressure,
+                "issues": self.issues,
+            }
+        )
+        return {"latest": latest, "findings": self.findings, "recent_findings": self.recent}
+
+    def step(self, offset: int = 0, allowed: Callable[[str], bool] = lambda _: True) -> None:
+        self.bellhop.now = START + offset
+        resource_delivery.deliver(
+            self.config, self.clock, self.services, self.bellhop.now, allowed=allowed
+        )
+
+    def due_cases(
+        self,
+        path: Path,
+        now: int,
+        *,
+        limit: int = 32,
+        include: Callable[[resource_cases.CaseCheck], bool] | None = None,
+    ) -> tuple[resource_cases.CaseCheck, ...]:
+        assert path == self.readings
+        return tuple(
+            check
+            for check in self.checks
+            if check.due_at <= now and (include is None or include(check))
+        )[:limit]
+
+
+@pytest.fixture
+def configured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Scenario:
+    config = tmp_path / "config"
+    (config / "slimemold").mkdir(parents=True)
+    (config / "slimemold/resources.toml").write_text(f'monitor = "{MONITOR}"\n')
+    bellhop = Bellhop()
+    services = Services({}, frozenset({MONITOR, "other"}))
+    monkeypatch.setattr(Services, "call", bellhop.call)
+    return Scenario(config, tmp_path / "clock", services, bellhop)
+
+
+@pytest.fixture
+def scenario(configured: Scenario, monkeypatch: pytest.MonkeyPatch) -> Scenario:
+    result = configured
+    monkeypatch.setattr(resource_history, "delivery_report", result.report)
+    monkeypatch.setattr(resource_cases, "due_cases", result.due_cases)
+    monkeypatch.setattr(resource_cases, "tracked_cases", lambda _path, _ids: result.tracked)
+    return result
+
+
+def cpu() -> JSON:
+    return {"id": CPU, "kind": "process_cpu", "duration_seconds": 600}
+
+
+def memory(pressure: str, *, recovering: bool = False) -> JSON:
+    return {"id": MEMORY, "kind": "memory_pressure", "pressure": pressure, "recovering": recovering}
+
+
+def launches(scenario: Scenario) -> list[tuple[str, str]]:
+    return [
+        (args[args.index("--key") + 1], args[args.index("--prompt") + 1])
+        for args in scenario.bellhop.calls
+        if args[:2] == ("bellhop", "launch")
+    ]
+
+
+def test_missing_monitor_does_not_create_delivery_state(scenario: Scenario) -> None:
+    (scenario.config / "slimemold/resources.toml").unlink()
+    scenario.step()
+    assert not scenario.clock.exists()
+    assert scenario.bellhop.calls == []
+
+
+def test_monitor_configuration_has_one_agent_name(scenario: Scenario) -> None:
+    path = scenario.config / "slimemold/resources.toml"
+    path.write_text(f'monitor = "{MONITOR}"\nextra = true\n')
+    with pytest.raises(ValueError, match="must contain only monitor"):
+        scenario.step()
+
+
+def test_delivery_rechecks_pause_and_recipient_authority(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.services = Services({}, frozenset({"other"}))
+    scenario.step()
+    assert not scenario.clock.exists()
+    scenario.services = Services({}, frozenset({MONITOR}))
+    permission = iter([True, False])
+    scenario.step(allowed=lambda name: name == MONITOR and next(permission))
+    assert scenario.bellhop.calls == []
+    assert stat.S_IMODE(scenario.ledger.stat().st_mode) == 0o600
+    assert stat.S_IMODE(scenario.ledger.parent.stat().st_mode) == 0o700
+    scenario.step(NUDGE)
+    assert len(launches(scenario)) == 1
+    assert CPU in launches(scenario)[0][1]
+
+
+def test_busy_delivery_leaves_the_minute_history_alone(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.readings.parent.mkdir(mode=0o700, parents=True)
+    with lock(scenario.readings.with_name("delivery.lock")):
+        scenario.step()
+    assert scenario.bellhop.calls == []
+    assert not scenario.ledger.exists()
+    scenario.step(NUDGE)
+    assert len(launches(scenario)) == 1
+
+
+def test_draft_held_during_a_long_pause_can_be_sent_after_resume(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    permission = iter([True, False])
+    scenario.step(allowed=lambda _: next(permission))
+    scenario.step(resource_delivery.RETRY_WINDOW + NUDGE)
+    assert len(launches(scenario)) == 1
+    assert CPU in launches(scenario)[0][1]
+
+
+def test_lost_reply_replays_persisted_key_and_prompt(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.bellhop.lose_acknowledgement = True
+
+    def check_outbox() -> None:
+        with closing(sqlite3.connect(scenario.ledger, timeout=0)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            expected = launches(scenario)[-1][1]
+            assert db.execute("SELECT body FROM wakes").fetchall() == [(expected,)]
+
+    scenario.bellhop.before_call = check_outbox
+    with pytest.raises(ServiceError, match="reply lost"):
+        scenario.step()
+    scenario.step(NUDGE - 1)
+    assert len(launches(scenario)) == 1
+    scenario.step(NUDGE)
+    first, replay = launches(scenario)
+    assert first == replay
+    assert len(scenario.bellhop.receipts) == 1
+
+
+def test_definitive_failure_uses_distinct_bounded_backed_off_keys(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.bellhop.states.extend(["pending", "failed", "failed", "failed"])
+    scenario.step()
+    initial_key, initial_text = launches(scenario)[0]
+    scenario.step(NUDGE)
+    assert scenario.bellhop.calls[-1] == ("bellhop", "status", "bh_000000000001")
+    scenario.step(2 * NUDGE - 1)
+    assert len(launches(scenario)) == 1
+    scenario.step(2 * NUDGE)
+    scenario.step(4 * NUDGE - 1)
+    assert len(launches(scenario)) == 2
+    with pytest.raises(ServiceError, match="failed after 3 attempts"):
+        scenario.step(4 * NUDGE)
+    scenario.step(20 * NUDGE)
+    sent = launches(scenario)
+    assert [text for _, text in sent] == [initial_text] * 3
+    assert len({key for key, _ in sent}) == 3
+    assert sent[0][0] == initial_key
+
+
+def test_groups_findings_and_escalates_critical_before_one_followup(scenario: Scenario) -> None:
+    scenario.findings = [cpu(), memory("warning")]
+    scenario.step()
+    assert len(launches(scenario)) == 1
+    assert all(finding in launches(scenario)[0][1] for finding in (CPU, MEMORY))
+    scenario.findings = [cpu(), memory("critical")]
+    scenario.step(NUDGE)
+    scenario.findings = [cpu(), memory("critical", recovering=True)]
+    scenario.step(2 * NUDGE)
+    scenario.step(3 * NUDGE)
+    scenario.step(6 * NUDGE)
+    _, critical, followup = launches(scenario)
+    assert f"critical memory pressure {MEMORY}" in critical[1]
+    assert f"owner update on finding {CPU}" in followup[1]
+
+
+def test_critical_wake_can_retry_after_pressure_downgrades(scenario: Scenario) -> None:
+    scenario.findings = [memory("critical")]
+    scenario.bellhop.states.extend(["failed", "sent"])
+    scenario.step()
+    scenario.findings = [memory("warning")]
+    scenario.step(NUDGE)
+    scenario.step(4 * NUDGE)
+    first, retry, followup = launches(scenario)
+    assert first[1] == retry[1]
+    assert len({first[0], retry[0], followup[0]}) == 3
+    assert f"owner update on finding {MEMORY}" in followup[1]
+
+
+def test_scheduled_case_rechecks_use_separate_keys_and_survive_absence(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.tracked = frozenset({CPU})
+    scenario.step()
+    scenario.step(3 * NUDGE)
+    assert len(launches(scenario)) == 1
+    scenario.findings = []
+    scenario.checks = (resource_cases.CaseCheck(CPU, START + 4 * NUDGE),)
+    scenario.step(4 * NUDGE)
+    scenario.step(5 * NUDGE)
+    scenario.step(resource_delivery.RETENTION + 5 * NUDGE)
+    assert len(launches(scenario)) == 2
+    scenario.checks = (
+        resource_cases.CaseCheck(CPU, START + resource_delivery.RETENTION + 6 * NUDGE),
+    )
+    scenario.step(resource_delivery.RETENTION + 6 * NUDGE)
+    initial, first_check, later_check = launches(scenario)
+    assert len({initial[0], first_check[0], later_check[0]}) == 3
+    assert first_check[1] == later_check[1]
+    assert f"scheduled case {CPU}" in later_check[1]
+
+
+@pytest.mark.parametrize("receipt", ["sent", "pending"])
+def test_due_case_rounds_reach_beyond_the_first_sqlite_page(
+    configured: Scenario, receipt: str
+) -> None:
+    cases = [f"resource-{index:032x}" for index in range(1, 42)]
+    configured.bellhop.states.extend([receipt] * 3)
+    with (
+        resource_cases_store.locked(configured.readings) as db,
+        resource_cases_store.transaction(db),
+    ):
+        for index, finding in enumerate(cases, 1):
+            case = resource_cases_store.Case(
+                finding,
+                "test-boot",
+                index,
+                index,
+                None,
+                START,
+                1200,
+                0.8,
+                1.0,
+                0.9,
+                status="waiting",
+                next_check_at=START,
+                phase="term_sent",
+            )
+            resource_cases_store.save(db, case)
+
+    for offset in range(0, 4 * NUDGE, NUDGE):
+        sample = Sample("test-boot", START + offset, 60.0 + offset, "normal", (), {}, ())
+        assert resource_history.record(configured.readings, sample, {}, ()) is True
+        configured.step(offset)
+
+    prefix = "Review scheduled case "
+    batches = [text for _, text in launches(configured)]
+    notified = [
+        line.removeprefix(prefix).removesuffix(".")
+        for body in batches
+        for line in body.splitlines()
+        if line.startswith(prefix)
+    ]
+    assert notified == cases
+    assert len(batches) == 3
+
+
+def test_steady_due_cases_leave_time_to_check_a_pending_receipt(
+    scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = "bh_000000000001"
+    advance = scenario.bellhop.advance
+
+    def respond(message: JSON) -> None:
+        if message["id"] == pending:
+            message["state"] = "pending"
+        else:
+            advance(message)
+
+    monkeypatch.setattr(scenario.bellhop, "advance", respond)
+    rounds = resource_delivery.RETRY_WINDOW // NUDGE + 2
+    cases = [f"resource-{index:032x}" for index in range(rounds)]
+    for index, finding in enumerate(cases):
+        due = resource_cases.CaseCheck(finding, START + index * NUDGE)
+        scenario.checks = (*scenario.checks, due)
+        scenario.step(index * NUDGE)
+
+    assert len(scenario.bellhop.calls) == rounds
+    receipt_checks = [
+        index * NUDGE
+        for index, args in enumerate(scenario.bellhop.calls)
+        if args == ("bellhop", "status", pending)
+    ]
+    assert len(receipt_checks) > 1
+    assert receipt_checks[-1] <= resource_delivery.RETRY_WINDOW
+    assert [
+        line.split()[-1].removesuffix(".")
+        for _, body in launches(scenario)
+        for line in body.splitlines()
+        if line.startswith("Review scheduled case ")
+    ] == cases
+
+
+def test_missing_sampler_is_reported_once_and_rearms_after_recovery(scenario: Scenario) -> None:
+    scenario.reading_age = None
+    for offset in range(0, 3 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert scenario.bellhop.calls == []
+    for offset in range(3 * NUDGE, 6 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert len(launches(scenario)) == 1
+    assert "the minute sampler has no fresh reading" in launches(scenario)[0][1]
+    scenario.reading_age = 0
+    scenario.issues = ["sockets_unavailable", "process_inventory_partial"]
+    for offset in range(6 * NUDGE, 10 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert len(launches(scenario)) == 1
+    scenario.reading_age = resource_delivery.FRESH_SECONDS + 1
+    scenario.findings = [cpu()]
+    for offset in range(10 * NUDGE, 14 * NUDGE, NUDGE):
+        scenario.step(offset)
+    first, second = launches(scenario)
+    assert first[0] != second[0]
+    assert first[1] == second[1]
+
+
+def test_clock_gap_restarts_unobserved_coverage_timing(scenario: Scenario) -> None:
+    scenario.reading_age = None
+    scenario.step()
+    scenario.step(10 * NUDGE)
+    assert scenario.bellhop.calls == []
+    for offset in range(11 * NUDGE, 14 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert len(launches(scenario)) == 1
+
+
+def test_durable_attribution_loss_gets_one_coverage_notice(scenario: Scenario) -> None:
+    scenario.issues = ["process_inventory_partial", "local_inventory_partial"]
+    for offset in range(0, 3 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert scenario.bellhop.calls == []
+    scenario.issues = ["unreadable_launch_record"]
+    scenario.step(3 * NUDGE)
+    scenario.step(4 * NUDGE)
+    first = launches(scenario)[0]
+    assert "process ownership coverage is incomplete" in first[1]
+    scenario.issues = ["process_inventory_partial", "sockets_unavailable"]
+    for offset in range(5 * NUDGE, 9 * NUDGE, NUDGE):
+        scenario.step(offset)
+    assert launches(scenario) == [first]
+
+
+def test_resource_history_opens_critical_notice_on_second_sample(configured: Scenario) -> None:
+    first = Sample("test-boot", START, 60.0, "critical", (), {}, ())
+    second = Sample("test-boot", START + 60, 120.0, "critical", (), {}, ())
+    assert resource_history.record(configured.readings, first, {}, ()) is True
+    configured.step()
+    assert configured.bellhop.calls == []
+    assert resource_history.record(configured.readings, second, {}, ()) is True
+    configured.step(60)
+    assert len(launches(configured)) == 1
+    assert "Review critical memory pressure resource-" in launches(configured)[0][1]
+
+
+def test_critical_finding_outside_the_status_preview_is_delivered(configured: Scenario) -> None:
+    for minute in range(13):
+        elapsed = minute * 60
+        processes = tuple(
+            ProcessReading(index, 1, index, elapsed * 1_000_000_000, 1024, "worker")
+            for index in range(2, 260)
+        )
+        pressure = "critical" if minute >= 11 else "normal"
+        sample = Sample("test-boot", START + elapsed, float(elapsed), pressure, processes, {}, ())
+        assert resource_history.record(configured.readings, sample, {}, ()) is True
+
+    preview = resource_history.report(configured.readings)
+    assert preview["active_finding_count"] == 259
+    preview_findings = preview["findings"]
+    assert isinstance(preview_findings, list)
+    assert {item["kind"] for item in preview_findings} == {"process_cpu"}
+    found = resource_history.delivery_report(configured.readings)["findings"]
+    assert isinstance(found, list)
+    ident = next(item["id"] for item in found if item["kind"] == "memory_pressure")
+    assert resource_history.finding(configured.readings, ident) is not None
+    configured.step(12 * 60)
+    assert f"critical memory pressure {ident}" in launches(configured)[0][1]
+
+
+def test_defer_updates_due_at_and_keeps_critical_severity_prompt(scenario: Scenario) -> None:
+    scenario.findings = [memory("warning")]
+    scenario.step()
+    until = START + 5 * NUDGE
+    assert resource_delivery.schedule(scenario.readings, MEMORY, until, START) == {
+        "finding": MEMORY,
+        "due_at": until,
+    }
+    postponed = START + 7 * NUDGE
+    resource_delivery.schedule(scenario.readings, MEMORY, postponed, START)
+    resource_delivery.schedule(scenario.readings, MEMORY, postponed, START)
+    scenario.step(3 * NUDGE)
+    assert len(launches(scenario)) == 1
+    scenario.findings = [memory("critical")]
+    scenario.step(4 * NUDGE)
+    assert f"critical memory pressure {MEMORY}" in launches(scenario)[1][1]
+    scenario.step(5 * NUDGE)
+    scenario.step(7 * NUDGE - 1)
+    assert len(launches(scenario)) == 2
+    scenario.step(7 * NUDGE)
+    scenario.step(8 * NUDGE)
+    scenario.step(9 * NUDGE)
+    sent = launches(scenario)
+    assert len(sent) == 3
+    assert f"owner's update on finding {MEMORY}" in sent[-1][1]
+    assert len({key for key, _ in sent}) == 3
+
+
+def test_defer_holds_owner_wait_and_preserves_a_stop_recheck(scenario: Scenario) -> None:
+    scenario.findings = [cpu()]
+    scenario.tracked = frozenset({CPU})
+    scenario.step()
+    resource_delivery.schedule(scenario.readings, CPU, START + 6 * NUDGE, START)
+    scenario.checks = (resource_cases.CaseCheck(CPU, START + 3 * NUDGE, owner_wait=True),)
+    scenario.step(3 * NUDGE)
+    assert len(launches(scenario)) == 1
+    scenario.checks = (resource_cases.CaseCheck(CPU, START + 4 * NUDGE),)
+    scenario.step(4 * NUDGE)
+    assert f"scheduled case {CPU}" in launches(scenario)[1][1]
+    scenario.checks = (resource_cases.CaseCheck(CPU, START + 5 * NUDGE, owner_wait=True),)
+    scenario.step(6 * NUDGE)
+    assert len(launches(scenario)) == 3
+    assert f"owner's update on finding {CPU}" in launches(scenario)[2][1]
+
+
+def test_defer_requires_current_evidence_and_clears_after_resolution(scenario: Scenario) -> None:
+    scenario.findings = [{**cpu(), "kind": "session_cpu"}]
+    scenario.step()
+    until = START + 5 * NUDGE
+    with pytest.raises(ValueError, match="requires a future Unix timestamp"):
+        resource_delivery.schedule(scenario.readings, CPU, START, START)
+    scenario.reading_age = resource_delivery.FRESH_SECONDS + 1
+    with pytest.raises(ValueError, match="requires a fresh active finding"):
+        resource_delivery.schedule(scenario.readings, CPU, until, START)
+    scenario.reading_age = 0
+    resource_delivery.schedule(scenario.readings, CPU, until, START)
+    scenario.findings = []
+    scenario.recent = [{**cpu(), "status": "unknown"}]
+    scenario.step(NUDGE)
+    with closing(sqlite3.connect(scenario.ledger)) as db:
+        assert db.execute("SELECT due FROM reminders").fetchall() == [(until,)]
+    scenario.recent = [{**cpu(), "status": "resolved"}]
+    scenario.step(2 * NUDGE)
+    with closing(sqlite3.connect(scenario.ledger)) as db:
+        assert db.execute("SELECT due FROM reminders").fetchall() == []
+    scenario.step(5 * NUDGE)
+    assert len(launches(scenario)) == 1

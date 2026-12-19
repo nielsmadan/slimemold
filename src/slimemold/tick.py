@@ -47,12 +47,14 @@ class TickExpired(Exception):
 
 
 @contextmanager
-def watchdog() -> Iterator[None]:
+def watchdog(
+    seconds: int = MAX_TICK, message: str = "tick exceeded its 30-minute deadline"
+) -> Iterator[None]:
     def expire(*_: object) -> None:
-        raise TickExpired("tick exceeded its 30-minute deadline")
+        raise TickExpired(message)
 
     original = signal.signal(signal.SIGALRM, expire)
-    previous = signal.alarm(MAX_TICK)
+    previous = signal.alarm(seconds)
     try:
         yield
     finally:

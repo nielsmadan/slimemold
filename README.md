@@ -230,6 +230,40 @@ On enabled service nudges, a sequence of partial or unavailable inventories can 
 
 Only a complete inventory rearms the notice. The clock keeps the first and latest counted observations, one retry key and its outcome in `leftover-coverage-alerts.json`, separate from the individual alert keys. A gap does not change the key or rearm a settled notice. A failed send retries under that key when an incomplete scan still qualifies. Success and permanent outcomes settle the notice until coverage is complete. A damaged state file withholds coverage notices and is left for repair; it does not block individual alerts. Turning either opt-in off stops coverage notices without forgetting their state. Older builds ignore both coverage files.
 
+## Machine resources
+
+Schedule `slimemold resources sample` as a separate user job **every 60 seconds** on macOS. Run it as the fleet's account. A successful invocation is silent. Overlapping invocations skip the reading. The minute job continues measuring while starts are paused. Enable the job only after installing a version that provides the command, and unload it before reverting to an older version.
+
+```sh
+slimemold resources sample --json
+slimemold resources status --json
+slimemold resources status --finding FINDING --json
+slimemold resources history --limit 30 --json
+slimemold resources history --pid 1234 --since 1800000000 --json
+```
+
+The sampler keeps its own private database under the clock state directory's `resources/`. Use `--state-dir DIR` on these commands to isolate the readings. The report dates each sample and lists coverage issues. Inspect the boot and start timestamp alongside a PID when comparing readings. CPU is measured in fractions of a core using cumulative CPU time. Resident memory is measured in bytes. Memory pressure and file-table usage describe the machine as a whole. Process detail depends on what the service account can observe.
+
+A sustained process or verified session using 80% of a core for ten minutes opens a CPU finding. Warning memory pressure for five minutes or two critical readings opens a memory finding. A counter reaching 80% of a known limit for five minutes opens a counter finding. A reboot, sleep or a sampling gap interrupts the timing evidence. The report distinguishes ownership verified in this scan from ownership observed before a process reparented.
+
+To wake a resource monitor for findings, define its agent, put it on the service policy and sync configuration's clock recipient lists, and create `~/.config/slimemold/resources.toml`:
+
+```toml
+monitor = "resource-keeper"
+```
+
+An applied service nudge checks for findings and missing readings. It verifies the recipient and pause policy before sending. Sample storage works independently of this configuration.
+
+Inspect a suspect's descriptors and sockets with `slimemold resources inspect --boot UUID --pid PID --started-us MICROSECONDS --json`, using the identity from its reading. The report names any available per-process descriptor limit.
+
+The monitor asks a live owner about the work. When the owner gives an expected finish time, the monitor schedules a recheck with `slimemold resources defer FINDING --until UNIX_TIME`. A successor can run `slimemold resources adopt FINDING` directly from its bound session to claim the case. A pending result with `case_busy` gives the caller a retry time. Retry then to persist the requested operation. The monitor can use `slimemold resources follow FINDING` to recheck the evidence. Case actions always use the installed service account's clock state and bindings. An alternate `--state-dir` or `XDG_STATE_HOME` is for isolated sampling and reports.
+
+To authorize the monitor to stop eligible workloads, the administrator provisions `/etc/slimemold/resource-cleanup.toml` as a root-owned regular file writable only by root. The file accepts only the `monitor` key and must name the same agent as the wake configuration. A missing file, wrong owner or unsafe permissions withholds stop authority. Sampling, notification and investigation remain available.
+
+Only a verified exclusive workload of an ended fleet session is eligible for a stop. Its own CPU use must stay over the line for 20 continuous minutes, including ten minutes of verified absence. For each stop, the monitor classifies the exact workload and supplies `--disposition exclusive --evidence REF`. Use `run:<member nonce>` from the matched launch record or `dispatch:<attempt ID or receipt>` from its verified-ended dispatch. These identifiers use 32 lowercase hexadecimal digits. A Callboard message can document an exclusion or adoption. It rechecks adoption and exclusions before each action, including any escalation after the 30-second graceful exit period. A partial inventory, ambiguous ownership, missing lifetime identity or missing evidence leaves a case open for investigation.
+
+For a dispatched Codex job whose native session has yet to register, its supervisor can record an exclusive direct child before it detaches. Start `slimemold resources register-exclusive --boot BOOT --pid PID --started-us USEC --json` directly from that supervisor, using the observed child generation. Keep the returned run reference. Follow-up requires matching dispatch and launch records, confirmed exit of the supervisor and original launch, and the same CPU, ownership and exclusion checks.
+
 ## Daily digest
 
 The clock can send one summary a day. It is off until `digest.toml` exists beside the sync config:
