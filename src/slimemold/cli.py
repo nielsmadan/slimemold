@@ -1697,6 +1697,22 @@ class Posting:
         until = min(self.deadline, time.monotonic() + POLL_SEND_SECONDS * WORKER_SHARE)
         reach = worker_reach(self.delivery, until)
         snapshot = read_snapshot(self.delivery.paths.state_dir) if mine else None
+        dispatched = (
+            {
+                (pull["repo"], pull["number"], row["lead"])
+                for row in snapshot["attempts"]
+                for pull in row["pulls"]
+            }
+            if snapshot is not None
+            else set()
+        )
+        mine = [
+            n
+            for n in mine
+            if repos[n.repo].lead
+            or (n.repo.lower(), n.number, n.to) in dispatched
+            or poll_worker.slot(n) in ledger
+        ]
         back: list[Notice] = []
         for index, notice in enumerate(mine):
             if reach.stopped() is not None:

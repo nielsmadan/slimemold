@@ -71,6 +71,8 @@ def run(field: Field, ledger: Ledger | None = None) -> tuple[Step, Ledger]:
         (REPO, replace(RED, kind="conflict"), True),
         (None, RED, False),
         (replace(REPO, lead=None), RED, False),
+        (replace(REPO, lead=None, owners=("another", "lead")), RED, True),
+        (replace(REPO, lead=None, owners=("another",)), RED, False),
         (REPO, replace(RED, to="enki"), False),
         (REPO, replace(RED, kind="review"), False),
         (REPO, replace(RED, kind="merged"), False),
@@ -79,7 +81,7 @@ def run(field: Field, ledger: Ledger | None = None) -> tuple[Step, Ledger]:
         (replace(REPO, lead=None), replace(RED, to=None), False),
     ],
 )
-def test_only_an_unwritten_author_notice_to_the_configured_lead_is_looked_up(
+def test_only_unwritten_author_notices_to_a_configured_dispatcher_are_eligible(
     repo: Repo | None, notice: Notice, expected: bool
 ) -> None:
     assert applies(repo, notice) is expected

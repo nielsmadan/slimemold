@@ -349,7 +349,7 @@ slimemold pr claim https://github.com/owner/slimemold/pull/12
 
 The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
 
-All of that is for a repository with `owners`. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
+A worker that a listed owner dispatched uses [`slimemold spore claim`](#claiming-pull-requests) to record both its attempt and its dispatching owner. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
 
 GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
 
@@ -410,12 +410,12 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 ### A spore's own pull request
 
-In a repository with a `lead`, a finding the lead would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. When no attempt claimed the pull request, the lead is told as before, and no other store is read. Merges, review requests and everything in a repository without a `lead` are never looked up. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its Pi or Codex worker runs, the lead sees these findings only as `sent` rows in the history.
+In a watched repository, a finding the dispatching lead or owner would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. For a shared repository, the poll looks for the owner and PR together in the dispatch snapshot. If it finds no match or the snapshot is unavailable, the owner receives the finding directly. A finding already tracked in the worker delivery ledger continues through worker handling. Merges and review requests follow their usual routes. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its Pi or Codex worker runs, the lead sees these findings only as `sent` rows in the history.
 
 The worker is written to only when all of this holds in the same run:
 
 - **A harness that can be written to by session:** Pi and Codex. A Claude worker's findings go to its lead at once: Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked.
-- **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the lead that dispatched it is the repository's `lead`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
+- **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the dispatching agent is the configured `lead` or the claiming member of `owners`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
 - **Still the same processes:** every process pinned at its launch runs with the same start time, and each child still has its pinned parent.
 - **One route:** the worker's Callboard handle routes to its verified native session and no other handle does; `hooklinesinker sessions` reports that session under the pinned harness process; `bellhop agents --read-only` has no agent named like the handle or the session; and `bellhop sessions --read-only --session <id>` lists the session once, reachable, unbound and on its harness's own transport.
 - **Nothing moved meanwhile:** the dispatch store and Callboard's store are unchanged since they were read.
@@ -610,7 +610,10 @@ It prints `{"attempt": "...", "repo": "owner/widgets", "number": 12, "status": "
 the repository in lower case. The caller is found as for `spore finish`, and the claim is kept in
 the clock store's `dispatch.sqlite3`, bound to the attempt. The pull request must be in the
 task's own repository: the one in the installed `poll.toml` whose name is the task's project and
-whose `lead` dispatched it. Claiming again answers `already-claimed`. A pull request another
+whose `lead` or one of its `owners` dispatched it. For shared repositories the same command
+records the dispatching owner in `claims.json` for the poll. A conflicting owner claim is refused.
+If interrupted after recording the owner, the poll can already notify that owner. The same ready worker can retry
+the command to complete its claim. Claiming again answers `already-claimed`. A pull request another
 attempt holds is refused, and so is a new one once the attempt has finished or its lead has
 dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claimed URLs and
 `pull_holder(db, repo, number)` the task that holds one; a finish check that uses them reads
@@ -623,8 +626,7 @@ agent use one command for "this pull request is mine". There its `--config` only
 the repository has a lead, and `--state-dir` is not used.
 
 The claims are what the worker says is its own. They do not show that the list is complete,
-and there is no command to give one back: a claim made by mistake stays until the row is
-removed from the store by hand. While the worker runs, the poll sends it the findings about a
+and there is no command to give one back. A manual correction of a shared-repository claim must account for both the attempt row and the dispatching owner’s entry in `claims.json`. While the worker runs, the poll sends it the findings about a
 pull request it claimed ([A spore's own pull request](#a-spores-own-pull-request)).
 
 ### Reading dispatch attempts for health

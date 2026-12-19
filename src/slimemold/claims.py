@@ -46,9 +46,10 @@ def claimed(settings: Settings, claims: Claims, slug: str, number: int, agent: s
         raise ValueError(f"{slug} is not a repository the poll watches")
     if repo.lead is not None:
         raise ValueError(f"pull requests in {slug} belong to {repo.lead}; nothing to claim")
-    holder = claims.get(slug, {}).get(number)
-    if holder not in (None, agent):
-        raise ValueError(f"{slug}#{number} is already claimed by {holder}")
+    for known_slug, pulls in claims.items():
+        holder = pulls.get(number)
+        if known_slug.lower() == slug.lower() and holder not in (None, agent):
+            raise ValueError(f"{slug}#{number} is already claimed by {holder}")
     return {**claims, slug: {**claims.get(slug, {}), number: agent}}
 
 
@@ -58,9 +59,9 @@ def save(path: Path, claims: Claims) -> None:
 
 
 @contextmanager
-def locked(directory: Path) -> Iterator[None]:
+def locked(directory: Path, *, wait: bool = True) -> Iterator[None]:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory / "claims.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield

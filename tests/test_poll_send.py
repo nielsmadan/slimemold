@@ -9,15 +9,26 @@ from pathlib import Path
 
 import pytest
 
-from poll_worker_fixture import ATTEMPT, HANDLE, KEY, NONCE, SID, WRITTEN, Field, message, ok, snap
-from slimemold import cli, poll_memory, poll_worker, service_policy
+from poll_worker_fixture import (
+    ATTEMPT,
+    HANDLE,
+    KEY,
+    NONCE,
+    SID,
+    WRITTEN,
+    Field,
+    message,
+    ok,
+    snap,
+)
+from slimemold import claims, cli, poll_memory, poll_worker, service_policy
 from slimemold.alerts import Alert, lock, sender_executable
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
 from slimemold.dispatch import Request, record_request
 from slimemold.events import Sink
-from slimemold.poll import Pull, Review, Snapshot
+from slimemold.poll import Merge, Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import TRIES
 from slimemold.poll_memory import Memory, Notice
@@ -47,6 +58,7 @@ class World:
         self.config.write_text(CONFIG)
         self.state = tmp_path / "state"
         self.pulls: tuple[Pull, ...] = ()
+        self.merges: tuple[Merge, ...] = ()
         self.main_checks = "SUCCESS"
         self.dms: list[tuple[str, str]] = []
         self.alerts: list[tuple[str, str, str]] = []
@@ -74,7 +86,7 @@ class World:
         since: str | None = None,
         expired: Callable[[], bool] = lambda: False,
     ) -> Snapshot:
-        return Snapshot("m", self.main_checks, None, self.pulls, ())
+        return Snapshot("m", self.main_checks, None, self.pulls, self.merges)
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
         sender_executable(command)
@@ -739,6 +751,45 @@ def counts(world: World) -> object:
 
 def shown(seen: Seen, *names: str) -> list[tuple[object, ...]]:
     return [tuple(event.get(name) for name in ("status", *names)) for event, _ in seen]
+
+
+def test_shared_repo_poll_routes_only_the_workers_claim(world: World, field: Field) -> None:
+    world.config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]\nmerged = ["ops"]'))
+    assert world.run() == 0
+    claims.save(world.state / claims.NAME, {"o/n": {7: "lead", 8: "lead"}})
+    world.pulls = (pull(checks="FAILURE"), pull(number=8, checks="FAILURE"))
+    assert world.run() == 0
+    assert field.sends == [(SID, poll_worker.text(RED), KEY)]
+    assert [text.splitlines()[1:] for _, text in world.dms] == [
+        ["- o/n#8 has failed checks: https://github.com/o/n/pull/8"]
+    ]
+
+    world.dms.clear()
+    world.pulls = ()
+    world.merges = (Merge(7, "dev", "2099-01-02T00:00:00Z"),)
+    assert world.run() == 0
+    assert sorted(world.dms) == [
+        (
+            to,
+            "From the clock, about pull requests:\n- o/n#7 was merged: https://github.com/o/n/pull/7",
+        )
+        for to in ("lead", "ops")
+    ]
+    assert field.sends == [(SID, poll_worker.text(RED), KEY)]
+
+
+def test_direct_shared_owner_claim_does_not_depend_on_dispatch(
+    world: World, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+    assert world.run() == 0
+    claims.save(world.state / claims.NAME, {"o/n": {7: "lead"}})
+    field.snapshot = None
+    monkeypatch.setattr(cli, "WORKER_SHARE", 0)
+    world.pulls = (pull(checks="FAILURE"),)
+    assert world.run() == 0
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert field.sends == []
 
 
 def test_a_spores_red_pull_request_is_told_to_the_spore_and_the_review_to_its_reviewer(

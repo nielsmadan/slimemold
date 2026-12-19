@@ -25,6 +25,9 @@ class Repo:
     merged: tuple[str, ...]
     requested: str = AFTER
 
+    def owned_by(self, agent: str | None) -> bool:
+        return agent is not None and (agent == self.lead or agent in self.owners)
+
 
 @dataclass(frozen=True)
 class Settings:

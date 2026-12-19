@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import Mock
 
 import pytest
 
 from dispatch_fixture import STAMP, Worker
-from slimemold import attempt_drop, attempt_finish, attempt_members, attempt_readiness, cli
+from slimemold import attempt_drop, attempt_finish, attempt_members, attempt_readiness, claims, cli
 from slimemold.attempt_finish import Completion, Dropped, FinishReport, Task, finish_attempt
 from slimemold.attempt_pulls import claim_pull, claimed_pulls, pull_holder
 from slimemold.dispatch import transaction
@@ -219,6 +221,71 @@ def installed(ready: Worker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(cli, "poll_config_path", lambda: config)
     monkeypatch.setattr(attempt_readiness, "session_command", ready.call)
     return ready
+
+
+@ONE_HARNESS
+def test_shared_repo_claim_records_dispatcher_for_the_poll_and_accepts_the_merge(
+    installed: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = cli.poll_config_path()
+    config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "lead"]'))
+    path = installed.directory / claims.NAME
+    claims.save(path, {REPO: {12: "lead"}, REPO.upper(): {13: "other"}})
+    assert cli.main(["spore", "claim", NEXT]) == 1
+    assert "already claimed by other" in capsys.readouterr().err
+    task = Task(installed.attempt, "project", "work", "lead")
+    assert held(installed, task) == frozenset()
+
+    assert cli.main(["spore", "claim", PULL]) == 0
+    assert cli.main(["spore", "claim", PULL]) == 0
+    assert [json.loads(row)["status"] for row in capsys.readouterr().out.splitlines()] == [
+        "claimed",
+        "already-claimed",
+    ]
+    assert claims.load(path) == {REPO: {12: "lead"}, REPO.upper(): {13: "other"}}
+    assert held(installed, task) == {PULL}
+
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    oid = "a" * 40
+    reply = json.dumps({"state": "MERGED", "url": PULL, "mergeCommit": {"oid": oid}})
+
+    monkeypatch.setattr(
+        "slimemold.attempt_merges.subprocess.run",
+        Mock(return_value=CompletedProcess([], 0, stdout=reply.encode())),
+    )
+    assert cli.main(["spore", "accept", installed.attempt, "--merged", PULL]) == 0
+    assert cli.main(["spore", "finish", "--merged", PULL, oid, "--summary", "Verified."]) == 0
+
+
+@ONE_HARNESS
+def test_interrupted_owner_record_can_be_completed_by_the_same_attempt(
+    installed: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = cli.poll_config_path()
+    config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "lead"]'))
+    path = installed.directory / claims.NAME
+    save = claims.save
+
+    def interrupted(path: Path, data: claims.Claims) -> None:
+        save(path, data)
+        raise OSError("interrupted after recording the owner")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "save", interrupted)
+        assert cli.main(["spore", "claim", PULL]) == 1
+    assert claims.load(path) == {REPO: {12: "lead"}}
+    task = Task(installed.attempt, "project", "work", "lead")
+    assert held(installed, task) == frozenset()
+    assert cli.main(["spore", "claim", PULL]) == 0
+    assert held(installed, task) == {PULL}
+
+
+@ONE_HARNESS
+def test_unlisted_dispatcher_cannot_claim_a_shared_repo(installed: Worker) -> None:
+    config = cli.poll_config_path()
+    config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "another"]'))
+    assert cli.main(["spore", "claim", PULL]) == 1
+    assert held(installed, Task(installed.attempt, "project", "work", "lead")) == frozenset()
 
 
 @ONE_HARNESS
