@@ -9,8 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from poll_worker_fixture import ATTEMPT, HANDLE, KEY, NONCE, SID, WRITTEN, Field, message, ok, snap
-from slimemold import cli, poll_memory, poll_worker, service_policy
+from poll_worker_fixture import (
+    ATTEMPT,
+    HANDLE,
+    KEY,
+    NONCE,
+    SID,
+    WRITTEN,
+    Field,
+    message,
+    ok,
+    snap,
+)
+from slimemold import claims, cli, poll_memory, poll_worker, service_policy
 from slimemold.alerts import Alert, lock, sender_executable
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
@@ -739,6 +750,32 @@ def counts(world: World) -> object:
 
 def shown(seen: Seen, *names: str) -> list[tuple[object, ...]]:
     return [tuple(event.get(name) for name in ("status", *names)) for event, _ in seen]
+
+
+def test_shared_repo_poll_routes_only_the_workers_claim(world: World, field: Field) -> None:
+    world.config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+    assert world.run() == 0
+    claims.save(world.state / claims.NAME, {"o/n": {7: "lead", 8: "lead"}})
+    world.pulls = (pull(checks="FAILURE"), pull(number=8, checks="FAILURE"))
+    assert world.run() == 0
+    assert field.sends == [(SID, poll_worker.text(RED), KEY)]
+    assert [text.splitlines()[1:] for _, text in world.dms] == [
+        ["- o/n#8 has failed checks: https://github.com/o/n/pull/8"]
+    ]
+
+
+def test_direct_shared_owner_claim_does_not_depend_on_dispatch(
+    world: World, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+    assert world.run() == 0
+    claims.save(world.state / claims.NAME, {"o/n": {7: "lead"}})
+    field.snapshot = None
+    monkeypatch.setattr(cli, "WORKER_SHARE", 0)
+    world.pulls = (pull(checks="FAILURE"),)
+    assert world.run() == 0
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert field.sends == []
 
 
 def test_a_spores_red_pull_request_is_told_to_the_spore_and_the_review_to_its_reviewer(

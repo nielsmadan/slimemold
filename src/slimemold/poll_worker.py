@@ -70,8 +70,7 @@ Ledger = Mapping[str, Entry]
 def applies(repo: Repo | None, notice: Notice) -> bool:
     return (
         repo is not None
-        and repo.lead is not None
-        and notice.to == repo.lead
+        and repo.owned_by(notice.to)
         and notice.kind in KINDS
         and notice.number is not None
         and notice.message is None

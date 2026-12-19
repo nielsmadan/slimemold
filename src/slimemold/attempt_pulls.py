@@ -1,9 +1,10 @@
 import sqlite3
 from pathlib import Path
 
+from slimemold import claims
 from slimemold.attempt_finish import Task, finish_writer, ready_caller
 from slimemold.attempt_readiness import Call
-from slimemold.poll import Settings
+from slimemold.poll import Repo, Settings
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_pulls (
@@ -41,15 +42,16 @@ def pull_holder(db: sqlite3.Connection, slug: str, number: int) -> Task | None:
     return None if row is None else Task(*row)
 
 
-def check_scope(settings: Settings, slug: str, task: Task) -> None:
+def check_scope(settings: Settings, slug: str, task: Task) -> Repo:
     repo = next((repo for repo in settings.repos if repo.slug.lower() == slug.lower()), None)
     if repo is None:
         raise ValueError(f"{slug} is not a repository the poll watches")
-    if repo.lead != task.lead or repo.slug.partition("/")[2].lower() != task.project:
+    if not repo.owned_by(task.lead) or repo.slug.partition("/")[2].lower() != task.project:
         raise ValueError(
             f"{slug} is not the repository of this attempt's task "
             f"({task.project}, dispatched by {task.lead})"
         )
+    return repo
 
 
 def closed(db: sqlite3.Connection, task: Task) -> str | None:
@@ -71,20 +73,26 @@ def claim_pull(
     directory: Path, slug: str, number: int, settings: Settings, call: Call
 ) -> tuple[Task, bool]:
     task, session, launch = ready_caller(directory)
-    check_scope(settings, slug, task)
+    repo = check_scope(settings, slug, task)
     with finish_writer(directory, task, session, launch, call) as db:
         db.execute(SCHEMA)
         held = pull_holder(db, slug, number)
-        if held == task:
-            return task, False
-        if held is not None:
-            raise ValueError(
-                f"{slug}#{number} is already claimed by the attempt for task {held.task}"
+        if held != task:
+            if held is not None:
+                raise ValueError(
+                    f"{slug}#{number} is already claimed by the attempt for task {held.task}"
+                )
+            if reason := closed(db, task):
+                raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+            db.execute(
+                "INSERT INTO attempt_pulls(repo, number, attempt_id) VALUES(?,?,?)",
+                (slug.lower(), number, task.attempt_id),
             )
-        if reason := closed(db, task):
-            raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
-        db.execute(
-            "INSERT INTO attempt_pulls(repo, number, attempt_id) VALUES(?,?,?)",
-            (slug.lower(), number, task.attempt_id),
-        )
-        return task, True
+        if repo.owners:
+            path = directory / claims.NAME
+            with claims.locked(directory, wait=False):
+                current = claims.load(path)
+                after = claims.claimed(settings, current, repo.slug, number, task.lead)
+                if after != current:
+                    claims.save(path, after)
+        return task, held is None
