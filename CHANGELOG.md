@@ -6,6 +6,64 @@ User-facing changes to slimemold. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.4.0 - 2026-12-19
+
+### Features
+
+- Tell one owner about a red default branch (#48)
+- Show which repository a poll entry in the log is about (#49)
+- Preview the dependency updates that wait for the maintainer (#53)
+- List waiting dependency updates in the daily digest (#54)
+- Start and recover a dispatch attempt (#55)
+- Verify dispatch startup replies (#56)
+- Record a finish receipt for a ready worker (#57)
+- Verify process exit after a finish receipt (#58)
+- Request graceful shutdown of a finished worker (#59)
+- Expose dispatch attempts for health (#60)
+- Recognize dispatched workers in leftover checks (#61)
+- Expose dispatch start and readiness evidence (#62)
+- Record the readiness deadline before starting a worker (#67)
+- Alert on sustained gaps in leftover coverage (#68)
+- Recognize Claude spore attempts (#70)
+- Launch Claude spores through the fleet launcher (#71)
+- Show what still runs and is unsaved before a shutdown (#72)
+- Ask every fleet session to save and exit before a shutdown (#73)
+- Start the fleet again from the shutdown's record (#75)
+- Let spores answer their startup check (#79)
+- Let a repository's authors review their own pull requests (#80)
+- Record drop decisions for dispatched attempts (#81)
+- Report completion of a dropped task (#82)
+- Let a dispatched attempt claim the pull requests of its task (#83)
+- Let a dispatched worker claim its pull request with pr claim (#84)
+- Close a finished Codex spore gracefully (#85)
+- Show unmanaged sessions in terminal commands (#91)
+- Advance worker startup from its dispatch receipt (#93)
+- Add the Codex dispatch process spawner (#95)
+- Start a Codex spore from its dispatch receipt (#97)
+- Close a finished Codex spore (#98)
+- Finish diagnosis tasks against lead-checked findings (#99)
+- Observe merged pull requests for a spore (#100)
+- Record verified merges for an accepted spore task (#101)
+- Report a spore task finished by merged pull requests (#102)
+- Show each spore attempt's lead and claimed pull requests in the dispatch snapshot (#103)
+- Shut the fleet down when the pause marker asks for it (#96)
+
+### Fixes
+
+- Start the Claude adapter without resolving a host name (#47)
+- Acquire the finish commit lock before recording a receipt (#63)
+- Reconcile failed dispatch starts (#64)
+- Name the reviewer already asked in the poll preview (#66)
+- Tell the person starting the fleet to run it alone (#77)
+- Prune expired launch records (#86)
+- Keep a shutdown's verdict when the session store or the process list cannot be read (#87)
+- Attach unmanaged sessions by Callboard handle (#88)
+- Attach unmanaged sessions opened over SSH (#89)
+- Tell each worker its assigned Callboard handle (#90)
+- Keep paused dispatch requests retryable (#92)
+- Stop cycle status counting a binding whose process has ended as a running session (#94)
+- Show verified spore task names in sessions (#104)
+
 ## 0.3.0 - 2026-12-14
 
 ### Features
