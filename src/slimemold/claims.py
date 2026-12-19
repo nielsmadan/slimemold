@@ -46,9 +46,10 @@ def claimed(settings: Settings, claims: Claims, slug: str, number: int, agent: s
         raise ValueError(f"{slug} is not a repository the poll watches")
     if repo.lead is not None:
         raise ValueError(f"pull requests in {slug} belong to {repo.lead}; nothing to claim")
-    holder = claims.get(slug, {}).get(number)
-    if holder not in (None, agent):
-        raise ValueError(f"{slug}#{number} is already claimed by {holder}")
+    for known_slug, pulls in claims.items():
+        holder = pulls.get(number)
+        if known_slug.lower() == slug.lower() and holder not in (None, agent):
+            raise ValueError(f"{slug}#{number} is already claimed by {holder}")
     return {**claims, slug: {**claims.get(slug, {}), number: agent}}
 
 

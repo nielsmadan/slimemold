@@ -230,7 +230,7 @@ def test_shared_repo_claim_records_dispatcher_for_the_poll_and_accepts_the_merge
     config = cli.poll_config_path()
     config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "lead"]'))
     path = installed.directory / claims.NAME
-    claims.save(path, {REPO: {12: "lead", 13: "other"}})
+    claims.save(path, {REPO: {12: "lead"}, REPO.upper(): {13: "other"}})
     assert cli.main(["spore", "claim", NEXT]) == 1
     assert "already claimed by other" in capsys.readouterr().err
     task = Task(installed.attempt, "project", "work", "lead")
@@ -242,7 +242,7 @@ def test_shared_repo_claim_records_dispatcher_for_the_poll_and_accepts_the_merge
         "claimed",
         "already-claimed",
     ]
-    assert claims.load(path) == {REPO: {12: "lead", 13: "other"}}
+    assert claims.load(path) == {REPO: {12: "lead"}, REPO.upper(): {13: "other"}}
     assert held(installed, task) == {PULL}
 
     monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
