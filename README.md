@@ -456,7 +456,7 @@ slimemold dispatch --project widgets --task fix-title --profile routine --brief 
 
 The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
 
-The dispatching lead can start a Codex request and advance its startup check from the same bound agent, including after a session restart.
+The dispatching lead can start a Codex or Pi request and advance its startup check from the same bound agent, including after a session restart.
 
 ```sh
 slimemold spore start RECEIPT
@@ -464,7 +464,7 @@ slimemold spore start RECEIPT
 
 Run it again with the same receipt while the JSON `state` is `waiting`. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
 
-For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and Codex home. The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. On a first launch, Slime Mold creates Bellhop’s private runtime directory if it is missing. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
+For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and harness home (`homes.codex` or `homes.pi`). The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. A Pi profile uses `harness = "pi"` and a `provider/model` value. The `fleet-pi` wrapper passes that model and the profile's effort to Pi as `--model` and `--thinking`. Choose a model and thinking level supported by the installed Pi and its provider. An unknown profile is refused before launch. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. On a first launch, Slime Mold creates Bellhop’s private runtime directory if it is missing. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
 
 A controller advances one receipt with `slimemold.attempt_start.advance_startup(directory, receipt, launcher, call, deadline=...)`. On success the call returns the attempt ID and its current status. If a service command raises an error, retry with the same receipt. A hold on a new start returns a `StartDecision` with the reason. A previously admitted attempt continues its handshake during a hold. Its `Readiness` state is `waiting`, `ready` or `failed`. Retry a waiting receipt to reconcile the original launch and confirm its startup challenge. A ready result records the completed handshake. Supply the process spawner and service command runner for the same environment as the dispatch store. The runner for the installed services is `slimemold.attempt_readiness.session_command`.
 
@@ -479,6 +479,8 @@ Before marking a new start, the controller checks the installed start policy. A 
 The controller commits the initial readiness exchange and the start marker together before invoking the launcher. If the write fails, the caller can retry the same receipt. A retry recovers the original deadline and process pins, including after the controller exits immediately after pinning. The controller checks the saved deadline again after commit. If the deadline has passed by then, the marker stays committed, the launcher receives zero calls, and a retry recovers the same attempt. Supply a `FleetLauncher` with the fixture’s model profiles, absolute role file, runtime directory and process spawner. For Claude, set the launcher's `claude_mcp_config` to the absolute path of Bellhop’s installed or exported `bellhop-mcp.json`. The launcher passes the role file and the saved task brief separately. Only the caller that commits the start marker invokes the fleet launcher. A retry uses the recorded launcher PIDs and start times to verify the Pi process, Claude host and child, or both Codex members. The result contains the attempt ID and its process pins, or `launch=None` while the evidence is incomplete. If the caller loses the launcher reply before saving those generations, the attempt stays pending across retries.
 
 For Codex, pass `slimemold.codex_spawn.CodexSpawner(directory, cwd, env)` as the `spawn` callable, using the same `directory` as `advance_startup`. Supply `fleet-codex` and tmux 3.2 or newer on `PATH`, the configured `CODEX_HOME`, and `BELLHOP_RUNTIME_DIR` matching the launch plan's runtime directory if the launcher uses it. Use a private runtime directory whose path and contents cannot be replaced by untrusted users, including through filesystem ACLs. The app-server starts separately; the terminal runs on its own foreground tmux server, which is the terminal's recorded launcher root. This keeps ancestry verifiable after the controller returns. Its `.tmux` socket sits beside the Codex endpoint, is never reused, and is removed when the terminal ends normally if the socket still belongs to that launch. The terminal reads its arguments from a private file it removes before executing the launcher. If terminal setup fails after the app-server has started, the controller retains the observed server root, propagates the error, and does not start a second pair for the same receipt.
+
+Pi uses the configured `fleet-pi` wrapper and the same tmux 3.2 or newer requirement. Its private tmux server is the launcher root, and the Pi process is the only pinned worker process. The wrapper loads Slime Mold's Pi adapter and starts the native session with the attempt UUID. Retry a lost reply with the same receipt. If the launcher generation was recorded, the retry can verify the original Pi session.
 
 The lower-level fixture API `start_waiting(directory, receipt, launcher)` remains available for exercising the launcher on its own. A controller refuses an earlier start that has no saved readiness exchange.
 
@@ -578,9 +580,9 @@ The fixture controller calls `slimemold.attempt_exit.verify_exit(directory, fini
 
 A fixture launcher can call `accept_shutdown(directory, current_session, request_close)` in its owner process. Supply a function that reads the current native session ID and a short callback bound to the launch's original handles. The callback receives the finish receipt as its idempotency key. Coalesce repeats if it queued the close before losing the acknowledgment. The callback runs under the dispatch transaction and must return before waiting for exit or calling back into the store.
 
-The Codex host uses the launcher roots in the dispatch store to pair the terminal with its own server. Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs. To accept a stored finish receipt, the host checks the native transport and all four pinned process generations, then asks HooklineSinker to match the receipt's native session to the pinned server. At the close boundary it checks the paired host connection and process exit watches again. These are separate observations. If observation times out or the store is busy, the next poll checks again. The host drains its own server, then lets the paired terminal host close its own terminal after a clean server exit. A partial pair cannot start a drain; `verify_exit` reports any survivors. If writing the acknowledgment fails after the drain was queued, the host retries the write without sending another signal. The controller may see `requested` followed by `exited` if the processes end before it sees a saved `accepted`.
+The Codex host uses the launcher roots in the dispatch store to pair the terminal with its own server. To accept a stored finish receipt, the host checks the native transport and all four pinned process generations, then asks HooklineSinker to match the receipt's native session to the pinned server. At the close boundary it checks the paired host connection and process exit watches again. These are separate observations. If observation times out or the store is busy, the next poll checks again. The host drains its own server, then lets the paired terminal host close its own terminal after a clean server exit. A partial pair cannot start a drain; `verify_exit` reports any survivors. If writing the acknowledgment fails after the drain was queued, the host retries the write without sending another signal. The controller may see `requested` followed by `exited` if the processes end before it sees a saved `accepted`.
 
-### Closing a finished Codex spore
+### Closing a finished spore
 
 From the dispatching lead's bound session, pass the receipt returned by `spore finish`:
 
@@ -588,15 +590,20 @@ From the dispatching lead's bound session, pass the receipt returned by `spore f
 slimemold spore close FINISH_RECEIPT
 ```
 
-The JSON contains `receipt` and `state`. `requested` means the request is stored for the
-Codex host; `accepted` means the host queued the graceful close. Neither proves exit. Only
-`exited` means the controller verified every original pinned process generation is gone.
-The command returns after one check. Retry with the same finish receipt while pending or
-after a restart; the current bound session of the same lead can recover the saved result.
+The JSON contains `receipt` and `state`. `requested` means the request is stored.
+`accepted` means the worker's adapter queued a graceful close. `exited` means the
+controller verified that every original pinned process generation is gone. The command
+returns after one check. Retry with the same finish receipt while pending or after a restart.
+The current bound session of the same lead can recover the saved result.
 
-The command uses the same clock and Bellhop stores under `XDG_STATE_HOME` as `spore drop`.
-It refuses other callers, unknown finish receipts and non-Codex attempts. It does not start
-a session or force one to quit.
+The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
+pinned process and native session before requesting its own graceful shutdown. A session
+replacement cannot consume the old session's close request. A quick exit can move the receipt
+from `requested` directly to `exited` before the acknowledgment is saved.
+
+Close supports Codex and Pi and uses the same clock and Bellhop stores under `XDG_STATE_HOME`
+as `spore drop`. Only the dispatching lead can close a known finish receipt.
+Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs.
 
 ### Claiming pull requests
 

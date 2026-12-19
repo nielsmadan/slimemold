@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS attempt_shutdowns (
 type ShutdownState = Literal["requested", "accepted", "exited"]
 
 
-def close_codex(directory: Path, finish_receipt: str, caller: Callable[[], str]) -> ShutdownState:
+def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str]) -> ShutdownState:
     checked_id(finish_receipt, "finish receipt")
     lead = caller()
     with transaction(directory, initialize=False, read_only=True) as db:
@@ -40,8 +40,8 @@ def close_codex(directory: Path, finish_receipt: str, caller: Callable[[], str])
     owner, harness = row
     if owner != lead:
         raise ValueError("only the dispatching lead can close this receipt")
-    if harness != "codex":
-        raise ValueError("spore close currently requires a Codex spore")
+    if harness not in ("codex", "pi"):
+        raise ValueError("spore close currently requires a Codex or Pi spore")
 
     def confirm_lead() -> None:
         if caller() != lead:

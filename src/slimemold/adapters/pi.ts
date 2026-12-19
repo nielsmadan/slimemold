@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 type Binding = { pid: number; session: string; agent: string; start: string };
 const run = promisify(execFile);
@@ -103,6 +103,51 @@ function launchNotes(pi: ExtensionAPI, python: string) {
       writer.unref();
     } catch { }
   }, end => { process.once('exit', end); });
+  registerSporeClose(pi, SLIMEMOLD_LAUNCH_AGENT, async (session, receipt) => {
+    const args = ['-I', '-m', 'slimemold.pi_shutdown', SLIMEMOLD_LAUNCH_AGENT, SLIMEMOLD_LAUNCH_ID, session];
+    if (receipt) args.push(receipt);
+    const { stdout } = await run(python, args, { env: { HOME, XDG_STATE_HOME }, timeout: 5000 });
+    return stdout.trim();
+  });
+}
+
+type CheckClose = (session: string, receipt?: string) => Promise<string>;
+
+export function registerSporeClose(pi: ExtensionAPI, agent: string, check: CheckClose, interval = 5000) {
+  if (!/^spore-[0-9a-f]{32}$/.test(agent)) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let original: ExtensionContext | undefined;
+  let started = false;
+  let queued: string | undefined;
+  const poll = async (ctx: ExtensionContext, session: string) => {
+    if (original !== ctx || ctx.sessionManager.getSessionId() !== session) return;
+    try {
+      if (queued) {
+        if (await check(session, queued) === queued) return;
+      } else if (ctx.isIdle()) {
+        const receipt = await check(session);
+        if (original === ctx && ctx.sessionManager.getSessionId() === session &&
+            ctx.isIdle() && /^[0-9a-f]{32}$/.test(receipt)) {
+          ctx.shutdown();
+          queued = receipt;
+          if (await check(session, queued) === queued) return;
+        }
+      }
+    } catch { }
+    if (original === ctx) timer = setTimeout(() => { void poll(ctx, session); }, interval).unref();
+  };
+  pi.on('session_start', (_event, ctx) => {
+    if (started) return;
+    started = true;
+    const session = ctx.sessionManager.getSessionId();
+    if (session.replaceAll('-', '') !== agent.slice(6)) return;
+    original = ctx;
+    timer = setTimeout(() => { void poll(ctx, session); }, interval).unref();
+  });
+  pi.on('session_shutdown', () => {
+    original = undefined;
+    clearTimeout(timer);
+  });
 }
 
 export default function (pi: ExtensionAPI) {

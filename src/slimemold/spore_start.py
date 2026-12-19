@@ -8,7 +8,8 @@ from pathlib import Path
 from slimemold.attempt_start import FleetLauncher, Profile
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request
-from slimemold.layout import read_source, required_string
+from slimemold.layout import HOME_KEYS, read_source, required_string
+from slimemold.pi_spawn import PiSpawner, terminal_socket_name
 from slimemold.sync import load_settings, replace_file
 
 PRIVATE_MODE = 0o700
@@ -51,29 +52,41 @@ def launcher_for(
     if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
         raise ValueError(f"unknown or invalid dispatch profile: {request.profile}")
     profile = Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
-    if profile.harness != "codex":
-        raise ValueError("spore start currently supports Codex profiles")
-    home = settings.homes.get("codex")
-    if home is None or not home.is_dir():
-        raise ValueError("expected a configured Codex home")
-    wrapper = settings.wrapper_dir / "fleet-codex"
-    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
-        raise ValueError("expected an executable fleet-codex in the configured wrapper directory")
-    runtime = runtime_directory(bellhop_config, env)
+    harness = profile.harness
     name = f"spore-{attempt}"
-    endpoint = runtime / f"codex-{name}-{attempt[:8]}.tmux"
+    spawner: type[CodexSpawner | PiSpawner]
+    match harness:
+        case "codex":
+            spawner = CodexSpawner
+            socket_name = f"codex-{name}-{attempt[:8]}.tmux"
+        case "pi":
+            spawner = PiSpawner
+            socket_name = terminal_socket_name(name)
+        case _:
+            raise ValueError(f"unsupported spore start harness: {harness}")
+    home = settings.homes.get(harness)
+    if home is None or not home.is_dir():
+        raise ValueError(f"expected a configured {harness.capitalize()} home")
+    wrapper = settings.wrapper_dir / f"fleet-{harness}"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        raise ValueError(
+            f"expected an executable {wrapper.name} in the configured wrapper directory"
+        )
+    runtime = runtime_directory(bellhop_config, env)
+    endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
-        raise ValueError("the Bellhop runtime path is too long for the Codex terminal socket")
-    launcher = CodexSpawner(
-        directory,
-        settings.default_cwd,
-        {
-            **env,
-            "PATH": os.pathsep.join((str(settings.wrapper_dir), env.get("PATH", os.defpath))),
-            "CODEX_HOME": str(home),
-            "BELLHOP_RUNTIME_DIR": str(runtime),
-        },
-    )
+        raise ValueError(
+            f"the Bellhop runtime path is too long for the {harness.capitalize()} terminal socket"
+        )
+    if harness == "pi" and os.path.lexists(endpoint):
+        raise ValueError("dispatch Pi terminal socket already exists")
+    launch_env = {
+        **env,
+        "PATH": os.pathsep.join((str(settings.wrapper_dir), env.get("PATH", os.defpath))),
+        HOME_KEYS[harness]: str(home),
+        "BELLHOP_RUNTIME_DIR": str(runtime),
+    }
+    launcher = spawner(directory, settings.default_cwd, launch_env)
     layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
     prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
     # Concurrent preparations may read different revisions of the role.
