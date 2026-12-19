@@ -128,7 +128,9 @@ def restart_evidence(root: Path, history: Path, name: str, now: int) -> Evidence
         return Evidence("unknown", "invalid restart identity", source)
     due = due_time(stamp.removesuffix(".json"))
     deadline = recovery_deadline(due // 60)
-    intent = Intent.decode(read_record(root / "pending" / name), root / "pending" / name)
+    raw = read_record(root / "pending" / name)
+    json.loads(raw, object_pairs_hook=unique_fields)
+    intent = Intent.decode(raw, root / "pending" / name)
     if not issued(intent):
         return Evidence("unknown", "restart was not confirmed issued", source)
     if recorded_fired(root / "fired" / name, due // 60):

@@ -535,3 +535,20 @@ def test_history_duplicate_fields_and_readable_permissions(tmp_path: Path) -> No
         db.execute("UPDATE events SET body=? WHERE kind='run-finish'", ('{"exit":0,"exit":1}',))
         db.commit()
     assert preview(tmp_path)["state"] == "unknown"
+
+
+def test_restart_with_contradictory_intent_is_unknown(tmp_path: Path) -> None:
+    name = "agent__" + datetime.fromtimestamp(NOW).strftime("%Y%m%d-%H%M") + ".json"
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    intent = Intent("restart", "old-session", message="cb_123456789abc").encode()
+    (pending / name).write_text(
+        intent.replace('"action": "restart"', '"action": "launch", "action": "restart"')
+    )
+    path = tmp_path / "history.sqlite3"
+    history(path)
+    deadline = recovery_deadline(due_time(name.split("__")[1].removesuffix(".json")) // 60)
+    assert (
+        failure_preview.observe("restart", name, tmp_path, path, deadline, "1.0.0").state
+        == "unknown"
+    )
