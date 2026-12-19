@@ -139,7 +139,7 @@ Use `--since <unix-second>` for an inclusive lower bound and `--limit 1..200` fo
 
 `slimemold status --json` lists the 50 most recently active triggers, their first observation times and action IDs. Use `--limit 1..200` to change the number of triggers. The agent list covers targets observed in history and includes the latest action time and most recent known trigger for each. Live session and activity fields are null with a warning while Bellhop lacks a side-effect-free inventory command.
 
-`slimemold trace <trigger-id> --json` shows that trigger's observations oldest first across all runs. The IDs match the log. Scheduled slots report kind `schedule` and sent nudges report kind `idle`, both with source `clock`. A sent nudge with no recorded receipt returns a null Callboard link list and a warning. An unrecognized trigger type has null kind and source. An unknown ID returns `trigger_not_found` with exit 2. If its only rows are damaged, the code is `trigger_unreadable`.
+`slimemold trace <trigger-id> --json` shows that trigger's observations oldest first across all runs. The IDs match the log. Scheduled slots report kind `schedule` and sent nudges report kind `idle`, both with source `clock`. A sent nudge with no recorded receipt returns a null Callboard link list and a warning. A poll finding sent to a worker carries its `worker` and its Bellhop `key` in place of a target and a Callboard message, and is linked to the Bellhop message by that key. An unrecognized trigger type has null kind and source. An unknown ID returns `trigger_not_found` with exit 2. If its only rows are damaged, the code is `trigger_unreadable`.
 
 Trace looks up exact message IDs and request keys in the current and previous Bellhop and Callboard JSONL traces. It uses Bellhop's state under `XDG_STATE_HOME` and Callboard's data under `XDG_DATA_HOME`, with their usual home-directory defaults. The `--state-dir` option selects Slime Mold history only. The session list retains IDs confirmed by the clock or a matched ring even when the launch prompt ID is unavailable. The warning identifies incomplete evidence. A missing file, or evidence that has fallen outside the retained traces, can leave a link list null with a warning. A successful result with no recorded references has an empty list. A launch request can carry a cause even when no keyed Bellhop message appears in its retained trace.
 
@@ -387,6 +387,7 @@ With `--apply`, each finding is sent once:
 
 - **To an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
 - **To the room:** a pull request waiting for `maintainer` is one message under its key, so the [alert sender](#alerts) can deduplicate retries.
+- **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) goes to that worker's session, not to its lead. See [A spore's own pull request](#a-spores-own-pull-request).
 - **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
@@ -406,6 +407,41 @@ Each repository costs one GraphQL query over HTTPS, and more only to page back t
 The query reads the 50 most recently updated open pull requests, and 20 review requests and 20 reviewers' latest reviews for each. Where GitHub has more, the command prints an `incomplete` line for the repository: `more_open` when open pull requests were left out, and `unread` with the numbers of pull requests whose reviews were not all read. It prints no finding for an `unread` pull request, since one would rest on a review it did not see.
 
 The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals, other characters as `_`) or else `GH_TOKEN`. It is never printed: an error names the variable, and a failure in the request is reported by its kind, without the text the failure carried. A repository GitHub does not answer for, or answers for with a body cut short, is printed as `unreachable` and does not fail the command. For a missing or malformed token, a refused query, or an answer that is not whole, the repository is printed as `error`, nothing is read from that answer and the command exits 1. An answer is not whole when it carries GraphQL errors beside its data, lacks a field, names checks for a commit other than the pull request's head, or uses a check or merge state this version does not know. A head commit GitHub reports no checks for is a whole answer: it counts as having no checks to wait for.
+
+### A spore's own pull request
+
+In a repository with a `lead`, a finding the lead would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. When no attempt claimed the pull request, the lead is told as before, and no other store is read. Merges, review requests and everything in a repository without a `lead` are never looked up. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its worker runs, the lead sees these findings only as `sent` rows in the history.
+
+The worker is written to only when all of this holds in the same run:
+
+- **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the lead that dispatched it is the repository's `lead`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
+- **Still the same processes:** every process pinned at its launch runs with the same start time, and each child still has its pinned parent.
+- **One route:** the worker's Callboard handle routes to its verified native session and no other handle does; `hooklinesinker sessions` reports that session under the pinned harness process; `bellhop agents --read-only` has no agent named like the handle or the session; and `bellhop sessions --read-only --session <id>` lists the session once, reachable, unbound and on its harness's own transport.
+- **Nothing moved meanwhile:** the dispatch store and Callboard's store are unchanged since they were read.
+- **Not paused, and in time:** the pause is read again just before the send. Workers get a quarter of the 60 seconds for sending, counted from when their turn starts, after the first receipts: no finding is started and nothing is sent after that, and each command is given 5 seconds. What is not reached waits for the next run without counting, and the rest of the time is for everyone else.
+
+Then the clock runs `bellhop send --session-only <session id> <text> --key <key>`, with `--from slimemold-clock` when it runs as the clock. It never wakes or starts anything, and the default urgency waits until the session is idle. The message is one finding with its link, under the same heading as a DM. The key is random, made once per finding and attempt and saved before the send, so a repeat after a crash pushes nothing. A worker is not in `clock_recipients`: what allows the message is the evidence above, and the lead it would otherwise go to must itself be a recipient.
+
+What the answer decides:
+
+| Bellhop says | The finding |
+|---|---|
+| `sent` or `confirmed`, to that exact session and under that key | is delivered: a `sent` row with `worker` (its handle) and `key`, which `slimemold trace` links to the Bellhop message |
+| `sent` with the detail `outcome unknown` | goes to the lead |
+| `pending` or `sending` | waits without counting, logged once as `worker-waiting`; later runs ask `bellhop status <id>` and never send it again |
+| `failed` or any other state, a message stored for another target or key, or a warning that the key already holds another message | goes to the lead |
+| a usage error, as from a Bellhop without `--session-only` | goes to the lead |
+| another error with nothing stored, or no answer | counts as a doubt |
+
+The lead is told at once, logged once as `worker-to-lead` with the `reason`, when the holder was dispatched by another lead, was dropped, has finished, or has a pinned process that exited; when that is so, or the claim is gone or another attempt holds the pull request, while Bellhop still holds the message; when a pinned process has exited right after the push; and when Bellhop no longer knows a message it held. Every other doubt, including a dispatch store that cannot be read and a check that fails, makes the finding wait for the next run, logged as `worker-deferred` with `reason` and `runs`, and with `worker` when one is known. The third doubt sends it to the lead instead, as `worker-to-lead` with that reason. The count starts again when Bellhop takes the message and when another attempt takes over. Once the lead has it, the worker is not offered it again.
+
+Limits:
+
+- **Both may hear of it.** When the lead is told while Bellhop still holds the message, or because the holder ended around the push, the worker can get it as well.
+- **Not handed back.** A finding delivered to a worker that later ends without acting on it is not repeated to the lead. The lead learns of the ended attempt from the dispatch store.
+- **Told once per finding.** A finding withdrawn while Bellhop held its message can still reach the worker.
+
+The counts, keys and Bellhop IDs are kept in `poll-workers.json` beside `poll.json`, which stays as it was, so an older build reads it unchanged and tells the lead. An entry goes when its finding leaves the queue, also while the clock is paused, and the file goes with the last entry. A file that cannot be read starts empty, logged as `worker-ledger-unread`; then a finding the lead already has can be offered to the worker once more, and a message Bellhop still holds is sent a second time under a new key. When the key cannot be saved the finding goes to the lead unsent, and a file that cannot be written at the end of the run fails the run as `worker-ledger-unwritten`.
 
 ## Spore task requests
 
@@ -586,8 +622,9 @@ agent use one command for "this pull request is mine". There its `--config` only
 the repository has a lead, and `--state-dir` is not used.
 
 The claims are what the worker says is its own. They do not show that the list is complete,
-they do not change where the poll sends a pull request's findings, and there is no command to
-give one back: a claim made by mistake stays until the row is removed from the store by hand.
+and there is no command to give one back: a claim made by mistake stays until the row is
+removed from the store by hand. While the worker runs, the poll sends it the findings about a
+pull request it claimed ([A spore's own pull request](#a-spores-own-pull-request)).
 
 ### Reading dispatch attempts for health
 
@@ -595,7 +632,7 @@ Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing laun
 
 Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the current store format, which has no durable transition timestamps.
 
-Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the repository in lower case, ordered by repository and number. `pulls` is empty before the first claim, and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether that session still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the whole snapshot unavailable.
+Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the repository in lower case, ordered by repository and number. `pulls` is empty before the first claim, and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether that session still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the whole snapshot unavailable. `dropped` is true once the lead recorded a drop for the attempt, which the `state` does not show before the attempt finishes.
 
 The `start` field is null until a launcher records its intent. It then contains `agent`, `harness`, the stored `token`, and `roots` keyed by launcher role. Each recorded root gives the launcher PID and start time. A partial Codex launch may have only a server root. If spawning raises before the launcher persists the roots, the map can be empty even while the server is running. For Codex the token is the eight-character launch ID. For Pi and Claude it is the full attempt ID in hex, which corresponds to the native UUID. Their member files have a separate launch ID.
 

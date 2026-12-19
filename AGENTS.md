@@ -42,7 +42,11 @@ workflow call, covered by `tests/test_release.py`.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues
-  what still has to be delivered.
+  what still has to be delivered. `poll_worker.py` decides from the dispatch snapshot whether a
+  finding belongs to a worker, reads Bellhop's receipt and keeps `poll-workers.json`;
+  `poll_worker_live.py` checks that the worker still runs and has one route;
+  `poll_worker_send.py` takes one finding through the checks, the send and the three-run rule,
+  over the commands `cli.py` hands it.
 - Fleet cycle: `cycle.py` is `cycle status`; `cycle_shutdown.py` asks every bound session to save
   and exit and `cycle_start.py` starts them again, both over the record in `cycle_record.py`;
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request

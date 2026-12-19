@@ -9,6 +9,7 @@ import pytest
 
 from dispatch_fixture import Worker, finish_worker
 from slimemold import attempt_exit, attempt_finish, attempt_snapshot
+from slimemold.attempt_drop import SCHEMA as DROPS
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
 from slimemold.attempt_pulls import SCHEMA as PULLS
@@ -62,6 +63,7 @@ def test_requests_are_not_attempts_and_a_start_intent_survives_without_pins(tmp_
         "lead": "lead",
         "attempt": attempt,
         "pulls": [],
+        "dropped": False,
         "state": "unknown",
         "state_at": None,
         "launch_key": None,
@@ -477,3 +479,19 @@ def test_an_invalid_claim_or_lead_makes_the_snapshot_unavailable(
         if problem == "lead":
             db.execute("UPDATE requests SET lead='Not A Name'")
     assert read_snapshot(tmp_path) is None
+
+
+def test_a_recorded_drop_shows_on_its_attempt_only(tmp_path: Path) -> None:
+    dropped = begin_attempt(tmp_path, record_request(tmp_path, REQ)).id
+    other = begin_attempt(
+        tmp_path, record_request(tmp_path, Request("project", "more", "lead", "profile", "Fixture"))
+    ).id
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(DROPS)
+    assert [row["dropped"] for row in snapshot(tmp_path)["attempts"]] == [False, False]
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute("INSERT INTO attempt_drops VALUES(?,?,?)", (dropped, uuid4().hex, "Withdrawn"))
+    assert {row["attempt"]: row["dropped"] for row in snapshot(tmp_path)["attempts"]} == {
+        dropped: True,
+        other: False,
+    }

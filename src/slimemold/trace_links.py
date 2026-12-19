@@ -8,6 +8,7 @@ from slimemold.queries import Document, string
 from slimemold.store import Record
 
 TRACE_BYTES = 8 * 1024 * 1024
+POLL_KEY = re.compile(r"slimemold-poll-[0-9a-f]{32}")
 
 
 def trace_rows(path: Path, needles: set[str]) -> Iterator[Document]:
@@ -49,6 +50,9 @@ def message_key(row: Record) -> str | None:
         and (key := string(body, "key"))
     ):
         return f"{key}:notice:{attempt}"
+    if body.get("status") == "sent":
+        key = string(body, "key")
+        return key if key and POLL_KEY.fullmatch(key) else None
     return None
 
 

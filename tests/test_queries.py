@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from slimemold.cli import main
+from slimemold.queries import outcome_class
 from slimemold.store import NAME, Entry, append, connect
 
 
@@ -444,3 +445,55 @@ def test_sent_nudge_trigger_and_receipt(
         assert report["warnings"] == [
             "Callboard lookup unavailable: the sent nudge has no recorded Callboard message ID"
         ]
+
+
+def test_a_finding_told_to_a_worker_is_traced_to_its_bellhop_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state, data = tmp_path / "state", tmp_path / "data"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    monkeypatch.setenv("XDG_DATA_HOME", str(data))
+    (state / "bellhop").mkdir(parents=True)
+    key, trigger = "slimemold-poll-" + "ef" * 16, "poll:o/n#7:red:h1"
+    (state / "bellhop/trace.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "message",
+                "key": key,
+                "id": "bh_0123456789ab",
+                "target": {"session_id": "s1"},
+            }
+        )
+    )
+    finding = {"event": "poll", "kind": "red", "repo": "o/n", "number": 7}
+    with closing(connect(tmp_path / NAME)) as db:
+        waited = {**finding, "status": "worker-deferred", "worker": "spore-a", "runs": 1}
+        event(db, 10, {**waited, "reason": "its session is not reported by its harness"}, trigger)
+        event(db, 11, {**finding, "status": "sent", "worker": "spore-a", "key": key}, trigger)
+        event(db, 12, {**finding, "status": "worker-to-lead", "target": "lead"}, "poll:o/n#8:red:h")
+        event(db, 13, {"event": "poll", "status": "worker-ledger-unread", "error": "bad"})
+    trace = query(tmp_path, capsys, "trace", trigger)
+    assert trace["warnings"] == []
+    assert trace["links"] == {
+        "bellhop_session_ids": ["s1"],
+        "bellhop_message_ids": ["bh_0123456789ab"],
+        "callboard_message_ids": [],
+    }
+    names = ("outcome", "outcome_class", "worker", "runs", "target", "bellhop_message_id")
+    assert [tuple(a.get(n) for n in names) for a in trace["actions"]] == [
+        ("worker-deferred", "pending", "spore-a", 1, None, None),
+        ("sent", "ok", "spore-a", None, None, "bh_0123456789ab"),
+    ]
+    entries = query(tmp_path, capsys, "log")["entries"]
+    assert [(e["outcome"], e["outcome_class"]) for e in entries[:2]] == [
+        ("worker-ledger-unread", "error"),
+        ("worker-to-lead", "ok"),
+    ]
+    status = query(tmp_path, capsys, "status")
+    assert [agent["agent"] for agent in status["agents"]] == ["lead"]
+    assert outcome_class("worker-ledger-unwritten") == "error"
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 20, {**finding, "status": "sent", "worker": "spore-a", "key": "other"}, "t2")
+        event(db, 21, {**waited, "key": key}, "t3")
+    for other in ("t2", "t3"):
+        assert query(tmp_path, capsys, "trace", other)["links"]["bellhop_message_ids"] == []

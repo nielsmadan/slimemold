@@ -1,20 +1,27 @@
 import json
+import os
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from slimemold import cli, poll_memory, service_policy
+from poll_worker_fixture import ATTEMPT, HANDLE, KEY, NONCE, SID, WRITTEN, Field, message, ok, snap
+from slimemold import cli, poll_memory, poll_worker, service_policy
 from slimemold.alerts import Alert, lock, sender_executable
+from slimemold.attempt_snapshot import read_snapshot
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
+from slimemold.dispatch import Request, record_request
 from slimemold.events import Sink
 from slimemold.poll import Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import TRIES
 from slimemold.poll_memory import Memory, Notice
+from slimemold.poll_worker_send import Reach
 from slimemold.schedule import Cron, Job
 
 CONFIG = """
@@ -692,3 +699,346 @@ def test_a_stored_message_that_was_read_settles_after_its_finding_came_and_went(
     world.main_checks = "FAILURE"
     assert [world.run(), world.run()] == [0, 0]
     assert (len(world.dms), world.memory().pending) == (1, ())
+
+
+RED = Notice("lead", "red", "o/n", 7, "h1")
+ASKED = Notice("lead", "changes", "o/n", 7, "enki:h1")
+LEFT = "its handle does not route to its session on Callboard"
+SLOT = "lead:poll:o/n#7:red:h1"
+WAITS = "stored as bh_0123456789ab, not pushed yet"
+Seen = list[tuple[Mapping[str, object], str | None]]
+
+
+@pytest.fixture
+def field(monkeypatch: pytest.MonkeyPatch) -> Field:
+    spores = Field()
+    real = cli.worker_reach
+
+    def reach(delivery: PollDelivery, until: float) -> Reach:
+        true = real(delivery, until)
+        return replace(spores.reach(), stopped=true.stopped, keep=true.keep)
+
+    def read(state: Path) -> object:
+        spores.reads += 1
+        return spores.snapshot
+
+    monkeypatch.setattr(cli, "worker_reach", reach)
+    monkeypatch.setattr(cli, "read_snapshot", read)
+    return spores
+
+
+def traced() -> tuple[Sink, Seen]:
+    seen: Seen = []
+    return Sink(lambda text: None, lambda event, trigger: seen.append((event, trigger))), seen
+
+
+def counts(world: World) -> object:
+    path = world.state / poll_worker.NAME
+    return json.loads(path.read_text())["waiting"] if path.exists() else None
+
+
+def shown(seen: Seen, *names: str) -> list[tuple[object, ...]]:
+    return [tuple(event.get(name) for name in ("status", *names)) for event, _ in seen]
+
+
+def test_a_spores_red_pull_request_is_told_to_the_spore_and_the_review_to_its_reviewer(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    sink, seen = traced()
+    memory, lost = deliver_poll(delivery(world, tmp_path), QUEUE, QUEUE.pending, sink)
+    assert (memory.pending, lost) == ((), False)
+    assert [to for to, _ in world.dms] == ["enki"]
+    assert field.sends == [(SID, poll_worker.text(RED), KEY)]
+    told, trigger = seen[0]
+    assert trigger == "poll:o/n#7:red:h1"
+    assert {k: v for k, v in told.items() if k != "at"} == {
+        "event": "poll",
+        "status": "sent",
+        "kind": "red",
+        "repo": "o/n",
+        "number": 7,
+        "apply": True,
+        "worker": HANDLE,
+        "key": KEY,
+    }
+    assert shown(seen[1:], "kind", "target", "message") == [
+        ("sent", "review", "enki", "cb_0123456789ab")
+    ]
+    assert counts(world) is None
+    assert poll_memory.load(world.state / poll_memory.NAME) == memory
+
+
+def test_the_dispatch_store_is_not_read_for_notices_no_spore_could_get(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    sink, _ = traced()
+    memory, _ = deliver_poll(delivery(world, tmp_path), QUEUE, QUEUE.pending[:1], sink)
+    assert [to for to, _ in world.dms] == ["enki"]
+    assert (field.reads, field.sends) == (0, [])
+    memory, _ = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+    assert (field.reads, memory.pending) == (1, ())
+
+
+def test_a_pull_request_no_spore_holds_goes_to_the_lead_as_before(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    field.snapshot = snap()
+    sink, seen = traced()
+    memory, _ = deliver_poll(delivery(world, tmp_path), Memory(pending=(RED,)), (RED,), sink)
+    assert (memory.pending, field.sends, field.probes) == ((), [], [])
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert shown(seen) == [("sent",)]
+    assert counts(world) is None
+
+
+def test_a_holder_that_stays_unsure_for_three_runs_hands_the_notice_to_the_lead(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    field.routes = {}
+    memory = Memory(pending=(RED,))
+    sink, seen = traced()
+    for _ in (1, 2):
+        memory, lost = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+        assert (memory.pending, lost, world.dms) == ((RED,), False, [])
+    names = ("kind", "repo", "number", "worker", "runs", "reason", "target")
+    assert shown(seen, *names) == [
+        ("worker-deferred", "red", "o/n", 7, HANDLE, 1, LEFT, None),
+        ("worker-deferred", "red", "o/n", 7, HANDLE, 2, LEFT, None),
+    ]
+    assert [trigger for _, trigger in seen] == ["poll:o/n#7:red:h1"] * 2
+    memory, lost = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+    assert (memory.pending, lost, field.sends) == ((), False, [])
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert shown(seen[2:], *names) == [
+        ("worker-to-lead", "red", "o/n", 7, HANDLE, None, LEFT, "lead"),
+        ("sent", "red", "o/n", 7, None, None, None, "lead"),
+    ]
+    assert seen[2][1] == "poll:o/n#7:red:h1"
+    deliver_poll(delivery(world, tmp_path), memory, (), sink)
+    assert counts(world) is None
+
+
+def test_a_notice_given_to_the_lead_is_not_offered_to_the_spore_again(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    world.state.mkdir()
+    poll_worker.save(world.state / poll_worker.NAME, {poll_worker.slot(RED): poll_worker.Entry(2)})
+    field.routes = {}
+    world.refuse = ServiceError("callboard down")
+    sink, seen = traced()
+    memory, _ = deliver_poll(delivery(world, tmp_path), Memory(pending=(RED,)), (RED,), sink)
+    assert [(n.to, n.tries) for n in memory.pending] == [("lead", 1)]
+    field.routes, world.refuse = {HANDLE: SID}, None
+    memory, _ = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+    assert (memory.pending, field.sends) == ((), [])
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert shown(seen) == [("worker-to-lead",), ("send-failed",), ("sent",)]
+
+
+def test_a_message_bellhop_holds_for_a_busy_spore_waits_uncounted_and_is_settled_by_its_receipt(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    field.reply = ok(message=message("pending"))
+    field.receipt = ok(messages=[message("pending")])
+    memory = Memory(pending=(RED,))
+    sink, seen = traced()
+    for _ in range(4):
+        memory, lost = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+        assert (memory.pending, lost, world.dms) == ((RED,), False, [])
+    told = {"message": WRITTEN, "worker": HANDLE, "session": SID}
+    assert counts(world) == {SLOT: {"runs": 0, "attempt": ATTEMPT, "nonce": NONCE, "told": told}}
+    assert shown(seen, "worker", "reason") == [("worker-waiting", HANDLE, WAITS)]
+    field.receipt = ok(messages=[message("confirmed")])
+    memory, _ = deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+    assert (memory.pending, world.dms, field.asked) == ((), [], [WRITTEN] * 4)
+    assert len(field.sends) == 1
+    assert shown(seen[1:], "worker", "key") == [("sent", HANDLE, KEY)]
+    assert counts(world) is None
+
+
+def test_a_spores_notice_is_neither_sent_nor_counted_while_the_fleet_is_paused(
+    world: World, tmp_path: Path, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    field.routes = {}
+    paused = service_policy.StartDecision("paused", "marker")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: paused)
+    sink, _ = traced()
+    paths = delivery(world, tmp_path, as_clock=True)
+    memory, _ = deliver_poll(paths, Memory(pending=(RED,)), (RED,), sink)
+    assert (memory.pending, field.probes, field.sends, world.dms) == ((RED,), [], [], [])
+    assert (field.reads, counts(world)) == (0, None)
+
+
+def test_a_finding_that_left_the_queue_during_a_pause_takes_its_count_with_it(
+    world: World, tmp_path: Path, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.state.mkdir()
+    path = world.state / poll_worker.NAME
+    gone = {poll_worker.slot(ASKED): poll_worker.Entry(3)}
+    poll_worker.save(path, {poll_worker.slot(RED): poll_worker.Entry(1), **gone})
+    paused = service_policy.StartDecision("paused", "marker")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: paused)
+    sink, _ = traced()
+    paths = delivery(world, tmp_path, as_clock=True)
+    deliver_poll(paths, Memory(pending=(RED,)), (RED,), sink)
+    assert poll_worker.load(path) == ({poll_worker.slot(RED): poll_worker.Entry(1)}, None)
+    before = path.stat().st_mtime_ns
+    deliver_poll(paths, Memory(pending=(RED,)), (RED,), sink)
+    assert path.stat().st_mtime_ns == before
+    deliver_poll(paths, Memory(), (), sink)
+    assert not path.exists()
+
+
+def test_a_pause_set_while_spores_are_told_stops_the_rest_uncounted(
+    world: World, tmp_path: Path, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = [service_policy.StartDecision("allowed", "")]
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: state[0])
+    field.on_send = lambda: state.__setitem__(0, service_policy.StartDecision("paused", "marker"))
+    both = Memory(pending=(RED, ASKED))
+    sink, seen = traced()
+    paths = delivery(world, tmp_path, as_clock=True)
+    memory, _ = deliver_poll(paths, both, both.pending, sink)
+    assert (memory.pending, world.dms) == ((ASKED,), [])
+    assert [text for _, text, _ in field.sends] == [poll_worker.text(RED)]
+    assert shown(seen) == [("sent",)]
+    assert counts(world) is None
+
+
+def test_a_pause_set_while_a_spore_is_checked_stops_its_send(
+    world: World, tmp_path: Path, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = [service_policy.StartDecision("allowed", "")]
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: state[0])
+    field.on_probe = lambda: state.__setitem__(0, service_policy.StartDecision("paused", "m"))
+    sink, seen = traced()
+    paths = delivery(world, tmp_path, as_clock=True)
+    memory, _ = deliver_poll(paths, Memory(pending=(RED,)), (RED,), sink)
+    assert (memory.pending, field.sends, world.dms, seen) == ((RED,), [], [], [])
+    assert counts(world) is None
+
+
+def test_spores_get_a_share_of_the_time_and_the_rest_still_reaches_everyone_else(
+    world: World, tmp_path: Path, field: Field, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "WORKER_SHARE", 0)
+    sink, seen = traced()
+    memory, _ = deliver_poll(delivery(world, tmp_path), QUEUE, QUEUE.pending, sink)
+    assert (memory.pending, field.sends, field.probes) == ((RED,), [], [])
+    assert [to for to, _ in world.dms] == ["enki"]
+    assert shown(seen, "target") == [("sent", "enki")]
+    assert counts(world) is None
+
+
+def test_a_lead_the_clock_may_not_message_gets_no_spore_lookup(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    services = Services({}, frozenset({"enki"}))
+    sink, seen = traced()
+    memory, _ = deliver_poll(
+        delivery(world, tmp_path, services=services), Memory(pending=(RED,)), (RED,), sink
+    )
+    assert (field.sends, field.probes, field.reads) == ([], [], 0)
+    assert [(n.to, n.tries) for n in memory.pending] == [("lead", 1)]
+    assert shown(seen) == [("send-failed",)]
+
+
+def test_the_spore_of_a_lead_the_clock_may_message_is_told_though_it_is_not_listed(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    services = Services({}, frozenset({"lead", "enki"}))
+    sink, _ = traced()
+    memory, _ = deliver_poll(
+        delivery(world, tmp_path, services=services), Memory(pending=(RED,)), (RED,), sink
+    )
+    assert (memory.pending, world.dms) == ((), [])
+    assert [session for session, _, _ in field.sends] == [SID]
+    assert poll_memory.load(world.state / poll_memory.NAME) == memory
+
+
+def test_a_count_file_that_cannot_be_read_is_reported_and_replaced(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    world.state.mkdir()
+    (world.state / poll_worker.NAME).write_text("{")
+    field.routes = {}
+    sink, seen = traced()
+    _, lost = deliver_poll(delivery(world, tmp_path), Memory(pending=(RED,)), (RED,), sink)
+    assert shown(seen) == [("worker-ledger-unread",), ("worker-deferred",)]
+    assert counts(world) == {SLOT: {"runs": 1, "attempt": None, "nonce": None, "told": None}}
+    assert lost is False
+
+
+def test_a_count_file_that_cannot_be_written_tells_the_lead_and_fails_the_run(
+    world: World, tmp_path: Path, field: Field
+) -> None:
+    world.state.mkdir()
+    (world.state / poll_worker.NAME).mkdir()
+    (world.state / poll_worker.NAME / "in-the-way").write_text("")
+    sink, seen = traced()
+    memory, lost = deliver_poll(delivery(world, tmp_path), QUEUE, QUEUE.pending, sink)
+    assert (memory.pending, lost, field.sends) == ((), True, [])
+    assert sorted(to for to, _ in world.dms) == ["enki", "lead"]
+    assert shown(seen)[:3] == [
+        ("worker-ledger-unread",),
+        ("worker-to-lead",),
+        ("worker-ledger-unwritten",),
+    ]
+    assert str(seen[1][0]["reason"]).startswith("the count file could not be written: ")
+    assert str(seen[2][0]["error"]).startswith("poll-workers.json could not be written: ")
+
+
+def test_the_clock_reaches_a_spore_through_its_own_stores_and_signs_what_it_sends(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[tuple[str, ...], float]] = []
+
+    def call(self: Services, *args: str, timeout: float = 12) -> dict[str, object]:
+        calls.append((args, timeout))
+        return ok(message=message("sent"), messages=[])
+
+    monkeypatch.setattr(Services, "call", call)
+    for recipients, sender in ((frozenset({"lead"}), ("--from", "slimemold-clock")), (None, ())):
+        base = delivery(world, tmp_path, services=Services({}, recipients))
+        reach = cli.worker_reach(base, time.monotonic() + 60)
+        reach.send(SID, "text", "key")
+        sent = ("bellhop", "send", "--session-only", SID, "text", *sender, "--key", "key")
+        assert calls.pop() == (sent, 5)
+    reach.status(WRITTEN)
+    assert calls == [(("bellhop", "status", WRITTEN), 5)]
+    record_request(world.state, Request("project", "work", "lead", "profile", "Fixture"))
+    found = read_snapshot(world.state)
+    assert found is not None
+    assert reach.version() == found["version"]
+    assert os.getpid() in reach.table()
+    first, second = reach.nonce(), reach.nonce()
+    assert first != second
+    assert poll_worker.NONCE.fullmatch(first)
+    entry = poll_worker.Entry(1, ATTEMPT, first)
+    reach.keep({"a": entry})
+    assert poll_worker.load(world.state / poll_worker.NAME) == ({"a": entry}, None)
+    store = tmp_path / "data/callboard/callboard.sqlite"
+    store.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(store)) as db, db:
+        db.execute(
+            "CREATE TABLE participants (handle TEXT PRIMARY KEY, kind TEXT, route TEXT, "
+            "pruned_at TEXT, peer TEXT)"
+        )
+        db.execute("INSERT INTO participants VALUES (?, 'agent', ?, NULL, NULL)", (HANDLE, SID))
+    store.chmod(0o600)
+    homed = replace(base, paths=replace(base.paths, env={"XDG_DATA_HOME": str(tmp_path / "data")}))
+    roster = cli.worker_reach(homed, time.monotonic() + 60).roster()
+    assert roster is not None
+    assert roster.routes == {HANDLE: SID}
+
+
+def test_a_spores_turn_stops_for_a_pause_and_at_its_time(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = delivery(world, tmp_path, as_clock=True)
+    state = [service_policy.StartDecision("allowed", "")]
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: state[0])
+    assert cli.worker_reach(base, time.monotonic() + 60).stopped() is None
+    assert cli.worker_reach(base, time.monotonic()).stopped() == "out of time"
+    state[0] = service_policy.StartDecision("paused", "marker")
+    assert cli.worker_reach(base, time.monotonic() + 60).stopped() == "paused"

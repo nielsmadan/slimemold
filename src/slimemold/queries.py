@@ -86,12 +86,15 @@ def outcome(record: Record) -> tuple[str, str]:
     return raw, outcome_class(raw)
 
 
+FAILURES = ("error", "overdue", "ring-failed", "refused", "failed")
+
+
 def outcome_class(raw: str) -> str:
-    if raw in ("error", "overdue", "ring-failed", "refused", "failed"):
+    if raw in (*FAILURES, "worker-ledger-unread", "worker-ledger-unwritten"):
         return "error"
     if raw in ("paused", "busy", "busy-lock", "disabled", "restart-window", "preview", "ignored"):
         return "skipped"
-    if raw in ("sent", "fired", "ended", "back"):
+    if raw in ("sent", "fired", "ended", "back", "worker-to-lead"):
         return "ok"
     return "pending"
 
@@ -133,6 +136,8 @@ def poll_subject(body: Mapping[str, object]) -> Document:
         **({} if repo is None else {"repo": repo}),
         **({"number": number} if type(number) is int else {}),
         **({} if finding is None else {"finding": finding}),
+        **({} if (worker := string(body, "worker")) is None else {"worker": worker}),
+        **({"runs": runs} if type(runs := body.get("runs")) is int else {}),
     }
 
 
