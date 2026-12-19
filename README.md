@@ -410,10 +410,11 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 ### A spore's own pull request
 
-In a repository with a `lead`, a finding the lead would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. When no attempt claimed the pull request, the lead is told as before, and no other store is read. Merges, review requests and everything in a repository without a `lead` are never looked up. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its worker runs, the lead sees these findings only as `sent` rows in the history.
+In a repository with a `lead`, a finding the lead would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. When no attempt claimed the pull request, the lead is told as before, and no other store is read. Merges, review requests and everything in a repository without a `lead` are never looked up. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its Pi or Codex worker runs, the lead sees these findings only as `sent` rows in the history.
 
 The worker is written to only when all of this holds in the same run:
 
+- **A harness that can be written to by session:** Pi and Codex. A Claude worker's findings go to its lead at once: Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked.
 - **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the lead that dispatched it is the repository's `lead`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
 - **Still the same processes:** every process pinned at its launch runs with the same start time, and each child still has its pinned parent.
 - **One route:** the worker's Callboard handle routes to its verified native session and no other handle does; `hooklinesinker sessions` reports that session under the pinned harness process; `bellhop agents --read-only` has no agent named like the handle or the session; and `bellhop sessions --read-only --session <id>` lists the session once, reachable, unbound and on its harness's own transport.
@@ -433,7 +434,7 @@ What the answer decides:
 | a usage error, as from a Bellhop without `--session-only` | goes to the lead |
 | another error with nothing stored, or no answer | counts as a doubt |
 
-The lead is told at once, logged once as `worker-to-lead` with the `reason`, when the holder was dispatched by another lead, was dropped, has finished, or has a pinned process that exited; when that is so, or the claim is gone or another attempt holds the pull request, while Bellhop still holds the message; when a pinned process has exited right after the push; and when Bellhop no longer knows a message it held. Every other doubt, including a dispatch store that cannot be read and a check that fails, makes the finding wait for the next run, logged as `worker-deferred` with `reason` and `runs`, and with `worker` when one is known. The third doubt sends it to the lead instead, as `worker-to-lead` with that reason. The count starts again when Bellhop takes the message and when another attempt takes over. Once the lead has it, the worker is not offered it again.
+The lead is told at once, logged once as `worker-to-lead` with the `reason`, when the holder was dispatched by another lead, runs on Claude, was dropped, has finished, or has a pinned process that exited; when that is so, or the claim is gone or another attempt holds the pull request, while Bellhop still holds the message; when a pinned process has exited right after the push; and when Bellhop no longer knows a message it held. Every other doubt, including a dispatch store that cannot be read and a check that fails, makes the finding wait for the next run, logged as `worker-deferred` with `reason` and `runs`, and with `worker` when one is known. The third doubt sends it to the lead instead, as `worker-to-lead` with that reason. The count starts again when Bellhop takes the message and when another attempt takes over. Once the lead has it, the worker is not offered it again.
 
 Limits:
 
