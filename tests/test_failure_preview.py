@@ -19,6 +19,7 @@ from slimemold import (
     attempt_start,
     cli,
     failure_preview,
+    health,
     service_policy,
     store,
 )
@@ -551,4 +552,53 @@ def test_restart_with_contradictory_intent_is_unknown(tmp_path: Path) -> None:
     assert (
         failure_preview.observe("restart", name, tmp_path, path, deadline, "1.0.0").state
         == "unknown"
+    )
+
+
+def test_health_producer_does_not_count_failure_before_later_success(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    failed = health.Run(NOW - 8090, NOW - 8088, 1)
+    success = health.Run(NOW - 902, NOW - 900, 0)
+    job = health.job_health("clock-tick", [failed, success], [], NOW, 0)
+    doc = {
+        "schema_version": 1,
+        "version": "1.0.0",
+        "generated_at": NOW,
+        "status": "ok",
+        "jobs": [job],
+    }
+    path.write_text(json.dumps(doc))
+    assert job["healthy"] is False
+    assert (
+        failure_preview.observe("health", f"clock-tick@{NOW}", path, path, NOW, "1.0.0").state
+        == "unknown"
+    )
+    later = health.Run(NOW - 300, NOW - 298, 1)
+    doc["jobs"] = [health.job_health("clock-tick", [failed, success, later], [], NOW, 1)]
+    path.write_text(json.dumps(doc))
+    assert (
+        failure_preview.observe("health", f"clock-tick@{NOW}", path, path, NOW, "1.0.0").state
+        == "failure"
+    )
+
+
+def test_overlapping_failure_with_empty_message_is_observed(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    success = health.Run(NOW - 902, NOW - 900, 0)
+    failure = health.Run(NOW - 901, NOW - 899, 1, [""])
+    job = health.job_health("clock-tick", [success, failure], [], NOW, None)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "version": "1.0.0",
+                "generated_at": NOW,
+                "status": "ok",
+                "jobs": [job],
+            }
+        )
+    )
+    assert (
+        failure_preview.observe("health", f"clock-tick@{NOW}", path, path, NOW, "1.0.0").state
+        == "failure"
     )

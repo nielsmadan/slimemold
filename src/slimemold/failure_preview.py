@@ -185,6 +185,12 @@ def document_evidence(path: Path, kind: str, name: str, now: int, version: str) 
             return Evidence("unknown", "health result is missing or contradictory", source)
         failed = matches[0]["healthy"] is False
         job = matches[0]
+        success = job.get("last_success_at")
+        if success is not None and (
+            type(success) is not int or not 0 <= success <= data["generated_at"]
+        ):
+            return Evidence("unknown", "health success evidence is contradictory", source)
+        earliest = max(data["generated_at"] - DAY, success + 1 if success is not None else 0)
         failures = job.get("failed_runs")
         last_error = job.get("last_error")
         positive_run = isinstance(failures, list) and any(
@@ -192,15 +198,14 @@ def document_evidence(path: Path, kind: str, name: str, now: int, version: str) 
             and type(f.get("exit")) is int
             and f["exit"] != 0
             and type(f.get("started_at")) is int
-            and data["generated_at"] - DAY <= f["started_at"] <= data["generated_at"]
+            and earliest <= f["started_at"] <= data["generated_at"]
             for f in failures
         )
         positive_error = (
             isinstance(last_error, dict)
             and type(last_error.get("at")) is int
-            and data["generated_at"] - DAY <= last_error["at"] <= data["generated_at"]
+            and earliest <= last_error["at"] <= data["generated_at"]
             and isinstance(last_error.get("message"), str)
-            and bool(last_error["message"].strip())
         )
         launch_exit = job.get("launchd_last_exit")
         last_run = job.get("last_run_at")
@@ -208,7 +213,7 @@ def document_evidence(path: Path, kind: str, name: str, now: int, version: str) 
             type(launch_exit) is int
             and launch_exit != 0
             and type(last_run) is int
-            and data["generated_at"] - DAY <= last_run <= data["generated_at"]
+            and earliest <= last_run <= data["generated_at"]
         )
         if failed and not (positive_run or positive_error or positive_launch):
             return Evidence("unknown", "unhealthy result lacks positive failure evidence", source)
