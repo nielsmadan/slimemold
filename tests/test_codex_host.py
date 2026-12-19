@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import signal
 import socket
 import sqlite3
@@ -274,11 +275,18 @@ def test_transport_requires_both_distinct_pipe_peers() -> None:
 def test_native_tool_requires_real_pipes_to_expected_parent(tmp_path: Path) -> None:
     cmd = [sys.executable, "-I", "-m", "slimemold.codex_tool"]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as tool:
-        assert tool.stdin
+        assert tool.stdin and tool.stdout
         try:
+            tool.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+            tool.stdin.flush()
+            ready, _, _ = select.select([tool.stdout], [], [], 5)
+            assert ready, "Codex tool did not answer ping"
+            reply = os.read(tool.stdout.fileno(), 1024)
+            assert reply, "Codex tool closed stdout before answering ping"
+            assert json.loads(reply) == {"jsonrpc": "2.0", "id": 1, "result": {}}
             assert native_tool(tool.pid, os.getpid())
         finally:
-            tool.stdin.close()
+            tool.kill()
     with (
         (tmp_path / "file").open("w") as file,
         subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=file) as tool,
