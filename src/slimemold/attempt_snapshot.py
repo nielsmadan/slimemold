@@ -161,6 +161,11 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         else set()
     )
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
+    drops = (
+        {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}
+        if "attempt_drops" in tables
+        else set()
+    )
     result: list[JSON] = []
     for attempt, project, task, lead in db.execute(
         "SELECT a.attempt_id,r.project,r.task,r.lead FROM attempts a "
@@ -200,6 +205,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
                 "native_session_id": sid,
                 "members": members(launch) if launch else {},
                 "pulls": pulls.get(attempt, []),
+                "dropped": attempt in drops,
             }
         )
     return result

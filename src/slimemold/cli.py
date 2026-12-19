@@ -24,6 +24,7 @@ from slimemold import (
     attempt_readiness,
     attempt_shutdown,
     attempt_start,
+    callboard_routes,
     clock_install,
     cycle,
     cycle_gate,
@@ -36,6 +37,8 @@ from slimemold import (
     leftover_alerts,
     leftover_coverage,
     poll_memory,
+    poll_worker,
+    poll_worker_send,
     queries,
     service_policy,
     spore_start,
@@ -60,6 +63,7 @@ from slimemold.alerts import (
     send,
 )
 from slimemold.alerts import lock as alerts_lock
+from slimemold.attempt_snapshot import read_snapshot, read_version
 from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
@@ -136,6 +140,7 @@ BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 POLL_SECONDS = 45
 POLL_SEND_SECONDS = 60
+WORKER_SHARE = 0.25
 
 
 def add_poll(
@@ -1531,6 +1536,31 @@ def held(delivery: PollDelivery, agent: str | None) -> str | None:
     return None
 
 
+def worker_reach(delivery: PollDelivery, until: float) -> poll_worker_send.Reach:
+    services, state, env = delivery.services, delivery.paths.state_dir, delivery.paths.env
+
+    def stopped() -> str | None:
+        return held(delivery, None) or ("out of time" if time.monotonic() >= until else None)
+
+    return poll_worker_send.Reach(
+        call=poll_worker_send.probe(env),
+        send=lambda session, text, key: services.call(
+            *("bellhop", "send", "--session-only", session, text),
+            *(*services.sender, "--key", key),
+            timeout=poll_worker_send.PROBE_SECONDS,
+        ),
+        status=lambda written: services.call(
+            "bellhop", "status", written, timeout=poll_worker_send.PROBE_SECONDS
+        ),
+        version=lambda: read_version(state),
+        roster=lambda: callboard_routes.snapshot(env),
+        table=processes,
+        stopped=stopped,
+        nonce=lambda: uuid4().hex,
+        keep=lambda ledger: poll_worker.save(state / poll_worker.NAME, ledger),
+    )
+
+
 Stored = tuple[tuple[str, str], tuple[Notice, ...]]
 SEND_ERRORS = (Retained, RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
@@ -1604,6 +1634,81 @@ class Posting:
                 self.settle(notices, agent, state, written, error)
         return ()
 
+    def permitted(self, agent: str | None) -> bool:
+        try:
+            self.delivery.services.check_recipient(agent or "")
+        except ValueError:
+            return False
+        return True
+
+    def trail(
+        self, status: str, notice: Notice, step: poll_worker_send.Step, **more: object
+    ) -> None:
+        row = {
+            "event": "poll",
+            "status": status,
+            "kind": notice.kind,
+            "repo": notice.repo,
+            "number": notice.number,
+            "apply": True,
+            **({} if step.worker is None else {"worker": step.worker}),
+            **({"reason": step.reason} if step.reason else {}),
+            **more,
+        }
+        self.sink.write(stamp(row, self.now), notice.trigger_id)
+
+    def keep(self, path: Path, ledger: poll_worker.Ledger) -> None:
+        try:
+            poll_worker.save(path, ledger)
+        except (OSError, ValueError) as exc:
+            self.failed = True
+            self.note("worker-ledger-unwritten", error=f"{path.name} could not be written: {exc}")
+
+    def workers(self, ready: Sequence[Notice]) -> tuple[Notice, ...]:
+        path = self.delivery.paths.state_dir / poll_worker.NAME
+        repos = {repo.slug: repo for repo in self.delivery.settings.repos}
+        mine = [
+            n for n in ready if poll_worker.applies(repos.get(n.repo), n) and self.permitted(n.to)
+        ]
+        ledger, problem = poll_worker.load(path)
+        if problem is not None:
+            self.note("worker-ledger-unread", error=problem)
+        until = min(self.deadline, time.monotonic() + POLL_SEND_SECONDS * WORKER_SHARE)
+        reach = worker_reach(self.delivery, until)
+        snapshot = read_snapshot(self.delivery.paths.state_dir) if mine else None
+        back: list[Notice] = []
+        for index, notice in enumerate(mine):
+            if reach.stopped() is not None:
+                back.extend(mine[index:])
+                break
+            before = ledger.get(poll_worker.slot(notice), poll_worker.Entry())
+            step, ledger = poll_worker_send.advance(reach, snapshot, ledger, notice)
+            if step.to == poll_worker.WORKER:
+                pending, _ = settled(self.memory.pending, (notice,), DONE)
+                self.memory = replace(self.memory, pending=pending)
+                self.trail("sent", notice, step, key=step.key)
+                poll_memory.save(self.delivery.paths.state_dir / poll_memory.NAME, self.memory)
+            elif step.to == poll_worker.LEAD:
+                if poll_worker.slot(notice) in ledger and step.reason != poll_worker_send.GIVEN_UP:
+                    self.trail("worker-to-lead", notice, step, target=notice.to)
+            else:
+                back.append(notice)
+                runs = ledger.get(poll_worker.slot(notice), before).runs
+                if step.to == poll_worker.DEFER:
+                    self.trail("worker-deferred", notice, step, runs=runs)
+                elif step.to == poll_worker.WAIT and before.told is None:
+                    self.trail("worker-waiting", notice, step)
+        self.keep(path, poll_worker.kept(ledger, self.memory.pending))
+        return tuple(back)
+
+    def forget(self) -> tuple[Notice, ...]:
+        path = self.delivery.paths.state_dir / poll_worker.NAME
+        ledger, _ = poll_worker.load(path)
+        left = poll_worker.kept(ledger, self.memory.pending)
+        if left != ledger:
+            self.keep(path, left)
+        return ()
+
     def post(self, letter: Letter) -> None:
         target = letter.to or self.delivery.settings.alerts_room
         try:
@@ -1629,7 +1734,9 @@ def deliver_poll(
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
     groups = list(stored(posting.memory.pending).items())
     later = posting.reconcile(groups, deadline - POLL_SEND_SECONDS / 2)
-    for letter in letters([n for n in posting.memory.pending if n in ready]):
+    due = [n for n in posting.memory.pending if n in ready]
+    waiting = posting.forget() if held(delivery, None) else posting.workers(due)
+    for letter in letters([n for n in due if n in posting.memory.pending and n not in waiting]):
         if posting.out_of_time():
             break
         reason = held(delivery, letter.to)

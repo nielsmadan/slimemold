@@ -1,0 +1,243 @@
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from slimemold.attempt_members import PinnedLaunch, ProcessPin, checked_launch
+from slimemold.attempt_snapshot import Snapshot
+from slimemold.clock_io import JSON
+from slimemold.launch_records import session_id
+from slimemold.layout import valid_name
+from slimemold.leftover_sessions import dispatch_attempt
+from slimemold.poll import Repo
+from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
+from slimemold.poll_memory import Notice
+from slimemold.sync import replace_file
+
+NAME = "poll-workers.json"
+VERSION = 1
+KINDS = ("changes", "red", "conflict")
+RUNS = 3
+LEAD, WORKER, DEFER, WAIT, SKIP = "lead", "worker", "defer", "wait", "skip"
+ENDED = ("finish_requested", "verified_exit")
+PUSHED = ("sent", "confirmed")
+QUEUED = ("pending", "sending")
+UNHELD = "no dispatched attempt holds it"
+UNSURE = "outcome unknown"
+REUSED = "is already stored for"
+WRITTEN = re.compile(r"bh_[0-9a-f]{12}")
+NONCE = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True)
+class Holder:
+    attempt: str
+    launch: PinnedLaunch
+    session: str
+
+    @property
+    def handle(self) -> str:
+        return self.launch.key[0]
+
+
+@dataclass(frozen=True)
+class Route:
+    to: str
+    reason: str
+    holder: Holder | None = None
+
+
+@dataclass(frozen=True)
+class Told:
+    message: str
+    worker: str
+    session: str
+
+
+@dataclass(frozen=True)
+class Entry:
+    runs: int = 0
+    attempt: str | None = None
+    nonce: str | None = None
+    told: Told | None = None
+
+
+Ledger = Mapping[str, Entry]
+
+
+def applies(repo: Repo | None, notice: Notice) -> bool:
+    return (
+        repo is not None
+        and repo.lead is not None
+        and notice.to == repo.lead
+        and notice.kind in KINDS
+        and notice.number is not None
+        and notice.message is None
+    )
+
+
+def holder(row: JSON) -> Holder:
+    attempt, found = row["attempt"], dispatch_attempt(row)
+    if not isinstance(attempt, str) or found.key is None or found.session is None:
+        raise ValueError("invalid attempt identity")
+    pins = tuple(
+        ProcessPin(role, part, member.nonce, pin.pid, pin.started_at)
+        for role, member in found.members.items()
+        for part, pin in (("owner", member.owner), ("child", member.child))
+        if pin is not None
+    )
+    return Holder(attempt, checked_launch(found.key, pins), found.session)
+
+
+def ended(row: JSON) -> str | None:
+    if row.get("dropped") is True:
+        return "its holder was dropped"
+    return "its holder has finished" if row.get("state") in ENDED else None
+
+
+def held_by(row: JSON, notice: Notice) -> Route:
+    if row.get("lead") != notice.to:
+        return Route(LEAD, "its holder was dispatched by another lead")
+    if row.get("state") != "live":
+        return Route(DEFER, "its holder is not verified ready")
+    try:
+        return Route(WORKER, "", holder(row))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return Route(DEFER, "its holder's launch could not be read")
+
+
+def route(snapshot: Snapshot | None, notice: Notice) -> Route:
+    if snapshot is None:
+        return Route(DEFER, "the dispatch store could not be read")
+    claim = {"repo": notice.repo.lower(), "number": notice.number}
+    rows = [row for row in snapshot["attempts"] if claim in row.get("pulls", [])]
+    if not rows:
+        return Route(LEAD, UNHELD)
+    current = [row for row in rows if ended(row) is None]
+    if not current:
+        return Route(LEAD, ended(rows[-1]) or UNHELD)
+    if len(current) > 1:
+        return Route(DEFER, "more than one dispatched attempt holds it")
+    return held_by(current[0], notice)
+
+
+def slot(notice: Notice) -> str:
+    return f"{notice.to}:{notice.trigger_id}"
+
+
+def key(nonce: str) -> str:
+    return f"slimemold-poll-{nonce}"
+
+
+def text(notice: Notice) -> str:
+    return f"{HEAD}\n- {line(notice, TO_AGENT)}"
+
+
+def reused(warnings: object) -> bool:
+    return isinstance(warnings, list) and any(
+        isinstance(warning, str) and REUSED in warning for warning in warnings
+    )
+
+
+def outcome(message: object, session: str, asked: str) -> tuple[str, str, str]:
+    if not isinstance(message, dict):
+        raise TypeError("invalid Bellhop message")
+    target, state, written = message.get("target"), message.get("state"), message.get("id")
+    if not isinstance(written, str) or WRITTEN.fullmatch(written) is None:
+        raise ValueError("Bellhop message without an id")
+    exact = (
+        isinstance(target, dict)
+        and target.get("kind") == "session"
+        and target.get("session_id") == session
+    )
+    if not exact or message.get("key") != asked:
+        return FAILED, written, f"{written} is stored for another target or key"
+    detail = message.get("detail")
+    if state in PUSHED and detail != UNSURE:
+        return DONE, written, ""
+    if state in QUEUED:
+        return WAITING, written, f"stored as {written}, not pushed yet"
+    return FAILED, written, f"{written} is {state}: {detail or 'no detail'}"
+
+
+def kept(ledger: Ledger, pending: Iterable[Notice]) -> Ledger:
+    waiting = {slot(notice) for notice in pending}
+    return {name: entry for name, entry in ledger.items() if name in waiting}
+
+
+def told(data: object) -> Told | None:
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise TypeError("invalid receipt")
+    message, worker, session = data["message"], data["worker"], data["session"]
+    if (
+        not isinstance(message, str)
+        or WRITTEN.fullmatch(message) is None
+        or not valid_name(worker)
+        or session_id(session) is None
+    ):
+        raise TypeError("invalid receipt")
+    return Told(message, worker, session)
+
+
+def entry(data: object) -> Entry:
+    if not isinstance(data, dict):
+        raise TypeError("invalid entry")
+    runs, attempt, nonce = data["runs"], data["attempt"], data["nonce"]
+    if (
+        type(runs) is not int
+        or runs < 0
+        or not isinstance(attempt, str | None)
+        or not (nonce is None or (isinstance(nonce, str) and NONCE.fullmatch(nonce)))
+    ):
+        raise TypeError("invalid entry")
+    receipt = told(data["told"])
+    if receipt is not None and (attempt is None or nonce is None):
+        raise TypeError("receipt without its key")
+    return Entry(runs, attempt, nonce, receipt)
+
+
+def decode(data: object) -> Ledger:
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        raise ValueError("unexpected version")
+    waiting = data.get("waiting")
+    if not isinstance(waiting, dict):
+        raise TypeError("waiting is not a table")
+    return {name: entry(found) for name, found in waiting.items()}
+
+
+def load(path: Path) -> tuple[Ledger, str | None]:
+    try:
+        return decode(json.loads(path.read_text(encoding="utf-8"))), None
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        return {}, f"{path.name} could not be read and starts empty: {exc}"
+
+
+def encode(ledger: Ledger) -> JSON:
+    waiting = {
+        name: {
+            "runs": found.runs,
+            "attempt": found.attempt,
+            "nonce": found.nonce,
+            "told": None
+            if found.told is None
+            else {
+                "message": found.told.message,
+                "worker": found.told.worker,
+                "session": found.told.session,
+            },
+        }
+        for name, found in ledger.items()
+    }
+    return {"version": VERSION, "waiting": waiting}
+
+
+def save(path: Path, ledger: Ledger) -> None:
+    if not ledger:
+        path.unlink(missing_ok=True)
+        return
+    replace_file(path, json.dumps(encode(ledger), sort_keys=True) + "\n")

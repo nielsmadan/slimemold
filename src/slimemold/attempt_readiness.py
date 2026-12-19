@@ -113,6 +113,13 @@ def update(
         return updated
 
 
+TRANSPORTS = {
+    "pi": ("pi-extension",),
+    "codex": ("codex-app-server",),
+    "claude": ("claude-relay", "claude-socket"),
+}
+
+
 class RouteMismatch(ValueError):
     pass
 
@@ -273,12 +280,7 @@ def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> s
         raise RouteMismatch("native session has a different Bellhop route")
     if routes[0].get("reachable") is not True:
         return None
-    transports = {
-        "pi": ("pi-extension",),
-        "codex": ("codex-app-server",),
-        "claude": ("claude-relay", "claude-socket"),
-    }
-    if routes[0].get("route") not in transports[harness]:
+    if routes[0].get("route") not in TRANSPORTS[harness]:
         raise RouteMismatch("unexpected Bellhop transport for the native session")
     return sid
 
