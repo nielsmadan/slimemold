@@ -37,6 +37,8 @@ from slimemold import (
     leftover_coverage,
     poll_memory,
     queries,
+    resource_cli,
+    resource_delivery,
     service_policy,
     spore_start,
     terminal,
@@ -263,6 +265,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_dispatch(commands)
+    resource_cli.add_parsers(commands)
     terminal.add_parsers(commands)
     cycle.add_parsers(commands)
     add_poll(commands, config_home)
@@ -648,7 +651,25 @@ def run_clock(args: argparse.Namespace) -> int:
         send_alerts(paths, store)
         if policy_error is None:
             send_digest(paths, datetime.now())
+            deliver_resource_findings(paths)
     return 1 if run.failure else run.exit
+
+
+def deliver_resource_findings(paths: ClockPaths) -> None:
+    try:
+        if not (paths.config_home / "slimemold/resources.toml").exists():
+            return
+        recipients = partial(resource_cli.recipients, paths.config_home, paths.home)
+        services = Services(paths.env, recipients())
+        resource_delivery.deliver(
+            paths.config_home,
+            paths.state_dir,
+            services,
+            int(time.time()),
+            allowed=lambda name: name in recipients(),
+        )
+    except (OSError, ValueError, ServiceError, sqlite3.Error) as exc:
+        to_stderr(json.dumps(error_event("resources-delivery", exc)))
 
 
 def send_digest(paths: ClockPaths, now: datetime) -> None:
@@ -1687,6 +1708,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pr": lambda: run_claim(args),
         "dispatch": lambda: run_dispatch(args),
         "spore": lambda: run_spore(args),
+        "resources": lambda: resource_cli.run(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
         "cycle": lambda: run_cycle(args),

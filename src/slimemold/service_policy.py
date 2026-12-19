@@ -1,6 +1,7 @@
 import os
 import pwd
 import stat
+import sys
 import tomllib
 from collections import deque
 from dataclasses import dataclass
@@ -12,6 +13,13 @@ from slimemold.layout import valid_name
 
 POLICY_ERRORS = (OSError, ValueError)
 MAX_DIRECTORY_LINKS = 40
+# Extended Darwin access(2) modes from sys/unistd.h.
+_DARWIN_WRITE_OK = 1 << 10
+_DARWIN_DELETE_OK = 1 << 12
+_DARWIN_APPEND_OK = 1 << 13
+_DARWIN_RMFILE_OK = 1 << 14
+_DARWIN_WPERM_OK = 1 << 20
+_DARWIN_CHOWN_OK = 1 << 21
 
 
 @dataclass(frozen=True)
@@ -30,7 +38,7 @@ def service_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
-def read_policy(anchor: Path, owner: int) -> ClockPolicy:
+def policy_document(anchor: Path, owner: int, filename: str) -> dict[str, object]:
     directory = anchor / "slimemold"
     for parent in (anchor, directory):
         attrs = parent.lstat()
@@ -40,11 +48,50 @@ def read_policy(anchor: Path, owner: int) -> ClockPolicy:
     def opener(name: str, flags: int) -> int:
         return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
-    with open(directory / "clock.toml", "rb", opener=opener) as stream:
+    with open(directory / filename, "rb", opener=opener) as stream:
         attrs = os.fstat(stream.fileno())
         if attrs.st_uid != owner or attrs.st_mode & 0o022 or not stat.S_ISREG(attrs.st_mode):
             raise ValueError("clock policy must be an administrator-owned regular file")
-        data = tomllib.load(stream)
+        return tomllib.load(stream)
+
+
+def cleanup_writable(path: Path) -> bool:
+    if access(path, os.W_OK):
+        return True
+    if sys.platform != "darwin":
+        return False
+    rights: tuple[int, ...] = (
+        _DARWIN_WRITE_OK,
+        _DARWIN_DELETE_OK,
+        _DARWIN_APPEND_OK,
+        _DARWIN_WPERM_OK,
+        _DARWIN_CHOWN_OK,
+    )
+    if path.is_dir():
+        rights = (*rights, _DARWIN_RMFILE_OK)
+    return any(access(path, right) for right in rights)
+
+
+def cleanup_monitor(anchor: Path, owner: int) -> str | None:
+    try:
+        data = policy_document(anchor, owner, "resource-cleanup.toml")
+    except FileNotFoundError:
+        return None
+    path = anchor / "slimemold/resource-cleanup.toml"
+    if any(cleanup_writable(component) for component in (path, *path.parents)):
+        raise ValueError("the resource cleanup grant must be protected from the service account")
+    name = data.get("monitor")
+    if data.keys() != {"monitor"} or not isinstance(name, str) or not valid_name(name):
+        raise ValueError("resource cleanup policy requires a single monitor name")
+    return name
+
+
+def installed_cleanup_monitor() -> str | None:
+    return cleanup_monitor(Path("/etc").resolve(strict=True), 0)
+
+
+def read_policy(anchor: Path, owner: int) -> ClockPolicy:
+    data = policy_document(anchor, owner, "clock.toml")
     unknown = data.keys() - {"clock_recipients", "pause_marker"}
     if unknown:
         raise ValueError(f"unknown clock policy keys: {', '.join(sorted(unknown))}")

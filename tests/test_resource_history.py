@@ -1,0 +1,382 @@
+import os
+import sqlite3
+import stat
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from slimemold import resource_history
+from slimemold.resource_findings import Snapshot
+from slimemold.resource_history import history, record, report
+from slimemold.resource_sample import ProcessReading, Sample
+
+AT = 1_800_000_000
+OWNER = ("project", "native-session", "launch")
+SUCCESSOR = ("project", "new-session", "other-launch")
+UID = 501
+STARTED = (AT - 10) * 1_000_000
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    return tmp_path / "resource #1" / "readings.sqlite3"
+
+
+def frame(seconds: int, *processes: ProcessReading, pressure: str = "normal") -> Sample:
+    return Sample(
+        "boot-1", AT + seconds, float(seconds), pressure, processes, {}, (), awake=seconds
+    )
+
+
+def worker(
+    seconds: int, *, pid: int = 11, rate: int = 800_000_000, started: int = STARTED
+) -> ProcessReading:
+    return ProcessReading(pid, 23, started, seconds * rate, pid * 1024, "worker", UID)
+
+
+def rows(document: dict[str, object], key: str) -> list[dict[str, Any]]:
+    return cast(list[dict[str, Any]], document[key])
+
+
+def latest(path: Path) -> dict[str, Any]:
+    return cast(dict[str, Any], report(path)["latest"])
+
+
+def test_cpu_episode_keeps_generation_and_prior_owner_across_reparent_and_retry(path: Path) -> None:
+    for seconds in range(0, 600, 60):
+        process = worker(seconds)
+        if seconds > 120:
+            process = replace(process, parent=1)
+        assert record(path, frame(seconds, process), {11: OWNER} if seconds <= 120 else {}, ())
+    assert report(path)["findings"] == []
+    historical = {
+        "agent": "project",
+        "session": "native-session",
+        "launch": "launch",
+        "verified_at": AT + 120,
+    }
+
+    sample = frame(600, replace(worker(600), parent=1))
+    assert record(path, sample, {}, ())
+    (active,) = rows(report(path), "findings")
+    finding = resource_history.process_finding(path, active["id"])
+    assert finding is not None
+    assert finding["process"]["current_owner"] is None
+    assert finding["process"]["historical_owner"] == historical
+    assert (finding["kind"], finding["status"], finding["duration_seconds"]) == (
+        "process_cpu",
+        "active",
+        600,
+    )
+    assert (finding["usage"], finding["min_usage"], finding["max_usage"]) == (0.8, 0.8, 0.8)
+    assert (finding["owner_end_verified"], finding["process_exit_verified"]) == (False, False)
+    assert not record(path, replace(sample, at=sample.at + 15), {11: SUCCESSOR}, ())
+    assert resource_history.process_finding(path, finding["id"]) == finding
+
+    assert record(path, frame(660, worker(660, started=STARTED + 1)), {}, ())
+    assert report(path)["findings"] == []
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["id"], closed["status"], closed["reason"]) == (
+        finding["id"],
+        "resolved",
+        "generation_changed",
+    )
+    reads = rows(history(path, pid=11, limit=2), "readings")
+    assert [row["processes"][0]["started_us"] for row in reads] == [STARTED + 1, STARTED]
+    assert reads[0]["processes"][0]["historical_owner"] is None
+
+
+def test_cpu_aggregates_only_common_verified_workers_per_interval(path: Path) -> None:
+    for seconds in range(0, 601, 60):
+        pids = [11, *([13] if seconds <= 300 else []), *([17] if seconds >= 240 else [])]
+        sample = replace(
+            frame(seconds, *(worker(seconds, pid=pid, rate=450_000_000) for pid in pids)),
+            issues=("process_inventory_partial",),
+            complete_uid=UID,
+        )
+        assert record(path, sample, dict.fromkeys(pids, OWNER), ())
+    (finding,) = rows(report(path), "findings")
+    assert (finding["kind"], finding["worker_count"], finding["duration_seconds"]) == (
+        "session_cpu",
+        2,
+        600,
+    )
+    assert (finding["min_usage"], finding["max_usage"]) == pytest.approx((0.9, 1.35))
+    assert finding["owner"]["session"] == "native-session"
+    assert {row["pid"] for row in finding["processes"]} == {11, 17}
+
+    cooled = replace(
+        frame(660, worker(600, rate=450_000_000), worker(600, pid=17, rate=450_000_000)),
+        issues=("process_inventory_partial",),
+        complete_uid=UID,
+    )
+    assert record(path, cooled, {11: OWNER, 17: OWNER}, ())
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"], closed["closing_usage"]) == (
+        "resolved",
+        "below_threshold",
+        0.0,
+    )
+
+
+def test_moved_session_does_not_inherit_the_old_sessions_cpu_window(path: Path) -> None:
+    for seconds in range(0, 661, 60):
+        sample = frame(
+            seconds, worker(seconds, rate=450_000_000), worker(seconds, pid=12, rate=450_000_000)
+        )
+        owner = OWNER if seconds < 600 else SUCCESSOR
+        assert record(path, sample, {11: owner, 12: owner}, ())
+    assert report(path)["findings"] == []
+    _, changed = rows(history(path, pid=11, since=AT + 600, limit=2), "readings")
+    (process,) = changed["processes"]
+    assert process["current_owner"]["launch"] == "other-launch"
+    assert process["historical_owner"]["launch"] == "launch"
+
+
+@pytest.mark.parametrize(
+    ("next_elapsed", "next_awake", "expected"),
+    [(720, 720, "continuous"), (780, 780, "gap"), (660, 635, "sleep")],
+)
+def test_elapsed_gap_and_sleep_break_cpu_evidence_but_one_missed_tick_does_not(
+    path: Path, next_elapsed: int, next_awake: int, expected: str
+) -> None:
+    for seconds in range(0, 601, 60):
+        assert record(path, frame(seconds, worker(seconds)), {}, ())
+    (initial,) = rows(report(path), "findings")
+    assert record(
+        path, replace(frame(next_elapsed, worker(next_elapsed)), awake=next_awake), {}, ()
+    )
+    assert latest(path)["continuity"] == expected
+    if expected == "continuous":
+        (surviving,) = rows(report(path), "findings")
+        assert (surviving["id"], surviving["duration_seconds"]) == (initial["id"], 720)
+    else:
+        (closed,) = rows(report(path), "recent_findings")
+        assert (closed["id"], closed["status"], closed["reason"]) == (
+            initial["id"],
+            "unknown",
+            expected,
+        )
+        assert report(path)["findings"] == []
+
+
+def test_reboot_ignores_replayed_old_boot_and_does_not_compare_cpu(path: Path) -> None:
+    assert record(path, frame(600, worker(600)), {11: OWNER}, ())
+    restarted = replace(frame(60, worker(60)), boot="boot-2", at=AT + 560)
+    assert record(path, restarted, {}, ())
+    assert latest(path)["continuity"] == "boot_change"
+    assert not record(path, frame(660, worker(660)), {11: OWNER}, ())
+    assert latest(path)["processes"][0]["historical_owner"] is None
+    assert report(path)["findings"] == []
+    assert [reading["boot"] for reading in rows(history(path), "readings")] == ["boot-2", "boot-1"]
+
+
+@pytest.mark.parametrize(
+    ("partial", "complete_uid", "status", "reason"),
+    [
+        (False, None, "resolved", "process_absent"),
+        (True, UID, "resolved", "process_absent_from_uid"),
+        (True, None, "unknown", "reading_unavailable"),
+    ],
+)
+def test_unobserved_process_needs_scoped_coverage_to_mark_absent(
+    path: Path, partial: bool, complete_uid: int | None, status: str, reason: str
+) -> None:
+    for seconds in range(0, 601, 60):
+        assert record(path, frame(seconds, worker(seconds)), {11: OWNER}, ())
+    assert record(
+        path,
+        replace(
+            frame(660),
+            issues=("process_inventory_partial",) if partial else (),
+            complete_uid=complete_uid,
+        ),
+        {},
+        (),
+    )
+    (closed,) = [
+        row for row in rows(report(path), "recent_findings") if row["kind"] == "process_cpu"
+    ]
+    assert (closed["status"], closed["reason"], closed["process_exit_verified"]) == (
+        status,
+        reason,
+        False,
+    )
+
+
+def test_critical_pressure_requires_two_accepted_minute_readings(path: Path) -> None:
+    assert record(path, frame(0, pressure="critical"), {}, ())
+    assert not record(path, frame(1, pressure="critical"), {}, ())
+    assert report(path)["findings"] == []
+    assert record(path, frame(60, pressure="critical"), {}, ())
+    (critical,) = rows(report(path), "findings")
+    assert (critical["kind"], critical["pressure"], critical["duration_seconds"]) == (
+        "memory_pressure",
+        "critical",
+        60,
+    )
+    assert record(
+        path, replace(frame(120, pressure="unknown"), issues=("pressure_unavailable",)), {}, ()
+    )
+    (closed,) = rows(report(path), "recent_findings")
+    assert (closed["status"], closed["reason"]) == ("unknown", "reading_unavailable")
+    assert record(path, frame(180, pressure="critical"), {}, ())
+    assert report(path)["findings"] == []
+
+
+def test_sustained_pressure_counter_rss_trends_and_recovery(path: Path) -> None:
+    for seconds in range(0, 361, 60):
+        sample = replace(
+            frame(
+                seconds,
+                worker(seconds, rate=0),
+                worker(seconds, pid=12, rate=0),
+                pressure="warning" if seconds <= 300 else "critical",
+            ),
+            counters={"process_slots": (80, 100), "file_entries": (10, 0)},
+            compressed_bytes=1000 + seconds,
+            swap_used_bytes=seconds,
+            issues=("sockets_unavailable",),
+        )
+        assert record(path, sample, {}, ())
+        if seconds == 240:
+            assert report(path)["findings"] == []
+        if seconds == 300:
+            opened = {row["kind"]: row["id"] for row in rows(report(path), "findings")}
+    current = {row["kind"]: row for row in rows(report(path), "findings")}
+    assert {kind: finding["id"] for kind, finding in current.items()} == opened
+    memory, limit = current["memory_pressure"], current["counter"]
+    assert (memory["pressure"], memory["compressed_bytes"], memory["swap_used_bytes"]) == (
+        "critical",
+        1360,
+        360,
+    )
+    assert [process["pid"] for process in memory["processes"]] == [12, 11]
+    assert (limit["counter"], limit["observed"], limit["ceiling"]) == ("process_slots", 80, 100)
+    assert latest(path)["issues"] == ["sockets_unavailable"]
+    assert [row["swap_used_bytes"] for row in rows(history(path, limit=2), "readings")] == [
+        360,
+        300,
+    ]
+
+    for seconds, pressure in [(420, "normal"), (480, "warning"), (540, "normal"), (600, "normal")]:
+        assert record(
+            path,
+            replace(frame(seconds, pressure=pressure), counters={"process_slots": (70, 100)}),
+            {},
+            (),
+        )
+        if seconds == 420:
+            assert all(row["recovering"] for row in rows(report(path), "findings"))
+        if seconds == 480:
+            (again,) = rows(report(path), "findings")
+            assert (again["id"], again["duration_seconds"], again["recovering"]) == (
+                memory["id"],
+                0,
+                False,
+            )
+    assert report(path)["findings"] == []
+    assert {row["reason"] for row in rows(report(path), "recent_findings")} == {"healthy_readings"}
+
+
+def test_uncommitted_sample_and_findings_are_invisible_and_failure_can_be_retried(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert record(path, frame(0, pressure="critical"), {}, ())
+    first = report(path)
+    save = resource_history._save_findings
+
+    def interrupt(
+        connection: sqlite3.Connection, previous: Snapshot | None, current: Snapshot
+    ) -> None:
+        save(connection, previous, current)
+        assert report(path) == first
+        raise RuntimeError("interrupted transaction")
+
+    next_sample = frame(60, pressure="critical")
+    with monkeypatch.context() as patch:
+        patch.setattr(resource_history, "_save_findings", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted transaction"):
+            record(path, next_sample, {}, ())
+    assert report(path) == first
+    assert record(path, next_sample, {}, ())
+    committed = report(path)
+    assert not record(path, next_sample, {}, ())
+    assert len(rows(committed, "findings")) == 1
+    assert report(path) == committed
+
+
+def test_bounded_history_preserves_same_generation_ownership_beyond_raw_retention(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(resource_history, "RETAIN_SAMPLES", 3)
+    for seconds in range(0, 361, 60):
+        assert record(
+            path, frame(seconds, worker(seconds)), {11: OWNER} if seconds == 0 else {}, ()
+        )
+    reads = rows(history(path, limit=10), "readings")
+    assert [row["at"] for row in reads] == [AT + 360, AT + 300, AT + 240]
+    assert reads[-1]["processes"][0]["historical_owner"]["verified_at"] == AT
+    assert [row["at"] for row in rows(history(path, since=AT + 300), "readings")] == [
+        AT + 360,
+        AT + 300,
+    ]
+    monkeypatch.setattr(resource_history, "RETAIN_BYTES", 1)
+    assert record(path, frame(420, worker(420)), {}, ())
+    reads = rows(history(path), "readings")
+    assert [row["at"] for row in reads] == [AT + 420]
+
+
+def test_history_pid_limit_decodes_only_matching_readings(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert record(path, frame(0, worker(0, pid=11)), {}, ())
+    assert record(path, frame(60, worker(60, pid=11), worker(60, pid=1)), {}, ())
+    assert record(path, frame(120, worker(120, pid=111)), {}, ())
+    decoded: list[float] = []
+    original = resource_history._snapshot
+
+    def counted(summary: str, packed: bytes) -> Snapshot:
+        snapshot = original(summary, packed)
+        decoded.append(snapshot.reading["elapsed"])
+        return snapshot
+
+    monkeypatch.setattr(resource_history, "_snapshot", counted)
+    (read,) = rows(history(path, pid=11, limit=1), "readings")
+    assert [process["pid"] for process in read["processes"]] == [11]
+    assert history(path, pid=10, limit=1)["readings"] == []
+    assert decoded == [60]
+
+
+def test_reports_do_not_create_state_and_database_refuses_nonprivate_paths(path: Path) -> None:
+    assert report(path)["latest"] is None
+    assert history(path)["readings"] == []
+    assert resource_history.process_finding(path, "missing") is None
+    assert not path.parent.exists()
+    assert record(path, frame(0), {}, ())
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    linked = path.with_suffix(".linked")
+    os.link(path, linked)
+    with pytest.raises(ValueError, match="private regular file"):
+        record(linked, frame(60), {}, ())
+    linked.unlink()
+    assert latest(path)["at"] == AT
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="private regular file"):
+        report(path)
+
+
+def test_future_resource_schema_is_refused_without_touching_history(path: Path) -> None:
+    assert record(path, frame(0), {}, ())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("PRAGMA user_version = 99")
+    with pytest.raises(ValueError, match="resource history schema 99"):
+        record(path, frame(60), {}, ())
+    with pytest.raises(ValueError, match="resource history schema 99"):
+        history(path)
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT at FROM samples").fetchall() == [(AT,)]

@@ -13,10 +13,17 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import clock_install, leftover_alerts, leftover_coverage, service_policy
+from slimemold import (
+    clock_install,
+    leftover_alerts,
+    leftover_coverage,
+    resource_history,
+    service_policy,
+)
 from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
 from slimemold.nudge import State
+from slimemold.resource_sample import Sample
 from slimemold.store import NAME, Entry, Page, append, connect, finished_after, read
 from slimemold.updates import Entry as Waiting
 from slimemold.updates import Leftover
@@ -314,6 +321,66 @@ def test_an_invalid_installed_path_fails_the_service_run_before_any_service_call
     start, event, finish = (record.entry for record in read(clock_home / NAME).records)
     assert (start.body["service"], event.body, finish.body["exit"]) == (True, error, 1)
     assert error["error"] == "clock LaunchAgent PATH must contain only absolute directories"
+
+
+def test_service_nudge_records_missing_resource_sampler(
+    clock_home: Path, policy: Path, marker_dir: Path
+) -> None:
+    without_nudges(clock_home)
+    config = clock_home.parents[3] / ".config/slimemold"
+    (config / "resources.toml").write_text('monitor = "sample"')
+    ledger = clock_home / "resources/delivery.sqlite3"
+    marker = marker_dir / "paused"
+    marker.touch()
+    set_marker(policy, marker)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert not ledger.exists()
+    marker.unlink()
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    with closing(sqlite3.connect(ledger)) as db:
+        assert db.execute("SELECT source FROM gaps").fetchall() == [("sampler",)]
+
+
+def test_service_nudge_delivers_a_sustained_resource_finding(
+    clock_home: Path, policy: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    without_nudges(clock_home)
+    config = clock_home.parents[3] / ".config/slimemold"
+    (config / "resources.toml").write_text('monitor = "sample"')
+    path = clock_home / "resources/readings.sqlite3"
+    now = int(time.time())
+    for minute in (0, 60):
+        sample = Sample("test-boot", now - 60 + minute, 600 + minute, "critical", (), {}, ())
+        assert resource_history.record(path, sample, {}, ())
+    requests: list[list[str]] = []
+
+    def launch(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        requests.append(args)
+        assert args[:3] == ["bellhop", "launch", "sample"]
+        assert "--no-wait" in args
+        key = args[args.index("--key") + 1]
+        assert key == args[args.index("--cause") + 1]
+        assert "critical memory pressure" in args[args.index("--prompt") + 1]
+        reply = {
+            "status": "ok",
+            "message": {
+                "id": "bh_000000000001",
+                "state": "sent",
+                "sender": "slimemold-clock",
+                "target": {"kind": "agent", "agent": "sample"},
+                "key": key,
+            },
+        }
+        return subprocess.CompletedProcess(args, 0, json.dumps(reply), "")
+
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", launch)
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert len(requests) == 1
+    with closing(sqlite3.connect(path.with_name("delivery.sqlite3"))) as db:
+        assert db.execute("SELECT stage FROM phases WHERE accepted IS NOT NULL").fetchall() == [
+            ("critical",)
+        ]
 
 
 def test_a_service_nudge_prunes_runs_older_than_the_retention(
