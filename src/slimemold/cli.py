@@ -33,6 +33,7 @@ from slimemold import (
     cycle_request_start,
     cycle_shutdown,
     cycle_start,
+    failure_preview,
     launch_retention,
     leftover_alerts,
     leftover_coverage,
@@ -233,6 +234,27 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
 
 
+def add_failure_preview(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    preview = commands.add_parser(
+        "failure-preview", help="inspect one clock failure without starting work"
+    )
+    preview.add_argument("kind", choices=("run", "restart", "health", "selfcheck"))
+    preview.add_argument(
+        "name", help="run ID, journal filename, or job/check name@document timestamp"
+    )
+    preview.add_argument("--evidence", type=Path, required=True)
+    preview.add_argument(
+        "--history", type=Path, required=True, help="history database for restart holds"
+    )
+    preview.add_argument("--state-dir", type=Path, required=True)
+    preview.add_argument(
+        "--version",
+        required=True,
+        dest="evidence_version",
+        help="expected health or self-check version",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
@@ -269,6 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
+    add_failure_preview(commands)
     add_dispatch(commands)
     resource_cli.add_parsers(commands)
     terminal.add_parsers(commands)
@@ -1344,6 +1367,22 @@ def run_spore(args: argparse.Namespace) -> int:
     return commands[args.spore_action](args)
 
 
+def run_failure_preview(args: argparse.Namespace) -> int:
+    decision = service_policy.installed_start_decision()
+    result = failure_preview.preview(
+        args.kind,
+        args.name,
+        args.evidence,
+        args.history,
+        args.state_dir,
+        int(time.time()),
+        args.evidence_version,
+        decision,
+    )
+    print(json.dumps(result))
+    return 0
+
+
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
@@ -1830,6 +1869,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
         "dispatch": lambda: run_dispatch(args),
+        "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
         "sessions": lambda: terminal.run_sessions(args),
