@@ -29,6 +29,7 @@ from slimemold import (
     cycle_gate,
     cycle_record,
     cycle_request,
+    cycle_request_start,
     cycle_shutdown,
     cycle_start,
     launch_retention,
@@ -632,6 +633,8 @@ def run_clock(args: argparse.Namespace) -> int:
             raise policy_error
         if install_error is not None:
             raise install_error
+        if args.as_clock and args.apply and args.command == "tick":
+            start_after_request(policy, paths, sink)
         return command(args, paths, recipients, sink)
 
     if not args.apply:
@@ -937,16 +940,27 @@ def cycle_console(wait: float) -> cycle_shutdown.Console:
     return cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, wait)
 
 
+def fleet_look(
+    clock: CycleClock,
+) -> Callable[[], tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]]:
+    return lambda: (terminal.bound_sessions(clock.store), processes())
+
+
 def asked_to_leave(
     clock: CycleClock, console: cycle_shutdown.Console, new_id: str
 ) -> cycle_shutdown.Outcome:
-    def look() -> tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]:
-        return terminal.bound_sessions(clock.store), processes()
-
     with cycle_lock(clock.paths):
         return cycle_shutdown.shut_down(
-            clock.services, clock.paths.state_dir, look, console, new_id
+            clock.services, clock.paths.state_dir, fleet_look(clock), console, new_id
         )
+
+
+def unarmed(directory: Path, cycle_id: str) -> str | None:
+    try:
+        cycle_request_start.arm(directory / cycle_request_start.NAME, cycle_id)
+    except (OSError, ValueError) as exc:
+        return cycle_record.plain(exc)
+    return None
 
 
 def run_cycle_shutdown(args: argparse.Namespace) -> int:
@@ -1001,7 +1015,12 @@ def asked_on_request(
     )
     try:
         clock = cycle_services(service_clock_paths(), policy)
-        outcome = asked_to_leave(clock, console, request.id)
+        directory = clock.paths.state_dir
+        with cycle_lock(clock.paths):
+            outcome = cycle_shutdown.shut_down(
+                clock.services, directory, fleet_look(clock), console, request.id
+            )
+            problem = unarmed(directory, outcome.cycle)
     except CycleBusy:
         return {"status": "busy-lock"}
     except Refused as exc:
@@ -1017,6 +1036,7 @@ def asked_on_request(
             for i in outcome.not_ended
         ],
         "problems": list(outcome.problems),
+        **({} if problem is None else {"start": f"not noted: {problem}"}),
     }
 
 
@@ -1050,10 +1070,51 @@ def serve_cycle_request(policy: service_policy.ClockPolicy, store: Path) -> None
         to_stderr(json.dumps(error_event("cycle-request-history", exc)))
 
 
+def start_held() -> str | None:
+    decision = service_policy.installed_start_decision()
+    if decision.decision == "allowed":
+        return None
+    return f"starts are no longer allowed ({decision.reason})"
+
+
+def request_start_step(
+    policy: service_policy.ClockPolicy, paths: ClockPaths
+) -> cycle_request_start.Step | None:
+    directory = paths.state_dir
+    if not os.path.lexists(directory / cycle_request_start.NAME):
+        return None
+    console = replace(cycle_console(0), say=unspoken)
+    try:
+        with cycle_lock(paths):
+            services = cycle_services(paths, policy).services
+            return cycle_request_start.step(services, directory, console, uuid4().hex, start_held)
+    except CycleBusy:
+        return cycle_request_start.Step({"status": "busy-lock"})
+    except Refused as exc:
+        return cycle_request_start.gave_up(directory, "refused", exc)
+    except Exception as exc:  # noqa: BLE001
+        return cycle_request_start.gave_up(directory, "failed", exc)
+
+
+def start_after_request(policy: service_policy.ClockPolicy, paths: ClockPaths, sink: Sink) -> None:
+    found = request_start_step(policy, paths)
+    if found is None:
+        return
+    now = int(time.time())
+    sink.write(stamp({"event": "cycle-start", **found.event}, now))
+    if found.alert is None:
+        return
+    problem = start_report_problem(paths, f"slimemold-cycle-start-{uuid4().hex}", found.alert)
+    if problem is not None:
+        failed = {"event": "cycle-start-report", "status": "error", "error": problem}
+        to_stderr(json.dumps(stamp(failed, now)))
+
+
 def run_cycle_start(args: argparse.Namespace) -> int:
     clock = cycle_clock(needs_pause=False)
     run = uuid4().hex
     with cycle_lock(clock.paths):
+        cycle_request_start.drop(clock.paths.state_dir / cycle_request_start.NAME)
         status, verdict = cycle_start.start(
             clock.services, clock.paths.state_dir, cycle_console(args.wait), run
         )
@@ -1061,16 +1122,23 @@ def run_cycle_start(args: argparse.Namespace) -> int:
     return status
 
 
-def report_start(paths: ClockPaths, key: str, text: str) -> None:
+def start_report_problem(paths: ClockPaths, key: str, text: str) -> str | None:
     try:
         room = load_room(paths.config_home / "slimemold/alerts.toml")
         if room is not None:
             send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
-    except KeyboardInterrupt:
-        print("slimemold cycle start: the report was not sent: interrupted", file=sys.stderr)
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError, Retained) as exc:
-        reason = cycle_record.plain(exc)
-        print(f"slimemold cycle start: the report was not sent: {reason}", file=sys.stderr)
+        return cycle_record.plain(exc)
+    return None
+
+
+def report_start(paths: ClockPaths, key: str, text: str) -> None:
+    try:
+        problem = start_report_problem(paths, key, text)
+    except KeyboardInterrupt:
+        problem = "interrupted"
+    if problem is not None:
+        print(f"slimemold cycle start: the report was not sent: {problem}", file=sys.stderr)
 
 
 def run_cycle(args: argparse.Namespace) -> int:

@@ -87,11 +87,11 @@ def outcome(record: Record) -> tuple[str, str]:
 
 
 def outcome_class(raw: str) -> str:
-    if raw in ("error", "overdue", "ring-failed", "refused"):
+    if raw in ("error", "overdue", "ring-failed", "refused", "failed"):
         return "error"
     if raw in ("paused", "busy", "busy-lock", "disabled", "restart-window", "preview", "ignored"):
         return "skipped"
-    if raw in ("sent", "fired", "ended"):
+    if raw in ("sent", "fired", "ended", "back"):
         return "ok"
     return "pending"
 

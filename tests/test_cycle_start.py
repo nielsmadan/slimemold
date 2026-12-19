@@ -290,3 +290,19 @@ def test_stalled_requests_get_only_the_time_that_is_left_and_then_no_more_are_ma
         "birch: not started: the wait of 12 seconds is over",
     ]
     assert load(fleet.directory / NAME) == GONE
+
+
+def test_an_asking_budget_bounds_the_requests_and_nothing_is_waited_for(fleet: Fleet) -> None:
+    fleet.wire.starting = {"alder": "stalls"}
+    fleet.console = replace(fleet.console, wait=0, ask_within=12)
+    assert run(fleet) == 3
+    assert fleet.wire.launched() == ["alder"]
+    assert "birch: not started: the wait of 12 seconds is over" in fleet.said
+    assert fleet.at == 1012 and not any(line.startswith("Waiting") for line in fleet.said)
+
+
+def test_an_agent_is_not_started_once_starts_are_held(fleet: Fleet) -> None:
+    held: list[str | None] = [None, "starts are held"]
+    status, _ = start(fleet.services(), fleet.directory, fleet.console, RUN, lambda: held.pop(0))
+    assert status == 3 and fleet.wire.launched() == ["alder"]
+    assert "birch: not started: starts are held" in fleet.said
