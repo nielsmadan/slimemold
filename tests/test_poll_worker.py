@@ -114,6 +114,7 @@ UNREAD = "its holder's launch could not be read"
         ([row(), row()], DEFER, "more than one dispatched attempt holds it"),
         ([row(launch_key=None)], DEFER, UNREAD),
         ([row(launch_key=[HANDLE, "pi"])], DEFER, UNREAD),
+        ([row(launch_key=[HANDLE])], DEFER, UNREAD),
         ([row(launch_key=[HANDLE, 7, ATTEMPT])], DEFER, UNREAD),
         ([row(members={})], DEFER, UNREAD),
         ([row(native_session_id=None)], DEFER, UNREAD),
@@ -254,16 +255,48 @@ def test_a_pause_or_the_end_of_the_time_just_before_the_send_holds_it_uncounted(
 
 
 GONE = "a pinned process of its holder has exited"
+BORN = int(START.timestamp())
+CODEX = row(
+    launch_key=[HANDLE, "codex", ATTEMPT[:8]],
+    members={
+        "codex-server": {
+            "member_id": "cd" * 16,
+            "owner": {"pid": 100, "started_at": BORN},
+            "child": {"pid": 101, "started_at": BORN},
+        },
+        "codex-terminal": {
+            "member_id": "ce" * 16,
+            "owner": {"pid": 110, "started_at": BORN},
+            "child": {"pid": 111, "started_at": BORN},
+        },
+    },
+)
+PARENTS = {100: 1, 101: 100, 110: 1, 111: 110}
 CLAUDE = row(
     launch_key=[HANDLE, "claude", ATTEMPT],
     members={
         "claude": {
             "member_id": "cd" * 16,
-            "owner": {"pid": 100, "started_at": int(START.timestamp())},
-            "child": {"pid": 101, "started_at": int(START.timestamp())},
+            "owner": {"pid": 100, "started_at": BORN},
+            "child": {"pid": 101, "started_at": BORN},
         }
     },
 )
+
+
+def test_a_claude_holder_is_left_to_its_lead_because_its_harness_names_no_session() -> None:
+    field = Field(snapshot=snap(CLAUDE))
+    step, ledger = run(field)
+    reason = "its holder's harness cannot be written to by session"
+    assert (step, ledger) == (Step(LEAD, reason), {slot(RED): Entry(RUNS)})
+    assert (field.sends, field.probes) == ([], [])
+    for unready in (row(state="unknown"), row(members={})):
+        early = {**unready, "launch_key": CLAUDE["launch_key"]}
+        assert route(snap(early), RED) == Route(LEAD, reason)
+    held = Field(snapshot=snap(CLAUDE))
+    step, ledger = run(held, {slot(RED): HELD})
+    assert (step, ledger) == (Step(LEAD, reason, HANDLE), {slot(RED): replace(HELD, runs=RUNS)})
+    assert (held.asked, held.sends) == ([], [])
 
 
 def test_a_holder_whose_pinned_process_is_gone_hands_the_notice_to_the_lead() -> None:
@@ -272,14 +305,15 @@ def test_a_holder_whose_pinned_process_is_gone_hands_the_notice_to_the_lead() ->
         step, ledger = run(field)
         assert step == Step(LEAD, GONE, HANDLE)
         assert (field.sends, ledger) == ([], {slot(RED): Entry(RUNS)})
-    field = Field(snapshot=snap(CLAUDE), table={100: Process(1, START, "host")})
+    table = {pid: Process(parent, START, "codex") for pid, parent in PARENTS.items() if pid != 101}
+    field = Field(snapshot=snap(CODEX), table=table)
     assert run(field)[0] == Step(LEAD, GONE, HANDLE)
     assert field.sends == []
 
 
 def test_a_holder_whose_child_changed_parent_is_not_written_to() -> None:
-    table = {100: Process(1, START, "host"), 101: Process(1, START, "claude")}
-    field = Field(snapshot=snap(CLAUDE), table=table)
+    table = {pid: Process(parent, START, "codex") for pid, parent in {**PARENTS, 111: 1}.items()}
+    field = Field(snapshot=snap(CODEX), table=table)
     step, ledger = run(field)
     assert step == Step(DEFER, "a pinned process changed parent", HANDLE)
     assert (field.sends, ledger) == ([], {slot(RED): Entry(1)})
@@ -651,18 +685,27 @@ def around(worker: Worker) -> Field:
     return field
 
 
-def test_a_real_ready_worker_of_each_harness_is_told_at_its_own_session(worker: Worker) -> None:
+def test_a_real_ready_pi_or_codex_worker_is_told_at_its_own_session(worker: Worker) -> None:
     ready(worker)
     claimed(worker)
     field = around(worker)
     step, ledger = run(field)
+    if worker.harness == "claude":
+        pytest.skip("a Claude worker is left to its lead")
     assert step == Step(WORKER, "", "worker", KEY)
     assert field.sends == [(worker.sid, text(RED), KEY)]
     assert ledger == {slot(RED): Entry(0, worker.attempt, NONCE)}
-    if worker.harness == "claude":
-        field = around(worker)
-        field.sessions = [{**worker.routes[0], "route": "claude-socket"}]
-        assert run(field)[0] == Step(WORKER, "", "worker", KEY)
+
+
+def test_a_real_ready_claude_worker_is_left_to_its_lead(worker: Worker) -> None:
+    if worker.harness != "claude":
+        pytest.skip("Pi and Codex workers are told themselves")
+    ready(worker)
+    claimed(worker)
+    field = around(worker)
+    reason = "its holder's harness cannot be written to by session"
+    assert run(field) == (Step(LEAD, reason), {slot(RED): Entry(RUNS)})
+    assert field.sends == []
 
 
 def test_a_real_worker_that_finished_leaves_its_pull_request_to_the_lead(
