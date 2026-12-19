@@ -629,6 +629,25 @@ The claims are what the worker says is its own. They do not show that the list i
 and there is no command to give one back. A manual correction of a shared-repository claim must account for both the attempt row and the dispatching owner’s entry in `claims.json`. While the worker runs, the poll sends it the findings about a
 pull request it claimed ([A spore's own pull request](#a-spores-own-pull-request)).
 
+### Previewing a clock failure
+
+`slimemold failure-preview KIND NAME --evidence PATH --history PATH --state-dir DIR --version VERSION`
+reads one named failure and its dispatch receipt. It never submits a request or starts a session;
+no clock job invokes it. `KIND` is `run`, `restart`, `health`, or `selfcheck`. For a run, `NAME` is
+the history run ID and `PATH` is the history database. For a restart, it is the pending journal
+filename and `PATH` is the journal directory. For a health or self-check document, use
+`NAME@GENERATED_AT` and the JSON document path; `VERSION` must match its producer. `--history`
+is the run history database used to check restart holds; `--state-dir` is the dispatch directory.
+The installed pause policy is checked even when the evidence and receipt directories are explicit.
+
+The JSON result says `eligible`, `held`, `unknown`, `pending`, or `handled`, with the evidence,
+pause decision and receipt observation. A missing request is distinct from an unreadable dispatch
+store. An existing receipt is never replaced, even if its start is uncertain. `handled` means that
+the accepted diagnosis has a matching finish report; `exit_verified` separately says whether its
+process exit was verified. An unhealthy health result without a positively recorded failure is
+unknown, as are missing, stale or contradictory observations. This preview is not an autonomous
+diagnosis or a permission to start one.
+
 ### Reading dispatch attempts for health
 
 Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.

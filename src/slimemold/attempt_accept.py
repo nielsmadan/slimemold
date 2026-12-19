@@ -141,11 +141,15 @@ def observe_diagnosis(db: sqlite3.Connection, task: Task) -> Completion | None:
     encoded = _accepted_evidence(db, task, "diagnosed")
     if encoded is None:
         return None
-    evidence = json.loads(encoded)
+    return Completion(task, decode_diagnosis(encoded))
+
+
+def decode_diagnosis(encoded: str) -> Diagnosis:
+    evidence = json.loads(encoded, object_pairs_hook=_unique_evidence)
     if not isinstance(evidence, dict) or not all(isinstance(v, list) for v in evidence.values()):
         raise ValueError("invalid diagnosis acceptance")
     checked = findings([[k, *v] for k, v in evidence.items()], with_sources=True)
-    return Completion(task, Diagnosis(frozenset(checked), {k: v[0] for k, v in checked.items()}))
+    return Diagnosis(frozenset(checked), {k: v[0] for k, v in checked.items()})
 
 
 def merge_report(rows: Sequence[Sequence[str]]) -> dict[str, str]:
@@ -166,7 +170,7 @@ def merge_report(rows: Sequence[Sequence[str]]) -> dict[str, str]:
 def _unique_evidence(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("duplicate keys in stored merge evidence")
+        raise ValueError("duplicate keys in stored evidence")
     return result
 
 

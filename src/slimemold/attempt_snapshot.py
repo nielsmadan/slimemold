@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -219,29 +220,44 @@ def checkpoint_copy(db: sqlite3.Connection, wal_size: int) -> None:
         raise ValueError("dispatch WAL could not be fully recovered")
 
 
-def read_snapshot(directory: Path, *, scratch_dir: Path | None = None) -> Snapshot | None:
-    path = directory / NAME
-    try:
-        source = source_version(path)
-        attempts: list[JSON] = []
-        if source is not None:
-            database, wal, _ = source
-            with TemporaryDirectory(prefix="slimemold-dispatch-", dir=scratch_dir) as scratch:
-                copy = Path(scratch) / NAME
-                copy_snapshot_file(path, copy, database)
-                query = "?mode=ro&immutable=1"
+def snapshot_query[T](
+    path: Path,
+    read: Callable[[sqlite3.Connection | None], T],
+    *,
+    scratch_dir: Path | None = None,
+    source_reader: Callable[[Path], StoreVersion | None] = source_version,
+) -> tuple[StoreVersion | None, T]:
+    source = source_reader(path)
+    if source is None:
+        result = read(None)
+    else:
+        database, wal, _ = source
+        with TemporaryDirectory(prefix="slimemold-dispatch-", dir=scratch_dir) as scratch:
+            copy = Path(scratch) / path.name
+            copy_snapshot_file(path, copy, database)
+            query = "?mode=ro&immutable=1"
+            if wal is not None and wal.size:
+                copy_snapshot_file(companion(path, "-wal"), companion(copy, "-wal"), wal)
+                query = "?mode=rw"
+            with closing(sqlite3.connect(copy.as_uri() + query, uri=True)) as db:
+                db.execute("PRAGMA trusted_schema=OFF")
                 if wal is not None and wal.size:
-                    copy_snapshot_file(companion(path, "-wal"), companion(copy, "-wal"), wal)
-                    query = "?mode=rw"
-                with closing(sqlite3.connect(copy.as_uri() + query, uri=True)) as db:
-                    db.execute("PRAGMA trusted_schema=OFF")
-                    if wal is not None and wal.size:
-                        checkpoint_copy(db, wal.size)
-                    db.execute("PRAGMA query_only=ON")
-                    db.execute("BEGIN")
-                    attempts = inventory(db)
-        if source != source_version(path):
-            return None
+                    checkpoint_copy(db, wal.size)
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                result = read(db)
+    if source != source_reader(path):
+        raise ValueError("database changed during snapshot")
+    return source, result
+
+
+def read_snapshot(directory: Path, *, scratch_dir: Path | None = None) -> Snapshot | None:
+    try:
+        source, attempts = snapshot_query(
+            directory / NAME,
+            lambda db: inventory(db) if db is not None else [],
+            scratch_dir=scratch_dir,
+        )
         return {"version": token(source), "attempts": attempts}
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
