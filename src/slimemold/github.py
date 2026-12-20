@@ -17,6 +17,7 @@ query($owner: String!, $name: String!) {
     defaultBranchRef { name target { ... on Commit {
       oid
       statusCheckRollup { state }
+      checkSuites(first: 20) { nodes { status conclusion } }
       associatedPullRequests(first: 1) { nodes { number } }
     } } }
     open: pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -32,7 +33,9 @@ query($owner: String!, $name: String!) {
           pageInfo { hasNextPage }
           nodes { state author { login } commit { oid } }
         }
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+        commits(last: 1) { nodes { commit {
+          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { status conclusion } }
+        } } }
       }
     }
     merged: pullRequests(states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -113,14 +116,23 @@ def login(node: Mapping[str, object], key: str = "author") -> str:
     return str(actor["login"]) if isinstance(actor, dict) and actor.get("login") else ""
 
 
+def unstartable(commit: Mapping[str, object]) -> bool:
+    connection = commit["checkSuites"]
+    suites = (None if connection is None else connection["nodes"]) or ()  # type: ignore[index]
+    return any(
+        suite is not None
+        and (suite["status"], suite["conclusion"]) == ("COMPLETED", "STARTUP_FAILURE")
+        for suite in suites
+    )
+
+
 def rollup(commit: Mapping[str, object]) -> str | None:
     state = commit["statusCheckRollup"]
-    if state is None:
-        return None
-    value = state["state"]  # type: ignore[index]
-    if value not in CHECKS:
+    if state is not None and state["state"] not in CHECKS:  # type: ignore[index]
         raise Unexpected("unknown check state")
-    return str(value)
+    if unstartable(commit):
+        return "FAILURE"
+    return None if state is None else str(state["state"])  # type: ignore[index]
 
 
 def chosen(value: object, known: tuple[str, ...]) -> str:
@@ -190,9 +202,18 @@ def merged(connection: Mapping[str, object]) -> tuple[tuple[Merge, ...], str, st
     )
 
 
+def suites_withheld(error: object) -> bool:
+    return (
+        isinstance(error, dict)
+        and error.get("type") == "FORBIDDEN"
+        and isinstance(error.get("path"), list)
+        and "checkSuites" in error["path"]
+    )
+
+
 def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T:
     try:
-        if reply.get("errors"):  # type: ignore[attr-defined]
+        if not all(suites_withheld(error) for error in reply.get("errors") or ()):  # type: ignore[attr-defined]
             raise Unexpected("it carries errors, so nothing was read from it")
         return read(reply["data"]["repository"])  # type: ignore[index]
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:

@@ -231,11 +231,22 @@ def answer() -> bytes:
         "author": {"login": "dependabot"},
         "reviewRequests": {"pageInfo": whole, "nodes": []},
         "latestReviews": {"pageInfo": whole, "nodes": []},
-        "commits": {"nodes": [{"commit": {"oid": "h", "statusCheckRollup": {"state": "SUCCESS"}}}]},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": "h",
+                        "statusCheckRollup": {"state": "SUCCESS"},
+                        "checkSuites": {"nodes": []},
+                    }
+                }
+            ]
+        },
     }
     head: dict[str, object] = {
         "oid": "m",
         "statusCheckRollup": None,
+        "checkSuites": {"nodes": []},
         "associatedPullRequests": {"nodes": []},
     }
     repository = {
