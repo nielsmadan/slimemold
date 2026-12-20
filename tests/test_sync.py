@@ -1,4 +1,8 @@
 import json
+import os
+import stat
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -8,7 +12,13 @@ from slimemold.cli import main
 from slimemold.layout import load_agents, parse_agent
 from slimemold.service_policy import ClockPolicy
 from slimemold.store import NAME, read
-from slimemold.sync import BEGIN, merge_config
+from slimemold.sync import (
+    BEGIN,
+    ProbeContents,
+    check_output_collisions,
+    merge_config,
+    probe_output_entries,
+)
 
 MANIFEST = 'harness = "pi"\nmodel = "provider/model"\neffort = "high"\n'
 
@@ -216,10 +226,13 @@ def test_sync_leaves_handwritten_schedule_intact(config: Path) -> None:
     assert path.read_bytes() == original
 
 
-def test_sync_refuses_schedule_collision(config: Path) -> None:
+def test_sync_refuses_schedule_collision(config: Path, capsys: pytest.CaptureFixture[str]) -> None:
     save(config.parent / "agents/sample/agent.toml", MANIFEST)
     config.write_text('schedule_file = "prompt files/sample.md"\n' + config.read_text())
     assert main(["sync", "--config", str(config)]) == 1
+    error = capsys.readouterr().err
+    assert "output collision: prompt sample " in error
+    assert f" and schedule {config.parent / 'prompt files/sample.md'}" in error
     assert not (config.parent / "bellhop.toml").exists()
     assert not (config.parent / "prompt files/sample.md").exists()
 
@@ -278,6 +291,19 @@ def test_collision_through_parent_alias_with_missing_directory(config: Path) -> 
     )
     assert main(["sync", "--config", str(config)]) == 1
     assert not (base / "output/new").exists()
+
+
+def test_collision_through_dangling_parent_alias_is_refused(config: Path) -> None:
+    base = config.parent
+    save(base / "agents/sample/agent.toml", MANIFEST)
+    (base / "alias").symlink_to(base / "new", target_is_directory=True)
+    config.write_text(
+        config.read_text()
+        .replace('prompt_dir = "prompt files"', 'prompt_dir = "new"')
+        .replace('bellhop_config = "bellhop.toml"', 'bellhop_config = "alias/sample.md"')
+    )
+    assert main(["sync", "--config", str(config)]) == 1
+    assert not (base / "new").exists()
 
 
 def test_distinct_hard_link_destinations_are_allowed(config: Path) -> None:
@@ -356,9 +382,159 @@ def test_schedule_bellhop_collision_precedes_writes(
     config.write_text('schedule_file = "bellhop.toml"\n' + config.read_text())
     assert main(["sync", "--config", str(config)]) == 1
     error = capsys.readouterr().err
-    assert "schedule" in error and "bellhop config" in error
+    assert "output collision: bellhop config " in error
+    assert f" and schedule {base / 'bellhop.toml'}" in error
     assert not (base / "prompt files/a.md").exists()
     assert not (base / "bellhop.toml").exists()
+
+
+@pytest.mark.parametrize("parent_alias", [False, True])
+def test_output_comparison_uses_filesystem_georgian_equivalence(
+    tmp_path: Path, parent_alias: bool
+) -> None:
+    first_name, second_name = "\u10a0", "\u10d0"
+    check = tmp_path / "comparison"
+    check.mkdir()
+    save(check / first_name, "fixture")
+    aliases = (check / second_name).exists()
+    target = tmp_path / "outputs"
+    target.mkdir()
+    first = target / first_name / "file" if parent_alias else target / first_name
+    second = target / second_name / "file" if parent_alias else target / second_name
+    outputs = [("first", first), ("second", second)]
+    if aliases:
+        with pytest.raises(ValueError, match="output collision"):
+            check_output_collisions(outputs)
+    else:
+        check_output_collisions(outputs)
+    assert list(target.iterdir()) == []
+
+
+def test_probe_refuses_uncreated_parent_with_dotdot(tmp_path: Path) -> None:
+    outputs = [
+        ("first", tmp_path / "missing/../first"),
+        ("second", tmp_path / "second"),
+    ]
+    with pytest.raises(ValueError, match="cannot compare output destination"):
+        check_output_collisions(outputs)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_probe_closes_file_when_stat_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original_open = os.open
+    original_fstat = os.fstat
+    created: list[int] = []
+
+    def record_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_CREAT:
+            created.append(fd)
+        return fd
+
+    def fail_stat(fd: int) -> os.stat_result:
+        raise OSError("fixture stat failure")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", record_open)
+            patch.setattr(os, "fstat", fail_stat)
+            with pytest.raises(OSError, match="fixture stat failure"):
+                probe_output_entries(
+                    root_fd, [("prompt", tmp_path / "sample.md", ())], ProbeContents()
+                )
+        assert len(created) == 1
+        with pytest.raises(OSError):
+            original_fstat(created[0])
+    finally:
+        os.close(root_fd)
+
+
+def test_probe_reports_original_failure_when_cleanup_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_fstat = os.fstat
+
+    def fail_file_stat(fd: int) -> os.stat_result:
+        info = original_fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            raise OSError("fixture stat failure")
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_file_stat)
+        with pytest.raises(ValueError, match=r"fixture stat failure.*probe cleanup incomplete"):
+            check_output_collisions([("first", tmp_path / "a"), ("second", tmp_path / "b")])
+    assert not (tmp_path / "a").exists()
+    assert not (tmp_path / "b").exists()
+
+
+def test_probe_cleanup_preserves_unrecognized_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def inject_foreign(
+        root_fd: int, outputs: list[tuple[str, Path, tuple[str, ...]]], contents: ProbeContents
+    ) -> None:
+        probe_output_entries(root_fd, outputs, contents)
+        fd = os.open("foreign", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root_fd)
+        with os.fdopen(fd, "w") as stream:
+            stream.write("preserve")
+
+    monkeypatch.setattr("slimemold.sync.probe_output_entries", inject_foreign)
+    with pytest.raises(ValueError, match="cannot compare output destinations"):
+        check_output_collisions([("first", tmp_path / "a"), ("second", tmp_path / "b")])
+    scratch = list(tmp_path.iterdir())
+    assert len(scratch) == 1
+    assert [path.name for path in scratch[0].iterdir()] == ["foreign"]
+    assert (scratch[0] / "foreign").read_text() == "preserve"
+
+
+def test_probe_cleanup_refuses_replaced_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def replace_entry(
+        root_fd: int, outputs: list[tuple[str, Path, tuple[str, ...]]], contents: ProbeContents
+    ) -> None:
+        probe_output_entries(root_fd, outputs, contents)
+        fd = os.open("replacement", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=root_fd)
+        with os.fdopen(fd, "w") as stream:
+            stream.write("preserve")
+        os.replace("replacement", "a", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+
+    monkeypatch.setattr("slimemold.sync.probe_output_entries", replace_entry)
+    with pytest.raises(ValueError, match="probe file changed"):
+        check_output_collisions([("first", tmp_path / "a"), ("second", tmp_path / "b")])
+    scratch = list(tmp_path.iterdir())
+    assert len(scratch) == 1
+    assert (scratch[0] / "a").read_text() == "preserve"
+
+
+def test_probe_cleans_deep_paths_with_low_descriptor_limit(tmp_path: Path) -> None:
+    script = """
+import resource
+import sys
+from pathlib import Path
+from slimemold.sync import check_output_collisions
+resource.setrlimit(resource.RLIMIT_NOFILE, (32, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+root = Path(sys.argv[1])
+parent = root.joinpath(*(f"d{i}" for i in range(48)))
+check_output_collisions([("first", parent / "a"), ("second", parent / "b")])
+assert list(root.iterdir()) == []
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_refuses_partial_managed_block() -> None:
