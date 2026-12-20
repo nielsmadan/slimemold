@@ -267,7 +267,13 @@ def hook_handler(
             if dispatch is not None:
                 if not dispatch.idle and raw.get("hook_event_name") not in STOP_EVENTS:
                     return
-                if not native_http(self.connection, child.pid):
+                try:
+                    trusted = native_http(self.connection, child.pid)
+                except IO_ERRORS:
+                    dispatch.idle = False
+                    raise
+                if not trusted:
+                    dispatch.idle = False
                     raise ValueError("not the owned Claude process")
                 dispatch.observe(raw)
                 return

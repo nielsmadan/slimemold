@@ -120,12 +120,14 @@ def test_claude_fixture_dispatch_and_verified_close(
     assert pid in processes()
     (f.path / "ambiguous-report").unlink()
     wait_until(lambda: f.controller(*close)["state"] == "accepted")
-    wait_until((f.path / "shutdowns").exists)
-    assert (f.path / "shutdowns").read_text() == sid + "\n"
+    wait_until(
+        lambda: (f.path / "shutdowns").exists() and (f.path / "shutdowns").read_text() == sid + "\n"
+    )
     assert pid in processes()
     (f.path / "allow-exit").touch()
     wait_until(lambda: f.controller(*close)["state"] == "exited")
     assert f.controller(*close)["state"] == "exited"
+    assert (f.path / "shutdowns").read_text() == sid + "\n"
 
 
 def test_claude_replacement_session_stays_running(claude_fleet: Fleet) -> None:
@@ -146,7 +148,7 @@ def test_claude_replacement_session_stays_running(claude_fleet: Fleet) -> None:
     (f.path / "allow-stop").touch()
     wait_until(lambda: f.json("native.json")["session"] == replacement)
     assert f.controller("spore", "close", receipt)["state"] == "requested"
-    time.sleep(0.7)
+    time.sleep(1.2)
     assert f.controller("spore", "close", receipt)["state"] == "requested"
     assert f.json("native.json")["session"] == replacement != sid
     assert pid in processes()

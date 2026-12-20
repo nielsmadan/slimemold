@@ -1,6 +1,11 @@
+import json
 import socket
 import sqlite3
 import subprocess
+import threading
+from contextlib import closing
+from http.client import HTTPConnection
+from http.server import HTTPServer
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -137,3 +142,44 @@ def test_claude_close_requires_idle_native_report(
         adapter.poll(child, a)
         child.terminate.assert_not_called()
         assert request_shutdown(worker.directory, receipt) == "requested"
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_failed_hook_ownership_requires_fresh_stop(
+    close_fixture: tuple[Worker, DispatchClose, Mock, str],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timeout: bool,
+) -> None:
+    worker, adapter, child, receipt = close_fixture
+    adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+
+    def ownership(*_: object) -> bool:
+        if timeout:
+            raise subprocess.TimeoutExpired("fixture", 1)
+        return False
+
+    monkeypatch.setattr(claude_host, "native_http", ownership)
+    handler = claude_host.hook_handler(
+        child, worker.directory / "unused", claude_host.Gate(), "/fixture", adapter
+    )
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
+            http.request(
+                "POST",
+                "/fixture",
+                json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": worker.sid}),
+            )
+            response = http.getresponse()
+            response.read()
+        thread.join(4)
+        assert response.status == 403
+        adapter.poll(child, server.socket)
+        child.terminate.assert_not_called()
+        assert request_shutdown(worker.directory, receipt) == "requested"
+        adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+        adapter.poll(child, server.socket)
+        child.terminate.assert_called_once_with()
+        assert request_shutdown(worker.directory, receipt) == "accepted"
