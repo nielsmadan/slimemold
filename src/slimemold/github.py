@@ -17,7 +17,7 @@ query($owner: String!, $name: String!) {
     defaultBranchRef { name target { ... on Commit {
       oid
       statusCheckRollup { state }
-      checkSuites(first: 20) { nodes { status conclusion } }
+      checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
       associatedPullRequests(first: 1) { nodes { number } }
     } } }
     open: pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -34,7 +34,7 @@ query($owner: String!, $name: String!) {
           nodes { state author { login } commit { oid } }
         }
         commits(last: 1) { nodes { commit {
-          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { status conclusion } }
+          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
         } } }
       }
     }
@@ -71,6 +71,7 @@ query($owner: String!, $name: String!, $after: String!) {
 PAGES = 20
 
 CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
+OWN_EVENTS = ("push", "pull_request")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
 Post = Callable[[bytes, str], bytes]
 
@@ -122,8 +123,13 @@ def unstartable(commit: Mapping[str, object]) -> bool:
     return any(
         suite is not None
         and (suite["status"], suite["conclusion"]) == ("COMPLETED", "STARTUP_FAILURE")
+        and own_workflow(suite["workflowRun"])
         for suite in suites
     )
+
+
+def own_workflow(run: object) -> bool:
+    return isinstance(run, dict) and run["event"] in OWN_EVENTS
 
 
 def rollup(commit: Mapping[str, object]) -> str | None:

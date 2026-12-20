@@ -301,7 +301,11 @@ def test_a_head_without_checks_reads_as_no_checks() -> None:
     assert github.fetch("o/n", "t", lambda *_: changed(no_checks)).pulls[0].checks is None
 
 
-UNSTARTABLE = {"status": "COMPLETED", "conclusion": "STARTUP_FAILURE"}
+UNSTARTABLE = {
+    "status": "COMPLETED",
+    "conclusion": "STARTUP_FAILURE",
+    "workflowRun": {"event": "pull_request"},
+}
 
 
 @pytest.mark.parametrize("state", [None, {"state": "SUCCESS"}, {"state": "PENDING"}])
@@ -311,27 +315,49 @@ def test_a_workflow_that_could_not_start_reads_as_failed_checks_on_a_pull_reques
     def unstartable(reply: Any) -> None:
         head = node(reply)["commits"]["nodes"][0]["commit"]
         head["statusCheckRollup"] = state
-        head["checkSuites"] = {"nodes": [{"status": "QUEUED", "conclusion": None}, UNSTARTABLE]}
+        queued = {"status": "QUEUED", "conclusion": None, "workflowRun": None}
+        head["checkSuites"] = {"nodes": [queued, UNSTARTABLE]}
 
     assert github.fetch("o/n", "t", lambda *_: changed(unstartable)).pulls[0].checks == "FAILURE"
 
 
 def test_a_workflow_that_could_not_start_reads_as_failed_checks_on_the_default_branch() -> None:
     def unstartable(reply: Any) -> None:
+        pushed = {**UNSTARTABLE, "workflowRun": {"event": "push"}}
         reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
-            "nodes": [UNSTARTABLE]
+            "nodes": [pushed]
         }
 
     assert github.fetch("o/n", "t", lambda *_: changed(unstartable)).main_checks == "FAILURE"
 
 
 @pytest.mark.parametrize(
+    "run",
+    [{"event": "pull_request_target"}, {"event": "workflow_run"}, {"event": "schedule"}, None],
+)
+def test_a_workflow_the_commit_does_not_define_leaves_the_checks_as_the_rollup_says(
+    run: dict[str, str] | None,
+) -> None:
+    def elsewhere(reply: Any) -> None:
+        suite = {**UNSTARTABLE, "workflowRun": run}
+        head = node(reply)["commits"]["nodes"][0]["commit"]
+        head["statusCheckRollup"] = {"state": "SUCCESS"}
+        head["checkSuites"] = {"nodes": [suite]}
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
+            "nodes": [suite]
+        }
+
+    found = github.fetch("o/n", "t", lambda *_: changed(elsewhere))
+    assert (found.main_checks, found.pulls[0].checks) == (None, "SUCCESS")
+
+
+@pytest.mark.parametrize(
     "suite",
     [
-        {"status": "QUEUED", "conclusion": None},
-        {"status": "IN_PROGRESS", "conclusion": None},
-        {"status": "COMPLETED", "conclusion": "SUCCESS"},
-        {"status": "COMPLETED", "conclusion": "SKIPPED"},
+        {"status": "QUEUED", "conclusion": None, "workflowRun": {"event": "push"}},
+        {"status": "IN_PROGRESS", "conclusion": None, "workflowRun": {"event": "push"}},
+        {"status": "COMPLETED", "conclusion": "SUCCESS", "workflowRun": {"event": "push"}},
+        {"status": "COMPLETED", "conclusion": "SKIPPED", "workflowRun": {"event": "push"}},
     ],
 )
 def test_other_check_suites_leave_the_checks_as_the_rollup_says(suite: dict[str, object]) -> None:
