@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from slimemold.attempt_finish import Completion, Dropped, Task
 from slimemold.dispatch import checked_id, transaction
+from slimemold.retirement_record import require_not_retired
 
 MAX_REASON_BYTES = 16 * 1024
 SCHEMA = """
@@ -79,6 +80,7 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
         ):
             raise ValueError("attempt has already finished")
 
+        require_not_retired(db, attempt)
         decision = uuid4().hex
         db.execute(
             "INSERT INTO attempt_drops(attempt_id, decision, reason) VALUES(?,?,?)",

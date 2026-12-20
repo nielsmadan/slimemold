@@ -13,24 +13,47 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_fixture import STAMP, Worker, finish_worker
-from slimemold import attempt_exit, attempt_shutdown, cli, codex_dispatch
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from slimemold import (
+    accept_merges,
+    attempt_accept,
+    attempt_exit,
+    attempt_pulls,
+    attempt_retire,
+    attempt_shutdown,
+    attempt_snapshot,
+    cli,
+    codex_dispatch,
+    github,
+    poll_worker,
+)
 from slimemold import codex_host as host
+from slimemold.attempt_finish import (
+    Completion,
+    Dropped,
+    FinishReport,
+    PullRequests,
+    Task,
+    finish_attempt,
+)
+from slimemold.attempt_members import PinnedLaunch, ProcessPin
 from slimemold.attempt_shutdown import request_shutdown
 from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.bindings import binding_store
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, transaction
 from slimemold.launch_records import AGENT, LAUNCH
+from slimemold.poll import Repo, Settings
+from slimemold.poll_memory import Notice
 from slimemold.self_exit import Process
 
 SERVER_OWNER, SERVER, TERMINAL_OWNER, TERMINAL = 10, 11, 20, 21
 
-CLOSE_WITH_SNAPSHOT = """
+SPORE_WITH_SNAPSHOT = """
 import json, os, sys
 from datetime import datetime
 from slimemold import attempt_exit, cli
@@ -40,8 +63,9 @@ parent = int(sys.argv[1])
 table = {pid: Process(ppid, datetime.fromisoformat(start), exe)
          for pid, ppid, start, exe in json.load(sys.stdin)}
 table[os.getpid()] = Process(parent, table[parent].start, 'slimemold')
-cli.processes = attempt_exit.processes = lambda: table
-raise SystemExit(cli.main(sys.argv[2:]))
+cli.processes = lambda: table
+attempt_exit.processes = lambda: table if sys.argv[2] != 'partial' else {1: table[1]}
+raise SystemExit(cli.main(sys.argv[3:]))
 """
 
 
@@ -50,9 +74,14 @@ class Case:
     worker: Worker
     launch: host.Launch
     child: Mock
-    receipt: str
     native: Mock
     transport: Mock
+    finish_receipt: str | None = None
+
+    @property
+    def receipt(self) -> str:
+        assert self.finish_receipt is not None
+        return self.finish_receipt
 
     @contextmanager
     def registered(self) -> Iterator[socket.socket]:
@@ -70,6 +99,15 @@ class Case:
 
 @pytest.fixture
 def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
+    return codex_case(tmp_path, monkeypatch, finished=True)
+
+
+@pytest.fixture
+def unfinished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
+    return codex_case(tmp_path, monkeypatch, finished=False)
+
+
+def codex_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, finished: bool) -> Case:
     directory = tmp_path / "slimemold/clock"
     worker = Worker(directory, "codex", monkeypatch)
     token = worker.attempt[:8]
@@ -96,7 +134,10 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
             "CREATE TABLE bindings(agent,harness,state,session_id,app_server_pid,"
             "app_server_socket,tmux_target,pid,process_started_at);"
         )
-    receipt = finish_worker(worker, monkeypatch)
+    db_path.chmod(0o600)
+    receipt = finish_worker(worker, monkeypatch) if finished else None
+    if not finished:
+        ready_worker(worker, monkeypatch)
     monkeypatch.setattr(host, "os", SimpleNamespace(getpid=lambda: SERVER_OWNER))
     monkeypatch.setattr(host, "processes", lambda **_: dict(worker.table))
     monkeypatch.setattr(host, "peer_pid", lambda _: TERMINAL_OWNER)
@@ -126,7 +167,7 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     child = Mock(spec=subprocess.Popen, pid=SERVER, returncode=None)
     child.poll.side_effect = lambda: child.returncode
     launch = host.Launch(child, path, db_path, env, codex_dispatch.dispatch_host(path, env))
-    return Case(worker, launch, child, receipt, native, transport)
+    return Case(worker, launch, child, native, transport, receipt)
 
 
 def bind_lead(case: Case, pid: int, name: str) -> None:
@@ -140,18 +181,371 @@ def bind_lead(case: Case, pid: int, name: str) -> None:
 
 
 def invoke_close(case: Case, parent: int, receipt: str) -> subprocess.CompletedProcess[str]:
+    return invoke_spore(case, parent, "close", receipt)
+
+
+def invoke_spore(
+    case: Case, parent: int, *args: str, partial: bool = False, state_root: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     snapshot = [
         (pid, p.parent, p.start.isoformat(), p.executable) for pid, p in case.worker.table.items()
     ]
+    root = str(state_root) if state_root is not None else case.launch.env["XDG_STATE_HOME"]
+    snapshot_kind = "partial" if partial else "complete"
     return subprocess.run(
-        [sys.executable, "-I", "-c", CLOSE_WITH_SNAPSHOT, str(parent), "spore", "close", receipt],
-        env={"PATH": os.defpath, "XDG_STATE_HOME": case.launch.env["XDG_STATE_HOME"]},
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            SPORE_WITH_SNAPSHOT,
+            str(parent),
+            snapshot_kind,
+            "spore",
+            *args,
+        ],
+        env={
+            "HOME": root,
+            "PATH": os.defpath,
+            "XDG_STATE_HOME": root,
+            "XDG_CONFIG_HOME": root,
+            "XDG_DATA_HOME": root,
+        },
         input=json.dumps(snapshot),
         capture_output=True,
         check=False,
         text=True,
         timeout=8,
     )
+
+
+def retirement_reply(case: Case, parent: int, state: str, *, queued: bool = False) -> str:
+    reply = invoke_spore(case, parent, "retire", case.worker.attempt)
+    assert reply.returncode == 0, reply.stderr
+    body = json.loads(reply.stdout)
+    receipt = body["receipt"]
+    assert UUID(receipt).hex == receipt
+    assert body == {
+        "attempt": case.worker.attempt,
+        "receipt": receipt,
+        "state": state,
+        "queued": queued,
+    }
+    if state == "requested":
+        assert "requires a retirement-capable Codex host" in reply.stderr
+    return str(receipt)
+
+
+def test_retire_recovers_request_queue_and_independent_exit_after_lost_replies(
+    unfinished: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = unfinished
+    directory = case.worker.directory
+    table = case.worker.table
+    neighbor = Worker(directory, "codex", monkeypatch, task="other", first_process=(70, STAMP))
+    neighbor_pins = {pid: p for pid, p in neighbor.table.items() if pid not in table}
+    table.update(neighbor_pins)
+    bind_lead(case, 50, "lead")
+    first = retirement_reply(case, 50, "requested")
+    refused_drop = invoke_spore(case, 50, "drop", case.worker.attempt, "--reason", "Fixture")
+    assert refused_drop.returncode == 1
+    assert "this attempt has a retirement request" in refused_drop.stderr
+    with transaction(directory, initialize=False, read_only=True) as db:
+        assert attempt_shutdown.pending(db, SERVER_OWNER) == []
+        assert attempt_shutdown.pending(db, 70, include_retirements=True) == []
+    with closing(sqlite3.connect(case.launch.db)) as db, db:
+        db.execute("UPDATE bindings SET state='ended' WHERE agent='lead'")
+    del table[50]
+    bind_lead(case, 51, "lead")
+    assert retirement_reply(case, 51, "requested") == first
+    forged = invoke_close(case, 51, first)
+    assert forged.returncode == 1 and "unknown dispatch finish receipt" in forged.stderr
+
+    with case.registered():
+        case.poll()
+        case.poll()
+    case.child.send_signal.assert_called_once_with(signal.SIGHUP)
+    assert retirement_reply(case, 51, "accepted", queued=True) == first
+    del table[SERVER_OWNER], table[TERMINAL_OWNER], table[SERVER]
+    assert retirement_reply(case, 51, "accepted", queued=True) == first
+    del table[TERMINAL]
+    table[SERVER] = Process(1, STAMP.replace(day=2), "unrelated reused pid")
+    assert retirement_reply(case, 51, "exited", queued=True) == first
+    assert retirement_reply(case, 51, "exited", queued=True) == first
+    assert {pid: table[pid] for pid in neighbor_pins} == neighbor_pins
+
+    with transaction(directory, initialize=False, read_only=True) as db:
+        row = db.execute(
+            "SELECT attempt_id, receipt, session, requested_at, queued_at, exited_at "
+            "FROM attempt_retirements"
+        ).fetchone()
+        assert row[:3] == (case.worker.attempt, first, case.worker.sid)
+        assert all(isinstance(stamp, int) and stamp > 0 for stamp in row[3:])
+        assert db.execute(
+            "SELECT (SELECT count(*) FROM attempt_finishes), "
+            "(SELECT count(*) FROM attempt_drops), (SELECT count(*) FROM attempt_acceptances)"
+        ).fetchone() == (0, 0, 0)
+
+
+def test_retire_refuses_foreign_non_codex_unknown_or_finished_attempts(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = case.worker.directory
+    other = Worker(directory, "pi", monkeypatch, task="other", first_process=(70, STAMP))
+    assert other.check().state == "waiting"
+    assert other.answer().state == "ready"
+    waiting = Worker(directory, "codex", monkeypatch, task="waiting", first_process=(90, STAMP))
+    assert waiting.check().state == "waiting"
+    bind_lead(case, 50, "lead")
+    bind_lead(case, 60, "foreign")
+    for lead, attempt, error in (
+        (60, case.worker.attempt, "only the dispatching lead"),
+        (50, other.attempt, "requires a pinned Codex launch"),
+        (50, waiting.attempt, "expected a ready dispatch attempt"),
+        (50, uuid4().hex, "expected a ready dispatch attempt"),
+        (50, case.worker.attempt, "already finished; use spore close"),
+    ):
+        refused = invoke_spore(case, lead, "retire", attempt)
+        assert refused.returncode == 1
+        assert error in refused.stderr
+    with transaction(directory, initialize=False, read_only=True) as db:
+        assert not attempt_pulls.exists(db, "attempt_retirements")
+    assert json.loads(invoke_close(case, 50, case.receipt).stdout)["state"] == "requested"
+
+
+@pytest.mark.parametrize("replacement", ["native-session", "process-generation"])
+def test_retire_refuses_to_drain_replacements_and_does_not_infer_queue(
+    unfinished: Case, replacement: str
+) -> None:
+    case = unfinished
+    bind_lead(case, 50, "lead")
+    first = retirement_reply(case, 50, "requested")
+    table = case.worker.table
+    with case.registered():
+        if replacement == "native-session":
+            case.worker.move_handle_to(str(uuid4()))
+        else:
+            table[SERVER] = Process(SERVER_OWNER, STAMP.replace(day=2), "reused")
+        case.poll()
+        assert retirement_reply(case, 50, "requested") == first
+    case.child.send_signal.assert_not_called()
+    for pid in (SERVER_OWNER, SERVER, TERMINAL_OWNER, TERMINAL):
+        del table[pid]
+    assert retirement_reply(case, 50, "exited", queued=False) == first
+
+
+def test_retirement_rejects_mixed_store_roots(unfinished: Case, tmp_path: Path) -> None:
+    case = unfinished
+    bind_lead(case, 50, "lead")
+    shadow = tmp_path / "shadow"
+    fake = shadow / "bellhop" / case.launch.db.name
+    fake.parent.mkdir(parents=True)
+    shutil.copyfile(case.launch.db, fake)
+    fake.chmod(0o600)
+    (shadow / "slimemold").symlink_to(case.worker.directory.parent)
+    refused = invoke_spore(case, 50, "retire", case.worker.attempt, state_root=shadow)
+    assert refused.returncode == 1
+    assert "dispatch state directory is not owner-controlled" in refused.stderr
+    with transaction(case.worker.directory, initialize=False, read_only=True) as db:
+        assert not attempt_pulls.exists(db, "attempt_retirements")
+
+
+def test_retire_retries_lost_queue_commit_without_a_second_drain(unfinished: Case) -> None:
+    case = unfinished
+    directory = case.worker.directory
+    bind_lead(case, 50, "lead")
+    first = retirement_reply(case, 50, "requested")
+    with transaction(directory, initialize=False) as db:
+        db.execute("""
+            CREATE TABLE lost_queue (
+                attempt TEXT REFERENCES attempt_retirements(attempt_id) DEFERRABLE INITIALLY DEFERRED
+            ) STRICT
+        """)
+        db.execute("""
+            CREATE TRIGGER lose_queue AFTER UPDATE OF queued_at ON attempt_retirements BEGIN
+                INSERT INTO lost_queue VALUES ('not-an-attempt');
+            END
+        """)
+    with case.registered():
+        case.poll()
+        assert retirement_reply(case, 50, "requested") == first
+        with transaction(directory, initialize=False) as db:
+            db.execute("DROP TRIGGER lose_queue")
+        case.poll()
+        case.poll()
+    case.child.send_signal.assert_called_once_with(signal.SIGHUP)
+    assert retirement_reply(case, 50, "accepted", queued=True) == first
+
+
+def test_retire_preserves_existing_acceptance_without_turning_it_into_finish(
+    unfinished: Case,
+) -> None:
+    case = unfinished
+    worker = case.worker
+    bind_lead(case, 50, "lead")
+    finding = [["finding", "fixture result", "fixture source"]]
+    accepted = attempt_accept.accept_diagnosis(
+        worker.directory, worker.attempt, finding, lambda: "lead"
+    )
+    retirement_reply(case, 50, "requested")
+    assert (
+        attempt_accept.accept_diagnosis(worker.directory, worker.attempt, finding, lambda: "lead")
+        == accepted
+    )
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT COUNT(*) FROM attempt_finishes").fetchone() == (0,)
+
+
+def test_unobserved_exit_preserves_retirement_request(unfinished: Case) -> None:
+    case = unfinished
+    bind_lead(case, 50, "lead")
+    partial = invoke_spore(case, 50, "retire", case.worker.attempt, partial=True)
+    assert partial.returncode == 1 and "request saved; exit check failed" in partial.stderr
+    assert "incomplete process snapshot" in partial.stderr
+    saved = json.loads(partial.stdout)
+    assert saved["state"] == "requested"
+    with transaction(case.worker.directory, initialize=False, read_only=True) as db:
+        receipt, observed = db.execute(
+            "SELECT receipt,exited_at FROM attempt_retirements"
+        ).fetchone()
+    assert observed is None
+    assert retirement_reply(case, 50, "requested") == saved["receipt"] == receipt
+
+
+def test_exit_write_failure_reports_the_acknowledgment_observed_during_retry(
+    unfinished: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = unfinished
+    directory = case.worker.directory
+    bind_lead(case, 50, "lead")
+    first = retirement_reply(case, 50, "requested")
+    with transaction(directory, initialize=False) as db:
+        db.execute("""
+            CREATE TABLE lost_exit (
+                attempt TEXT REFERENCES attempt_retirements(attempt_id) DEFERRABLE INITIALLY DEFERRED
+            ) STRICT
+        """)
+        db.execute("""
+            CREATE TRIGGER lose_exit AFTER UPDATE OF exited_at ON attempt_retirements BEGIN
+                INSERT INTO lost_exit VALUES ('not-an-attempt');
+            END
+        """)
+
+    def observe(launch: PinnedLaunch) -> tuple[ProcessPin, ...]:
+        with case.registered():
+            case.poll()
+        for pid in (SERVER_OWNER, SERVER, TERMINAL_OWNER, TERMINAL):
+            del case.worker.table[pid]
+        return attempt_exit.remaining_processes(launch)
+
+    monkeypatch.setattr(attempt_retire, "remaining_processes", observe)
+    with pytest.raises(attempt_retire.ExitUnverified, match="request saved") as error:
+        attempt_retire.retire(directory, case.worker.attempt, lambda: "lead")
+    current = error.value.retirement
+    assert current.receipt == first and current.state == "accepted"
+    with transaction(directory, initialize=False) as db:
+        db.execute("DROP TRIGGER lose_exit")
+    assert retirement_reply(case, 50, "exited", queued=True) == first
+
+
+def test_retirement_first_refuses_a_finish_while_its_evidence_is_in_flight(
+    unfinished: Case,
+) -> None:
+    case = unfinished
+    worker = case.worker
+    bind_lead(case, 50, "lead")
+    report = FinishReport("dropped", "Fixture decision", {"decision": "decision"})
+
+    def observe(task: Task) -> Completion:
+        retirement_reply(case, 50, "requested")
+        return Completion(task, Dropped(task.lead, "decision"))
+
+    with pytest.raises(ValueError, match="this attempt has a retirement request"):
+        finish_attempt(worker.directory, report, worker.call, observe)
+    with transaction(worker.directory, initialize=False) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="this attempt has a retirement request"):
+            db.execute(
+                "INSERT INTO attempt_finishes VALUES (?,?,?)", (worker.attempt, uuid4().hex, "{}")
+            )
+        assert db.execute("SELECT count(*) FROM attempt_finishes").fetchone() == (0,)
+
+
+def test_retirement_preserves_claims_and_refuses_new_claim_and_in_flight_acceptance(
+    unfinished: Case, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = unfinished
+    worker = case.worker
+    directory = worker.directory
+    bind_lead(case, 50, "lead")
+    repo = Repo("example/project", "lead", (), "author", ())
+    settings = Settings("dev", None, "maintainer", "alerts", {}, (repo,))
+    url = f"https://github.com/{repo.slug}/pull/12"
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+    github_evidence = Mock(return_value=("dev", "2026-01-02T00:00:00Z"))
+    monkeypatch.setattr(github, "claim_evidence", github_evidence)
+    task, added = attempt_pulls.claim_pull(directory, (repo.slug, 12), settings, worker.call)
+    assert added
+    notice = Notice("lead", "red", repo.slug, 12, "fixture check failed")
+    assert poll_worker.route(attempt_snapshot.read_snapshot(directory), notice).to == "worker"
+    config = tmp_path / "poll.toml"
+    config.touch()
+    monkeypatch.setattr(accept_merges, "scoped_settings", lambda _: (settings, (0, 0, 0)))
+
+    def observe(candidate: Task, required: frozenset[str], _: Settings) -> PullRequests:
+        assert candidate == task and required == {url}
+        retirement_reply(case, 50, "requested")
+        return PullRequests(required, {url: "a" * 40})
+
+    monkeypatch.setattr(accept_merges, "observe_merged", observe)
+    with pytest.raises(ValueError, match="this attempt has a retirement request"):
+        accept_merges.accept_merges(directory, task.attempt_id, [url], lambda: "lead", config)
+    with pytest.raises(ValueError, match="cannot claim another pull request"):
+        attempt_pulls.claim_pull(directory, (repo.slug, 13), settings, worker.call)
+    assert attempt_pulls.claim_pull(directory, (repo.slug, 12), settings, worker.call) == (
+        task,
+        False,
+    )
+    github_evidence.assert_called_once_with(repo.slug, 12, "fixture")
+    snapshot = attempt_snapshot.read_snapshot(directory)
+    assert snapshot is not None
+    [row] = snapshot["attempts"]
+    assert row["retirement"] == "requested"
+    assert row["state"] == "live"
+    assert poll_worker.route(snapshot, notice) == poll_worker.Route(
+        "lead", "its holder has a retirement request"
+    )
+    del worker.table[SERVER_OWNER], worker.table[SERVER]
+    del worker.table[TERMINAL_OWNER], worker.table[TERMINAL]
+    retirement_reply(case, 50, "exited")
+    exited = attempt_snapshot.read_snapshot(directory)
+    assert exited is not None
+    assert exited["attempts"][0]["retirement"] == "exited"
+    assert exited["attempts"][0]["state"] == "live"
+    assert poll_worker.route(exited, notice).to == "lead"
+    with transaction(directory, initialize=False, read_only=True) as db:
+        assert attempt_pulls.claimed_pulls(db, task) == {url}
+        assert attempt_accept.prior_acceptance(db, task) is None
+
+
+def test_retirement_first_refuses_claim_while_github_verification_is_in_flight(
+    unfinished: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = unfinished
+    worker = case.worker
+    bind_lead(case, 50, "lead")
+    repo = Repo("example/project", "lead", (), "author", ())
+    settings = Settings("dev", None, "maintainer", "alerts", {}, (repo,))
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+
+    def evidence(slug: str, number: int, token: str) -> tuple[str, str]:
+        assert (slug, number, token) == (repo.slug, 12, "fixture")
+        retirement_reply(case, 50, "requested")
+        return "dev", "2026-01-02T00:00:00Z"
+
+    monkeypatch.setattr(github, "claim_evidence", evidence)
+    with pytest.raises(ValueError, match="this attempt has a retirement request"):
+        attempt_pulls.claim_pull(worker.directory, (repo.slug, 12), settings, worker.call)
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        assert attempt_pulls.pull_holder(db, repo.slug, 12) is None
 
 
 def test_spore_close_recovers_the_original_receipt_after_a_lead_restart(
@@ -491,7 +885,7 @@ def test_native_tool_cannot_close_a_dispatched_pair(
     with (
         case.registered(),
         socket.socket(socket.AF_UNIX) as conn,
-        pytest.raises(ValueError, match="close from stored finish receipts"),
+        pytest.raises(ValueError, match="stored close or retirement request"),
     ):
         case.launch.request(conn, case.worker.sid)
     case.child.send_signal.assert_not_called()

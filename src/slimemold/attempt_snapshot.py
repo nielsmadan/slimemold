@@ -126,6 +126,27 @@ def pull_claims(db: sqlite3.Connection) -> dict[str, list[JSON]]:
     return held
 
 
+def retirement_projection(
+    record: tuple[object, object, object, object, object] | None,
+    state: str,
+    launch: PinnedLaunch | None,
+    sid: str | None,
+) -> JSON:
+    if record is None:
+        return {}
+    receipt, session, requested, queued, exited = record
+    if state != "live" or launch is None or launch.key[1] != "codex" or session != sid:
+        raise ValueError("retirement lacks its pinned Codex session")
+    checked_id(receipt, "retirement receipt")
+    positive_int(requested)
+    for stamp in (s for s in (queued, exited) if s is not None):
+        positive_int(stamp)
+    retirement = (
+        "exited" if exited is not None else ("accepted" if queued is not None else "requested")
+    )
+    return {"retirement": retirement}
+
+
 def inventory(db: sqlite3.Connection) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
@@ -161,6 +182,17 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_exits" in tables
         else set()
     )
+    retirements = (
+        {
+            attempt: (receipt, session, requested, queued, exited)
+            for attempt, receipt, session, requested, queued, exited in db.execute(
+                "SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at "
+                "FROM attempt_retirements"
+            )
+        }
+        if "attempt_retirements" in tables
+        else {}
+    )
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     drops = (
         {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}
@@ -191,24 +223,24 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             if state != "live":
                 raise ValueError("finished attempt lacks verified readiness")
             state = "verified_exit" if finish in exits else "finish_requested"
-        result.append(
-            {
-                "task": f"{project}/{task}",
-                "lead": lead,
-                "attempt": attempt,
-                "state": state,
-                "state_at": None,
-                "start_marked": start is not None,
-                "start": start,
-                "readiness": outcome,
-                "readiness_deadline": deadline,
-                "launch_key": list(launch.key) if launch else None,
-                "native_session_id": sid,
-                "members": members(launch) if launch else {},
-                "pulls": pulls.get(attempt, []),
-                "dropped": attempt in drops,
-            }
-        )
+        row: JSON = {
+            "task": f"{project}/{task}",
+            "lead": lead,
+            "attempt": attempt,
+            "state": state,
+            "state_at": None,
+            "start_marked": start is not None,
+            "start": start,
+            "readiness": outcome,
+            "readiness_deadline": deadline,
+            "launch_key": list(launch.key) if launch else None,
+            "native_session_id": sid,
+            "members": members(launch) if launch else {},
+            "pulls": pulls.get(attempt, []),
+            "dropped": attempt in drops,
+            **retirement_projection(retirements.get(attempt), state, launch, sid),
+        }
+        result.append(row)
     return result
 
 

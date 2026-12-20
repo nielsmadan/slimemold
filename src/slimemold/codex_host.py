@@ -221,7 +221,7 @@ class Launch:
 
     def log_shutdown(self, problem: str | None) -> None:
         if problem is not None and self.shutdown_problem != problem:
-            print(f"slimemold: Codex finish close {problem}", file=sys.stderr, flush=True)
+            print(f"slimemold: Codex spore close {problem}", file=sys.stderr, flush=True)
         self.shutdown_problem = problem
 
     def confirm_close(self) -> None:
@@ -287,7 +287,11 @@ class Launch:
             try:
                 pair.check_store()
                 accepted = accept_pinned_shutdown(
-                    pair.directory, observes, request_close, owner=pair.owner
+                    pair.directory,
+                    observes,
+                    request_close,
+                    owner=pair.owner,
+                    include_retirements=True,
                 )
             except RouteMismatch:
                 self.log_shutdown("withheld: native session does not match the pinned server")
@@ -306,7 +310,9 @@ class Launch:
 
     def request(self, conn: socket.socket, thread: object) -> None:
         if self.dispatched:
-            raise ValueError("dispatched Codex sessions close from stored finish receipts")
+            raise ValueError(
+                "dispatched Codex sessions close through a lead's stored close or retirement request"
+            )
         peer = peer_pid(conn)
         table = processes()
         bound = caller(self.db, peer, table)

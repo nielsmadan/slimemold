@@ -13,6 +13,7 @@ from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_readiness import Call, verify_caller_session, verify_process_caller
 from slimemold.claims import parse
 from slimemold.dispatch import checked_id, transaction
+from slimemold.retirement_record import require_not_retired
 from slimemold.self_exit import ancestors, processes
 
 SCHEMA = """
@@ -166,6 +167,7 @@ def record_report(
     observed: Completion | None,
     encoded: str,
 ) -> str:
+    require_not_retired(db, task.attempt_id)
     verify_evidence(task, report, observed)
     receipt = uuid4().hex
     db.execute(SCHEMA)
@@ -194,6 +196,7 @@ def finish_attempt(
     with finish_writer(directory, task, session, launch, call) as db:
         if receipt := prior_receipt(db, task.attempt_id, encoded):
             return receipt
+        require_not_retired(db, task.attempt_id)
         if isinstance(observe, StoredObservation):
             return record_report(db, task, report, observe.read(db, task), encoded)
     evidence = observe(task)

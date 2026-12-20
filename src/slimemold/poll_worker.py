@@ -91,6 +91,8 @@ def holder(row: JSON) -> Holder:
 
 
 def ended(row: JSON) -> str | None:
+    if row.get("retirement") in ("requested", "accepted", "exited"):
+        return "its holder has a retirement request"
     if row.get("dropped") is True:
         return "its holder was dropped"
     return "its holder has finished" if row.get("state") in ENDED else None

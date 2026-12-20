@@ -22,10 +22,12 @@ from slimemold import (
     attempt_finish,
     attempt_pulls,
     attempt_readiness,
+    attempt_retire,
     attempt_shutdown,
     attempt_start,
     callboard_routes,
     clock_install,
+    codex_dispatch,
     cycle,
     cycle_gate,
     cycle_record,
@@ -89,6 +91,7 @@ from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import valid_name
 from slimemold.leftover_inventory import inspect as leftover_sessions
+from slimemold.leftover_sessions import companion, database_file
 from slimemold.nudge import (
     NudgeSettings,
     State,
@@ -234,6 +237,16 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     close.add_argument(
         "receipt", metavar="FINISH_RECEIPT", help="receipt returned by slimemold spore finish"
     )
+    retire = actions.add_parser(
+        "retire",
+        help="request graceful exit of an unfinished Codex spore",
+        description=(
+            "Record retirement for a ready, pinned Codex attempt. Recording it blocks new finish, "
+            "drop, acceptance and claim records. The already-running Codex host must support "
+            "retirement to queue the close. Retry with the same attempt ID to check progress."
+        ),
+    )
+    retire.add_argument("attempt", metavar="ATTEMPT_ID", help="ready Codex dispatch attempt ID")
 
 
 def add_failure_preview(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -911,9 +924,9 @@ def clock_state_dir(state_dir: Path | None) -> Path:
     return (state_dir or state_home / "slimemold/clock").absolute()
 
 
-def calling_agent() -> str:
+def calling_agent(bindings: Path | None = None) -> str:
     try:
-        agent = caller(binding_store(os.environ), os.getpid(), processes()).agent
+        agent = caller(bindings or binding_store(os.environ), os.getpid(), processes()).agent
     except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
         raise ValueError(f"no fleet agent's session is calling ({exc})") from None
     if not isinstance(agent, str) or not valid_name(agent):
@@ -1377,6 +1390,64 @@ def run_spore_close(args: argparse.Namespace) -> int:
     return 0
 
 
+def retirement_caller(directory: Path, bindings: Path) -> Callable[[], str]:
+    dispatch = codex_dispatch.store_identity(directory)
+    if dispatch is None:
+        raise ValueError("dispatch state is missing")
+
+    def binding_identity() -> tuple[int, int]:
+        if bindings != bindings.resolve():
+            raise ValueError("retirement requires both stores under the same state root")
+        source = database_file(bindings)
+        if source is None:
+            raise ValueError("Bellhop bindings are missing")
+        for suffix in ("-wal", "-shm", "-journal"):
+            database_file(companion(bindings, suffix))
+        return source.device, source.inode
+
+    def lead() -> str:
+        before = binding_identity()
+        agent = calling_agent(bindings)
+        if before != binding_identity() or dispatch != codex_dispatch.store_identity(directory):
+            raise ValueError("the fleet stores changed while checking the calling lead")
+        return agent
+
+    return lead
+
+
+def run_spore_retire(args: argparse.Namespace) -> int:
+    status = 0
+    try:
+        root = clock_state_dir(None).parent.parent.resolve()
+        directory = root / "slimemold/clock"
+        retirement = attempt_retire.retire(
+            directory, args.attempt, retirement_caller(directory, root / BINDINGS_FILE)
+        )
+    except attempt_retire.ExitUnverified as exc:
+        retirement = exc.retirement
+        print(f"slimemold spore retire: {exc}", file=sys.stderr)
+        status = 1
+    except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
+        print(f"slimemold spore retire: {exc}", file=sys.stderr)
+        return 1
+    print(
+        json.dumps(
+            {
+                "attempt": retirement.attempt,
+                "receipt": retirement.receipt,
+                "state": retirement.state,
+                "queued": retirement.queued_at is not None,
+            }
+        )
+    )
+    if status == 0 and retirement.state == "requested":
+        print(
+            "slimemold spore retire: no close acknowledged; requires a retirement-capable Codex host",
+            file=sys.stderr,
+        )
+    return status
+
+
 def run_spore(args: argparse.Namespace) -> int:
     commands = {
         "start": run_spore_start,
@@ -1386,6 +1457,7 @@ def run_spore(args: argparse.Namespace) -> int:
         "finish": run_spore_finish,
         "accept": run_spore_accept,
         "close": run_spore_close,
+        "retire": run_spore_retire,
     }
     return commands[args.spore_action](args)
 

@@ -65,20 +65,26 @@ def require_diagnosis(db: sqlite3.Connection, task: Task) -> None:
 
 
 def ready_task(db: sqlite3.Connection, attempt: str, lead: str) -> Task:
+    return ready_task_session(db, attempt, lead, action="accept")[0]
+
+
+def ready_task_session(
+    db: sqlite3.Connection, attempt: str, lead: str, *, action: str
+) -> tuple[Task, str]:
     if not exists(db, "attempt_readiness"):
         raise ValueError("expected a ready dispatch attempt")
     row = db.execute(
-        "SELECT r.project,r.task,r.lead FROM attempts a JOIN requests r USING(receipt) "
+        "SELECT r.project,r.task,r.lead,v.session FROM attempts a JOIN requests r USING(receipt) "
         "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND "
         "v.session IS NOT NULL AND v.delivered=1 AND v.answered=1 AND v.failure IS NULL",
         (attempt,),
     ).fetchone()
     if row is None:
         raise ValueError("expected a ready dispatch attempt")
-    task = Task(attempt, *row)
-    if task.lead != lead:
-        raise ValueError("only the dispatching lead can accept this attempt")
-    return task
+    project, name, owner, session = row
+    if owner != lead:
+        raise ValueError(f"only the dispatching lead can {action} this attempt")
+    return Task(attempt, project, name, owner), str(session)
 
 
 def prior_acceptance(db: sqlite3.Connection, task: Task) -> tuple[str, str, int] | None:
