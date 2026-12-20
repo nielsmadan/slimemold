@@ -95,7 +95,7 @@ const timer = setInterval(async () => {
   if (existsSync('command.json')) {
     renameSync('command.json', 'command.used');
     const args = JSON.parse(readFileSync('command.used', 'utf8'));
-    const result = spawnSync(python, ['-I', '-m', 'slimemold', ...args], { encoding: 'utf8', timeout: 5000 });
+    const result = spawnSync(python, ['-I', 'worker-command.py', ...args], { encoding: 'utf8', timeout: 5000 });
     publish('reply.json', [result.status, result.stdout, result.stderr]);
   }
 }, 25);
