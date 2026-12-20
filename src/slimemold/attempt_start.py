@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import overload
 from uuid import UUID
 
-from slimemold import service_policy
+from slimemold import failed_start, service_policy
 from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
@@ -391,6 +391,7 @@ def _try_start(
                 "INSERT INTO attempt_starts VALUES (?,?,?,?)",
                 (attempt_id, agent, harness, token),
             )
+            failed_start.mark(db, attempt_id, harness)
         else:
             agent, harness = row
             roots = {

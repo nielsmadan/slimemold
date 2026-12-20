@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import TypedDict
 from uuid import UUID
 
-from slimemold import retirement_record
+from slimemold import failed_start, retirement_record
 from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, checked_id
@@ -153,14 +153,51 @@ def retirement_projection(
     receipt, session, requested, queued, exited, harness = record
     if state != "live" or launch is None or launch.key[1] != harness or session != sid:
         raise ValueError("retirement lacks its pinned session")
+    return {"retirement": retirement_state(receipt, requested, queued, exited)}
+
+
+def retirement_state(receipt: object, requested: object, queued: object, exited: object) -> str:
     checked_id(receipt, "retirement receipt")
     positive_int(requested)
     for stamp in (s for s in (queued, exited) if s is not None):
         positive_int(stamp)
-    retirement = (
-        "exited" if exited is not None else ("accepted" if queued is not None else "requested")
+    return "exited" if exited is not None else ("accepted" if queued is not None else "requested")
+
+
+def failed_evidence(
+    db: sqlite3.Connection, tables: set[str], retirements: dict[str, RetirementEvidence]
+) -> dict[str, tuple[object, ...]]:
+    failed = (
+        {
+            row[0]: row[1:]
+            for row in db.execute(
+                "SELECT attempt_id,receipt,requested_at,queued_at,exited_at,session,harness,launch "
+                "FROM attempt_failed_start_retirements"
+            )
+        }
+        if failed_start.TABLE in tables
+        else {}
     )
-    return {"retirement": retirement}
+    if failed.keys() & retirements.keys():
+        raise ValueError("duplicate retirement for a dispatch attempt")
+    return failed
+
+
+def failed_projection(
+    db: sqlite3.Connection,
+    attempt: str,
+    launch: PinnedLaunch | None,
+    record: tuple[object, ...] | None,
+) -> JSON:
+    if record is None:
+        return {}
+    if launch is None or record[4:] != (
+        failed_start.session_for(db, attempt, launch),
+        launch.key[1],
+        failed_start.signature(launch),
+    ):
+        raise ValueError("failed-start retirement lacks its original launch")
+    return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
 
 
 def inventory(db: sqlite3.Connection) -> list[JSON]:
@@ -199,6 +236,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         else set()
     )
     retirements = retirement_evidence(db)
+    failed = failed_evidence(db, tables, retirements)
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     drops = (
         {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}
@@ -244,6 +282,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             "members": members(launch) if launch else {},
             "pulls": pulls.get(attempt, []),
             "dropped": attempt in drops,
+            **failed_projection(db, attempt, launch, failed.get(attempt)),
             **retirement_projection(retirements.get(attempt), state, launch, sid),
         }
         result.append(row)

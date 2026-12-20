@@ -248,13 +248,13 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "retire",
         help="request graceful exit of an unfinished Codex, Pi or Claude spore",
         description=(
-            "Record retirement for a ready, pinned Codex, Pi or Claude attempt. Recording it blocks new finish, "
+            "Record retirement for a pinned Codex, Pi or Claude attempt after readiness or terminal startup failure. Recording it blocks new finish, "
             "drop, acceptance and claim records. The running host or adapter must support "
             "retirement to queue the close. Retry with the same attempt ID to check progress."
         ),
     )
     retire.add_argument(
-        "attempt", metavar="ATTEMPT_ID", help="ready Codex, Pi or Claude dispatch attempt ID"
+        "attempt", metavar="ATTEMPT_ID", help="pinned Codex, Pi or Claude dispatch attempt ID"
     )
 
 

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from slimemold.dispatch import transaction
+
 CONTROLLER = """
 import sys
 from pathlib import Path
@@ -72,7 +74,7 @@ match program, args:
         assert handle == agent and pid in ancestors(os.getpid(), processes())
         Path("joined").touch()
         reply = {**ok, "handle": agent}
-    case "callboard", ["who", "--json"] if harness == "claude" and not Path("joined").exists():
+    case "callboard", ["who", "--json"] if Path("without-join").exists() or (harness == "claude" and not Path("joined").exists()):
         reply = {**ok, "participants": [], "you": None, "you_from": None}
     case "callboard", ["who", "--json"]:
         reply = {**ok, "participants": [{"kind": "agent", "handle": agent, "route": sid}],
@@ -161,6 +163,33 @@ class Fleet:
 
     def json(self, file: str) -> dict[str, Any]:
         return document((self.path / file).read_text())
+
+
+def fail_before_join(f: Fleet, profile: str) -> str:
+    (f.path / "without-join").touch()
+    request = dispatch(f, profile)
+    attempt = str(f.controller("spore", "start", request)["attempt"])
+    wait_until(
+        lambda: (
+            (f.path / "native.json").is_file() and bool(list((f.state / "launches").glob("*.json")))
+        )
+    )
+    assert f.controller("spore", "start", request)["state"] == "waiting"
+    assert (
+        "expected a ready dispatch attempt"
+        in f.controller("spore", "retire", attempt, ok=False)["error"]
+    )
+    with transaction(f.state, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_readiness SET deadline=? WHERE attempt_id=?",
+            (int(time.time()) - 1, attempt),
+        )
+    f.controller("spore", "start", request, ok=False)
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT session,failure FROM attempt_readiness WHERE attempt_id=?", (attempt,)
+        ).fetchone() == (None, "no verified join by deadline")
+    return attempt
 
 
 def dispatch(f: Fleet, profile: str = "normal") -> str:

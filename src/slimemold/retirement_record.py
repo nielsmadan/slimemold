@@ -39,6 +39,15 @@ def source(db: sqlite3.Connection) -> str | None:
 
 
 def requested(db: sqlite3.Connection, attempt: str) -> bool:
+    if (
+        db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_failed_start_retirements'"
+        ).fetchone()
+        and db.execute(
+            "SELECT 1 FROM attempt_failed_start_retirements WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+    ):
+        return True
     records = source(db)
     return (
         records is not None
