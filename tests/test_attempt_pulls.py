@@ -447,6 +447,19 @@ def test_a_config_named_on_the_command_line_cannot_widen_what_a_worker_may_claim
             "not opened",
         ),
         (
+            {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "author": {"login": "DEV"},
+                            "createdAt": "2026-01-02T00:00:00Z",
+                        }
+                    }
+                }
+            },
+            "not opened",
+        ),
+        (
             {"data": {"repository": {"pullRequest": {"author": {"login": "dev"}}}}},
             "incomplete answer",
         ),
@@ -460,6 +473,10 @@ def test_claim_refusals_leave_both_stores_untouched(
     reply: dict[str, object],
     message: str,
 ) -> None:
+    cli.poll_config_path().write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+    path = installed.directory / claims.NAME
+    claims.save(path, {REPO: {99: "lead"}})
+    saved_claims = path.read_bytes()
     monkeypatch.setattr(github, "claim_evidence", REAL_CLAIM_EVIDENCE)
     monkeypatch.setattr(github, "post", lambda *_: json.dumps(reply).encode())
     before = (installed.directory / "dispatch.sqlite3").read_bytes()
@@ -468,7 +485,7 @@ def test_claim_refusals_leave_both_stores_untouched(
     assert message in out.err
     assert out.out == ""
     assert (installed.directory / "dispatch.sqlite3").read_bytes() == before
-    assert not (installed.directory / claims.NAME).exists()
+    assert path.read_bytes() == saved_claims
 
 
 @ONE_HARNESS
@@ -492,12 +509,16 @@ def test_failed_query_changes_nothing(
     def fail(*_: object) -> tuple[str, str]:
         raise error
 
+    cli.poll_config_path().write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+    path = installed.directory / claims.NAME
+    claims.save(path, {REPO: {99: "lead"}})
+    saved_claims = path.read_bytes()
     monkeypatch.setattr(github, "claim_evidence", fail)
     before = (installed.directory / "dispatch.sqlite3").read_bytes()
     assert cli.main(["spore", "claim", PULL]) == 1
     assert capsys.readouterr().err == f"slimemold spore claim: {message}\n"
     assert (installed.directory / "dispatch.sqlite3").read_bytes() == before
-    assert not (installed.directory / claims.NAME).exists()
+    assert path.read_bytes() == saved_claims
 
 
 @ONE_HARNESS
@@ -669,3 +690,21 @@ def test_changed_config_blocks_interrupted_claim_recovery(
     assert "poll configuration changed" in capsys.readouterr().err
     assert (installed.directory / "dispatch.sqlite3").read_bytes() == before
     assert not (installed.directory / claims.NAME).exists()
+
+
+@ONE_HARNESS
+@pytest.mark.parametrize("ending", ["finished", "dropped"])
+def test_closed_attempt_refuses_before_contacting_github(
+    ready: Worker, settings: Settings, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    if ending == "finished":
+        finish(ready)
+    else:
+        attempt_drop.record_drop(ready.directory, ready.attempt, "Withdrawn", lambda: "lead")
+
+    def forbidden(*_: object) -> tuple[str, str]:
+        raise AssertionError("a closed attempt contacted GitHub")
+
+    monkeypatch.setattr(github, "claim_evidence", forbidden)
+    with pytest.raises(ValueError, match="cannot claim another pull request"):
+        claim_pull(ready.directory, (REPO, 12), settings, ready.call)

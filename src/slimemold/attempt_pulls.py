@@ -119,6 +119,8 @@ def claim_pull(
     repo = check_scope(settings, slug, task)
     with transaction(directory, initialize=False, read_only=True) as db:
         held = pull_holder(db, slug, number)
+        if held is None and (reason := closed(db, task)):
+            raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
         started = start_time(db, task) if held is None else None
     if started is not None:
         verify_github(slug, number, settings, started)
