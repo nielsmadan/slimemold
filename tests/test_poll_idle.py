@@ -113,6 +113,23 @@ def test_periods_and_history(clock: Clock, capsys: pytest.CaptureFixture[str]) -
     assert clock.dms[1:] == [("lead", TEXT)]
 
 
+def test_preview_is_silent_for_a_period_already_notified(
+    clock: Clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert clock.run() == 0
+    assert len(clock.dms) == 1
+    capsys.readouterr()
+    assert clock.preview() == 0
+    assert capsys.readouterr().out == ""
+    clock.native("working", ago=0)
+    assert clock.run() == 0
+    clock.now += 900
+    clock.native("idle")
+    capsys.readouterr()
+    assert clock.preview() == 0
+    assert json.loads(capsys.readouterr().out)["kind"] == "worker-idle"
+
+
 @pytest.mark.parametrize(
     "cause",
     [

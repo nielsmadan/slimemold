@@ -2312,7 +2312,7 @@ def preview_idle(
             return False
         waiting = poll_idle.unsent(ledger)
         for key, seen in samples.items():
-            if seen.notice:
+            if seen.notice and key not in ledger.closed:
                 notice = poll_idle.reusable(waiting.get(key), seen.notice)
                 STDOUT.write(
                     stamp(
