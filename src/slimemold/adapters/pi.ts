@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 type Binding = { pid: number; session: string; agent: string; start: string };
 const run = promisify(execFile);
@@ -84,31 +84,126 @@ export function observeLaunch(pi: ExtensionAPI, note: LaunchNote, onExit: (end: 
   });
 }
 
-function launchNotes(pi: ExtensionAPI, python: string) {
+type SporeCloseState = {
+  phase?: 'active' | 'reload' | 'ended';
+  queued?: string;
+  acknowledged?: boolean;
+};
+
+const sporeAgent = /^spore-[0-9a-f]{32}$/;
+const sporeLaunch = Symbol.for('slimemold.pi.sporeLaunch');
+const owner = process as typeof process & {
+  [sporeLaunch]?: {
+    id: string;
+    agent: string;
+    env: { HOME?: string; XDG_STATE_HOME?: string };
+    close: SporeCloseState;
+  };
+};
+
+function registerLaunch(pi: ExtensionAPI, python: string) {
   const { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT } = process.env;
   delete process.env.SLIMEMOLD_LAUNCH_ID;
   delete process.env.SLIMEMOLD_LAUNCH_AGENT;
-  if (!SLIMEMOLD_LAUNCH_ID || !SLIMEMOLD_LAUNCH_AGENT) return;
-  const env = { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT };
-  const pid = String(process.pid);
-  let member: string | undefined;
-  observeLaunch(pi, (action, session) => {
+  if (SLIMEMOLD_LAUNCH_ID && SLIMEMOLD_LAUNCH_AGENT) {
+    const env = { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT };
+    const pid = String(process.pid);
+    let member: string | undefined;
+    observeLaunch(pi, (action, session) => {
+      try {
+        if (action === 'start') member = randomBytes(16).toString('hex');
+        if (!member) return;
+        const args = ['-I', '-m', 'slimemold.launch_records', action, 'pi', member, pid, pid];
+        if (session) args.push(session);
+        const writer = spawn(python, args, { env, stdio: 'ignore', detached: true });
+        writer.once('error', () => {});
+        writer.unref();
+      } catch { }
+    }, end => { process.once('exit', end); });
+    if (sporeAgent.test(SLIMEMOLD_LAUNCH_AGENT)) {
+      // Pi evaluates a new extension module when it reloads the same session.
+      owner[sporeLaunch] ??= {
+        id: SLIMEMOLD_LAUNCH_ID, agent: SLIMEMOLD_LAUNCH_AGENT, env: { HOME, XDG_STATE_HOME }, close: {},
+      };
+    }
+  }
+  const launch = owner[sporeLaunch];
+  if (!launch) return;
+  registerSporeClose(pi, launch.agent, async (session, receipt) => {
+    const args = ['-I', '-m', 'slimemold.pi_shutdown', launch.agent, launch.id, session];
+    if (receipt) args.push(receipt);
+    const { stdout } = await run(python, args, { env: launch.env, timeout: 5000 });
+    return stdout.trim();
+  }, { state: launch.close });
+}
+
+type CheckClose = (session: string, receipt?: string) => Promise<string>;
+
+export function registerSporeClose(
+  pi: ExtensionAPI, agent: string, check: CheckClose,
+  { state = {}, interval = 5000 }: { state?: SporeCloseState; interval?: number } = {},
+) {
+  if (!sporeAgent.test(agent)) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let original: ExtensionContext | undefined;
+  let protectedSession: { id: string; manager: ExtensionContext['sessionManager'] } | undefined;
+  let started = false;
+  const poll = async (ctx: ExtensionContext, session: string) => {
+    if (original !== ctx || ctx.sessionManager.getSessionId() !== session || state.acknowledged) return;
     try {
-      if (action === 'start') member = randomBytes(16).toString('hex');
-      if (!member) return;
-      const args = ['-I', '-m', 'slimemold.launch_records', action, 'pi', member, pid, pid];
-      if (session) args.push(session);
-      const writer = spawn(python, args, { env, stdio: 'ignore', detached: true });
-      writer.once('error', () => {});
-      writer.unref();
+      if (!state.queued && ctx.isIdle()) {
+        const receipt = await check(session);
+        if (original === ctx && ctx.sessionManager.getSessionId() === session &&
+            ctx.isIdle() && /^[0-9a-f]{32}$/.test(receipt)) {
+          ctx.shutdown();
+          state.queued = receipt;
+        }
+      }
+      const queued = state.queued;
+      if (original === ctx && queued && await check(session, queued) === queued) {
+        state.acknowledged = true;
+        return;
+      }
     } catch { }
-  }, end => { process.once('exit', end); });
+    if (original === ctx) timer = setTimeout(() => { void poll(ctx, session); }, interval).unref();
+  };
+  pi.on('session_start', (event, ctx) => {
+    if (started || state.phase === 'active' || state.phase === 'ended') return;
+    started = true;
+    const manager = ctx.sessionManager;
+    const session = manager.getSessionId();
+    if (session.replaceAll('-', '') !== agent.slice(6) ||
+        (state.phase === 'reload' && event.reason !== 'reload')) {
+      state.phase = 'ended';
+      return;
+    }
+    state.phase = 'active';
+    protectedSession = { id: session, manager };
+    original = ctx;
+    timer = setTimeout(() => { void poll(ctx, session); }, interval).unref();
+  });
+  // An earlier before hook can resume after Pi invalidates this runner.
+  const preventReplacement = (_event: unknown, ctx: ExtensionContext) => {
+    if (!protectedSession || protectedSession.manager.getSessionId() !== protectedSession.id) return;
+    try {
+      if (ctx.hasUI) ctx.ui.notify('A dispatched Pi spore must stay in its original native session.', 'warning');
+    } catch { }
+    return { cancel: true };
+  };
+  pi.on('session_before_switch', preventReplacement);
+  pi.on('session_before_fork', preventReplacement);
+  pi.on('session_shutdown', (event) => {
+    if (!original) return;
+    state.phase = event.reason === 'reload' ? 'reload' : 'ended';
+    original = undefined;
+    clearTimeout(timer);
+  });
 }
 
 export default function (pi: ExtensionAPI) {
   const python = process.env.SLIMEMOLD_PYTHON || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../bin/python');
   if (!isAbsolute(python)) throw new Error('SLIMEMOLD_PYTHON must be absolute');
-  launchNotes(pi, python);
+  registerLaunch(pi, python);
   register(pi, python, async () => {
     const { stdout } = await run(python, ['-I', '-m', 'slimemold.pi_confirm'], { timeout: 5000 });
     const binding = JSON.parse(stdout);

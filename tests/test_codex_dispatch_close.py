@@ -218,7 +218,7 @@ def test_spore_close_recovers_the_original_receipt_after_a_lead_restart(
         (60, "finish", "only the dispatching lead"),
         (50, "dispatch", "unknown dispatch finish receipt"),
         (50, "attempt", "unknown dispatch finish receipt"),
-        (50, "pi", "requires a Codex spore"),
+        (50, "claude", "requires a Codex or Pi spore"),
     ],
 )
 def test_spore_close_refuses_before_recording_shutdown_or_exit(
@@ -231,10 +231,12 @@ def test_spore_close_refuses_before_recording_shutdown_or_exit(
         "dispatch": case.worker.receipt,
         "attempt": case.worker.attempt,
     }
-    if kind == "pi":
+    if kind == "claude":
         directory = case.worker.directory
-        worker = Worker(directory, "pi", monkeypatch, task="pi-task", first_process=(70, STAMP))
-        receipts["pi"] = finish_worker(worker, monkeypatch)
+        worker = Worker(
+            directory, "claude", monkeypatch, task="claude-task", first_process=(70, STAMP)
+        )
+        receipts["claude"] = finish_worker(worker, monkeypatch)
         case.worker.table.update(
             {pid: p for pid, p in worker.table.items() if pid not in case.worker.table}
         )

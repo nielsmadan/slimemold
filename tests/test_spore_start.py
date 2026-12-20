@@ -74,7 +74,7 @@ def test_lead_can_recover_a_partial_start_without_the_launcher_config(
         lambda: service_policy.StartDecision("allowed", "fixture"),
     )
     assert cli.main(args) == 1
-    assert "supports Codex profiles" in capsys.readouterr().err
+    assert "expected a configured Pi home" in capsys.readouterr().err
     profiles.write_text('[normal]\nharness="codex"\nmodel="example"\neffort="low"\n')
     with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
         monkeypatch.setenv("BELLHOP_RUNTIME_DIR", runtime)
