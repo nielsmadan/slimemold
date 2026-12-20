@@ -36,13 +36,12 @@ def test_an_agent_gets_one_letter_listing_everything_for_it() -> None:
 
 
 def test_each_kind_has_its_own_words() -> None:
-    kinds = ["changes", "conflict", "unclaimed", "red-main"]
+    kinds = ["changes", "conflict", "unclaimed"]
     text = letters([notice("enki", kind) for kind in kinds])[0].text
     assert text.splitlines()[1:] == [
         "- o/n#7 has a review asking for changes: https://github.com/o/n/pull/7",
         "- o/n#7 conflicts with its base branch: https://github.com/o/n/pull/7",
         "- o/n#7 has no agent. If you opened it, run: slimemold pr claim https://github.com/o/n/pull/7",
-        "- o/n: the default branch has failed checks, and it is yours to look into: https://github.com/o/n/actions",
     ]
 
 

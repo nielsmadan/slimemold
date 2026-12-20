@@ -119,6 +119,41 @@ UPDATE = {
 }
 
 
+@pytest.mark.parametrize("notify", [False, True])
+def test_notification_query_and_branch_decoding(notify: bool) -> None:
+    queries = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+
+        def with_fields(reply: Any) -> None:
+            reply["data"]["repository"]["defaultBranchRef"]["name"] = "trunk"
+            node(reply).update(UPDATE, createdAt="2026-01-01T00:00:00Z", baseRefName="release/1")
+
+        return changed(with_fields)
+
+    ordinary = github.fetch("owner/name", "fixture", send)
+    found = github.fetch_with_updates("owner/name", "fixture", send, notify=notify)
+    assert ordinary.branch == "trunk"
+    assert "defaultBranchRef { name" in queries[0]
+    assert [("createdAt" in q, "baseRefName" in q) for q in queries] == [
+        (False, False),
+        (notify, notify),
+    ]
+    assert found.pulls[0].created == (1767225600 if notify else None)
+    if notify:
+        assert found.pulls[0].base == "release/1"
+
+
+@pytest.mark.parametrize("created", [None, "2024-01-01", "oops"])
+def test_unread_creation_time_refuses_notification_snapshot(created: str | None) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        return changed(lambda reply: node(reply).update(UPDATE, createdAt=created))
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.fetch_with_updates("owner/name", "fixture", send, notify=True)
+
+
 def test_fetch_with_updates_asks_for_and_reads_what_an_update_is_judged_by() -> None:
     sent: list[dict[str, object]] = []
 

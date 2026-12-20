@@ -1,3 +1,4 @@
+import re
 import tomllib
 from binascii import crc32
 from collections.abc import Callable, Mapping, Sequence
@@ -137,6 +138,18 @@ class Review:
     commit: str | None
 
 
+def branch_name(value: object) -> str | None:
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9._/-]+", value):
+        return None
+    if value.startswith("-") or any(part in ("", ".", "..") for part in value.split("/")):
+        return None
+    return value
+
+
+def commit_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
 @dataclass(frozen=True)
 class Pull:
     number: int
@@ -153,6 +166,8 @@ class Pull:
     paths: tuple[str, ...] = ()
     paths_cut: bool = False
     requested_cut: bool = False
+    created: float | None = None
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -171,6 +186,7 @@ class Snapshot:
     merges: tuple[Merge, ...]
     truncated: bool = False
     merges_cut: bool = False
+    branch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -342,14 +358,20 @@ def observe_pull(
     return events, seen, turns
 
 
+def owner_for(repo: Repo, head: str, assigned: Sequence[str]) -> str:
+    return next(
+        (name for name in assigned if name in repo.owners),
+        max(repo.owners, key=lambda name: crc32(f"{head}:{name}".encode())),
+    )
+
+
 def main_recipients(repo: Repo, known: RepoMemory, snapshot: Snapshot) -> tuple[str, ...]:
     author = None if snapshot.main_pull is None else known.pulls.get(snapshot.main_pull)
     agent = repo.lead or (author.agent if author else None)
     if agent:
         return (agent,)
     told = known.red_main_told if known.red_main == snapshot.main else ()
-    has_it = tuple(name for name in (*told, *known.red_main_assigned) if name in repo.owners)[:1]
-    return has_it or (max(repo.owners, key=lambda name: crc32(f"{snapshot.main}:{name}".encode())),)
+    return (owner_for(repo, snapshot.main, (*told, *known.red_main_assigned)),)
 
 
 def told_of(memory: RepoMemory, event: Event) -> RepoMemory:

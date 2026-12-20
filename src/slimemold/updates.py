@@ -22,6 +22,7 @@ MAINTAINER_PATH, MAJOR, NO_AUTO_MERGE, NO_CHECKS = (
 class Settings:
     bots: tuple[str, ...]
     protected: tuple[str, ...] = PROTECTED
+    notify: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,12 +40,15 @@ def texts(value: object, key: str) -> tuple[str, ...]:
 
 
 def parse_settings(data: dict[str, object]) -> Settings:
-    if unknown := data.keys() - {"bots", "protected"}:
+    if unknown := data.keys() - {"bots", "protected", "notify"}:
         raise ValueError(f"unknown keys: {', '.join(sorted(unknown))}")
     bots = texts(data.get("bots"), "bots")
     if not bots:
         raise ValueError("bots: expected at least one login")
-    return Settings(bots, texts(data.get("protected", list(PROTECTED)), "protected"))
+    notify = data.get("notify", False)
+    if type(notify) is not bool:
+        raise ValueError("notify: expected a boolean")
+    return Settings(bots, texts(data.get("protected", list(PROTECTED)), "protected"), notify)
 
 
 def load_settings(path: Path) -> Settings | None:
@@ -125,7 +129,7 @@ def due(listing: Listing, repos: Sequence[Repo], now: float) -> Repo | None:
 
 def entry(
     settings: Settings, maintainer: str, repo: Repo, read: Callable[[Repo], Snapshot], now: int
-) -> tuple[Entry, Line | None]:
+) -> tuple[Entry, Line | None, Snapshot | None]:
     try:
         snapshot = read(repo)
     except (ValueError, OSError, RuntimeError) as exc:
@@ -135,9 +139,9 @@ def entry(
             "repo": repo.slug,
             "error": str(exc),
         }
-        return Entry(now, None), line
+        return Entry(now, None), line, None
     found = tuple(leftovers(settings, maintainer, repo, snapshot))
-    return Entry(now, found, snapshot.truncated), None
+    return Entry(now, found, snapshot.truncated), None, snapshot
 
 
 def encode(listing: Listing, settings: Settings) -> Line:
