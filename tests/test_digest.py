@@ -1,8 +1,10 @@
+from dataclasses import replace
 from datetime import datetime, time
 from pathlib import Path
 
 import pytest
 
+from slimemold import reviewed_merges
 from slimemold.digest import (
     Backlog,
     DigestSettings,
@@ -214,26 +216,24 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     directories = {
         f"/s/{'d' * 250}{n}": ["n" * 250 + f"{m}.md" for m in range(9)] for n in range(9)
     }
-    drafted = draft(
-        DigestSettings("digest", time(8, 0), (), Path(BOARD)),
-        Progress(None, {BOARD: [], **{key: [] for key in directories}}),
-        Sources(
-            directories,
-            Backlog(
-                tuple(f"Done {n} " + "d" * 300 for n in range(40)),
-                tuple(f"{n}. " + "o" * 300 for n in range(40)),
-            ),
-            {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
-            {
-                f"o/{'r' * 90}{n:02}": Entry(
-                    int(NOW.timestamp()),
-                    tuple(Leftover("o/r", m, "major", True) for m in range(1, 30)),
-                )
-                for n in range(20)
-            },
+    settings = DigestSettings("digest", time(8, 0), (), Path(BOARD))
+    progress = Progress(None, {BOARD: [], **{key: [] for key in directories}})
+    all_sources = Sources(
+        directories,
+        Backlog(
+            tuple(f"Done {n} " + "d" * 300 for n in range(40)),
+            tuple(f"{n}. " + "o" * 300 for n in range(40)),
         ),
-        NOW,
+        {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
+        {
+            f"o/{'r' * 90}{n:02}": Entry(
+                int(NOW.timestamp()),
+                tuple(Leftover("o/r", m, "major", True) for m in range(1, 30)),
+            )
+            for n in range(20)
+        },
     )
+    drafted = draft(settings, progress, all_sources, NOW)
     assert drafted.pending is not None
     parts = [part.splitlines() for part in drafted.pending.text.split("\n\n")]
     assert [(part[0][:12], len(part), part[-1]) for part in parts[1:]] == [
@@ -248,6 +248,31 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
     assert drafted.pending.seen[BOARD] == sorted(f"Done {n} " + "d" * 300 for n in range(3))
     assert len(drafted.pending.text) < 3500
+
+    queues = {
+        f"o/project-{n:02}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-01T00:00:00Z",
+            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 21)),
+        )
+        for n in range(12)
+    }
+    sources_with_merges = replace(all_sources, maintainer_label="Pat", merges=queues)
+    pending = draft(settings, progress, sources_with_merges, NOW).pending
+    assert pending is not None
+    sections = pending.text.split("\n\n")
+    assert len(sections) == 7 and len(pending.text) < 3500
+    merges = sections[5].splitlines()
+    ids = pending.seen[reviewed_merges.SEEN]
+    total = sum(len(q.waiting) for q in queues.values())
+    assert len(sections[5]) <= 450 and all(len(line) <= 200 for line in merges)
+    assert 0 < len(ids) < total
+    assert merges[-1] == f"{total - len(ids)} more follow in the next digest."
+    following = draft(
+        settings, Progress("2027-01-15", pending.seen), sources_with_merges, NOW.replace(day=16)
+    ).pending
+    assert following is not None
+    assert set(ids) < set(following.seen[reviewed_merges.SEEN])
 
 
 def test_a_part_keeps_room_for_its_heading_and_its_count_of_what_is_left_out() -> None:

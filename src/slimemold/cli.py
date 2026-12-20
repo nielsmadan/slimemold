@@ -48,6 +48,7 @@ from slimemold import (
     queries,
     resource_cli,
     resource_delivery,
+    reviewed_merges,
     service_policy,
     spore_start,
     terminal,
@@ -80,6 +81,7 @@ from slimemold.digest import (
     Sources,
     backlog_of,
     draft,
+    due,
     listing,
     load_progress,
     save_progress,
@@ -740,6 +742,15 @@ def listed_updates(paths: ClockPaths) -> dict[str, updates.Entry]:
     return updates.load(paths.state_dir / updates.LIST, enabled) if enabled else {}
 
 
+def listed_merges(paths: ClockPaths) -> tuple[str | None, dict[str, reviewed_merges.Repository]]:
+    try:
+        label = reviewed_merges.load_label(paths.config_home / "slimemold" / reviewed_merges.CONFIG)
+        return label, reviewed_merges.load(paths.state_dir / reviewed_merges.LIST) if label else {}
+    except (OSError, ValueError) as exc:
+        to_stderr(json.dumps(error_event("reviewed-merges", exc)))
+        return None, {}
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
@@ -748,6 +759,11 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         return
     progress = load_progress(state)
     if progress is None or progress.pending is None:
+        label, merges = (
+            listed_merges(paths)
+            if due(settings, progress or Progress(None, {}), now)
+            else (None, {})
+        )
         drafted = draft(
             settings,
             progress,
@@ -756,6 +772,8 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
                 {name: read_notes(file) for name, file in settings.next},
                 listed_updates(paths),
+                label,
+                merges,
             ),
             now,
         )
@@ -1721,7 +1739,9 @@ def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: f
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
-                code, snapshots = poll_once(delivery, sink)
+                code, snapshots = poll_once(
+                    delivery, sink, config.with_name(reviewed_merges.CONFIG)
+                )
                 # Reserve the update turn in survey order, then release poll.lock before any work.
                 try:
                     locks.enter_context(alerts_lock(paths.state_dir / "updates.lock"))
@@ -1839,11 +1859,20 @@ def update_round(
     return deliver_updates(ledger, ready, delivery, sink, send_until)
 
 
-def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Snapshot]]:
+def poll_once(
+    delivery: PollDelivery, sink: Sink, review_config: Path
+) -> tuple[int, Mapping[str, Snapshot]]:
     now = time.time()
     state = delivery.paths.state_dir
     claims, finding_targets, diagnostics = poll_claim_inputs(delivery.settings, state)
     known = poll_memory.load(state / poll_memory.NAME)
+    label = None
+    review_failed = False
+    try:
+        label = reviewed_merges.load_label(review_config)
+    except (OSError, ValueError) as exc:
+        update_error(sink, "reviewed-merges-error", exc)
+        review_failed = True
     deadline = time.monotonic() + POLL_SECONDS
 
     def expired() -> bool:
@@ -1851,6 +1880,8 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Sna
 
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
+        if label:
+            return fetch(repo.slug, token, since=since, expired=expired, label=label)
         return fetch(repo.slug, token, since=since, expired=expired)
 
     reader = Reader(read, Unreachable, expired)
@@ -1869,7 +1900,26 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Sna
         replace(delivery, recovered=recovered), found.memory, found.ready, sink, branches
     )
     poll_memory.save(state / poll_memory.NAME, memory)
-    return int(found.failed or delivery_failed), found.snapshots
+    path = state / reviewed_merges.LIST
+    try:
+        if not review_failed:
+            if label != reviewed_merges.load_label(review_config):
+                raise ValueError("reviewed merge settings changed during the poll")
+            if label is None:
+                path.unlink(missing_ok=True)
+            else:
+                progress = load_progress(state / "digest.json")
+                reported = progress.seen.get(reviewed_merges.SEEN, ()) if progress else ()
+                previous = (
+                    {name: entry.merged_at for name, entry in known.repos.items()} if known else {}
+                )
+                reviewed_merges.refresh(
+                    path, delivery.settings, found.snapshots, previous, reported, label=label
+                )
+    except (OSError, ValueError) as exc:
+        update_error(sink, "reviewed-merges-error", exc)
+        review_failed = True
+    return int(found.failed or delivery_failed or review_failed), found.snapshots
 
 
 def recovered_notices(

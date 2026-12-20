@@ -170,11 +170,22 @@ class Pull:
     base: str | None = None
 
 
+class ReadDeadline(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ReviewAnswers:
+    maintainer: bool
+    look_closer: bool
+
+
 @dataclass(frozen=True)
 class Merge:
     number: int
     author: str
     at: str
+    answers: ReviewAnswers | None = None
 
 
 @dataclass(frozen=True)
