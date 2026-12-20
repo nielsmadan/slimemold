@@ -345,6 +345,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else one of the owners: which one follows from the commit and the owners' names, so it stays the same from run to run, does not depend on the order they are listed in, and varies from commit to commit. Once an owner has been told, or has a notice waiting to be delivered, no other owner is, unless that owner is taken out of the config |
 | `update-red` | a configured bot's open, non-draft update has failed checks and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
+| `task-pickup` | the configured command lists a waiting task | task UID and recipient, until the UID leaves the list | the agent for its area, or the triage recipient |
 | `worker-idle` | a verified worker with an open task, no claimed PR and intact launch processes has been idle for the configured interval | idle period | the agent that made the task request |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-spore) supplies a recipient for PR findings |
@@ -414,21 +415,22 @@ The poll keeps observations, pending deliveries, receipt attempts and recipients
 With `--apply`, each finding is sent once:
 
 - **Standalone messages:** Each `red-main`, `update-red` and `update-stuck` gets its own DM with the repository, kind, link, full commit, checks link and task key. The task key uses the lowercase repository name and is omitted if it exceeds 64 characters or fails dispatch’s name check. The target branch is included when its name passes a conservative ASCII ref check. The recipient can pass the whole message on unchanged.
+- **Waiting tasks:** one DM per recipient lists up to 15 task keys with their permitted tags. See [Waiting tasks](#waiting-tasks).
 - **Idle workers:** each `worker-idle` gets its own DM with the dispatch task, attempt ID and idle minutes.
 - **Other findings to an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
 - **To the room:** a pull request waiting for `maintainer` is one message under its key, so the [alert sender](#alerts) can deduplicate retries.
 - **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) goes to that worker's session, not to its lead. See [A spore's own pull request](#a-spores-own-pull-request).
-- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency and idle-worker notifications can send on their first qualifying observation.
+- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency, idle-worker and waiting-task notifications can send on their first qualifying observation.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
-- **Failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. An agent that is not in `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
+- **GitHub and idle-worker delivery failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. For GitHub findings, an agent outside `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
 - **Waiting:** nothing is sent to an agent whose scheduled restart is near, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
 - **Unclaimed:** the `owners` are told once, on the third run a pull request is still unclaimed.
 - **Faults:** a repository whose answer is refused or makes no sense fails the run, which the failed-run alert reports. The same fault on the next runs is only logged, so a standing fault alerts once.
 - **GitHub away:** an unreachable GitHub is a line in the log and the run succeeds. After an hour without any answer the room gets one message.
-- **History:** each sent finding is a row in the run history with its `trigger` ID, so `slimemold trace <trigger>` shows who was told.
+- **History:** each sent GitHub or idle-worker finding is a row in the run history with its `trigger` ID, so `slimemold trace <trigger>` shows who was told.
 
-Without `--apply` the command changes nothing and prints what stands now, whether or not it was already reported.
+Without `--apply` the poll leaves its state untouched and sends nothing. It prints current GitHub findings, including previously reported findings. Idle-worker and task previews omit settled notices.
 
 Before rolling back to a build without update notifications, remove the `notify` key from `updates.toml`. That build ignores `poll-updates.json` and reads the other state files as before. It delivers a waiting `red-main` in its original format.
 
@@ -493,6 +495,40 @@ widgets/fix-layout (attempt 0123456789abcdef0123456789abcdef) has been idle for 
 The poll checks that the worker verified startup, still has the same pinned processes and has neither claimed a PR nor reported a finish, drop or retirement. HooklineSinker must list its native session as running and idle with zero subagents. The interval starts at its `observedAt` timestamp. After a notice the poll must see the session working before another idle period can send one. Missing or uncertain evidence sends nothing. An unsent DM is withdrawn if the worker resumes work, disappears, ends, claims a PR or loses its configured recipient. Removing the idle config withdraws unsent notices. Already stored receipts still settle, including while worker observations are unavailable. Restart windows and a paused clock hold delivery. Each idle period gets one successfully settled notice, but a send whose outcome stays unknown can repeat up to the shared attempt limit.
 
 The check runs after the ordinary round, with its own lock, using time left in the poll budget. Five-second activity probes and the usual 12-second Callboard timeout must fit in the remaining budget. Configuration and ledger failures are reported after the ordinary round. Its queue and record of reported attempts live in `poll-worker-idle.json` in the clock state directory. Older builds ignore that file, the lock and the optional config. Rollback requires no files to be removed.
+
+### Waiting tasks
+
+Create `tasks.toml` beside `poll.toml` to notify agents about work they can take. This is trusted executable configuration, including when you select a different directory with `poll --config`. Both preview and apply invoke the same command. Configure a read-only operation that lists eligible tasks. The recipient reads the task and claims it in the source system. For example:
+
+```toml
+list_command = ["/opt/project/bin/list-waiting", "--json"]
+area_field = "area"
+triage_recipient = "coordinator"
+allowed_tags = ["gpu", "design"]
+
+[recipients]
+documentation = "editor"
+infrastructure = "operator"
+```
+
+Each recipient, including triage, must be in the sync config’s `clock_recipients` and, on service runs, the installed clock policy. An excluded recipient’s batch stays queued and apply logs `recipient-removed`.
+
+The command must print one UTF-8 JSON object with integer `schema_version` 1 and a `tasks` array. Every item needs a nonblank string `uid` and `key`. The poll looks up `fields[area_field]` in the recipient table and uses the triage recipient for missing or unknown areas. It includes only configured tags from the item's `tags` array. Keys must match `[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}` and allowed tags must match `[a-z][a-z0-9_-]{0,23}`. Each expression matches the entire string. The following DM includes one unnamed task. Its count line appears only when a key fails the check.
+
+```text
+Tasks waiting to be taken:
+- P-35 [gpu]
+- P-36
+Tasks that could not be named: 1
+```
+
+After the ordinary GitHub, update and idle-worker rounds, the poll reserves a read at most once every ten minutes under a separate lock. It starts the command directly with closed stdin, discards stderr and passes only PATH for executable lookup, HOME for command configuration and LANG for locale. A read needs five seconds left in the existing poll budget. Each Callboard operation needs another twelve seconds left when it starts. An exit error, timeout, stdout over 1 MiB or invalid response logs a fixed reason, with the numeric status for an exit error. An interrupted or failed read advances only the read-attempt timestamp. Delivery and receipt checks wait for the next successful read. A config change also holds the old projection until a successful refresh.
+
+The poll queues the complete successful result before sending. Each run can send one batch of up to 15 tasks per recipient. Receipt checks share the remaining time with new batches, and unchecked receipts go first in the next receipt pass. When only one Callboard operation fits, successive contested rounds alternate between receipts and new sends. Tag-heavy batches are shortened to fit a 60 KiB message budget, and the settings file is limited to 48 KiB so a single task fits. Extra tasks and retries can go on the next run between reads. The same recipient, pause, restart and receipt checks apply as for other clock DMs. A stored DM is checked by receipt. After a task’s third failure the clock logs `gave-up` with the reason `delivery attempts exhausted`. Each batch event records the recipient, affected count and available Callboard message ID. These task errors preserve the ordinary poll exit status. A single crash after posting but before saving settlement can repeat one batch.
+
+The separate `poll-tasks.json` ledger keeps UID digests and recipients, safe pending keys and tags, retry counts and receipt IDs. Titles, bodies, area values and raw command output are never stored or quoted. The ledger is capped at 16 MiB. A damaged ledger or read-attempt file is reported by name and left for repair. A successful read forgets settled and exhausted pairs whose UID has left the list, so its return can notify again. Changing an area's recipient replaces its unsent entry on the next successful read. A DM already stored for the old recipient finishes receipt checking. Removing `tasks.toml` turns off the round and leaves its files alone. Preview uses the pending projection between reads and invokes the configured list command when a read is due, without writing poll state or sending a DM. It prints one row per eligible batch and omits tasks already told.
+
+Rolling back to `50bec28` or `d791736` requires no file removal. Both builds ignore the option, ledger, read-attempt timestamp and lock. Pending task deliveries remain available after re-upgrade.
 
 ## Spore task requests
 

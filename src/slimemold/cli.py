@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, replace
@@ -42,6 +43,7 @@ from slimemold import (
     leftover_coverage,
     poll_idle,
     poll_memory,
+    poll_tasks,
     poll_updates,
     poll_worker,
     poll_worker_send,
@@ -51,6 +53,7 @@ from slimemold import (
     reviewed_merges,
     service_policy,
     spore_start,
+    task_list,
     terminal,
     trace_links,
     triggers,
@@ -113,6 +116,7 @@ from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
     FAILED,
+    TRIES,
     Letter,
     letters,
     settled,
@@ -1694,6 +1698,7 @@ def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None)
     for line in (*diagnostics, *lines, *waiting):
         STDOUT.write(stamp(line, now))
     idle_failed = preview_idle(config, paths, recipients, deadline)
+    task_preview(config, settings, paths, recipients, deadline + POLL_SEND_SECONDS)
     return int(failed or idle_failed)
 
 
@@ -1731,6 +1736,7 @@ def run_poll_job(
     if result is None:
         return 0
     idle_failed = run_idle_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
+    task_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     return int(bool(result) or idle_failed)
 
 
@@ -2458,6 +2464,202 @@ def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
         if not watch.current():
             break
         posting.post(Letter(notice.to, (notice,), poll_idle.body(notice, fresh[key].minutes)))
+
+
+TASK_ERRORS = (ValueError, OSError, TypeError, KeyError, RecursionError, OverflowError)
+
+
+def task_error(sink: Sink, error: Exception) -> None:
+    reason = (
+        str(error) if isinstance(error, task_list.ReadError) else "task config or state unavailable"
+    )
+    sink.write(stamp({"event": "poll", "status": "tasks-unread", "reason": reason}, time.time()))
+
+
+def task_queue(
+    switch: Path, delivery: PollDelivery, deadline: float, *, apply: bool
+) -> tuple[task_list.Settings, poll_tasks.Ledger] | None:
+    config = task_list.settings(switch)
+    if config is None:
+        return None
+    directory = delivery.paths.state_dir
+    ledger = poll_tasks.load(directory / poll_tasks.NAME)
+    attempted = poll_tasks.last_attempt(directory)
+    now = int(time.time())
+    if attempted is not None and 0 <= now - attempted < poll_tasks.INTERVAL:
+        return (
+            (config, ledger)
+            if (ledger.read_at, ledger.config) == (attempted, config.fingerprint)
+            else None
+        )
+    if deadline - time.monotonic() < task_list.SECONDS:
+        return None
+    if apply:
+        poll_tasks.reserve(directory, now)
+    items = task_list.read(config, delivery.paths.env)
+    if task_list.settings(switch) != config:
+        return None
+    current = poll_tasks.reconcile(ledger, items, config.fingerprint, now)
+    if apply:
+        poll_tasks.save(directory / poll_tasks.NAME, current)
+    return config, current
+
+
+def task_preview(
+    config: Path,
+    settings: PollSettings,
+    paths: ClockPaths,
+    recipients: frozenset[str] | None,
+    deadline: float,
+) -> None:
+    switch = config.with_name(task_list.CONFIG)
+    try:
+        if not switch.exists():
+            return
+        sync = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+        delivery = PollDelivery(
+            settings,
+            Services(paths.env, recipients),
+            scheduled(sync.schedule_file),
+            paths,
+            recipients is not None,
+        )
+        queue = task_queue(switch, delivery, deadline, apply=False)
+        if queue:
+            for target, batch in poll_tasks.batches(queue[1]).items():
+                if (
+                    deadline - time.monotonic() >= BOARD_SECONDS
+                    and idle_send_gate(delivery, target) is None
+                ):
+                    STDOUT.write(
+                        stamp(
+                            {
+                                "event": "poll",
+                                "status": "preview",
+                                "kind": "task-pickup",
+                                "to": [target],
+                                "text": poll_tasks.body(batch),
+                            },
+                            time.time(),
+                        )
+                    )
+    except TASK_ERRORS as exc:
+        task_error(STDOUT, exc)
+
+
+def task_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> None:
+    switch = config.with_name(task_list.CONFIG)
+    try:
+        if not switch.exists():
+            return
+        with alerts_lock(delivery.paths.state_dir / "tasks.lock"):
+            queue = task_queue(switch, delivery, deadline, apply=True)
+            if queue:
+                deliver_tasks(switch, delivery, sink, deadline, queue)
+    except BlockingIOError:
+        pass
+    except TASK_ERRORS as exc:
+        task_error(sink, exc)
+
+
+@dataclass
+class TaskOutbox:
+    path: Path
+    ledger: poll_tasks.Ledger
+    sink: Sink
+
+    def keep(self, ledger: poll_tasks.Ledger) -> None:
+        poll_tasks.save(self.path, ledger)
+        self.ledger = ledger
+
+    def note(self, status: str, target: str, count: int, **more: object) -> None:
+        self.sink.write(
+            stamp(
+                {
+                    "event": "poll",
+                    "kind": "task-pickup",
+                    "status": status,
+                    "target": target,
+                    "count": count,
+                    "apply": True,
+                    **more,
+                },
+                time.time(),
+            )
+        )
+
+    def settle(self, batch: Sequence[poll_tasks.Entry], state: str, message: str | None) -> None:
+        self.keep(poll_tasks.settle(self.ledger, batch, state, message))
+        target = batch[0].to
+        exhausted = sum(e.tries + 1 == TRIES for e in batch) if state == FAILED else 0
+        if exhausted:
+            self.note(
+                "gave-up", target, exhausted, reason="delivery attempts exhausted", message=message
+            )
+        if remaining := len(batch) - exhausted:
+            status = "sent" if state == DONE else "send-failed" if state == FAILED else "waiting"
+            self.note(status, target, remaining, message=message)
+
+
+def deliver_tasks(
+    switch: Path,
+    delivery: PollDelivery,
+    sink: Sink,
+    deadline: float,
+    queue: tuple[task_list.Settings, poll_tasks.Ledger],
+) -> None:
+    config, ledger = queue
+    outbox = TaskOutbox(delivery.paths.state_dir / poll_tasks.NAME, ledger, sink)
+
+    groups = deque(poll_tasks.receipts(ledger).items())
+
+    def check_receipts(until: float) -> None:
+        while groups and until - time.monotonic() >= BOARD_SECONDS:
+            if task_list.settings(switch) != config:
+                return
+            (target, receipt_id), batch = groups.popleft()
+            try:
+                state = wake(
+                    delivery.services.board("receipts", receipt_id).get("receipts"), target
+                )
+            except SEND_ERRORS:
+                state = FAILED
+            if state == DONE or (state == FAILED and held(delivery, target) is None):
+                outbox.settle(batch, state, receipt_id)
+
+    batches = poll_tasks.batches(ledger)
+    left = deadline - time.monotonic()
+    until = deadline - left / 2 if batches else deadline
+    if groups and batches and BOARD_SECONDS <= left < 2 * BOARD_SECONDS:
+        until = deadline if ledger.receipt_first else until
+        outbox.keep(replace(ledger, receipt_first=not ledger.receipt_first))
+    check_receipts(until)
+    for target, batch in batches.items():
+        if task_list.settings(switch) != config:
+            return
+        if deadline - time.monotonic() < BOARD_SECONDS:
+            break
+        letter = Letter(target, (), poll_tasks.body(batch))
+        if held(delivery, target) == "paused":
+            break
+        hold = idle_send_gate(delivery, target)
+        if hold == "paused" or deadline - time.monotonic() < BOARD_SECONDS:
+            break
+        if hold:
+            outbox.note(hold, target, len(batch))
+            continue
+        try:
+            message, state = post_letter(delivery, letter)
+        except SEND_ERRORS:
+            message, state = None, FAILED
+        outbox.settle(batch, state, message)
+    check_receipts(deadline)
+    if groups and task_list.settings(switch) == config:
+        ledger = outbox.ledger
+        unchecked = {key for key, _ in groups}
+        first = tuple(sorted(ledger.entries, key=lambda e: (e.to, e.message) not in unchecked))
+        if first != ledger.entries:
+            outbox.keep(replace(ledger, entries=first))
 
 
 def run_start_check() -> int:
