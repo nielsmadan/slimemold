@@ -1513,6 +1513,7 @@ class PollDelivery:
     jobs: Sequence[Job]
     paths: ClockPaths
     as_clock: bool
+    round_is_current: Callable[[], bool] = lambda: True
 
 
 def run_poll_job(
@@ -1541,6 +1542,10 @@ def run_poll_job(
                 # Reserve the update turn in survey order, then release poll.lock before any work.
                 try:
                     locks.enter_context(alerts_lock(paths.state_dir / "updates.lock"))
+                    memory_path = paths.state_dir / poll_memory.NAME
+                    # Pin this inode while a later round can replace poll.json.
+                    memory_file = locks.enter_context(memory_path.open("rb"))
+                    saved = os.fstat(memory_file.fileno())
                 except BlockingIOError:
                     return code
                 except OSError as exc:
@@ -1550,7 +1555,10 @@ def run_poll_job(
             sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
             return 0
         try:
-            failed = update_round(config, delivery, snapshots, sink, deadline)
+            updates_delivery = replace(
+                delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
+            )
+            failed = update_round(config, updates_delivery, snapshots, sink, deadline)
         except (OSError, ValueError) as exc:
             update_error(sink, "update-notices-error", exc)
             failed = True
@@ -1686,7 +1694,12 @@ def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str
         )
         return None, DONE
     delivery.services.check_recipient(letter.to)
-    reply = delivery.services.board("dm", letter.to, letter.text)
+    try:
+        reply = delivery.services.board("dm", letter.to, letter.text)
+    except ServiceError as exc:
+        if message := receipt(exc.payload):
+            return message, FAILED
+        raise
     written = reply.get("message")
     receipts = written.get("receipts") if isinstance(written, dict) else None
     return receipt(reply), wake(receipts, letter.to)
@@ -1918,6 +1931,9 @@ class Posting:
             if reason is not None:
                 self.note(reason, target=letter.to)
                 continue
+            if not self.delivery.round_is_current():
+                self.note("superseded", waiting=len(self.pending))
+                break
             self.post(letter)
 
 

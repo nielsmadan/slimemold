@@ -1,4 +1,5 @@
 import json
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import cli, poll_updates
-from slimemold.clock_io import ServiceError, Services
+from slimemold.clock_io import ServiceError, Services, request
 from slimemold.poll import Merge, Pull, Snapshot, branch_name
 from test_poll_send import World, pull
 
@@ -347,3 +348,94 @@ def test_adding_an_owner_does_not_restart_an_exhausted_notice(clock: Clock) -> N
     clock.refuse = None
     assert clock.run() == 0
     assert (clock.ledger().dropped[0].to, clock.dms) == ("a", [])
+
+
+@pytest.mark.parametrize("kind", ["update-red", "update-stuck", "red-main"])
+def test_error_after_storing_a_summary_settles_by_receipt(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock.pulls = ()
+    assert clock.run() == 0
+    if kind == "red-main":
+        clock.main_checks = "FAILURE"
+    else:
+        clock.pulls = (BOT if kind == "update-red" else STUCK,)
+    clock.now += 3600
+    written = "cb_123456abcdef"
+    error = {
+        "schema_version": 1,
+        "status": "error",
+        "exit_code": 1,
+        "error": {
+            "code": "store_unavailable",
+            "message": f"stored {written}, then failed: receipt read",
+        },
+        "message": {
+            "id": written,
+            "conversation": "dm:clock:lead",
+            "sender": "clock",
+            "created_at": "2026-01-01T00:00:00Z",
+            "parent_id": None,
+            "attachments": [],
+            "receipts": [],
+        },
+    }
+    confirmed = {
+        "schema_version": 1,
+        "status": "ok",
+        "warnings": [],
+        "receipts": [{"recipient": "lead", "ping_state": "sent"}],
+    }
+    sender = tmp_path / "fake_board.py"
+    sender.write_text(
+        "import sys\nif sys.argv[1] == 'dm':\n"
+        f"    print({json.dumps(error)!r})\n    sys.exit(1)\n"
+        f"assert sys.argv[1:] == ['receipts', '{written}', '--json']\nprint({json.dumps(confirmed)!r})\n"
+    )
+    calls = []
+
+    def board(*args: str) -> dict[str, object]:
+        calls.append(args)
+        return request((sys.executable, str(sender), *args), {}, 5)
+
+    monkeypatch.setattr(Services, "board", staticmethod(board))
+    assert clock.run() == 0
+    pending = clock.memory().pending if kind == "red-main" else clock.ledger().pending
+    assert [(n.kind, n.message, n.tries) for n in pending] == [(kind, written, 1)]
+    assert [clock.run(), clock.run()] == [0, 0]
+    assert [call[:2] for call in calls] == [("dm", "lead"), ("receipts", written)]
+    assert not (clock.memory().pending if kind == "red-main" else clock.ledger().pending)
+
+
+def test_later_ordinary_round_withdraws_during_an_hourly_read(
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def closing(*args: str, notify: bool) -> Snapshot:
+        earlier = clock.hourly(*args, notify=notify)
+        clock.pulls = ()
+        assert clock.run() == 0
+        return earlier
+
+    monkeypatch.setattr(cli, "fetch_with_updates", closing)
+    assert clock.run() == 0
+    assert clock.dms == []
+    assert [(n.kind, n.tries) for n in clock.ledger().pending] == [("update-red", 0)]
+    assert clock.run() == 0
+    assert (clock.ledger().pending, clock.dms) == ((), [])
+
+
+def test_newer_round_between_summaries_holds_the_remaining_sender(clock: Clock) -> None:
+    clock.pulls = (BOT, replace(STUCK, number=43))
+
+    def close_second() -> None:
+        clock.pulls = (BOT,)
+        assert clock.run() == 0
+
+    clock.on_dm = close_second
+    assert clock.run() == 0
+    assert len(clock.dms) == 1
+    assert "Kind: update-red" in clock.dms[0][1]
+    assert [(n.kind, n.tries) for n in clock.ledger().pending] == [("update-stuck", 0)]
+    assert clock.run() == 0
+    assert (len(clock.dms), clock.ledger().pending) == (1, ())
