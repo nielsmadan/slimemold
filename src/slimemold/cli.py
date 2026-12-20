@@ -1398,7 +1398,7 @@ def attach_jobs(paths: ClockPaths) -> list[Job]:
     return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
 
 
-def attach_started(agent: str, ready: Callable[[float], terminal.Place | None]) -> terminal.Place:
+def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
     paths = service_clock_paths()
     try:
         policy = service_policy.installed_policy()
@@ -1444,9 +1444,7 @@ def attach_stop(exc: BaseException) -> attach_start.Stop:
     return attach_start.Stop(attach_start.REFUSED, str(exc))
 
 
-def start_for_attach(
-    agent: str, ready: Callable[[float], terminal.Place | None]
-) -> terminal.Place | int:
+def start_for_attach(agent: str, ready: terminal.Ready) -> terminal.Place | int:
     try:
         return attach_started(agent, ready)
     except (attach_start.Stop, Refused, KeyboardInterrupt) as exc:

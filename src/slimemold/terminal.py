@@ -129,7 +129,14 @@ class ToStart:
     agent: str
 
 
-StartAgent = Callable[[str, Callable[[float], Place | None]], Place | int]
+@dataclass(frozen=True)
+class Verified:
+    place: Place
+    cause: str | None
+
+
+Ready = Callable[[Callable[[], float]], Verified | None]
+StartAgent = Callable[[str, Ready], Place | int]
 
 
 @dataclass(frozen=True)
@@ -421,34 +428,63 @@ def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed
     return panes_at((item.target.socket for item in bound.values() if item.target), run)
 
 
-def binding_snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
+LIVE = (
+    "SELECT agent, harness, session_id, tmux_target, "
+    "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at "
+    "FROM bindings WHERE state='live'"
+)
+LIVE_WITH_CAUSE = (
+    "SELECT agent, harness, session_id, tmux_target, "
+    "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at, cause "
+    "FROM bindings WHERE state='live'"
+)
+LiveRow = tuple[object, ...]
+CAUSE_COLUMN = 6
+
+
+def live_rows(
+    store: Path, wait: float = 1, *, cause: bool = False
+) -> tuple[StoreVersion, list[LiveRow]]:
     with readable_store(store) as (source, readable, immutable):
         uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        with closing(sqlite3.connect(uri, uri=True, timeout=wait)) as db:
             db.execute("PRAGMA query_only = ON")
             if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != ("3",):
                 raise ValueError("unsupported Bellhop binding schema")
-            found = db.execute(
-                "SELECT agent, harness, session_id, tmux_target, "
-                "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at "
-                "FROM bindings WHERE state='live'"
-            ).fetchall()
+            columns = {row[1] for row in db.execute("PRAGMA table_info(bindings)")}
+            found = db.execute(LIVE_WITH_CAUSE if cause and "cause" in columns else LIVE).fetchall()
         if store_version(store) != source:
             raise ValueError("Bellhop database changed while it was read")
-    names = [agent for agent, *_ in found]
+    names = [line[0] for line in found]
     typed = all(isinstance(value, str) for line in found for value in line[:2])
     if not typed or len(set(names)) != len(names):
         raise ValueError("unexpected Bellhop binding")
-    return source, {
-        agent: Binding(
-            harness,
-            session_id if isinstance(session_id, str) else None,
-            target(place),
-            owner if type(owner) is int else None,
-            started if isinstance(started, str) else None,
-        )
-        for agent, harness, session_id, place, owner, started in found
-    }
+    return source, found
+
+
+def binding_of(line: LiveRow) -> Binding:
+    _, harness, session_id, place, owner, started = line[:6]
+    return Binding(
+        str(harness),
+        session_id if isinstance(session_id, str) else None,
+        target(place),
+        owner if type(owner) is int else None,
+        started if isinstance(started, str) else None,
+    )
+
+
+def binding_snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
+    source, found = live_rows(store)
+    return source, {str(line[0]): binding_of(line) for line in found}
+
+
+def bound_with_cause(store: Path, name: str, wait: float) -> tuple[Binding, str | None] | None:
+    _, found = live_rows(store, wait, cause=True)
+    line = next((line for line in found if line[0] == name), None)
+    if line is None:
+        return None
+    cause = line[CAUSE_COLUMN] if len(line) > CAUSE_COLUMN else None
+    return binding_of(line), cause if isinstance(cause, str) else None
 
 
 def bound_sessions(store: Path) -> dict[str, Binding]:
@@ -1027,21 +1063,42 @@ def attachment(
     return found
 
 
-def started_place(name: str, env: Mapping[str, str], run: TimedRun, within: float) -> Place | None:
+def bound_target(
+    name: str, env: Mapping[str, str], wait: float
+) -> tuple[Binding, Target, str | None] | None:
     try:
-        binding = bound_sessions(binding_store(env)).get(name)
+        found = bound_with_cause(binding_store(env), name, wait)
     except (OSError, ValueError, sqlite3.Error):
         return None
-    if binding is None or binding.target is None:
+    if found is None or found[0].target is None:
         return None
-    socket = binding.target.socket
-    listed, _ = panes_on(socket, partial(run, timeout=min(STATE_TIMEOUT, within)))
+    return found[0], found[0].target, found[1]
+
+
+def process_table(left: Callable[[], float]) -> Table | None:
+    if (wait := left()) <= 0:
+        return None
     try:
-        running = processes(timeout=min(PROCESS_TIMEOUT, within))
+        return processes(timeout=min(PROCESS_TIMEOUT, wait))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    session, reach = tmux_session(binding, {socket: listed}, running)
-    return (socket, session) if reach and session else None
+
+
+def verified_start(
+    name: str, env: Mapping[str, str], run: TimedRun, left: Callable[[], float]
+) -> Verified | None:
+    if (wait := left()) <= 0:
+        return None
+    found = bound_target(name, env, min(1.0, wait))
+    if found is None or (wait := left()) <= 0:
+        return None
+    binding, place, cause = found
+    listed, _ = panes_on(place.socket, partial(run, timeout=min(STATE_TIMEOUT, wait)))
+    running = process_table(left)
+    if running is None:
+        return None
+    session, reach = tmux_session(binding, {place.socket: listed}, running)
+    return Verified((place.socket, session), cause) if reach and session else None
 
 
 def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
@@ -1054,7 +1111,7 @@ def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
         return 1
     if isinstance(chosen, ToStart):
         agent = chosen.agent
-        outcome = start(agent, lambda within: started_place(agent, os.environ, command, within))
+        outcome = start(agent, lambda left: verified_start(agent, os.environ, command, left))
         if isinstance(outcome, int):
             return outcome
         chosen = outcome

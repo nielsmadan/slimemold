@@ -9,7 +9,7 @@ from slimemold.cycle_start import LOOK_ERRORS, Requester, request_reply
 from slimemold.journal import Journal
 from slimemold.schedule import Job
 from slimemold.service_policy import StartDecision
-from slimemold.terminal import Place
+from slimemold.terminal import Place, Ready, Verified
 from slimemold.tick import JOB_ERRORS, Teardown, choose, unfinished_restart
 
 PROMPT = (
@@ -118,33 +118,32 @@ def checked(agent: str, records: Records, edges: Edges) -> Snapshot:
     return view
 
 
-def awaited(ready: Callable[[float], Place | None], edges: Edges, deadline: float) -> Place | None:
-    while (left := deadline - edges.elapsed()) > 0:
+def awaited(ready: Ready, edges: Edges, deadline: float) -> Verified | None:
+    def left() -> float:
+        return deadline - edges.elapsed()
+
+    while left() > 0:
         found = ready(left)
-        if edges.elapsed() > deadline:
+        if left() < 0:
             return None
         if found is not None:
             return found
-        edges.sleep(max(0.0, min(POLL, deadline - edges.elapsed())))
+        edges.sleep(max(0.0, min(POLL, left())))
     return None
 
 
-def started_by(services: StartServices, agent: str, cause: str) -> dict[str, object]:
-    try:
-        view = services.views([agent])[agent]
-    except LOOK_ERRORS as exc:
-        return {"status": "found-running", "reason": f"Bellhop could not be asked ({plain(exc)})"}
-    if isinstance(view, str):
-        return {"status": "found-running", "reason": f"Bellhop could not be read ({plain(view)})"}
-    if view.cause == cause:
+def attribution(found: Verified, cause: str) -> dict[str, object]:
+    if found.cause == cause:
         return {"status": "running"}
-    return {"status": "found-running", "found_cause": view.cause}
+    if found.cause is None:
+        return {"status": "found-running"}
+    return {"status": "found-running", "found_cause": found.cause}
 
 
 def start(
     agent: str,
     records: Records,
-    ready: Callable[[float], Place | None],
+    ready: Ready,
     edges: Edges,
     *,
     run_id: str,
@@ -159,7 +158,7 @@ def start(
                 f"running, but not attachable within {WAIT} seconds; {SEE_SESSIONS}",
                 under_way=True,
             )
-        return found
+        return found.place
     cause = f"attach {run_id[:8]}"
     event = {"event": "attach-start", "target": agent, "cause": cause}
     edges.say(
@@ -184,7 +183,7 @@ def start(
             raise Stop(
                 TIMED_OUT, f"{reason}; it may still be starting: {SEE_SESSIONS}", under_way=True
             )
-        edges.note({**event, **started_by(records.services, agent, cause)})
+        edges.note({**event, **attribution(found, cause)})
     except KeyboardInterrupt:
         edges.note({**event, "status": "interrupted"})
         raise Stop(
@@ -193,4 +192,4 @@ def start(
             f"{SEE_SESSIONS}",
             under_way=True,
         ) from None
-    return found
+    return found.place

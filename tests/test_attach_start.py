@@ -1,9 +1,11 @@
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -41,6 +43,8 @@ class Desk:
         self.comes_up = True
         self.while_waiting: Callable[[], None] = lambda: None
         self.timeouts: list[float] = []
+        self.causes: dict[str, str] = {"birch": "launch"}
+        self.cause_column = True
         self.probe_takes = 0.0
         installed.table.update(
             {
@@ -53,6 +57,13 @@ class Desk:
     def write(self) -> None:
         self.path.unlink(missing_ok=True)
         store(self.path, *self.bound)
+        if self.cause_column:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("ALTER TABLE bindings ADD COLUMN cause TEXT")
+                db.executemany(
+                    "UPDATE bindings SET cause = ? WHERE agent = ?",
+                    [(cause, agent) for agent, cause in self.causes.items()],
+                )
 
     def tmux(
         self, argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
@@ -70,6 +81,8 @@ class Desk:
         return subprocess.CompletedProcess(list(argv), 0, "\n".join(listed) + "\n", "")
 
     def launched(self, argv: list[str]) -> None:
+        if "--cause" in argv:
+            self.causes.setdefault("alder", argv[argv.index("--cause") + 1])
         if argv[:2] == ["bellhop", "launch"] and self.comes_up:
             self.bound.append(ALDER)
             self.installed.table.update(
@@ -598,7 +611,8 @@ def test_a_session_someone_else_started_first_gets_a_true_prompt_and_is_recorded
 
     def another_start(argv: list[str]) -> None:
         if argv[:2] == ["bellhop", "launch"]:
-            wire.running("alder", "new-alder")
+            wire.running("alder", "new-alder", "scheduled fixture wake")
+            desk.causes["alder"] = "scheduled fixture wake"
             desk.launched(argv)
 
     monkeypatch.setattr(wire, "launch", sent_when_live)
@@ -607,4 +621,93 @@ def test_a_session_someone_else_started_first_gets_a_true_prompt_and_is_recorded
     assert desk.execs == opened(desk, "$1")
     assert forwarded == [PROMPT]
     assert noted(desk) == [("alder", "requested"), ("alder", "found-running")]
-    assert records(desk)[-1]["found_cause"] == "launch"
+    assert records(desk)[-1]["found_cause"] == "scheduled fixture wake"
+    assert wire.calls[-1][:2] == ["bellhop", "launch"]
+
+
+def test_the_record_comes_from_the_read_that_verified_the_pane_attached_to(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def another_start(argv: list[str]) -> None:
+        if argv[:2] == ["bellhop", "launch"]:
+            desk.causes["alder"] = "scheduled fixture wake"
+            desk.launched(argv)
+
+    def replaced_once_verified(timeout: float = 3) -> dict[int, Process]:
+        table = dict(desk.installed.table)
+        if desk.causes.get("alder") == "scheduled fixture wake":
+            desk.causes["alder"] = "later fixture wake"
+            desk.write()
+        return table
+
+    desk.installed.wire.before = another_start
+    monkeypatch.setattr(terminal, "processes", replaced_once_verified)
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert noted(desk)[-1] == ("alder", "found-running")
+    assert records(desk)[-1]["found_cause"] == "scheduled fixture wake"
+
+
+def test_a_bellhop_store_without_causes_records_the_attach_without_one(desk: Desk) -> None:
+    desk.cause_column = False
+    desk.write()
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert records(desk)[-1] == {
+        "event": "attach-start",
+        "target": "alder",
+        "cause": records(desk)[0]["cause"],
+        "status": "found-running",
+        "at": records(desk)[-1]["at"],
+    }
+
+
+def test_every_read_gets_only_the_time_left_and_none_starts_without_any(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    reads: list[tuple[str, float, float]] = []
+
+    def tmux(
+        argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
+    ) -> "subprocess.CompletedProcess[str]":
+        if desk.comes_up:
+            reads.append(("tmux", desk.at, timeout))
+            desk.at += min(0.75, timeout)
+        return desk.tmux(argv)
+
+    def processes(timeout: float = 3) -> dict[int, Process]:
+        if desk.comes_up:
+            reads.append(("ps", desk.at, timeout))
+            desk.at += min(0.75, timeout)
+            if timeout < 0.75:
+                raise subprocess.TimeoutExpired("ps", timeout)
+        return dict(desk.installed.table)
+
+    monkeypatch.setattr(terminal, "command", tmux)
+    monkeypatch.setattr(terminal, "processes", processes)
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert noted(desk)[-1] == ("alder", "timed-out")
+    assert reads == [("tmux", 149, 1), ("ps", 149.75, 0.25)]
+    assert desk.at == 150
+
+
+def test_nothing_is_asked_of_bellhop_between_verifying_the_pane_and_attaching(
+    desk: Desk,
+) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    wire = desk.installed.wire
+    previous = wire.before
+    after: list[list[str]] = []
+
+    def slow(argv: list[str]) -> None:
+        previous(argv)
+        if desk.comes_up and argv[:2] != ["bellhop", "launch"]:
+            after.append(argv)
+            desk.at += 3
+
+    wire.before = slow
+    attach(desk, "alder")
+    assert (desk.execs, after, desk.at) == (opened(desk, "$1"), [], 149)
