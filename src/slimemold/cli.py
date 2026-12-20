@@ -2350,13 +2350,13 @@ def deliver_idle(switch: Path, delivery: PollDelivery, sink: Sink, deadline: flo
 
 
 def idle_send_gate(delivery: PollDelivery, target: str | None) -> str | None:
-    allowed = delivery.services.clock_recipients
+    allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
     if delivery.as_clock:
         policy = service_policy.installed_policy()
         if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
             return "paused"
-        allowed = (allowed or frozenset()) & policy.recipients
-    if target is None or target not in idle_recipients(delivery.paths, allowed):
+        allowed = allowed & policy.recipients
+    if target is None or target not in allowed:
         return "recipient-removed"
     return "restart-window" if restart_near(delivery.jobs, [target], time.time()) else None
 

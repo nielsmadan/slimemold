@@ -10,6 +10,7 @@ from slimemold import cli, poll_idle, service_policy
 from slimemold.clock_io import ServiceError, Services
 from slimemold.poll_memory import Notice
 from slimemold.schedule import Cron, Job
+from slimemold.sync import Settings, load_settings
 from test_poll_send import World, pull
 
 NOW = 1_800_000_000
@@ -257,6 +258,33 @@ def test_clock_holds_then_sends(clock: Clock, reason: str, monkeypatch: pytest.M
     jobs.clear()
     assert cli.main(["poll", "--as-clock", "--apply"]) == 0
     assert clock.dms == [("lead", TEXT)]
+
+
+def test_pause_during_final_sync_read_holds_until_unpaused(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.service(monkeypatch)
+    marker = tmp_path / "paused"
+    policy = service_policy.ClockPolicy(frozenset({"lead"}), marker)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    monkeypatch.setattr(service_policy, "require_protected_directory", lambda *args: None)
+
+    def pause_on_final_read(path: Path, *, account_home: Path | None = None) -> Settings:
+        settings = load_settings(path, account_home=account_home)
+        if path == clock.sync and len(clock.field.probes) == 2:
+            marker.touch()
+        return settings
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "load_settings", pause_on_final_read)
+        assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert marker.is_file()
+    assert clock.dms == []
+    assert [n.tries for n in clock.ledger().pending] == [0]
+    marker.unlink()
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert clock.dms == [("lead", TEXT)]
+    assert clock.ledger().pending == ()
 
 
 def test_permission_gap_does_not_repeat(clock: Clock) -> None:
