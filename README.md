@@ -38,7 +38,7 @@ Paths in this config can also be relative to its directory. Use a private direct
 
 A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `keepalive` (boolean, default `false`), and `wake` (daily, local 24-hour `HH:MM`). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt.
 
-Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk.
+Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk. Sync refuses output destinations that address the same directory entry before writing any output. Different mounts of the same remote export may not be recognized as aliases; use one mount for all sync outputs. If the check cannot compare destinations, sync reports their paths and stops.
 
 ## Self-exit on macOS
 
