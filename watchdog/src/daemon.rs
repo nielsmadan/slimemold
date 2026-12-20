@@ -74,7 +74,9 @@ pub fn step(config: &Config, now: i64) -> Result<Report, String> {
             (settled, verdict, actions, log)
         }
         Err(reason) => {
-            let (settled, actions) = verdict::unreadable_version(&paused, &reason, now);
+            let marker = store::read_marker(&config.pause_marker, now)?;
+            let observed = verdict::observe_pause(&paused, marker.as_ref(), now);
+            let (settled, actions) = verdict::unreadable_version(&observed, &reason, now);
             let verdict = Verdict::CantJudge {
                 reason: format!("cannot read the installed version: {reason}"),
             };
