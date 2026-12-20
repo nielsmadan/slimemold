@@ -52,6 +52,9 @@ REVIEW = (
 )
 
 
+MAIN_HEAD = "0000000000000000000000000000000000000004"
+
+
 class World:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.config = tmp_path / "poll.toml"
@@ -60,6 +63,7 @@ class World:
         self.pulls: tuple[Pull, ...] = ()
         self.merges: tuple[Merge, ...] = ()
         self.main_checks = "SUCCESS"
+        self.branch: str | None = "main"
         self.dms: list[tuple[str, str]] = []
         self.alerts: list[tuple[str, str, str]] = []
         self.senders: list[object] = []
@@ -86,7 +90,9 @@ class World:
         since: str | None = None,
         expired: Callable[[], bool] = lambda: False,
     ) -> Snapshot:
-        return Snapshot("m", self.main_checks, None, self.pulls, self.merges)
+        return Snapshot(
+            MAIN_HEAD, self.main_checks, None, self.pulls, self.merges, branch=self.branch
+        )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
         sender_executable(command)
@@ -528,13 +534,21 @@ def test_a_stored_message_is_not_resent_when_part_of_it_went_stale(world: World)
     ]
 
 
-def test_a_red_main_is_told_once(world: World) -> None:
+@pytest.mark.parametrize(
+    ("branch", "target"), [("main", "Target branch: main\n"), (None, ""), ("bad\nref", "")]
+)
+def test_a_red_main_is_told_once(world: World, branch: str | None, target: str) -> None:
+    world.branch = branch
     assert world.run() == 0
     world.main_checks = "FAILURE"
     assert [world.run(), world.run()] == [0, 0]
     text = (
-        "From the clock, about pull requests:\n"
-        "- o/n: the default branch has failed checks, and it is yours to look into: https://github.com/o/n/actions"
+        "From the clock. You can pass this message on unchanged.\n"
+        "Repository: o/n\nKind: red-main\n"
+        f"Link: https://github.com/o/n/commit/{MAIN_HEAD}\n"
+        f"{target}Head commit: {MAIN_HEAD}\nChecks: https://github.com/o/n/commit/{MAIN_HEAD}/checks\n"
+        f"Task key: main-n-{MAIN_HEAD[:12]}\n"
+        "The default branch has failed checks. Single failing checks are not listed; the checks page has them."
     )
     assert world.dms == [("lead", text)]
 
@@ -583,10 +597,10 @@ def test_a_queue_that_told_every_owner_settles_on_the_one_already_written_to(
     world.main_checks = "FAILURE"
     before = world.memory()
     queue = (
-        Notice("enki", "red-main", "o/n", None, "m"),
-        Notice("brigid", "red-main", "o/n", None, "m", message="cb_0123456789ab"),
+        Notice("enki", "red-main", "o/n", None, MAIN_HEAD),
+        Notice("brigid", "red-main", "o/n", None, MAIN_HEAD, message="cb_0123456789ab"),
     )
-    red = replace(before.repos["o/n"], red_main="m")
+    red = replace(before.repos["o/n"], red_main=MAIN_HEAD)
     poll_memory.save(
         world.state / poll_memory.NAME, replace(before, repos={"o/n": red}, pending=queue)
     )

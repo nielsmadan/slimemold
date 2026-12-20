@@ -1,6 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from slimemold.layout import valid_name
+from slimemold.poll import branch_name, commit_id
 from slimemold.poll_memory import Notice
 
 LINES = 15
@@ -12,7 +14,11 @@ TO_AGENT = {
     "conflict": "{ref} conflicts with its base branch: {url}",
     "merged": "{ref} was merged: {url}",
     "unclaimed": "{ref} has no agent. If you opened it, run: slimemold pr claim {url}",
-    "red-main": "{repo}: the default branch has failed checks, and it is yours to look into: https://github.com/{repo}/actions",
+}
+SUMMARY = {
+    "red-main": "The default branch has failed checks. Single failing checks are not listed; the checks page has them.",
+    "update-red": "A dependency update with failed checks. Single failing checks are not listed; the checks page has them.",
+    "update-stuck": "A dependency update with passed checks and auto-merge on that has been open for 24 hours or more.",
 }
 TO_ROOM = {
     "maintainer": "{ref} waits for your review: {url}",
@@ -40,6 +46,8 @@ def line(notice: Notice, texts: dict[str, str]) -> str:
 
 
 def known(notice: Notice) -> bool:
+    if notice.to and notice.kind in SUMMARY:
+        return commit_id(notice.mark)
     texts = TO_ROOM if notice.to is None else TO_AGENT
     return notice.kind in texts and (notice.to is not None or notice.key is not None)
 
@@ -51,12 +59,37 @@ def letter(agent: str, mine: Sequence[Notice]) -> Letter:
     return Letter(agent, taken, text)
 
 
-def letters(pending: Sequence[Notice]) -> list[Letter]:
+def summary(n: Notice, branch: str | None) -> Letter:
+    url = f"https://github.com/{n.repo}"
+    commit = f"{url}/commit/{n.mark}"
+    main = n.kind == "red-main"
+    name = n.repo.partition("/")[2].lower()
+    prefix = f"main-{name}" if main else f"dep-{name}-{n.number}"
+    task = f"{prefix}-{n.mark[:12]}"
+    lines = [
+        "From the clock. You can pass this message on unchanged.",
+        f"Repository: {n.repo}",
+        f"Kind: {n.kind}",
+        f"Link: {commit if main else f'{url}/pull/{n.number}'}",
+        *([f"Target branch: {branch}"] if branch_name(branch) else []),
+        f"Head commit: {n.mark}",
+        f"Checks: {commit}/checks",
+        *([f"Task key: {task}"] if valid_name(task) else []),
+        SUMMARY[n.kind],
+    ]
+    return Letter(n.to, (n,), "\n".join(lines))
+
+
+def letters(
+    pending: Sequence[Notice], branches: Mapping[str, str | None] | None = None
+) -> list[Letter]:
     due = [notice for notice in pending if known(notice) and notice.message is None]
-    agents = dict.fromkeys(n.to for n in due if n.to is not None)
+    grouped = [n for n in due if n.kind not in SUMMARY]
+    agents = dict.fromkeys(n.to for n in grouped if n.to is not None)
     return [
         *(Letter(None, (n,), line(n, TO_ROOM), n.key) for n in due if n.to is None),
-        *(letter(agent, [n for n in due if n.to == agent]) for agent in agents),
+        *(letter(agent, [n for n in grouped if n.to == agent]) for agent in agents),
+        *(summary(n, (branches or {}).get(n.trigger_id)) for n in due if n.kind in SUMMARY),
     ]
 
 

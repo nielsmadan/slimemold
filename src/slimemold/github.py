@@ -5,15 +5,16 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from datetime import datetime
 
-from slimemold.poll import Merge, Pull, Review, Snapshot
+from slimemold.poll import Merge, Pull, Review, Snapshot, branch_name
 
 URL = "https://api.github.com/graphql"
 TIMEOUT = 10
 QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { target { ... on Commit {
+    defaultBranchRef { name target { ... on Commit {
       oid
       statusCheckRollup { state }
       associatedPullRequests(first: 1) { nodes { number } }
@@ -51,6 +52,7 @@ UPDATE_FIELDS = """
 UPDATES_QUERY = QUERY.replace(
     "        author { login }\n", f"        author {{ login }}{UPDATE_FIELDS}\n", 1
 )
+NOTIFY_QUERY = UPDATES_QUERY.replace("        title", "        createdAt baseRefName title")
 EARLIER = """
 query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) {
@@ -134,7 +136,7 @@ def whole(connection: Mapping[str, object]) -> bool:
     return not more
 
 
-def pull(node: Mapping[str, object], updates: bool = False) -> Pull:
+def pull(node: Mapping[str, object], updates: bool = False, notify: bool = False) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
     if head["oid"] != node["headRefOid"]:
@@ -157,13 +159,20 @@ def pull(node: Mapping[str, object], updates: bool = False) -> Pull:
         ),
         complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
         requested_cut=not whole(requests),  # type: ignore[arg-type]
-        **(update_fields(node) if updates else {}),  # type: ignore[arg-type]
+        **(update_fields(node, notify) if updates else {}),  # type: ignore[arg-type]
     )
 
 
-def update_fields(node: Mapping[str, object]) -> dict[str, object]:
+def update_fields(node: Mapping[str, object], notify: bool) -> dict[str, object]:
     files: Mapping[str, object] | None = node["files"]  # type: ignore[assignment]
+    at = None
+    if notify:
+        created = node["createdAt"]
+        if not isinstance(created, str) or (at := datetime.fromisoformat(created)).tzinfo is None:
+            raise Unexpected("invalid creation time")
     return {
+        "created": at.timestamp() if at else None,
+        "base": branch_name(node.get("baseRefName")),
         "title": str(node["title"]),
         "auto_merge": node["autoMergeRequest"] is not None,
         "paths": tuple(str(f["path"]) for f in files["nodes"]) if files else (),  # type: ignore[attr-defined]
@@ -192,16 +201,17 @@ def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T
 
 
 def first_page(
-    found: Mapping[str, object], updates: bool = False
+    found: Mapping[str, object], updates: bool = False, notify: bool = False
 ) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
     merges, oldest, cursor = merged(found["merged"])  # type: ignore[arg-type]
     snapshot = Snapshot(
         main=str(head["oid"]),
+        branch=branch_name(found["defaultBranchRef"].get("name")),  # type: ignore[attr-defined]
         main_checks=rollup(head),
         main_pull=int(produced[0]["number"]) if produced else None,
-        pulls=tuple(pull(node, updates) for node in found["open"]["nodes"]),  # type: ignore[index]
+        pulls=tuple(pull(node, updates, notify) for node in found["open"]["nodes"]),  # type: ignore[index]
         merges=merges,
         truncated=not whole(found["open"]),  # type: ignore[arg-type]
     )
@@ -251,9 +261,11 @@ def fetch(
     return replace(found, merges=merges, merges_cut=cut)
 
 
-def fetch_with_updates(slug: str, token: str, send: Post = post) -> Snapshot:
-    reply = asking(slug, token, send)(UPDATES_QUERY, {})
-    return repository(reply, lambda found: first_page(found, updates=True))[0]
+def fetch_with_updates(
+    slug: str, token: str, send: Post = post, *, notify: bool = False
+) -> Snapshot:
+    reply = asking(slug, token, send)(NOTIFY_QUERY if notify else UPDATES_QUERY, {})
+    return repository(reply, lambda found: first_page(found, updates=True, notify=notify))[0]
 
 
 CLAIM_QUERY = """

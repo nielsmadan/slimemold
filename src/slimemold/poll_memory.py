@@ -107,6 +107,7 @@ class Round:
     lines: tuple[Line, ...]
     failed: bool
     ready: tuple[Notice, ...] = ()
+    snapshots: Mapping[str, Snapshot] = field(default_factory=dict)
 
 
 View = tuple[Repo, Snapshot, RepoMemory, RepoMemory]
@@ -308,7 +309,9 @@ def advance(
         resume=done.resume,
         faults=done.faults,
     )
-    return Round(remembered, tuple(done.lines), done.failed, ready)
+    return Round(
+        remembered, tuple(done.lines), done.failed, ready, {s: v[1] for s, v in done.views.items()}
+    )
 
 
 def judged(

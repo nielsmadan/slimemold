@@ -3,10 +3,10 @@ import json
 import time
 import urllib.request
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 
@@ -291,11 +291,13 @@ def test_a_repository_is_listed_with_what_waits_and_whether_all_was_seen() -> No
     assert entry(SETTINGS, "maintainer", REPO, lambda repo: whole, 1000) == (
         Entry(1000, (Leftover("o/n", 9, "no auto-merge"), Leftover("o/n", 11, "major", True))),
         None,
+        whole,
     )
     more = replace(Snapshot("m", "SUCCESS", None, (), ()), truncated=True)
     assert entry(SETTINGS, "maintainer", REPO, lambda repo: more, 1000) == (
         Entry(1000, (), cut=True),
         None,
+        more,
     )
 
 
@@ -307,6 +309,7 @@ def test_a_repository_that_cannot_be_read_is_recorded_and_logged(error: Exceptio
     assert entry(SETTINGS, "maintainer", REPO, read, 1000) == (
         Entry(1000, None),
         {"event": "poll", "status": "updates-unread", "repo": "o/n", "error": str(error)},
+        None,
     )
 
 
@@ -499,6 +502,24 @@ def test_the_list_is_read_after_the_polls_lock_is_free(
     monkeypatch.setattr("slimemold.cli.fetch_with_updates", fetching)
     assert scheduled.run()[0] == 0
     assert held == [False]
+
+
+def test_update_turn_is_reserved_in_the_order_ordinary_rounds_were_saved(
+    scheduled: Scheduled,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reserved = []
+
+    def acquire(path: Path) -> AbstractContextManager[IO[str]]:
+        if path.name == "updates.lock":
+            with pytest.raises(BlockingIOError), lock(path.with_name("poll.lock")):
+                pass
+            reserved.append(path.with_name("poll.json").is_file())
+        return lock(path)
+
+    monkeypatch.setattr(cli, "alerts_lock", acquire)
+    assert scheduled.run() == (0, [*BOTH, ("update", "n")])
+    assert reserved == [True]
 
 
 def test_a_second_run_does_not_read_updates_while_another_is_at_it(

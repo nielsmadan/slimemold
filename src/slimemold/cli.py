@@ -38,6 +38,7 @@ from slimemold import (
     leftover_alerts,
     leftover_coverage,
     poll_memory,
+    poll_updates,
     poll_worker,
     poll_worker_send,
     queries,
@@ -99,7 +100,7 @@ from slimemold.nudge import (
 )
 from slimemold.poll import Repo as PollRepo
 from slimemold.poll import Settings as PollSettings
-from slimemold.poll import Snapshot, survey
+from slimemold.poll import Snapshot, describe, survey
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
@@ -1453,6 +1454,12 @@ def run_claim(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot:
+    if bots.notify:
+        return fetch_with_updates(repo.slug, token, notify=True)
+    return fetch_with_updates(repo.slug, token)
+
+
 def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
@@ -1472,8 +1479,8 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
     read: dict[str, Snapshot] = {}
 
     def reading(repo: PollRepo) -> Snapshot:
-        ask = fetch_with_updates if bots else fetch
-        read[repo.slug] = ask(repo.slug, token_for(repo.slug, os.environ))
+        token = token_for(repo.slug, os.environ)
+        read[repo.slug] = read_updates(repo, token, bots) if bots else fetch(repo.slug, token)
         return read[repo.slug]
 
     lines, failed = survey(
@@ -1489,9 +1496,34 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
         if bots and repo.slug in read
         for item in updates.leftovers(bots, settings.maintainer, repo, read[repo.slug])
     ]
+    if bots and bots.notify:
+        try:
+            assigned = poll_updates.assignments(poll_updates.load(state / poll_updates.NAME))
+        except (OSError, ValueError) as exc:
+            to_stderr(json.dumps(error_event("poll", exc)))
+            return 1
+        waiting.extend(
+            describe(event)
+            for repo in settings.repos
+            if repo.slug in read
+            for pull in read[repo.slug].pulls
+            if pull.author in bots.bots
+            if (item := poll_updates.finding(repo.slug, pull, now))
+            if (event := poll_updates.event_for(item, repo, assigned))
+        )
     for line in (*lines, *waiting):
         STDOUT.write(stamp(line, now))
     return int(failed)
+
+
+@dataclass(frozen=True)
+class PollDelivery:
+    settings: PollSettings
+    services: Services
+    jobs: Sequence[Job]
+    paths: ClockPaths
+    as_clock: bool
+    round_is_current: Callable[[], bool] = lambda: True
 
 
 def run_poll_job(
@@ -1513,63 +1545,128 @@ def run_poll_job(
             recipients = recipients & loaded.clock_recipients
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
     deadline = time.monotonic() + POLL_SECONDS
-    try:
-        with alerts_lock(paths.state_dir / "poll.lock"):
-            code = poll_once(delivery, sink)
-    except BlockingIOError:
-        sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
-        return 0
-    list_updates(
-        config.with_name(updates.NAME), settings, paths.state_dir / updates.LIST, sink, deadline
-    )
-    return code
+    with contextlib.ExitStack() as locks:
+        try:
+            with alerts_lock(paths.state_dir / "poll.lock"):
+                code, snapshots = poll_once(delivery, sink)
+                # Reserve the update turn in survey order, then release poll.lock before any work.
+                try:
+                    locks.enter_context(alerts_lock(paths.state_dir / "updates.lock"))
+                    memory_path = paths.state_dir / poll_memory.NAME
+                    # Pin this inode while a later round can replace poll.json.
+                    memory_file = locks.enter_context(memory_path.open("rb"))
+                    saved = os.fstat(memory_file.fileno())
+                except BlockingIOError:
+                    return code
+                except OSError as exc:
+                    update_error(sink, "updates-unread", exc)
+                    return code
+        except BlockingIOError:
+            sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
+            return 0
+        try:
+            updates_delivery = replace(
+                delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
+            )
+            failed = update_round(config, updates_delivery, snapshots, sink, deadline)
+        except (OSError, ValueError) as exc:
+            update_error(sink, "update-notices-error", exc)
+            failed = True
+    return int(bool(code) or failed)
 
 
-def list_updates(
-    config: Path, settings: PollSettings, path: Path, sink: Sink, deadline: float
-) -> None:
+def refresh_updates(
+    config: Path,
+    delivery: PollDelivery,
+    bots: updates.Settings | None,
+    sink: Sink,
+    deadline: float,
+) -> tuple[str, Snapshot | None] | None:
+    settings = delivery.settings
+    path = delivery.paths.state_dir / updates.LIST
+    if bots is None:
+        path.unlink(missing_ok=True)
+        return None
     now = int(time.time())
-
-    def read(asked: PollRepo) -> Snapshot:
-        return fetch_with_updates(asked.slug, token_for(asked.slug, os.environ))
-
+    listing = updates.kept(path, bots)
+    repo = updates.due(listing, settings.repos, now)
+    if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
+        return None
+    read = partial(read_updates, bots=bots)
+    found, line, snapshot = updates.entry(
+        bots, settings.maintainer, repo, lambda r: read(r, token_for(r.slug, os.environ)), now
+    )
+    current = updates.load_settings(config)
+    if current != bots:
+        if current is None:
+            path.unlink(missing_ok=True)
+        return None
+    watched = {known.slug for known in settings.repos}
+    still = {slug: seen for slug, seen in listing.items() if slug in watched}
     try:
-        bots = updates.load_settings(config)
-        with alerts_lock(path.with_suffix(".lock")):
-            if bots is None:
-                path.unlink(missing_ok=True)
-                return
-            listing = updates.kept(path, bots)
-            repo = updates.due(listing, settings.repos, now)
-            if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
-                return
-            found, line = updates.entry(bots, settings.maintainer, repo, read, now)
-            current = updates.load_settings(config)
-            if current != bots:
-                if current is None:
-                    path.unlink(missing_ok=True)
-                return
-            watched = {known.slug for known in settings.repos}
-            still = {slug: seen for slug, seen in listing.items() if slug in watched}
-            updates.save(path, {**still, repo.slug: found}, bots)
-    except BlockingIOError:
-        return
-    except (OSError, ValueError) as exc:
-        line = {"event": "poll", "status": "updates-unread", "error": str(exc)}
+        updates.save(path, {**still, repo.slug: found}, bots)
+    except OSError as exc:
+        update_error(sink, "updates-unread", exc)
     if line is not None:
         sink.write(stamp(line, now))
+    return repo.slug, snapshot
 
 
-@dataclass(frozen=True)
-class PollDelivery:
-    settings: PollSettings
-    services: Services
-    jobs: Sequence[Job]
-    paths: ClockPaths
-    as_clock: bool
+def update_error(sink: Sink, status: str, error: Exception) -> None:
+    sink.write(stamp({"event": "poll", "status": status, "error": str(error)}, time.time()))
 
 
-def poll_once(delivery: PollDelivery, sink: Sink) -> int:
+def update_round(
+    poll_config: Path,
+    delivery: PollDelivery,
+    snapshots: Mapping[str, Snapshot],
+    sink: Sink,
+    deadline: float,
+) -> bool:
+    config = poll_config.with_name(updates.NAME)
+    path = delivery.paths.state_dir / poll_updates.NAME
+    send_until = deadline + POLL_SEND_SECONDS
+    refreshed = None
+    try:
+        bots = updates.load_settings(config)
+    except (ValueError, OSError) as exc:
+        update_error(sink, "updates-unread", exc)
+        return (
+            deliver_updates(poll_updates.load(path), (), delivery, sink, send_until)
+            if path.exists()
+            else False
+        )
+    try:
+        refreshed = refresh_updates(config, delivery, bots, sink, deadline)
+    except (ValueError, OSError) as exc:
+        update_error(sink, "updates-unread", exc)
+    if not (bots and bots.notify) and not path.exists():
+        return False
+
+    saved = poll_updates.load(path)
+    try:
+        current = updates.load_settings(config)
+        settings = load_poll(poll_config)
+    except (ValueError, OSError) as exc:
+        update_error(sink, "updates-unread", exc)
+        return deliver_updates(saved, (), delivery, sink, send_until)
+    repos = settings.repos if settings else ()
+    enabled = current.bots if current and current.notify else ()
+    ledger = poll_updates.current(saved, enabled, repos)
+    fresh_repo = None
+    if refreshed and enabled and current == bots and any(r.slug == refreshed[0] for r in repos):
+        fresh_repo, snapshot = refreshed
+        ledger = poll_updates.refresh(ledger, fresh_repo, snapshot, time.time())
+    ledger, ready = poll_updates.advance(ledger, repos, snapshots, fresh_repo)
+    for notice in saved.pending:
+        if notice not in ledger.pending:
+            sink.write(stamp(poll_memory.withdrawn(notice), time.time()))
+    if ledger != saved:
+        poll_updates.save(path, ledger)
+    return deliver_updates(ledger, ready, delivery, sink, send_until)
+
+
+def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Snapshot]]:
     now = time.time()
     state = delivery.paths.state_dir
     claims = pull_claims.load(state / pull_claims.NAME)
@@ -1587,9 +1684,12 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> int:
     found = advance(delivery.settings, known, claims, reader, int(now))
     for line in found.lines:
         sink.write(stamp(line, now))
-    memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink)
+    branches = {
+        n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
+    }
+    memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink, branches)
     poll_memory.save(state / poll_memory.NAME, memory)
-    return int(found.failed or delivery_failed)
+    return int(found.failed or delivery_failed), found.snapshots
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
@@ -1604,7 +1704,12 @@ def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str
         )
         return None, DONE
     delivery.services.check_recipient(letter.to)
-    reply = delivery.services.board("dm", letter.to, letter.text)
+    try:
+        reply = delivery.services.board("dm", letter.to, letter.text)
+    except ServiceError as exc:
+        if message := receipt(exc.payload):
+            return message, FAILED
+        raise
     written = reply.get("message")
     receipts = written.get("receipts") if isinstance(written, dict) else None
     return receipt(reply), wake(receipts, letter.to)
@@ -1651,7 +1756,8 @@ SEND_ERRORS = (Retained, RuntimeError, ValueError, OSError, subprocess.Subproces
 class Posting:
     delivery: PollDelivery
     sink: Sink
-    memory: Memory
+    pending: tuple[Notice, ...]
+    save: Callable[[tuple[Notice, ...], Sequence[Notice]], None]
     now: float
     deadline: float
     failed: bool = False
@@ -1661,14 +1767,14 @@ class Posting:
         if time.monotonic() < self.deadline:
             return False
         if not self.late:
-            self.note("out-of-time", waiting=len(self.memory.pending))
+            self.note("out-of-time", waiting=len(self.pending))
         self.late = True
         return True
 
     def unchecked_first(self, groups: Sequence[Stored]) -> None:
-        unchecked = [n for _, notices in groups for n in notices if n in self.memory.pending]
-        rest = [n for n in self.memory.pending if n not in unchecked]
-        self.memory = replace(self.memory, pending=(*unchecked, *rest))
+        unchecked = [n for _, notices in groups for n in notices if n in self.pending]
+        rest = [n for n in self.pending if n not in unchecked]
+        self.pending = (*unchecked, *rest)
 
     def note(self, status: str, **more: object) -> None:
         event = {"event": "poll", "status": status, "apply": True, **more}
@@ -1677,10 +1783,8 @@ class Posting:
     def settle(
         self, sent: Sequence[Notice], target: str, state: str, message: str | None, error: str
     ) -> None:
-        pending, given_up = settled(self.memory.pending, sent, state, message)
-        self.memory = replace(self.memory, pending=pending)
-        for notice in (*(sent if state == DONE else ()), *given_up):
-            self.memory = told(self.memory, notice)
+        pending, given_up = settled(self.pending, sent, state, message)
+        self.pending = pending
         if state == DONE:
             for notice in sent:
                 row = {
@@ -1700,7 +1804,7 @@ class Posting:
             self.note("gave-up", target=target, error=reason)
         else:
             self.note("send-failed", target=target, message=message, reason=error)
-        poll_memory.save(self.delivery.paths.state_dir / poll_memory.NAME, self.memory)
+        self.save(self.pending, sent if state == DONE else given_up)
 
     def reconcile(self, groups: Sequence[Stored], until: float) -> Sequence[Stored]:
         for index, ((agent, written), notices) in enumerate(groups):
@@ -1715,6 +1819,12 @@ class Posting:
             if state == DONE or (state == FAILED and held(self.delivery, agent) is None):
                 self.settle(notices, agent, state, written, error)
         return ()
+
+    def finish_receipts(self, later: Sequence[Stored]) -> None:
+        left = self.reconcile(later, self.deadline)
+        if left:
+            self.out_of_time()
+            self.unchecked_first(left)
 
     def permitted(self, agent: str | None) -> bool:
         try:
@@ -1782,10 +1892,10 @@ class Posting:
             before = ledger.get(poll_worker.slot(notice), poll_worker.Entry())
             step, ledger = poll_worker_send.advance(reach, snapshot, ledger, notice)
             if step.to == poll_worker.WORKER:
-                pending, _ = settled(self.memory.pending, (notice,), DONE)
-                self.memory = replace(self.memory, pending=pending)
+                pending, _ = settled(self.pending, (notice,), DONE)
+                self.pending = pending
                 self.trail("sent", notice, step, key=step.key)
-                poll_memory.save(self.delivery.paths.state_dir / poll_memory.NAME, self.memory)
+                self.save(self.pending, ())
             elif step.to == poll_worker.LEAD:
                 if poll_worker.slot(notice) in ledger and step.reason != poll_worker_send.GIVEN_UP:
                     self.trail("worker-to-lead", notice, step, target=notice.to)
@@ -1796,13 +1906,13 @@ class Posting:
                     self.trail("worker-deferred", notice, step, runs=runs)
                 elif step.to == poll_worker.WAIT and before.told is None:
                     self.trail("worker-waiting", notice, step)
-        self.keep(path, poll_worker.kept(ledger, self.memory.pending))
+        self.keep(path, poll_worker.kept(ledger, self.pending))
         return tuple(back)
 
     def forget(self) -> tuple[Notice, ...]:
         path = self.delivery.paths.state_dir / poll_worker.NAME
         ledger, _ = poll_worker.load(path)
-        left = poll_worker.kept(ledger, self.memory.pending)
+        left = poll_worker.kept(ledger, self.pending)
         if left != ledger:
             self.keep(path, left)
         return ()
@@ -1820,36 +1930,76 @@ class Posting:
             message, state, error = None, FAILED, str(exc)
         self.settle(letter.notices, target, state, message, error)
 
+    def send_due(self, due: Sequence[Notice], branches: Mapping[str, str | None] | None) -> None:
+        for letter in letters(due, branches):
+            if self.out_of_time():
+                break
+            reason = held(self.delivery, letter.to)
+            if reason == "paused":
+                self.note("paused", waiting=len(self.pending))
+                break
+            if reason is not None:
+                self.note(reason, target=letter.to)
+                continue
+            if not self.delivery.round_is_current():
+                self.note("superseded", waiting=len(self.pending))
+                break
+            self.post(letter)
+
 
 def deliver_poll(
-    delivery: PollDelivery, memory: Memory, ready: Sequence[Notice], sink: Sink
+    delivery: PollDelivery,
+    memory: Memory,
+    ready: Sequence[Notice],
+    sink: Sink,
+    branches: Mapping[str, str | None] | None = None,
 ) -> tuple[Memory, bool]:
     odd = unknown(memory.pending)
     kept = replace(memory, pending=tuple(n for n in memory.pending if n not in odd))
     deadline = time.monotonic() + POLL_SEND_SECONDS
-    posting = Posting(delivery, sink, kept, time.time(), deadline, failed=bool(odd))
+
+    def persist(pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        nonlocal kept
+        kept = replace(kept, pending=pending)
+        for notice in finished:
+            kept = told(kept, notice)
+        poll_memory.save(delivery.paths.state_dir / poll_memory.NAME, kept)
+
+    posting = Posting(
+        delivery, sink, kept.pending, persist, time.time(), deadline, failed=bool(odd)
+    )
     for notice in odd:
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
-    groups = list(stored(posting.memory.pending).items())
+    groups = list(stored(posting.pending).items())
     later = posting.reconcile(groups, deadline - POLL_SEND_SECONDS / 2)
-    due = [n for n in posting.memory.pending if n in ready]
+    due = [n for n in posting.pending if n in ready]
     waiting = posting.forget() if held(delivery, None) else posting.workers(due)
-    for letter in letters([n for n in due if n in posting.memory.pending and n not in waiting]):
-        if posting.out_of_time():
-            break
-        reason = held(delivery, letter.to)
-        if reason == "paused":
-            posting.note("paused", waiting=len(posting.memory.pending))
-            break
-        if reason is not None:
-            posting.note(reason, target=letter.to)
-            continue
-        posting.post(letter)
-    left = posting.reconcile(later, deadline)
-    if left:
-        posting.out_of_time()
-        posting.unchecked_first(left)
-    return posting.memory, posting.failed
+    posting.send_due([n for n in due if n in posting.pending and n not in waiting], branches)
+    posting.finish_receipts(later)
+    return replace(kept, pending=posting.pending), posting.failed
+
+
+def deliver_updates(
+    ledger: poll_updates.Ledger,
+    ready: Sequence[Notice],
+    delivery: PollDelivery,
+    sink: Sink,
+    deadline: float,
+) -> bool:
+    def persist(pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        nonlocal ledger
+        ledger = poll_updates.remember(ledger, pending, finished)
+        poll_updates.save(delivery.paths.state_dir / poll_updates.NAME, ledger)
+
+    posting = Posting(delivery, sink, ledger.pending, persist, time.time(), deadline)
+    groups = list(stored(ledger.pending).items())
+    later = posting.reconcile(groups, (time.monotonic() + deadline) / 2)
+    branches = {n.trigger_id: o.base for o in ledger.observations for n in ready if o.matches(n)}
+    posting.send_due(ready, branches)
+    posting.finish_receipts(later)
+    if posting.pending != ledger.pending:
+        persist(posting.pending, ())
+    return posting.failed
 
 
 def run_start_check() -> int:
