@@ -33,12 +33,11 @@ def inventory(socket: str, env: Mapping[str, str]) -> dict[str, int]:
         }:
             return {}
         raise ValueError("could not inspect the bound tmux server")
-    panes = {}
+    panes: dict[str, int] = {}
     for line in result.stdout.splitlines():
         row = re.fullmatch(r"(%[0-9]+) ([1-9][0-9]*)", line)
-        if not row or row[1] in panes:
+        if not row or panes.setdefault(row[1], int(row[2])) != int(row[2]):
             raise ValueError("invalid tmux pane inventory")
-        panes[row[1]] = int(row[2])
     if not panes:
         raise ValueError("empty tmux pane inventory")
     return panes
