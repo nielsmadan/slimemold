@@ -338,11 +338,14 @@ def fetch(  # noqa: PLR0913
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
             break
-        earlier_merges, oldest, cursor = page(
-            EARLIER,
-            {"after": cursor},
-            lambda earlier, label: merged(earlier["merged"], label),  # type: ignore[arg-type]
-        )
+        try:
+            earlier_merges, oldest, cursor = page(
+                EARLIER,
+                {"after": cursor},
+                lambda earlier, label: merged(earlier["merged"], label),  # type: ignore[arg-type]
+            )
+        except ReadDeadline:
+            break
         merges = (*merges, *earlier_merges)
     cut = since is not None and cursor is not None and oldest > since
     return replace(found, merges=merges, merges_cut=cut)

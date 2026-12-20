@@ -7,6 +7,8 @@ import pytest
 
 from slimemold import cli, github, reviewed_merges
 from slimemold.alerts import Alert, Retained
+from slimemold.clock_io import Services
+from test_github import NODE
 
 HEADING = "Merged without review by Pat (Jr.) after an independent review"
 
@@ -49,6 +51,7 @@ class Clock:
             '[repo."org/project"]\nowners = ["agent"]\nreview = "author"\n'
         )
         (self.config / "digest.toml").write_text('room = "digest"\nat = "00:00"')
+        self.pulls: list[dict[str, object]] = []
         self.pages: list[list[dict[str, object]]] = [[]]
         self.calls: list[tuple[int, bool]] = []
         self.errors: list[dict[str, object]] = []
@@ -86,7 +89,7 @@ class Clock:
                     "associatedPullRequests": {"nodes": []},
                 }
             },
-            "open": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "open": {"nodes": self.pulls, "pageInfo": {"hasNextPage": False}},
             "merged": merged,
         }
         return json.dumps(
@@ -328,6 +331,63 @@ def test_depleted_body_fallback_budget_preserves_cursor(
     clock.reject = None
     assert clock.poll() == 0
     assert clock.digest(2)[2:] == [HEADING, "project: #3"]
+
+
+def test_late_page_deadline_delivers_conflict_and_holds_both_merge_cursors(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.enable()
+    clock.pages = [[merge(1, block())]]
+    assert clock.poll() == 0
+    before = (clock.state / reviewed_merges.LIST).read_bytes()
+    (clock.state / "claims.json").write_text('{"org/project": {"7": "agent"}}')
+    head: dict[str, object] = {"oid": "h1", "statusCheckRollup": None, "checkSuites": {"nodes": []}}
+    clock.pulls.append({**NODE, "commits": {"nodes": [{"commit": head}]}})
+    clock.pages = [[merge(3, block())], [merge(1, block())]]
+    clock.reject = 1
+
+    def fetch(slug: str, token: str, *, since: str | None, expired: object, label: str) -> object:
+        return github.fetch(
+            slug, token, clock.post, since, lambda: (1, True) in clock.calls, label=label
+        )
+
+    sent: list[tuple[str, ...]] = []
+
+    def board(_: Services, *args: str) -> dict[str, object]:
+        sent.append(args)
+        return {
+            "message": {"id": "cb_0123456789ab", "receipts": [{"recipient": "agent", "read_at": 1}]}
+        }
+
+    monkeypatch.setattr(cli, "fetch", fetch)
+    monkeypatch.setattr(Services, "board", board)
+    assert clock.poll() == 1
+    assert sent == [
+        (
+            "dm",
+            "agent",
+            "From the clock, about pull requests:\n- org/project#7 conflicts with its base branch: https://github.com/org/project/pull/7",
+        )
+    ]
+    assert clock.calls == [(0, True), (0, True), (1, True)]
+    memory = json.loads((clock.state / "poll.json").read_text())
+    assert memory["repos"]["org/project"]["merged_at"] == "2027-01-02T00:00:01Z"
+    assert (clock.state / reviewed_merges.LIST).read_bytes() == before
+    assert clock.digest(2) == ["Slime Mold, Saturday 2027-01-02"]
+
+
+def test_reupgrade_lists_outstanding_merge_when_old_clock_forgot_its_id(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, block())]]
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [HEADING, "project: #3"]
+    path = clock.state / "digest.json"
+    old = json.loads(path.read_text())
+    del old["seen"][reviewed_merges.SEEN]
+    path.write_text(json.dumps(old))
+    assert clock.digest(3)[2:] == [HEADING, "project: #3"]
+    assert clock.digest(4) == ["Slime Mold, Monday 2027-01-04"]
 
 
 @pytest.mark.parametrize(
