@@ -60,11 +60,16 @@ def session_for(db: sqlite3.Connection, attempt: str, launch: PinnedLaunch) -> s
         or (harness == "codex" and launch.key[2] != marker)
     ):
         raise ValueError("failed startup has a different launch marker")
-    if harness != "codex" and assigned != str(UUID(attempt)):
-        raise ValueError("failed startup has a different assigned session")
-    if assigned and joined and assigned != joined:
-        raise ValueError("failed startup has conflicting native identities")
-    session = assigned or joined
+    if harness == "codex":
+        if assigned is not None:
+            raise ValueError("the Codex launcher cannot assign an original thread")
+        session = joined
+    else:
+        if assigned != str(UUID(attempt)):
+            raise ValueError("failed startup has a different assigned session")
+        if joined is not None and joined != assigned:
+            raise ValueError("failed startup has conflicting native identities")
+        session = assigned
     if session is None:
         return None
     if not isinstance(session, str) or str(UUID(session)) != session:

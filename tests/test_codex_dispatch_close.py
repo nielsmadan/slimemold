@@ -1013,39 +1013,61 @@ def test_native_report_refuses_oversize_or_timeout(
         read_report((sys.executable, "-I", "-c", code), {}, lambda: host.time_left(deadline))
 
 
-@pytest.mark.parametrize(
-    "evidence", ["unjoined", "joined", "replacement", "changed-pins", "invalid-failure", "legacy"]
-)
-def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evidence: str) -> None:
-    case = unfinished
+def failed_codex(case: Case, *, joined: bool, marked: bool = True) -> tuple[str, str]:
     w = case.worker
     bind_lead(case, 50, "lead")
     with transaction(w.directory, initialize=False) as db:
-        if evidence != "legacy":
+        if marked:
             failed_start.mark(db, w.attempt, "codex")
         db.execute(
             "UPDATE attempt_readiness SET answered=0,delivered=0,session=?,failure='startup timed out' WHERE attempt_id=?",
-            (None if evidence == "unjoined" else w.sid, w.attempt),
+            (w.sid if joined else None, w.attempt),
         )
-    retire = ("retire", w.attempt)
-    if evidence == "legacy":
-        assert (
-            "did not record failed-start retirement support"
-            in invoke_spore(case, 50, *retire).stderr
+    return "retire", w.attempt
+
+
+def test_failed_codex_legacy_launch_cannot_queue(unfinished: Case) -> None:
+    retire = failed_codex(unfinished, joined=True, marked=False)
+    assert (
+        "did not record failed-start retirement support"
+        in invoke_spore(unfinished, 50, *retire).stderr
+    )
+
+
+def test_failed_codex_refuses_unexpected_launch_assigned_session(unfinished: Case) -> None:
+    case = unfinished
+    w = case.worker
+    retire = failed_codex(case, joined=False)
+    with transaction(w.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_start_identities SET session=? WHERE attempt_id=?", (w.sid, w.attempt)
         )
-        return
-    if evidence == "unjoined":
-        assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
-        with transaction(w.directory, initialize=False, read_only=True) as db:
-            assert not attempt_pulls.exists(db, failed_start.TABLE)
-        for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER):
-            del w.table[pid]
-        assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
-        del w.table[SERVER]
-        assert "incomplete process snapshot" in invoke_spore(case, 50, *retire, partial=True).stderr
-        receipt = retirement_reply(case, 50, "exited")
-        assert retirement_reply(case, 50, "exited") == receipt
-        return
+    assert "cannot assign an original thread" in invoke_spore(case, 50, *retire).stderr
+    with transaction(w.directory, initialize=False, read_only=True) as db:
+        assert not attempt_pulls.exists(db, failed_start.TABLE)
+
+
+def test_failed_codex_without_join_verifies_only_complete_exit(unfinished: Case) -> None:
+    case = unfinished
+    w = case.worker
+    retire = failed_codex(case, joined=False)
+    assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+    with transaction(w.directory, initialize=False, read_only=True) as db:
+        assert not attempt_pulls.exists(db, failed_start.TABLE)
+    for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER):
+        del w.table[pid]
+    assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+    del w.table[SERVER]
+    assert "incomplete process snapshot" in invoke_spore(case, 50, *retire, partial=True).stderr
+    receipt = retirement_reply(case, 50, "exited")
+    assert retirement_reply(case, 50, "exited") == receipt
+
+
+@pytest.mark.parametrize("evidence", ["joined", "replacement", "changed-pins", "invalid-failure"])
+def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evidence: str) -> None:
+    case = unfinished
+    w = case.worker
+    retire = failed_codex(case, joined=True)
     receipt = retirement_reply(case, 50, "requested")
     with case.registered():
         if evidence == "replacement":
