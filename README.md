@@ -657,7 +657,10 @@ On a shared repository, if a claim committed to the dispatch store but was not y
 `claims.json`, the poll can recover the recipient for failed PR checks, conflicts, and
 requests for changes from the retired attempt. This does not rewrite `claims.json`,
 assign reviewers, or change who is notified about the default branch. A claimant already
-recorded in `claims.json` keeps those PR findings.
+recorded in `claims.json` keeps those PR findings. If differently cased keys disagree,
+the poll reports `claims-ambiguous` and uses only an exact-key claim, if present. If
+dispatch evidence cannot be read, it reports `dispatch-unread` and continues polling
+without inferring a retired lead.
 If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
 it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
 can only be replayed by the original live worker. A retirement receipt cannot be used with

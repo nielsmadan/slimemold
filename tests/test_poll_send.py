@@ -359,6 +359,45 @@ def test_rechecking_a_recovered_notice_keeps_retry_and_receipt_state(already_sto
         assert routed.memory.pending == routed.ready == (moved,)
 
 
+@pytest.mark.parametrize("exact", [None, "lu-ban"])
+def test_poll_reports_conflicting_aliases_and_keeps_exact_claims(
+    world: World, capsys: pytest.CaptureFixture[str], exact: str | None
+) -> None:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid", "lu-ban"'))
+    slug = "o/n"
+    path = world.state / claims.NAME
+    assert world.run() == 0
+    history = {"O/n": {7: "enki"}, "O/N": {7: "brigid"}}
+    if exact is not None:
+        history[slug] = {7: exact}
+    claims.save(path, history)
+    lines(capsys)
+    world.pulls = (pull(checks="FAILURE"),)
+    assert world.run() == 0
+    observed = lines(capsys)
+    assert [
+        (row["repo"], row["number"]) for row in observed if row["status"] == "claims-ambiguous"
+    ] == [(slug, 7)]
+    seen = world.memory().repos[slug].pulls[7]
+    assert (seen.agent, seen.red_head) == ((exact, "h1") if exact else (None, None))
+    assert claims.load(path) == history
+
+
+@pytest.mark.parametrize("exact", [None, "lead"])
+def test_recovered_notice_rechecks_conflicting_aliases(exact: str | None) -> None:
+    notice = Notice("retired", "red", "o/n", 7, "h1", tries=1)
+    pending = poll_memory.Round(Memory(pending=(notice,)), (), False, (notice,))
+    history = {"O/n": {7: "enki"}, "O/N": {7: "brigid"}}
+    if exact is not None:
+        history[notice.repo] = {7: exact}
+    routed = poll_worker.reroute_recovered(pending, {notice}, history)
+    assert routed.lines == (
+        {"event": "poll", "status": "claims-ambiguous", "repo": "o/n", "number": 7},
+    )
+    assert routed.ready == ((replace(notice, to=exact),) if exact else ())
+    assert routed.memory.pending == (replace(notice, to=exact or "retired"),)
+
+
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

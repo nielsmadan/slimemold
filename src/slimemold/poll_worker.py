@@ -100,7 +100,9 @@ def finding_claimants(current: Claims, slug: str, number: int) -> set[str]:
     }
 
 
-def observed_claims(settings: Settings, current: Claims) -> Claims:
+def observed_claims(
+    settings: Settings, current: Claims
+) -> tuple[Claims, tuple[tuple[str, int], ...]]:
     shared = {repo.slug.lower(): repo.slug for repo in settings.repos if repo.lead is None}
     aliases: dict[str, dict[int, str]] = {}
     ambiguous: set[tuple[str, int]] = set()
@@ -110,9 +112,10 @@ def observed_claims(settings: Settings, current: Claims) -> Claims:
             continue
         selected = aliases.setdefault(repo, {})
         for number, owner in held.items():
-            if selected.setdefault(number, owner) != owner:
+            exact = current.get(repo, {}).get(number)
+            if selected.setdefault(number, owner) != owner or exact not in (None, owner):
                 ambiguous.add((repo, number))
-    return {
+    resolved = {
         **current,
         **{
             repo: {
@@ -122,6 +125,7 @@ def observed_claims(settings: Settings, current: Claims) -> Claims:
             for repo, held in aliases.items()
         },
     }
+    return resolved, tuple(sorted(ambiguous))
 
 
 def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snapshot) -> Claims:
@@ -145,15 +149,21 @@ def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> R
     stored = {n.trigger_id for n in found.memory.pending if n.message is not None}
     replacements: dict[Notice, Notice | None] = {}
     waiting: set[Notice] = set()
+    conflicts: set[tuple[str, int]] = set()
     for notice in recovered:
+        if notice.number is None:
+            continue
         if notice.trigger_id in stored:
             replacements[notice] = None
             continue
-        owners = finding_claimants(claims, notice.repo, notice.number or 0)
+        owners = finding_claimants(claims, notice.repo, notice.number)
+        exact = claims.get(notice.repo, {}).get(notice.number)
         if len(owners) > 1:
-            waiting.add(notice)
-        elif owners:
-            replacements[notice] = replace(notice, to=next(iter(owners)))
+            conflicts.add((notice.repo, notice.number))
+            if exact is None:
+                waiting.add(notice)
+        if exact is not None or len(owners) == 1:
+            replacements[notice] = replace(notice, to=exact or next(iter(owners)))
 
     def moved(notices: Iterable[Notice]) -> tuple[Notice, ...]:
         return tuple(
@@ -164,7 +174,15 @@ def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> R
         found,
         memory=replace(found.memory, pending=moved(found.memory.pending)),
         ready=moved(n for n in found.ready if n not in waiting),
+        lines=(*found.lines, *claim_conflicts(conflicts)),
     )
+
+
+def claim_conflicts(pulls: Iterable[tuple[str, int]]) -> list[dict[str, object]]:
+    return [
+        {"event": "poll", "status": "claims-ambiguous", "repo": slug, "number": number}
+        for slug, number in sorted(pulls)
+    ]
 
 
 def ended(row: JSON) -> str | None:
