@@ -60,6 +60,10 @@ if program == "bellhop" and args[:3] == ["integration", "export", "claude"]:
     }))
     raise SystemExit(0)
 
+if program == "bellhop" and args and args[0] == "send":
+    with Path("delivery-log").open("a") as log:
+        print(json.dumps(args), file=log)
+
 info = json.loads(Path("native.json").read_text())
 harness = info.get("harness", "pi")
 agent, sid, pid = (info[key] for key in ("agent", "session", "pid"))

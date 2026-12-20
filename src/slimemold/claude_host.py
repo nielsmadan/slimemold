@@ -142,7 +142,7 @@ class DispatchClose:
 
     def log_problem(self, problem: str | None) -> None:
         if problem is not None and problem != self.problem:
-            print(f"slimemold: Claude finish close {problem}", file=sys.stderr, flush=True)
+            print(f"slimemold: Claude close {problem}", file=sys.stderr, flush=True)
         self.problem = problem
 
     def poll(self, child: subprocess.Popen[bytes], hooks_socket: socket.socket) -> None:
@@ -160,6 +160,8 @@ class DispatchClose:
         else:
             if self.acknowledged:
                 self.log_problem(None)
+            elif self.queued is not None:
+                self.log_problem("queued; acceptance not confirmed")
 
     def accept(self, child: subprocess.Popen[bytes], hooks_socket: socket.socket) -> None:
         directory = self.launch.directory.parent
@@ -211,7 +213,10 @@ class DispatchClose:
             self.queued = request
 
         self.acknowledged = (
-            accept_pinned_shutdown(directory, observes, close, owner=self.owner) is not None
+            accept_pinned_shutdown(
+                directory, observes, close, owner=self.owner, include_retirements=True
+            )
+            is not None
         )
 
 

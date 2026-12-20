@@ -89,13 +89,18 @@ while not Path("stop").exists():
         result = subprocess.run(argv, capture_output=True, text=True, timeout=8, check=False)
         write("reply.json", [result.returncode, result.stdout, result.stderr])
         # The controller can hold the native Stop until after it has queued the receipt.
-        if command[:2] == ["spore", "finish"]:
+        finish = command[:2] == ["spore", "finish"]
+        ready = command[:2] == ["spore", "answer"]
+        held = finish or (ready and Path("hold-ready").exists())
+        if held:
             while not Path("allow-stop").exists() and not Path("stop").exists():
                 time.sleep(0.025)
         post("Stop", background_tasks=[], session_crons=[])
-        if command[:2] == ["spore", "finish"]:
-            Path("finish-stop").touch()
+        if held:
+            Path("finish-stop" if finish else "ready-stop").touch()
             while not Path("allow-idle").exists() and not Path("stop").exists():
                 time.sleep(0.025)
         post("Notification", notification_type="idle_prompt")
+        if ready:
+            Path("ready-idle").touch()
     time.sleep(0.025)

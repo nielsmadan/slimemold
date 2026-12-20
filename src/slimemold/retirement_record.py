@@ -1,6 +1,10 @@
 import sqlite3
 
-TABLES = {"codex": "attempt_retirements", "pi": "attempt_pi_retirements"}
+TABLES = {
+    "codex": "attempt_retirements",
+    "pi": "attempt_pi_retirements",
+    "claude": "attempt_claude_retirements",
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -17,14 +21,15 @@ REFUSAL = "this attempt has a retirement request"
 
 
 def source(db: sqlite3.Connection) -> str | None:
+    placeholders = ", ".join("?" for _ in TABLES)
     present = {
         row[0]
         for row in db.execute(
-            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN (?, ?)",
+            f"SELECT name FROM sqlite_schema WHERE type='table' AND name IN ({placeholders})",  # noqa: S608
             tuple(TABLES.values()),
         )
     }
-    # The preceding inventory reader accepts only Codex rows in its retirement table.
+    # Each harness has its own table for compatibility with preceding inventory readers.
     parts = [
         f"SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at,'{harness}' AS harness FROM {table}"  # noqa: S608
         for harness, table in TABLES.items()
