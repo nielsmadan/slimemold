@@ -243,15 +243,15 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
     retire = actions.add_parser(
         "retire",
-        help="request graceful exit of an unfinished Codex or Pi spore",
+        help="request graceful exit of an unfinished Codex, Pi or Claude spore",
         description=(
-            "Record retirement for a ready, pinned Codex or Pi attempt. Recording it blocks new finish, "
+            "Record retirement for a ready, pinned Codex, Pi or Claude attempt. Recording it blocks new finish, "
             "drop, acceptance and claim records. The running host or adapter must support "
             "retirement to queue the close. Retry with the same attempt ID to check progress."
         ),
     )
     retire.add_argument(
-        "attempt", metavar="ATTEMPT_ID", help="ready Codex or Pi dispatch attempt ID"
+        "attempt", metavar="ATTEMPT_ID", help="ready Codex, Pi or Claude dispatch attempt ID"
     )
 
 
@@ -1509,7 +1509,8 @@ def run_spore_retire(args: argparse.Namespace) -> int:
     )
     if status == 0 and retirement.state == "requested":
         print(
-            "slimemold spore retire: no close acknowledged; requires a retirement-capable Codex host or Pi adapter",
+            "slimemold spore retire: no close acknowledged; "
+            "requires a retirement-capable Codex host, Pi adapter or Claude host",
             file=sys.stderr,
         )
     return status

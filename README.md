@@ -628,12 +628,15 @@ From the dispatching lead's bound session, pass the **attempt ID** from `spore s
 slimemold spore retire ATTEMPT_ID
 ```
 
-This records a retirement request for one ready, pinned Codex or Pi launch. It does not send a
+This records a retirement request for one ready, pinned Codex, Pi or Claude launch. It does not send a
 message, wake the worker, or ask it for another turn. The registered Codex host checks the
 same process generations, paired terminal, and native session as for `spore close` before
 queuing a graceful drain. The Pi adapter polls while idle, verifies its pinned process and
 native session, and requests its own graceful shutdown once the current turn has ended.
-The command never escalates to a forced stop.
+The Claude host uses the same positively settled Stop, subsequent idle notification, native
+session and pinned generation checks as finish closure. A busy Claude worker remains
+requested until its own work settles and the idle notification arrives. The command never
+escalates to a forced stop.
 
 Retry with the same attempt ID to recover the same retirement receipt, including after a
 lost reply or a lead restart. The JSON contains `attempt`, `receipt`, `state` and `queued`:
@@ -650,15 +653,17 @@ process snapshot cannot verify exit. If the check fails after the request was sa
 the command exits nonzero, prints the saved receipt and its last known state, and tells
 you to retry the same attempt ID.
 
-**The Codex host or Pi adapter must support retirement at launch.** A session started
+**The Codex or Claude host or Pi adapter must support retirement at launch.** A session started
 with an older build reads only finish-close requests. Upgrading the CLI leaves retirement
-`requested` while that session is running. The same state covers a busy Pi session or
+`requested` while that session is running. The same state covers a busy Pi or Claude session or
 a host or adapter still verifying the original launch. There is no fallback that resumes,
 replaces, or forces the worker to stop.
 
-After rollback to the preceding build, the clock still lists the pinned Pi attempt and
-other workers. Its inventory omits Pi retirement, so it can still route new findings to
-the original Pi session while that session is live.
+Each harness has its own retirement table. After rollback to a build preceding Pi retirement,
+the clock still lists the pinned Pi attempt and other workers. That inventory omits Pi
+retirement and can route findings to the live original Pi session. A build preceding Claude
+retirement similarly omits Claude retirement. The database guards still prevent new work
+records for the retired attempts, and Claude PR notices continue to go to the dispatching lead.
 
 Retirement is not a drop, an acceptance, or a finish. The dispatch, original session,
 claimed PRs, and any earlier evidence remain on record. A clock with retirement support routes

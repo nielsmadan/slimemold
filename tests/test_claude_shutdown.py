@@ -12,22 +12,27 @@ from uuid import uuid4
 
 import pytest
 
-from dispatch_fixture import Worker, finish_worker
-from slimemold import attempt_shutdown, claude_host, launch_records
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from slimemold import (
+    attempt_finish,
+    attempt_retire,
+    attempt_shutdown,
+    claude_host,
+    launch_records,
+    retirement_record,
+)
 from slimemold.attempt_members import recover_launch
 from slimemold.attempt_shutdown import request_shutdown
+from slimemold.attempt_snapshot import read_snapshot
 from slimemold.claude_host import DispatchClose
+from slimemold.dispatch import transaction
 from slimemold.dispatch_observation import store_identity
 from slimemold.leftover_sessions import Generation
 from slimemold.self_exit import Process
 
 
-@pytest.fixture
-def close_fixture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Worker, DispatchClose, Mock, str]:
-    worker = Worker(tmp_path, "claude", monkeypatch)
-    receipt = finish_worker(worker, monkeypatch)
+def adapter_for(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> tuple[DispatchClose, Mock]:
+    tmp_path = worker.directory
     launch = recover_launch(tmp_path, worker.attempt)
     assert launch is not None
     owner = next(pin for pin in launch.processes if pin.part == "owner")
@@ -54,6 +59,16 @@ def close_fixture(
     )
     child = Mock(spec=subprocess.Popen, pid=worker.native)
     child.poll.return_value = None
+    return adapter, child
+
+
+@pytest.fixture
+def close_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Worker, DispatchClose, Mock, str]:
+    worker = Worker(tmp_path, "claude", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    adapter, child = adapter_for(worker, monkeypatch)
     assert request_shutdown(tmp_path, receipt) == "requested"
     return worker, adapter, child, receipt
 
@@ -287,3 +302,173 @@ def test_malformed_hook_withholds_close_only_on_owned_route(
             adapter.poll(child, server.socket)
         child.terminate.assert_called_once_with()
         assert request_shutdown(worker.directory, receipt) == "accepted"
+
+
+@pytest.fixture
+def retirement_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Worker, DispatchClose, Mock, attempt_retire.Retirement]:
+    worker = Worker(tmp_path, "claude", monkeypatch)
+    ready_worker(worker, monkeypatch)
+    adapter, child = adapter_for(worker, monkeypatch)
+    first = attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
+    assert first.state == "requested"
+    return worker, adapter, child, first
+
+
+def test_claude_retirement_previous_reader_and_finish_guard(
+    retirement_fixture: tuple[Worker, DispatchClose, Mock, attempt_retire.Retirement],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, adapter, _, first = retirement_fixture
+    tmp_path = worker.directory
+    with pytest.raises(ValueError, match="this attempt has a retirement request"):
+        attempt_finish.finish_attempt(
+            tmp_path,
+            attempt_finish.FinishReport("dropped", "Fixture", {"decision": "fixture decision"}),
+            worker.call,
+            lambda _: pytest.fail("retirement must refuse before completion evidence"),
+        )
+    with transaction(tmp_path, initialize=False, read_only=True) as db:
+        assert attempt_shutdown.pending(db, adapter.owner.pid) == []
+        [pending] = attempt_shutdown.pending(db, adapter.owner.pid, include_retirements=True)
+        assert pending.receipt == first.receipt and pending.retirement
+        assert (
+            db.execute("SELECT 1 FROM sqlite_schema WHERE name='attempt_retirements'").fetchone()
+            is None
+        )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            retirement_record,
+            "TABLES",
+            {"codex": "attempt_retirements", "pi": "attempt_pi_retirements"},
+        )
+        old = read_snapshot(tmp_path)
+        assert old is not None
+        assert old["attempts"][0]["attempt"] == worker.attempt
+        assert "retirement" not in old["attempts"][0]
+        with (
+            transaction(tmp_path, initialize=False) as db,
+            pytest.raises(sqlite3.IntegrityError, match="this attempt has a retirement request"),
+        ):
+            db.execute(
+                "INSERT INTO attempt_drops VALUES (?, ?, ?)",
+                (worker.attempt, uuid4().hex, "fixture"),
+            )
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_claude_retirement_waits_for_idle_and_recovers_ack(
+    retirement_fixture: tuple[Worker, DispatchClose, Mock, attempt_retire.Retirement],
+    monkeypatch: pytest.MonkeyPatch,
+    busy: bool,
+) -> None:
+    worker, adapter, child, first = retirement_fixture
+    tmp_path = worker.directory
+    a, b = socket.socketpair()
+    with a, b:
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead") == first
+        stop(adapter, worker.sid)
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead") == first
+        idle(adapter, worker.sid)
+        adapter.observe({"hook_event_name": "SessionEnd", "session_id": worker.sid})
+        settle(adapter, str(uuid4()))
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        settle(adapter, worker.sid)
+        original = attempt_shutdown.record_queued
+
+        def fail_write(*_: object) -> None:
+            error = sqlite3.OperationalError("fixture ack failed")
+            if busy:
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+
+        monkeypatch.setattr(attempt_shutdown, "record_queued", fail_write)
+        adapter.poll(child, a)
+        child.terminate.assert_called_once_with()
+        assert adapter.problem == "queued; acceptance not confirmed"
+        assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead") == first
+        monkeypatch.setattr(attempt_shutdown, "record_queued", original)
+        adapter.poll(child, a)
+        adapter.poll(child, a)
+        child.terminate.assert_called_once_with()
+        accepted = attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
+        assert accepted.state == "accepted" and accepted.receipt == first.receipt
+        worker.table.pop(worker.native)
+        assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead") == accepted
+        worker.table.pop(adapter.owner.pid)
+        exited = attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
+        assert exited.state == "exited" and exited.receipt == first.receipt
+        assert exited.queued_at == accepted.queued_at
+
+
+def test_previous_retirement_reader_preserves_codex_and_pi_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts = {}
+    for index, harness in enumerate(("codex", "pi", "claude")):
+        worker = Worker(
+            tmp_path, harness, monkeypatch, task=harness, first_process=(70 + 30 * index, STAMP)
+        )
+        ready_worker(worker, monkeypatch)
+        retirement = attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
+        assert retirement.state == "requested"
+        attempts[worker.attempt] = harness
+    snapshot = read_snapshot(tmp_path)
+    assert snapshot is not None
+    assert {attempts[row["attempt"]]: row["retirement"] for row in snapshot["attempts"]} == {
+        "codex": "requested",
+        "pi": "requested",
+        "claude": "requested",
+    }
+    with monkeypatch.context() as legacy:
+        legacy.setattr(
+            retirement_record,
+            "TABLES",
+            {"codex": "attempt_retirements", "pi": "attempt_pi_retirements"},
+        )
+        previous = read_snapshot(tmp_path)
+        assert previous is not None
+        assert {
+            attempts[row["attempt"]]: row.get("retirement") for row in previous["attempts"]
+        } == {"codex": "requested", "pi": "requested", "claude": None}
+
+
+@pytest.mark.parametrize("corruption", ["receipt", "wrong-table"])
+def test_claude_retirement_withholds_corrupted_receipt_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corruption: str
+) -> None:
+    worker = Worker(tmp_path, "claude", monkeypatch)
+    ready_worker(worker, monkeypatch)
+    adapter, child = adapter_for(worker, monkeypatch)
+    first = attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
+    with transaction(tmp_path, initialize=False) as db:
+        if corruption == "receipt":
+            db.execute("UPDATE attempt_claude_retirements SET receipt='malformed'")
+        else:
+            db.execute(retirement_record.SCHEMA.format(table="attempt_pi_retirements"))
+            db.execute(
+                "INSERT INTO attempt_pi_retirements SELECT * FROM attempt_claude_retirements"
+            )
+            db.execute("DELETE FROM attempt_claude_retirements")
+    a, b = socket.socketpair()
+    with a, b:
+        settle(adapter, worker.sid)
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        with transaction(tmp_path, initialize=False) as db:
+            if corruption == "receipt":
+                db.execute("UPDATE attempt_claude_retirements SET receipt=?", (first.receipt,))
+            else:
+                db.execute(
+                    "INSERT INTO attempt_claude_retirements SELECT * FROM attempt_pi_retirements"
+                )
+                db.execute("DELETE FROM attempt_pi_retirements")
+        assert attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead") == first
+        adapter.poll(child, a)
+        child.terminate.assert_called_once_with()

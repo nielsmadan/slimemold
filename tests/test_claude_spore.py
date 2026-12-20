@@ -11,6 +11,8 @@ import pytest
 
 from dispatch_cli_fixture import Fleet, dispatch, prepare_fleet, shim, wait_until
 from slimemold.attempt_members import recover_launch
+from slimemold.attempt_snapshot import read_snapshot
+from slimemold.bindings import binding_store
 from slimemold.dispatch import transaction
 from slimemold.self_exit import processes
 
@@ -35,6 +37,20 @@ def claude_fleet() -> Iterator[Fleet]:
             '[claude-xhigh]\nharness="claude"\nmodel="claude-fable-5-2"\neffort="medium"\n',
         )
         bins = f.path / "bin"
+        bindings = binding_store(f.env)
+        bindings.parent.mkdir(parents=True)
+        bindings.touch(mode=0o600)
+        host_entry = path / "fixture-host.py"
+        host_entry.write_text(
+            "import sys\nfrom pathlib import Path\nfrom slimemold import claude_host, attempt_shutdown\n"
+            "if Path('legacy-host').exists():\n"
+            "    def legacy(directory, observes, close, **kwargs):\n"
+            "        Path('legacy-poll').touch()\n"
+            "        kwargs.pop('include_retirements', None)\n"
+            "        return attempt_shutdown.accept_pinned_shutdown(directory, observes, close, **kwargs)\n"
+            "    claude_host.accept_pinned_shutdown = legacy\n"
+            "raise SystemExit(claude_host.launch(sys.argv[1:]))\n"
+        )
         fixture = Path(__file__).with_name("claude_spore_fixture.py").resolve()
         shim(bins / "claude", "exec " + shlex.join((sys.executable, str(fixture))) + ' "$@"')
         shim(
@@ -45,7 +61,7 @@ def claude_fleet() -> Iterator[Fleet]:
             'export SLIMEMOLD_LAUNCH_AGENT="$(basename "$3" .md)"\n'
             "model=$1; effort=$2; role=$3; shift 3\n"
             "exec "
-            + shlex.join((sys.executable, "-I", "-m", "slimemold.claude_host"))
+            + shlex.join((sys.executable, "-I", str(host_entry)))
             + ' --model "$model" --effort "$effort" --fixture-role "$role" "$@"',
         )
         try:
@@ -110,6 +126,10 @@ def test_claude_fixture_dispatch_and_verified_close(
         "Fixture finished",
     )
     receipt = str(f.worker(*finish)["receipt"])
+    assert (
+        "already finished; use spore close"
+        in f.controller("spore", "retire", attempt, ok=False)["error"]
+    )
     close = ("spore", "close", receipt)
     (f.path / "lead").write_text("other")
     assert "only the dispatching lead" in f.controller(*close, ok=False)["error"]
@@ -187,3 +207,100 @@ def test_claude_refuses_missing_profile_relay_and_subscription(claude_fleet: Fle
     assert f.controller("spore", "start", request) == first
     wait_until((f.path / "launches").exists)
     assert (f.path / "launches").read_text() == "launched\n"
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_claude_retirement_waits_for_settled_original_idle_and_verifies_exit(
+    claude_fleet: Fleet, busy: bool
+) -> None:
+    f = claude_fleet
+    if busy:
+        (f.path / "hold-ready").touch()
+    attempt, sid, pid = ready(f, "claude-xhigh", "claude-fable-5-2", "medium")
+    if not busy:
+        wait_until((f.path / "ready-idle").exists)
+    retire = ("spore", "retire", attempt)
+    delivery = (f.path / "delivery-log").read_text()
+    (f.path / "lead").write_text("other")
+    assert "only the dispatching lead" in f.controller(*retire, ok=False)["error"]
+    (f.path / "lead").unlink()
+    if not busy:
+        (f.path / "ambiguous-report").touch()
+    requested = f.controller(*retire)
+    assert requested == {
+        "attempt": attempt,
+        "receipt": requested["receipt"],
+        "state": "requested",
+        "queued": False,
+    }
+    assert f.controller(*retire) == requested
+    assert (
+        "unknown dispatch finish receipt"
+        in f.controller("spore", "close", requested["receipt"], ok=False)["error"]
+    )
+    assert (
+        "this attempt has a retirement request"
+        in f.controller("spore", "drop", attempt, "--reason", "fixture", ok=False)["error"]
+    )
+    if busy:
+        assert pid in processes()
+        (f.path / "allow-stop").touch()
+        wait_until((f.path / "ready-stop").exists)
+        assert f.controller(*retire) == requested
+        (f.path / "ambiguous-report").touch()
+        (f.path / "allow-idle").touch()
+    wait_until((f.path / "ambiguity-observed").exists)
+    assert f.controller(*retire) == requested
+    assert pid in processes()
+    (f.path / "ambiguous-report").unlink()
+    accepted = {**requested, "state": "accepted", "queued": True}
+    wait_until(lambda: f.controller(*retire) == accepted)
+    wait_until(
+        lambda: (f.path / "shutdowns").exists() and (f.path / "shutdowns").read_text() == sid + "\n"
+    )
+    assert pid in processes()
+    assert (f.path / "delivery-log").read_text() == delivery
+    snapshot = read_snapshot(f.state)
+    assert snapshot is not None
+    assert snapshot["attempts"][0]["retirement"] == "accepted"
+    (f.path / "allow-exit").touch()
+    exited = {**accepted, "state": "exited"}
+    wait_until(lambda: f.controller(*retire) == exited)
+    assert f.controller(*retire) == exited
+    snapshot = read_snapshot(f.state)
+    assert snapshot is not None
+    assert snapshot["attempts"][0]["retirement"] == "exited"
+    assert snapshot["attempts"][0]["state"] == "live"
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM attempt_finishes").fetchone() == (0,)
+    assert (f.path / "shutdowns").read_text() == sid + "\n"
+
+
+@pytest.mark.parametrize("obstacle", ["legacy-host", "replacement"])
+def test_claude_retirement_leaves_old_host_or_replacement_untouched(
+    claude_fleet: Fleet, obstacle: str
+) -> None:
+    f = claude_fleet
+    if obstacle == "legacy-host":
+        (f.path / "legacy-host").touch()
+    attempt, sid, pid = ready(f, "claude-high", "claude-opus-5-5", "high")
+    wait_until((f.path / "ready-idle").exists)
+    if obstacle == "replacement":
+        replacement = str(uuid4())
+        assert replacement != sid
+        (f.path / "switch").write_text(replacement)
+        wait_until(lambda: f.json("native.json")["session"] == replacement)
+    retire = ("spore", "retire", attempt)
+    requested = f.controller(*retire)
+    assert requested["state"] == "requested" and requested["queued"] is False
+    if obstacle == "legacy-host":
+        marker = f.path / "legacy-poll"
+        wait_until(marker.exists)
+        previous = marker.stat().st_mtime_ns
+        wait_until(lambda: marker.stat().st_mtime_ns > previous)
+    assert f.controller(*retire) == requested
+    assert pid in processes()
+    assert not (f.path / "shutdowns").exists()
+    (f.path / "stop").touch()
+    wait_until(lambda: f.controller(*retire) == {**requested, "state": "exited"})
+    assert not (f.path / "shutdowns").exists()

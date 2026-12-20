@@ -39,7 +39,7 @@ def ready_target(db: sqlite3.Connection, attempt: str, lead: str) -> tuple[str, 
     _, session = attempt_accept.ready_task_session(db, attempt, lead, action="retire")
     launch = stored(db, attempt) if has_ownership_tables(db) else None
     if launch is None or launch.key[1] not in retirement_record.TABLES:
-        raise ValueError("spore retire requires a pinned Codex or Pi launch")
+        raise ValueError("spore retire requires a pinned Codex, Pi or Claude launch")
     return session, launch
 
 
@@ -65,7 +65,7 @@ def guard_retired_attempt(db: sqlite3.Connection, harness: str) -> None:
     records = retirement_record.TABLES[harness]
     db.execute(retirement_record.SCHEMA.format(table=records))
     # Older tools may still write to this store.
-    prefix = "retired" if harness == "codex" else "pi_retired"
+    prefix = "retired" if harness == "codex" else f"{harness}_retired"
     for table, schema in (
         ("attempt_finishes", attempt_finish.SCHEMA),
         ("attempt_drops", attempt_drop.SCHEMA),

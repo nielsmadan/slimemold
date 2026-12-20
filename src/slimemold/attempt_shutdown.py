@@ -103,7 +103,8 @@ RETIRE_PENDING = (
     "SELECT s.attempt_id,s.receipt,s.session,p.started_at FROM {records} s "
     "JOIN attempt_readiness r USING(attempt_id) JOIN attempt_processes p USING(attempt_id) "
     "WHERE s.queued_at IS NULL AND s.exited_at IS NULL AND p.pid=? "
-    "AND p.part='owner' AND ((s.harness='pi' AND p.role='pi') OR (s.harness='codex' AND p.role='codex-server')) "
+    "AND p.part='owner' AND ((s.harness='pi' AND p.role='pi') "
+    "OR (s.harness='codex' AND p.role='codex-server') OR (s.harness='claude' AND p.role='claude')) "
     "AND r.session=s.session "
     "AND r.delivered=1 AND r.answered=1 AND r.failure IS NULL"
 )
@@ -121,7 +122,13 @@ def pending(
         sources.append((RETIRE_PENDING.format(records=records), True))
     suffix, args = ("", (pid,)) if start is None else (" AND p.started_at=?", (pid, start))
     return [
-        PendingClose(receipt, sid, Generation(pid, stamp), launch, retirement)
+        PendingClose(
+            checked_id(receipt, "retirement receipt" if retirement else "finish receipt"),
+            sid,
+            Generation(pid, stamp),
+            launch,
+            retirement,
+        )
         for sql, retirement in sources
         for attempt, receipt, sid, stamp in db.execute(sql + suffix, args)
         if sid and (launch := stored(db, attempt)) is not None
