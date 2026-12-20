@@ -1608,7 +1608,7 @@ def poll_claim_inputs(
         if dispatch is None
         else poll_worker.retired_finding_targets(settings, claims, dispatch)
     )
-    return claims, targets
+    return poll_worker.observed_claims(settings, claims), targets
 
 
 def run_poll(config: Path, state_dir: Path | None) -> int:
@@ -1662,6 +1662,8 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
             if (item := poll_updates.finding(repo.slug, pull, now))
             if (event := poll_updates.event_for(item, repo, assigned))
         )
+    if finding_targets is None:
+        STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
     for line in (*lines, *waiting):
         STDOUT.write(stamp(line, now))
     return int(failed)
@@ -1835,14 +1837,46 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Sna
     found = advance(
         delivery.settings, known, claims, reader, int(now), finding_targets=finding_targets
     )
+    if finding_targets is None:
+        sink.write(stamp({"event": "poll", "status": "dispatch-unread", "apply": True}, now))
     for line in found.lines:
         sink.write(stamp(line, now))
+    found = recheck_recovered(state / pull_claims.NAME, found, claims, finding_targets or {}, sink)
     branches = {
         n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
     }
     memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink, branches)
     poll_memory.save(state / poll_memory.NAME, memory)
     return int(found.failed or delivery_failed), found.snapshots
+
+
+def recheck_recovered(
+    path: Path,
+    found: poll_memory.Round,
+    initial: pull_claims.Claims,
+    targets: pull_claims.Claims,
+    sink: Sink,
+) -> poll_memory.Round:
+    recovered = {
+        n
+        for n in found.ready
+        if n.message is None
+        and n.number is not None
+        and n.to is not None
+        and n.kind in poll_worker.KINDS
+        and targets.get(n.repo, {}).get(n.number) == n.to
+        and initial.get(n.repo, {}).get(n.number) != n.to
+    }
+    if not recovered:
+        return found
+    try:
+        current = pull_claims.load(path)
+    except (OSError, ValueError) as exc:
+        sink.write(
+            stamp({"event": "poll", "status": "claims-unread", "error": str(exc)}, time.time())
+        )
+        return replace(found, ready=tuple(n for n in found.ready if n not in recovered))
+    return poll_worker.reroute_recovered(found, recovered, current)
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:

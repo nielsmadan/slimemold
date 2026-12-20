@@ -341,7 +341,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `update-red` | a configured bot's open, non-draft update has failed checks and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
-| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
+| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-codex-spore) supplies a recipient for PR findings |
 
 In a repository with `owners`, the agent that opened a pull request says so, since every agent opens them as `dev`:
 

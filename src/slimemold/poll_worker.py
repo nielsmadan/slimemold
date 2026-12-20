@@ -1,7 +1,7 @@
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, checked_launch
@@ -13,7 +13,7 @@ from slimemold.layout import valid_name
 from slimemold.leftover_sessions import dispatch_attempt
 from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
-from slimemold.poll_memory import Notice
+from slimemold.poll_memory import Notice, Round
 from slimemold.sync import replace_file
 
 NAME = "poll-workers.json"
@@ -92,12 +92,40 @@ def holder(row: JSON) -> Holder:
     return Holder(attempt, checked_launch(found.key, pins), found.session)
 
 
+def finding_claimants(current: Claims, slug: str, number: int) -> set[str]:
+    return {
+        owner
+        for repo, held in current.items()
+        if repo.lower() == slug.lower() and (owner := held.get(number)) is not None
+    }
+
+
+def observed_claims(settings: Settings, current: Claims) -> Claims:
+    shared = {repo.slug.lower(): repo.slug for repo in settings.repos if repo.lead is None}
+    aliases: dict[str, dict[int, str]] = {}
+    ambiguous: set[tuple[str, int]] = set()
+    for slug, held in current.items():
+        repo = shared.get(slug.lower())
+        if repo is None or repo == slug:
+            continue
+        selected = aliases.setdefault(repo, {})
+        for number, owner in held.items():
+            if selected.setdefault(number, owner) != owner:
+                ambiguous.add((repo, number))
+    return {
+        **current,
+        **{
+            repo: {
+                **{n: owner for n, owner in held.items() if (repo, n) not in ambiguous},
+                **current.get(repo, {}),
+            }
+            for repo, held in aliases.items()
+        },
+    }
+
+
 def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snapshot) -> Claims:
     shared = {repo.slug.lower(): repo for repo in settings.repos if repo.lead is None}
-    explicit: dict[tuple[str, int], set[str]] = {}
-    for slug, held in current.items():
-        for number, agent in held.items():
-            explicit.setdefault((slug.lower(), number), set()).add(agent)
     recovered: dict[str, dict[int, str]] = {}
     for row in snapshot["attempts"]:
         if row.get("retirement") not in RETIRED:
@@ -108,10 +136,35 @@ def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snaps
             repo = shared.get(slug)
             if repo is None:
                 continue
-            owners = explicit.get((slug, number), {lead})
-            if len(owners) == 1 and repo.owned_by(owner := next(iter(owners))):
-                recovered.setdefault(repo.slug, {})[number] = owner
+            if repo.owned_by(lead) and not finding_claimants(current, slug, number):
+                recovered.setdefault(repo.slug, {})[number] = lead
     return recovered
+
+
+def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> Round:
+    stored = {n.trigger_id for n in found.memory.pending if n.message is not None}
+    replacements: dict[Notice, Notice | None] = {}
+    waiting: set[Notice] = set()
+    for notice in recovered:
+        if notice.trigger_id in stored:
+            replacements[notice] = None
+            continue
+        owners = finding_claimants(claims, notice.repo, notice.number or 0)
+        if len(owners) > 1:
+            waiting.add(notice)
+        elif owners:
+            replacements[notice] = replace(notice, to=next(iter(owners)))
+
+    def moved(notices: Iterable[Notice]) -> tuple[Notice, ...]:
+        return tuple(
+            dict.fromkeys(n for old in notices if (n := replacements.get(old, old)) is not None)
+        )
+
+    return replace(
+        found,
+        memory=replace(found.memory, pending=moved(found.memory.pending)),
+        ready=moved(n for n in found.ready if n not in waiting),
+    )
 
 
 def ended(row: JSON) -> str | None:

@@ -189,9 +189,12 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     ]
 
 
-@pytest.mark.parametrize("intervening", [None, "other"])
+@pytest.mark.parametrize("intervening", [None, "before-fetch", "during-fetch"])
 def test_poll_recovers_interrupted_shared_claim_after_retirement(
-    world: World, monkeypatch: pytest.MonkeyPatch, intervening: str | None
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    intervening: str | None,
 ) -> None:
     slug = "example/project"
     world.config.write_text(f"""
@@ -238,9 +241,6 @@ owners = ["lead", "other"]
             attempt_pulls.claim_pull(world.state, (slug, 7), settings, worker.call)
 
     path = world.state / claims.NAME
-    if intervening is not None:
-        claims.save(path, {slug.upper(): {7: intervening}})
-    history = claims.load(path)
     for pid in (10, 11, 20, 21):
         del worker.table[pid]
     assert attempt_retire.retire(world.state, worker.attempt, lambda: "lead").state == "exited"
@@ -249,21 +249,71 @@ owners = ["lead", "other"]
     memory = world.memory()
     saved = replace(memory.repos[slug], red_main=MAIN_HEAD, red_main_told=("other",))
     poll_memory.save(world.state / poll_memory.NAME, replace(memory, repos={slug: saved}))
-    assert_unclaimed_reminder(world, slug)
+    assert_dispatch_claim(world.state, slug, worker.attempt)
+    if intervening != "before-fetch":
+        assert_unclaimed_reminder(world, slug)
+    if intervening is None:
+        assert_recovered_preview_and_conflict(world, slug, capsys)
+    with monkeypatch.context() as patch:
+        if intervening == "before-fetch":
+            patch.setattr(cli, "read_snapshot", lambda _: None)
+            assert_dispatch_unread_preview(world, capsys)
+        assert_failed_check_handoff(world, slug, path, intervening, patch)
+    if intervening == "before-fetch":
+        assert any(row["status"] == "dispatch-unread" and row["apply"] for row in lines(capsys))
 
+
+def assert_dispatch_unread_preview(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    lines(capsys)
+    assert main(["poll", "--config", str(world.config), "--state-dir", str(world.state)]) == 0
+    assert {row["status"] for row in lines(capsys)} >= {"dispatch-unread"}
+
+
+def assert_failed_check_handoff(
+    world: World, slug: str, path: Path, intervening: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = {slug.upper(): {7: "other"}} if intervening else {}
+    if intervening == "before-fetch":
+        claims.save(path, history)
+    if intervening == "during-fetch":
+
+        def claim_during_fetch(*args: object, **kwargs: object) -> Snapshot:
+            claims.save(path, history)
+            return world.fetch(slug, "fixture")
+
+        monkeypatch.setattr(cli, "fetch", claim_during_fetch)
     world.pulls = (pull(checks="FAILURE"),)
-    assert world.run() == 0
-    assert world.run() == 0
+    for _ in range(3):
+        assert world.run() == 0
     finding = (
         f"From the clock, about pull requests:\n- {slug}#7 has failed checks: "
         f"https://github.com/{slug}/pull/7"
     )
-    assert world.dms == [(intervening or "lead", finding)]
-    assert world.memory().repos[slug].pulls[7].agent is None
+    owner = "other" if intervening else "lead"
+    assert world.dms == [(owner, finding)]
+    assert world.memory().repos[slug].pulls[7].agent == ("other" if intervening else None)
     assert claims.load(path) == history
-    assert_dispatch_claim(world.state, slug, worker.attempt)
     if intervening is None:
         assert_reassigned_finding(world, slug, path, finding)
+
+
+def assert_recovered_preview_and_conflict(
+    world: World, slug: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.pulls = (pull(mergeable="CONFLICTING"),)
+    before = (world.state / poll_memory.NAME).read_bytes()
+    lines(capsys)
+    assert main(["poll", "--config", str(world.config), "--state-dir", str(world.state)]) == 0
+    findings = [(row.get("kind"), row.get("to")) for row in lines(capsys)]
+    assert ("conflict", ["lead"]) in findings
+    assert (world.state / poll_memory.NAME).read_bytes() == before
+    assert world.run() == 0
+    conflict = (
+        f"From the clock, about pull requests:\n- {slug}#7 conflicts with its base branch: "
+        f"https://github.com/{slug}/pull/7"
+    )
+    assert world.dms == [("lead", conflict)]
+    world.dms.clear()
 
 
 def assert_unclaimed_reminder(world: World, slug: str) -> None:
@@ -292,6 +342,21 @@ def assert_reassigned_finding(world: World, slug: str, path: Path, finding: str)
     assert world.run() == 0
     assert world.dms == [("lead", finding), ("other", finding)]
     assert claims.load(path) == {slug.upper(): {7: "other"}}
+
+
+@pytest.mark.parametrize("already_stored", [False, True])
+def test_rechecking_a_recovered_notice_keeps_retry_and_receipt_state(already_stored: bool) -> None:
+    notice = Notice("lead", "red", "o/n", 7, "h1", tries=1)
+    stored = replace(notice, message="cb_0123456789ab")
+    pending = (stored, notice) if already_stored else (notice,)
+    found = poll_memory.Round(Memory(pending=pending), (), False, (notice,))
+    routed = poll_worker.reroute_recovered(found, {notice}, {"O/N": {7: "other"}})
+    if already_stored:
+        assert routed.memory.pending == (stored,)
+        assert routed.ready == ()
+    else:
+        moved = replace(notice, to="other")
+        assert routed.memory.pending == routed.ready == (moved,)
 
 
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
