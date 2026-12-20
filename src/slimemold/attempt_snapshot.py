@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import TypedDict
 from uuid import UUID
 
+from slimemold import retirement_record
 from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, checked_id
@@ -126,17 +127,32 @@ def pull_claims(db: sqlite3.Connection) -> dict[str, list[JSON]]:
     return held
 
 
+type RetirementEvidence = tuple[object, object, object, object, object, object]
+
+
+def retirement_evidence(db: sqlite3.Connection) -> dict[str, RetirementEvidence]:
+    retirements = {}
+    if records := retirement_record.source(db):
+        for attempt, receipt, sid, requested, queued, exited, harness in db.execute(
+            f"SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at,harness FROM {records}"  # noqa: S608
+        ):
+            if attempt in retirements:
+                raise ValueError("duplicate retirement for a dispatch attempt")
+            retirements[attempt] = (receipt, sid, requested, queued, exited, harness)
+    return retirements
+
+
 def retirement_projection(
-    record: tuple[object, object, object, object, object] | None,
+    record: RetirementEvidence | None,
     state: str,
     launch: PinnedLaunch | None,
     sid: str | None,
 ) -> JSON:
     if record is None:
         return {}
-    receipt, session, requested, queued, exited = record
-    if state != "live" or launch is None or launch.key[1] != "codex" or session != sid:
-        raise ValueError("retirement lacks its pinned Codex session")
+    receipt, session, requested, queued, exited, harness = record
+    if state != "live" or launch is None or launch.key[1] != harness or session != sid:
+        raise ValueError("retirement lacks its pinned session")
     checked_id(receipt, "retirement receipt")
     positive_int(requested)
     for stamp in (s for s in (queued, exited) if s is not None):
@@ -182,17 +198,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_exits" in tables
         else set()
     )
-    retirements = (
-        {
-            attempt: (receipt, session, requested, queued, exited)
-            for attempt, receipt, session, requested, queued, exited in db.execute(
-                "SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at "
-                "FROM attempt_retirements"
-            )
-        }
-        if "attempt_retirements" in tables
-        else {}
-    )
+    retirements = retirement_evidence(db)
     pulls = pull_claims(db) if "attempt_pulls" in tables else {}
     drops = (
         {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}

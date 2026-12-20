@@ -616,7 +616,7 @@ Close supports Codex and Pi and uses the same clock and Bellhop stores under `XD
 as `spore drop`. Only the dispatching lead can close a known finish receipt.
 Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs.
 
-### Retiring an unfinished Codex spore
+### Retiring an unfinished spore
 
 From the dispatching lead's bound session, pass the **attempt ID** from `spore start`:
 
@@ -624,10 +624,12 @@ From the dispatching lead's bound session, pass the **attempt ID** from `spore s
 slimemold spore retire ATTEMPT_ID
 ```
 
-This records a retirement request for one ready, pinned Codex launch. It does not send a
+This records a retirement request for one ready, pinned Codex or Pi launch. It does not send a
 message, wake the worker, or ask it for another turn. The registered Codex host checks the
 same process generations, paired terminal, and native session as for `spore close` before
-queuing a graceful drain. The command never escalates to a forced stop.
+queuing a graceful drain. The Pi adapter polls while idle, verifies its pinned process and
+native session, and requests its own graceful shutdown once the current turn has ended.
+The command never escalates to a forced stop.
 
 Retry with the same attempt ID to recover the same retirement receipt, including after a
 lost reply or a lead restart. The JSON contains `attempt`, `receipt`, `state` and `queued`:
@@ -635,28 +637,32 @@ lost reply or a lead restart. The JSON contains `attempt`, `receipt`, `state` an
 | State | What was recorded |
 |---|---|
 | `requested` | Request saved; no close acknowledgment or verified exit. |
-| `accepted` | The paired host queued the graceful close, but the original processes have not all been verified gone. |
+| `accepted` | The host or adapter queued the graceful close, but the original processes have not all been verified gone. |
 | `exited` | The controller independently verified that every original pinned process generation is gone. |
 
-`queued` reports whether a host acknowledgment was saved, even after exit. For example,
+`queued` reports whether an acknowledgment was saved, even after exit. For example,
 `exited` with `queued: false` does not attribute the exit to the request. An incomplete
 process snapshot cannot verify exit. If the check fails after the request was saved,
 the command exits nonzero, prints the saved receipt and its last known state, and tells
 you to retry the same attempt ID.
 
-**The already-running Codex host must support retirement.** A host started with an older
-build reads only finish-close requests; upgrading the lead's CLI does not update that
-process. On such a live host retirement stays `requested` without an acknowledgment.
-That state also covers a capable host that has not verified the pinned pair. There is no
-fallback that resumes, replaces, or forces the worker to stop.
+**The Codex host or Pi adapter must support retirement at launch.** A session started
+with an older build reads only finish-close requests. Upgrading the CLI leaves retirement
+`requested` while that session is running. The same state covers a busy Pi session or
+a host or adapter still verifying the original launch. There is no fallback that resumes,
+replaces, or forces the worker to stop.
+
+After rollback to the preceding build, the clock still lists the pinned Pi attempt and
+other workers. Its inventory omits Pi retirement, so it can still route new findings to
+the original Pi session while that session is live.
 
 Retirement is not a drop, an acceptance, or a finish. The dispatch, original session,
-claimed PRs, and any earlier evidence remain on record. After retirement, new PR findings
-for those claims go to the lead; previously sent or stored Bellhop messages are not recalled.
+claimed PRs, and any earlier evidence remain on record. A clock with retirement support routes
+new PR findings for those claims to the lead; previously sent or stored Bellhop messages are not recalled.
 If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
 it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
 can only be replayed by the original live worker. A retirement receipt cannot be used with
-`spore close`. This command does not support Pi or Claude.
+`spore close`.
 
 Retirement checks the lead and dispatch against the two stores under the same XDG state
 root. Use private, launcher-owned stores; symlinks under that root cannot substitute one

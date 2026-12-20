@@ -286,11 +286,11 @@ def test_retire_recovers_request_queue_and_independent_exit_after_lost_replies(
         ).fetchone() == (0, 0, 0)
 
 
-def test_retire_refuses_foreign_non_codex_unknown_or_finished_attempts(
+def test_retire_refuses_foreign_unsupported_unknown_or_finished_attempts(
     case: Case, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     directory = case.worker.directory
-    other = Worker(directory, "pi", monkeypatch, task="other", first_process=(70, STAMP))
+    other = Worker(directory, "claude", monkeypatch, task="other", first_process=(70, STAMP))
     assert other.check().state == "waiting"
     assert other.answer().state == "ready"
     waiting = Worker(directory, "codex", monkeypatch, task="waiting", first_process=(90, STAMP))
@@ -299,7 +299,7 @@ def test_retire_refuses_foreign_non_codex_unknown_or_finished_attempts(
     bind_lead(case, 60, "foreign")
     for lead, attempt, error in (
         (60, case.worker.attempt, "only the dispatching lead"),
-        (50, other.attempt, "requires a pinned Codex launch"),
+        (50, other.attempt, "requires a pinned Codex or Pi launch"),
         (50, waiting.attempt, "expected a ready dispatch attempt"),
         (50, uuid4().hex, "expected a ready dispatch attempt"),
         (50, case.worker.attempt, "already finished; use spore close"),

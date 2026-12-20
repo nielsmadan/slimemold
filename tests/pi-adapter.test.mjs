@@ -134,3 +134,36 @@ for (const reason of ['quit', 'reload']) {
     }), { cancel: true });
   });
 }
+
+for (const obstacle of ['turn started during lookup', 'unreadable store']) {
+  test('Pi retries a blocked receipt lookup: ' + obstacle, {timeout: 2000}, async t => {
+    const handlers = {};
+    const session = 'a342a07c-5be6-4305-ba2a-c0109f4890ce';
+    const receipt = 'f'.repeat(32);
+    let idle = true, lookups = 0, shutdowns = 0;
+    const retried = new Promise(resolve => {
+      registerSporeClose({on: (name, handler) => {handlers[name] = handler;}},
+        'spore-' + session.replaceAll('-', ''), async (_session, ack) => {
+          if (ack) {resolve(ack); return ack;}
+          if (++lookups === 1) {
+            if (obstacle === 'unreadable store') throw Error('unreadable');
+            idle = false;
+          }
+          return receipt;
+        }, {interval: 1});
+    });
+    const ctx = {
+      sessionManager: {getSessionId: () => session},
+      isIdle: () => { const before = idle; idle = true; return before; },
+      shutdown: () => {shutdowns++;},
+    };
+    const keepAlive = setInterval(() => {}, 100);
+    t.after(() => {
+      handlers.session_shutdown({reason: 'quit'});
+      clearInterval(keepAlive);
+    });
+    handlers.session_start({}, ctx);
+    assert.equal(await retried, receipt);
+    assert.deepEqual({lookups, shutdowns}, {lookups: 2, shutdowns: 1});
+  });
+}
