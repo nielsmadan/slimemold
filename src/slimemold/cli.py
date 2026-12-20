@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -40,6 +40,7 @@ from slimemold import (
     launch_retention,
     leftover_alerts,
     leftover_coverage,
+    poll_idle,
     poll_memory,
     poll_updates,
     poll_worker,
@@ -73,7 +74,7 @@ from slimemold.alerts import (
 from slimemold.alerts import lock as alerts_lock
 from slimemold.attempt_snapshot import read_snapshot, read_version
 from slimemold.bindings import BINDINGS_FILE, binding_store
-from slimemold.clock_io import ServiceError, Services, child_environment, inventory
+from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     Progress,
     Sources,
@@ -1617,11 +1618,11 @@ def poll_claim_inputs(
     return observed, targets, poll_worker.claim_conflicts(conflicts)
 
 
-def run_poll(config: Path, state_dir: Path | None) -> int:
+def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
-        state = clock_state_dir(state_dir)
+        state = paths.state_dir
         claims, finding_targets, diagnostics = (
             poll_claim_inputs(settings, state) if settings else ({}, {}, [])
         )
@@ -1674,7 +1675,8 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
         STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
     for line in (*diagnostics, *lines, *waiting):
         STDOUT.write(stamp(line, now))
-    return int(failed)
+    idle_failed = preview_idle(config, paths, recipients, deadline)
+    return int(failed or idle_failed)
 
 
 @dataclass(frozen=True)
@@ -1693,7 +1695,7 @@ def run_poll_job(
 ) -> int:
     config = args.config or paths.config_home / "slimemold/poll.toml"
     if not args.apply:
-        return run_poll(config, paths.state_dir)
+        return run_poll(config, paths, recipients)
     settings = load_poll(config)
     if settings is None:
         sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
@@ -1707,6 +1709,15 @@ def run_poll_job(
             recipients = recipients & loaded.clock_recipients
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
     deadline = time.monotonic() + POLL_SECONDS
+    result = ordinary_round(config, delivery, sink, deadline)
+    if result is None:
+        return 0
+    idle_failed = run_idle_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
+    return int(bool(result) or idle_failed)
+
+
+def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> int | None:
+    paths = delivery.paths
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
@@ -1725,7 +1736,7 @@ def run_poll_job(
                     return code
         except BlockingIOError:
             sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
-            return 0
+            return None
         try:
             updates_delivery = replace(
                 delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
@@ -1975,8 +1986,11 @@ class Posting:
                     "event": "poll",
                     "status": "sent",
                     "kind": notice.kind,
-                    "repo": notice.repo,
-                    "number": notice.number,
+                    **(
+                        {"task": notice.repo, "attempt": poll_idle.attempt(notice)}
+                        if notice.kind == poll_idle.KIND
+                        else {"repo": notice.repo, "number": notice.number}
+                    ),
                     "target": target,
                     "message": message,
                     "apply": True,
@@ -2114,20 +2128,25 @@ class Posting:
             message, state, error = None, FAILED, str(exc)
         self.settle(letter.notices, target, state, message, error)
 
-    def send_due(self, due: Sequence[Notice], branches: Mapping[str, str | None] | None) -> None:
-        for letter in letters(due, branches):
+    def available[T](self, items: Iterable[T], recipient: Callable[[T], str | None]) -> Iterator[T]:
+        for item in items:
             if self.out_of_time():
                 break
-            reason = held(self.delivery, letter.to)
+            target = recipient(item)
+            reason = held(self.delivery, target)
             if reason == "paused":
                 self.note("paused", waiting=len(self.pending))
                 break
             if reason is not None:
-                self.note(reason, target=letter.to)
+                self.note(reason, target=target)
                 continue
             if not self.delivery.round_is_current():
                 self.note("superseded", waiting=len(self.pending))
                 break
+            yield item
+
+    def send_due(self, due: Sequence[Notice], branches: Mapping[str, str | None] | None) -> None:
+        for letter in self.available(letters(due, branches), lambda letter: letter.to):
             self.post(letter)
 
     def send_findings(
@@ -2220,6 +2239,175 @@ def deliver_updates(
     if posting.pending != ledger.pending:
         persist(posting.pending, ())
     return posting.failed
+
+
+def idle_recipients(paths: ClockPaths, allowed: frozenset[str] | None) -> frozenset[str]:
+    sync = paths.config_home / "slimemold/config.toml"
+    configured = load_settings(sync, account_home=paths.home).clock_recipients
+    return configured if allowed is None else configured & allowed
+
+
+def preview_idle(
+    config: Path, paths: ClockPaths, allowed: frozenset[str] | None, deadline: float
+) -> bool:
+    try:
+        threshold = poll_idle.settings(config.with_name(poll_idle.CONFIG))
+        if threshold is None:
+            return False
+        ledger = poll_idle.load(paths.state_dir / poll_idle.NAME)
+        recipients = idle_recipients(paths, allowed)
+        watch = poll_idle.Watch.open(paths.state_dir, paths.env, deadline)
+        samples = watch.observe(recipients, threshold) if watch else None
+        if samples is None:
+            return False
+        waiting = poll_idle.unsent(ledger)
+        for key, seen in samples.items():
+            if seen.notice:
+                notice = poll_idle.reusable(waiting.get(key), seen.notice)
+                STDOUT.write(
+                    stamp(
+                        {
+                            "event": "poll",
+                            "status": "preview",
+                            "kind": notice.kind,
+                            "task": notice.repo,
+                            "attempt": key,
+                            "idle_minutes": seen.minutes,
+                            "to": [notice.to],
+                            "trigger": notice.trigger_id,
+                        },
+                        time.time(),
+                    )
+                )
+        return False
+    except (ValueError, OSError) as exc:
+        to_stderr(json.dumps(error_event("poll", exc)))
+        return True
+
+
+def run_idle_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
+    switch = config.with_name(poll_idle.CONFIG)
+    state = delivery.paths.state_dir
+    try:
+        if not switch.exists() and not (state / poll_idle.NAME).exists():
+            return False
+        with alerts_lock(state / "worker-idle.lock"):
+            return deliver_idle(switch, delivery, sink, deadline)
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError) as exc:
+        update_error(sink, "worker-idle-error", exc)
+        return True
+
+
+@dataclass
+class IdleQueue:
+    path: Path
+    ledger: poll_idle.Ledger
+    sink: Sink
+
+    def advance(self, current: poll_idle.Ledger) -> None:
+        if current == self.ledger:
+            return
+        for n in self.ledger.pending:
+            if n not in current.pending:
+                self.sink.write(
+                    stamp(
+                        {
+                            "event": "poll",
+                            "status": "withdrawn",
+                            "task": n.repo,
+                            "attempt": poll_idle.attempt(n),
+                            "trigger": n.trigger_id,
+                        },
+                        time.time(),
+                    )
+                )
+        poll_idle.save(self.path, current)
+        self.ledger = current
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        self.ledger = poll_idle.settled(self.ledger, pending, finished)
+        poll_idle.save(self.path, self.ledger)
+
+
+def deliver_idle(switch: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
+    path = delivery.paths.state_dir / poll_idle.NAME
+    queue = IdleQueue(path, poll_idle.load(path), sink)
+    send_until = deadline - BOARD_SECONDS
+    posting = Posting(delivery, sink, queue.ledger.pending, queue.persist, time.time(), send_until)
+    groups = list(stored(queue.ledger.pending).items())
+    later = posting.reconcile(groups, (time.monotonic() + send_until) / 2)
+    try:
+        send_idle(switch, queue, posting)
+    except (OSError, ValueError) as exc:
+        update_error(sink, "worker-idle-error", exc)
+        posting.failed = True
+    posting.finish_receipts(later)
+    if posting.pending != queue.ledger.pending:
+        queue.persist(posting.pending, ())
+    return posting.failed
+
+
+def idle_send_gate(delivery: PollDelivery, target: str | None) -> str | None:
+    allowed = delivery.services.clock_recipients
+    if delivery.as_clock:
+        policy = service_policy.installed_policy()
+        if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
+            return "paused"
+        allowed = (allowed or frozenset()) & policy.recipients
+    if target is None or target not in idle_recipients(delivery.paths, allowed):
+        return "recipient-removed"
+    return "restart-window" if restart_near(delivery.jobs, [target], time.time()) else None
+
+
+def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
+    delivery = posting.delivery
+    paths = delivery.paths
+    threshold = poll_idle.settings(switch)
+    if threshold is None:
+        queue.advance(poll_idle.disabled(queue.ledger))
+        posting.pending = queue.ledger.pending
+        return
+    watch = poll_idle.Watch.open(paths.state_dir, paths.env, posting.deadline)
+    if watch is None:
+        return
+    recipients = idle_recipients(paths, delivery.services.clock_recipients)
+    samples = watch.observe(recipients, threshold)
+    if samples is None:
+        return
+    current, ready = poll_idle.advance(queue.ledger, samples)
+    queue.advance(current)
+    posting.pending = queue.ledger.pending
+    for notice in posting.available(ready, lambda n: n.to):
+        key = poll_idle.attempt(notice)
+        fresh = watch.observe(recipients, threshold, only=key)
+        if fresh is None:
+            break
+        current_threshold = poll_idle.settings(switch)
+        if current_threshold != threshold:
+            if current_threshold is None:
+                queue.advance(poll_idle.disabled(queue.ledger))
+                posting.pending = queue.ledger.pending
+            break
+        hold = idle_send_gate(delivery, notice.to)
+        if hold == "paused":
+            posting.note(hold, target=notice.to)
+            break
+        if hold == "recipient-removed":
+            fresh[key] = poll_idle.Sample("excluded")
+        samples.update(fresh)
+        current, still_due = poll_idle.advance(queue.ledger, samples)
+        queue.advance(current)
+        posting.pending = queue.ledger.pending
+        if notice not in still_due or posting.out_of_time():
+            continue
+        if hold == "restart-window":
+            posting.note(hold, target=notice.to)
+            continue
+        if not watch.current():
+            break
+        posting.post(Letter(notice.to, (notice,), poll_idle.body(notice, fresh[key].minutes)))
 
 
 def run_start_check() -> int:

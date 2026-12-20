@@ -22,6 +22,7 @@ START_PROMPT = (
 )
 HISTORY_LIMIT = 100
 CLOCK = "slimemold-clock"
+BOARD_SECONDS = 12
 LAUNCH_TIMEOUT = 105
 EXIT_STEP = (
     "in Codex call the no-argument slimemold.exit tool; otherwise run `slimemold exit` "
@@ -231,7 +232,7 @@ class Services:
     env: Mapping[str, str]
     clock_recipients: frozenset[str] | None = None
 
-    def call(self, *args: str, timeout: float = 12) -> JSON:
+    def call(self, *args: str, timeout: float = BOARD_SECONDS) -> JSON:
         return request(args, self.env, timeout)
 
     def check_recipient(self, agent: str) -> None:
