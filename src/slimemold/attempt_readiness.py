@@ -186,7 +186,9 @@ def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process
     return table
 
 
-def reports_generation(call: Call, harness: str, sid: str, pin: ProcessPin) -> bool:
+def reports_generation(
+    call: Call, harness: str, sid: str, pin: ProcessPin, *, settled: bool = False
+) -> bool:
     report = call(("hooklinesinker", "sessions", "--json"))
     if (
         type(report.get("protocol")) is not int
@@ -221,7 +223,15 @@ def reports_generation(call: Call, harness: str, sid: str, pin: ProcessPin) -> b
         or row["protocol"] != 1
     ):
         raise RouteMismatch("native session reports a different process generation")
-    return True
+    if not settled:
+        return True
+    activity = row.get("activity")
+    return (
+        row.get("phase") == "idle"
+        and isinstance(activity, dict)
+        and type(activity.get("subagents")) is int
+        and activity["subagents"] == 0
+    )
 
 
 def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> str | None:
