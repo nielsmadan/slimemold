@@ -267,6 +267,27 @@ def test_a_restart_that_asked_a_running_session_to_exit_still_launches_its_repla
     assert case.backend.launches == [f"schedule {case.slot.key}:0"]
 
 
+def test_a_restart_whose_notice_was_never_stored_is_held_when_its_session_ends_by_itself(
+    case: TickCase,
+) -> None:
+    earlier = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.save(earlier, Intent("restart", OLD))
+    case.backend.view = Snapshot(NEW, frozenset({OLD, NEW}))
+    case.backend.unknown_reply = True
+    assert case.tick() == 1
+    pending = case.journal.pending(case.slot)
+    assert pending is not None and (pending.old, pending.message) == (NEW, None)
+    case.backend.unknown_reply = False
+    case.backend.view = Snapshot(None, frozenset({OLD}))
+    assert case.tick(1) == 0
+    event = json.loads(case.output[-2])
+    assert (event["status"], event["reason"]) == (
+        "deferred",
+        "previous restart teardown not confirmed",
+    )
+    assert case.backend.launches == []
+
+
 def test_pending_restarts_can_leave_out_the_slot_that_asks(case: TickCase) -> None:
     own = Intent("restart", "own-session")
     case.journal.save(case.slot, own)
