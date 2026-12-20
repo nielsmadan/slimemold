@@ -125,7 +125,7 @@ class Journal:
         path = self.file("pending", slot)
         return Intent.load(path) if path.exists() else None
 
-    def pending_restarts(self, agent: str) -> Iterator[Intent]:
+    def pending_restarts(self, agent: str, apart_from: Slot | None = None) -> Iterator[Intent]:
         directory = self.root / "pending"
         try:
             paths = list(directory.iterdir())
@@ -136,6 +136,7 @@ class Journal:
             if (
                 name == agent
                 and STAMP.fullmatch(stamp)
+                and (apart_from is None or path != self.file("pending", apart_from))
                 and not (self.root / "fired" / path.name).is_file()
             ):
                 intent = Intent.load(path)
