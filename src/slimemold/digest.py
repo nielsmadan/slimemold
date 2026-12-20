@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from pathlib import Path
 
+from slimemold import reviewed_merges
 from slimemold.layout import valid_name
 from slimemold.updates import Entry, Leftover
 
@@ -20,6 +21,7 @@ OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 FILES_ROOM = 300
 UPDATES_ROOM = 250
+MERGES_ROOM = 450
 UPDATES_OLD = 26 * 3600
 UPDATES_SHOWN = 2
 UPDATE_LINE = 80
@@ -58,6 +60,8 @@ class Sources:
     backlog: Backlog | None
     notes: Mapping[str, str | None]
     updates: Mapping[str, Entry] = field(default_factory=dict)
+    maintainer_label: str | None = None
+    merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -281,18 +285,18 @@ def done_part(titles: Sequence[str]) -> tuple[list[str], list[str]]:
     return lines, list(titles[kept:])
 
 
-def plan_part(items: Sequence[str]) -> list[str]:
+def plan_part(items: Sequence[str], room: int = OPEN_ROOM) -> list[str]:
     if not items:
         return ["Nothing is open in the plan."]
     lines = [cut(item, LINE) for item in items]
-    return part("The plan, in order:", lines, OPEN_ROOM, "and {count} more open items")[0]
+    return part("The plan, in order:", lines, room, "and {count} more open items")[0]
 
 
-def next_part(notes: Mapping[str, str | None]) -> list[str]:
+def next_part(notes: Mapping[str, str | None], budget: int = NEXT_ROOM) -> list[str]:
     if not notes:
         return []
     heading = "Next:"
-    room = NEXT_ROOM - len(heading) - 1 - MORE
+    room = budget - len(heading) - 1 - MORE
     shown = list(notes.items())[: room // SHORTEST_NEXT]
     each = min(NEXT, room // len(shown) - 1)
     more = [f"and {len(notes) - len(shown)} more"] if len(notes) > len(shown) else []
@@ -340,6 +344,49 @@ def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:
     return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
 
 
+def merges_part(
+    sources: Sources, reported: Sequence[str]
+) -> tuple[list[str], list[str], list[str]]:
+    if sources.maintainer_label is None:
+        return [], list(reported), []
+    done = set(reported)
+    kept = []
+    groups: dict[tuple[str, bool], list[reviewed_merges.Item]] = {}
+    for repo, record in sorted(sources.merges.items()):
+        for item in sorted(record.waiting, key=lambda i: (i.day, i.number)):
+            if (ref := item.ref(repo)) in done:
+                kept.append(ref)
+            else:
+                groups.setdefault(
+                    (repo, item.unreadable or record.label != sources.maintainer_label), []
+                ).append(item)
+    if not groups:
+        return [], kept, []
+    heading = f"Merged without review by {sources.maintainer_label} after an independent review"
+    lines, shown = [heading], []
+    room = MERGES_ROOM - len(heading) - MORE - 1
+    for (repo, unreadable), items in sorted(
+        groups.items(), key=lambda pair: (pair[1][0].day, pair[0])
+    ):
+        name = cut(repo.partition("/")[2], 100)
+        line = f"{name}: " + ("no readable summary on " if unreadable else "")
+        named: list[str] = []
+        for item in items:
+            fragment = (", " if named else "") + f"#{item.number}"
+            if len(line) + len(fragment) > min(LINE, room):
+                break
+            line += fragment
+            named.append(item.ref(repo))
+        if named:
+            lines.append(line)
+            shown.extend(named)
+            room -= len(line) + 1
+    remaining = sum(map(len, groups.values())) - len(shown)
+    if remaining:
+        lines.append(f"{remaining} more follow in the next digest.")
+    return lines, kept, shown
+
+
 def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
     title = [f"Slime Mold, {now:%A %Y-%m-%d}"]
     return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
@@ -357,16 +404,28 @@ def draft(
     found = {**files} if backlog is None else {**files, source: list(backlog.done)}
     kept = {source: seen[source]} if settings.backlog and backlog is None and source in seen else {}
     based = {**{key: seen.get(key, names) for key, names in found.items()}, **kept}
+    previous_refs = seen.get(reviewed_merges.SEEN, [])
+    if previous_refs:
+        based[reviewed_merges.SEEN] = previous_refs
     current = Progress(None if progress is None else progress.sent, based)
     if not due(settings, current, now):
         return current
+    merges, acknowledged, shown = merges_part(sources, previous_refs)
+    based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
+    if acknowledged:
+        based[reviewed_merges.SEEN] = acknowledged
     finished, held = ([], []) if backlog is None else done_part(fresh(based[source], backlog.done))
-    board = [finished, plan_part(backlog.open)] if backlog else [[UNREADABLE]]
+    board = (
+        [finished, plan_part(backlog.open, OPEN_ROOM - (200 if merges else 0))]
+        if backlog
+        else [[UNREADABLE]]
+    )
     text = compose(
         [
             *(board if settings.backlog else []),
-            next_part(sources.notes),
+            next_part(sources.notes, NEXT_ROOM - (250 if merges else 0)),
             updates_part(sources.updates, now),
+            merges,
             files_part(added(based, files)),
         ],
         now,
@@ -375,4 +434,6 @@ def draft(
         key: sorted({*names, *found.get(key, [])} - set(held if key == source else []))
         for key, names in based.items()
     }
+    if shown:
+        reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
     return Progress(current.sent, based, Pending(f"{now:%Y-%m-%d}", settings.room, text, reported))

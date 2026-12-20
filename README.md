@@ -284,12 +284,13 @@ sample = "~/team/notes/sample.md"
 
 `room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to five parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to six parts:
 
 - **What was finished.** The entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** The items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
 - **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), while `updates.toml` exists: the first two updates with their number and why they wait, a count of the rest, and a note when the repository could not be read, has more open pull requests than were read, or was last read more than 26 hours ago. A line stays within 80 characters by naming fewer updates, down to the bare count, never by dropping the count or a note; so at least two repositories are named, and further ones are counted. The part is left out when nothing waits, and repeats each day until the updates are merged or closed.
+- **Merged without review by the maintainer after an independent review.** With [reviewed merge summaries](#reviewed-merge-summaries) enabled, the heading uses the configured maintainer label. A line such as `project: #129, #131` lists the merges whose opening summary says the maintainer was not needed and a closer look was. A separate line such as `project: no readable summary on #140` accounts for a missing or malformed summary. Only numbers printed in a delivered digest count as reported. The section has 450 characters, including its heading and overflow count. Numbers that do not fit wait for the next digest, as do the numbers in an undeliverable digest. An empty section is omitted.
 - **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
 
 A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
@@ -363,6 +364,22 @@ GitHub withdraws a review request as soon as the person reviews or comments. So 
 The preview reads `poll.json` without changing it and takes from it what decides who reviews: for each pull request its agent, the reviewer already selected and whether the maintainer is involved, and for a pull request it has not seen yet the turn counters, read in the order the next run will read the repositories. A selected reviewer has not necessarily been told: a first look or a waiting notice records the selection too. Everything else the preview prints as a first run would, whether or not it was sent before.
 
 A merge tells the pull request's agent and the `merged` agents once; the preview leaves past merges out. After a long gap the merged pull requests are read back to the last one remembered, up to about a thousand or until time runs out. If that does not reach it, no merge is reported and the place is kept, so the next run reads again. Titles and other free-form text from GitHub stay out of findings. The standalone messages below can include a validated target branch.
+
+### Reviewed merge summaries
+
+To include independently reviewed merges in the daily digest, put a file named `reviewed-merges.toml` beside `poll.toml` and `digest.toml`:
+
+```toml
+maintainer_label = "Pat"
+```
+
+Use the name as written in the pull request summary (1–64 printable characters). The first complete poll of each repository with this file present takes its current merges as past. Subsequent polls record only pull requests opened by `dev`. The two routing answers describe the review route; the poll does not verify review history.
+
+The ordinary merged-pull-request query and each page after a gap also request the description. Parsing reads at most its first 8 KiB. It expects an opening `## Reviewed` heading, a blank line and seven marked lines labelled **For Pat**, **What**, **Why**, **Review**, **Findings**, **QA**, **Look closer**, in that order. The first and last answers must begin with a literal `Yes` or `No`. Only `No` followed by `Yes` and unreadable summaries enter the digest. The poll keeps no title, description or explanation from a merged pull request. A missing description counts as unreadable. If the enhanced query fails, the poll retries that page with its ordinary query once if time remains, then uses ordinary queries for the rest of the repository. Merges read without descriptions count as unreadable. If the time budget expires before the fallback, the repository waits for the next run. An incomplete traversal also holds the merge cursor. If two PRs in one repository merge in the same second and the second is first seen in a later poll, the ordinary merge notice and this list both miss that second PR.
+
+The poll saves its ordinary memory first. In `reviewed-merges.json` it then keeps each repository's classification label, cursor and outstanding PR numbers, merge dates and unreadable flags. The digest saves the numbers it actually lists with its pending message; a successful poll drops numbers acknowledged in `digest.json`. A failure to read or save the merge list produces a `reviewed-merges-error` and fails the run after the ordinary round has completed. Merges from that failed update are skipped. A digest that cannot read the option or list reports the error and delivers its other sections. If the configured name changes, outstanding entries under the former name appear as unreadable for the new name. Ownership is determined by the configured developer account at collection time. Removing the option disables collection and the next poll removes the list.
+
+Before rolling back, leave both existing state files in place. Build `59c2d80` ignores the separate option and list, reads `poll.json` as before and can deliver a saved digest, including its merge section, unchanged. No keys need removing from existing config files. For a later upgrade, let outstanding merges go through the digest and a subsequent poll before rolling back: the older clock does not collect merges or prune this list, and its later digest drafts forget the merge acknowledgements.
 
 ### Dependency updates
 

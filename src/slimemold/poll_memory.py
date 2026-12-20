@@ -8,6 +8,7 @@ from slimemold.poll import (
     Event,
     Known,
     Outcome,
+    ReadDeadline,
     Repo,
     RepoMemory,
     Seen,
@@ -284,6 +285,10 @@ def surveyed(
         before = done.repos.get(repo.slug)
         try:
             snapshot = reader.read(repo, before.merged_at if before else None)
+        except ReadDeadline:
+            done.resume = done.resume or repo.slug
+            done.line("skipped", repo)
+            continue
         except reader.unreachable as exc:
             done.silent += 1
             done.line("unreachable", repo, error=str(exc))

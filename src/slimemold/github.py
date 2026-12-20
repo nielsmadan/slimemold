@@ -7,7 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
 
-from slimemold.poll import Merge, Pull, Review, Snapshot, branch_name
+from slimemold import reviewed_merges
+from slimemold.poll import Merge, Pull, ReadDeadline, Review, Snapshot, branch_name
 
 URL = "https://api.github.com/graphql"
 TIMEOUT = 10
@@ -198,11 +199,21 @@ def update_fields(node: Mapping[str, object], notify: bool) -> dict[str, object]
     }
 
 
-def merged(connection: Mapping[str, object]) -> tuple[tuple[Merge, ...], str, str | None]:
+def merged(
+    connection: Mapping[str, object], label: str | None = None
+) -> tuple[tuple[Merge, ...], str, str | None]:
     nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
     cursor = None if whole(connection) else str(connection["pageInfo"]["endCursor"])  # type: ignore[index]
     return (
-        tuple(Merge(int(n["number"]), login(n), str(n["mergedAt"])) for n in nodes),  # type: ignore[call-overload]
+        tuple(
+            Merge(
+                int(n["number"]),  # type: ignore[call-overload]
+                login(n),
+                str(n["mergedAt"]),
+                reviewed_merges.answers(n.get("body"), label) if label else None,
+            )
+            for n in nodes
+        ),
         min((str(n["updatedAt"]) for n in nodes), default=""),
         cursor,
     )
@@ -228,11 +239,14 @@ def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T
 
 
 def first_page(
-    found: Mapping[str, object], updates: bool = False, notify: bool = False
+    found: Mapping[str, object],
+    updates: bool = False,
+    notify: bool = False,
+    label: str | None = None,
 ) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
-    merges, oldest, cursor = merged(found["merged"])  # type: ignore[arg-type]
+    merges, oldest, cursor = merged(found["merged"], label)  # type: ignore[arg-type]
     snapshot = Snapshot(
         main=str(head["oid"]),
         branch=branch_name(found["defaultBranchRef"].get("name")),  # type: ignore[attr-defined]
@@ -266,24 +280,70 @@ def asking(slug: str, token: str, send: Post) -> Ask:
     return ask
 
 
-def fetch(
+def optional_bodies(reply: object) -> object:
+    if not isinstance(reply, dict) or not (errors := reply.get("errors")):
+        return reply
+    if not isinstance(errors, list):
+        return reply
+    remaining = []
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        match path:
+            case ["repository", "merged", "nodes", int(index), "body"] if (
+                type(index) is int and index >= 0
+            ):
+                pass
+            case _:
+                remaining.append(error)
+                continue
+        try:
+            if reply["data"]["repository"]["merged"]["nodes"][index].get("body") is not None:
+                return reply
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return reply
+    return {**reply, "errors": remaining}
+
+
+def fetch(  # noqa: PLR0913
     slug: str,
     token: str,
     send: Post = post,
     since: str | None = None,
     expired: Callable[[], bool] = lambda: False,
+    *,
+    label: str | None = None,
 ) -> Snapshot:
     ask = asking(slug, token, send)
-    found, oldest, cursor = repository(ask(QUERY, {}), first_page)
+
+    def page[T](
+        query: str,
+        variables: dict[str, str | int],
+        parse: Callable[[Mapping[str, object], str | None], T],
+    ) -> T:
+        nonlocal label
+        if label:
+            enriched = query.replace("number mergedAt", "number body mergedAt")
+            try:
+                return repository(
+                    optional_bodies(ask(enriched, variables)), lambda data: parse(data, label)
+                )
+            except (ValueError, Unreachable):
+                if expired():
+                    raise ReadDeadline from None
+                label = None
+        return repository(ask(query, variables), lambda data: parse(data, None))
+
+    found, oldest, cursor = page(QUERY, {}, lambda data, label: first_page(data, label=label))
     merges = found.merges
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
             break
-        page, oldest, cursor = repository(
-            ask(EARLIER, {"after": cursor}),
-            lambda earlier: merged(earlier["merged"]),  # type: ignore[arg-type]
+        earlier_merges, oldest, cursor = page(
+            EARLIER,
+            {"after": cursor},
+            lambda earlier, label: merged(earlier["merged"], label),  # type: ignore[arg-type]
         )
-        merges = (*merges, *page)
+        merges = (*merges, *earlier_merges)
     cut = since is not None and cursor is not None and oldest > since
     return replace(found, merges=merges, merges_cut=cut)
 

@@ -1,0 +1,346 @@
+import json
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from slimemold import cli, github, reviewed_merges
+from slimemold.alerts import Alert, Retained
+
+HEADING = "Merged without review by Pat (Jr.) after an independent review"
+
+
+def block(first: str = "No", last: str = "Yes", note: str = "details") -> str:
+    return "\r\n".join(
+        [
+            "## Reviewed",
+            "",
+            f"✅ **For Pat (Jr.):** {first} {note}\\",
+            "✅ **What:** change\\",
+            "✅ **Why:** reason\\",
+            "✅ **Review:** independent\\",
+            "✅ **Findings:** zero\\",
+            "✅ **QA:** checked\\",
+            f"⚠️ **Look closer:** {last} {note}",
+        ]
+    )
+
+
+def merge(number: int, body: object, author: str = "dev") -> dict[str, object]:
+    at = f"2027-01-02T{number // 3600:02}:{number // 60 % 60:02}:{number % 60:02}Z"
+    return {
+        "number": number,
+        "mergedAt": at,
+        "updatedAt": at,
+        "author": {"login": author},
+        "body": body,
+    }
+
+
+class Clock:
+    def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
+        self.config = path / "config/slimemold"
+        self.config.mkdir(parents=True)
+        self.state = path / "state"
+        self.paths = cli.ClockPaths(path, self.config.parent, self.state, {})
+        (self.config / "poll.toml").write_text(
+            'dev = "dev"\nmaintainer = "pat"\nalerts_room = "room"\n'
+            '[repo."org/project"]\nowners = ["agent"]\nreview = "author"\n'
+        )
+        (self.config / "digest.toml").write_text('room = "digest"\nat = "00:00"')
+        self.pages: list[list[dict[str, object]]] = [[]]
+        self.calls: list[tuple[int, bool]] = []
+        self.errors: list[dict[str, object]] = []
+        self.reject: int | None = None
+        self.deliveries: list[Alert] = []
+        self.failure: Exception | None = None
+        patch.setenv("GH_TOKEN_ORG", "fixture")
+        patch.setenv("XDG_CONFIG_HOME", str(self.config.parent))
+        patch.setattr(cli, "fetch", partial(github.fetch, send=self.post))
+        patch.setattr(cli, "send", self.send)
+
+    def enable(self) -> None:
+        (self.config / reviewed_merges.CONFIG).write_text('maintainer_label = "Pat (Jr.)"')
+
+    def post(self, payload: bytes, token: str) -> bytes:
+        request = json.loads(payload)
+        index = int(request["variables"].get("after", 0))
+        bodies = " body " in request["query"]
+        self.calls.append((index, bodies))
+        if self.reject == index and bodies:
+            return b'{"errors":[{"message":"refused fixture field"}]}'
+        nodes = self.pages[index]
+        merged = {
+            "nodes": nodes
+            if bodies
+            else [{k: v for k, v in n.items() if k != "body"} for n in nodes],
+            "pageInfo": {"hasNextPage": index + 1 < len(self.pages), "endCursor": str(index + 1)},
+        }
+        repository = {
+            "defaultBranchRef": {
+                "target": {
+                    "oid": "head",
+                    "statusCheckRollup": None,
+                    "checkSuites": {"nodes": []},
+                    "associatedPullRequests": {"nodes": []},
+                }
+            },
+            "open": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "merged": merged,
+        }
+        return json.dumps(
+            {"data": {"repository": repository}, "errors": self.errors if bodies else []}
+        ).encode()
+
+    def send(self, room: str, alert: Alert, *args: object, **kwargs: object) -> None:
+        self.deliveries.append(alert)
+        if self.failure:
+            raise self.failure
+
+    def poll(self) -> int:
+        return cli.main(["poll", "--apply", "--state-dir", str(self.state)])
+
+    def digest(self, day: int) -> list[str]:
+        cli.send_digest(self.paths, datetime(2027, 1, day, 9))
+        return self.deliveries[-1].text.splitlines()
+
+
+@pytest.fixture
+def clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Clock:
+    return Clock(tmp_path, monkeypatch)
+
+
+def test_opt_in_baselines_then_classifies_only_owned_merges(clock: Clock) -> None:
+    clock.pages = [[merge(1, block())]]
+    assert clock.poll() == 0
+    assert clock.calls == [(0, False)]
+    assert not (clock.state / reviewed_merges.LIST).exists()
+    assert clock.digest(1) == ["Slime Mold, Friday 2027-01-01"]
+    clock.enable()
+    clock.pages[0].append(merge(2, block()))
+    assert clock.poll() == 0
+    clock.pages = [
+        [
+            merge(3, block()),
+            merge(4, block(first="Yes")),
+            merge(5, block(last="No")),
+            merge(6, None),
+            merge(7, block(first="Nobody")),
+            merge(8, block(last="Yesterday")),
+            merge(9, block(), "dependency-bot"),
+            merge(10, "preamble\n" + block()),
+        ]
+    ]
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [
+        HEADING,
+        "project: #3",
+        "project: no readable summary on #6, #7, #8, #10",
+    ]
+    assert clock.poll() == 0
+    assert clock.digest(3) == ["Slime Mold, Sunday 2027-01-03"]
+
+
+@pytest.mark.parametrize("extra", ["", "do-not-retain-" * 160_000])
+def test_free_text_changes_neither_saved_rows_nor_output(
+    clock: Clock, capsys: pytest.CaptureFixture[str], extra: str
+) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(7, block(note="do-not-retain") + extra)]]
+    assert clock.poll() == 0
+    assert json.loads((clock.state / reviewed_merges.LIST).read_text()) == {
+        "org/project": {
+            "label": "Pat (Jr.)",
+            "through": "2027-01-02T00:00:07Z",
+            "waiting": [{"number": 7, "day": "2027-01-02", "unreadable": False}],
+        }
+    }
+    assert clock.digest(2)[2:] == [HEADING, "project: #7"]
+    logs = capsys.readouterr()
+    assert "do-not-retain" not in logs.out + logs.err
+    assert all(b"do-not-retain" not in f.read_bytes() for f in clock.state.iterdir() if f.is_file())
+
+
+def test_each_page_uses_optional_field_until_one_falls_back(clock: Clock) -> None:
+    clock.enable()
+    clock.pages = [[merge(1, block())]]
+    assert clock.poll() == 0
+    clock.pages = [
+        [merge(5, block())],
+        [merge(4, block())],
+        [merge(3, block())],
+        [merge(1, block())],
+    ]
+    clock.reject = 2
+    assert clock.poll() == 0
+    assert clock.calls[1:] == [(0, True), (1, True), (2, True), (2, False), (3, False)]
+    assert clock.digest(2)[2:] == [HEADING, "project: #4, #5", "project: no readable summary on #3"]
+
+
+def test_overflow_retries_verbatim_and_carries_only_unlisted_merges(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(n, block()) for n in range(1, 60)]]
+    assert clock.poll() == 0
+    clock.failure = RuntimeError("sender offline")
+    lines = clock.digest(2)
+    shown = [int(ref[1:]) for ref in lines[3].removeprefix("project: ").split(", ")]
+    assert len(lines[3]) <= 200 and lines[4] == f"{59 - len(shown)} more follow in the next digest."
+    clock.pages = [[merge(60, block())]]
+    assert clock.poll() == 0
+    clock.failure = None
+    assert clock.digest(3) == lines
+    assert clock.deliveries[0] == clock.deliveries[1]
+    remaining = list(range(len(shown) + 1, 61))
+    assert clock.digest(4)[2:] == [HEADING, "project: " + ", ".join(f"#{n}" for n in remaining)]
+    assert clock.digest(5) == ["Slime Mold, Tuesday 2027-01-05"]
+
+
+def test_permanent_failure_keeps_rows_for_the_following_day(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, block())]]
+    assert clock.poll() == 0
+    clock.failure = Retained("undeliverable", "fixture")
+    assert clock.digest(2)[2:] == [HEADING, "project: #3"]
+    clock.failure = None
+    assert clock.poll() == 0
+    assert clock.digest(3)[2:] == [HEADING, "project: #3"]
+    assert clock.digest(4) == ["Slime Mold, Monday 2027-01-04"]
+
+
+def test_failed_list_write_does_not_hold_the_ordinary_checkpoint(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+
+    def refuse(path: Path, contents: str) -> None:
+        raise OSError("fixture disk full")
+
+    clock.pages = [[merge(5, block())]]
+    with monkeypatch.context() as patch:
+        patch.setattr(reviewed_merges, "replace_file", refuse)
+        assert clock.poll() == 1
+    assert "reviewed-merges-error" in capsys.readouterr().out
+    assert (
+        json.loads((clock.state / "poll.json").read_text())["repos"]["org/project"]["merged_at"]
+        == "2027-01-02T00:00:05Z"
+    )
+    assert clock.poll() == 0
+    assert clock.digest(2) == ["Slime Mold, Saturday 2027-01-02"]
+
+
+def test_only_body_field_errors_allow_other_summaries_through(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, None), merge(4, block())]]
+    clock.errors = [{"path": ["repository", "merged", "nodes", 0, "body"]}]
+    assert clock.poll() == 0
+    assert clock.calls == [(0, True), (0, True)]
+    assert clock.digest(2)[2:] == [HEADING, "project: #4", "project: no readable summary on #3"]
+    clock.pages = [[merge(5, None), merge(6, block())]]
+    clock.errors.append({"path": ["repository", "open"]})
+    assert clock.poll() == 0
+    assert clock.calls[-2:] == [(0, True), (0, False)]
+    assert clock.digest(3)[2:] == [HEADING, "project: no readable summary on #5, #6"]
+
+
+def test_cut_traversal_holds_cursor_until_all_pages_are_read(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.enable()
+    clock.pages = [[merge(1, block())]]
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, block())], [merge(2, block())], [merge(1, block())]]
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "PAGES", 1)
+        assert clock.poll() == 1
+        assert clock.digest(2) == ["Slime Mold, Saturday 2027-01-02"]
+    assert clock.poll() == 0
+    assert clock.digest(3)[2:] == [HEADING, "project: #2, #3"]
+
+
+def test_byte_prefix_cannot_complete_a_partial_answer(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    text = block().split("⚠️ **Look closer:**")[0]
+    final = "⚠️ **Look closer:** Yes"
+    pad = "é" * ((reviewed_merges.PREFIX - len((text + final).encode())) // 2)
+    before = text.replace("checked", "checked" + pad) + final
+    before = before.replace(
+        "checked", "checked" + " " * (reviewed_merges.PREFIX - len(before.encode()))
+    )
+    assert len(before.encode()) == reviewed_merges.PREFIX
+    beyond = before.replace("checked", "checked" + "é" * len(final.encode()))
+    clock.pages = [[merge(5, before + "terday"), merge(6, beyond), merge(7, before)]]
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [HEADING, "project: #7", "project: no readable summary on #5, #6"]
+
+
+def test_failed_optional_source_preserves_acknowledgements_and_other_sections(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, block())]]
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [HEADING, "project: #3"]
+    path = clock.state / reviewed_merges.LIST
+    valid = path.read_bytes()
+    path.write_text("invalid")
+    (clock.config / "digest.toml").write_text('room="digest"\nat="00:00"\n[next]\nagent="/no-file"')
+    assert clock.digest(3)[2:] == ["Next:", "agent: the notes could not be read"]
+    path.write_bytes(valid)
+    assert clock.digest(4)[2:] == ["Next:", "agent: the notes could not be read"]
+
+
+def test_label_change_does_not_attribute_old_review_to_new_maintainer(clock: Clock) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [[merge(3, block())]]
+    assert clock.poll() == 0
+    (clock.config / reviewed_merges.CONFIG).write_text('maintainer_label = "Jo"')
+    assert clock.digest(2)[2:] == [
+        "Merged without review by Jo after an independent review",
+        "project: no readable summary on #3",
+    ]
+
+
+def test_depleted_body_fallback_budget_preserves_cursor(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    before = (clock.state / reviewed_merges.LIST).read_bytes()
+    clock.pages = [[merge(3, block())]]
+    clock.reject = 0
+
+    def fetch(slug: str, token: str, *, since: str | None, expired: object, label: str) -> object:
+        return github.fetch(slug, token, clock.post, since, lambda: True, label=label)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "fetch", fetch)
+        assert clock.poll() == 0
+    assert clock.calls == [(0, True), (0, True)]
+    assert (clock.state / reviewed_merges.LIST).read_bytes() == before
+    assert json.loads((clock.state / "poll.json").read_text())["resume"] == "org/project"
+    clock.reject = None
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [HEADING, "project: #3"]
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"), [("through", "z"), ("through", "20270102T000007Z"), ("waiting", {})]
+)
+def test_bad_list_state_is_reported_and_left_for_repair(
+    clock: Clock, field: str, invalid: object
+) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    path = clock.state / reviewed_merges.LIST
+    value = json.loads(path.read_text())
+    value["org/project"][field] = invalid
+    path.write_text(json.dumps(value))
+    assert clock.poll() == 1
+    assert json.loads(path.read_text()) == value
