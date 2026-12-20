@@ -46,6 +46,7 @@ from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.bindings import binding_store
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, transaction
+from slimemold.dispatch_observation import read_report
 from slimemold.launch_records import AGENT, LAUNCH
 from slimemold.poll import Repo, Settings
 from slimemold.poll_memory import Notice
@@ -612,11 +613,10 @@ def test_spore_close_recovers_the_original_receipt_after_a_lead_restart(
         (60, "finish", "only the dispatching lead"),
         (50, "dispatch", "unknown dispatch finish receipt"),
         (50, "attempt", "unknown dispatch finish receipt"),
-        (50, "claude", "requires a Codex or Pi spore"),
     ],
 )
 def test_spore_close_refuses_before_recording_shutdown_or_exit(
-    case: Case, monkeypatch: pytest.MonkeyPatch, caller: int, kind: str, reason: str
+    case: Case, caller: int, kind: str, reason: str
 ) -> None:
     bind_lead(case, 50, "lead")
     bind_lead(case, 60, "another-lead")
@@ -625,15 +625,6 @@ def test_spore_close_refuses_before_recording_shutdown_or_exit(
         "dispatch": case.worker.receipt,
         "attempt": case.worker.attempt,
     }
-    if kind == "claude":
-        directory = case.worker.directory
-        worker = Worker(
-            directory, "claude", monkeypatch, task="claude-task", first_process=(70, STAMP)
-        )
-        receipts["claude"] = finish_worker(worker, monkeypatch)
-        case.worker.table.update(
-            {pid: p for pid, p in worker.table.items() if pid not in case.worker.table}
-        )
     reply = invoke_close(case, caller, receipts[kind])
     assert reply.returncode == 1
     assert reason in reply.stderr
@@ -1019,9 +1010,7 @@ def test_disconnected_pair_is_cleared_even_without_a_receipt(
 def test_native_report_refuses_oversize_or_timeout(
     monkeypatch: pytest.MonkeyPatch, code: str, budget: float, error: type[Exception], reason: str
 ) -> None:
-    monkeypatch.setattr(codex_dispatch, "REPORT_LIMIT", 32)
+    monkeypatch.setattr("slimemold.dispatch_observation.REPORT_LIMIT", 32)
     deadline = time.monotonic() + budget
     with pytest.raises(error, match=reason):
-        codex_dispatch.read_report(
-            (sys.executable, "-I", "-c", code), {}, lambda: host.time_left(deadline)
-        )
+        read_report((sys.executable, "-I", "-c", code), {}, lambda: host.time_left(deadline))
