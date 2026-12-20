@@ -1,19 +1,24 @@
 import json
+import sqlite3
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
 from slimemold.clock_io import Services
+from slimemold.cycle_force import Edges, Forcing
 from slimemold.cycle_shutdown import Console
 from slimemold.self_exit import Process
-from slimemold.terminal import Binding
+from slimemold.service_policy import StartDecision
+from slimemold.terminal import Binding, Listed, Pane, Target
 
 CLOCK = "slimemold-clock"
 STARTED = "2027-01-15T07:00:00+00:00"
 BEGAN = datetime(2027, 1, 15, 7, tzinfo=UTC)
 A, B, C = "0a0a0a0a-aaaa", "0b0b0b0b-bbbb", "0c0c0c0c-cccc"
 ID = "abcdef0123456789abcdef0123456789"
+SOCKET = "/run/tmux/fleet"
+HELD = "/work/widgets  fix-title  2 changed, 1 commits on no remote"
 Reply = subprocess.CompletedProcess[str]
 
 
@@ -32,6 +37,10 @@ class Wire:
         self.losing_ack: set[str] = set()
         self.garbling: set[str] = set()
         self.queueing: set[str] = set()
+        self.seen: set[str] = set()
+        self.forgotten: set[str] = set()
+        self.retargeted: dict[str, dict[str, str]] = {}
+        self.unchecked: str | None = None
         self.before: Callable[[list[str]], None] = lambda argv: None
         self.took: Callable[[float], None] = lambda seconds: None
         self.cost = 0.0
@@ -162,6 +171,25 @@ class Wire:
             return self.inventory(argv)
         if argv[1] == "launch":
             return self.launch(argv)
+        if argv[1] == "status":
+            wanted = argv[2:-1]
+            assert wanted and argv[-1] == "--json"
+            if self.unlisted:
+                raise subprocess.TimeoutExpired(argv, 12)
+            found = [
+                {
+                    **ring,
+                    "state": "confirmed" if self.shown(ring) else ring["state"],
+                    "target": self.retargeted.get(str(ring["id"]), ring["target"]),
+                }
+                for ring in self.rings.values()
+                if ring["id"] in wanted and ring["id"] not in self.forgotten
+            ]
+            known = {ring["id"] for ring in found}
+            warnings = [f"unknown message id {ring}" for ring in wanted if ring not in known]
+            if self.unchecked:
+                warnings.append(f"cannot recheck transcripts: {self.unchecked}")
+            return answer(argv, {"status": "ok", "warnings": warnings, "messages": found})
         assert argv[:2] == ["bellhop", "send"] and argv[4] == "--key"
         assert argv[6:] == ["--from", CLOCK, "--json"]
         session, key = argv[2], argv[5]
@@ -171,12 +199,18 @@ class Wire:
             self.rejecting.discard(session)
             self.queueing.discard(session)
             target = {"kind": "session", "session_id": session}
-            self.rings[key] = {"state": state, "key": key, "target": target}
+            ring = f"bh_{len(self.rings):012x}"
+            self.rings[key] = {"id": ring, "state": state, "key": key, "target": target}
         stored = self.rings[key]
         if stored["state"] == "failed":
             error = {"code": "push_rejected", "message": "the session rejected the push"}
             return answer(argv, {"status": "error", "error": error, "message": stored}, 1)
         return answer(argv, {"status": "ok", "message": stored})
+
+    def shown(self, ring: dict[str, object]) -> bool:
+        target = ring["target"]
+        assert isinstance(target, dict)
+        return ring["state"] == "sent" and target["session_id"] in self.seen
 
     def sent(self) -> list[tuple[str, ...]]:
         return [
@@ -200,22 +234,104 @@ class Fleet:
         self.leaving: dict[float, int] = {}
         self.table_fails = 0
         self.failure: Exception = OSError("ps did not answer")
-        self.console = Console(self.said.append, lambda: self.at, lambda: self.at, self.sleep, wait)
+        self.console = Console(
+            self.said.append, lambda: self.at, lambda: self.at - 1000, self.sleep, wait
+        )
         self.recipients = frozenset(agents)
         self.wire.took = self.passed
+        self.panes: dict[str, tuple[Pane, ...]] = {}
+        self.listings: list[str] = []
+        self.tmux_problem: str | None = None
+        self.closed: list[tuple[str, str]] = []
+        self.tmux_refuses: str | None = None
+        self.tmux_silent: str | None = None
+        self.fading: list[tuple[float, int]] = []
+        self.lingering: dict[int, float] = {}
+        self.surviving: set[int] = set()
+        self.blind = False
+        self.pause = StartDecision("paused", "held by the administrator")
+        self.unsaved: tuple[list[str], list[str]] = ([HELD], [])
+        self.own = 9999
+        self.noted: list[Mapping[str, object]] = []
+        self.history_fails: Exception | None = None
+        self.table[self.own] = Process(1, BEGAN, "python")
 
     def passed(self, seconds: float) -> None:
         self.at += seconds
 
-    def bind(self, agent: str, session: str, pid: int | None, harness: str = "claude") -> None:
-        self.bindings[agent] = Binding(harness, session, None, pid, STARTED if pid else None)
+    def bind(
+        self,
+        agent: str,
+        session: str,
+        pid: int | None,
+        harness: str = "claude",
+        pane: str | None = None,
+    ) -> None:
+        root = pid + 1000 if pane is not None and pid is not None else 1
+        target = Target(SOCKET, agent, pane) if pane is not None else None
+        self.bindings[agent] = Binding(harness, session, target, pid, STARTED if pid else None)
+        if pane is not None and pid is not None:
+            self.table[root] = Process(1, BEGAN, "zsh")
+            self.panes[pane] = (Pane(root, "$1", agent),)
         if pid:
-            self.table[pid] = Process(1, BEGAN, harness)
+            self.table[pid] = Process(root, BEGAN, harness)
+
+    def list_panes(self, socket: str) -> tuple[Listed, str | None]:
+        self.listings.append(socket)
+        if self.tmux_problem is not None:
+            return None, self.tmux_problem
+        return (dict(self.panes) if socket == SOCKET else {}), None
+
+    def inside(self, root: int) -> list[int]:
+        found = [root]
+        for pid in found:
+            found.extend(p for p, process in self.table.items() if process.parent == pid)
+        return found
+
+    def close(self, socket: str, pane: str, root: int) -> tuple[bool | None, str]:
+        self.closed.append((socket, pane))
+        if self.tmux_refuses is not None:
+            return None, self.tmux_refuses
+        listed = self.panes.get(pane, ()) if socket == SOCKET else ()
+        if not listed or listed[0].root != root:
+            return False, ""
+        del self.panes[pane]
+        for pid in self.inside(root):
+            if pid in self.lingering:
+                self.fading.append((self.at + self.lingering[pid], pid))
+            elif pid not in self.surviving:
+                del self.table[pid]
+        return (True, "") if self.tmux_silent is None else (None, self.tmux_silent)
+
+    def processes(self) -> dict[int, Process]:
+        if self.blind:
+            raise sqlite3.OperationalError("database is locked")
+        return dict(self.table)
+
+    def note(self, event: Mapping[str, object]) -> None:
+        if self.history_fails is not None:
+            raise self.history_fails
+        self.noted.append(event)
+
+    def edges(self) -> Edges:
+        return Edges(
+            look=self.look,
+            processes=self.processes,
+            panes=self.list_panes,
+            close=self.close,
+            pause=lambda: self.pause,
+            unsaved=lambda: self.unsaved,
+            note=self.note,
+            own=self.own,
+        )
+
+    def forcing(self, *, unseen: bool = False, edges: Edges | None = None) -> Forcing:
+        return Forcing(edges or self.edges(), self.directory, self.console, unseen)
 
     def sleep(self, seconds: float) -> None:
         self.at += seconds
         self.wire.settle()
-        for when, pid in self.leaving.items():
+        for when, pid in [*self.leaving.items(), *self.fading]:
             if self.at >= when:
                 self.table.pop(pid, None)
 

@@ -37,6 +37,8 @@ MENU_DIGITS = 4
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
 CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
 PANE_FORMAT = "#{pane_id} #{pane_pid} #{session_id} #{session_name}"
+CLOSED = "closed"
+KEPT = "kept"
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Record = Mapping[str, object]
 Reported = Mapping[tuple[str, str], Sequence[Record]]
@@ -340,6 +342,23 @@ def panes_on(socket: str, run: Run) -> tuple[Listed, str | None]:
     if len(listed) != len(found) or not plain:
         return None, f"tmux on {socket} listed its panes in an unexpected form"
     return panes, None
+
+
+def close_pane(socket: str, pane: str, root: int, run: Run) -> tuple[bool | None, str]:
+    still_it = f"#{{==:#{{pane_pid}},{root}}}"
+    close = f"display-message -p {CLOSED} ; kill-pane -t {pane}"
+    keep = f"display-message -p {KEPT}"
+    argv = ["tmux", "-S", socket, "if-shell", "-t", pane, "-F", still_it, close, keep]
+    try:
+        done = run(argv)
+    except subprocess.TimeoutExpired:
+        return None, f"tmux on {socket} did not answer"
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return None, f"tmux on {socket} unavailable: {exc}"
+    said = done.stdout.strip()
+    if done.returncode == 0 and said in {CLOSED, KEPT}:
+        return said == CLOSED, ""
+    return None, f"tmux on {socket} exited {done.returncode}: {done.stderr.strip() or said}"
 
 
 def panes_at(sockets: Iterable[str], run: Run) -> tuple[dict[str, Listed], list[str]]:

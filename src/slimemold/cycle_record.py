@@ -1,11 +1,12 @@
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Literal, get_args
 
 from slimemold.clock_io import identifier
+from slimemold.events import printable
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
 from slimemold.leftover_alerts import read_file
@@ -17,6 +18,7 @@ LOCK = "cycle.lock"
 VERSION = 1
 LIMIT = 256 * 1024
 DETAIL_LIMIT = 200
+ID = r"[0-9a-f]{32}"
 State = Literal["listed", "posting", "posted", "rung", "ring-failed", "refused"]
 STATES = get_args(State)
 
@@ -43,7 +45,7 @@ class Cycle:
 
 
 def plain(text: object) -> str:
-    cleaned = "".join(ch if ch.isprintable() else "?" for ch in str(text))
+    cleaned = printable(text)
     return cleaned if len(cleaned) <= DETAIL_LIMIT else cleaned[: DETAIL_LIMIT - 1] + "…"
 
 
@@ -95,7 +97,7 @@ def decode(text: str) -> Cycle:
     cycle_id, started_at, sessions = data["id"], data["started_at"], data["sessions"]
     if (
         not isinstance(cycle_id, str)
-        or not re.fullmatch(r"[0-9a-f]{32}", cycle_id)
+        or not re.fullmatch(ID, cycle_id)
         or not count(started_at)
         or not isinstance(sessions, list)
     ):
@@ -109,14 +111,26 @@ def decode(text: str) -> Cycle:
 SHUTDOWN_REMEDY = "Move it away to begin a new shutdown."
 
 
-def load(path: Path, remedy: str = SHUTDOWN_REMEDY) -> Cycle | None:
+def read[Decoded](
+    path: Path, decode: Callable[[str], Decoded], what: str, remedy: str, limit: int = LIMIT
+) -> Decoded | None:
     try:
-        raw = read_file(path, LIMIT, private=True)
+        raw = read_file(path, limit, private=True)
         return None if raw is None else decode(raw.decode("utf-8"))
-    except (ValueError, TypeError, RecursionError, OSError) as exc:
+    except (ValueError, TypeError, KeyError, RecursionError, OSError) as exc:
         raise ValueError(
-            f"{path}: unreadable cycle record ({plain(exc)}); it is left as it is. {remedy}"
+            f"{path}: unreadable {what} ({plain(exc)}); it is left as it is. {remedy}"
         ) from None
+
+
+def write(path: Path, text: str, what: str, limit: int = LIMIT) -> None:
+    if len(text.encode("utf-8")) > limit:
+        raise ValueError(f"{path}: the {what} would exceed its size limit")
+    replace_file(path, text, durable=True)
+
+
+def load(path: Path, remedy: str = SHUTDOWN_REMEDY) -> Cycle | None:
+    return read(path, decode, "cycle record", remedy)
 
 
 def encode(cycle: Cycle) -> str:
@@ -130,10 +144,7 @@ def encode(cycle: Cycle) -> str:
 
 
 def save(path: Path, cycle: Cycle) -> None:
-    text = encode(cycle)
-    if len(text.encode("utf-8")) > LIMIT:
-        raise ValueError(f"{path}: the cycle record would exceed its size limit")
-    replace_file(path, text, durable=True)
+    write(path, encode(cycle), "cycle record")
 
 
 def updated(cycle: Cycle, item: Asked) -> Cycle:

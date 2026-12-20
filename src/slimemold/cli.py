@@ -29,6 +29,7 @@ from slimemold import (
     clock_install,
     codex_dispatch,
     cycle,
+    cycle_force,
     cycle_gate,
     cycle_record,
     cycle_request,
@@ -63,6 +64,7 @@ from slimemold.alerts import (
     Retained,
     SenderConfigurationError,
     alerts,
+    forced_alerts,
     load_position,
     load_room,
     save_position,
@@ -84,12 +86,12 @@ from slimemold.digest import (
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
-from slimemold.events import STDOUT, Sink, render, stamp
+from slimemold.events import CYCLE_FORCED, STDOUT, Sink, render, stamp
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
-from slimemold.layout import valid_name
+from slimemold.layout import load_agents, valid_name
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.leftover_sessions import companion, database_file
 from slimemold.nudge import (
@@ -122,6 +124,7 @@ from slimemold.self_exit import Process, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
+    FINISH_WAIT,
     NAME,
     STORE_ERRORS,
     Clock,
@@ -129,6 +132,7 @@ from slimemold.store import (
     Run,
     connect,
     contended,
+    events_after,
     finished_after,
     latest_seq,
     new_run_id,
@@ -802,8 +806,13 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
     if after is None:
         save_position(position, latest_seq(store))
         return
+    top = latest_seq(store)
     page = finished_after(store, after)
-    due = alerts(page, after)
+    forced = forced_alerts(events_after(store, after, CYCLE_FORCED))
+    due = sorted(
+        (alert for alert in [*alerts(page, after), *forced] if alert.through <= top),
+        key=lambda alert: alert.through,
+    )
     for alert in due[:BATCH]:
         timeout = alert_time_left(deadline)
         if timeout <= 0:
@@ -812,7 +821,7 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
         save_position(position, alert.through)
     if alert_time_left(deadline) <= 0:
         return
-    seen = [r.seq for r in page.records if r.entry.kind == "run-finish"]
+    seen = [r.seq for r in page.records if r.entry.kind == "run-finish" and r.seq <= top]
     end = max([after, *seen, *(alert.through for alert in due)])
     if len(due) <= BATCH and end > after:
         save_position(position, end)
@@ -965,6 +974,9 @@ class CycleClock:
     paths: ClockPaths
     store: Path
     services: Services
+    marker: Path | None
+    default_cwd: Path
+    agents_dir: Path
 
 
 def cycle_clock(*, needs_pause: bool) -> CycleClock:
@@ -986,7 +998,14 @@ def cycle_services(paths: ClockPaths, policy: service_policy.ClockPolicy) -> Cyc
         raise Refused("no configured clock_recipients are allowed by the installed policy")
     if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
         raise Refused("bellhop_config does not match the current bellhop instance")
-    return CycleClock(paths, store, Services(paths.env, recipients))
+    return CycleClock(
+        paths,
+        store,
+        Services(paths.env, recipients),
+        policy.pause_marker,
+        settings.default_cwd,
+        settings.agents_dir,
+    )
 
 
 @contextmanager
@@ -1010,13 +1029,32 @@ def fleet_look(
     return lambda: (terminal.bound_sessions(clock.store), processes())
 
 
-def asked_to_leave(
-    clock: CycleClock, console: cycle_shutdown.Console, new_id: str
-) -> cycle_shutdown.Outcome:
-    with cycle_lock(clock.paths):
-        return cycle_shutdown.shut_down(
-            clock.services, clock.paths.state_dir, fleet_look(clock), console, new_id
-        )
+def note_forced(store: Path, now: Callable[[], float], event: Mapping[str, object]) -> None:
+    at = int(now())
+    record_observation(store, at, stamp(event, at), FINISH_WAIT)
+
+
+def shutdown_options(
+    clock: CycleClock, console: cycle_shutdown.Console, new_id: str, *, force: bool, unseen: bool
+) -> cycle_shutdown.Options:
+    edges = cycle_force.Edges(
+        look=fleet_look(clock),
+        processes=processes,
+        panes=partial(terminal.panes_on, run=terminal.command),
+        close=partial(terminal.close_pane, run=terminal.command),
+        pause=lambda: service_policy.pause_decision(clock.marker),
+        unsaved=lambda: cycle.held_work(
+            cycle.places(clock.default_cwd, load_agents(clock.agents_dir)), cycle.git
+        ),
+        note=partial(note_forced, clock.paths.state_dir / NAME, console.now),
+        own=os.getpid(),
+    )
+    forcing = cycle_force.Forcing(edges, clock.paths.state_dir, console, unseen)
+    return cycle_shutdown.Options(
+        new_id,
+        partial(cycle_force.surviving, forcing=forcing),
+        partial(cycle_force.force_all, forcing=forcing) if force or unseen else None,
+    )
 
 
 def unarmed(directory: Path, cycle_id: str) -> str | None:
@@ -1028,8 +1066,25 @@ def unarmed(directory: Path, cycle_id: str) -> str | None:
 
 
 def run_cycle_shutdown(args: argparse.Namespace) -> int:
+    ending = args.force or args.force_unseen
+    if ending and args.wait < cycle_force.LEAST_WAIT:
+        raise Refused(
+            f"--force and --force-unseen need --wait of at least {cycle_force.LEAST_WAIT} "
+            f"seconds: a session gets {cycle_force.FORCE_AFTER} seconds with its notice, and "
+            "the notice takes time to arrive"
+        )
     clock = cycle_clock(needs_pause=True)
-    outcome = asked_to_leave(clock, cycle_console(args.wait), uuid4().hex)
+    directory = clock.paths.state_dir
+    console = cycle_console(args.wait)
+    options = shutdown_options(
+        clock, console, uuid4().hex, force=args.force, unseen=args.force_unseen
+    )
+    with cycle_lock(clock.paths):
+        if ending:
+            cycle_force.load(directory / cycle_force.NAME)
+        outcome = cycle_shutdown.shut_down(
+            clock.services, directory, fleet_look(clock), console, options
+        )
     return 0 if outcome.done else cycle_shutdown.EXIT_UNFINISHED
 
 
@@ -1081,8 +1136,9 @@ def asked_on_request(
         clock = cycle_services(service_clock_paths(), policy)
         directory = clock.paths.state_dir
         with cycle_lock(clock.paths):
+            options = shutdown_options(clock, console, request.id, force=False, unseen=False)
             outcome = cycle_shutdown.shut_down(
-                clock.services, directory, fleet_look(clock), console, request.id
+                clock.services, directory, fleet_look(clock), console, options
             )
             problem = unarmed(directory, outcome.cycle)
     except CycleBusy:
@@ -1218,7 +1274,14 @@ def run_cycle(args: argparse.Namespace) -> int:
         print(f"{name}: refused: {exc}", file=sys.stderr)
         return REFUSED
     except KeyboardInterrupt:
-        print(f"{name}: interrupted. Nothing is lost: run it again to continue.", file=sys.stderr)
+        ending = getattr(args, "force", False) or getattr(args, "force_unseen", False)
+        lost = (
+            "The lines above say who was ended by force and whether one was being ended. "
+            "Run it again to continue."
+            if ending
+            else "Nothing is lost: run it again to continue."
+        )
+        print(f"{name}: interrupted. {lost}", file=sys.stderr)
         return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
         print(f"{name}: {cycle_record.plain(exc)}", file=sys.stderr)

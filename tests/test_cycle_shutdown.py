@@ -2,16 +2,20 @@ import os
 import sqlite3
 import subprocess
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from cycle_wire import CLOCK, ID, STARTED, A, B, C, Fleet
+from cycle_wire import CLOCK, ID, SOCKET, STARTED, A, B, C, Fleet
 from slimemold.clock_io import EXIT_STEP
+from slimemold.cycle_force import LEAST_WAIT, Entry, Record, Run, force_all, surviving
+from slimemold.cycle_force import save as save_forced
 from slimemold.cycle_record import NAME, PREVIOUS, Asked, Cycle, load, save
 from slimemold.cycle_shutdown import (
     CONTINUES_FOR,
     Left,
+    Options,
     Outcome,
     notice,
     ring_key,
@@ -22,6 +26,7 @@ from slimemold.self_exit import Process
 from slimemold.terminal import Binding
 
 NEW = "f" * 32
+MEMBERS = ((10, STARTED),)
 NEXT = "Run it again to continue; `slimemold attach NAME` shows a session."
 
 
@@ -32,8 +37,13 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
     return found
 
 
+def unforced(new_id: str = ID) -> Options:
+    return Options(new_id, lambda _: ({}, None))
+
+
 def run(fleet: Fleet, new_id: str = ID) -> int:
-    done = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, new_id).done
+    options = unforced(new_id)
+    done = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, options).done
     return 0 if done else 3
 
 
@@ -395,7 +405,7 @@ def test_when_the_bindings_cannot_be_read_at_the_end_the_result_stays_open(fleet
             raise OSError("store is locked")
         return fleet.look()
 
-    assert not shut_down(fleet.services(), fleet.directory, look, fleet.console, ID).done
+    assert not shut_down(fleet.services(), fleet.directory, look, fleet.console, unforced()).done
     assert fleet.said[-2] == "the bound sessions could not be read again: store is locked"
 
 
@@ -423,13 +433,13 @@ def test_the_outcome_names_who_has_not_ended_and_what_stood_in_the_way(fleet: Fl
     fleet.bind("birch", B, 20)
     fleet.bindings["cedar"] = Binding("pi", None, None, 30, STARTED)
     fleet.leaving = {1005: 10}
-    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, ID)
+    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, unforced())
     assert (outcome.done, outcome.cycle, outcome.sessions) == (False, ID, 2)
     assert outcome.not_ended == (Left("birch", B, "rung", "running"),)
     assert outcome.problems == ("cedar: bound without a session ID, cannot be asked",)
     fleet.table.pop(20)
     del fleet.bindings["cedar"]
-    again = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, ID)
+    again = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, unforced())
     assert again == Outcome(ID, 2, (), ()) and again.done
 
 
@@ -440,7 +450,7 @@ def test_a_pass_with_a_time_budget_leaves_the_sessions_it_did_not_reach_for_the_
         fleet.bind(agent, session, pid)
     fleet.wire.cost = 20
     brief = replace(fleet.console, wait=0, ask_within=120)
-    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    outcome = shut_down(fleet.services(), fleet.directory, fleet.look, brief, unforced())
     assert [(left.agent, left.asked) for left in outcome.not_ended] == [
         ("alder", "rung"),
         ("birch", "rung"),
@@ -452,7 +462,7 @@ def test_a_pass_with_a_time_budget_leaves_the_sessions_it_did_not_reach_for_the_
     fleet.bind("dogwood", "0d0d0d0d-dddd", 40)
     fleet.wire.joined["dogwood"] = "dogwood"
     fleet.recipients = frozenset({*fleet.recipients, "dogwood"})
-    shut_down(fleet.services(), fleet.directory, fleet.look, roomy, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, roomy, unforced())
     assert record(fleet)["0d0d0d0d-dddd"][1] == "rung"
 
 
@@ -461,19 +471,19 @@ def test_a_session_never_asked_comes_before_one_that_is_rung_again(fleet: Fleet)
         fleet.bind(agent, session, pid)
     fleet.wire.cost = 50
     brief = replace(fleet.console, wait=0, ask_within=120)
-    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, unforced())
     assert {s: state[1] for s, state in record(fleet).items()} == {
         A: "rung",
         B: "listed",
         C: "listed",
     }
-    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, unforced())
     assert {s: state[1] for s, state in record(fleet).items()} == {
         A: "rung",
         B: "rung",
         C: "listed",
     }
-    shut_down(fleet.services(), fleet.directory, fleet.look, brief, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, brief, unforced())
     assert {state[1] for state in record(fleet).values()} == {"rung"}
 
 
@@ -482,13 +492,322 @@ def test_a_shutdown_that_counts_from_an_earlier_time_dates_its_record_and_notice
 ) -> None:
     fleet.bind("alder", A, 10)
     earlier = replace(fleet.console, wait=0, counts_from=400)
-    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, unforced())
     cycle = load(fleet.directory / NAME)
     assert cycle is not None and cycle.started_at == 400
     assert f"Unix time has reached {400 + CONTINUES_FOR}" in notice(cycle, A)
     save(fleet.directory / NAME, Cycle(NEW, 500))
     fleet.at = 500 + CONTINUES_FOR
-    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, ID)
+    shut_down(fleet.services(), fleet.directory, fleet.look, earlier, unforced())
     after, before = load(fleet.directory / NAME), load(fleet.directory / PREVIOUS)
     assert after is not None and (after.id, after.started_at) == (ID, 400)
     assert before is not None and before.id == NEW
+
+
+def shut(fleet: Fleet, *, force: bool = True, unseen: bool = False) -> int:
+    forcing = fleet.forcing(unseen=unseen)
+    options = Options(
+        ID,
+        partial(surviving, forcing=forcing),
+        partial(force_all, forcing=forcing) if force else None,
+    )
+    done = shut_down(fleet.services(), fleet.directory, fleet.look, fleet.console, options).done
+    return 0 if done else 3
+
+
+def statuses(fleet: Fleet) -> list[list[str]]:
+    return [call for call in fleet.wire.calls if call[:2] == ["bellhop", "status"]]
+
+
+def summary(fleet: Fleet, ended: int, unended: int) -> str:
+    return (
+        f"Ended by force: {ended}. Not confirmed ended: {unended}. "
+        f"The record of forced ends is {fleet.directory / 'cycle.forced.json'}."
+    )
+
+
+FORCED = "ended by force: its tmux pane was closed and every process noted in it is gone"
+NOT_FOUND = (
+    "not ended: Bellhop has not found its notice in its transcript, so it may never have seen "
+    "it; run this again later, or with --force-unseen to end it anyway"
+)
+UNASKED = (
+    "not ended by force: no ring for it was accepted in this run; run this again or close it "
+    "yourself"
+)
+OPEN = (
+    "What was found for each is said above. Run it again to continue; "
+    "`slimemold cycle status` shows what still runs."
+)
+
+
+@pytest.fixture
+def staying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
+    fake = Fleet(tmp_path, "alder", "birch", wait=120)
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", fake.wire)
+    fake.bind("alder", A, 10, pane="%1")
+    fake.bind("birch", B, 20, "codex", pane="%2")
+    return fake
+
+
+def only_alder(fleet: Fleet) -> None:
+    del fleet.bindings["birch"], fleet.table[20], fleet.table[1020], fleet.panes["%2"]
+
+
+def test_a_session_shown_its_notice_that_stays_through_the_wait_is_ended_by_force(
+    staying: Fleet,
+) -> None:
+    staying.leaving = {1005: 20}
+    staying.wire.seen = {A, B}
+    assert shut(staying) == 0
+    assert staying.closed == [(SOCKET, "%1")]
+    assert staying.said[2:4] == [
+        "Waiting up to 120 seconds for 2 sessions to end.",
+        (
+            "Sessions that still run after the wait are ended by closing their tmux panes. That "
+            "cannot be undone; Ctrl-C during the wait stops before anyone is ended."
+        ),
+    ]
+    assert staying.said[-3:] == [
+        f"alder (0a0a0a0a): {FORCED}",
+        summary(staying, 1, 0),
+        "Shutdown abcdef01: all 2 sessions have ended.",
+    ]
+    assert staying.at == 1120
+    assert 10 not in staying.table and 1010 not in staying.table
+
+
+def test_a_session_is_not_ended_before_it_had_its_notice_for_a_minute(staying: Fleet) -> None:
+    only_alder(staying)
+    sleep = staying.sleep
+
+    def shown_late(seconds: float) -> None:
+        sleep(seconds)
+        if staying.at >= 1090:
+            staying.wire.seen = {A}
+
+    staying.console = replace(staying.console, sleep=shown_late)
+    assert shut(staying) == 3
+    assert staying.closed == []
+    assert staying.said[-3] == (
+        "alder (0a0a0a0a): not ended: this run first saw Bellhop report its notice as found 30 "
+        "seconds ago, and it gets 60; run this again"
+    )
+    assert staying.said[-1] == f"Shutdown abcdef01: not ended: alder (0a0a0a0a). {OPEN}"
+    staying.console = replace(staying.console, wait=60)
+    assert shut(staying) == 0
+    assert staying.closed == [(SOCKET, "%1")]
+
+
+@pytest.mark.parametrize(("found_at", "closed"), [(1030, [(SOCKET, "%1")]), (1035, [])])
+def test_under_the_least_wait_a_notice_found_in_the_first_half_minute_gets_its_minute(
+    staying: Fleet, found_at: int, closed: list[tuple[str, str]]
+) -> None:
+    only_alder(staying)
+    sleep = staying.sleep
+
+    def shown_late(seconds: float) -> None:
+        sleep(seconds)
+        if staying.at >= found_at:
+            staying.wire.seen = {A}
+
+    staying.console = replace(staying.console, sleep=shown_late, wait=LEAST_WAIT)
+    shut(staying)
+    assert staying.closed == closed
+
+
+@pytest.mark.parametrize("delivery", ["queued", "sent"])
+def test_a_session_whose_transcript_never_showed_the_notice_is_ended_only_when_that_is_asked_for(
+    staying: Fleet, delivery: str
+) -> None:
+    only_alder(staying)
+    staying.wire.queueing = {A} if delivery == "queued" else set()
+    assert shut(staying) == 3
+    assert staying.closed == []
+    assert staying.said[-3] == f"alder (0a0a0a0a): {NOT_FOUND}"
+    assert shut(staying, unseen=True) == 0
+    assert staying.closed == [(SOCKET, "%1")]
+    assert staying.said[-3] == (
+        f"alder (0a0a0a0a): {FORCED}; its notice was never found in its transcript"
+    )
+
+
+def test_a_notice_bellhop_confirms_for_another_session_does_not_count(staying: Fleet) -> None:
+    staying.wire.seen = {A, B}
+    staying.wire.retargeted = {"bh_000000000000": {"kind": "session", "session_id": B}}
+    assert shut(staying) == 3
+    assert statuses(staying) != []
+    assert staying.closed == [(SOCKET, "%2")]
+    assert staying.said[-4] == f"alder (0a0a0a0a): {NOT_FOUND}"
+
+
+@pytest.mark.parametrize("flaw", ["target", "key", "id"])
+def test_a_ring_reply_about_another_notice_means_the_session_was_not_asked_in_this_run(
+    staying: Fleet, flaw: str
+) -> None:
+    only_alder(staying)
+    staying.wire.seen = {A}
+    other = {"target": {"kind": "session", "session_id": B}, "key": f"cycle:{ID}:{A}:0"}
+    if flaw == "key":
+        other = {"target": {"kind": "session", "session_id": A}, "key": f"cycle:{'9' * 32}:{A}:0"}
+    if flaw == "id":
+        other = {"target": {"kind": "session", "session_id": A}, "key": f"cycle:{ID}:{A}:0"}
+    ring = "--json" if flaw == "id" else "bh_0000000000ff"
+    staying.wire.rings[f"cycle:{ID}:{A}:0"] = {"id": ring, "state": "sent", **other}
+    assert shut(staying, unseen=True) == 3
+    assert staying.closed == [] and statuses(staying) == []
+    assert staying.said[-2] == f"alder (0a0a0a0a): {UNASKED}"
+    assert not (staying.directory / "cycle.forced.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["not a recipient", "bellhop down"])
+def test_a_session_that_could_not_be_asked_again_is_not_ended_whatever_an_earlier_run_did(
+    staying: Fleet, failure: str
+) -> None:
+    assert shut(staying, force=False) == 3
+    staying.said.clear()
+    if failure == "bellhop down":
+
+        def down(argv: list[str]) -> None:
+            if argv[0] == "bellhop":
+                raise subprocess.TimeoutExpired(argv, 12)
+
+        staying.wire.before = down
+        again = "bellhop send timed out; outcome unknown"
+    else:
+        staying.recipients = frozenset({"birch"})
+        again = "alder is not in clock_recipients"
+    assert shut(staying, unseen=True) == 3
+    assert (SOCKET, "%1") not in staying.closed and 10 in staying.table
+    assert staying.said[0] == "Continuing shutdown abcdef01."
+    assert staying.said[1] == (
+        f"alder (0a0a0a0a): asked in an earlier run, and asking again failed: {again}; "
+        "still running"
+    )
+    assert f"alder (0a0a0a0a): {UNASKED}" in staying.said
+
+
+def test_when_bellhop_cannot_say_what_was_seen_nobody_is_ended(staying: Fleet) -> None:
+    staying.wire.seen = {A, B}
+    staying.wire.unlisted = True
+    assert shut(staying) == 3
+    assert staying.closed == [] and len(statuses(staying)) > 1
+    assert staying.said[-4] == (
+        "alder (0a0a0a0a): not ended: Bellhop could not say whether its notice was seen "
+        "(bellhop status timed out; outcome unknown); run this again, "
+        "or with --force-unseen to end it anyway"
+    )
+
+
+def test_a_ring_bellhop_no_longer_knows_holds_back_only_its_own_session(staying: Fleet) -> None:
+    staying.wire.seen = {A, B}
+    staying.wire.forgotten = {"bh_000000000000"}
+    assert shut(staying) == 3
+    assert staying.closed == [(SOCKET, "%2")]
+    assert staying.said[-4] == f"alder (0a0a0a0a): {NOT_FOUND}"
+
+
+def test_when_bellhop_could_not_read_the_transcripts_nobody_is_ended(staying: Fleet) -> None:
+    staying.wire.seen = {A, B}
+    staying.wire.unchecked = "no transcript reader"
+    assert shut(staying) == 3
+    assert staying.closed == []
+    assert staying.said[-3] == (
+        "birch (0b0b0b0b): not ended: Bellhop could not say whether its notice was seen "
+        "(bellhop status: cannot recheck transcripts: no transcript reader); run this again, "
+        "or with --force-unseen to end it anyway"
+    )
+
+
+def test_a_session_that_was_never_asked_is_not_ended_by_force(staying: Fleet) -> None:
+    staying.recipients = frozenset({"birch"})
+    staying.leaving = {1005: 20}
+    staying.wire.seen = {A, B}
+    assert shut(staying, unseen=True) == 3
+    assert staying.closed == []
+    assert "alder (0a0a0a0a): not asked: alder is not in clock_recipients" in staying.said
+
+
+def test_a_process_left_from_a_forced_end_keeps_every_later_run_open_until_it_is_gone(
+    staying: Fleet,
+) -> None:
+    staying.wire.seen = {A, B}
+    staying.surviving = {1020}
+    left = "1 of the processes noted in its pane still run: 1020; end them yourself"
+    assert shut(staying) == 3
+    assert staying.closed == [(SOCKET, "%1"), (SOCKET, "%2")]
+    assert 20 not in staying.table
+    assert staying.said[-3:] == [
+        f"birch (0b0b0b0b): its tmux pane was closed, but {left}",
+        summary(staying, 1, 1),
+        f"Shutdown abcdef01: not ended: birch (0b0b0b0b). {OPEN}",
+    ]
+    staying.said.clear()
+    assert shut(staying, force=False) == 3
+    assert staying.said == [
+        "Continuing shutdown abcdef01.",
+        "alder (0a0a0a0a): ended",
+        "birch (0b0b0b0b): ended",
+        f"birch (0b0b0b0b): its tmux pane was closed by force, but {left}",
+        (
+            "Shutdown abcdef01: not ended: birch (0b0b0b0b). Run it again to continue; "
+            "`slimemold attach NAME` shows a session."
+        ),
+    ]
+    del staying.table[1020]
+    assert shut(staying) == 0
+    assert staying.said[-1] == "Shutdown abcdef01: all 2 sessions have ended."
+
+
+def test_a_record_of_forced_ends_that_cannot_be_read_keeps_the_result_open(
+    staying: Fleet,
+) -> None:
+    staying.leaving = {1005: 10, 1010: 20}
+    record = staying.directory / "cycle.forced.json"
+    record.write_text("{")
+    record.chmod(0o600)
+    assert shut(staying, force=False) == 3
+    assert staying.said[-2] == "Shutdown abcdef01: all 2 sessions have ended."
+    assert staying.said[-1] == (
+        f"Earlier forced ends could not be checked: {record}: unreadable record of forced ends "
+        "(Expecting property name enclosed in double quotes: line 1 column 2 (char 1)); it is "
+        "left as it is. Move it away and this command starts a new one; the processes noted in "
+        "it are then no longer looked at."
+    )
+
+
+def test_an_end_an_interrupted_run_began_is_said_by_a_plain_run_while_the_session_still_runs(
+    staying: Fleet,
+) -> None:
+    begun = Entry(
+        "alder", A, "claude", 10, STARTED, 900, 120, "ending", None, SOCKET, "%1", MEMBERS
+    )
+    save_forced(
+        staying.directory / "cycle.forced.json", Record(ID, (Run(900, False, (), (), (begun,)),))
+    )
+    assert shut(staying, force=False) == 3
+    assert staying.said[-2] == (
+        "alder (0a0a0a0a): an earlier run began to end it by force and its pane may not have "
+        "been closed; 1 of the processes noted in its pane still run: 10; `slimemold cycle "
+        "status` shows what runs"
+    )
+
+
+def test_bellhop_is_asked_about_notices_only_while_someone_stays_and_only_under_force(
+    staying: Fleet,
+) -> None:
+    staying.leaving = {1005: 10, 1010: 20}
+    assert shut(staying) == 0
+    assert [call[2:-1] for call in statuses(staying)] == [
+        ["bh_000000000000", "bh_000000000001"],
+        ["bh_000000000001"],
+    ]
+    assert not (staying.directory / "cycle.forced.json").exists()
+
+
+def test_without_the_option_a_staying_session_is_left_running(staying: Fleet) -> None:
+    staying.wire.seen = {A, B}
+    assert shut(staying, force=False) == 3
+    assert staying.closed == [] and statuses(staying) == []
+    assert staying.said[-1].endswith("`slimemold attach NAME` shows a session.")
+    assert "Sessions that still run after the wait" not in " ".join(staying.said)

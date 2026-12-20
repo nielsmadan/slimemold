@@ -3,6 +3,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cycle_wire import CLOCK, ID, Wire
+from cycle_wire import CLOCK, ID, SOCKET, Wire
 from dispatch_fixture import Worker
 from slimemold import (
     cli,
@@ -19,8 +20,9 @@ from slimemold import (
     cycle_shutdown,
     health,
     service_policy,
+    terminal,
 )
-from slimemold.alerts import lock
+from slimemold.alerts import forced_alerts, lock
 from slimemold.cli import main
 from slimemold.cycle_record import LOCK, NAME, Asked, Cycle, load, save
 from slimemold.cycle_shutdown import Console
@@ -28,7 +30,7 @@ from slimemold.cycle_start import ALONE, DONE
 from slimemold.queries import action, outcome_class
 from slimemold.self_exit import Process
 from slimemold.store import NAME as HISTORY
-from slimemold.store import Record, read
+from slimemold.store import Record, events_after, read, record_observation
 from test_terminal import BEGAN, STARTED, Bound, store
 
 ALDER: Bound = ("alder", "claude", "0a0a0a0a-aaaa", "live", None, 100, None, STARTED)
@@ -82,6 +84,11 @@ def installed(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(cli, "processes", lambda: dict(found.table))
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setattr("slimemold.clock_io.subprocess.run", found.wire)
+
+    def never(*args: object, **kwargs: object) -> None:
+        pytest.fail(f"a test reached a real end of a session: {args}")
+
+    monkeypatch.setattr(terminal, "command", never)
 
     def leaves_when_rung(argv: list[str]) -> None:
         if argv[0] == "bellhop":
@@ -235,6 +242,334 @@ def test_a_negative_wait_is_not_accepted(capsys: pytest.CaptureFixture[str]) -> 
     with pytest.raises(SystemExit):
         main(["cycle", "shutdown", "--wait", "-5"])
     assert "expected zero or more seconds" in capsys.readouterr().err
+
+
+FORCED_NAME = "cycle.forced.json"
+GONE = "ended by force: its tmux pane was closed and every process noted in it is gone"
+LIST = ["list-panes", "-a", "-F", terminal.PANE_FORMAT]
+
+
+KEEP = "display-message -p kept"
+CLOSE = "display-message -p closed ; kill-pane -t {}"
+
+
+class Panes:
+    def __init__(self, installed: Installed) -> None:
+        self.installed = installed
+        self.ran: list[list[str]] = []
+        self.roots = {"%1": 50, "%2": 60}
+        self.interrupts = False
+        self.surviving: set[int] = set()
+
+    def __call__(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        self.ran.append(list(argv))
+        table = self.installed.table
+        assert argv[:3] == ["tmux", "-S", SOCKET]
+        if argv[3:] == LIST:
+            listed = "".join(f"{pane} {root} ${root} work\n" for pane, root in self.roots.items())
+            return subprocess.CompletedProcess(argv, 0, listed, "")
+        assert argv[3:5] == ["if-shell", "-t"] and argv[6] == "-F"
+        pane = argv[5]
+        if self.interrupts:
+            raise KeyboardInterrupt
+        assert argv[8:] == [CLOSE.format(pane), KEEP]
+        root = self.roots.get(pane, 0)
+        if not root or argv[7] != f"#{{==:#{{pane_pid}},{root}}}":
+            return subprocess.CompletedProcess(argv, 0, "kept\n", "")
+        del self.roots[pane]
+        inside = [root]
+        for pid in inside:
+            inside.extend(p for p, process in table.items() if process.parent == pid)
+        for pid in inside:
+            if pid not in self.surviving:
+                del table[pid]
+        return subprocess.CompletedProcess(argv, 0, "closed\n", "")
+
+    def closed(self) -> list[str]:
+        return [argv[5] for argv in self.ran if argv[3] == "if-shell"]
+
+
+@pytest.fixture
+def staying(installed: Installed, monkeypatch: pytest.MonkeyPatch) -> Panes:
+    db = installed.home / ".local/state/bellhop/bellhop.sqlite"
+    db.unlink()
+    store(
+        db,
+        ("alder", "claude", "0a0a0a0a-aaaa", "live", f"-S {SOCKET} alder:%1", 100, None, STARTED),
+        ("birch", "codex", "0b0b0b0b-bbbb", "live", f"-S {SOCKET} birch:%2", 7, 200, STARTED),
+    )
+    installed.table.update(
+        {
+            50: Process(1, BEGAN, "zsh"),
+            100: Process(50, BEGAN, "claude"),
+            60: Process(1, BEGAN, "zsh"),
+            200: Process(60, BEGAN, "codex"),
+        }
+    )
+    installed.wire.before = lambda argv: None
+    installed.wire.seen = {"0a0a0a0a-aaaa", "0b0b0b0b-bbbb"}
+    (installed.home / ".config/slimemold/agents").mkdir()
+    (installed.home / ".config/slimemold/work").mkdir()
+    panes = Panes(installed)
+    monkeypatch.setattr(terminal, "command", panes)
+    passed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        passed[0] += seconds
+
+    monkeypatch.setattr(
+        cli,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1000, lambda: passed[0], sleep, wait),
+    )
+    return panes
+
+
+def forced_entries(installed: Installed) -> list[tuple[str, str]]:
+    record = json.loads((installed.state / FORCED_NAME).read_text())
+    return [
+        (entry["agent"], entry["outcome"]) for run in record["runs"] for entry in run["entries"]
+    ]
+
+
+@pytest.mark.parametrize("option", ["--force", "--force-unseen"])
+def test_ending_sessions_needs_a_wait_long_enough_for_the_notice_to_arrive_and_be_read(
+    installed: Installed, capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    installed.marker.unlink()
+    assert main(["cycle", "shutdown", "--wait", "89", option]) == 2
+    assert capsys.readouterr().err == (
+        "slimemold cycle shutdown: refused: --force and --force-unseen need --wait of at least "
+        "90 seconds: a session gets 60 seconds with its notice, and the notice takes time to "
+        "arrive\n"
+    )
+    assert installed.wire.calls == []
+
+
+@pytest.mark.parametrize(
+    "options", [["--f"], ["--forc"], ["--force-u"], ["--force", "--force-unseen"]]
+)
+def test_only_one_of_the_options_that_end_sessions_spelled_in_full_is_accepted(
+    staying: Panes, capsys: pytest.CaptureFixture[str], options: list[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["cycle", "shutdown", "--wait", "90", *options])
+    assert ": error: " in capsys.readouterr().err
+    assert staying.ran == [] and staying.installed.wire.calls == []
+
+
+def test_with_force_each_staying_session_is_ended_through_its_own_pane_and_recorded(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    record = installed.state / FORCED_NAME
+    assert printed[-6:] == [
+        (
+            "Asked sessions that still run: 2. Before any is ended: work in the fleet's "
+            f"worktrees that is on no remote right now (also in {record}):"
+        ),
+        "  none found",
+        f"alder (0a0a0a0a): {GONE}",
+        f"birch (0b0b0b0b): {GONE}",
+        f"Ended by force: 2. Not confirmed ended: 0. The record of forced ends is {record}.",
+        printed[-1],
+    ]
+    assert printed[-1].endswith(": all 2 sessions have ended.")
+    assert [argv[3:] for argv in staying.ran if argv[3] == "if-shell"] == [
+        ["if-shell", "-t", "%1", "-F", "#{==:#{pane_pid},50}", CLOSE.format("%1"), KEEP],
+        ["if-shell", "-t", "%2", "-F", "#{==:#{pane_pid},60}", CLOSE.format("%2"), KEEP],
+    ]
+    assert forced_entries(installed) == [("alder", "ended"), ("birch", "ended")]
+    assert sorted(installed.table) == [1, os.getpid()]
+
+
+def test_each_forced_end_reaches_the_history_as_an_event_its_alert_is_read_from(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 0
+    page = events_after(installed.state / HISTORY, 0, "cycle-forced")
+    assert [(r.entry.at, r.entry.body["agent"]) for r in page.records] == [
+        (1000, "alder"),
+        (1000, "birch"),
+    ]
+    assert [alert.text.partition(" (shutdown")[0] for alert in forced_alerts(page)] == [
+        "alder (0a0a0a0a) was ended by force: its pane was closed and its processes are gone",
+        "birch (0b0b0b0b) was ended by force: its pane was closed and its processes are gone",
+    ]
+    assert [action(r)["outcome"] for r in page.records] == ["ended", "ended"]
+
+
+def test_a_forced_end_is_written_once_a_busy_history_is_free_again(
+    installed: Installed,
+) -> None:
+    store = installed.state / HISTORY
+    record_observation(store, 1, {"event": "first", "at": 1})
+    busy = sqlite3.connect(store, timeout=0, check_same_thread=False)
+    busy.execute("BEGIN IMMEDIATE")
+    release = threading.Timer(0.3, busy.rollback)
+    release.start()
+    try:
+        cli.note_forced(store, lambda: 1000.0, {"event": "cycle-forced", "agent": "alder"})
+    finally:
+        release.join()
+        busy.close()
+    (written,) = events_after(store, 0, "cycle-forced").records
+    assert (written.entry.at, written.entry.body["agent"]) == (1000, "alder")
+
+
+def test_a_request_the_tick_serves_records_no_forced_end_and_leaves_the_sessions_running(
+    installed: Installed,
+    staying: Panes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    ask(installed)
+    events, _ = ticked(capsys)
+    assert events[1]["status"] == "unfinished"
+    assert not (installed.state / FORCED_NAME).exists()
+    assert {100, 200} <= set(installed.table)
+
+
+def test_with_force_a_session_never_shown_its_notice_stays_unless_that_is_asked_for(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.wire.seen = {"0b0b0b0b-bbbb"}
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    assert staying.closed() == ["%2"]
+    assert forced_entries(installed) == [("alder", "left alone"), ("birch", "ended")]
+    assert main(["cycle", "shutdown", "--wait", "90", "--force-unseen"]) == 0
+    assert capsys.readouterr().out.splitlines()[-3] == (
+        f"alder (0a0a0a0a): {GONE}; its notice was never found in its transcript"
+    )
+    assert forced_entries(installed)[2:] == [("alder", "ended")]
+
+
+def test_the_command_does_not_close_the_pane_it_runs_in(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.table[os.getpid()] = Process(50, BEGAN, "python")
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    assert capsys.readouterr().out.splitlines()[-4] == (
+        "alder (0a0a0a0a): not ended: this command runs in its tmux pane; run it from another "
+        "terminal"
+    )
+    assert staying.closed() == ["%2"]
+
+
+def test_with_force_nobody_is_ended_when_the_fleets_working_places_cannot_be_read(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (installed.home / ".config/slimemold/agents").rmdir()
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    unread = capsys.readouterr().out.splitlines()[-2]
+    assert unread.startswith("Nobody is ended by force: ") and "agents" in unread
+    assert staying.closed() == []
+
+
+def test_with_force_an_unreadable_record_of_forced_ends_stops_the_run_before_anyone_is_asked(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.state.mkdir(parents=True)
+    record = installed.state / FORCED_NAME
+    record.write_text("{")
+    record.chmod(0o600)
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 1
+    assert "unreadable record of forced ends" in capsys.readouterr().err
+    assert installed.wire.calls == []
+
+
+def test_an_interrupt_while_a_session_is_ended_is_said_and_the_next_run_settles_the_record(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    staying.interrupts = True
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 130
+    printed = capsys.readouterr()
+    assert printed.out.splitlines()[-1] == (
+        "Interrupted while alder (0a0a0a0a) was being checked or ended; an entry `ending` for it "
+        f"in {installed.state / FORCED_NAME} means its pane may have been closed. Run this again: "
+        "it looks at its processes."
+    )
+    assert printed.err.splitlines()[-1] == (
+        "slimemold cycle shutdown: interrupted. The lines above say who was ended by force and "
+        "whether one was being ended. Run it again to continue."
+    )
+    assert forced_entries(installed) == [("alder", "ending")]
+    staying.interrupts = False
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 0
+    assert forced_entries(installed) == [
+        ("alder", "not observed"),
+        ("alder", "ended"),
+        ("birch", "ended"),
+    ]
+
+
+def test_a_process_left_from_a_forced_end_is_named_by_a_later_run_without_force(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.table[201] = Process(200, BEGAN, "server")
+    staying.surviving = {201}
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    capsys.readouterr()
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 3
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[-2] == (
+        "birch (0b0b0b0b): its tmux pane was closed by force, but 1 of the processes noted in "
+        "its pane still run: 201; end them yourself"
+    )
+    assert ": not ended: birch (0b0b0b0b)." in printed[-1]
+    del installed.table[201]
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 0
+
+
+def test_an_interrupt_without_force_says_nothing_is_lost(
+    installed: Installed, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(wait: float) -> Console:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "cycle_console", interrupted)
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 130
+    assert capsys.readouterr().err == (
+        "slimemold cycle shutdown: interrupted. Nothing is lost: run it again to continue.\n"
+    )
+
+
+def test_with_force_nobody_is_ended_once_the_pause_is_lifted_during_the_wait(
+    installed: Installed,
+    staying: Panes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        passed[0] += seconds
+        installed.marker.unlink(missing_ok=True)
+
+    monkeypatch.setattr(
+        cli,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1000, lambda: passed[0], sleep, wait),
+    )
+    assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
+    reason = "not ended: starts are no longer paused; set the pause again, then run this again"
+    assert capsys.readouterr().out.splitlines()[-4:-2] == [
+        f"alder (0a0a0a0a): {reason}",
+        f"birch (0b0b0b0b): {reason}",
+    ]
+    assert staying.closed() == []
+    assert forced_entries(installed) == [("alder", "left alone"), ("birch", "left alone")]
+
+
+def test_without_force_the_same_run_ends_nobody(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["cycle", "shutdown", "--wait", "90"]) == 3
+    assert staying.ran == []
+    assert sorted(installed.table) == [1, 50, 60, 100, 200, os.getpid()]
+    assert not (installed.state / FORCED_NAME).exists()
 
 
 @pytest.fixture
