@@ -508,10 +508,13 @@ def test_the_log_names_an_attach_start_and_a_held_nudge_by_their_outcome(
         event(db, 11, {**start, "status": "running"})
         event(db, 12, {**start, "status": "timed-out", "reason": "not attachable"})
         event(db, 13, {**start, "status": "interrupted"})
-        event(db, 14, {"event": "nudge", "status": "attached", "target": None, "apply": True})
+        event(db, 14, {**start, "status": "found-running", "found_cause": "launch"})
+        event(db, 15, {"event": "nudge", "status": "attached", "target": None, "apply": True})
     entries = query(tmp_path, capsys, "log")["entries"]
+    assert (entries[1]["cause"], entries[1]["found_cause"]) == ("attach 0a1b2c3d", "launch")
     assert [(e["action"], e["target"], e["outcome"], e["outcome_class"]) for e in entries] == [
         ("nudge", None, "attached", "skipped"),
+        ("attach-start", "lead-a", "found-running", "ok"),
         ("attach-start", "lead-a", "interrupted", "skipped"),
         ("attach-start", "lead-a", "timed-out", "error"),
         ("attach-start", "lead-a", "running", "ok"),

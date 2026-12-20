@@ -13,9 +13,10 @@ from slimemold.terminal import Place
 from slimemold.tick import JOB_ERRORS, Teardown, choose, unfinished_restart
 
 PROMPT = (
-    "Operator start. The operator started this session from a terminal to talk to you and is "
-    "attaching now. Wait for the operator's message and do not end your session in the meantime. "
-    "Consult your standing instructions. No task is assigned by this notification."
+    "Operator attaching. The operator is attaching to this session from a terminal to talk to "
+    "you. Carry on with what you are doing; if you have nothing in flight, wait for the "
+    "operator's message and do not end your session in the meantime. Consult your standing "
+    "instructions. No task is assigned by this notification."
 )
 WAIT = 150
 POLL = 1.0
@@ -117,19 +118,36 @@ def checked(agent: str, records: Records, edges: Edges) -> Snapshot:
     return view
 
 
-def awaited(ready: Callable[[], Place | None], edges: Edges, deadline: float) -> Place | None:
-    while True:
-        found = ready()
+def awaited(ready: Callable[[float], Place | None], edges: Edges, deadline: float) -> Place | None:
+    while (left := deadline - edges.elapsed()) > 0:
+        found = ready(left)
+        if edges.elapsed() > deadline:
+            return None
         if found is not None:
             return found
-        left = deadline - edges.elapsed()
-        if left <= 0:
-            return None
-        edges.sleep(min(POLL, left))
+        edges.sleep(max(0.0, min(POLL, deadline - edges.elapsed())))
+    return None
+
+
+def started_by(services: StartServices, agent: str, cause: str) -> dict[str, object]:
+    try:
+        view = services.views([agent])[agent]
+    except LOOK_ERRORS as exc:
+        return {"status": "found-running", "reason": f"Bellhop could not be asked ({plain(exc)})"}
+    if isinstance(view, str):
+        return {"status": "found-running", "reason": f"Bellhop could not be read ({plain(view)})"}
+    if view.cause == cause:
+        return {"status": "running"}
+    return {"status": "found-running", "found_cause": view.cause}
 
 
 def start(
-    agent: str, records: Records, ready: Callable[[], Place | None], edges: Edges, *, run_id: str
+    agent: str,
+    records: Records,
+    ready: Callable[[float], Place | None],
+    edges: Edges,
+    *,
+    run_id: str,
 ) -> Place:
     view = checked(agent, records, edges)
     deadline = edges.elapsed() + WAIT
@@ -166,7 +184,7 @@ def start(
             raise Stop(
                 TIMED_OUT, f"{reason}; it may still be starting: {SEE_SESSIONS}", under_way=True
             )
-        edges.note({**event, "status": "running"})
+        edges.note({**event, **started_by(records.services, agent, cause)})
     except KeyboardInterrupt:
         edges.note({**event, "status": "interrupted"})
         raise Stop(

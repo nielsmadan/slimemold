@@ -942,16 +942,17 @@ slimemold attach: lead-a is not running; starting it and attaching once it is re
 The start goes the way the clock starts an agent for a scheduled `launch`: the same `bellhop launch` call as the clock (`--from slimemold-clock`, waiting for the session to be ready), so the fleet launcher behind Bellhop runs its start check and writes its launch records as for any clock launch, and only an agent in `clock_recipients` that the installed policy allows can be started. Bellhop records the cause `attach` followed by eight hexadecimal digits of the run; nothing else marks the session, which is an ordinary session to `sessions`, the restart logic and the leftover-session checks. The session's first prompt is:
 
 ```text
-Operator start. The operator started this session from a terminal to talk to you and is attaching now. Wait for the operator's message and do not end your session in the meantime. Consult your standing instructions. No task is assigned by this notification.
+Operator attaching. The operator is attaching to this session from a terminal to talk to you. Carry on with what you are doing; if you have nothing in flight, wait for the operator's message and do not end your session in the meantime. Consult your standing instructions. No task is assigned by this notification.
 ```
 
-After the request it looks every second for the agent's session in Bellhop's store and its tmux pane, verified as above, and attaches once it is there. The 150 seconds count from just before the request and include Bellhop's own wait for the session to be ready. An agent that Bellhop shows running by then, because someone else started it meanwhile, is attached to without a second start.
+After the request it looks every second for the agent's session in Bellhop's store and its tmux pane, verified as above, and attaches once it is there. The 150 seconds count from just before the request and include Bellhop's own wait for the session to be ready; each look is given only the time that is left, and a session found after the limit is neither attached to nor recorded as running. An agent that Bellhop shows running by then, because someone else started it meanwhile, is attached to without a second start. If something else starts the agent in the moment between attach's last look and its request, Bellhop starts no second session and hands the prompt above to the session that is running as an ordinary message; the prompt is written to be true for it too.
 
 **When it refuses.** Nothing is started, and the line says why and what to do, when:
 
 - standard input is not a terminal, or `attach` runs inside an agent's session (through any wrapper), or who is calling cannot be established: the same checks as [`cycle start`](#starting-the-fleet-again). They catch an agent's mistake; they are no barrier against a process on the same account, which can give itself a terminal or detach from its parents, and they give it nothing it could not do with Bellhop directly;
 - starts are paused, or the pause cannot be checked;
 - the agent is not in `clock_recipients` or not allowed by the installed policy, or the sync config names another Bellhop;
+- the shell reads Bellhop's sessions from another place than the one the clock starts agents through (a different `HOME` or `XDG_STATE_HOME`), since attach would then start the agent in one and wait for it in the other;
 - a `cycle` command or another `attach` start is running (they share one lock, held for the whole start and wait), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
 - the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run;
 - an earlier restart of the agent is still on record and its old session is not confirmed gone, the same test by which the clock holds its own start; a record whose old session has gone does not hold the start;
@@ -961,7 +962,7 @@ An agent the clock may not message is also offered in the menu, and refused afte
 
 When Bellhop gives no clear reply to the request (it timed out, or printed something that is not its answer), a line says so and the wait goes on.
 
-A refused start writes nothing. Each start writes `attach-start` events to the run history, with the agent as `target` and the Bellhop `cause`, where `slimemold log` shows them: `requested` just before the request, then `running` (class `ok`), `failed` with Bellhop's reason, `timed-out` with what kept it (both `error`), or `interrupted` (`skipped`).
+A refused start writes nothing. Each start writes `attach-start` events to the run history, with the agent as `target` and the Bellhop `cause`, where `slimemold log` shows them: `requested` just before the request, then `running` (class `ok`) when Bellhop names attach's own request as the session's cause, `found-running` (also `ok`) when the session that came up is not known to be attach's: with the cause Bellhop gives it as `found_cause`, which `slimemold log` shows beside attach's own `cause`, or with why Bellhop could not be asked, `failed` with Bellhop's reason, `timed-out` with what kept it (both `error`), or `interrupted` (`skipped`).
 
 | Exit status | Meaning |
 |---|---|

@@ -96,7 +96,7 @@ def outcome_class(raw: str) -> str:
     skipped = ("paused", "busy", "busy-lock", "disabled", "restart-window", "attached")
     if raw in (*skipped, "preview", "ignored", "interrupted"):
         return "skipped"
-    if raw in ("sent", "fired", "ended", "back", "worker-to-lead", "running"):
+    if raw in ("sent", "fired", "ended", "back", "worker-to-lead", "running", "found-running"):
         return "ok"
     return "pending"
 
@@ -124,7 +124,7 @@ def action(record: Record) -> Document:
             result["duration_ms"] = body["duration_ms"]
     elif "decision" in body:
         result["decision"] = string(body, "decision")
-    for field in ("message", "session_id", "cause"):
+    for field in ("message", "session_id", "cause", "found_cause"):
         if (reference := string(body, field)) is not None:
             result[field] = reference
     if body.get("event") == "poll":

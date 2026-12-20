@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cycle_wire import answer
 from slimemold import attach_start, cli, service_policy, terminal
 from slimemold.alerts import lock
 from slimemold.cli import main
@@ -39,6 +40,8 @@ class Desk:
         self.at = 0.0
         self.comes_up = True
         self.while_waiting: Callable[[], None] = lambda: None
+        self.timeouts: list[float] = []
+        self.probe_takes = 0.0
         installed.table.update(
             {
                 1200: Process(1, BEGAN, "zsh"),
@@ -51,7 +54,11 @@ class Desk:
         self.path.unlink(missing_ok=True)
         store(self.path, *self.bound)
 
-    def tmux(self, argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    def tmux(
+        self, argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
+    ) -> "subprocess.CompletedProcess[str]":
+        self.timeouts.append(timeout)
+        self.at += self.probe_takes if argv[0] == "tmux" and self.comes_up else 0
         if argv[0] == "hooklinesinker":
             nothing = '{"protocol": 1, "sessions": [], "problems": []}'
             return subprocess.CompletedProcess(list(argv), 0, nothing, "")
@@ -100,7 +107,7 @@ def desk(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch) -> D
     installed.wire.running("birch", "0b0b-live")
     monkeypatch.setenv("XDG_STATE_HOME", str(installed.home / ".local/state"))
     monkeypatch.setattr(terminal, "command", found.tmux)
-    monkeypatch.setattr(terminal, "processes", lambda: dict(installed.table))
+    monkeypatch.setattr(terminal, "processes", lambda timeout=3: dict(installed.table))
     monkeypatch.setattr(os, "execvp", lambda file, argv: found.execs.append([file, *argv]))
     monkeypatch.setattr(cli, "attach_edges", found.edges)
     return found
@@ -125,9 +132,10 @@ def opened(desk: Desk, session: str) -> list[list[str]]:
 
 
 PROMPT = (
-    "Operator start. The operator started this session from a terminal to talk to you and is "
-    "attaching now. Wait for the operator's message and do not end your session in the "
-    "meantime. Consult your standing instructions. No task is assigned by this notification."
+    "Operator attaching. The operator is attaching to this session from a terminal to talk to "
+    "you. Carry on with what you are doing; if you have nothing in flight, wait for the "
+    "operator's message and do not end your session in the meantime. Consult your standing "
+    "instructions. No task is assigned by this notification."
 )
 
 
@@ -521,3 +529,82 @@ def test_the_menu_starts_nothing_without_a_yes(
     assert attach(desk) == 1
     assert capsys.readouterr().err.endswith("slimemold attach: alder was not started\n")
     assert desk.installed.wire.calls == [] and desk.execs == []
+
+
+def test_a_shell_reading_another_bellhop_store_is_refused_before_anything_starts(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other-state"
+    store(other / "bellhop/bellhop.sqlite", BIRCH)
+    monkeypatch.setenv("XDG_STATE_HOME", str(other))
+    assert attach(desk, "alder") == attach_start.REFUSED
+    clocks = desk.installed.home / ".local/state/bellhop/bellhop.sqlite"
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: this shell reads Bellhop's sessions from "
+        f"{other / 'bellhop/bellhop.sqlite'}, but the clock starts agents through {clocks}; "
+        "run attach without a different HOME or XDG_STATE_HOME\n"
+    )
+    assert desk.installed.wire.calls == [] and desk.execs == []
+
+
+def pane_appears_at(desk: Desk, at: float) -> None:
+    desk.comes_up = False
+    desk.probe_takes = 2
+
+    def appears() -> None:
+        if desk.at >= at and not desk.comes_up:
+            desk.comes_up = True
+            desk.launched(["bellhop", "launch"])
+
+    desk.while_waiting = appears
+
+
+def test_a_pane_verified_before_the_limit_is_attached(desk: Desk) -> None:
+    pane_appears_at(desk, 145)
+    attach(desk, "alder")
+    assert (desk.at, desk.execs, noted(desk)[-1]) == (147, opened(desk, "$1"), ("alder", "running"))
+
+
+def test_a_pane_verified_only_after_the_limit_is_neither_attached_nor_recorded_running(
+    desk: Desk,
+) -> None:
+    pane_appears_at(desk, 149)
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert desk.execs == []
+    assert noted(desk) == [("alder", "requested"), ("alder", "timed-out")]
+
+
+def test_each_readiness_probe_gets_only_the_time_left(desk: Desk) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert desk.timeouts[-1] == 1
+
+
+def test_a_session_someone_else_started_first_gets_a_true_prompt_and_is_recorded_as_found(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire = desk.installed.wire
+    forwarded: list[str] = []
+    launch = wire.launch
+
+    def sent_when_live(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        current = wire.agents[argv[2]]
+        if current and current["state"] == "live":
+            forwarded.append(argv[argv.index("--prompt") + 1])
+            return answer(argv, {"status": "ok", "message": None})
+        return launch(argv)
+
+    def another_start(argv: list[str]) -> None:
+        if argv[:2] == ["bellhop", "launch"]:
+            wire.running("alder", "new-alder")
+            desk.launched(argv)
+
+    monkeypatch.setattr(wire, "launch", sent_when_live)
+    wire.before = another_start
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert forwarded == [PROMPT]
+    assert noted(desk) == [("alder", "requested"), ("alder", "found-running")]
+    assert records(desk)[-1]["found_cause"] == "launch"

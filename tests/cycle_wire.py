@@ -95,8 +95,8 @@ class Wire:
             raise subprocess.TimeoutExpired(argv, 12)
         return answer(argv, {"status": "ok", "message": message})
 
-    def running(self, agent: str, session: str) -> None:
-        self.agents[agent] = {"state": "live", "session_id": session, "cause": "launch"}
+    def running(self, agent: str, session: str, cause: str = "launch") -> None:
+        self.agents[agent] = {"state": "live", "session_id": session, "cause": cause}
 
     def stopped(self, agent: str, session: str = "gone") -> None:
         self.agents[agent] = {
@@ -119,7 +119,7 @@ class Wire:
             if binding and binding["state"] == "starting" and agent in self.becoming:
                 outcome = self.becoming.pop(agent)
                 if outcome == "live":
-                    self.running(agent, f"new-{agent}")
+                    self.running(agent, f"new-{agent}", str(binding["cause"]))
                 else:
                     self.bound(agent, "failed", f"start failed: {outcome}")
 
@@ -161,6 +161,7 @@ class Wire:
             error = {"code": "launch_failed", "message": f"cannot launch '{agent}': {detail}"}
             return answer(argv, {"status": "error", "error": error}, 1)
         self.bound(agent, "starting", "waiting for the harness")
+        self.agents[agent] = {**(self.agents[agent] or {}), "cause": asked["cause"]}
         if outcome == "stalls":
             assert isinstance(self.granted, float | int)
             self.took(self.granted)

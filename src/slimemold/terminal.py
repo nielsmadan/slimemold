@@ -13,7 +13,9 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
+from typing import Protocol
 
 from slimemold import callboard_routes
 from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
@@ -32,6 +34,7 @@ from slimemold.sync import load_settings
 
 PROTOCOL = 1
 STATE_TIMEOUT = 10
+PROCESS_TIMEOUT = 3
 DIAGNOSTIC_CHARS = 200
 MENU_DIGITS = 4
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
@@ -46,6 +49,12 @@ Record = Mapping[str, object]
 Reported = Mapping[tuple[str, str], Sequence[Record]]
 Table = Mapping[int, Process]
 Place = tuple[str, str]
+
+
+class TimedRun(Protocol):
+    def __call__(
+        self, argv: Sequence[str], timeout: float = STATE_TIMEOUT
+    ) -> "subprocess.CompletedProcess[str]": ...
 
 
 @dataclass(frozen=True)
@@ -120,7 +129,7 @@ class ToStart:
     agent: str
 
 
-StartAgent = Callable[[str, Callable[[], Place | None]], Place | int]
+StartAgent = Callable[[str, Callable[[float], Place | None]], Place | int]
 
 
 @dataclass(frozen=True)
@@ -504,10 +513,10 @@ def table(
     ]
 
 
-def command(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(
-        list(argv), capture_output=True, text=True, timeout=STATE_TIMEOUT, check=False
-    )
+def command(
+    argv: Sequence[str], timeout: float = STATE_TIMEOUT
+) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tuple[Seen, list[str]]:
@@ -1018,7 +1027,7 @@ def attachment(
     return found
 
 
-def started_place(name: str, env: Mapping[str, str], run: Run) -> Place | None:
+def started_place(name: str, env: Mapping[str, str], run: TimedRun, within: float) -> Place | None:
     try:
         binding = bound_sessions(binding_store(env)).get(name)
     except (OSError, ValueError, sqlite3.Error):
@@ -1026,9 +1035,9 @@ def started_place(name: str, env: Mapping[str, str], run: Run) -> Place | None:
     if binding is None or binding.target is None:
         return None
     socket = binding.target.socket
-    listed, _ = panes_on(socket, run)
+    listed, _ = panes_on(socket, partial(run, timeout=min(STATE_TIMEOUT, within)))
     try:
-        running = processes()
+        running = processes(timeout=min(PROCESS_TIMEOUT, within))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     session, reach = tmux_session(binding, {socket: listed}, running)
@@ -1045,7 +1054,7 @@ def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
         return 1
     if isinstance(chosen, ToStart):
         agent = chosen.agent
-        outcome = start(agent, lambda: started_place(agent, os.environ, command))
+        outcome = start(agent, lambda within: started_place(agent, os.environ, command, within))
         if isinstance(outcome, int):
             return outcome
         chosen = outcome

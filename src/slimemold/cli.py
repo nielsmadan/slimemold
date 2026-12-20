@@ -1398,7 +1398,7 @@ def attach_jobs(paths: ClockPaths) -> list[Job]:
     return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
 
 
-def attach_started(agent: str, ready: Callable[[], terminal.Place | None]) -> terminal.Place:
+def attach_started(agent: str, ready: Callable[[float], terminal.Place | None]) -> terminal.Place:
     paths = service_clock_paths()
     try:
         policy = service_policy.installed_policy()
@@ -1409,6 +1409,12 @@ def attach_started(agent: str, ready: Callable[[], terminal.Place | None]) -> te
     gate = hand_gate(paths, policy)
     if reason := gate.refusal(paused=False):
         raise attach_start.Stop(attach_start.gate_code(gate.typed, gate.caller, gate.pause), reason)
+    yours, clocks = binding_store(os.environ), binding_store(paths.env)
+    if yours.resolve() != clocks.resolve():
+        raise Refused(
+            f"this shell reads Bellhop's sessions from {yours}, but the clock starts agents "
+            f"through {clocks}; run attach without a different HOME or XDG_STATE_HOME"
+        )
     clock = cycle_services(paths, policy)
     try:
         clock.services.check_recipient(agent)
@@ -1439,7 +1445,7 @@ def attach_stop(exc: BaseException) -> attach_start.Stop:
 
 
 def start_for_attach(
-    agent: str, ready: Callable[[], terminal.Place | None]
+    agent: str, ready: Callable[[float], terminal.Place | None]
 ) -> terminal.Place | int:
     try:
         return attach_started(agent, ready)
