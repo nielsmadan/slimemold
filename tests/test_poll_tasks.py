@@ -264,17 +264,65 @@ def test_stored_receipt_settles_without_reposting(tasks: Tasks) -> None:
     assert len(tasks.dms) == 1
 
 
+def clock_poll(
+    tasks: Tasks, patch: pytest.MonkeyPatch
+) -> tuple[list[str], Path, service_policy.ClockPolicy]:
+    paths = cli.ClockPaths(tasks.sync.parents[2], tasks.sync.parents[1], tasks.state, {})
+    tasks.config = tasks.config.rename(tasks.sync.with_name("poll.toml"))
+    tasks.switch = tasks.switch.rename(tasks.sync.with_name(task_list.CONFIG))
+    marker = tasks.source.with_name("paused")
+    policy = service_policy.ClockPolicy(frozenset({"alpha", "beta"}), marker)
+    patch.setattr(cli, "clock_paths", lambda args: paths)
+    patch.setattr(cli, "service_paths", lambda p: p)
+    patch.setattr(service_policy, "installed_policy", lambda: policy)
+    patch.setattr(service_policy, "require_protected_directory", lambda *args: None)
+    return ["poll", "--as-clock", "--apply"], marker, policy
+
+
+@pytest.mark.parametrize(
+    ("setting", "replacement", "expected"),
+    [
+        (None, None, ("alpha", "- P-1 [gpu]")),
+        ('docs = "alpha"', 'docs = "beta"', ("beta", "- P-1 [gpu]")),
+        ('["gpu"]', "[]", ("alpha", "- P-1")),
+    ],
+)
+def test_settings_changed_during_final_recipient_read(
+    tasks: Tasks,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    replacement: str | None,
+    expected: tuple[str, str],
+) -> None:
+    args, _, _ = clock_poll(tasks, monkeypatch)
+    original = tasks.switch.read_text()
+
+    def change_settings(path: Path, *, account_home: Path | None = None) -> Settings:
+        result = load_settings(path, account_home=account_home)
+        if tasks.calls.exists():
+            if setting is None:
+                tasks.switch.unlink()
+            else:
+                assert replacement is not None
+                tasks.switch.write_text(original.replace(setting, replacement))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "load_settings", change_settings)
+        assert cli.main(args) == 0
+    assert tasks.dms == []
+    assert [(e.to, e.status, e.tries) for e in tasks.entries()] == [("alpha", "pending", 0)]
+    if setting is None:
+        tasks.switch.write_text(original)
+    tasks.now += 600
+    assert cli.main(args) == 0
+    target, line = expected
+    assert tasks.dms == [(target, f"Tasks waiting to be taken:\n{line}")]
+
+
 @pytest.mark.parametrize("point", ["initial", "recipient-read", "dispatch", "revoked"])
 def test_pause_before_post(tasks: Tasks, point: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    paths = cli.ClockPaths(tasks.sync.parents[2], tasks.sync.parents[1], tasks.state, {})
-    tasks.config.rename(tasks.sync.with_name("poll.toml"))
-    tasks.switch.rename(tasks.sync.with_name(task_list.CONFIG))
-    marker = tasks.source.with_name("paused")
-    policy = service_policy.ClockPolicy(frozenset({"alpha"}), marker)
-    monkeypatch.setattr(cli, "clock_paths", lambda args: paths)
-    monkeypatch.setattr(cli, "service_paths", lambda p: p)
-    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
-    monkeypatch.setattr(service_policy, "require_protected_directory", lambda *args: None)
+    args, marker, policy = clock_poll(tasks, monkeypatch)
     held = cli.held
 
     def pause_in_dispatch(delivery: cli.PollDelivery, target: str | None) -> str | None:
@@ -293,7 +341,6 @@ def test_pause_before_post(tasks: Tasks, point: str, monkeypatch: pytest.MonkeyP
                 marker.touch()
         return result
 
-    args = ["poll", "--as-clock", "--apply"]
     with monkeypatch.context() as patch:
 
         def final_policy() -> service_policy.ClockPolicy:
@@ -431,3 +478,49 @@ def test_slow_receipts_leave_a_send_slot_and_rotate(
     assert checked == [ids["alpha"]]
     assert tasks.run() == tasks.run() == 0
     assert checked == [ids["alpha"], ids["beta"]]
+
+
+def test_read_budget_after_reservation(tasks: Tasks, monkeypatch: pytest.MonkeyPatch) -> None:
+    elapsed = 0.0
+    reserve = poll_tasks.reserve
+
+    def slow_reserve(directory: Path, now: int) -> None:
+        nonlocal elapsed
+        reserve(directory, now)
+        elapsed += 0.5
+
+    monkeypatch.setattr(cli, "POLL_SECONDS", 0)
+    monkeypatch.setattr(cli, "POLL_SEND_SECONDS", task_list.SECONDS + 0.25)
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(poll_tasks, "reserve", slow_reserve)
+    assert tasks.run() == 0
+    assert poll_tasks.last_attempt(tasks.state) == tasks.now
+    assert not tasks.calls.exists()
+    assert tasks.entries() == ()
+
+
+def test_receipt_budget_after_settings_read(tasks: Tasks, monkeypatch: pytest.MonkeyPatch) -> None:
+    tasks.wake, tasks.handed = "pending", "bh_0123456789ab"
+    assert tasks.run() == 0
+    initial = tasks.entries()
+    assert [(e.message, e.tries) for e in initial] == [("cb_0123456789ab", 0)]
+    settings = task_list.settings
+    elapsed = 0.0
+
+    def slow_settings(path: Path) -> task_list.Settings | None:
+        nonlocal elapsed
+        elapsed += 0.5
+        return settings(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "POLL_SECONDS", 0)
+        patch.setattr(cli, "POLL_SEND_SECONDS", BOARD_SECONDS + 0.75)
+        patch.setattr(time, "monotonic", lambda: elapsed)
+        patch.setattr(task_list, "settings", slow_settings)
+        assert tasks.run() == 0
+    assert tasks.asked == []
+    assert tasks.entries() == initial
+    tasks.receipts[0]["ping_state"] = "sent"
+    assert tasks.run() == 0
+    assert tasks.asked == ["cb_0123456789ab"]
+    assert [e.status for e in tasks.entries()] == ["told"]

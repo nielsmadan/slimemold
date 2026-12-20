@@ -2405,8 +2405,9 @@ def deliver_idle(switch: Path, delivery: PollDelivery, sink: Sink, deadline: flo
     return posting.failed
 
 
-def idle_send_gate(delivery: PollDelivery, target: str | None) -> str | None:
-    allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+def poll_send_gate(
+    delivery: PollDelivery, target: str | None, allowed: frozenset[str]
+) -> str | None:
     if delivery.as_clock:
         policy = service_policy.installed_policy()
         if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
@@ -2446,7 +2447,8 @@ def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
                 queue.advance(poll_idle.disabled(queue.ledger))
                 posting.pending = queue.ledger.pending
             break
-        hold = idle_send_gate(delivery, notice.to)
+        allowed = idle_recipients(paths, delivery.services.clock_recipients)
+        hold = poll_send_gate(delivery, notice.to, allowed)
         if hold == "paused":
             posting.note(hold, target=notice.to)
             break
@@ -2496,6 +2498,8 @@ def task_queue(
         return None
     if apply:
         poll_tasks.reserve(directory, now)
+        if deadline - time.monotonic() < task_list.SECONDS:
+            return None
     items = task_list.read(config, delivery.paths.env)
     if task_list.settings(switch) != config:
         return None
@@ -2503,6 +2507,15 @@ def task_queue(
     if apply:
         poll_tasks.save(directory / poll_tasks.NAME, current)
     return config, current
+
+
+def task_send_gate(
+    switch: Path, config: task_list.Settings, delivery: PollDelivery, target: str
+) -> str | None:
+    allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+    if task_list.settings(switch) != config:
+        return "settings-changed"
+    return poll_send_gate(delivery, target, allowed)
 
 
 def task_preview(
@@ -2527,10 +2540,15 @@ def task_preview(
         queue = task_queue(switch, delivery, deadline, apply=False)
         if queue:
             for target, batch in poll_tasks.batches(queue[1]).items():
+                if deadline - time.monotonic() < BOARD_SECONDS:
+                    break
+                hold = task_send_gate(switch, queue[0], delivery, target)
                 if (
-                    deadline - time.monotonic() >= BOARD_SECONDS
-                    and idle_send_gate(delivery, target) is None
+                    hold in ("paused", "settings-changed")
+                    or deadline - time.monotonic() < BOARD_SECONDS
                 ):
+                    break
+                if hold is None:
                     STDOUT.write(
                         stamp(
                             {
@@ -2615,7 +2633,7 @@ def deliver_tasks(
 
     def check_receipts(until: float) -> None:
         while groups and until - time.monotonic() >= BOARD_SECONDS:
-            if task_list.settings(switch) != config:
+            if task_list.settings(switch) != config or until - time.monotonic() < BOARD_SECONDS:
                 return
             (target, receipt_id), batch = groups.popleft()
             try:
@@ -2635,15 +2653,13 @@ def deliver_tasks(
         outbox.keep(replace(ledger, receipt_first=not ledger.receipt_first))
     check_receipts(until)
     for target, batch in batches.items():
-        if task_list.settings(switch) != config:
-            return
         if deadline - time.monotonic() < BOARD_SECONDS:
             break
         letter = Letter(target, (), poll_tasks.body(batch))
         if held(delivery, target) == "paused":
             break
-        hold = idle_send_gate(delivery, target)
-        if hold == "paused" or deadline - time.monotonic() < BOARD_SECONDS:
+        hold = task_send_gate(switch, config, delivery, target)
+        if hold in ("paused", "settings-changed") or deadline - time.monotonic() < BOARD_SECONDS:
             break
         if hold:
             outbox.note(hold, target, len(batch))
