@@ -35,7 +35,17 @@ NODE = {
             {"state": "COMMENTED", "author": None, "commit": None},
         ],
     },
-    "commits": {"nodes": [{"commit": {"oid": "h1", "statusCheckRollup": {"state": "FAILURE"}}}]},
+    "commits": {
+        "nodes": [
+            {
+                "commit": {
+                    "oid": "h1",
+                    "statusCheckRollup": {"state": "FAILURE"},
+                    "checkSuites": {"nodes": []},
+                }
+            }
+        ]
+    },
 }
 REPLY = {
     "data": {
@@ -44,6 +54,7 @@ REPLY = {
                 "target": {
                     "oid": "m1",
                     "statusCheckRollup": None,
+                    "checkSuites": {"nodes": []},
                     "associatedPullRequests": {"nodes": [{"number": 6}]},
                 }
             },
@@ -288,6 +299,107 @@ def test_a_head_without_checks_reads_as_no_checks() -> None:
         node(reply)["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = None
 
     assert github.fetch("o/n", "t", lambda *_: changed(no_checks)).pulls[0].checks is None
+
+
+UNSTARTABLE = {"status": "COMPLETED", "conclusion": "STARTUP_FAILURE"}
+
+
+@pytest.mark.parametrize("state", [None, {"state": "SUCCESS"}, {"state": "PENDING"}])
+def test_a_workflow_that_could_not_start_reads_as_failed_checks_on_a_pull_request(
+    state: dict[str, str] | None,
+) -> None:
+    def unstartable(reply: Any) -> None:
+        head = node(reply)["commits"]["nodes"][0]["commit"]
+        head["statusCheckRollup"] = state
+        head["checkSuites"] = {"nodes": [{"status": "QUEUED", "conclusion": None}, UNSTARTABLE]}
+
+    assert github.fetch("o/n", "t", lambda *_: changed(unstartable)).pulls[0].checks == "FAILURE"
+
+
+def test_a_workflow_that_could_not_start_reads_as_failed_checks_on_the_default_branch() -> None:
+    def unstartable(reply: Any) -> None:
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
+            "nodes": [UNSTARTABLE]
+        }
+
+    assert github.fetch("o/n", "t", lambda *_: changed(unstartable)).main_checks == "FAILURE"
+
+
+@pytest.mark.parametrize(
+    "suite",
+    [
+        {"status": "QUEUED", "conclusion": None},
+        {"status": "IN_PROGRESS", "conclusion": None},
+        {"status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"status": "COMPLETED", "conclusion": "SKIPPED"},
+    ],
+)
+def test_other_check_suites_leave_the_checks_as_the_rollup_says(suite: dict[str, object]) -> None:
+    def suites(reply: Any) -> None:
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
+            "nodes": [suite]
+        }
+        node(reply)["commits"]["nodes"][0]["commit"]["checkSuites"] = {"nodes": [suite]}
+
+    found = github.fetch("o/n", "t", lambda *_: changed(suites))
+    assert (found.main_checks, found.pulls[0].checks) == (None, "FAILURE")
+
+
+def withheld(reply: Any) -> None:
+    target = reply["data"]["repository"]["defaultBranchRef"]["target"]
+    target["checkSuites"] = {"nodes": [None, None]}
+    path = ["repository", "defaultBranchRef", "target", "checkSuites", "nodes"]
+    reply["errors"] = [
+        {"type": "FORBIDDEN", "path": [*path, index], "message": "private text"} for index in (0, 1)
+    ]
+
+
+def test_check_suites_the_token_may_not_read_leave_the_rest_of_the_answer_readable() -> None:
+    found = github.fetch("o/n", "t", lambda *_: changed(withheld))
+    assert (found.main, found.main_checks, found.pulls[0].checks) == ("m1", None, "FAILURE")
+
+
+@pytest.mark.parametrize("container", [None, {"nodes": None}])
+@pytest.mark.parametrize("where", ["main", "head"])
+def test_a_check_suite_list_withheld_as_a_whole_leaves_the_rest_readable(
+    container: object, where: str
+) -> None:
+    def denied(reply: Any) -> None:
+        target = reply["data"]["repository"]["defaultBranchRef"]["target"]
+        commit = target if where == "main" else node(reply)["commits"]["nodes"][0]["commit"]
+        commit["checkSuites"] = container
+        reply["errors"] = [{"type": "FORBIDDEN", "path": ["repository", where, "checkSuites"]}]
+
+    found = github.fetch("o/n", "t", lambda *_: changed(denied))
+    assert (found.main, found.main_checks, found.pulls[0].checks) == ("m1", None, "FAILURE")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"type": "FORBIDDEN", "path": ["repository", "open", "nodes", 0], "message": "x"},
+        {"type": "NOT_FOUND", "path": ["repository", "defaultBranchRef", "checkSuites"]},
+        {"type": "FORBIDDEN", "message": "x"},
+        "FORBIDDEN checkSuites",
+    ],
+)
+def test_any_other_error_beside_withheld_check_suites_still_refuses_the_answer(
+    error: object,
+) -> None:
+    def mixed(reply: Any) -> None:
+        withheld(reply)
+        reply["errors"].append(error)
+
+    with pytest.raises(ValueError, match="it carries errors"):
+        github.fetch("o/n", "t", lambda *_: changed(mixed))
+
+
+def test_an_answer_without_check_suites_is_not_whole() -> None:
+    def cut(reply: Any) -> None:
+        del node(reply)["commits"]["nodes"][0]["commit"]["checkSuites"]
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub: KeyError"):
+        github.fetch("o/n", "t", lambda *_: changed(cut))
 
 
 def more(connection: str) -> Callable[[Any], None]:
