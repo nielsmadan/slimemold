@@ -206,12 +206,22 @@ class Seen:
 
 
 @dataclass(frozen=True)
+class PullState:
+    seen: Seen
+    finding_to: str | None
+
+
+@dataclass(frozen=True)
 class RepoMemory:
     red_main: str | None = None
     merged_at: str = ""
     pulls: Mapping[int, Seen] = field(default_factory=dict)
     red_main_told: tuple[str, ...] = ()
     red_main_assigned: tuple[str, ...] = ()
+    finding_targets: Mapping[int, str] | None = field(default_factory=dict)
+
+    def pull_state(self, number: int) -> PullState:
+        return PullState(self.pulls.get(number, Seen()), (self.finding_targets or {}).get(number))
 
 
 @dataclass(frozen=True)
@@ -293,10 +303,16 @@ def maintainer_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bo
 
 
 def observe_pull(
-    settings: Settings, repo: Repo, pull: Pull, seen: Seen, turns: Mapping[str, int]
+    settings: Settings,
+    repo: Repo,
+    pull: Pull,
+    state: PullState,
+    turns: Mapping[str, int],
 ) -> tuple[list[Event], Seen, Mapping[str, int]]:
     events: list[Event] = []
+    seen = state.seen
     agent = repo.lead or seen.agent
+    finding_agent = repo.lead or state.finding_to or seen.agent
     steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     involved = involves_maintainer(settings, repo, pull, seen)
     seen = replace(seen, maintainer_involved=involved and repo.review != MAINTAINER)
@@ -319,6 +335,7 @@ def observe_pull(
             else:
                 event("review", pull.head, [reviewer])
                 seen = replace(seen, reviewer=reviewer, review_head=pull.head)
+    if finding_agent is not None:
         asked = [
             f"{review.author}:{review.commit}"
             for review in (steward, maintainer)
@@ -328,15 +345,15 @@ def observe_pull(
             and f"{review.author}:{review.commit}" not in seen.answered
         ]
         if asked:
-            event("changes", pull.head, [agent])
+            event("changes", pull.head, [finding_agent])
             seen = replace(seen, answered=(*seen.answered, *asked))
         if pull.checks in FAILED and seen.red_head != pull.head:
-            event("red", pull.head, [agent])
+            event("red", pull.head, [finding_agent])
             seen = replace(seen, red_head=pull.head)
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
-            event("conflict", pull.head, [agent])
+            event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
-    elif seen.unclaimed < UNCLAIMED_RUNS:
+    if agent is None and seen.unclaimed < UNCLAIMED_RUNS:
         runs = seen.unclaimed + 1
         event("unclaimed", pull.head, repo.owners if runs == UNCLAIMED_RUNS else ())
         seen = replace(seen, unclaimed=runs)
@@ -397,7 +414,7 @@ def observe(
             pulls[pull.number] = known.pulls.get(pull.number, Seen())
             continue
         found, pulls[pull.number], turns = observe_pull(
-            settings, repo, pull, known.pulls.get(pull.number, Seen()), turns
+            settings, repo, pull, known.pull_state(pull.number), turns
         )
         events.extend(found)
     whole = () if snapshot.merges_cut else snapshot.merges
@@ -422,8 +439,10 @@ def observe(
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 
-def pull_stands(settings: Settings, repo: Repo, pull: Pull, seen: Seen, event: Event) -> bool:
+def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, event: Event) -> bool:
+    seen = state.seen
     agent = repo.lead or seen.agent
+    finding_agent = repo.lead or state.finding_to or seen.agent
     steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     if event.kind == "maintainer":
         return (
@@ -445,7 +464,7 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, seen: Seen, event: E
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
     }
-    author = event.kind == "review" or event.to == ((agent,) if agent else ())
+    author = event.kind == "review" or event.to == ((finding_agent,) if finding_agent else ())
     current = event.kind == "conflict" or pull.head == event.mark
     return current and author and held.get(event.kind, False)
 
@@ -485,7 +504,7 @@ def stands(
         return None if snapshot.truncated else False
     if not pull.complete or (event.kind == "conflict" and pull.mergeable == "UNKNOWN"):
         return None
-    return pull_stands(settings, repo, pull, memory.pulls.get(pull.number, Seen()), event)
+    return pull_stands(settings, repo, pull, memory.pull_state(pull.number), event)
 
 
 def with_claims(memory: RepoMemory, claims: Mapping[int, str]) -> RepoMemory:
@@ -515,6 +534,7 @@ class Known:
     pulls: Mapping[str, Mapping[int, Seen]] = field(default_factory=dict)
     turns: Mapping[str, int] = field(default_factory=dict)
     resume: str | None = None
+    finding_targets: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
 
 
 def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
@@ -550,7 +570,11 @@ def survey(
             continue
         merged = max((merge.at for merge in snapshot.merges), default="")
         memory = with_claims(
-            RepoMemory(merged_at=merged, pulls=known.pulls.get(repo.slug, {})),
+            RepoMemory(
+                merged_at=merged,
+                pulls=known.pulls.get(repo.slug, {}),
+                finding_targets=known.finding_targets.get(repo.slug, {}),
+            ),
             known.claims.get(repo.slug, {}),
         )
         outcome = observe(settings, repo, memory, turns, snapshot)

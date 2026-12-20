@@ -104,6 +104,23 @@ def queue(found: Round) -> list[tuple[object, ...]]:
     return [(n.to, n.kind, n.repo, n.number, n.key) for n in found.memory.pending]
 
 
+@pytest.mark.parametrize("checks", ["FAILURE", "SUCCESS"])
+def test_unreadable_dispatch_preserves_only_still_current_findings(
+    settings: Settings, checks: str
+) -> None:
+    slug = "o/stewards"
+    pending = Notice("enki", "red", slug, 7, "h1", tries=2)
+    repo = RepoMemory(pulls={7: Seen(red_head="h1")})
+    memory = Memory(repos={slug: repo}, pending=(pending,))
+    read = reader({slug: snap(pull(checks=checks))})
+    offline = advance(settings, memory, {}, read, 1000, finding_targets=None)
+    assert offline.memory.pending == ((pending,) if checks == "FAILURE" else ())
+    assert offline.ready == ()
+    if checks == "FAILURE":
+        recovered = advance(settings, offline.memory, {}, read, 1001, finding_targets=CLAIMS)
+        assert recovered.ready == (pending,)
+
+
 def test_the_first_look_remembers_what_is_true_and_tells_nobody(settings: Settings) -> None:
     red = {"o/stewards": snap(pull(checks="FAILURE")), "o/guarded": snap(pull(number=3))}
     first = rounds(settings, red)

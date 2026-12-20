@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from dispatch_fixture import STAMP, Worker, ready_worker
 from poll_worker_fixture import (
     ATTEMPT,
     HANDLE,
@@ -21,12 +22,22 @@ from poll_worker_fixture import (
     ok,
     snap,
 )
-from slimemold import claims, cli, poll_memory, poll_worker, service_policy
+from slimemold import (
+    attempt_pulls,
+    attempt_retire,
+    claims,
+    cli,
+    github,
+    poll_memory,
+    poll_worker,
+    service_policy,
+)
 from slimemold.alerts import Alert, lock, sender_executable
 from slimemold.attempt_snapshot import read_snapshot
+from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
-from slimemold.dispatch import Request, record_request
+from slimemold.dispatch import Request, record_request, transaction
 from slimemold.events import Sink
 from slimemold.poll import Merge, Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
@@ -63,6 +74,7 @@ class World:
         self.pulls: tuple[Pull, ...] = ()
         self.merges: tuple[Merge, ...] = ()
         self.main_checks = "SUCCESS"
+        self.main_pull: int | None = None
         self.branch: str | None = "main"
         self.dms: list[tuple[str, str]] = []
         self.alerts: list[tuple[str, str, str]] = []
@@ -91,7 +103,7 @@ class World:
         expired: Callable[[], bool] = lambda: False,
     ) -> Snapshot:
         return Snapshot(
-            MAIN_HEAD, self.main_checks, None, self.pulls, self.merges, branch=self.branch
+            MAIN_HEAD, self.main_checks, self.main_pull, self.pulls, self.merges, branch=self.branch
         )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
@@ -175,6 +187,111 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     assert [(a["repo"], a["number"], a["finding"]) for a in trace["actions"]] == [
         ("o/n", 7, "review")
     ]
+
+
+@pytest.mark.parametrize("intervening", [None, "other"])
+def test_poll_recovers_interrupted_shared_claim_after_retirement(
+    world: World, monkeypatch: pytest.MonkeyPatch, intervening: str | None
+) -> None:
+    slug = "example/project"
+    world.config.write_text(f"""
+dev = "dev"
+maintainer = "maintainer"
+alerts_room = "alerts"
+review = "steward"
+
+[reviewers]
+lead = ["lead-reviewer"]
+other = ["other-reviewer"]
+
+[repo."{slug}"]
+owners = ["lead", "other"]
+""")
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+    monkeypatch.setattr(github, "claim_evidence", lambda *_: ("dev", "2026-01-02T00:00:00Z"))
+    settings = load_poll(world.config)
+    assert settings is not None
+    assert world.run() == 0
+    worker = Worker(world.state, "codex", monkeypatch)
+    with transaction(world.state, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,'worker','codex',?)",
+            (worker.attempt, worker.attempt[:8]),
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            [
+                (worker.attempt, f"codex-{role}", pid, int(STAMP.timestamp()))
+                for role, pid in (("server", 10), ("terminal", 20))
+            ],
+        )
+    ready_worker(worker, monkeypatch)
+
+    def interrupted(*_: object) -> None:
+        raise OSError("fixture interruption after the dispatch claim committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "save", interrupted)
+        with pytest.raises(OSError, match="fixture interruption"):
+            attempt_pulls.claim_pull(world.state, (slug, 7), settings, worker.call)
+
+    path = world.state / claims.NAME
+    if intervening is not None:
+        claims.save(path, {slug.upper(): {7: intervening}})
+    history = claims.load(path)
+    for pid in (10, 11, 20, 21):
+        del worker.table[pid]
+    assert attempt_retire.retire(world.state, worker.attempt, lambda: "lead").state == "exited"
+
+    world.main_checks, world.main_pull = "FAILURE", 7
+    memory = world.memory()
+    saved = replace(memory.repos[slug], red_main=MAIN_HEAD, red_main_told=("other",))
+    poll_memory.save(world.state / poll_memory.NAME, replace(memory, repos={slug: saved}))
+    assert_unclaimed_reminder(world, slug)
+
+    world.pulls = (pull(checks="FAILURE"),)
+    assert world.run() == 0
+    assert world.run() == 0
+    finding = (
+        f"From the clock, about pull requests:\n- {slug}#7 has failed checks: "
+        f"https://github.com/{slug}/pull/7"
+    )
+    assert world.dms == [(intervening or "lead", finding)]
+    assert world.memory().repos[slug].pulls[7].agent is None
+    assert claims.load(path) == history
+    assert_dispatch_claim(world.state, slug, worker.attempt)
+    if intervening is None:
+        assert_reassigned_finding(world, slug, path, finding)
+
+
+def assert_unclaimed_reminder(world: World, slug: str) -> None:
+    world.pulls = (pull(),)
+    for _ in range(3):
+        assert world.run() == 0
+    reminder = (
+        f"From the clock, about pull requests:\n- {slug}#7 has no agent. "
+        f"If you opened it, run: slimemold pr claim https://github.com/{slug}/pull/7"
+    )
+    assert world.dms == [("lead", reminder), ("other", reminder)]
+    world.dms.clear()
+
+
+def assert_dispatch_claim(state: Path, slug: str, attempt: str) -> None:
+    with transaction(state, initialize=False, read_only=True) as db:
+        holder = attempt_pulls.pull_holder(db, slug, 7)
+        assert holder is not None and holder.attempt_id == attempt
+
+
+def assert_reassigned_finding(world: World, slug: str, path: Path, finding: str) -> None:
+    world.config.write_text(world.config.read_text().replace('"lead", "other"', '"other"'))
+    claims.save(path, {slug.upper(): {7: "other"}})
+    world.pulls = (pull(head="h2", checks="FAILURE"),)
+    assert world.run() == 0
+    assert world.run() == 0
+    assert world.dms == [("lead", finding), ("other", finding)]
+    assert claims.load(path) == {slug.upper(): {7: "other"}}
 
 
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(

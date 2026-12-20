@@ -653,6 +653,11 @@ fallback that resumes, replaces, or forces the worker to stop.
 Retirement is not a drop, an acceptance, or a finish. The dispatch, original session,
 claimed PRs, and any earlier evidence remain on record. After retirement, new PR findings
 for those claims go to the lead; previously sent or stored Bellhop messages are not recalled.
+On a shared repository, if a claim committed to the dispatch store but was not yet saved to
+`claims.json`, the poll can recover the recipient for failed PR checks, conflicts, and
+requests for changes from the retired attempt. This does not rewrite `claims.json`,
+assign reviewers, or change who is notified about the default branch. A claimant already
+recorded in `claims.json` keeps those PR findings.
 If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
 it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
 can only be replayed by the original live worker. A retirement receipt cannot be used with

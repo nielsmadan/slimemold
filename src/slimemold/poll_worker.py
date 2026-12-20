@@ -6,11 +6,12 @@ from pathlib import Path
 
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, checked_launch
 from slimemold.attempt_snapshot import Snapshot
+from slimemold.claims import Claims
 from slimemold.clock_io import JSON
 from slimemold.launch_records import session_id
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import dispatch_attempt
-from slimemold.poll import Repo
+from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
 from slimemold.poll_memory import Notice
 from slimemold.sync import replace_file
@@ -21,6 +22,7 @@ KINDS = ("changes", "red", "conflict")
 RUNS = 3
 LEAD, WORKER, DEFER, WAIT, SKIP = "lead", "worker", "defer", "wait", "skip"
 ENDED = ("finish_requested", "verified_exit")
+RETIRED = ("requested", "accepted", "exited")
 PUSHED = ("sent", "confirmed")
 QUEUED = ("pending", "sending")
 UNHELD = "no dispatched attempt holds it"
@@ -90,8 +92,30 @@ def holder(row: JSON) -> Holder:
     return Holder(attempt, checked_launch(found.key, pins), found.session)
 
 
+def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snapshot) -> Claims:
+    shared = {repo.slug.lower(): repo for repo in settings.repos if repo.lead is None}
+    explicit: dict[tuple[str, int], set[str]] = {}
+    for slug, held in current.items():
+        for number, agent in held.items():
+            explicit.setdefault((slug.lower(), number), set()).add(agent)
+    recovered: dict[str, dict[int, str]] = {}
+    for row in snapshot["attempts"]:
+        if row.get("retirement") not in RETIRED:
+            continue
+        lead = row["lead"]
+        for pull in row["pulls"]:
+            slug, number = pull["repo"], pull["number"]
+            repo = shared.get(slug)
+            if repo is None:
+                continue
+            owners = explicit.get((slug, number), {lead})
+            if len(owners) == 1 and repo.owned_by(owner := next(iter(owners))):
+                recovered.setdefault(repo.slug, {})[number] = owner
+    return recovered
+
+
 def ended(row: JSON) -> str | None:
-    if row.get("retirement") in ("requested", "accepted", "exited"):
+    if row.get("retirement") in RETIRED:
         return "its holder has a retirement request"
     if row.get("dropped") is True:
         return "its holder was dropped"

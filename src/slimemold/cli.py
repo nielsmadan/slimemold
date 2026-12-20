@@ -1595,12 +1595,28 @@ def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot
     return fetch_with_updates(repo.slug, token)
 
 
+def poll_claim_inputs(
+    settings: PollSettings, state: Path
+) -> tuple[pull_claims.Claims, pull_claims.Claims | None]:
+    path = state / pull_claims.NAME
+    if not any(repo.owners for repo in settings.repos):
+        return pull_claims.load(path), {}
+    dispatch = read_snapshot(state)
+    claims = pull_claims.load(path)
+    targets = (
+        None
+        if dispatch is None
+        else poll_worker.retired_finding_targets(settings, claims, dispatch)
+    )
+    return claims, targets
+
+
 def run_poll(config: Path, state_dir: Path | None) -> int:
     now = time.time()
     try:
         settings = load_poll(config)
         state = clock_state_dir(state_dir)
-        claims = pull_claims.load(state / pull_claims.NAME) if settings else {}
+        claims, finding_targets = poll_claim_inputs(settings, state) if settings else ({}, {})
         memory = poll_memory.load(state / poll_memory.NAME) if settings else None
         bots = updates.load_settings(config.with_name(updates.NAME)) if settings else None
     except (ValueError, OSError) as exc:
@@ -1623,7 +1639,7 @@ def run_poll(config: Path, state_dir: Path | None) -> int:
         reading,
         Unreachable,
         lambda: time.monotonic() >= deadline,
-        poll_memory.known(memory, claims),
+        poll_memory.known(memory, claims, finding_targets=finding_targets),
     )
     waiting = [
         updates.describe(item)
@@ -1804,7 +1820,7 @@ def update_round(
 def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Snapshot]]:
     now = time.time()
     state = delivery.paths.state_dir
-    claims = pull_claims.load(state / pull_claims.NAME)
+    claims, finding_targets = poll_claim_inputs(delivery.settings, state)
     known = poll_memory.load(state / poll_memory.NAME)
     deadline = time.monotonic() + POLL_SECONDS
 
@@ -1816,7 +1832,9 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Sna
         return fetch(repo.slug, token, since=since, expired=expired)
 
     reader = Reader(read, Unreachable, expired)
-    found = advance(delivery.settings, known, claims, reader, int(now))
+    found = advance(
+        delivery.settings, known, claims, reader, int(now), finding_targets=finding_targets
+    )
     for line in found.lines:
         sink.write(stamp(line, now))
     branches = {
