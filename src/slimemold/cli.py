@@ -36,6 +36,7 @@ from slimemold import (
     cycle_request_start,
     cycle_shutdown,
     cycle_start,
+    digest_tasks,
     dispatch_observation,
     failure_preview,
     launch_retention,
@@ -762,22 +763,29 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         state.unlink(missing_ok=True)
         return
     progress = load_progress(state)
+    memory = paths.state_dir / digest_tasks.STATE
     if progress is None or progress.pending is None:
-        label, merges = (
-            listed_merges(paths)
-            if due(settings, progress or Progress(None, {}), now)
-            else (None, {})
+        building = due(settings, progress or Progress(None, {}), now)
+        tasks = digest_tasks.prepare(
+            paths.config_home / "slimemold" / digest_tasks.CONFIG,
+            memory,
+            paths.env,
+            f"{now:%Y-%m-%d}" if building else None,
         )
+        label, merges = listed_merges(paths) if building else (None, {})
         drafted = draft(
             settings,
             progress,
             Sources(
                 listing(settings.watch),
-                None if settings.backlog is None else backlog_of(read_notes(settings.backlog)),
+                backlog_of(read_notes(settings.backlog))
+                if settings.backlog and tasks is None
+                else None,
                 {name: read_notes(file) for name, file in settings.next},
                 listed_updates(paths),
                 label,
                 merges,
+                tasks,
             ),
             now,
         )
@@ -788,13 +796,18 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     if pending is None:
         return
     key = f"slimemold-digest-{pending.date}"
-    reported = pending.seen
+    delivered = True
     try:
         send(pending.room, Alert(key, pending.text, 0), paths.env, command=paths.alert_command)
     except Retained as exc:
         kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
         to_stderr(render(kept, time.time()))
-        reported = progress.seen if exc.status == "undeliverable" else pending.seen
+        delivered = exc.status != "undeliverable"
+    if pending.task_batch and not digest_tasks.settle(
+        memory, pending.task_batch, delivered=delivered
+    ):
+        to_stderr(json.dumps({"event": "digest", "status": "task-memory-unreadable", "key": key}))
+    reported = pending.seen if delivered else progress.seen
     save_progress(state, Progress(f"{now:%Y-%m-%d}", reported))
 
 

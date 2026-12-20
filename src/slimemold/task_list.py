@@ -34,6 +34,17 @@ class Settings:
     fingerprint: str
 
 
+def argv(value: object) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(s, str) and "\x00" not in s for s in value)
+        or not value[0]
+    ):
+        raise ValueError("invalid task settings")
+    return tuple(value)
+
+
 def settings(path: Path) -> Settings | None:
     raw = read_file(path, 48 * 1024)
     if raw is None:
@@ -43,10 +54,6 @@ def settings(path: Path) -> Settings | None:
     command, field, routes, triage, tags = (data.get(k) for k in keys)
     if (
         data.keys() != set(keys)
-        or not isinstance(command, list)
-        or not command
-        or not all(isinstance(s, str) and "\x00" not in s for s in command)
-        or not command[0]
         or not isinstance(field, str)
         or not field
         or not isinstance(routes, dict)
@@ -58,7 +65,7 @@ def settings(path: Path) -> Settings | None:
     ):
         raise ValueError("invalid task settings")
     return Settings(
-        tuple(command), field, routes, triage, frozenset(tags), hashlib.sha256(raw).hexdigest()
+        argv(command), field, routes, triage, frozenset(tags), hashlib.sha256(raw).hexdigest()
     )
 
 
@@ -66,10 +73,10 @@ class ReadError(ValueError):
     pass
 
 
-def output(config: Settings, env: Mapping[str, str]) -> bytes:
+def output(command: tuple[str, ...], env: Mapping[str, str]) -> bytes:
     until = time.monotonic() + SECONDS - REAP_SECONDS
     child = subprocess.Popen(
-        config.command,
+        command,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -136,9 +143,9 @@ def invalid_number(_: str) -> None:
     raise ValueError
 
 
-def read(config: Settings, env: Mapping[str, str]) -> dict[str, Item]:
+def rows(command: tuple[str, ...], env: Mapping[str, str]) -> list[object]:
     try:
-        raw = output(config, env)
+        raw = output(command, env)
     except OSError:
         raise ReadError("list command unavailable") from None
     try:
@@ -147,11 +154,19 @@ def read(config: Settings, env: Mapping[str, str]) -> dict[str, Item]:
             not isinstance(doc, dict)
             or type(doc.get("schema_version")) is not int
             or doc["schema_version"] != 1
-            or not isinstance(doc.get("tasks"), list)
+            or not isinstance(tasks := doc.get("tasks"), list)
         ):
             raise ValueError
+        return tasks
+    except (TypeError, ValueError, RecursionError):
+        raise ReadError("invalid list output") from None
+
+
+def read(config: Settings, env: Mapping[str, str]) -> dict[str, Item]:
+    tasks = rows(config.command, env)
+    try:
         items: dict[str, Item] = {}
-        for row in doc["tasks"]:
+        for row in tasks:
             item = project(row, config)
             if items.setdefault(item.uid, item) != item:
                 raise ValueError

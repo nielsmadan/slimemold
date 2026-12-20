@@ -1,0 +1,308 @@
+import hashlib
+import json
+import os
+import sys
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from slimemold import cli, digest_tasks, task_list
+
+
+def task(number: int, title: str = "A task", **fields: object) -> dict[str, object]:
+    return {
+        "uid": f"private-{number}",
+        "key": f"P-{number}",
+        "title": title,
+        "state": "any",
+        "fields": fields,
+        "ignored": "private text",
+    }
+
+
+def document(rows: Sequence[object]) -> str:
+    return json.dumps({"schema_version": 1, "tasks": rows})
+
+
+def uid(number: int) -> str:
+    return hashlib.sha256(f"private-{number}".encode()).hexdigest()
+
+
+class Daily:
+    def __init__(self, home: Path):
+        self.home = home
+        self.config = home / "config/slimemold"
+        self.config.mkdir(parents=True)
+        self.state = home / "clock"
+        self.state.mkdir()
+        self.memory = self.state / digest_tasks.STATE
+        self.finished = home / "finished"
+        self.plan = home / "plan"
+        self.finished.write_text(document([]))
+        self.plan.write_text(document([]))
+        self.sender = home / "sender"
+        self.sender.write_text(
+            '#!/bin/sh\ncat > "$HOME/attempt"\nprintf "%s\\n" "$@" > "$HOME/args"\n'
+            'if [ -f "$HOME/fail" ]; then cat "$HOME/fail"; exit 1; fi\n'
+            """echo '{"ok": true}'\n"""
+        )
+        self.sender.chmod(0o700)
+        self.paths = cli.ClockPaths(
+            home,
+            self.config.parent,
+            self.state,
+            {"HOME": str(home), "PATH": os.defpath},
+            str(self.sender),
+        )
+        self.backlog = home / "backlog"
+        self.backlog.write_text("## Done\n- Old.\n## Open\n1. **Legacy**\n")
+        (self.config / "digest.toml").write_text('room="sample"\nat="08:00"\nbacklog="~/backlog"\n')
+        self.switch()
+
+    def switch(self, finished: Sequence[str] | None = None) -> None:
+        (self.config / digest_tasks.CONFIG).write_text(
+            f"finished_command={json.dumps(finished or ['cat', str(self.finished)])}\n"
+            f"plan_command={json.dumps(['cat', str(self.plan)])}\n"
+            'owner_field="assignee"\norder_field="rank"\n'
+        )
+
+    def run(self, day: int, hour: int = 9) -> str:
+        attempt = self.home / "attempt"
+        attempt.unlink(missing_ok=True)
+        cli.send_digest(self.paths, datetime(2026, 1, day, hour))
+        return attempt.read_text() if attempt.exists() else ""
+
+
+@pytest.fixture
+def daily(tmp_path: Path) -> Daily:
+    return Daily(tmp_path)
+
+
+def test_absent_option_preserves_backlog_text_and_state(daily: Daily) -> None:
+    (daily.config / digest_tasks.CONFIG).unlink()
+    daily.run(1, hour=7)
+    daily.backlog.write_text("## Done\n- Old.\n- New.\n## Open\n1. **Legacy**\n")
+    assert daily.run(1) == (
+        "Slime Mold, Thursday 2026-01-01\n\nFinished since the last digest:\n- New\n\n"
+        "The plan, in order:\n1. Legacy"
+    )
+    assert json.loads((daily.state / "digest.json").read_bytes()) == {
+        "sent": "2026-01-01",
+        "pending": None,
+        "seen": {str(daily.backlog): ["New", "Old"]},
+    }
+    assert not daily.memory.exists()
+
+
+def test_only_a_fresh_due_digest_runs_commands_and_uses_their_lists(daily: Daily) -> None:
+    daily.finished.write_text(document([task(9)]))
+    daily.plan.write_text(
+        document([task(5), task(11, rank=1), task(6, rank=-0.5), task(2, assignee="ann", rank=1)])
+    )
+    probe = daily.home / "reads"
+    daily.switch(
+        ["sh", "-c", 'echo read >> "$1"; cat "$2"', "fixture", str(probe), str(daily.finished)]
+    )
+    assert daily.run(1, 7) == ""
+    assert not probe.exists()
+    assert daily.run(1) == (
+        "Slime Mold, Thursday 2026-01-01\n\nNothing was finished since the last digest.\n\n"
+        "The plan, in order:\nP-6 A task\nP-2 A task (ann)\nP-11 A task\nP-5 A task"
+    )
+    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(9)]
+    daily.finished.write_text(document([task(9, "Renamed"), task(1, "Fold maps", assignee="ann")]))
+    assert daily.run(1) == ""
+    assert probe.read_text().splitlines() == ["read"]
+    assert daily.run(2).split("\n\n")[1] == "Finished since the last digest:\n- P-1 Fold maps (ann)"
+    assert daily.run(3).split("\n\n")[1] == "Nothing was finished since the last digest."
+    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(9), uid(1)]
+
+
+def test_a_failed_send_retries_the_saved_message_with_its_own_uids(daily: Daily) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+    fail = daily.home / "fail"
+    fail.touch()
+    attempted = daily.run(2)
+    key = (daily.home / "args").read_bytes()
+    assert json.loads(daily.memory.read_bytes()) == {
+        "seen": [],
+        "batch": json.loads((daily.state / "digest.json").read_bytes())["pending"]["task_batch"],
+        "staged": [uid(1)],
+    }
+    daily.switch(["sh", "-c", 'touch "$HOME/unexpected-read"'])
+    fail.unlink()
+    assert daily.run(3) == attempted
+    assert (daily.home / "args").read_bytes() == key
+    assert not (daily.home / "unexpected-read").exists()
+    daily.switch()
+    daily.finished.write_text(document([task(1), task(2)]))
+    assert daily.run(4).split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+
+
+def test_an_undeliverable_message_does_not_consume_its_tasks(daily: Daily) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+    fail = daily.home / "fail"
+    fail.write_text(json.dumps({"error": {"code": "send_failed", "permanent": True}}))
+    daily.run(2)
+    assert json.loads(daily.memory.read_bytes())["seen"] == []
+    fail.unlink()
+    assert daily.run(3).split("\n\n")[1] == "Finished since the last digest:\n- P-1 A task"
+
+
+def test_crash_after_delivery_leaves_identical_message_for_keyed_retry(
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise OSError("fixture: stopped after send")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(digest_tasks, "settle", interrupted)
+        attempted = daily.run(2)
+    assert json.loads((daily.state / "digest.json").read_bytes())["pending"]["text"] == attempted
+    first_key = (daily.home / "args").read_bytes()
+    assert daily.run(2) == attempted
+    assert (daily.home / "args").read_bytes() == first_key
+    assert daily.run(3).split("\n\n")[1] == "Nothing was finished since the last digest."
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["unavailable", "exit", "timeout", "bytes", "rows", "json", "schema", "task", "second"],
+)
+def test_failed_read_withholds_both_sections_and_preserves_memory(
+    daily: Daily, failure: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daily.finished.write_text(document([task(1)]))
+    daily.run(1)
+    before = daily.memory.read_bytes()
+    with (daily.config / "digest.toml").open("a") as out:
+        out.write('[next]\nsample="~/notes"\n')
+    (daily.home / "notes").write_text("## Next\nKeep going.\n")
+    match failure:
+        case "unavailable":
+            daily.switch([str(daily.home / "absent")])
+        case "exit":
+            daily.switch(["sh", "-c", "echo private-text >&2; exit 1"])
+        case "timeout":
+            monkeypatch.setattr(task_list, "SECONDS", 0.3)
+            daily.switch(["sh", "-c", 'sleep 2; cat "$1"', "fixture", str(daily.finished)])
+        case "bytes":
+            daily.finished.write_text(document([task(2, "x" * (2 * 1024**2))]))
+            daily.switch(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+                    str(daily.finished),
+                ]
+            )
+        case "rows":
+            daily.finished.write_text(document([task(2)] * 5_001))
+        case "json":
+            daily.finished.write_text("private-text")
+        case "schema":
+            daily.finished.write_text('{"schema_version":true,"tasks":[]}')
+        case "task":
+            daily.finished.write_text(document([None]))
+        case "second":
+            daily.finished.write_text(document([task(2)]))
+            daily.plan.write_bytes(b"\xff")
+    assert daily.run(2) == (
+        "Slime Mold, Friday 2026-01-02\n\n"
+        "The task lists could not be read, so what was finished and the plan are missing.\n\n"
+        "Next:\nsample: Keep going."
+    )
+    assert daily.memory.read_bytes() == before
+    assert capsys.readouterr().err == ""
+
+
+def test_only_safe_fields_reach_the_message(daily: Daily) -> None:
+    daily.run(1)
+    rows = [
+        task(1, "`a\n\tb\x00\x1b\u202ec\udc00`", assignee="unsafe\nowner"),
+        task(2, "`\t", assignee="sample"),
+        task(3, "use\r\n" + "x" * 800_000, assignee="ok-2"),
+        task(4, "Safe") | {"key": "unsafe\nkey"},
+    ]
+    daily.finished.write_text(document(rows))
+    expected = ["- P-1 a bc", "- P-2", "- P-3 use " + "x" * 135 + "… (ok-2)", "- Safe"]
+    assert daily.run(2).split("\n\n")[1].splitlines()[1:] == expected
+    assert json.loads(daily.memory.read_bytes()) == {
+        "seen": [uid(i) for i in range(1, 5)],
+        "batch": None,
+        "staged": [],
+    }
+
+
+def test_overflow_counts_every_task_and_only_remembers_printed_uids(daily: Daily) -> None:
+    daily.run(1)
+    rows = [task(i, "x" * 140) for i in range(16)]
+    daily.finished.write_text(document(rows))
+    daily.plan.write_text(document(rows))
+    seen = []
+    for day in range(2, 6):
+        _, finished, plan = daily.run(day).split("\n\n")
+        assert len(finished) <= 700 and len(plan) <= 1000
+        assert plan.splitlines()[-1] == "and 10 more open items"
+        printed = [line.split()[1] for line in finished.splitlines() if line.startswith("- ")]
+        seen.extend(printed)
+        if day < 5:
+            assert finished.splitlines()[-1] == f"{16 - len(seen)} more follow in the next digest."
+        assert len(json.loads(daily.memory.read_bytes())["seen"]) == len(seen)
+    assert seen == [f"P-{i}" for i in range(16)]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_retry_without_staged_tasks_ignores_damaged_optional_memory(
+    daily: Daily, enabled: bool
+) -> None:
+    if not enabled:
+        (daily.config / digest_tasks.CONFIG).unlink()
+    os.mkfifo(daily.memory)
+    fail = daily.home / "fail"
+    fail.touch()
+    attempted = daily.run(1)
+    assert (digest_tasks.UNREADABLE if enabled else "1. Legacy") in attempted
+    fail.unlink()
+    assert daily.run(1) == attempted
+    assert json.loads((daily.state / "digest.json").read_bytes())["pending"] is None
+    assert daily.run(2).startswith("Slime Mold, Friday")
+
+
+def test_failed_staging_preserves_other_sections_and_carries_tasks_forward(
+    daily: Daily,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(2)]))
+    before = daily.memory.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(digest_tasks, "MEMORY_BYTES", len(before))
+        assert digest_tasks.UNREADABLE in daily.run(2)
+    assert daily.memory.read_bytes() == before
+    assert daily.run(3).split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+
+
+def test_corrupt_memory_after_staging_does_not_hold_future_digests(
+    daily: Daily, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(2)]))
+    fail = daily.home / "fail"
+    fail.touch()
+    saved = daily.run(2)
+    fail.unlink()
+    daily.memory.write_bytes(b"damaged")
+    capsys.readouterr()
+    assert daily.run(2) == saved
+    assert json.loads(capsys.readouterr().err)["status"] == "task-memory-unreadable"
+    assert daily.run(3).endswith(digest_tasks.UNREADABLE)
+    assert daily.memory.read_bytes() == b"damaged"
