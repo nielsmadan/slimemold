@@ -3,6 +3,7 @@ import os
 import re
 import stat
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from slimemold.nudge import (
 )
 from slimemold.schedule import Cron, Job
 from slimemold.store import NAME, read
+from test_terminal import STARTED, store
 
 SETTINGS = NudgeSettings(("enki", "brigid", "lu-ban"), idle_minutes=15, max_backoff_minutes=60)
 NOW = 1_000_000.0
@@ -92,6 +94,38 @@ def test_work_by_another_member_resets_the_backoff() -> None:
     decision = decide(SETTINGS, state, members, NOW, restarting=False)
     assert (decision.status, decision.target) == ("sent", "brigid")
     assert decision.state.backoff_minutes == 30
+
+
+def test_passes_over_a_member_with_an_attached_client_and_moves_the_rotation_on() -> None:
+    def attached() -> frozenset[str]:
+        return frozenset({"enki"})
+
+    decision = decide(SETTINGS, State(turn=3), team(20), NOW, restarting=False, attached=attached)
+    assert (decision.status, decision.target) == ("sent", "brigid")
+    assert decision.state.turn == 5
+
+
+def test_passing_over_the_last_member_wraps_round_to_the_first() -> None:
+    def attached() -> frozenset[str]:
+        return frozenset({"lu-ban"})
+
+    decision = decide(SETTINGS, State(turn=2), team(20), NOW, restarting=False, attached=attached)
+    assert (decision.status, decision.target) == ("sent", "enki")
+    assert decision.state.turn == 4
+
+
+def test_sends_nothing_while_every_member_has_an_attached_client() -> None:
+    state = State(last_nudge=NOW - 120 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
+    decision = decide(
+        SETTINGS,
+        state,
+        team(120),
+        NOW,
+        restarting=False,
+        attached=lambda: frozenset(SETTINGS.members),
+    )
+    assert (decision.status, decision.target) == ("attached", None)
+    assert decision.state == replace(state, quiet_since=NOW)
 
 
 def test_never_nudges_near_a_restart() -> None:
@@ -175,6 +209,8 @@ def board(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         'echo \'{"schema_version": 1, "status": "ok", "message": {"id": "cb_0123456789ab"}}\'\n',
     )
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    store(tmp_path / "xdg-state/bellhop/bellhop.sqlite")
     config = tmp_path / "config.toml"
     config.write_text(
         'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
@@ -198,6 +234,58 @@ def test_nudge_sends_one_dm_and_remembers_it(
     assert len((tmp_path / "sent").read_text().splitlines()) == 1
     waiting = read(state / NAME).records[-2].entry
     assert (waiting.body["status"], waiting.trigger_id) == ("waiting", None)
+
+
+def attached_board(tmp_path: Path, first: str, second: str = "0") -> None:
+    script = f"#!/bin/sh\nprintf '%s\\n' '%1 {first}' '%2 {second}'\n"
+    executable(tmp_path / "bin/tmux", script)
+    socket = tmp_path / "tmux.sock"
+    bindings = tmp_path / "xdg-state/bellhop/bellhop.sqlite"
+    bindings.unlink()
+    store(
+        bindings,
+        ("enki", "claude", "s1", "live", f"-S {socket} enki:%1", 100, None, STARTED),
+        ("brigid", "claude", "s2", "live", f"-S {socket} brigid:%2", 200, None, STARTED),
+    )
+
+
+@pytest.mark.parametrize(("attached", "target"), [("1", "brigid"), ("0", "enki")])
+def test_nudge_passes_over_a_member_whose_tmux_session_has_a_client_attached(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], attached: str, target: str
+) -> None:
+    attached_board(tmp_path, attached)
+    state = tmp_path / "state"
+    state.mkdir()
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
+    assert json.loads(capsys.readouterr().out)["target"] == target
+    assert (tmp_path / "sent").read_text().startswith(f"dm {target} Nudge from the clock")
+
+
+def test_nudge_with_every_member_attached_sends_nothing_and_says_so(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attached_board(tmp_path, "1", "2")
+    state = tmp_path / "state"
+    state.mkdir()
+    assert main(["nudge", "--config", str(board), "--state-dir", str(state), "--apply"]) == 0
+    event = json.loads(capsys.readouterr().out)
+    assert (event["status"], event["target"]) == ("attached", None)
+    assert not (tmp_path / "sent").exists()
+    (nudged,) = [
+        r.entry.body for r in read(state / NAME).records if r.entry.body.get("event") == "nudge"
+    ]
+    assert nudged["status"] == "attached"
+
+
+def test_a_nudge_that_cannot_read_the_bindings_sends_and_says_why(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "xdg-state/bellhop/bellhop.sqlite").unlink()
+    args = ["nudge", "--config", str(board), "--state-dir", str(tmp_path / "state")]
+    assert main(args) == 0
+    event = json.loads(capsys.readouterr().out)
+    assert (event["status"], event["target"]) == ("sent", "enki")
+    assert event["attached_unknown"].startswith("bindings unavailable: ")
 
 
 @pytest.mark.parametrize("apply", [False, True])

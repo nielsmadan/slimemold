@@ -67,6 +67,10 @@ def save(path: Path, note: Note) -> None:
     replace_file(path, encode(note), durable=True)
 
 
+def pending(directory: Path) -> bool:
+    return os.path.lexists(directory / NAME)
+
+
 def arm(path: Path, cycle_id: str) -> None:
     wanted = Note(cycle_id)
     try:

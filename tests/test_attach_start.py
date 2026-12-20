@@ -1,0 +1,713 @@
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from cycle_wire import answer
+from slimemold import attach_start, cli, service_policy, terminal
+from slimemold.alerts import lock
+from slimemold.cli import main
+from slimemold.codex_exit import CodexGeneration
+from slimemold.cycle_record import LOCK
+from slimemold.cycle_request_start import NAME as REQUESTED
+from slimemold.journal import Intent
+from slimemold.self_exit import Process
+from slimemold.store import NAME as HISTORY
+from slimemold.store import events_after
+from test_cycle_cli import Installed, install
+from test_terminal import BEGAN, STARTED, Bound, store
+
+SOCKET = "/srv/tmux/fleet"
+BIRCH: Bound = ("birch", "claude", "0b0b-live", "live", f"-S {SOCKET} birch:%2", 200, None, STARTED)
+ALDER: Bound = ("alder", "claude", "new-alder", "live", f"-S {SOCKET} alder:%1", 300, None, STARTED)
+PANES = {"%1": "%1 1300 $1 alder", "%2": "%2 1200 $2 birch"}
+
+
+class Desk:
+    def __init__(self, installed: Installed) -> None:
+        self.installed = installed
+        self.path = installed.home / ".local/state/bellhop/bellhop.sqlite"
+        self.bound: list[Bound] = [BIRCH]
+        self.execs: list[list[str]] = []
+        self.at = 0.0
+        self.comes_up = True
+        self.while_waiting: Callable[[], None] = lambda: None
+        self.timeouts: list[float] = []
+        self.causes: dict[str, str] = {"birch": "launch"}
+        self.cause_column = True
+        self.probe_takes = 0.0
+        installed.table.update(
+            {
+                1200: Process(1, BEGAN, "zsh"),
+                200: Process(1200, BEGAN, "claude"),
+            }
+        )
+        self.write()
+
+    def write(self) -> None:
+        self.path.unlink(missing_ok=True)
+        store(self.path, *self.bound)
+        if self.cause_column:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("ALTER TABLE bindings ADD COLUMN cause TEXT")
+                db.executemany(
+                    "UPDATE bindings SET cause = ? WHERE agent = ?",
+                    [(cause, agent) for agent, cause in self.causes.items()],
+                )
+
+    def tmux(
+        self, argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
+    ) -> "subprocess.CompletedProcess[str]":
+        self.timeouts.append(timeout)
+        self.at += self.probe_takes if argv[0] == "tmux" and self.comes_up else 0
+        if argv[0] == "hooklinesinker":
+            nothing = '{"protocol": 1, "sessions": [], "problems": []}'
+            return subprocess.CompletedProcess(list(argv), 0, nothing, "")
+        assert list(argv[:5]) == ["tmux", "-S", SOCKET, "list-panes", "-a"]
+        live = [bound[0] for bound in self.bound]
+        listed = [line for pane, line in PANES.items() if line.split()[-1] in live]
+        if argv[-1] == terminal.ATTACHED_FORMAT:
+            listed = [f"{line.split()[0]} 0" for line in listed]
+        return subprocess.CompletedProcess(list(argv), 0, "\n".join(listed) + "\n", "")
+
+    def launched(self, argv: list[str]) -> None:
+        if "--cause" in argv:
+            self.causes.setdefault("alder", argv[argv.index("--cause") + 1])
+        if argv[:2] == ["bellhop", "launch"] and self.comes_up:
+            self.bound.append(ALDER)
+            self.installed.table.update(
+                {1300: Process(1, BEGAN, "zsh"), 300: Process(1300, BEGAN, "claude")}
+            )
+            self.write()
+
+    def sleep(self, seconds: float) -> None:
+        self.at += seconds
+        self.while_waiting()
+
+    def edges(self, history: Path) -> attach_start.Edges:
+        return attach_start.Edges(
+            say=print,
+            note=partial(cli.attach_note, history, time.time),
+            now=time.time,
+            elapsed=lambda: self.at,
+            sleep=self.sleep,
+        )
+
+
+@pytest.fixture
+def desk(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Desk:
+    installed = install(tmp_path, marker_dir, monkeypatch)
+    installed.marker.unlink()
+    installed.state.mkdir(parents=True, exist_ok=True)
+    for name in ("alder", "birch"):
+        folder = installed.home / ".config/slimemold/agents" / name
+        folder.mkdir(parents=True)
+        (folder / "AGENTS.md").write_text("You are an agent.\n")
+        (folder / "agent.toml").write_text('harness = "claude"\nmodel = "m"\neffort = "high"\n')
+    found = Desk(installed)
+    installed.wire.before = found.launched
+    installed.wire.stopped("alder", "0a0a-old")
+    installed.wire.running("birch", "0b0b-live")
+    monkeypatch.setenv("XDG_STATE_HOME", str(installed.home / ".local/state"))
+    monkeypatch.setattr(terminal, "command", found.tmux)
+    monkeypatch.setattr(terminal, "processes", lambda timeout=3: dict(installed.table))
+    monkeypatch.setattr(os, "execvp", lambda file, argv: found.execs.append([file, *argv]))
+    monkeypatch.setattr(cli, "attach_edges", found.edges)
+    return found
+
+
+def attach(desk: Desk, *more: str) -> int:
+    config = desk.installed.home / ".config/slimemold/config.toml"
+    return main(["attach", *more, "--config", str(config)])
+
+
+def records(desk: Desk) -> list[Mapping[str, object]]:
+    page = events_after(desk.installed.state / HISTORY, 0, "attach-start")
+    return [record.entry.body for record in page.records]
+
+
+def noted(desk: Desk) -> list[tuple[object, object]]:
+    return [(body["target"], body["status"]) for body in records(desk)]
+
+
+def opened(desk: Desk, session: str) -> list[list[str]]:
+    return [["tmux", "tmux", "-S", SOCKET, "attach-session", "-t", session]]
+
+
+PROMPT = (
+    "Operator attaching. The operator is attaching to this session from a terminal to talk to "
+    "you. Carry on with what you are doing; if you have nothing in flight, wait for the "
+    "operator's message and do not end your session in the meantime. Consult your standing "
+    "instructions. No task is assigned by this notification."
+)
+
+
+def test_an_agent_that_is_not_running_is_started_once_as_the_clock_and_attached(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    wire = desk.installed.wire
+    (asked,) = wire.launches
+    assert asked["agent"] == "alder" and asked["prompt"] == PROMPT
+    cause = re.fullmatch(r"attach ([0-9a-f]{8})", asked["cause"])
+    key = re.fullmatch(r"attach:alder:([0-9a-f]{32})", asked["key"])
+    assert cause and key and key[1].startswith(cause[1])
+    assert wire.waited == [True]
+    assert wire.envs[-1]["HOME"] == str(desk.installed.home)
+    assert capsys.readouterr().out == (
+        "slimemold attach: alder is not running; starting it and attaching once it is ready "
+        "(up to 150 seconds)\n"
+    )
+    assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+    assert {body["cause"] for body in records(desk)} == {asked["cause"]}
+
+
+def test_an_agent_with_a_live_session_is_attached_without_a_start(desk: Desk) -> None:
+    attach(desk, "birch")
+    assert desk.execs == opened(desk, "$2")
+    assert desk.installed.wire.calls == []
+    assert not (desk.installed.state / HISTORY).exists()
+
+
+def unreachable(desk: Desk) -> None:
+    desk.installed.wire.running("alder", "elsewhere")
+    desk.installed.wire.unreachable.add("alder")
+
+
+def stray(desk: Desk) -> None:
+    desk.installed.wire.agents["alder"] = None
+    desk.installed.wire.stray["alder"] = "unbound"
+
+
+@pytest.mark.parametrize(
+    ("unclear", "shown"),
+    [
+        (lambda desk: desk.installed.wire.bound("alder", "starting", "harness"), "unresolved"),
+        (lambda desk: desk.installed.wire.bound("alder", "failed", "stopped"), "unresolved"),
+        (unreachable, "live binding not confirmed reachable"),
+        (stray, "inconsistent session binding"),
+    ],
+)
+def test_an_unclear_binding_is_not_started_and_says_what_to_do(
+    desk: Desk,
+    capsys: pytest.CaptureFixture[str],
+    unclear: Callable[[Desk], None],
+    shown: str,
+) -> None:
+    unclear(desk)
+    assert attach(desk, "alder") == attach_start.REFUSED
+    err = capsys.readouterr().err
+    assert err.startswith(
+        f"slimemold attach: alder was not started: its Bellhop binding is unclear ({shown}"
+    )
+    assert 'as "An agent that stays unclear" in the README describes' in err
+    assert desk.installed.wire.launches == [] and desk.execs == []
+
+
+def test_bellhop_that_cannot_be_asked_starts_nothing(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.wire.unlisted = True
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "alder was not started: Bellhop could not be asked about it (" in capsys.readouterr().err
+    assert desk.installed.wire.launches == []
+
+
+def test_a_session_someone_else_started_meanwhile_is_attached_without_a_second_start(
+    desk: Desk,
+) -> None:
+    desk.installed.wire.running("alder", "new-alder")
+    desk.while_waiting = lambda: desk.launched(["bellhop", "launch"])
+    attach(desk, "alder")
+    assert desk.installed.wire.launches == []
+    assert desk.execs == opened(desk, "$1")
+
+
+def test_a_running_session_that_never_becomes_attachable_times_out_without_a_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.wire.running("alder", "new-alder")
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder: running, but not attachable within 150 seconds; "
+        "see slimemold sessions\n"
+    )
+    assert desk.installed.wire.launches == [] and desk.execs == []
+
+
+def test_a_launch_that_failed_before_the_session_was_ready_is_started_again(
+    desk: Desk,
+) -> None:
+    desk.installed.wire.bound(
+        "alder", "failed", "start failed: the agent's tmux pane closed before it was ready"
+    )
+    attach(desk, "alder")
+    assert desk.installed.wire.launched() == ["alder"]
+    assert desk.execs == opened(desk, "$1")
+
+
+def test_paused_starts_refuse_with_the_start_check_status(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.marker.write_text("held")
+    assert attach(desk, "alder") == attach_start.PAUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: starts are still paused (pause marker "
+        "present); lift the pause first\n"
+    )
+    assert desk.installed.wire.calls == []
+    assert not (desk.installed.state / HISTORY).exists()
+
+
+def test_a_pause_that_cannot_be_checked_refuses_with_the_start_check_status(
+    desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = service_policy.StartDecision("unavailable", "cannot check pause marker: no access")
+    monkeypatch.setattr(service_policy, "pause_decision", lambda marker: unknown)
+    assert attach(desk, "alder") == attach_start.UNAVAILABLE
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: the pause could not be checked (cannot check "
+        "pause marker: no access); repair that first\n"
+    )
+    assert desk.installed.wire.calls == []
+
+
+def test_a_clock_policy_that_cannot_be_read_refuses_with_the_start_check_status(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (desk.installed.home.parent / "etc/slimemold/clock.toml").unlink()
+    assert attach(desk, "alder") == attach_start.UNAVAILABLE
+    assert capsys.readouterr().err.startswith(
+        "slimemold attach: alder was not started: the clock policy could not be read ("
+    )
+    assert desk.installed.wire.calls == []
+
+
+def test_a_start_the_launchers_start_check_refuses_ends_as_a_failed_launch(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.wire.starting["alder"] = "refused"
+    desk.comes_up = False
+    assert attach(desk, "alder") == attach_start.FAILED
+    reason = (
+        "bellhop launch: cannot launch 'alder': start failed: tmux new-session failed: no space"
+    )
+    assert capsys.readouterr().err == f"slimemold attach: alder: the start failed: {reason}\n"
+    assert desk.installed.wire.launched() == ["alder"] and desk.execs == []
+    assert noted(desk) == [("alder", "requested"), ("alder", "failed")]
+    assert records(desk)[-1]["reason"] == reason
+
+
+def test_a_session_that_never_becomes_attachable_times_out_and_is_left_running(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.comes_up = False
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder: not attachable within 150 seconds; it may still be "
+        "starting: see slimemold sessions\n"
+    )
+    assert desk.at == attach_start.WAIT
+    assert desk.installed.wire.launched() == ["alder"] and desk.execs == []
+    assert noted(desk) == [("alder", "requested"), ("alder", "timed-out")]
+    assert records(desk)[-1]["reason"] == "not attachable within 150 seconds"
+
+
+def test_a_start_request_without_a_clear_reply_is_still_waited_for(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.wire.starting["alder"] = "reply lost"
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "slimemold attach: no clear reply to the start request (bellhop launch timed out; "
+        "outcome unknown); waiting"
+    )
+    assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+
+
+def test_a_launch_that_stalls_uses_up_the_wait_and_says_why(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.wire.starting["alder"] = "stalls"
+    desk.comes_up = False
+    desk.installed.wire.took = desk.sleep
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert desk.at == attach_start.WAIT
+    assert records(desk)[-1]["reason"] == (
+        "not attachable within 150 seconds after no clear reply to the start request "
+        "(bellhop launch timed out; outcome unknown)"
+    )
+    assert "it may still be starting" in capsys.readouterr().err
+
+
+def test_an_interrupt_during_the_wait_says_the_start_was_requested(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.comes_up = False
+
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    desk.while_waiting = interrupted
+    assert attach(desk, "alder") == attach_start.INTERRUPTED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder: interrupted; the start was requested, so the session may "
+        "still come up: see slimemold sessions\n"
+    )
+    assert noted(desk) == [("alder", "requested"), ("alder", "interrupted")]
+    assert desk.execs == []
+
+
+def test_an_interrupt_before_the_request_starts_nothing(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupted(argv: list[str]) -> None:
+        if argv[:2] == ["bellhop", "agents"]:
+            raise KeyboardInterrupt
+
+    desk.installed.wire.before = interrupted
+    assert attach(desk, "alder") == attach_start.INTERRUPTED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: interrupted before anything was started\n"
+    )
+    assert desk.installed.wire.launches == []
+
+
+def test_a_history_that_cannot_be_written_does_not_stop_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (desk.installed.state / HISTORY).mkdir()
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert "slimemold attach: the run history was not written: " in capsys.readouterr().err
+
+
+def test_no_terminal_means_no_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: standard input is not a terminal; run it "
+        "yourself from one\n"
+    )
+    assert desk.installed.wire.calls == []
+
+
+def test_a_start_from_inside_an_agents_session_is_refused(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.table[os.getpid()] = Process(200, BEGAN, "python")
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "started from inside an agent's session (birch)" in capsys.readouterr().err
+    assert desk.installed.wire.calls == []
+
+
+def test_an_agent_the_clock_may_not_message_is_not_started(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.config('["birch"]')
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: alder is not in clock_recipients\n"
+    )
+    assert desk.installed.wire.calls == []
+
+
+def test_a_running_cycle_command_holds_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with lock(desk.installed.state / LOCK):
+        assert attach(desk, "alder") == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: a cycle command or another attach start is "
+        "running; try again in a moment\n"
+    )
+    assert desk.installed.wire.calls == []
+
+
+def test_the_clocks_start_after_a_requested_shutdown_holds_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (desk.installed.state / REQUESTED).write_text("{}\n")
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "the clock is starting the fleet after a shutdown on request" in capsys.readouterr().err
+    assert desk.installed.wire.calls == []
+
+
+def test_a_second_attach_while_the_first_waits_starts_nothing(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.comes_up = False
+    second: list[int] = []
+
+    def again() -> None:
+        if not second:
+            second.append(attach(desk, "alder"))
+            desk.comes_up = True
+            desk.launched(["bellhop", "launch"])
+
+    desk.while_waiting = again
+    attach(desk, "alder")
+    assert second == [attach_start.REFUSED]
+    assert desk.installed.wire.launched() == ["alder"]
+    assert desk.execs == opened(desk, "$1")
+    assert "another attach start is running" in capsys.readouterr().err
+
+
+def schedule(desk: Desk, row: str) -> None:
+    path = desk.installed.home / ".config/slimemold/jobs.schedule"
+    path.write_text(row + "\n")
+    config = desk.installed.home / ".config/slimemold/config.toml"
+    config.write_text(f'schedule_file = "jobs.schedule"\n{config.read_text()}')
+
+
+def minute_now() -> str:
+    now = datetime.fromtimestamp(time.time())
+    return f"{now.minute} {now.hour} * * *"
+
+
+@pytest.mark.parametrize("action", ["launch", "restart"])
+def test_a_start_the_clock_has_due_now_holds_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str], action: str
+) -> None:
+    schedule(desk, f'{{"agent":"alder","action":"{action}","cron":"{minute_now()}"}}')
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert f"the clock's scheduled {action} alder__" in capsys.readouterr().err
+    assert desk.installed.wire.launches == []
+
+
+GENERATION = CodexGeneration(server=11, pane="%9", pane_pid=12, terminal=13)
+
+
+def pending_restart(desk: Desk, generation: CodexGeneration | None) -> None:
+    pending = desk.installed.state / "pending/alder__20270115-0300.json"
+    pending.parent.mkdir()
+    intent = Intent("restart", "0a0a-old", message="cb_00000000000a", generation=generation)
+    pending.write_text(intent.encode())
+
+
+def test_a_restart_whose_old_session_is_not_confirmed_gone_holds_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_restart(desk, GENERATION)
+    monkeypatch.setattr("slimemold.clock_io.teardown_complete", lambda env, generation: False)
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: the clock's earlier restart of it has not "
+        "finished: its old session is not confirmed gone\n"
+    )
+    assert desk.installed.wire.launches == []
+
+
+def test_a_restart_left_on_record_whose_old_session_is_gone_does_not_hold_the_start(
+    desk: Desk,
+) -> None:
+    pending_restart(desk, None)
+    attach(desk, "alder")
+    assert desk.installed.wire.launched() == ["alder"]
+    assert desk.execs == opened(desk, "$1")
+
+
+def test_the_menu_offers_an_agent_that_is_not_running_last_and_starts_it_on_yes(
+    desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter(["2", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    attach(desk)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].split()[1:2] == ["birch"]
+    assert lines[2].split()[1:] == ["alder", "claude", "not", "running", "start", "managed"]
+    assert desk.installed.wire.launched() == ["alder"]
+    assert desk.execs == opened(desk, "$1")
+
+
+def test_the_menu_starts_nothing_without_a_yes(
+    desk: Desk, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers = iter(["2", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert attach(desk) == 1
+    assert capsys.readouterr().err.endswith("slimemold attach: alder was not started\n")
+    assert desk.installed.wire.calls == [] and desk.execs == []
+
+
+def test_a_shell_reading_another_bellhop_store_is_refused_before_anything_starts(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = tmp_path / "other-state"
+    store(other / "bellhop/bellhop.sqlite", BIRCH)
+    monkeypatch.setenv("XDG_STATE_HOME", str(other))
+    assert attach(desk, "alder") == attach_start.REFUSED
+    clocks = desk.installed.home / ".local/state/bellhop/bellhop.sqlite"
+    assert capsys.readouterr().err == (
+        "slimemold attach: alder was not started: this shell reads Bellhop's sessions from "
+        f"{other / 'bellhop/bellhop.sqlite'}, but the clock starts agents through {clocks}; "
+        "run attach without a different HOME or XDG_STATE_HOME\n"
+    )
+    assert desk.installed.wire.calls == [] and desk.execs == []
+
+
+def pane_appears_at(desk: Desk, at: float) -> None:
+    desk.comes_up = False
+    desk.probe_takes = 2
+
+    def appears() -> None:
+        if desk.at >= at and not desk.comes_up:
+            desk.comes_up = True
+            desk.launched(["bellhop", "launch"])
+
+    desk.while_waiting = appears
+
+
+def test_a_pane_verified_before_the_limit_is_attached(desk: Desk) -> None:
+    pane_appears_at(desk, 145)
+    attach(desk, "alder")
+    assert (desk.at, desk.execs, noted(desk)[-1]) == (147, opened(desk, "$1"), ("alder", "running"))
+
+
+def test_a_pane_verified_only_after_the_limit_is_neither_attached_nor_recorded_running(
+    desk: Desk,
+) -> None:
+    pane_appears_at(desk, 149)
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert desk.execs == []
+    assert noted(desk) == [("alder", "requested"), ("alder", "timed-out")]
+
+
+def test_each_readiness_probe_gets_only_the_time_left(desk: Desk) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert desk.timeouts[-1] == 1
+
+
+def test_a_session_someone_else_started_first_gets_a_true_prompt_and_is_recorded_as_found(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire = desk.installed.wire
+    forwarded: list[str] = []
+    launch = wire.launch
+
+    def sent_when_live(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        current = wire.agents[argv[2]]
+        if current and current["state"] == "live":
+            forwarded.append(argv[argv.index("--prompt") + 1])
+            return answer(argv, {"status": "ok", "message": None})
+        return launch(argv)
+
+    def another_start(argv: list[str]) -> None:
+        if argv[:2] == ["bellhop", "launch"]:
+            wire.running("alder", "new-alder", "scheduled fixture wake")
+            desk.causes["alder"] = "scheduled fixture wake"
+            desk.launched(argv)
+
+    monkeypatch.setattr(wire, "launch", sent_when_live)
+    wire.before = another_start
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert forwarded == [PROMPT]
+    assert noted(desk) == [("alder", "requested"), ("alder", "found-running")]
+    assert records(desk)[-1]["found_cause"] == "scheduled fixture wake"
+    assert wire.calls[-1][:2] == ["bellhop", "launch"]
+
+
+def test_the_record_comes_from_the_read_that_verified_the_pane_attached_to(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def another_start(argv: list[str]) -> None:
+        if argv[:2] == ["bellhop", "launch"]:
+            desk.causes["alder"] = "scheduled fixture wake"
+            desk.launched(argv)
+
+    def replaced_once_verified(timeout: float = 3) -> dict[int, Process]:
+        table = dict(desk.installed.table)
+        if desk.causes.get("alder") == "scheduled fixture wake":
+            desk.causes["alder"] = "later fixture wake"
+            desk.write()
+        return table
+
+    desk.installed.wire.before = another_start
+    monkeypatch.setattr(terminal, "processes", replaced_once_verified)
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert noted(desk)[-1] == ("alder", "found-running")
+    assert records(desk)[-1]["found_cause"] == "scheduled fixture wake"
+
+
+def test_a_bellhop_store_without_causes_records_the_attach_without_one(desk: Desk) -> None:
+    desk.cause_column = False
+    desk.write()
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert records(desk)[-1] == {
+        "event": "attach-start",
+        "target": "alder",
+        "cause": records(desk)[0]["cause"],
+        "status": "found-running",
+        "at": records(desk)[-1]["at"],
+    }
+
+
+def test_every_read_gets_only_the_time_left_and_none_starts_without_any(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    reads: list[tuple[str, float, float]] = []
+
+    def tmux(
+        argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
+    ) -> "subprocess.CompletedProcess[str]":
+        if desk.comes_up:
+            reads.append(("tmux", desk.at, timeout))
+            desk.at += min(0.75, timeout)
+        return desk.tmux(argv)
+
+    def processes(timeout: float = 3) -> dict[int, Process]:
+        if desk.comes_up:
+            reads.append(("ps", desk.at, timeout))
+            desk.at += min(0.75, timeout)
+            if timeout < 0.75:
+                raise subprocess.TimeoutExpired("ps", timeout)
+        return dict(desk.installed.table)
+
+    monkeypatch.setattr(terminal, "command", tmux)
+    monkeypatch.setattr(terminal, "processes", processes)
+    assert attach(desk, "alder") == attach_start.TIMED_OUT
+    assert noted(desk)[-1] == ("alder", "timed-out")
+    assert reads == [("tmux", 149, 1), ("ps", 149.75, 0.25)]
+    assert desk.at == 150
+
+
+def test_nothing_is_asked_of_bellhop_between_verifying_the_pane_and_attaching(
+    desk: Desk,
+) -> None:
+    pane_appears_at(desk, 149)
+    desk.probe_takes = 0
+    wire = desk.installed.wire
+    previous = wire.before
+    after: list[list[str]] = []
+
+    def slow(argv: list[str]) -> None:
+        previous(argv)
+        if desk.comes_up and argv[:2] != ["bellhop", "launch"]:
+            after.append(argv)
+            desk.at += 3
+
+    wire.before = slow
+    attach(desk, "alder")
+    assert (desk.execs, after, desk.at) == (opened(desk, "$1"), [], 149)

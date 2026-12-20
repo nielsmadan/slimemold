@@ -52,7 +52,9 @@ workflow call, covered by `tests/test_release.py`.
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request
   from the pause marker, which the paused service tick serves; `cycle_request_start.py`
   is the note of a served request and the steps by which the ticks after the pause start that
-  shutdown's agents once. `cycle_force.py` is the only code that ends another session
+  shutdown's agents once. `attach_start.py` starts one configured agent for `slimemold attach`
+  (wired in `cli.py`) under the same caller gate and the cycle lock, which it holds for the start
+  and its wait. `cycle_force.py` is the only code that ends another session
   (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history, which
   `alerts.py` turns into a message.
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its

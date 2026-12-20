@@ -497,3 +497,26 @@ def test_a_finding_told_to_a_worker_is_traced_to_its_bellhop_message(
         event(db, 21, {**waited, "key": key}, "t3")
     for other in ("t2", "t3"):
         assert query(tmp_path, capsys, "trace", other)["links"]["bellhop_message_ids"] == []
+
+
+def test_the_log_names_an_attach_start_and_a_held_nudge_by_their_outcome(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    start = {"event": "attach-start", "target": "lead-a", "cause": "attach 0a1b2c3d"}
+    with closing(connect(tmp_path / NAME)) as db:
+        event(db, 10, {**start, "status": "requested"})
+        event(db, 11, {**start, "status": "running"})
+        event(db, 12, {**start, "status": "timed-out", "reason": "not attachable"})
+        event(db, 13, {**start, "status": "interrupted"})
+        event(db, 14, {**start, "status": "found-running", "found_cause": "launch"})
+        event(db, 15, {"event": "nudge", "status": "attached", "target": None, "apply": True})
+    entries = query(tmp_path, capsys, "log")["entries"]
+    assert (entries[1]["cause"], entries[1]["found_cause"]) == ("attach 0a1b2c3d", "launch")
+    assert [(e["action"], e["target"], e["outcome"], e["outcome_class"]) for e in entries] == [
+        ("nudge", None, "attached", "skipped"),
+        ("attach-start", "lead-a", "found-running", "ok"),
+        ("attach-start", "lead-a", "interrupted", "skipped"),
+        ("attach-start", "lead-a", "timed-out", "error"),
+        ("attach-start", "lead-a", "running", "ok"),
+        ("attach-start", "lead-a", "requested", "pending"),
+    ]

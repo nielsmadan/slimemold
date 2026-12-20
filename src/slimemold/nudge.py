@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
 from slimemold.layout import valid_name
 from slimemold.schedule import RECOVERY_MINUTES, WINDOW, Job, candidates
@@ -81,7 +82,7 @@ class State:
 
 @dataclass(frozen=True)
 class Decision:
-    status: str
+    status: Literal["restart-window", "busy", "waiting", "attached", "sent"]
     state: State
     target: str | None = None
 
@@ -116,13 +117,14 @@ def restart_near(
     )
 
 
-def decide(
+def decide(  # noqa: PLR0913
     settings: NudgeSettings,
     state: State,
     members: Sequence[Member],
     now: float,
     *,
     restarting: bool,
+    attached: Callable[[], frozenset[str]] = frozenset,
 ) -> Decision:
     if restarting:
         return Decision("restart-window", replace(state, quiet_since=None))
@@ -144,7 +146,19 @@ def decide(
         or since_nudge < (backoff or settings.idle_minutes) * 60
     ):
         return Decision("waiting", pending)
-    target = settings.members[state.turn % len(settings.members)]
+    count = len(settings.members)
+    passed_over = attached()
+    turn = next(
+        (
+            state.turn + step
+            for step in range(count)
+            if settings.members[(state.turn + step) % count] not in passed_over
+        ),
+        None,
+    )
+    if turn is None:
+        return Decision("attached", pending)
+    target = settings.members[turn % count]
     return Decision(
         "sent",
         State(
@@ -153,7 +167,7 @@ def decide(
             backoff_minutes=min(
                 (backoff or settings.idle_minutes) * 2, settings.max_backoff_minutes
             ),
-            turn=state.turn + 1,
+            turn=turn + 1,
             quiet_since=quiet_since,
         ),
         target,

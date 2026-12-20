@@ -42,6 +42,21 @@ class Backend(Protocol):
     def launch(self, slot: Slot, intent: Intent) -> None: ...
 
 
+class Teardown(Protocol):
+    def gone(self, generation: CodexGeneration) -> bool: ...
+
+
+def unfinished_restart(
+    journal: Journal, teardown: Teardown, agent: str, view: Snapshot, apart_from: Slot | None = None
+) -> bool:
+    return any(
+        prior.old in view.seen
+        or (prior.generation is not None and not teardown.gone(prior.generation))
+        or (view.codex and prior.generation is None)
+        for prior in journal.pending_restarts(agent, apart_from=apart_from)
+    )
+
+
 class TickExpired(Exception):
     pass
 
@@ -196,14 +211,13 @@ class Dispatch:
             if intent and intent.generation
             else self.backend.inspect(agent)
         )
-        if not issued(intent) and not view.blocked and view.live is None:
-            for prior in self.journal.pending_restarts(agent, apart_from=slot):
-                if (
-                    prior.old in view.seen
-                    or (prior.generation is not None and not self.backend.gone(prior.generation))
-                    or (view.codex and prior.generation is None)
-                ):
-                    return replace(view, blocked="previous restart teardown not confirmed")
+        if (
+            not issued(intent)
+            and not view.blocked
+            and view.live is None
+            and unfinished_restart(self.journal, self.backend, agent, view, apart_from=slot)
+        ):
+            return replace(view, blocked="previous restart teardown not confirmed")
         return view
 
     def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
