@@ -49,13 +49,39 @@ def close_fixture(
         lambda *_: {
             "protocol": 1,
             "problems": [],
-            "sessions": [{**worker.report, "phase": "idle"}],
+            "sessions": [{**worker.report, "phase": "idle", "activity": {"subagents": 0}}],
         },
     )
     child = Mock(spec=subprocess.Popen, pid=worker.native)
     child.poll.return_value = None
     assert request_shutdown(tmp_path, receipt) == "requested"
     return worker, adapter, child, receipt
+
+
+def stop(adapter: DispatchClose, session: str) -> None:
+    adapter.observe(
+        {
+            "hook_event_name": "Stop",
+            "session_id": session,
+            "background_tasks": [],
+            "session_crons": [],
+        }
+    )
+
+
+def idle(adapter: DispatchClose, session: str) -> None:
+    adapter.observe(
+        {
+            "hook_event_name": "Notification",
+            "session_id": session,
+            "notification_type": "idle_prompt",
+        }
+    )
+
+
+def settle(adapter: DispatchClose, session: str) -> None:
+    stop(adapter, session)
+    idle(adapter, session)
 
 
 def test_queued_acknowledgment_recovery_does_not_signal_twice(
@@ -74,7 +100,7 @@ def test_queued_acknowledgment_recovery_does_not_signal_twice(
         )
         adapter.poll(child, a)
         assert request_shutdown(worker.directory, receipt) == "requested"
-        adapter.observe({"hook_event_name": "StopFailure", "session_id": worker.sid})
+        settle(adapter, worker.sid)
 
         def fail_write(*_: object) -> None:
             raise sqlite3.OperationalError("fixture acknowledgment failure")
@@ -106,37 +132,46 @@ def test_queued_hook_after_final_observation_withholds_close(
             return worker.table
 
         monkeypatch.setattr(claude_host, "processes", table)
-        adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+        settle(adapter, worker.sid)
         adapter.poll(child, a)
         assert calls == 2
         assert a.recv(4) == b"hook"
         child.terminate.assert_not_called()
         assert request_shutdown(worker.directory, receipt) == "requested"
         # HooklineSinker still reports the old session, but authenticated activity disagrees.
-        adapter.observe({"hook_event_name": "SessionStart", "session_id": str(uuid4())})
+        adapter.observe({"hook_event_name": "SessionEnd", "session_id": worker.sid})
+        settle(adapter, str(uuid4()))
         adapter.poll(child, a)
         child.terminate.assert_not_called()
-        adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+        stop(adapter, worker.sid)
         adapter.observe({"hook_event_name": "PreToolUse", "session_id": worker.sid})
+        idle(adapter, worker.sid)
         adapter.poll(child, a)
         child.terminate.assert_not_called()
         assert request_shutdown(worker.directory, receipt) == "requested"
 
 
+@pytest.mark.parametrize(
+    ("phase", "activity"),
+    [("working", {"subagents": 0}), ("idle", {"subagents": 1}), ("idle", None)],
+)
 def test_claude_close_requires_idle_native_report(
-    close_fixture: tuple[Worker, DispatchClose, Mock, str], monkeypatch: pytest.MonkeyPatch
+    close_fixture: tuple[Worker, DispatchClose, Mock, str],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    activity: object,
 ) -> None:
     worker, adapter, child, receipt = close_fixture
     a, b = socket.socketpair()
     with a, b:
-        adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+        settle(adapter, worker.sid)
         monkeypatch.setattr(
             claude_host,
             "read_report",
             lambda *_: {
                 "protocol": 1,
                 "problems": [],
-                "sessions": [{**worker.report, "phase": "working"}],
+                "sessions": [{**worker.report, "phase": phase, "activity": activity}],
             },
         )
         adapter.poll(child, a)
@@ -152,7 +187,7 @@ def test_failed_hook_ownership_requires_fresh_stop(
     timeout: bool,
 ) -> None:
     worker, adapter, child, receipt = close_fixture
-    adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+    settle(adapter, worker.sid)
 
     def ownership(*_: object) -> bool:
         if timeout:
@@ -179,7 +214,45 @@ def test_failed_hook_ownership_requires_fresh_stop(
         adapter.poll(child, server.socket)
         child.terminate.assert_not_called()
         assert request_shutdown(worker.directory, receipt) == "requested"
-        adapter.observe({"hook_event_name": "Stop", "session_id": worker.sid})
+        idle(adapter, worker.sid)
         adapter.poll(child, server.socket)
+        child.terminate.assert_not_called()
+        settle(adapter, worker.sid)
+        adapter.poll(child, server.socket)
+        child.terminate.assert_called_once_with()
+        assert request_shutdown(worker.directory, receipt) == "accepted"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"hook_event_name": "Stop"},
+        {"hook_event_name": "Stop", "background_tasks": []},
+        {
+            "hook_event_name": "Stop",
+            "background_tasks": [{"status": "running"}],
+            "session_crons": [],
+        },
+        {"hook_event_name": "Stop", "background_tasks": [], "session_crons": [{"id": "wake"}]},
+        {"hook_event_name": "StopFailure"},
+    ],
+)
+def test_idle_notification_requires_affirmative_settled_stop(
+    close_fixture: tuple[Worker, DispatchClose, Mock, str], event: dict[str, object]
+) -> None:
+    worker, adapter, child, receipt = close_fixture
+    a, b = socket.socketpair()
+    with a, b:
+        adapter.observe({**event, "session_id": worker.sid})
+        idle(adapter, worker.sid)
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        assert request_shutdown(worker.directory, receipt) == "requested"
+        stop(adapter, worker.sid)
+        adapter.poll(child, a)
+        child.terminate.assert_not_called()
+        assert request_shutdown(worker.directory, receipt) == "requested"
+        idle(adapter, worker.sid)
+        adapter.poll(child, a)
         child.terminate.assert_called_once_with()
         assert request_shutdown(worker.directory, receipt) == "accepted"

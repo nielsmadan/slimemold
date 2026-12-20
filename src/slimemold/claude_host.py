@@ -85,6 +85,7 @@ class DispatchClose:
     owner: Generation
     store: tuple[int, int]
     native_env: Mapping[str, str]
+    settled_stop: bool = False
     idle: bool = False
     queued: PendingClose | None = None
     acknowledged: bool = False
@@ -113,20 +114,27 @@ class DispatchClose:
     def needs_poll(self) -> bool:
         return not self.acknowledged and (self.idle or self.queued is not None)
 
+    def clear_activity(self) -> None:
+        self.settled_stop = self.idle = False
+
     def observe(self, event: Mapping[str, object]) -> None:
-        tasks = event.get("background_tasks", [])
-        self.idle = (
-            event.get("hook_event_name") in STOP_EVENTS
-            and event.get("session_id") == self.session
-            and not event.get("agent_id")
-            and not event.get("agent_type")
-            and isinstance(tasks, list)
-            and all(
-                isinstance(task, dict)
-                and task.get("status") in ("completed", "failed", "cancelled", "stopped")
-                for task in tasks
+        if (
+            event.get("session_id") != self.session
+            or event.get("agent_id")
+            or event.get("agent_type")
+        ):
+            self.clear_activity()
+            return
+        kind = event.get("hook_event_name")
+        if kind in STOP_EVENTS:
+            self.idle = False
+            self.settled_stop = (
+                event.get("background_tasks") == [] and event.get("session_crons") == []
             )
-        )
+        elif kind == "Notification" and event.get("notification_type") == "idle_prompt":
+            self.idle = self.settled_stop
+        else:
+            self.clear_activity()
 
     def check_store(self) -> None:
         if store_identity(self.launch.directory.parent) != self.store:
@@ -183,7 +191,7 @@ class DispatchClose:
                     "claude",
                     self.session,
                     pin,
-                    phase="idle",
+                    settled=True,
                 )
             ):
                 raise ValueError("Claude native session does not match the idle pinned launch")
@@ -197,7 +205,7 @@ class DispatchClose:
             self.check_store()
             remaining()
             if select.select([hooks_socket], [], [], 0)[0]:
-                self.idle = False
+                self.clear_activity()
                 raise ValueError("a new Claude hook is waiting before close")
             child.terminate()
             self.queued = request
@@ -265,15 +273,15 @@ def hook_handler(
             if not isinstance(raw, dict):
                 raise ValueError("invalid hook body")  # noqa: TRY004
             if dispatch is not None:
-                if not dispatch.idle and raw.get("hook_event_name") not in STOP_EVENTS:
+                if not dispatch.settled_stop and raw.get("hook_event_name") not in STOP_EVENTS:
                     return
                 try:
                     trusted = native_http(self.connection, child.pid)
                 except IO_ERRORS:
-                    dispatch.idle = False
+                    dispatch.clear_activity()
                     raise
                 if not trusted:
-                    dispatch.idle = False
+                    dispatch.clear_activity()
                     raise ValueError("not the owned Claude process")
                 dispatch.observe(raw)
                 return
@@ -313,7 +321,7 @@ def handle(conn: socket.socket, child: subprocess.Popen[bytes], db: Path, gate: 
 
 def hooks(url: str, *, dispatched: bool = False) -> str:
     action = {"type": "http", "url": url, "timeout": 5}
-    kinds = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
+    kinds = ["SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
     if dispatched:
         kinds.extend(
             (
@@ -322,15 +330,20 @@ def hooks(url: str, *, dispatched: bool = False) -> str:
                 "SubagentStart",
                 "PreCompact",
                 "StopFailure",
+                "Notification",
             )
         )
+    else:
+        kinds.insert(0, "SessionStart")
     return json.dumps(
         {
             "hooks": {
                 kind: [
                     {
                         **(
-                            {"matcher": "Bash"}
+                            {"matcher": "idle_prompt"}
+                            if kind == "Notification"
+                            else {"matcher": "Bash"}
                             if not dispatched and kind in ("PreToolUse", "PostToolUse")
                             else {}
                         ),

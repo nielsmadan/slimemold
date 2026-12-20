@@ -75,6 +75,7 @@ match program, args:
                  "you": agent, "you_from": "session"}
     case "hooklinesinker", ["sessions", "--json"]:
         report = {"protocol": 1, "remoteHost": None, "running": True, "agent": harness, "phase": info.get("phase", "idle"),
+                  "activity": {"subagents": info.get("subagents", 0)},
                   "session": {"id": sid}, "process": {"pid": pid,
                   "startedAt": processes()[pid].start.isoformat()}}
         reports = [report]

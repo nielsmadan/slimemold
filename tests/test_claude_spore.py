@@ -31,8 +31,8 @@ def claude_fleet() -> Iterator[Fleet]:
             tmux,
             "claude",
             "claude",
-            '[opus]\nharness="claude"\nmodel="opus"\neffort="high"\n'
-            '[fable]\nharness="claude"\nmodel="fable"\neffort="max"\n',
+            '[claude-high]\nharness="claude"\nmodel="claude-opus-5-5"\neffort="high"\n'
+            '[claude-xhigh]\nharness="claude"\nmodel="claude-fable-5-2"\neffort="medium"\n',
         )
         bins = f.path / "bin"
         fixture = Path(__file__).with_name("claude_spore_fixture.py").resolve()
@@ -55,7 +55,7 @@ def claude_fleet() -> Iterator[Fleet]:
             wait_until(lambda: not list(f.runtime.glob("*.tmux")))
 
 
-def ready(f: Fleet, profile: str, effort: str) -> tuple[str, str, int]:
+def ready(f: Fleet, profile: str, model: str, effort: str) -> tuple[str, str, int]:
     request = dispatch(f, profile)
     started = f.controller("spore", "start", request)
     assert started["state"] == "waiting"
@@ -67,7 +67,7 @@ def ready(f: Fleet, profile: str, effort: str) -> tuple[str, str, int]:
         )
     )
     info = f.json("native.json")
-    assert (info["session"], info["model"], info["effort"]) == (sid, profile, effort)
+    assert (info["session"], info["model"], info["effort"]) == (sid, model, effort)
     assert Path(info["home"]).resolve() == f.path / "claude"
     assert info["inherited"] is False
     assert Path(info["relay"]).is_relative_to(f.state / "spores")
@@ -90,12 +90,15 @@ def ready(f: Fleet, profile: str, effort: str) -> tuple[str, str, int]:
     return attempt, sid, pid
 
 
-@pytest.mark.parametrize(("profile", "effort"), [("opus", "high"), ("fable", "max")])
+@pytest.mark.parametrize(
+    ("profile", "model", "effort"),
+    [("claude-high", "claude-opus-5-5", "high"), ("claude-xhigh", "claude-fable-5-2", "medium")],
+)
 def test_claude_fixture_dispatch_and_verified_close(
-    claude_fleet: Fleet, profile: str, effort: str
+    claude_fleet: Fleet, profile: str, model: str, effort: str
 ) -> None:
     f = claude_fleet
-    attempt, sid, pid = ready(f, profile, effort)
+    attempt, sid, pid = ready(f, profile, model, effort)
     # A dropped task can be finished only on its lead's recorded decision.
     decision = f.controller("spore", "drop", attempt, "--reason", "Withdrawn")
     finish = (
@@ -115,6 +118,9 @@ def test_claude_fixture_dispatch_and_verified_close(
     assert f.controller(*close)["state"] == "requested"
     (f.path / "ambiguous-report").touch()
     (f.path / "allow-stop").touch()
+    wait_until((f.path / "finish-stop").exists)
+    assert f.controller(*close)["state"] == "requested"
+    (f.path / "allow-idle").touch()
     wait_until((f.path / "ambiguity-observed").exists)
     assert f.controller(*close)["state"] == "requested"
     assert pid in processes()
@@ -132,7 +138,7 @@ def test_claude_fixture_dispatch_and_verified_close(
 
 def test_claude_replacement_session_stays_running(claude_fleet: Fleet) -> None:
     f = claude_fleet
-    attempt, sid, pid = ready(f, "opus", "high")
+    attempt, sid, pid = ready(f, "claude-high", "claude-opus-5-5", "high")
     decision = f.controller("spore", "drop", attempt, "--reason", "Withdrawn")
     finish = (
         "spore",
@@ -146,6 +152,7 @@ def test_claude_replacement_session_stays_running(claude_fleet: Fleet) -> None:
     replacement = str(uuid4())
     (f.path / "switch").write_text(replacement)
     (f.path / "allow-stop").touch()
+    (f.path / "allow-idle").touch()
     wait_until(lambda: f.json("native.json")["session"] == replacement)
     assert f.controller("spore", "close", receipt)["state"] == "requested"
     time.sleep(1.2)
@@ -157,7 +164,7 @@ def test_claude_replacement_session_stays_running(claude_fleet: Fleet) -> None:
 
 def test_claude_refuses_missing_profile_relay_and_subscription(claude_fleet: Fleet) -> None:
     f = claude_fleet
-    request = dispatch(f, "opus")
+    request = dispatch(f, "claude-high")
     profiles = f.path / "agents/spores/profiles.toml"
     original = profiles.read_text()
     profiles.write_text("")

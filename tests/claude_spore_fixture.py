@@ -45,9 +45,9 @@ info = {
 }
 
 
-def post(kind: str) -> None:
+def post(kind: str, **fields: object) -> None:
     url = settings["hooks"][kind][0]["hooks"][0]["url"]
-    data = json.dumps({"hook_event_name": kind, "session_id": info["session"]}).encode()
+    data = json.dumps({"hook_event_name": kind, "session_id": info["session"], **fields}).encode()
     endpoint = urlsplit(url)
     assert endpoint.scheme == "http" and endpoint.hostname == "127.0.0.1"
     with closing_connection(HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)) as http:
@@ -63,16 +63,19 @@ def closing(*_: object) -> None:
 
 
 signal.signal(signal.SIGTERM, closing)
-post("SessionStart")
+assert "SessionStart" not in settings["hooks"]
+assert settings["hooks"]["Notification"][0]["matcher"] == "idle_prompt"
 write("native.json", info)
 while not Path("stop").exists():
     if Path("allow-exit").exists() and Path("shutdowns").exists():
         break
     if Path("switch").exists():
+        post("SessionEnd", reason="clear")
         info["session"] = Path("switch").read_text()
         Path("switch").unlink()
-        post("SessionStart")
-        post("Stop")
+        post("UserPromptSubmit")
+        post("Stop", background_tasks=[], session_crons=[])
+        post("Notification", notification_type="idle_prompt")
         write("native.json", info)
     if Path("command.json").exists():
         command = json.loads(Path("command.json").read_text())
@@ -89,5 +92,10 @@ while not Path("stop").exists():
         if command[:2] == ["spore", "finish"]:
             while not Path("allow-stop").exists() and not Path("stop").exists():
                 time.sleep(0.025)
-        post("Stop")
+        post("Stop", background_tasks=[], session_crons=[])
+        if command[:2] == ["spore", "finish"]:
+            Path("finish-stop").touch()
+            while not Path("allow-idle").exists() and not Path("stop").exists():
+                time.sleep(0.025)
+        post("Notification", notification_type="idle_prompt")
     time.sleep(0.025)
