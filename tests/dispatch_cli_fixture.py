@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from slimemold import cli, service_policy
 
-cli.calling_agent = lambda: Path('lead').read_text() if Path('lead').exists() else 'lead'
+cli.calling_agent = lambda *_: Path('lead').read_text() if Path('lead').exists() else 'lead'
 service_policy.installed_start_decision = lambda: service_policy.StartDecision('allowed', 'fixture')
 raise SystemExit(cli.main(sys.argv[1:]))
 """
@@ -142,7 +142,7 @@ class Fleet:
         assert result.returncode == (0 if ok else 1), result.stderr
         return document(result.stdout) if ok else {"error": result.stderr}
 
-    def worker(self, *args: str) -> dict[str, Any]:
+    def worker(self, *args: str, ok: bool = True) -> dict[str, Any]:
         staged, command, reply = (
             self.path / name for name in ("command.tmp", "command.json", "reply.json")
         )
@@ -151,8 +151,8 @@ class Fleet:
         wait_until(reply.exists)
         status, stdout, stderr = json.loads(reply.read_text())
         reply.unlink()
-        assert status == 0, stderr
-        return document(stdout)
+        assert status == (0 if ok else 1), stderr
+        return document(stdout) if ok else {"error": stderr}
 
     def json(self, file: str) -> dict[str, Any]:
         return document((self.path / file).read_text())

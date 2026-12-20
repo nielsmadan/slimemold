@@ -6,6 +6,7 @@ from os import getpid
 from pathlib import Path
 from typing import Literal
 
+from slimemold import retirement_record
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_pulls import exists
@@ -99,10 +100,11 @@ FINISH_PENDING = (
 )
 
 RETIRE_PENDING = (
-    "SELECT s.attempt_id,s.receipt,s.session,p.started_at FROM attempt_retirements s "
+    "SELECT s.attempt_id,s.receipt,s.session,p.started_at FROM {records} s "
     "JOIN attempt_readiness r USING(attempt_id) JOIN attempt_processes p USING(attempt_id) "
     "WHERE s.queued_at IS NULL AND s.exited_at IS NULL AND p.pid=? "
-    "AND p.part='owner' AND p.role='codex-server' AND r.session=s.session "
+    "AND p.part='owner' AND ((s.harness='pi' AND p.role='pi') OR (s.harness='codex' AND p.role='codex-server')) "
+    "AND r.session=s.session "
     "AND r.delivered=1 AND r.answered=1 AND r.failure IS NULL"
 )
 
@@ -114,14 +116,13 @@ def pending(
     *,
     include_retirements: bool = False,
 ) -> list[PendingClose]:
-    sources = [("attempt_shutdowns", FINISH_PENDING, False)]
-    if include_retirements:
-        sources.append(("attempt_retirements", RETIRE_PENDING, True))
+    sources = [(FINISH_PENDING, False)] if exists(db, "attempt_shutdowns") else []
+    if include_retirements and (records := retirement_record.source(db)):
+        sources.append((RETIRE_PENDING.format(records=records), True))
     suffix, args = ("", (pid,)) if start is None else (" AND p.started_at=?", (pid, start))
     return [
         PendingClose(receipt, sid, Generation(pid, stamp), launch, retirement)
-        for table, sql, retirement in sources
-        if exists(db, table)
+        for sql, retirement in sources
         for attempt, receipt, sid, stamp in db.execute(sql + suffix, args)
         if sid and (launch := stored(db, attempt)) is not None
     ]
@@ -157,7 +158,7 @@ def mark_accepted(db: sqlite3.Connection, receipt: str) -> None:
 def record_queued(db: sqlite3.Connection, request: PendingClose) -> None:
     if request.retirement:
         db.execute(
-            "UPDATE attempt_retirements SET queued_at=? WHERE receipt=?",
+            f"UPDATE {retirement_record.TABLES[request.launch.key[1]]} SET queued_at=? WHERE receipt=?",  # noqa: S608
             (int(time.time()), request.receipt),
         )
     else:
