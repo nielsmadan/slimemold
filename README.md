@@ -42,17 +42,35 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 ### Installing clock rules
 
-To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set currently consists of `alerts.toml`, with the same single `room` key described under [Alerts](#alerts). Another name, directory or symlink refuses the install.
+To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `poll.toml`, `resources.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [GitHub poll](#github-poll), [Machine resources](#machine-resources) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes the files that carry a command or a machine path along with routing (`tasks.toml`, `digest.toml`, `digest-tasks.toml`, `config.toml`), which stay hand-written.
+
+An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `leftover_alerts.read_file`, which opens with `O_NOFOLLOW` and refuses a link. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
 
 Run `slimemold sync --rules-commit FULL_COMMIT_ID` on the machine with that commit already present. Use the complete hexadecimal commit ID. Sync reads the commit’s tree locally, so staging or changing files in the checkout cannot change the installed bytes. This command installs only rules. Run plain `slimemold sync` separately to render launch entries, prompts and the schedule. The commands can run in either order. Plain sync reports a skipped nonempty `rules/` directory and leaves the installed rules and manifest alone.
 
-Sync checks the entire set with the clock’s loaders before updating any output. An agent destination must appear in both the sync config’s `clock_recipients` and the administrator’s clock policy. The alert room is a room destination and needs no agent entry. Sync adopts a hand-written file when its bytes match the commit. If they differ, or if someone edited an installed file, sync names the file and stops. Review the differences and either restore the expected bytes or pass `--overwrite-rules` with the commit ID to take the repository version. Removing a managed file from a later commit keeps its installed bytes and reports it as kept. An edited file needs a repository version to overwrite it.
+Sync checks the whole set with the clock’s own loaders before updating any output. One invalid file refuses every file and writes nothing; the message starts with that file’s name. Every agent a file routes to, including a file kept because the commit no longer holds it, must appear in both the sync config’s `clock_recipients` and the administrator’s clock policy, which sync reads once per install. The agents are the keys and values of `[reviewers]` and each repository’s `lead`, `owners` and `merged` in `poll.toml`, and `monitor` in `resources.toml`. GitHub logins (`dev`, `review`, `maintainer`, `bots`) and rooms (`room`, `alerts_room`) are not agents. A missing agent refuses the whole install with `<file>: <agent> missing from clock_recipients` or `<file>: <agent> missing from administrator allowlist`.
+
+Sync adopts each hand-written file whose bytes match the commit. If any differ, or someone edited an installed file, sync names every such file in one refusal, one line per file (`<file>: unmanaged file differs`, `<file>: installed bytes differ from manifest`), and changes nothing. Review the differences and either restore the expected bytes or pass `--overwrite-rules` with the commit ID to take the repository versions. An edited file absent from the commit cannot be overwritten: restore its bytes, or delete it to switch it off (see below).
+
+Sync prints one line per managed file:
+
+| Line | Meaning |
+|---|---|
+| `<file>: installed, new` | the file did not exist before this run |
+| `<file>: installed` | hand-written bytes adopted, or new bytes from the commit |
+| `<file>: unchanged` | the commit holds the installed bytes |
+| `<file>: kept (absent from commit)` | the commit no longer holds the file; its installed bytes stay |
+| `<file>: forgotten (removed by hand, absent from commit)` | the file is gone, or its link no longer resolves, and the commit no longer holds it; it leaves the manifest |
+
+Each accepted file switches its feature on by existing: failed-run alerts, the poll, bot updates (which also need `poll.toml`) and the resource monitor’s wake. A file reported `installed, new` has switched its feature on. Removing a file from the repository never switches a feature off, because sync deletes nothing. To switch one off, remove the file from the repository and delete it beside the sync config by hand (for example `rm ~/.config/slimemold/poll.toml`), in either order. The next pinned sync at a commit without the file reports it `forgotten`. While the commit still holds it, a pinned sync refuses with `<file>: managed file was removed by hand`; remove it from the repository too, or pass `--overwrite-rules` to reinstate it, which switches the feature back on.
 
 The installed files live beside the selected sync config. For a service deployment, select the service account’s normal config. An alternate `--config` installs into that alternate directory. Each managed name becomes a stable relative link through `.slimemold-rules/current`. For example, read `alerts.toml` to see the active room and `.slimemold-rules/current/manifest.json` to see the selected commit and each file’s source commit and SHA-256. An edit through the link changes the active bytes and is detected on the next pinned sync.
 
-Sync writes a private generation (directories mode 0700, files mode 0600, owned by the account running sync), then switches the complete set and its manifest with one atomic rename. A process killed before the switch leaves the old contents visible. After the switch all new contents are visible. A clock run spanning a switch can read one file before it and another afterwards. The pilot has only one file. Sync retains one generation for each new selected commit or repair, plus a snapshot when converting paths to links. Reinstalling the same commit with unchanged files adds none. An interrupted install can also leave an unused generation.
+Sync writes a private generation (directories mode 0700, files mode 0600, owned by the account running sync), then switches the complete set and its manifest with one atomic rename. A process killed before the switch leaves the old set visible; after the switch the whole new set is visible. A clock run spanning a switch can read one file before it and another afterwards. Sync retains one generation for each new selected commit or repair, plus a snapshot when converting paths to links. Reinstalling the same commit with unchanged files adds none. An interrupted install can also leave an unused generation.
 
-Deploy a build supporting a new rule **before** deploying the definitions change that adds it. To undo a routing change, sync a reviewed commit containing the previous bytes. For a binary rollback to `0.4.0+af890849401e`, leave the rule and manifest in place. The older build follows the link and uses the installed room. No rule-file preparation or cleanup is needed before rollback or after upgrading again.
+`slimemold spore claim` and `slimemold spore accept --merged` remember the device, inode and change time of the `poll.toml` they opened (`accept_merges.revision`) and compare that with the current `poll.toml` before saving. An installed `poll.toml` is a link through `.slimemold-rules/current`, and every switch to a new generation, including the snapshot taken while converting paths to links, makes it resolve to a new file. So a claim or acceptance spanning a switch fails once with `the poll configuration changed …` and writes nothing, even when the poll’s bytes did not change; running it again succeeds. Reinstalling the installed commit with unchanged files switches nothing, but a new commit always switches, even when every line reads `unchanged`. A hand-written `poll.toml` is not affected.
+
+Deploy a build supporting a new rule **before** deploying the definitions change that adds it. To undo a routing change, sync a reviewed commit containing the previous bytes. Rolling back the binary needs no rule-file preparation or cleanup: the readers in `0.4.0+af890849401e` and `513e6b8` follow the links and read the installed files. Build `513e6b8`’s own rules install accepts only `alerts.toml`. It refuses a commit holding `poll.toml`, `resources.toml` or `updates.toml` (`refused rules entry 'poll.toml': expected an accepted regular file`). It also refuses a manifest from this build that lists one of them (`unknown managed files in manifest`). Both refusals change nothing. So after this build has installed more than `alerts.toml`, a rollback to `513e6b8` keeps the clock working but cannot install rules until rolled forward. `af89084` has no rules install.
 
 ## Self-exit on macOS
 
@@ -208,7 +226,7 @@ Each run prints one `nudge` event with `status`, `target` and `apply`. `sent` me
 
 ## Alerts
 
-The clock can tell a person when one of its own runs fails. Alerting is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service), holding one key:
+The clock can tell a person when one of its own runs fails. Alerting is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service; write it by hand or [install it from the definitions repository](#installing-clock-rules)), holding one key:
 
 ```toml
 room = "alerts"
@@ -264,7 +282,7 @@ The sampler keeps its own private database under the clock state directory's `re
 
 A sustained process or verified session using 80% of a core for ten minutes opens a CPU finding. Warning memory pressure for five minutes or two critical readings opens a memory finding. A counter reaching 80% of a known limit for five minutes opens a counter finding. A reboot, sleep or a sampling gap interrupts the timing evidence. The report distinguishes ownership verified in this scan from ownership observed before a process reparented.
 
-To wake a resource monitor for findings, define its agent, put it on the service policy and sync configuration's clock recipient lists, and create `~/.config/slimemold/resources.toml`:
+To wake a resource monitor for findings, define its agent, put it on the service policy and sync configuration's clock recipient lists, and create `~/.config/slimemold/resources.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)):
 
 ```toml
 monitor = "resource-keeper"
@@ -340,7 +358,7 @@ Builds `df5468f`, `d79173656000` and `50bec28` can read an existing `digest.toml
 
 ## GitHub poll
 
-`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. With `--apply` it remembers what it found and tells them; the clock runs `slimemold poll --as-clock --apply` after the tick and the nudge. It is off until `poll.toml` exists beside the sync config:
+`slimemold poll` reads the state of the fleet's repositories on GitHub and prints what it calls for and who would be told. With `--apply` it remembers what it found and tells them; the clock runs `slimemold poll --as-clock --apply` after the tick and the nudge. It is off until `poll.toml` exists beside the sync config (write it by hand or [install it from the definitions repository](#installing-clock-rules)):
 
 ```toml
 dev = "fleet-dev"
@@ -419,7 +437,7 @@ Rolling back to build `59c2d80` needs no preparation. It ignores the separate op
 
 ### Dependency updates
 
-Pull requests a bot opens are read too, once `updates.toml` exists beside `poll.toml`:
+Pull requests a bot opens are read too, once `updates.toml` exists beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)):
 
 ```toml
 bots = ["dependabot"]

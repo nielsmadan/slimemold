@@ -3,80 +3,18 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from slimemold import rules, service_policy
-from slimemold.cli import main
+from rules_fixture import ALERT, Checkout, install_policy, sync_config
+from slimemold import accept_merges, alerts, poll, resource_delivery, rules, updates
 
-ALERT = "alerts.toml"
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
 SUCCESS = "Synced 1 agents: example\n"
-
-
-@dataclass(frozen=True)
-class Checkout:
-    repo: Path
-    config: Path
-
-    def git(self, *args: str) -> str:
-        return subprocess.check_output(
-            [
-                "git",
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "-C",
-                str(self.repo),
-                *args,
-            ],
-            env={
-                "PATH": os.environ["PATH"],
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-            },
-            text=True,
-            timeout=10,
-        ).strip()
-
-    def commit(self) -> str:
-        self.git("add", "-A")
-        self.git("commit", "--allow-empty", "-qm", "fixture")
-        return self.git("rev-parse", "HEAD")
-
-    def sync(self, *args: str) -> int:
-        return main(["sync", "--config", str(self.config), *args])
-
-    def source(self, name: str, data: bytes) -> None:
-        directory = self.repo / "rules"
-        directory.mkdir(exist_ok=True)
-        (directory / name).write_bytes(data)
-
-    def pin(self, commit: str, *args: str) -> int:
-        return self.sync("--rules-commit", commit, *args)
-
-    @property
-    def alert(self) -> Path:
-        return self.config.with_name(ALERT)
-
-    @property
-    def current(self) -> Path:
-        return self.config.parent / rules.STORE / "current"
-
-    def outputs(self) -> dict[str, bytes]:
-        return {
-            name: (self.config.parent / name).read_bytes()
-            for name in ("launch.toml", "schedule", "prompts/example.md")
-        }
 
 
 @pytest.fixture
@@ -87,13 +25,8 @@ def checkout(tmp_path: Path) -> Checkout:
     (agent / "agent.toml").write_text(
         'harness="codex"\nmodel="model"\neffort="high"\nkeepalive=true\n'
     )
-    config = tmp_path / "clock/config.toml"
-    config.parent.mkdir()
-    config.write_text(
-        'agents_dir="../repo/definitions"\nprompt_dir="prompts"\nwrapper_dir="bin"\n'
-        'bellhop_config="launch.toml"\ndefault_cwd="."\nschedule_file="schedule"\n'
-        'clock_recipients=["example"]\n[homes]\ncodex="home"\n'
-    )
+    (tmp_path / "clock").mkdir()
+    config = sync_config(tmp_path / "clock/config.toml", "../repo/definitions", ["example"])
     checkout = Checkout(repo, config)
     checkout.git("init", "-q")
     return checkout
@@ -239,7 +172,12 @@ def test_invalid_rule_leaves_even_pending_agent_changes_unwritten(
 
 
 @pytest.fixture
-def routed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+def policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    return install_policy(monkeypatch, tmp_path / "etc", ["example", "other"])
+
+
+@pytest.fixture
+def routed(monkeypatch: pytest.MonkeyPatch, policy: Path) -> Path:
     def load(path: Path) -> str:
         agent = tomllib.loads(path.read_text())["agent"]
         assert isinstance(agent, str)
@@ -249,16 +187,6 @@ def routed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         return frozenset([agent])
 
     monkeypatch.setitem(rules.KINDS, "routes.toml", rules.route_reader(load, recipients))
-    anchor = tmp_path / "etc"
-    anchor.mkdir(mode=0o700)
-    directory = anchor / "slimemold"
-    directory.mkdir(mode=0o700)
-    monkeypatch.setattr(
-        service_policy, "installed_policy", lambda: service_policy.read_policy(anchor, os.getuid())
-    )
-    policy = directory / "clock.toml"
-    policy.write_text('clock_recipients=["example","other"]')
-    policy.chmod(0o600)
     return policy
 
 
@@ -555,7 +483,7 @@ def test_plain_and_pinned_run_independently_in_either_order(
         change_agent(checkout)
     capsys.readouterr()
     assert checkout.pin(revision) == 0
-    assert capsys.readouterr().out == "alerts.toml: installed\n"
+    assert capsys.readouterr().out == "alerts.toml: installed, new\n"
     if pin_first:
         assert {p.name for p in checkout.config.parent.iterdir()} == {
             checkout.config.name,
@@ -577,3 +505,377 @@ def test_plain_and_pinned_run_independently_in_either_order(
     assert checkout.alert.read_bytes() == FIRST
     assert checkout.current.readlink() == current
     assert (checkout.current / rules.MANIFEST).read_bytes() == manifest
+
+
+POLL = b"""dev = "dev-account"
+review = "review-account"
+maintainer = "owner"
+alerts_room = "room"
+
+[reviewers]
+example = ["other"]
+
+[repo."owner/one"]
+lead = "example"
+merged = ["other"]
+
+[repo."owner/two"]
+owners = ["example", "other"]
+review = "author"
+"""
+SET = {
+    ALERT: FIRST,
+    "poll.toml": POLL,
+    "resources.toml": b'monitor = "other"\n',
+    "updates.toml": b'bots = ["dependabot"]\n',
+}
+NEXT = {
+    ALERT: SECOND,
+    "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
+    "resources.toml": b'monitor = "example"\n',
+    "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
+}
+INVALID = {
+    ALERT: (b"wrong = true\n", "expected only room, the name of the room alerts go to"),
+    "poll.toml": (
+        b'dev = "dev-account"\n',
+        "alerts_room: expected the name of the room that reaches the maintainer",
+    ),
+    "resources.toml": (
+        b"monitor = 3\n",
+        "resources.toml must contain only monitor, a configured agent name",
+    ),
+    "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
+}
+READERS = {
+    ALERT: alerts.load_room,
+    "poll.toml": poll.load_settings,
+    "resources.toml": resource_delivery.monitor_name,
+    updates.NAME: updates.load_settings,
+}
+EXCLUDED = [
+    "tasks.toml",
+    "digest.toml",
+    "config.toml",
+    "digest-tasks.toml",
+    "worker-idle.toml",
+    "leftover-alerts.toml",
+    "leftover-coverage-alerts.toml",
+]
+
+
+def allow(checkout: Checkout, *names: str) -> None:
+    text = checkout.config.read_text()
+    start = text.index("clock_recipients=")
+    end = text.index("\n", start)
+    checkout.config.write_text(f"{text[:start]}clock_recipients={json.dumps(names)}{text[end:]}")
+
+
+@pytest.fixture
+def full(checkout: Checkout, policy: Path) -> Checkout:
+    allow(checkout, "example", "other")
+    return checkout
+
+
+def publish(checkout: Checkout, contents: dict[str, bytes]) -> str:
+    for name, data in contents.items():
+        checkout.source(name, data)
+    return checkout.commit()
+
+
+def installed_set(checkout: Checkout) -> dict[str, bytes]:
+    return {name: checkout.config.with_name(name).read_bytes() for name in SET}
+
+
+def lines(statuses: dict[str, str]) -> str:
+    return "".join(f"{name}: {status}\n" for name, status in statuses.items())
+
+
+def test_full_set_installs_in_one_run_and_each_clock_reader_follows_its_link(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    revision = publish(full, SET)
+    assert full.pin(revision) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(SET, "installed, new"))
+    config = full.config.parent
+    assert all((config / name).is_symlink() for name in SET)
+    assert installed_set(full) == SET
+    manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
+    assert manifest["files"].keys() == SET.keys()
+    assert alerts.load_room(config / ALERT) == "first"
+    settings = poll.load_settings(config / "poll.toml")
+    assert settings is not None
+    assert [repo.slug for repo in settings.repos] == ["owner/one", "owner/two"]
+    assert accept_merges.scoped_settings(config / "poll.toml")[0] == settings
+    assert resource_delivery.monitor_name(config / "resources.toml") == "other"
+    bots = updates.load_settings(config / "updates.toml")
+    assert bots is not None and bots.bots == ("dependabot",)
+    assert READERS.keys() == rules.KINDS.keys()
+    assert all(read(config / name) is not None for name, read in READERS.items())
+
+
+@pytest.mark.parametrize("name", sorted(INVALID))
+def test_one_invalid_file_refuses_the_whole_set(
+    full: Checkout, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data, message = INVALID[name]
+    assert full.pin(publish(full, {**SET, name: data})) == 1
+    assert capsys.readouterr().err == f"slimemold sync: {name}: {message}\n"
+    assert list(full.config.parent.iterdir()) == [full.config]
+    assert full.pin(publish(full, SET)) == 0
+    generation = full.current.readlink()
+    assert full.pin(publish(full, {**NEXT, name: data}), "--overwrite-rules") == 1
+    assert capsys.readouterr().err == f"slimemold sync: {name}: {message}\n"
+    assert installed_set(full) == SET
+    assert full.current.readlink() == generation
+
+
+OUTSIDER = {
+    "reviewers key": (
+        "poll.toml",
+        POLL.replace(b'example = ["other"]', b'example = ["other"]\noutsider = ["example"]'),
+    ),
+    "reviewers value": (
+        "poll.toml",
+        POLL.replace(b'example = ["other"]', b'example = ["other", "outsider"]'),
+    ),
+    "lead": ("poll.toml", POLL + b'\n[repo."owner/three"]\nlead = "outsider"\nreview = "author"\n'),
+    "owners": ("poll.toml", POLL.replace(b'["example", "other"]', b'["example", "outsider"]')),
+    "merged": ("poll.toml", POLL.replace(b'merged = ["other"]', b'merged = ["outsider"]')),
+    "monitor": ("resources.toml", b'monitor = "outsider"\n'),
+}
+
+
+@pytest.mark.parametrize("place", OUTSIDER)
+def test_every_routed_agent_needs_both_recipient_lists(
+    full: Checkout, policy: Path, place: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name, data = OUTSIDER[place]
+    assert data != SET[name]
+    revision = publish(full, {**SET, name: data})
+    assert full.pin(revision) == 1
+    assert f"{name}: outsider missing from clock_recipients" in capsys.readouterr().err
+    assert list(full.config.parent.iterdir()) == [full.config]
+    allow(full, "example", "other", "outsider")
+    assert full.pin(revision) == 1
+    assert f"{name}: outsider missing from administrator allowlist" in capsys.readouterr().err
+    assert list(full.config.parent.iterdir()) == [full.config]
+    policy.write_text('clock_recipients=["example","other","outsider"]')
+    assert full.pin(revision) == 0
+    assert full.config.with_name(name).read_bytes() == data
+
+
+def test_identical_hand_written_set_is_adopted(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, data in SET.items():
+        full.config.with_name(name).write_bytes(data)
+    assert full.pin(publish(full, SET)) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(SET, "installed"))
+    assert all(full.config.with_name(name).is_symlink() for name in SET)
+    assert installed_set(full) == SET
+
+
+def test_every_differing_file_is_named_in_one_refusal(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, data in SET.items():
+        full.config.with_name(name).write_bytes(data)
+    for name in ("poll.toml", "updates.toml"):
+        full.config.with_name(name).write_bytes(b"# local\n" + SET[name])
+    revision = publish(full, SET)
+    assert full.pin(revision) == 1
+    err = capsys.readouterr().err
+    assert "poll.toml: unmanaged file differs" in err
+    assert "updates.toml: unmanaged file differs" in err
+    assert not full.config.with_name(rules.STORE).exists()
+    assert full.config.with_name(ALERT).read_bytes() == FIRST
+    assert full.pin(revision, "--overwrite-rules") == 0
+    assert installed_set(full) == SET
+    generation = full.current.readlink()
+    drifted = {ALERT: NEXT[ALERT], "resources.toml": NEXT["resources.toml"]}
+    for name, data in drifted.items():
+        full.config.with_name(name).write_bytes(data)
+    assert full.pin(revision) == 1
+    err = capsys.readouterr().err
+    assert "alerts.toml: installed bytes differ from manifest" in err
+    assert "resources.toml: installed bytes differ from manifest" in err
+    assert full.current.readlink() == generation
+    assert installed_set(full) == {**SET, **drifted}
+
+
+def test_switch_files_new_kept_and_switched_off_by_hand(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, {ALERT: FIRST})) == 0
+    assert capsys.readouterr().out == "alerts.toml: installed, new\n"
+    assert full.pin(publish(full, SET)) == 0
+    assert capsys.readouterr().out == lines(
+        {ALERT: "unchanged"} | dict.fromkeys(sorted(SET.keys() - {ALERT}), "installed, new")
+    )
+    (full.repo / "rules/updates.toml").unlink()
+    dropped = full.commit()
+    assert full.pin(dropped) == 0
+    assert "updates.toml: kept (absent from commit)\n" in capsys.readouterr().out
+    assert full.config.with_name("updates.toml").read_bytes() == SET["updates.toml"]
+    full.config.with_name("updates.toml").unlink()
+    assert full.pin(dropped) == 0
+    assert "updates.toml: forgotten (removed by hand, absent from commit)\n" in (
+        capsys.readouterr().out
+    )
+    manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
+    assert manifest["files"].keys() == SET.keys() - {"updates.toml"}
+    assert full.pin(dropped) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(sorted(manifest["files"]), "unchanged"))
+    full.config.with_name("poll.toml").unlink()
+    assert full.pin(dropped) == 1
+    assert "poll.toml: managed file was removed by hand" in capsys.readouterr().err
+    assert not full.config.with_name("poll.toml").exists()
+    assert full.pin(dropped, "--overwrite-rules") == 0
+    assert "poll.toml: installed, new\n" in capsys.readouterr().out
+    assert full.config.with_name("poll.toml").read_bytes() == POLL
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_kill_on_either_side_of_the_switch_leaves_one_complete_set(
+    full: Checkout, monkeypatch: pytest.MonkeyPatch, side: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, SET)) == 0
+    old = full.current.readlink()
+    revision = publish(full, NEXT)
+    replace = os.replace
+
+    def killed(source: Path, destination: Path) -> None:
+        if Path(destination) == full.current and side == "before":
+            raise OSError("fixture killed before the switch")
+        replace(source, destination)
+        if Path(destination) == full.current:
+            raise OSError("fixture killed after the switch")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", killed)
+        assert full.pin(revision) == 1
+    capsys.readouterr()
+    if side == "before":
+        assert full.current.readlink() == old
+        assert installed_set(full) == SET
+    else:
+        assert full.current.readlink() != old
+        assert installed_set(full) == NEXT
+    assert full.pin(revision) == 0
+    status = "installed" if side == "before" else "unchanged"
+    assert capsys.readouterr().out == lines(dict.fromkeys(SET, status))
+    assert installed_set(full) == NEXT
+
+
+@pytest.mark.parametrize("name", EXCLUDED)
+def test_routing_mixed_with_commands_or_paths_and_link_refusing_switches_are_refused(
+    full: Checkout, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, {**SET, name: b"enabled = true\n"})) == 1
+    assert f"refused rules entry {name!r}" in capsys.readouterr().err
+    assert list(full.config.parent.iterdir()) == [full.config]
+
+
+def test_plain_sync_is_unchanged_by_a_full_rules_directory(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.sync() == 0
+    assert capsys.readouterr().out == SUCCESS
+    baseline = full.outputs()
+    entries = sorted(p.name for p in full.config.parent.iterdir())
+    publish(full, {**SET, **dict.fromkeys(EXCLUDED, b"x = 1\n")})
+    assert full.sync() == 0
+    assert (
+        capsys.readouterr().out
+        == "Rules skipped: supply --rules-commit to install rules\n" + SUCCESS
+    )
+    assert full.outputs() == baseline
+    assert sorted(p.name for p in full.config.parent.iterdir()) == entries
+
+
+POLL_FIELDS = {
+    "dev": "GitHub login",
+    "review": "GitHub login",
+    "maintainer": "GitHub login",
+    "alerts_room": "room",
+    "reviewers": "agents",
+    "repo": "repository tables",
+}
+REPO_FIELDS = {
+    "lead": "agents",
+    "owners": "agents",
+    "merged": "agents",
+    "review": "review mode",
+    "requested": "review mode",
+}
+
+
+GUARD_CASES = {"reviewers": {"reviewers key", "reviewers value"}}
+
+
+def test_every_agent_field_of_the_poll_has_a_recipient_guard_case() -> None:
+    assert POLL_FIELDS.keys() == poll.TOP
+    assert REPO_FIELDS.keys() == poll.REPO
+    fields = [
+        name
+        for table in (POLL_FIELDS, REPO_FIELDS)
+        for name, kind in table.items()
+        if kind == "agents"
+    ]
+    cases = set().union(*(GUARD_CASES.get(name, {name}) for name in fields))
+    assert cases == OUTSIDER.keys() - {"monitor"}
+
+
+def test_a_kept_file_is_checked_against_the_recipient_lists_again(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, SET)) == 0
+    generation = full.current.readlink()
+    (full.repo / "rules/poll.toml").unlink()
+    (full.repo / "rules/resources.toml").unlink()
+    dropped = full.commit()
+    allow(full, "example")
+    assert full.pin(dropped) == 1
+    assert capsys.readouterr().err == (
+        "slimemold sync: poll.toml: other missing from clock_recipients\n"
+    )
+    assert full.current.readlink() == generation
+    allow(full, "example", "other")
+    assert full.pin(dropped) == 0
+    assert capsys.readouterr().out == lines(
+        {ALERT: "unchanged", "poll.toml": "kept (absent from commit)"}
+        | {"resources.toml": "kept (absent from commit)", "updates.toml": "unchanged"}
+    )
+
+
+def test_a_link_left_dangling_by_an_interrupted_reinstatement_is_forgotten(
+    full: Checkout, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    revision = publish(full, SET)
+    assert full.pin(revision) == 0
+    link = full.config.with_name("poll.toml")
+    link.unlink()
+    replace = os.replace
+    switches = []
+
+    def killed(source: Path, destination: Path) -> None:
+        if Path(destination) == full.current:
+            switches.append(source)
+            if len(switches) == 2:
+                raise OSError("fixture killed before the final switch")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", killed)
+        assert full.pin(revision, "--overwrite-rules") == 1
+    assert link.is_symlink()
+    assert not link.exists()
+    (full.repo / "rules/poll.toml").unlink()
+    capsys.readouterr()
+    assert full.pin(full.commit()) == 0
+    assert "poll.toml: forgotten (removed by hand, absent from commit)\n" in (
+        capsys.readouterr().out
+    )
+    manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
+    assert manifest["files"].keys() == SET.keys() - {"poll.toml"}
