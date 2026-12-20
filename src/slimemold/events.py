@@ -3,6 +3,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 Recorder = Callable[[Mapping[str, object], str | None], None]
+CYCLE_FORCED = "cycle-forced"
+
+
+def printable(text: object) -> str:
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
 
 
 def stamp(event: Mapping[str, object], at: float) -> dict[str, object]:

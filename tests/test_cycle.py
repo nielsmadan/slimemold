@@ -11,6 +11,7 @@ import pytest
 from slimemold import cycle, service_policy, terminal
 from slimemold.cli import main
 from slimemold.cycle import Session, Tree, lines, picture, repositories, split_tree, trees
+from slimemold.layout import Agent
 from slimemold.self_exit import Process
 from slimemold.terminal import Binding
 
@@ -417,3 +418,29 @@ def test_status_tells_a_running_bound_process_from_one_that_has_ended(
     partial = json.loads(capsys.readouterr().out)
     assert [item["agent"] for item in partial["sessions"]] == [*bound]
     assert partial["ended_sessions"] == []
+
+
+def test_held_work_lists_unsaved_worktrees_and_apart_from_them_what_could_not_be_read(
+    project: Path, tmp_path: Path
+) -> None:
+    work = project.parent
+    git("worktree", "add", "-q", str(work / "local"), "-b", "local", cwd=project)
+    (work / "local" / "c.txt").write_text("c\n")
+    missing = tmp_path / "miss\x1bing"
+    places = [project, work / "local", missing, tmp_path / "miss\x1bing" / "."]
+    held, unread = cycle.held_work(places, cycle.git)
+    assert held == [f"{work / 'local'}  local  1 changed, 0 commits on no remote"]
+    assert unread == [f"{tmp_path}/miss?ing: No such file or directory"]
+
+
+def test_a_place_that_cannot_be_read_is_named_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cycle, "repositories", lambda found: ([], ["/gone\x1b: x", "/gone\x1b: x"]))
+    assert cycle.held_work([], cycle.git) == ([], ["/gone?: x"])
+
+
+def test_the_fleets_working_places_are_the_default_and_each_agents_own(tmp_path: Path) -> None:
+    agents = [
+        Agent("alder", "claude", "sonnet", "high", "~/elsewhere", "prompt"),
+        Agent("birch", "pi", "x", "low", None, "prompt"),
+    ]
+    assert cycle.places(tmp_path, agents) == [tmp_path, Path.home() / "elsewhere"]

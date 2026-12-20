@@ -11,6 +11,8 @@ from typing import cast
 
 from slimemold import service_policy, terminal
 from slimemold.bindings import BINDINGS_FILE
+from slimemold.cycle_force import FORCE_AFTER, LEAST_WAIT
+from slimemold.events import printable
 from slimemold.layout import Agent, load_agents
 from slimemold.leftover_inventory import inspect as leftover_sessions
 from slimemold.sync import load_settings
@@ -116,6 +118,29 @@ def unsaved(found: Sequence[Tree]) -> list[Tree]:
     return [item for item in found if item.changed or item.unpushed]
 
 
+def places(default_cwd: Path, agents: Sequence[Agent]) -> list[Path]:
+    return [default_cwd, *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd)]
+
+
+def holding(path: object, branch: object, changed: object, unpushed: object) -> str:
+    return (
+        f"{printable(path)}  {shown(branch or 'detached')}  "
+        f"{changed} changed, {unpushed} commits on no remote"
+    )
+
+
+def held_work(found: Sequence[Path], run: Run) -> tuple[list[str], list[str]]:
+    discovered, problems = repositories(found)
+    read = [trees(repository, run) for repository in discovered]
+    held = [
+        holding(item.path, item.branch, item.changed, item.unpushed)
+        for listed, _ in read
+        for item in unsaved(listed)
+    ]
+    unread = [*problems, *(problem for _, noted in read for problem in noted)]
+    return list(dict.fromkeys(held)), list(dict.fromkeys(printable(p) for p in unread))
+
+
 def open_points(document: Mapping[str, object]) -> list[str]:
     sessions: list[Mapping[str, object]] = document["sessions"]  # type: ignore[assignment]
     leftovers: Mapping[str, object] = document["leftovers"]  # type: ignore[assignment]
@@ -174,10 +199,6 @@ def picture(
     return {**document, "open": open_points(document)}
 
 
-def printable(value: object) -> str:
-    return "".join(ch if ch.isprintable() else "?" for ch in str(value))
-
-
 def shown(value: object) -> str:
     cleaned = printable(value)
     return cleaned if len(cleaned) <= TEXT_LIMIT else cleaned[: TEXT_LIMIT - 1] + "…"
@@ -203,9 +224,8 @@ def lines(document: Mapping[str, object]) -> list[str]:
         f" ({codes})" if codes else ""
     )
     outside = [session_line(item) for item in unmanaged]
-    holding = [
-        f"  {printable(item['path'])}  {shown(item['branch'] or 'detached')}  "
-        f"{item['changed']} changed, {item['unpushed']} commits on no remote"
+    held = [
+        "  " + holding(item["path"], item["branch"], item["changed"], item["unpushed"])
         for item in work
     ]
     unchecked: list[str] = document["unchecked"]  # type: ignore[assignment]
@@ -226,15 +246,15 @@ def lines(document: Mapping[str, object]) -> list[str]:
         *([f"Unmanaged sessions: {len(outside)}", *outside] if outside else []),
         *([observation] if leftovers["status"] != "ok" or codes else []),
         f"Worktrees with unsaved work: {len(work)}",
-        *holding,
+        *held,
         *verdict,
     ]
 
 
 def git(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(
-        list(argv),
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        [argv[0], "-c", "core.fsmonitor=false", *argv[1:]],
+        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
         capture_output=True,
         text=True,
         timeout=GIT_TIMEOUT,
@@ -268,7 +288,12 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         help="a repository whose git directory is kept apart from its files",
     )
     shutdown = steps.add_parser(
-        "shutdown", help="ask every fleet session to save and exit, and wait for them"
+        "shutdown",
+        help="ask every fleet session to save and exit, and wait for them",
+        description="Ask every fleet session to save and exit, and wait for them. With --force "
+        "or --force-unseen, sessions that still run after the wait are ended by closing their "
+        "tmux panes, which cannot be undone.",
+        allow_abbrev=False,
     )
     shutdown.add_argument(
         "--wait",
@@ -276,6 +301,21 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         default=SHUTDOWN_WAIT,
         metavar="SECONDS",
         help=f"how long to wait for the asked sessions to end (default {SHUTDOWN_WAIT})",
+    )
+    ending = shutdown.add_mutually_exclusive_group()
+    ending.add_argument(
+        "--force",
+        action="store_true",
+        help="after the wait, close the tmux pane of each asked session that still runs and has "
+        f"had its notice for at least {FORCE_AFTER} seconds; cannot be undone; needs --wait of "
+        f"at least {LEAST_WAIT} seconds",
+    )
+    ending.add_argument(
+        "--force-unseen",
+        action="store_true",
+        help="as --force, but end every asked session that still runs, however briefly it had "
+        "its notice and also when the notice was never found in its transcript; for a shutdown "
+        "nobody watches",
     )
     start = steps.add_parser(
         "start",
@@ -339,15 +379,11 @@ def run_status(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"slimemold cycle status: {exc}", file=sys.stderr)
         return 1
-    places = [
-        settings.default_cwd,
-        *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd),
-    ]
     listed, problems = observed_sessions(agents, os.environ, os.getpid())
     decision = service_policy.installed_start_decision().decision
     paused = {"paused": True, "allowed": False}.get(decision)
     found: list[Tree] = []
-    discovered, unread = repositories(places)
+    discovered, unread = repositories(places(settings.default_cwd, agents))
     problems.extend(unread)
     for repository in dict.fromkeys([*discovered, *(p.resolve() for p in args.repo)]):
         more, noted = trees(repository, git)

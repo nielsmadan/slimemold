@@ -20,6 +20,7 @@ from slimemold.cycle_record import (
     updated,
     with_new,
 )
+from slimemold.events import printable
 from slimemold.self_exit import Process
 from slimemold.terminal import Binding
 
@@ -59,7 +60,8 @@ class Clock(Protocol):
     def store_notice(
         self, agent: str, old: str, body: str, recovering: bool, before_write: Callable[[], None]
     ) -> str: ...
-    def ring(self, old: str, key: str, text: str) -> None: ...
+    def ring(self, old: str, key: str, text: str) -> str | None: ...
+    def confirmed_rings(self, session_of: Mapping[str, str]) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,38 @@ class Console:
     wait: float
     ask_within: float | None = None
     counts_from: int | None = None
+
+
+@dataclass(frozen=True)
+class Staying:
+    item: Asked
+    shown_elapsed: float | None
+
+
+@dataclass(frozen=True)
+class Notices:
+    since: Mapping[str, float]
+    unanswered: str | None
+
+
+Say = Callable[[str], None]
+Confirmed = Callable[[Sequence[Asked]], frozenset[str]]
+Force = Callable[[str, Sequence[Staying], str | None], frozenset[str]]
+Survivors = Callable[[str], tuple[Mapping[str, str], str | None]]
+
+
+@dataclass(frozen=True)
+class Options:
+    new_id: str
+    survivors: Survivors
+    force: Force | None = None
+
+
+NO_NOTICES = Notices({}, None)
+FORCING = (
+    "Sessions that still run after the wait are ended by closing their tmux panes. That cannot "
+    "be undone; Ctrl-C during the wait stops before anyone is ended."
+)
 
 
 def listed(bindings: Mapping[str, Binding]) -> tuple[list[Asked], list[str]]:
@@ -130,19 +164,22 @@ def posted(services: Clock, cycle: Cycle, item: Asked, keep: Callable[[Asked], N
     return replace(marked, state="posted", message=message)
 
 
-def rung(services: Clock, cycle: Cycle, item: Asked, *, checked: bool) -> Asked:
+def rung(services: Clock, cycle: Cycle, item: Asked, *, checked: bool) -> tuple[Asked, str | None]:
     if not checked:
         services.check_recipient(item.agent)
         services.participants(item.agent, item.session_id)
     text = f"Fleet shutdown notice; read: callboard read {item.message}"
     try:
-        services.ring(item.session_id, ring_key(cycle.id, item), text)
+        ring = services.ring(item.session_id, ring_key(cycle.id, item), text)
     except DeliveryFailed as exc:
-        return replace(item, state="ring-failed", attempt=item.attempt + 1, detail=plain(exc))
-    return replace(item, state="rung", detail=None)
+        failed = replace(item, state="ring-failed", attempt=item.attempt + 1, detail=plain(exc))
+        return failed, None
+    return replace(item, state="rung", detail=None), ring
 
 
-def asked(services: Clock, cycle: Cycle, item: Asked, keep: Callable[[Asked], None]) -> Asked:
+def asked(
+    services: Clock, cycle: Cycle, item: Asked, keep: Callable[[Asked], None]
+) -> tuple[Asked, str | None]:
     current = item
     if step(item) == "post":
         attempted: list[Asked] = []
@@ -154,18 +191,19 @@ def asked(services: Clock, cycle: Cycle, item: Asked, keep: Callable[[Asked], No
         try:
             current = posted(services, cycle, item, marking)
         except ServiceError as exc:
-            return replace(item, state="posting", detail=plain(exc))
+            return replace(item, state="posting", detail=plain(exc)), None
         except ValueError as exc:
             unsure = bool(attempted) or item.state == "posting"
-            return replace(item, state="posting" if unsure else "refused", detail=plain(exc))
+            state: State = "posting" if unsure else "refused"
+            return replace(item, state=state, detail=plain(exc)), None
         keep(current)
     try:
-        after = rung(services, cycle, current, checked=current is not item)
+        after, ring = rung(services, cycle, current, checked=current is not item)
         if item.state == "rung" and after.state == "ring-failed":
             return rung(services, cycle, after, checked=True)
-        return after
+        return after, ring
     except (ServiceError, ValueError) as exc:
-        return replace(current, detail=plain(exc))
+        return replace(current, detail=plain(exc)), None
 
 
 def line(item: Asked, state: Seen) -> str:
@@ -177,13 +215,17 @@ def line(item: Asked, state: Seen) -> str:
         "posting": f"the notice may not have been stored: {item.detail}",
         "posted": f"notice stored, ring not confirmed: {item.detail}",
         "ring-failed": f"notice stored, ring failed: {item.detail}",
-        "rung": "asked, still running",
+        "rung": (
+            "asked, still running"
+            if item.detail is None
+            else f"asked in an earlier run, and asking again failed: {item.detail}; still running"
+        ),
     }[item.state]
     unverified = "; its process is not on record, so its end cannot be confirmed"
     return f"{label(item)}: {words}{unverified if state == 'unverified' else ''}"
 
 
-def verdict(cycle: Cycle, states: Mapping[str, Seen], arrived: bool) -> str:
+def verdict(cycle: Cycle, states: Mapping[str, Seen], arrived: bool, forcing: bool) -> str:
     left = [item for item in cycle.sessions if states[item.session_id] != "ended"]
     short = cycle.id[:8]
     if arrived and not left:
@@ -196,10 +238,13 @@ def verdict(cycle: Cycle, states: Mapping[str, Seen], arrived: bool) -> str:
     if not left:
         return f"Shutdown {short}: all {len(cycle.sessions)} sessions have ended."
     names = ", ".join(label(item) for item in left)
-    return (
-        f"Shutdown {short}: not ended: {names}. Run it again to continue; "
-        "`slimemold attach NAME` shows a session."
+    advice = (
+        "What was found for each is said above. Run it again to continue; "
+        "`slimemold cycle status` shows what still runs."
+        if forcing
+        else "Run it again to continue; `slimemold attach NAME` shows a session."
     )
+    return f"Shutdown {short}: not ended: {names}. {advice}"
 
 
 def begun(directory: Path, console: Console, new_id: str) -> Cycle:
@@ -217,13 +262,21 @@ def begun(directory: Path, console: Console, new_id: str) -> Cycle:
 
 
 def waited(
-    cycle: Cycle, look: Look, console: Console, states: Mapping[str, Seen]
-) -> Mapping[str, Seen]:
+    cycle: Cycle,
+    look: Look,
+    console: Console,
+    states: Mapping[str, Seen],
+    confirmed: Confirmed | None = None,
+) -> tuple[Mapping[str, Seen], Notices]:
     waiting = [i for i in cycle.sessions if i.state == "rung" and states[i.session_id] != "ended"]
     if not waiting:
-        return states
+        return states, NO_NOTICES
     console.say(f"Waiting up to {int(console.wait)} seconds for {len(waiting)} sessions to end.")
+    if confirmed is not None:
+        console.say(FORCING)
     current = dict(states)
+    since: dict[str, float] = {}
+    unanswered: str | None = None
     deadline = console.elapsed() + console.wait
     while True:
         try:
@@ -236,9 +289,17 @@ def waited(
                 if current[item.session_id] == "ended":
                     console.say(line(item, "ended"))
             waiting = [item for item in waiting if current[item.session_id] != "ended"]
+        if confirmed is not None and waiting:
+            try:
+                found = confirmed([item for item in waiting if item.session_id not in since])
+            except (ServiceError, ValueError, OSError) as exc:
+                unanswered = plain(exc)
+            else:
+                unanswered = None
+                since.update(dict.fromkeys(found, console.elapsed()))
         left = deadline - console.elapsed()
         if not waiting or left <= 0:
-            return current
+            return current, Notices(since, unanswered)
         console.sleep(min(POLL, left))
 
 
@@ -276,9 +337,49 @@ def kept(directory: Path, cycle: Cycle, changed: Asked) -> None:
     save(directory / NAME, updated(cycle, changed))
 
 
+def confirmed_sessions(
+    services: Clock, rings: Mapping[str, str], items: Sequence[Asked]
+) -> frozenset[str]:
+    session_of = {rings[i.session_id]: i.session_id for i in items if i.session_id in rings}
+    return frozenset(session_of[ring] for ring in services.confirmed_rings(session_of))
+
+
+def staying(
+    cycle: Cycle, final: Mapping[str, Seen], rings: Mapping[str, str], notices: Notices
+) -> tuple[list[Staying], list[Asked]]:
+    running = [
+        item
+        for item in cycle.sessions
+        if final[item.session_id] == "running" and item.state == "rung"
+    ]
+    return (
+        [
+            Staying(item, notices.since.get(item.session_id))
+            for item in running
+            if item.session_id in rings
+        ],
+        [item for item in running if item.session_id not in rings],
+    )
+
+
+def with_survivors(
+    cycle: Cycle, survivors: Survivors, final: Mapping[str, Seen], told: Sequence[str], say: Say
+) -> tuple[Mapping[str, Seen], str | None]:
+    try:
+        found, problem = survivors(cycle.id)
+    except LOOK_ERRORS as exc:
+        found, problem = {}, f"could not be checked: {printable(exc)}"
+    for session, said in found.items():
+        if session not in told:
+            say(said)
+    unchecked = None if problem is None else f"Earlier forced ends {problem}"
+    return {**final, **{s: "running" for s in found if s in final}}, unchecked
+
+
 def shut_down(
-    services: Clock, directory: Path, look: Look, console: Console, new_id: str
+    services: Clock, directory: Path, look: Look, console: Console, options: Options
 ) -> Outcome:
+    new_id, force = options.new_id, options.force
     began = console.elapsed()
     bindings, table = look()
     found, problems = listed(bindings)
@@ -287,6 +388,7 @@ def shut_down(
     for problem in problems:
         console.say(problem)
     states: dict[str, Seen] = {item.session_id: seen(item, table) for item in cycle.sessions}
+    rings: dict[str, str] = {}
     for item in sorted(cycle.sessions, key=lambda item: item.state == "rung"):
         if states[item.session_id] == "ended":
             console.say(line(item, states[item.session_id]))
@@ -295,22 +397,40 @@ def shut_down(
             console.say(f"{label(item)}: left for the next run, asking took too long")
             continue
 
-        after = asked(services, cycle, item, partial(kept, directory, cycle))
+        after, ring = asked(services, cycle, item, partial(kept, directory, cycle))
+        if ring is not None:
+            rings[item.session_id] = ring
         after = replace(after, asked_at=item.asked_at or int(console.now()))
         cycle = updated(cycle, after)
         save(directory / NAME, cycle)
         console.say(line(after, states[item.session_id]))
-    final = waited(cycle, look, console, states)
+    confirmed = None if force is None else partial(confirmed_sessions, services, rings)
+    final, notices = waited(cycle, look, console, states, confirmed)
+    rung_now, unrung = staying(cycle, final, rings, notices)
+    if force is not None:
+        for item in unrung:
+            console.say(
+                f"{label(item)}: not ended by force: no ring for it was accepted in this run; "
+                "run this again or close it yourself"
+            )
+        if rung_now:
+            ended = force(cycle.id, rung_now, notices.unanswered)
+            final = {**final, **dict.fromkeys(ended, "ended")}
+    told = [one.item.session_id for one in rung_now] if force is not None else []
+    final, unchecked = with_survivors(cycle, options.survivors, final, told, console.say)
     try:
         arrived = late(cycle, look()[0])
     except LOOK_ERRORS as exc:
         arrived = [f"the bound sessions could not be read again: {plain(exc)}"]
     for problem in arrived:
         console.say(problem)
-    console.say(verdict(cycle, final, bool(arrived)))
+    console.say(verdict(cycle, final, bool(arrived), force is not None))
+    if unchecked is not None:
+        console.say(unchecked)
     left = tuple(
         Left(item.agent, item.session_id, item.state, final[item.session_id])
         for item in cycle.sessions
         if final[item.session_id] != "ended"
     )
-    return Outcome(cycle.id, len(final), left, (*problems, *arrived))
+    unsettled = () if unchecked is None else (unchecked,)
+    return Outcome(cycle.id, len(final), left, (*problems, *arrived, *unsettled))

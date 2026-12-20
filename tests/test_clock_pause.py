@@ -24,7 +24,16 @@ from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
 from slimemold.nudge import State
 from slimemold.resource_sample import Sample
-from slimemold.store import NAME, Entry, Page, append, connect, finished_after, read
+from slimemold.store import (
+    NAME,
+    Entry,
+    Page,
+    append,
+    connect,
+    finished_after,
+    read,
+    record_observation,
+)
 from slimemold.updates import Entry as Waiting
 from slimemold.updates import Leftover
 from slimemold.updates import Settings as UpdateSettings
@@ -691,6 +700,88 @@ def test_at_most_three_alerts_go_out_per_nudge_and_the_rest_follow(alerting: Ale
     assert alerting.keys() == [f"slimemold-run-{run}" for run in failed[:3]]
     assert main(NUDGE) == 0
     assert alerting.keys() == [f"slimemold-run-{run}" for run in failed]
+
+
+def test_a_forced_end_in_the_history_is_alerted_once_in_row_order_with_failed_runs(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    first = alerting.failed_tick()
+    event = {
+        "event": "cycle-forced",
+        "at": 1_800_000_000,
+        "cycle": "5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f",
+        "agent": "alder",
+        "session": "0a0a0a0a-aaaa",
+        "harness": "claude",
+        "rung": "unseen",
+        "shown_for": None,
+        "began": 1_800_000_000,
+        "status": "ended",
+        "closed": True,
+        "unsaved": [],
+        "unread_places": 0,
+    }
+    record_observation(alerting.store, 1_800_000_000, event)
+    forced = read(alerting.store).records[-1].seq
+    record_observation(alerting.store, 1_800_000_000, {"event": "other", "at": 1_800_000_000})
+    second = alerting.failed_tick()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    assert alerting.keys() == [
+        f"slimemold-run-{first}",
+        f"slimemold-forced-5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f-0a0a0a0a-aaaa-{forced}",
+        f"slimemold-run-{second}",
+    ]
+    said = dict(zip(alerting.keys(), alerting.messages()[1::3], strict=True))
+    assert said[alerting.keys()[1]].startswith("alder (0a0a0a0a) was ended by force: its pane")
+
+
+def test_a_row_written_after_the_alert_step_began_reading_waits_for_the_next_nudge(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(NUDGE) == 0
+    before = json.loads(alerting.position.read_text())
+    failed = alerting.failed_tick()
+    with monkeypatch.context() as earlier:
+        earlier.setattr("slimemold.cli.latest_seq", lambda store: before["after"])
+        assert main(NUDGE) == 0
+    assert alerting.keys() == []
+    assert json.loads(alerting.position.read_text()) == before
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [f"slimemold-run-{failed}"]
+
+
+def test_more_forced_ends_than_one_nudge_sends_follow_with_the_next_and_none_is_passed_over(
+    alerting: Alerting,
+) -> None:
+    assert main(NUDGE) == 0
+    sessions = [f"0{n}0{n}0{n}0{n}-aaaa" for n in range(5)]
+    for session in sessions:
+        event = {
+            "event": "cycle-forced",
+            "at": 1_800_000_000,
+            "cycle": "5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f",
+            "agent": "alder",
+            "session": session,
+            "harness": "claude",
+            "rung": "confirmed",
+            "shown_for": 75,
+            "began": 1_800_000_000,
+            "status": "ended",
+            "closed": True,
+            "unsaved": [],
+            "unread_places": 0,
+        }
+        record_observation(alerting.store, 1_800_000_000, event)
+    rows = [r.seq for r in read(alerting.store).records if r.entry.body.get("cycle")]
+    keys = [
+        f"slimemold-forced-5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f-{session}-{seq}"
+        for session, seq in zip(sessions, rows, strict=True)
+    ]
+    assert main(NUDGE) == 0
+    assert alerting.keys() == keys[:3]
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    assert alerting.keys() == keys
 
 
 @pytest.mark.parametrize(("history_seconds", "send_timeout"), [(37.0, None), (30.0, 4.0)])

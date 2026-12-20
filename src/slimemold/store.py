@@ -184,6 +184,16 @@ def finished_after(path: Path, after: int) -> Page:
     return scan(path, FINISHED_AFTER, (after,), after)
 
 
+NAMED_AFTER = (
+    "seq > ? AND kind = 'event' "
+    "AND CASE WHEN json_valid(body) THEN json_extract(body, '$.event') END = ? ORDER BY seq"
+)
+
+
+def events_after(path: Path, after: int, name: str) -> Page:
+    return scan(path, NAMED_AFTER, (after, name), after)
+
+
 def latest_seq(path: Path) -> int:
     return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
 
@@ -247,8 +257,8 @@ def new_run_id() -> str:
     return f"run_{os.urandom(8).hex()}"
 
 
-def record_observation(path: Path, at: int, body: Mapping[str, object]) -> None:
-    with closing(connect(path)) as connection:
+def record_observation(path: Path, at: int, body: Mapping[str, object], wait: float = 0) -> None:
+    with closing(connect(path, wait)) as connection:
         append(connection, Entry(at, new_run_id(), None, "event", body))
 
 

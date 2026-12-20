@@ -2,16 +2,18 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
+from slimemold.events import printable
 from slimemold.health import reported_error
 from slimemold.layout import valid_name
 from slimemold.store import Page
@@ -22,6 +24,30 @@ BATCH = 3
 SEND_TIMEOUT = 10
 CLEANUP_TIMEOUT = 2
 TEXT_LIMIT = 300
+UNSAVED_SHOWN = 3
+CYCLE = r"[0-9a-f]{32}"
+SESSION = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
+RUNGS = ("confirmed", "unseen")
+LATEST = 2**32
+FORCED = {
+    ("ended", True): "was ended by force: its pane was closed and its processes are gone",
+    ("ended", False): (
+        "is gone after an attempt to end it by force, though tmux did not confirm closing its pane"
+    ),
+    ("still running", True): (
+        "was not ended by force: its pane was closed, but processes of it still run"
+    ),
+    ("still running", False): (
+        "was not ended by force: tmux did not confirm closing its pane, and it still runs"
+    ),
+    ("not observed", True): (
+        "had its pane closed by force, and its processes could not be observed since"
+    ),
+    ("not observed", False): (
+        "may have been ended by force: closing its pane was not confirmed, and what became of "
+        "its processes was not seen"
+    ),
+}
 
 
 def load_room(path: Path) -> str | None:
@@ -100,7 +126,7 @@ def alerts(page: Page, after: int) -> list[Alert]:
     ]
     unreadable = [
         Alert(
-            f"slimemold-history-row-{p.seq}",
+            row_key(p.seq),
             f"clock history row {p.seq} is unreadable ({p.message}); a failed run may be hidden",
             p.seq,
         )
@@ -108,6 +134,82 @@ def alerts(page: Page, after: int) -> list[Alert]:
         if p.seq > after
     ]
     return sorted([*failures, *unreadable], key=lambda alert: alert.through)
+
+
+def counted(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def unsaved_words(lines: Sequence[str], unread: int) -> str:
+    shown = "; ".join(printable(line)[:TEXT_LIMIT] for line in lines[:UNSAVED_SHOWN])
+    more = f" and {len(lines) - UNSAVED_SHOWN} more" if len(lines) > UNSAVED_SHOWN else ""
+    places = f" {counted(unread, 'place')} could not be read." if unread else ""
+    return (
+        "Work in the fleet's worktrees that was on no remote when that run began to end sessions: "
+        f"{shown or 'none found'}{more}.{places}"
+    )
+
+
+def row_key(seq: int) -> str:
+    return f"slimemold-history-row-{seq}"
+
+
+def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
+    cycle, agent, session = body.get("cycle"), body.get("agent"), body.get("session")
+    shown, lines, unread = body.get("shown_for"), body.get("unsaved"), body.get("unread_places")
+    status, closed, began = body.get("status"), body.get("closed"), body.get("began")
+    rung = body.get("rung")
+    if not (
+        isinstance(cycle, str)
+        and re.fullmatch(CYCLE, cycle)
+        and isinstance(session, str)
+        and re.fullmatch(SESSION, session)
+        and isinstance(agent, str)
+        and valid_name(agent)
+        and isinstance(status, str)
+        and type(closed) is bool
+        and (status, closed) in FORCED
+        and isinstance(rung, str)
+        and rung in RUNGS
+        and type(began) is int
+        and 0 <= began < LATEST
+        and type(unread) is int
+        and unread >= 0
+        and (shown is None or (type(shown) is int and shown >= 0))
+        and isinstance(lines, list)
+        and all(isinstance(line, str) for line in lines)
+    ):
+        return None
+    notice = (
+        "its notice was never found in its transcript"
+        if shown is None
+        else f"it had its notice for {counted(shown, 'second')}"
+    )
+    when = datetime.fromtimestamp(began, UTC)
+    text = (
+        f"{agent} ({session[:8]}) {FORCED[status, closed]} (shutdown {cycle[:8]}, "
+        f"{when:%Y-%m-%d %H:%M} UTC). Rung: {rung}; {notice}. {unsaved_words(lines, unread)} "
+        "Find out why it did not leave."
+    )
+    return Alert(f"slimemold-forced-{cycle}-{session}-{seq}", text, seq)
+
+
+def forced_alerts(page: Page) -> list[Alert]:
+    read = {r.seq: forced_end(r.seq, r.entry.body) for r in page.records}
+    unreadable = [
+        *(seq for seq, alert in read.items() if alert is None),
+        *(problem.seq for problem in page.problems),
+    ]
+    lost = [
+        Alert(
+            row_key(seq),
+            f"clock history row {seq} records a forced end of a session and cannot be read",
+            seq,
+        )
+        for seq in unreadable
+    ]
+    found = [alert for alert in read.values() if alert is not None]
+    return sorted([*found, *lost], key=lambda alert: alert.through)
 
 
 RETAINED = {"send_failed": "undeliverable", "send_uncertain": "uncertain"}
