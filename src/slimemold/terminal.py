@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -37,12 +37,15 @@ MENU_DIGITS = 4
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
 CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
 PANE_FORMAT = "#{pane_id} #{pane_pid} #{session_id} #{session_name}"
+ATTACHED_FORMAT = "#{pane_id} #{session_attached}"
+ATTACHED_FIELDS = 2
 CLOSED = "closed"
 KEPT = "kept"
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Record = Mapping[str, object]
 Reported = Mapping[tuple[str, str], Sequence[Record]]
 Table = Mapping[int, Process]
+Place = tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,14 @@ class Unmanaged:
     tmux_id: str | None
     handle: str | None
     unique: bool
+
+
+@dataclass(frozen=True)
+class ToStart:
+    agent: str
+
+
+StartAgent = Callable[[str, Callable[[], Place | None]], Place | int]
 
 
 @dataclass(frozen=True)
@@ -369,6 +380,34 @@ def panes_at(sockets: Iterable[str], run: Run) -> tuple[dict[str, Listed], list[
     )
 
 
+def attached_panes(socket: str, run: Run) -> frozenset[str]:
+    try:
+        result = run(["tmux", "-S", socket, "list-panes", "-a", "-F", ATTACHED_FORMAT])
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return frozenset()
+    if result.returncode != 0:
+        return frozenset()
+    lines = [line.split() for line in result.stdout.splitlines()]
+    return frozenset(
+        parts[0]
+        for parts in lines
+        if len(parts) == ATTACHED_FIELDS
+        and parts[1].isascii()
+        and parts[1].isdigit()
+        and parts[1].strip("0") != ""
+    )
+
+
+def attached_agents(bound: Mapping[str, Binding], run: Run) -> frozenset[str]:
+    sockets = {item.target.socket for item in bound.values() if item.target}
+    panes = {socket: attached_panes(socket, run) for socket in sorted(sockets)}
+    return frozenset(
+        agent
+        for agent, item in bound.items()
+        if item.target and item.target.pane in panes[item.target.socket]
+    )
+
+
 def tmux_panes(bound: Mapping[str, Binding], run: Run) -> tuple[dict[str, Listed], list[str]]:
     return panes_at((item.target.socket for item in bound.values() if item.target), run)
 
@@ -431,7 +470,13 @@ def shown(value: str) -> str:
     return "".join(char if char.isprintable() else " " for char in value)
 
 
-def table(listed: Sequence[Row], now: float, *, show_ids: bool = False) -> list[str]:
+def table(
+    listed: Sequence[Row],
+    now: float,
+    *,
+    show_ids: bool = False,
+    startable: Collection[Row] = (),
+) -> list[str]:
     reach = {True: "yes", False: "", None: "?"}
     cells = [
         tuple(
@@ -442,7 +487,7 @@ def table(listed: Sequence[Row], now: float, *, show_ids: bool = False) -> list[
                 item.state if item.problem is None else f"{item.state} ({item.problem})",
                 age(item.observed_at, now),
                 "" if item.context_percent is None else f"{item.context_percent}%",
-                reach[item.attachable],
+                "start" if item in startable else reach[item.attachable],
                 item.kind,
                 *((item.session_id or "",) if show_ids else ()),
                 item.title or "",
@@ -613,7 +658,10 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     sessions = commands.add_parser("sessions", help="list local sessions and their state")
     sessions.add_argument("--config", type=Path, help="sync config to load")
     sessions.add_argument("--json", action="store_true", help="print one JSON document")
-    attach = commands.add_parser("attach", help="attach to a session's tmux session")
+    attach = commands.add_parser(
+        "attach",
+        help="attach to a session's tmux session, starting a configured agent that is not running",
+    )
     attach.add_argument(
         "name", nargs="?", help="agent name or Callboard handle; without it, pick from a menu"
     )
@@ -663,36 +711,60 @@ def refusal(listed: Sequence[Row], name: str) -> str:
     return f"{name} has no tmux session"
 
 
-def picked(open_now: Sequence[Row], now: float) -> Row | None:
-    names = {shown(item.name) for item in open_now}
-    lines = table(open_now, now, show_ids=len(names) < len(open_now))
-    print("\n".join(f"{'' if n == 0 else n:>3}  {line}" for n, line in enumerate(lines)))
+def asked(prompt: str) -> str | None:
     try:
-        answer = input("attach to (number): ").strip()
+        return input(prompt).strip()
     except (EOFError, KeyboardInterrupt):
         print()
         return None
+
+
+def confirmed(item: Row) -> ToStart | None:
+    answer = asked(f"{shown(item.name)} is not running. Start it and attach? [y/N] ")
+    if answer is None or answer.lower() not in ("y", "yes"):
+        print(f"slimemold attach: {shown(item.name)} was not started", file=sys.stderr)
+        return None
+    return ToStart(item.name)
+
+
+def picked(open_now: Sequence[Row], startable: Sequence[Row], now: float) -> Row | ToStart | None:
+    offered = [*open_now, *startable]
+    names = {shown(item.name) for item in offered}
+    lines = table(offered, now, show_ids=len(names) < len(offered), startable=startable)
+    print("\n".join(f"{'' if n == 0 else n:>3}  {line}" for n, line in enumerate(lines)))
+    answer = asked("attach to (number): ")
+    if answer is None:
+        return None
     plain = answer.isascii() and answer.isdigit() and len(answer) <= MENU_DIGITS
-    if not plain or not 0 < int(answer) <= len(open_now):
+    if not plain or not 0 < int(answer) <= len(offered):
         print(f"slimemold attach: {answer!r} is not a number on the list", file=sys.stderr)
         return None
-    return open_now[int(answer) - 1]
+    chosen = offered[int(answer) - 1]
+    return confirmed(chosen) if chosen in startable else chosen
 
 
-def choice(listed: Sequence[Row], name: str | None) -> Row | None:
+def can_start(item: Row) -> bool:
+    return item.managed and item.task is None and item.state == NOT_RUNNING
+
+
+def choice(listed: Sequence[Row], name: str | None) -> Row | ToStart | None:
     open_now = [item for item in listed if item.attachable]
     if name is not None:
         named = next((item for item in open_now if item.name == name), None)
-        if named is None:
-            print(f"slimemold attach: {refusal(listed, name)}", file=sys.stderr)
-        return named
-    if not open_now:
+        if named is not None:
+            return named
+        if any(item.name == name and can_start(item) for item in listed):
+            return ToStart(name)
+        print(f"slimemold attach: {refusal(listed, name)}", file=sys.stderr)
+        return None
+    startable = [item for item in listed if can_start(item)]
+    if not open_now and not startable:
         print("slimemold attach: no verified attachable session", file=sys.stderr)
         return None
     if not sys.stdin.isatty():
         print("slimemold attach: name a session, or run it in a terminal", file=sys.stderr)
         return None
-    return picked(open_now, time.time())
+    return picked(open_now, startable, time.time())
 
 
 def place(name: str, before: Seen, now: Seen) -> tuple[str, str] | str:
@@ -917,7 +989,7 @@ def menu_target(item: Unmanaged, env: Mapping[str, str], run: Run) -> tuple[str,
 
 def attachment(
     args: argparse.Namespace, env: Mapping[str, str], run: Run
-) -> tuple[str, str] | None:
+) -> Place | ToStart | None:
     name: str | None = args.name
     agents = configured_agents(args, env)
     if name is not None:
@@ -934,6 +1006,8 @@ def attachment(
         if name is not None:
             print_problems(view.problems)
         return None
+    if isinstance(chosen, ToStart):
+        return chosen
     outside = next((item for item in view.unmanaged if item.row is chosen), None)
     if outside is not None:
         return menu_target(outside, env, run)
@@ -944,7 +1018,24 @@ def attachment(
     return found
 
 
-def run_attach(args: argparse.Namespace) -> int:
+def started_place(name: str, env: Mapping[str, str], run: Run) -> Place | None:
+    try:
+        binding = bound_sessions(binding_store(env)).get(name)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if binding is None or binding.target is None:
+        return None
+    socket = binding.target.socket
+    listed, _ = panes_on(socket, run)
+    try:
+        running = processes()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    session, reach = tmux_session(binding, {socket: listed}, running)
+    return (socket, session) if reach and session else None
+
+
+def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
     try:
         chosen = attachment(args, os.environ, command)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -952,6 +1043,12 @@ def run_attach(args: argparse.Namespace) -> int:
         return 1
     if chosen is None:
         return 1
+    if isinstance(chosen, ToStart):
+        agent = chosen.agent
+        outcome = start(agent, lambda: started_place(agent, os.environ, command))
+        if isinstance(outcome, int):
+            return outcome
+        chosen = outcome
     socket, session = chosen
     try:
         os.execvp("tmux", ["tmux", "-S", socket, "attach-session", "-t", session])  # noqa: S606

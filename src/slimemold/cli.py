@@ -18,6 +18,7 @@ from uuid import uuid4
 from slimemold import (
     __version__,
     accept_merges,
+    attach_start,
     attempt_accept,
     attempt_drop,
     attempt_finish,
@@ -603,7 +604,12 @@ def run_nudge(
     try:
         with tick_lock(paths.state_dir) if args.apply else contextlib.nullcontext():
             event, state = nudge_once(
-                settings.nudge, jobs, services, State.load(path), apply=args.apply
+                settings.nudge,
+                jobs,
+                services,
+                State.load(path),
+                apply=args.apply,
+                attached_lookup=partial(attached_clients, binding_store(paths.env)),
             )
             sink.write(event, trigger_id(event, os.urandom(4).hex()))
             if args.apply:
@@ -629,24 +635,47 @@ def receipt(reply: Mapping[str, object]) -> str | None:
         return None
 
 
-def nudge_once(
+def attached_clients(store: Path) -> tuple[frozenset[str], str | None]:
+    try:
+        bound = terminal.bound_sessions(store)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return frozenset(), f"bindings unavailable: {printable(exc)}"
+    return terminal.attached_agents(bound, terminal.command), None
+
+
+def nudge_once(  # noqa: PLR0913
     nudge: NudgeSettings,
     jobs: Sequence[Job],
     services: Services,
     state: State,
     *,
     apply: bool,
+    attached_lookup: Callable[[], tuple[frozenset[str], str | None]],
 ) -> tuple[dict[str, object], State]:
     now = time.time()
     sessions = inventory(services.call("bellhop", "sessions"), "sessions")
+    problems: list[str] = []
+
+    def attached() -> frozenset[str]:
+        found, problem = attached_lookup()
+        problems.extend([problem] if problem else [])
+        return found
+
     decision = decide(
         nudge,
         state,
         members_from(sessions, nudge.members),
         now,
         restarting=restart_near(jobs, nudge.members, now),
+        attached=attached,
     )
-    event = {"event": "nudge", "status": decision.status, "target": decision.target, "apply": apply}
+    event = {
+        "event": "nudge",
+        "status": decision.status,
+        "target": decision.target,
+        "apply": apply,
+        **({"attached_unknown": problems[0]} if problems else {}),
+    }
     if not apply or decision.target is None:
         return stamp(event, time.time()), decision.state
     reply = services.board("dm", decision.target, message(nudge))
@@ -1049,13 +1078,25 @@ class CycleClock:
     agents_dir: Path
 
 
+@dataclass(frozen=True)
+class HandGate:
+    typed: bool
+    caller: str | None
+    pause: service_policy.StartDecision
+
+    def refusal(self, *, paused: bool) -> str | None:
+        return cycle_gate.refusal(self.typed, self.caller, self.pause, paused=paused)
+
+
+def hand_gate(paths: ClockPaths, policy: service_policy.ClockPolicy) -> HandGate:
+    pause = service_policy.pause_decision(policy.pause_marker)
+    return HandGate(sys.stdin.isatty(), cycle_caller(binding_store(paths.env)), pause)
+
+
 def cycle_clock(*, needs_pause: bool) -> CycleClock:
     paths = service_clock_paths()
-    store = binding_store(paths.env)
     policy = service_policy.installed_policy()
-    pause = service_policy.pause_decision(policy.pause_marker)
-    agent = cycle_caller(store)
-    if reason := cycle_gate.refusal(sys.stdin.isatty(), agent, pause, paused=needs_pause):
+    if reason := hand_gate(paths, policy).refusal(paused=needs_pause):
         raise Refused(reason)
     return cycle_services(paths, policy)
 
@@ -1271,7 +1312,7 @@ def request_start_step(
     policy: service_policy.ClockPolicy, paths: ClockPaths
 ) -> cycle_request_start.Step | None:
     directory = paths.state_dir
-    if not os.path.lexists(directory / cycle_request_start.NAME):
+    if not cycle_request_start.pending(directory):
         return None
     console = replace(cycle_console(0), say=unspoken)
     try:
@@ -1329,6 +1370,87 @@ def report_start(paths: ClockPaths, key: str, text: str) -> None:
         problem = "interrupted"
     if problem is not None:
         print(f"slimemold cycle start: the report was not sent: {problem}", file=sys.stderr)
+
+
+def attach_note(store: Path, now: Callable[[], float], event: Mapping[str, object]) -> None:
+    try:
+        note_forced(store, now, event)
+    except STORE_ERRORS as exc:
+        print(
+            f"slimemold attach: the run history was not written: {printable(exc)}", file=sys.stderr
+        )
+
+
+def attach_edges(store: Path) -> attach_start.Edges:
+    return attach_start.Edges(
+        say=print,
+        note=partial(attach_note, store, time.time),
+        now=time.time,
+        elapsed=time.monotonic,
+        sleep=time.sleep,
+    )
+
+
+def attach_jobs(paths: ClockPaths) -> list[Job]:
+    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+    if settings.schedule_file is None:
+        return []
+    return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
+
+
+def attach_started(agent: str, ready: Callable[[], terminal.Place | None]) -> terminal.Place:
+    paths = service_clock_paths()
+    try:
+        policy = service_policy.installed_policy()
+    except service_policy.POLICY_ERRORS as exc:
+        raise attach_start.Stop(
+            attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
+        ) from None
+    gate = hand_gate(paths, policy)
+    if reason := gate.refusal(paused=False):
+        raise attach_start.Stop(attach_start.gate_code(gate.typed, gate.caller, gate.pause), reason)
+    clock = cycle_services(paths, policy)
+    try:
+        clock.services.check_recipient(agent)
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    with cycle_lock(paths):
+        if cycle_request_start.pending(paths.state_dir):
+            raise Refused("the clock is starting the fleet after a shutdown on request")
+        try:
+            jobs = attach_jobs(paths)
+        except (OSError, ValueError) as exc:
+            raise Refused(f"the clock's schedule could not be read ({printable(exc)})") from None
+        records = attach_start.Records(clock.services, jobs, Journal(paths.state_dir))
+        edges = attach_edges(paths.state_dir / NAME)
+        return attach_start.start(agent, records, ready, edges, run_id=uuid4().hex)
+
+
+def attach_stop(exc: BaseException) -> attach_start.Stop:
+    if isinstance(exc, attach_start.Stop):
+        return exc
+    if isinstance(exc, CycleBusy):
+        reason = "a cycle command or another attach start is running; try again in a moment"
+        return attach_start.Stop(attach_start.REFUSED, reason)
+    if isinstance(exc, KeyboardInterrupt):
+        reason = "interrupted before anything was started"
+        return attach_start.Stop(attach_start.INTERRUPTED, reason)
+    return attach_start.Stop(attach_start.REFUSED, str(exc))
+
+
+def start_for_attach(
+    agent: str, ready: Callable[[], terminal.Place | None]
+) -> terminal.Place | int:
+    try:
+        return attach_started(agent, ready)
+    except (attach_start.Stop, Refused, KeyboardInterrupt) as exc:
+        stop = attach_stop(exc)
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"slimemold attach: {printable(exc)}", file=sys.stderr)
+        return 1
+    head = f"{agent}: " if stop.under_way else f"{agent} was not started: "
+    print(f"slimemold attach: {head}{printable(stop)}", file=sys.stderr)
+    return stop.code
 
 
 def run_cycle(args: argparse.Namespace) -> int:
@@ -2789,7 +2911,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
         "sessions": lambda: terminal.run_sessions(args),
-        "attach": lambda: terminal.run_attach(args),
+        "attach": lambda: terminal.run_attach(args, start_for_attach),
         "cycle": lambda: run_cycle(args),
     }
     if args.command in queries:

@@ -49,8 +49,11 @@ class Wire:
         self.starting: dict[str, str] = {}
         self.becoming: dict[str, str] = {}
         self.launches: list[dict[str, str]] = []
+        self.waited: list[bool] = []
         self.keys: set[str] = set()
         self.unlisted = False
+        self.unreachable: set[str] = set()
+        self.stray: dict[str, str] = {}
 
     def __call__(self, argv: list[str], *, env: dict[str, str], **kwargs: object) -> Reply:
         self.before(argv)
@@ -130,17 +133,23 @@ class Wire:
             ]
             return answer(argv, {"status": "ok", "agents": rows})
         live = [
-            {"session_id": binding["session_id"], "agent": agent, "reachable": True}
+            {
+                "session_id": binding["session_id"],
+                "agent": agent,
+                "reachable": agent not in self.unreachable,
+            }
             for agent, binding in self.agents.items()
             if binding and binding["state"] == "live"
         ]
-        return answer(argv, {"status": "ok", "sessions": live})
+        stray = [{"session_id": sid, "agent": agent} for agent, sid in self.stray.items()]
+        return answer(argv, {"status": "ok", "sessions": [*live, *stray]})
 
     def launch(self, argv: list[str]) -> Reply:
         agent, rest = argv[2], argv[3:]
         assert rest[0::2][:4] == ["--cause", "--from", "--key", "--prompt"]
-        assert rest[3] == CLOCK and rest[8:] == ["--no-wait", "--json"]
+        assert rest[3] == CLOCK and rest[8:] in (["--no-wait", "--json"], ["--json"])
         asked = {"agent": agent, "cause": rest[1], "key": rest[5], "prompt": rest[7]}
+        self.waited.append("--no-wait" not in rest)
         self.launches.append(asked)
         if asked["key"] in self.keys:
             return answer(argv, {"status": "ok", "message": {"key": asked["key"]}})

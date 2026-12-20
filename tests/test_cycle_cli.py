@@ -64,6 +64,10 @@ class Installed:
 
 @pytest.fixture
 def installed(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Installed:
+    return install(tmp_path, marker_dir, monkeypatch)
+
+
+def install(tmp_path: Path, marker_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Installed:
     found = Installed(tmp_path, marker_dir / "paused")
     anchor = tmp_path / "etc"
     (anchor / "slimemold").mkdir(parents=True, mode=0o700)

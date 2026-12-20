@@ -18,12 +18,15 @@ Presence = Literal["back", "earlier", "absent", "unclear"]
 Reply = Literal["requested", "failed", "unknown"]
 
 
-class Starter(Protocol):
-    def check_recipient(self, agent: str) -> None: ...
-    def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]: ...
+class Requester(Protocol):
     def request_start(
         self, agent: str, *, cause: str, key: str, prompt: str, within: float | None = None
     ) -> None: ...
+
+
+class Starter(Requester, Protocol):
+    def check_recipient(self, agent: str) -> None: ...
+    def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]: ...
 
 
 @dataclass(frozen=True)
@@ -81,22 +84,35 @@ def looked(services: Starter, cycle: Cycle, names: Sequence[str]) -> dict[str, O
     }
 
 
-def requested(
-    services: Starter, cycle: Cycle, agent: str, run: str, within: float
+def request_reply(  # noqa: PLR0913
+    services: Requester,
+    agent: str,
+    *,
+    cause: str,
+    key: str,
+    prompt: str,
+    within: float | None = None,
 ) -> tuple[Reply, str]:
     try:
-        services.request_start(
-            agent,
-            cause=f"cycle {cycle.id[:8]}",
-            key=start_key(cycle.id, agent, run),
-            prompt=prompt(cycle.id),
-            within=within,
-        )
+        services.request_start(agent, cause=cause, key=key, prompt=prompt, within=within)
     except ServiceError as exc:
         return ("failed" if exc.payload.get("error") else "unknown"), plain(exc)
     except LOOK_ERRORS as exc:
         return "unknown", plain(exc)
     return "requested", ""
+
+
+def requested(
+    services: Starter, cycle: Cycle, agent: str, run: str, within: float
+) -> tuple[Reply, str]:
+    return request_reply(
+        services,
+        agent,
+        cause=f"cycle {cycle.id[:8]}",
+        key=start_key(cycle.id, agent, run),
+        prompt=prompt(cycle.id),
+        within=within,
+    )
 
 
 def first_line(agent: str, seen: Observed) -> str:

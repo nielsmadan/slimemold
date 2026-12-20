@@ -122,7 +122,7 @@ Before enabling the switch, confirm the upgrade and rollback order with the admi
 
 ## Run history
 
-Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory, and `cycle shutdown` appends one event for each [forced end](#with---force). It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
+Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory, `cycle shutdown` appends one event for each [forced end](#with---force), and `attach` appends `attach-start` events when it [starts an agent](#starting-an-agent-to-attach-to-it). It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
 
 One table, `events`, holds the rows. A command only appends to it; old runs are removed by pruning, described below:
 
@@ -133,7 +133,7 @@ One table, `events`, holds the rows. A command only appends to it; old runs are 
 | `run_id` | One ID per command invocation, `run_` and 16 hex digits |
 | `trigger_id` | What caused the event, when it has a cause. A scheduled slot is `slot:` and the slot key, the same on every tick that works on that slot. A nudge that was sent is `nudge:`, the nudged agent, the Unix second it was sent and eight random hex digits, as in `nudge:sample__1800000000-1a2b3c4d`, so no two sends share one |
 | `kind` | `run-start`, `event` or `run-finish` |
-| `body` | A JSON object: for `event`, exactly the line the command printed, or for a `cycle-forced` event what it recorded without printing |
+| `body` | A JSON object: for `event`, exactly the line the command printed, or for a `cycle-forced` or `attach-start` event what it recorded without printing |
 
 `run-start` (job name, version, process ID, and `service`: whether it ran as the clock service or was started by hand) is written after the pause check and before loading the sync config or schedule. An unreadable policy is still recorded as a failed applied invocation. A held service apply writes a standalone `event` with its observation time, but no start or finish; a preview writes nothing. If the pause observation cannot be saved, it is still printed and the store error is reported separately, without changing the held command's exit status. History never holds up the schedule: when another process has the store locked, rows wait in memory and are written, in order, as soon as the store is free or when the command ends, where each write waits up to five seconds for the store before a store error is reported. The five seconds are a limit on each wait for the store, not on everything still to be written: several contended writes can take longer in total, and a write that still fails ends the attempt with the rows before it kept. The cost is a window: a process that dies while its start row is still waiting in memory leaves no row at all. So a gap in the history means only that no run was observed, and anything that classifies gaps must treat one as unknown, not as proof that nothing ran. An error the command reports on stderr is stored as the same event, and `run-finish` carries the exit status (with the error text only for a failure the command did not report as an event) and, in rows written since the field was added, `duration_ms`: how long the run took in whole milliseconds, on the monotonic clock. The event of a nudge that was sent also carries `message`, the Callboard ID of the message it sent, or `null` when Callboard's reply named none. It is stored before the nudge's own state is saved, so a send is on record even when that save fails. An applied `nudge` is a run even when no `[nudge]` table is configured. A run with a start and no finish was interrupted: no finish was observed, and nothing more is known about it.
 
@@ -202,7 +202,7 @@ idle_minutes = 15
 max_backoff_minutes = 240
 ```
 
-When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
+When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, and passes over a member whose tmux session has a client attached, nudging the next one in rotation; when every member has one it sends nothing and the event's `status` is `attached` (class `skipped` in `slimemold log`). When the bindings cannot be read to tell, every member counts as not attached and the event carries `attached_unknown` with the reason. It shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
 
 Each run prints one `nudge` event with `status`, `target` and `apply`. `sent` means two things. In a preview (`apply` is false) a target was chosen and nothing was sent. In an applied run Callboard's command for the DM answered with success, and `message` is that DM's ID, or `null` when the answer carried none. In neither case does it say that the recipient received, read or acted on the nudge.
 
@@ -903,7 +903,7 @@ Commands for the person looking after the fleet.
 ```sh
 slimemold sessions          # configured agents, dispatched spores, and other local sessions
 slimemold sessions --json   # the same as one JSON document
-slimemold attach lead-a     # attach to that session's tmux session
+slimemold attach lead-a     # attach to that session's tmux session, starting the agent first if it is not running
 slimemold attach            # pick one from a numbered menu
 ```
 
@@ -923,13 +923,67 @@ The other columns are how long ago that state was seen, how full the context is 
 
 The JSON document has `schema_version` 1, a `sessions` list with the same fields unformatted, and `problems`: whatever kept part of the picture from being read. `managed` is true only for configured agent rows, `task` is the verified `project/task` for a spore or null, `attachable` is true, false or null, and `tmux` holds the recorded socket, session and pane. A problem does not fail the command; the rows show what is known and say `unknown` for the rest. Problems go to stderr in the plain form. The Bellhop, Callboard, and dispatch stores are read without changing their databases or sidecars.
 
-`attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent with no verified tmux session is refused, even if a Callboard handle has the same name.
+`attach NAME` replaces itself with `tmux -S <socket> attach-session -t <session ID>` for the verified session. An exact configured agent name uses its Bellhop binding and does not wait for hooklinesinker. A configured agent whose live session has no verified tmux session is refused, even if a Callboard handle has the same name. A configured agent with no live session is started first, as described under [starting an agent to attach to it](#starting-an-agent-to-attach-to-it).
 
-For an unmanaged session, give its exact local Callboard handle, not its tmux name. The handle must be joined to one live session reported by hooklinesinker, and the reported process and its start time must match the pane on the reported tmux socket. A session reached via SSH can still be local: its reported process host and SSH destination must both match this machine. Attach rechecks the conversation, pane and stores and refuses changed or overlapping bindings. These checks and the attach are separate observations. The lookup does not run Bellhop or Callboard commands, start a session, or rebind one.
+For an unmanaged session, give its exact local Callboard handle, not its tmux name. The handle must be joined to one live session reported by hooklinesinker, and the reported process and its start time must match the pane on the reported tmux socket. A session reached via SSH can still be local: its reported process host and SSH destination must both match this machine. Attach rechecks the conversation, pane and stores and refuses changed or overlapping bindings. These checks and the attach are separate observations. The lookup for an unmanaged session does not run Bellhop or Callboard commands, start a session, or rebind one; only a configured agent with no live session is ever started.
 
 If Callboard has a nonempty write-ahead log, attach reads a private snapshot with a 256 MiB limit on the database and log together. If they exceed the limit, use tmux directly. Without a nonempty log, it can read the roster without copying the database.
 
-Without a name it needs a terminal, lists verified attachable sessions under their existing local or agent names, and takes the number shown. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
+Without a name it needs a terminal, lists verified attachable sessions under their existing local or agent names, then the configured agents that are `not running`, with `start` in the `TMUX` column, and takes the number shown. Choosing one of those asks `Start it and attach? [y/N]`; anything but `y` or `yes` starts nothing. This also works for an unmanaged session that has no Callboard handle. If choices share a name, the picker adds a `CONVERSATION` column with their IDs. It shows any discovery problems before the prompt. Attach refuses to choose between multiple running conversations reported for one unmanaged process. The choice is verified again after you answer; a changed conversation, process or tmux session is refused rather than substituted.
+
+### Starting an agent to attach to it
+
+Agents that run only while they have work are usually not running when you want to talk to one. `attach NAME` for a configured agent with no live Bellhop binding starts it and then attaches. It says so in one line first:
+
+```text
+slimemold attach: lead-a is not running; starting it and attaching once it is ready (up to 150 seconds)
+```
+
+The start goes the way the clock starts an agent for a scheduled `launch`: the same `bellhop launch` call as the clock (`--from slimemold-clock`, waiting for the session to be ready), so the fleet launcher behind Bellhop runs its start check and writes its launch records as for any clock launch, and only an agent in `clock_recipients` that the installed policy allows can be started. Bellhop records the cause `attach` followed by eight hexadecimal digits of the run; nothing else marks the session, which is an ordinary session to `sessions`, the restart logic and the leftover-session checks. The session's first prompt is:
+
+```text
+Operator start. The operator started this session from a terminal to talk to you and is attaching now. Wait for the operator's message and do not end your session in the meantime. Consult your standing instructions. No task is assigned by this notification.
+```
+
+After the request it looks every second for the agent's session in Bellhop's store and its tmux pane, verified as above, and attaches once it is there. The 150 seconds count from just before the request and include Bellhop's own wait for the session to be ready. An agent that Bellhop shows running by then, because someone else started it meanwhile, is attached to without a second start.
+
+**When it refuses.** Nothing is started, and the line says why and what to do, when:
+
+- standard input is not a terminal, or `attach` runs inside an agent's session (through any wrapper), or who is calling cannot be established: the same checks as [`cycle start`](#starting-the-fleet-again). They catch an agent's mistake; they are no barrier against a process on the same account, which can give itself a terminal or detach from its parents, and they give it nothing it could not do with Bellhop directly;
+- starts are paused, or the pause cannot be checked;
+- the agent is not in `clock_recipients` or not allowed by the installed policy, or the sync config names another Bellhop;
+- a `cycle` command or another `attach` start is running (they share one lock, held for the whole start and wait), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
+- the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run;
+- an earlier restart of the agent is still on record and its old session is not confirmed gone, the same test by which the clock holds its own start; a record whose old session has gone does not hold the start;
+- Bellhop's binding for the agent is unclear (still `starting`, `failed` in a way that may have left something behind, live but not reachable) or Bellhop cannot be asked: check it as [an agent that stays unclear](#starting-the-fleet-again) describes. A binding whose earlier start failed before the session was ready, or whose session has plainly exited, is started.
+
+An agent the clock may not message is also offered in the menu, and refused after you confirm it.
+
+When Bellhop gives no clear reply to the request (it timed out, or printed something that is not its answer), a line says so and the wait goes on.
+
+A refused start writes nothing. Each start writes `attach-start` events to the run history, with the agent as `target` and the Bellhop `cause`, where `slimemold log` shows them: `requested` just before the request, then `running` (class `ok`), `failed` with Bellhop's reason, `timed-out` with what kept it (both `error`), or `interrupted` (`skipped`).
+
+| Exit status | Meaning |
+|---|---|
+| 1 | as before: no such session, a live session that cannot be verified, or something could not be read; also a menu answered with anything but `y`, or left with Ctrl-C or end of input, which starts nothing |
+| 2 | refused; nothing was started |
+| 3 | the start failed: Bellhop or the launcher refused it (the launcher's own start check included) |
+| 4 | the session did not become attachable within 150 seconds; it may still come up, so check `slimemold sessions` |
+| 69 | the pause could not be checked, as `policy start-check` reports it |
+| 75 | starts are paused, as `policy start-check` reports it |
+| 130 | interrupted with Ctrl-C; the line says whether the start had been requested |
+
+A start that was requested and then interrupted, timed out or was killed before the attach leaves a running session nobody is attached to. It behaves like any other session: `attach` attaches to it, the clock and the nudge treat it as they treat any session.
+
+**While you are attached.** Of the things the clock does because a session is idle or due:
+
+- the [nudge](#nudge) passes over a member whose tmux session has a client attached and nudges the next one in rotation; when every member has one, it sends nothing and records `attached`;
+- a scheduled `launch` (`wake`, `keepalive`) leaves a running session alone anyway;
+- a scheduled restart still asks the session to save and exit, so that a client left attached cannot hold off a restart; you see its notice arrive;
+- the [idle-worker](#idle-workers) notice and the poll's other messages are deliveries like any other message;
+- [`cycle shutdown`](#bringing-the-fleet-down) is asked for by a person and is not held.
+
+A client counts as attached when tmux, on the socket Bellhop recorded, lists the bound pane in a tmux session with a client attached. When tmux cannot be asked, the session counts as not attached.
 
 ### Before the machine goes down
 
@@ -1083,7 +1137,7 @@ Afterwards, check for an agent with two sessions. `slimemold sessions` shows one
 
 **Running it again** starts the agents that are plainly not running, each under a new random Bellhop key. An agent whose state stays unclear is never started by this command; it has to be checked and started by hand, as below. The record has no end of life for starting, so the first line is the place to check that it is the shutdown you mean.
 
-**An agent that stays unclear.** The result gives Bellhop's state and reason for it. `slimemold attach` shows live sessions only, so for a binding that is `failed` or stuck in `starting`, read what Bellhop recorded and check that nothing of it is left:
+**An agent that stays unclear.** The result gives Bellhop's state and reason for it. `slimemold attach` does not start an agent in such a state, so for a binding that is `failed` or stuck in `starting`, read what Bellhop recorded and check that nothing of it is left:
 
 ```sh
 sqlite3 -readonly ~/.local/state/bellhop/bellhop.sqlite \

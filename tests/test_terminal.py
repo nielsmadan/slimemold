@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import callboard_routes, leftover_sessions, terminal
+from slimemold import callboard_routes, cli, leftover_sessions, terminal
 from slimemold.cli import main
 from slimemold.layout import Agent
 from slimemold.self_exit import Process
@@ -529,6 +529,14 @@ def test_sessions_fails_plainly_without_a_config(
 ) -> None:
     assert main(["sessions", "--config", str(tmp_path / "missing.toml")]) == 1
     assert capsys.readouterr().err.startswith("slimemold sessions: ")
+
+
+@pytest.fixture(autouse=True)
+def no_real_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refused(agent: str, ready: object) -> int:
+        pytest.fail(f"a test reached a real start of {agent}")
+
+    monkeypatch.setattr(cli, "start_for_attach", refused)
 
 
 @pytest.fixture
@@ -1201,8 +1209,15 @@ def test_attach_does_not_fall_back_for_a_configured_agent_without_a_binding(
         envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n"
     )
     monkeypatch.setattr(terminal, "command", answers)
-    assert main(["attach", "birch", "--config", str(config)]) == 1
-    assert capsys.readouterr().err == "slimemold attach: birch has no tmux session\n"
+    asked: list[str] = []
+
+    def start(agent: str, ready: object) -> int:
+        asked.append(agent)
+        return 2
+
+    monkeypatch.setattr(cli, "start_for_attach", start)
+    assert main(["attach", "birch", "--config", str(config)]) == 2
+    assert asked == ["birch"]
     assert answers.calls == [["tmux", "-S", MAIN, "list-panes", "-a", "-F", terminal.PANE_FORMAT]]
     assert attached == []
 
@@ -1213,7 +1228,6 @@ PANE_ONLY: Bound = ("alder", "claude", "s1", "live", "%1", 100, None, STARTED)
 @pytest.mark.parametrize(
     "case",
     [
-        ("birch", ALDER_LIVE, "%1 90 $4 alder\n", "", "birch has no tmux session"),
         ("alder", ALDER_LIVE, "%1 90 $4 someone-else\n", "", "alder has no tmux session"),
         ("1", ALDER_LIVE, "%1 90 $4 alder\n", "", "no session is named '1'"),
         ("alder", ALDER_LIVE, "", "lost server", "cannot verify a tmux session for alder"),
@@ -1540,7 +1554,7 @@ def test_bindings_that_cannot_be_read_again_after_the_menu_stop_the_attach(
 def test_attach_without_a_name_needs_a_terminal_and_something_to_attach_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
     monkeypatch.setattr(terminal, "command", Answers(envelope(), main="%1 90 $4 alder\n"))
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert main(["attach", "--config", str(config)]) == 1
@@ -1608,3 +1622,23 @@ def test_a_pane_is_closed_only_by_tmux_itself_and_only_while_it_holds_the_expect
         None,
         "tmux on /run/tmux/fleet did not answer",
     )
+
+
+def test_an_agent_counts_as_attached_only_when_tmux_shows_a_client_on_its_bound_pane() -> None:
+    bound = {
+        "alder": ALDER_BOUND,
+        "birch": Binding("codex", "s2", Target(MAIN, "birch", "%2"), 200, STARTED),
+        "cedar": Binding("pi", "s3", None, 3, None),
+    }
+    listing = Answers(main="%1 2\n%2 0\n%3 1\nnot a pane line\n")
+    assert terminal.attached_agents(bound, listing) == frozenset({"alder"})
+    assert listing.calls == [
+        ["tmux", "-S", MAIN, "list-panes", "-a", "-F", "#{pane_id} #{session_attached}"]
+    ]
+    listing.failing[MAIN] = (1, "no server")
+    assert terminal.attached_agents(bound, listing) == frozenset()
+
+    def silent(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        raise subprocess.TimeoutExpired(list(argv), 10)
+
+    assert terminal.attached_agents(bound, silent) == frozenset()

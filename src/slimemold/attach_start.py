@@ -1,0 +1,178 @@
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Protocol
+
+from slimemold.clock_io import Snapshot
+from slimemold.cycle_record import plain
+from slimemold.cycle_start import LOOK_ERRORS, Requester, request_reply
+from slimemold.journal import Journal
+from slimemold.schedule import Job
+from slimemold.service_policy import StartDecision
+from slimemold.terminal import Place
+from slimemold.tick import JOB_ERRORS, Teardown, choose, unfinished_restart
+
+PROMPT = (
+    "Operator start. The operator started this session from a terminal to talk to you and is "
+    "attaching now. Wait for the operator's message and do not end your session in the meantime. "
+    "Consult your standing instructions. No task is assigned by this notification."
+)
+WAIT = 150
+POLL = 1.0
+REFUSED = 2
+FAILED = 3
+TIMED_OUT = 4
+UNAVAILABLE = 69
+PAUSED = 75
+INTERRUPTED = 130
+UNCLEAR = 'check it as "An agent that stays unclear" in the README describes'
+SEE_SESSIONS = "see slimemold sessions"
+
+
+class Stop(Exception):
+    def __init__(self, code: int, reason: str, *, under_way: bool = False) -> None:
+        super().__init__(reason)
+        self.code = code
+        self.under_way = under_way
+
+
+class StartServices(Requester, Teardown, Protocol):
+    def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]: ...
+
+
+@dataclass(frozen=True)
+class Edges:
+    say: Callable[[str], None]
+    note: Callable[[Mapping[str, object]], None]
+    now: Callable[[], float]
+    elapsed: Callable[[], float]
+    sleep: Callable[[float], None]
+    localtime: Callable[[float], datetime] = datetime.fromtimestamp
+
+
+@dataclass(frozen=True)
+class Records:
+    services: StartServices
+    jobs: Sequence[Job]
+    journal: Journal
+
+
+def gate_code(typed: bool, caller: str | None, pause: StartDecision) -> int:
+    if not typed or caller is not None:
+        return REFUSED
+    return {"unavailable": UNAVAILABLE, "paused": PAUSED}.get(pause.decision, REFUSED)
+
+
+def clock_due(
+    agent: str,
+    jobs: Iterable[Job],
+    journal: Journal,
+    now: float,
+    localtime: Callable[[float], datetime],
+) -> str | None:
+    mine = [job for job in jobs if job.agent == agent]
+    restart = next((job for job in mine if job.action == "restart"), None)
+    due = [
+        (job, slot)
+        for job in mine
+        if (slot := choose(job, journal, now, localtime, restart)) is not None
+    ]
+    if not due:
+        return None
+    job, slot = due[0]
+    return f"the clock's scheduled {job.action} {slot.key} is due now"
+
+
+def bellhop_view(agent: str, services: StartServices) -> Snapshot:
+    try:
+        view = services.views([agent])[agent]
+    except LOOK_ERRORS as exc:
+        raise Stop(REFUSED, f"Bellhop could not be asked about it ({plain(exc)})") from None
+    if isinstance(view, str):
+        raise Stop(REFUSED, f"Bellhop's state for {agent} could not be read ({plain(view)})")
+    if view.blocked:
+        raise Stop(REFUSED, f"its Bellhop binding is unclear ({plain(view.blocked)}); {UNCLEAR}")
+    return view
+
+
+def checked(agent: str, records: Records, edges: Edges) -> Snapshot:
+    view = bellhop_view(agent, records.services)
+    try:
+        due = clock_due(agent, records.jobs, records.journal, edges.now(), edges.localtime)
+        unfinished = view.live is None and unfinished_restart(
+            records.journal, records.services, agent, view
+        )
+    except JOB_ERRORS as exc:
+        raise Stop(
+            REFUSED, f"the clock's records for it could not be read ({plain(exc)})"
+        ) from None
+    if due is not None:
+        raise Stop(REFUSED, f"{due}; let the clock start it, or try again once it has run")
+    if unfinished:
+        raise Stop(
+            REFUSED,
+            "the clock's earlier restart of it has not finished: its old session is not "
+            "confirmed gone",
+        )
+    return view
+
+
+def awaited(ready: Callable[[], Place | None], edges: Edges, deadline: float) -> Place | None:
+    while True:
+        found = ready()
+        if found is not None:
+            return found
+        left = deadline - edges.elapsed()
+        if left <= 0:
+            return None
+        edges.sleep(min(POLL, left))
+
+
+def start(
+    agent: str, records: Records, ready: Callable[[], Place | None], edges: Edges, *, run_id: str
+) -> Place:
+    view = checked(agent, records, edges)
+    deadline = edges.elapsed() + WAIT
+    if view.live is not None:
+        found = awaited(ready, edges, deadline)
+        if found is None:
+            raise Stop(
+                TIMED_OUT,
+                f"running, but not attachable within {WAIT} seconds; {SEE_SESSIONS}",
+                under_way=True,
+            )
+        return found
+    cause = f"attach {run_id[:8]}"
+    event = {"event": "attach-start", "target": agent, "cause": cause}
+    edges.say(
+        f"slimemold attach: {agent} is not running; starting it and attaching once it is "
+        f"ready (up to {WAIT} seconds)"
+    )
+    edges.note({**event, "status": "requested"})
+    try:
+        reply, detail = request_reply(
+            records.services, agent, cause=cause, key=f"attach:{agent}:{run_id}", prompt=PROMPT
+        )
+        if reply == "failed":
+            edges.note({**event, "status": "failed", "reason": detail})
+            raise Stop(FAILED, f"the start failed: {detail}", under_way=True)
+        if reply == "unknown":
+            edges.say(f"slimemold attach: no clear reply to the start request ({detail}); waiting")
+        found = awaited(ready, edges, deadline)
+        if found is None:
+            unclear = f" after no clear reply to the start request ({detail})" if detail else ""
+            reason = f"not attachable within {WAIT} seconds{unclear}"
+            edges.note({**event, "status": "timed-out", "reason": reason})
+            raise Stop(
+                TIMED_OUT, f"{reason}; it may still be starting: {SEE_SESSIONS}", under_way=True
+            )
+        edges.note({**event, "status": "running"})
+    except KeyboardInterrupt:
+        edges.note({**event, "status": "interrupted"})
+        raise Stop(
+            INTERRUPTED,
+            f"interrupted; the start was requested, so the session may still come up: "
+            f"{SEE_SESSIONS}",
+            under_way=True,
+        ) from None
+    return found

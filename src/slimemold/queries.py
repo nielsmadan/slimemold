@@ -90,11 +90,13 @@ FAILURES = ("error", "overdue", "ring-failed", "refused", "failed")
 
 
 def outcome_class(raw: str) -> str:
-    if raw in (*FAILURES, "worker-ledger-unread", "worker-ledger-unwritten", "worker-idle-error"):
+    errors = ("worker-ledger-unread", "worker-ledger-unwritten", "worker-idle-error", "timed-out")
+    if raw in (*FAILURES, *errors):
         return "error"
-    if raw in ("paused", "busy", "busy-lock", "disabled", "restart-window", "preview", "ignored"):
+    skipped = ("paused", "busy", "busy-lock", "disabled", "restart-window", "attached")
+    if raw in (*skipped, "preview", "ignored", "interrupted"):
         return "skipped"
-    if raw in ("sent", "fired", "ended", "back", "worker-to-lead"):
+    if raw in ("sent", "fired", "ended", "back", "worker-to-lead", "running"):
         return "ok"
     return "pending"
 
