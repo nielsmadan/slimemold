@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from slimemold import rule_source, service_policy
+from slimemold import poll, resource_delivery, rule_source, service_policy, updates
 from slimemold.alerts import load_room
 from slimemold.sync import Settings, check_output_collisions
 
@@ -29,7 +29,26 @@ def route_reader[T](
     return read
 
 
-KINDS = {"alerts.toml": route_reader(load_room)}
+def poll_agents(settings: poll.Settings | None) -> frozenset[str]:
+    if settings is None:
+        return frozenset()
+    reviewers = {name for allowed in settings.reviewers.values() for name in allowed}
+    repos = {
+        name for repo in settings.repos for name in (repo.lead, *repo.owners, *repo.merged) if name
+    }
+    return frozenset(settings.reviewers) | reviewers | repos
+
+
+def monitor_agents(monitor: str | None) -> frozenset[str]:
+    return frozenset([monitor] if monitor else [])
+
+
+KINDS = {
+    "alerts.toml": route_reader(load_room),
+    "poll.toml": route_reader(poll.load_settings, poll_agents),
+    "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
+    updates.NAME: route_reader(updates.load_settings),
+}
 
 
 @contextmanager
@@ -134,15 +153,34 @@ def check_recipients(
             raise ValueError(f"{', '.join(missing)} missing from {source}")
 
 
-def validate(name: str, data: bytes, scratch: Path, requested: frozenset[str]) -> None:
+def validate(name: str, data: bytes, scratch: Path) -> frozenset[str]:
     path = scratch / name
     path.write_bytes(data)
     try:
-        agents = KINDS[name](path)
-        if agents:
-            check_recipients(agents, requested, service_policy.installed_policy().recipients)
+        return KINDS[name](path)
     except (OSError, ValueError) as exc:
-        raise ValueError(f"{name}: {exc}") from exc
+        detail = str(exc).replace(f"{path}: ", "").replace(str(path), name)
+        raise ValueError(f"{name}: {detail}") from exc
+
+
+def routed_agents(contents: dict[str, bytes]) -> dict[str, frozenset[str]]:
+    with TemporaryDirectory() as scratch:
+        return {name: validate(name, data, Path(scratch)) for name, data in contents.items()}
+
+
+def check_routes(
+    routes: dict[str, frozenset[str]],
+    requested: frozenset[str],
+    allowed: Callable[[], frozenset[str]],
+) -> None:
+    if not any(routes.values()):
+        return
+    permitted = allowed()
+    for name, agents in routes.items():
+        try:
+            check_recipients(agents, requested, permitted)
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -160,11 +198,53 @@ class Revision:
     contents: dict[str, bytes]
 
 
+def conflict(
+    name: str,
+    existing: bytes | None,
+    entry: dict[str, str] | None,
+    data: bytes | None,
+    *,
+    overwrite: bool,
+) -> str | None:
+    if entry is None:
+        if data is None or existing in (None, data) or overwrite:
+            return None
+        return (
+            f"{name}: unmanaged file differs; use --overwrite-rules to take the repository version"
+        )
+    digest = hashlib.sha256(existing).hexdigest() if existing is not None else None
+    if digest == entry["sha256"] or (overwrite and data is not None):
+        return None
+    if data is None:
+        return (
+            f"{name}: installed bytes differ from manifest and the file is absent from the commit; "
+            "restore its bytes, or delete it to forget it"
+        )
+    if existing is None:
+        return (
+            f"{name}: managed file was removed by hand; remove it from the repository too, "
+            "or reinstate it with --overwrite-rules"
+        )
+    return (
+        f"{name}: installed bytes differ from manifest; "
+        "repository version required with --overwrite-rules"
+    )
+
+
+def install_status(
+    data: bytes | None, existing: bytes | None, *, in_place: bool
+) -> tuple[bytes, str] | None:
+    if data is None:
+        return None if existing is None else (existing, "kept (absent from commit)")
+    if existing is None:
+        return data, "installed, new"
+    return data, "unchanged" if in_place and data == existing else "installed"
+
+
 def prepare(
     config: Path,
     old: Manifest,
     revision: Revision,
-    requested: frozenset[str],
     *,
     overwrite: bool,
 ) -> Install:
@@ -174,49 +254,36 @@ def prepare(
     files = old.files.copy()
     lines = []
     links = []
-    with TemporaryDirectory() as scratch:
-        for name in sorted(KINDS):
-            path = config / name
-            linked = path.is_symlink() and path.readlink() == link_target(name)
-            if name not in files and name not in incoming and not linked:
-                continue
-            existing = installed(config, name)
-            if existing is not None:
-                before[name] = existing
-            digest = hashlib.sha256(existing).hexdigest() if existing is not None else None
-            if (
-                name in files
-                and digest != files[name]["sha256"]
-                and not (overwrite and name in incoming)
-            ):
-                if name not in incoming:
-                    raise ValueError(
-                        f"{name}: installed bytes differ from manifest and the file is absent from the commit"
-                    )
-                raise ValueError(
-                    f"{name}: installed bytes differ from manifest; repository version required with --overwrite-rules"
-                )
-            if name in incoming:
-                data = incoming[name]
-                if name not in files and existing not in (None, data) and not overwrite:
-                    raise ValueError(
-                        f"{name}: unmanaged file differs; use --overwrite-rules to take repository version"
-                    )
-                status = (
-                    "unchanged" if name in files and data == existing and linked else "installed"
-                )
-                files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "commit": commit}
-            elif existing is not None:
-                data = existing
-                status = "kept (absent from commit)"
-            else:
-                continue
-            validate(name, data, Path(scratch), requested)
-            if name in files:
-                lines.append(f"{name}: {status}")
-                if not linked:
-                    links.append(name)
-            after[name] = data
+    conflicts = []
+    for name in sorted(KINDS):
+        path = config / name
+        linked = path.is_symlink() and path.readlink() == link_target(name)
+        entry, data = old.files.get(name), incoming.get(name)
+        if entry is None and data is None and not linked:
+            continue
+        existing = installed(config, name)
+        if existing is not None:
+            before[name] = existing
+        if entry is not None and data is None and existing is None:
+            del files[name]
+            lines.append(f"{name}: forgotten (removed by hand, absent from commit)")
+            continue
+        if problem := conflict(name, existing, entry, data, overwrite=overwrite):
+            conflicts.append(problem)
+            continue
+        result = install_status(data, existing, in_place=entry is not None and linked)
+        if result is None:
+            continue
+        content, status = result
+        if data is not None:
+            files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "commit": commit}
+        if entry is not None or data is not None:
+            lines.append(f"{name}: {status}")
+            if not linked:
+                links.append(name)
+        after[name] = content
+    if conflicts:
+        raise ValueError("\n".join(conflicts))
     return Install(before, after, Manifest(commit, files), links, lines)
 
 
@@ -320,6 +387,11 @@ def synchronize_rules(
             return []
         check_rule_destinations(settings, config, installing=True)
         revision = Revision(commit, incoming)
-        plan = prepare(directory, old, revision, settings.clock_recipients, overwrite=overwrite)
+        plan = prepare(directory, old, revision, overwrite=overwrite)
+        check_routes(
+            routed_agents(plan.after),
+            settings.clock_recipients,
+            lambda: service_policy.installed_policy().recipients,
+        )
         publish(directory, old, plan)
     return plan.lines

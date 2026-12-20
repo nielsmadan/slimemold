@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from dispatch_fixture import STAMP, Worker
+from rules_fixture import Checkout, install_policy, sync_config
 from slimemold import (
     attempt_drop,
     attempt_finish,
@@ -708,3 +709,41 @@ def test_closed_attempt_refuses_before_contacting_github(
     monkeypatch.setattr(github, "claim_evidence", forbidden)
     with pytest.raises(ValueError, match="cannot claim another pull request"):
         claim_pull(ready.directory, (REPO, 12), settings, ready.call)
+
+
+@ONE_HARNESS
+def test_a_rules_install_between_reads_refuses_the_claim_once_and_a_retry_claims(
+    installed: Worker,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = cli.poll_config_path()
+    repo = tmp_path / "definitions-repo"
+    (repo / "definitions").mkdir(parents=True)
+    sync = sync_config(
+        config.with_name("config.toml"), "definitions-repo/definitions", ["lead", "other-lead"]
+    )
+    install_policy(monkeypatch, tmp_path / "etc", ["lead", "other-lead"])
+    rules = Checkout(repo, sync)
+    rules.git("init", "-q")
+    rules.source("poll.toml", CONFIG.encode())
+    assert rules.pin(rules.commit()) == 0
+    assert config.is_symlink()
+    rules.source(
+        "poll.toml",
+        (CONFIG + '[repo."example/later"]\nlead = "lead"\nreview = "author"\n').encode(),
+    )
+    later = rules.commit()
+
+    def install_between_reads(*_: object) -> tuple[str, str]:
+        assert rules.pin(later) == 0
+        return "dev", "2026-01-02T00:00:00Z"
+
+    monkeypatch.setattr(github, "claim_evidence", install_between_reads)
+    capsys.readouterr()
+    assert cli.main(["spore", "claim", PULL]) == 1
+    assert "poll configuration changed" in capsys.readouterr().err
+    monkeypatch.setattr(github, "claim_evidence", lambda *_: ("dev", "2026-01-02T00:00:00Z"))
+    assert cli.main(["spore", "claim", PULL]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "claimed"
