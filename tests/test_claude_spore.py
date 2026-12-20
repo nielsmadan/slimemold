@@ -91,12 +91,17 @@ def ready(f: Fleet, profile: str, model: str, effort: str) -> tuple[str, str, in
     assert (f.path / "brief.md").read_text() in info["brief"]
     assert f.controller("spore", "start", request)["state"] == "waiting"
     assert f.worker("callboard", "join", "spore-" + attempt)["handle"] == "spore-" + attempt
-    assert "bellhop" in f.controller("spore", "start", request, ok=False)["error"]
+    unavailable = f.path / "start-unavailable"
+    unavailable.touch()
+    error = f.controller("spore", "start", request, ok=False)
+    unavailable.unlink()
+    assert "bellhop" in error["error"]
     delivery = f.json("delivery.json")
     challenge = delivery["body"].split()[-1].removesuffix(".")
     assert f.worker("spore", "answer", attempt, challenge)["state"] == "waiting"
     (f.path / "start-confirmed").touch()
     assert f.controller("spore", "start", request)["state"] == "ready"
+    assert f.json("delivery.json") == delivery
     assert f.controller("spore", "start", request)["session"] == sid
     assert (f.path / "launches").read_text() == "launched\n"
     launch = recover_launch(f.state, attempt)

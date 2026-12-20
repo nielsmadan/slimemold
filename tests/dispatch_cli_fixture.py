@@ -97,9 +97,10 @@ match program, args:
                                     "claude": "claude-relay"}[harness]}]}
     case "bellhop", ["send", "--key", key, target, body, "--json"] if target == sid:
         Path("delivery.json").write_text(json.dumps({"key": key, "body": body, "session": target}))
-        if not Path("start-confirmed").exists():
+        if Path("start-unavailable").exists():
             raise SystemExit(1)
-        reply = {**ok, "message": {"state": "confirmed", "key": key,
+        state = "confirmed" if Path("start-confirmed").exists() else "pending"
+        reply = {**ok, "message": {"state": state, "key": key,
                                   "target": {"kind": "session", "harness": harness, "session_id": sid}}}
     case _:
         raise AssertionError((program, args))

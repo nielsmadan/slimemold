@@ -1,18 +1,20 @@
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, checked_launch
 from slimemold.attempt_snapshot import Snapshot
+from slimemold.claims import Claims
 from slimemold.clock_io import JSON
 from slimemold.launch_records import session_id
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import dispatch_attempt
-from slimemold.poll import Repo
+from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
-from slimemold.poll_memory import Notice
+from slimemold.poll_memory import Claims as ObservedClaims
+from slimemold.poll_memory import Notice, Round
 from slimemold.sync import replace_file
 
 NAME = "poll-workers.json"
@@ -21,6 +23,7 @@ KINDS = ("changes", "red", "conflict")
 RUNS = 3
 LEAD, WORKER, DEFER, WAIT, SKIP = "lead", "worker", "defer", "wait", "skip"
 ENDED = ("finish_requested", "verified_exit")
+RETIRED = ("requested", "accepted", "exited")
 PUSHED = ("sent", "confirmed")
 QUEUED = ("pending", "sending")
 UNHELD = "no dispatched attempt holds it"
@@ -90,8 +93,101 @@ def holder(row: JSON) -> Holder:
     return Holder(attempt, checked_launch(found.key, pins), found.session)
 
 
+def finding_claimants(current: Claims, slug: str, number: int) -> set[str]:
+    return {
+        owner
+        for repo, held in current.items()
+        if repo.lower() == slug.lower() and (owner := held.get(number)) is not None
+    }
+
+
+def observed_claims(
+    settings: Settings, current: Claims
+) -> tuple[ObservedClaims, tuple[tuple[str, int], ...]]:
+    shared = {repo.slug.lower(): repo.slug for repo in settings.repos if repo.lead is None}
+    aliases: dict[str, dict[int, str]] = {}
+    ambiguous: set[tuple[str, int]] = set()
+    for slug, held in current.items():
+        repo = shared.get(slug.lower())
+        if repo is None or repo == slug:
+            continue
+        selected = aliases.setdefault(repo, {})
+        for number, owner in held.items():
+            exact = current.get(repo, {}).get(number)
+            if selected.setdefault(number, owner) != owner or exact not in (None, owner):
+                ambiguous.add((repo, number))
+    resolved: ObservedClaims = {
+        **current,
+        **{
+            repo: {
+                **{n: None if (repo, n) in ambiguous else owner for n, owner in held.items()},
+                **current.get(repo, {}),
+            }
+            for repo, held in aliases.items()
+        },
+    }
+    return resolved, tuple(sorted(ambiguous))
+
+
+def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snapshot) -> Claims:
+    shared = {repo.slug.lower(): repo for repo in settings.repos if repo.lead is None}
+    recovered: dict[str, dict[int, str]] = {}
+    for row in snapshot["attempts"]:
+        if row.get("retirement") not in RETIRED:
+            continue
+        lead = row["lead"]
+        for pull in row["pulls"]:
+            slug, number = pull["repo"], pull["number"]
+            repo = shared.get(slug)
+            if repo is None:
+                continue
+            if repo.owned_by(lead) and not finding_claimants(current, slug, number):
+                recovered.setdefault(repo.slug, {})[number] = lead
+    return recovered
+
+
+def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> Round:
+    stored = {n.trigger_id for n in found.memory.pending if n.message is not None}
+    replacements: dict[Notice, Notice | None] = {}
+    waiting: set[Notice] = set()
+    conflicts: set[tuple[str, int]] = set()
+    for notice in recovered:
+        if notice.number is None:
+            continue
+        if notice.trigger_id in stored:
+            replacements[notice] = None
+            continue
+        owners = finding_claimants(claims, notice.repo, notice.number)
+        exact = claims.get(notice.repo, {}).get(notice.number)
+        if len(owners) > 1:
+            conflicts.add((notice.repo, notice.number))
+            if exact is None:
+                waiting.add(notice)
+        if exact is not None or len(owners) == 1:
+            replacements[notice] = replace(notice, to=exact or next(iter(owners)))
+
+    def moved(notices: Iterable[Notice]) -> tuple[Notice, ...]:
+        return tuple(
+            dict.fromkeys(n for old in notices if (n := replacements.get(old, old)) is not None)
+        )
+
+    return replace(
+        found,
+        memory=replace(found.memory, pending=moved(found.memory.pending)),
+        ready=moved(n for n in found.ready if n not in waiting),
+        lines=(*found.lines, *claim_conflicts(conflicts)),
+    )
+
+
+def claim_conflicts(pulls: Iterable[tuple[str, int]]) -> list[dict[str, object]]:
+    return [
+        {"event": "poll", "status": "claims-ambiguous", "repo": slug, "number": number}
+        for slug, number in sorted(pulls)
+    ]
+
+
 def ended(row: JSON) -> str | None:
-    if row.get("retirement") in ("requested", "accepted", "exited"):
+    if row.get("retirement") in RETIRED:
         return "its holder has a retirement request"
     if row.get("dropped") is True:
         return "its holder was dropped"

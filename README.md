@@ -343,7 +343,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `update-red` | a configured bot's open, non-draft update has failed checks and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
-| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held |
+| `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-spore) supplies a recipient for PR findings |
 
 In a repository with `owners`, the agent that opened a pull request says so, since every agent opens them as `dev`:
 
@@ -670,6 +670,19 @@ records for the retired attempts, and Claude PR notices continue to go to the di
 Retirement is not a drop, an acceptance, or a finish. The dispatch, original session,
 claimed PRs, and any earlier evidence remain on record. A clock with retirement support routes
 new PR findings for those claims to the lead; previously sent or stored Bellhop messages are not recalled.
+
+On a shared repository, if a claim committed to the dispatch store but was not yet saved to
+`claims.json`, the poll can recover the recipient for failed PR checks, conflicts, and
+requests for changes from the retired attempt. This does not rewrite `claims.json`,
+assign reviewers, or change who is notified about the default branch. A claimant already
+recorded in `claims.json` keeps those PR findings. If differently cased keys disagree,
+the poll reports `claims-ambiguous` and uses only an exact-key claim, if present. If
+dispatch evidence cannot be read, it reports `dispatch-unread` and continues polling
+without inferring a retired lead. Before sending a recovered finding, the poll rechecks
+claims under the same lock as the claim writer. If busy, it leaves the notice queued
+without charging a retry. GitHub reads and reconciliation of stored clock messages
+run outside this lock.
+
 If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
 it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
 can only be replayed by the original live worker. A retirement receipt cannot be used with

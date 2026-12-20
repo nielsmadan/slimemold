@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from dispatch_fixture import Worker, ready_worker
 from poll_worker_fixture import (
     ATTEMPT,
     HANDLE,
@@ -21,12 +22,24 @@ from poll_worker_fixture import (
     ok,
     snap,
 )
-from slimemold import claims, cli, poll_memory, poll_worker, service_policy
+from slimemold import (
+    attempt_exit,
+    attempt_members,
+    attempt_pulls,
+    attempt_retire,
+    claims,
+    cli,
+    github,
+    poll_memory,
+    poll_worker,
+    service_policy,
+)
 from slimemold.alerts import Alert, lock, sender_executable
 from slimemold.attempt_snapshot import read_snapshot
+from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
-from slimemold.dispatch import Request, record_request
+from slimemold.dispatch import Request, record_request, transaction
 from slimemold.events import Sink
 from slimemold.poll import Merge, Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
@@ -63,6 +76,7 @@ class World:
         self.pulls: tuple[Pull, ...] = ()
         self.merges: tuple[Merge, ...] = ()
         self.main_checks = "SUCCESS"
+        self.main_pull: int | None = None
         self.branch: str | None = "main"
         self.dms: list[tuple[str, str]] = []
         self.alerts: list[tuple[str, str, str]] = []
@@ -91,7 +105,7 @@ class World:
         expired: Callable[[], bool] = lambda: False,
     ) -> Snapshot:
         return Snapshot(
-            MAIN_HEAD, self.main_checks, None, self.pulls, self.merges, branch=self.branch
+            MAIN_HEAD, self.main_checks, self.main_pull, self.pulls, self.merges, branch=self.branch
         )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:
@@ -175,6 +189,245 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     assert [(a["repo"], a["number"], a["finding"]) for a in trace["actions"]] == [
         ("o/n", 7, "review")
     ]
+
+
+@pytest.mark.parametrize(
+    "retirement",
+    [
+        pytest.param(("codex", "exited"), id="codex-exited"),
+        pytest.param(("pi", "requested"), id="pi-requested"),
+        pytest.param(("pi", "exited"), id="pi-exited"),
+    ],
+)
+@pytest.mark.parametrize("intervening", [None, "before-fetch", "during-fetch"])
+def test_poll_recovers_interrupted_shared_claim_after_retirement(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    intervening: str | None,
+    retirement: tuple[str, str],
+) -> None:
+    harness, state = retirement
+    slug = "example/project"
+    world.config.write_text(f"""
+dev = "dev"
+maintainer = "maintainer"
+alerts_room = "alerts"
+review = "steward"
+
+[reviewers]
+lead = ["lead-reviewer"]
+other = ["other-reviewer"]
+
+[repo."{slug}"]
+owners = ["lead", "other"]
+""")
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+    monkeypatch.setattr(github, "claim_evidence", lambda *_: ("dev", "2026-01-02T00:00:00Z"))
+    settings = load_poll(world.config)
+    assert settings is not None
+    assert world.run() == 0
+    worker = pinned_poll_worker(world.state, harness, monkeypatch)
+
+    def interrupted(*_: object) -> None:
+        raise OSError("fixture interruption after the dispatch claim committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(claims, "save", interrupted)
+        with pytest.raises(OSError, match="fixture interruption"):
+            attempt_pulls.claim_pull(world.state, (slug, 7), settings, worker.call)
+
+    path = world.state / claims.NAME
+    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    if state == "exited":
+        for pid in (10, 11, 20, 21):
+            worker.table.pop(pid, None)
+    assert attempt_retire.retire(world.state, worker.attempt, lambda: "lead").state == state
+
+    world.main_checks, world.main_pull = "FAILURE", 7
+    memory = world.memory()
+    saved = replace(memory.repos[slug], red_main=MAIN_HEAD, red_main_told=("other",))
+    poll_memory.save(world.state / poll_memory.NAME, replace(memory, repos={slug: saved}))
+    assert_dispatch_claim(world.state, slug, worker.attempt)
+    snapshot = read_snapshot(world.state)
+    assert snapshot is not None
+    assert [(row["attempt"], row.get("retirement")) for row in snapshot["attempts"]] == [
+        (worker.attempt, state)
+    ]
+    if intervening != "before-fetch":
+        assert_unclaimed_reminder(world, slug)
+    if intervening is None:
+        assert_recovered_preview_and_conflict(world, slug, capsys)
+    with monkeypatch.context() as patch:
+        if intervening == "before-fetch":
+            patch.setattr(cli, "read_snapshot", lambda _: None)
+            assert_dispatch_unread_preview(world, capsys)
+        assert_failed_check_handoff(world, slug, path, intervening, patch)
+    if intervening == "before-fetch":
+        assert any(row["status"] == "dispatch-unread" and row["apply"] for row in lines(capsys))
+
+
+def pinned_poll_worker(state: Path, harness: str, patch: pytest.MonkeyPatch) -> Worker:
+    worker = Worker(state, harness, patch)
+    with transaction(state, initialize=False) as db:
+        launch = attempt_members.stored(db, worker.attempt)
+        assert launch is not None
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        agent, harness, launch_token = launch.key
+        marker = launch_token if harness == "codex" else worker.attempt
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)", (worker.attempt, agent, harness, marker)
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            [
+                (worker.attempt, pin.role, pin.pid, pin.started_at)
+                for pin in launch.processes
+                if pin.part == "owner"
+            ],
+        )
+    ready_worker(worker, patch)
+    return worker
+
+
+def assert_dispatch_unread_preview(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    lines(capsys)
+    assert main(["poll", "--config", str(world.config), "--state-dir", str(world.state)]) == 0
+    assert {row["status"] for row in lines(capsys)} >= {"dispatch-unread"}
+
+
+def assert_failed_check_handoff(
+    world: World, slug: str, path: Path, intervening: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history = {slug.upper(): {7: "other"}} if intervening else {}
+    if intervening == "before-fetch":
+        claims.save(path, history)
+    if intervening == "during-fetch":
+
+        def claim_during_fetch(*args: object, **kwargs: object) -> Snapshot:
+            claims.save(path, history)
+            return world.fetch(slug, "fixture")
+
+        monkeypatch.setattr(cli, "fetch", claim_during_fetch)
+    world.pulls = (pull(checks="FAILURE"),)
+    for _ in range(3):
+        assert world.run() == 0
+    finding = (
+        f"From the clock, about pull requests:\n- {slug}#7 has failed checks: "
+        f"https://github.com/{slug}/pull/7"
+    )
+    owner = "other" if intervening else "lead"
+    assert world.dms == [(owner, finding)]
+    assert world.memory().repos[slug].pulls[7].agent == ("other" if intervening else None)
+    assert claims.load(path) == history
+    if intervening is None:
+        assert_reassigned_finding(world, slug, path, finding)
+
+
+def assert_recovered_preview_and_conflict(
+    world: World, slug: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.pulls = (pull(mergeable="CONFLICTING"),)
+    before = (world.state / poll_memory.NAME).read_bytes()
+    lines(capsys)
+    assert main(["poll", "--config", str(world.config), "--state-dir", str(world.state)]) == 0
+    findings = [(row.get("kind"), row.get("to")) for row in lines(capsys)]
+    assert ("conflict", ["lead"]) in findings
+    assert (world.state / poll_memory.NAME).read_bytes() == before
+    assert world.run() == 0
+    conflict = (
+        f"From the clock, about pull requests:\n- {slug}#7 conflicts with its base branch: "
+        f"https://github.com/{slug}/pull/7"
+    )
+    assert world.dms == [("lead", conflict)]
+    world.dms.clear()
+
+
+def assert_unclaimed_reminder(world: World, slug: str) -> None:
+    world.pulls = (pull(),)
+    for _ in range(3):
+        assert world.run() == 0
+    reminder = (
+        f"From the clock, about pull requests:\n- {slug}#7 has no agent. "
+        f"If you opened it, run: slimemold pr claim https://github.com/{slug}/pull/7"
+    )
+    assert world.dms == [("lead", reminder), ("other", reminder)]
+    world.dms.clear()
+
+
+def assert_dispatch_claim(state: Path, slug: str, attempt: str) -> None:
+    with transaction(state, initialize=False, read_only=True) as db:
+        holder = attempt_pulls.pull_holder(db, slug, 7)
+        assert holder is not None and holder.attempt_id == attempt
+
+
+def assert_reassigned_finding(world: World, slug: str, path: Path, finding: str) -> None:
+    world.config.write_text(world.config.read_text().replace('"lead", "other"', '"other"'))
+    claims.save(path, {slug.upper(): {7: "other"}})
+    world.pulls = (pull(head="h2", checks="FAILURE"),)
+    assert world.run() == 0
+    assert world.run() == 0
+    assert world.dms == [("lead", finding), ("other", finding)]
+    assert claims.load(path) == {slug.upper(): {7: "other"}}
+
+
+@pytest.mark.parametrize("already_stored", [False, True])
+def test_rechecking_a_recovered_notice_keeps_retry_and_receipt_state(already_stored: bool) -> None:
+    notice = Notice("lead", "red", "o/n", 7, "h1", tries=1)
+    stored = replace(notice, message="cb_0123456789ab")
+    pending = (stored, notice) if already_stored else (notice,)
+    found = poll_memory.Round(Memory(pending=pending), (), False, (notice,))
+    routed = poll_worker.reroute_recovered(found, {notice}, {"O/N": {7: "other"}})
+    if already_stored:
+        assert routed.memory.pending == (stored,)
+        assert routed.ready == ()
+    else:
+        moved = replace(notice, to="other")
+        assert routed.memory.pending == routed.ready == (moved,)
+
+
+@pytest.mark.parametrize("exact", [None, "lu-ban"])
+def test_poll_reports_conflicting_aliases_and_keeps_exact_claims(
+    world: World, capsys: pytest.CaptureFixture[str], exact: str | None
+) -> None:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid", "lu-ban"'))
+    slug = "o/n"
+    path = world.state / claims.NAME
+    world.state.mkdir()
+    claims.save(path, {slug: {7: "enki"}})
+    world.pulls = (pull(draft=True),)
+    assert world.run() == 0
+    assert world.memory().repos[slug].pulls[7].agent == "enki"
+    history = {"O/n": {7: "enki"}, "O/N": {7: "brigid"}}
+    if exact is not None:
+        history[slug] = {7: exact}
+    claims.save(path, history)
+    lines(capsys)
+    world.pulls = (pull(checks="FAILURE"),)
+    assert world.run() == 0
+    observed = lines(capsys)
+    assert [
+        (row["repo"], row["number"]) for row in observed if row["status"] == "claims-ambiguous"
+    ] == [(slug, 7)]
+    seen = world.memory().repos[slug].pulls[7]
+    assert (seen.agent, seen.red_head) == ((exact, "h1") if exact else (None, None))
+    assert claims.load(path) == history
+
+
+@pytest.mark.parametrize("exact", [None, "lead"])
+def test_recovered_notice_rechecks_conflicting_aliases(exact: str | None) -> None:
+    notice = Notice("retired", "red", "o/n", 7, "h1", tries=1)
+    pending = poll_memory.Round(Memory(pending=(notice,)), (), False, (notice,))
+    history = {"O/n": {7: "enki"}, "O/N": {7: "brigid"}}
+    if exact is not None:
+        history[notice.repo] = {7: exact}
+    routed = poll_worker.reroute_recovered(pending, {notice}, history)
+    assert routed.lines == (
+        {"event": "poll", "status": "claims-ambiguous", "repo": "o/n", "number": 7},
+    )
+    assert routed.ready == ((replace(notice, to=exact),) if exact else ())
+    assert routed.memory.pending == (replace(notice, to=exact or "retired"),)
 
 
 def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
@@ -317,6 +570,73 @@ def written() -> tuple[Sink, list[Mapping[str, object]]]:
 QUEUE = Memory(
     pending=(Notice("enki", "review", "o/n", 7, "h1"), Notice("lead", "red", "o/n", 7, "h1"))
 )
+
+
+def recovery_delivery(world: World, tmp_path: Path, notice: Notice) -> PollDelivery:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid"'))
+    return delivery(world, tmp_path, recovered=frozenset({notice}))
+
+
+def test_recovery_honors_a_claim_written_during_receipt_reconciliation(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = Notice("enki", "red", "o/n", 8, "h1", message="cb_0123456789ab")
+    repeat = replace(old, message=None)
+    inferred = Notice("enki", "red", "o/n", 7, "h1")
+    poll = replace(
+        recovery_delivery(world, tmp_path, inferred), recovered=frozenset({inferred, repeat})
+    )
+    sink, _ = written()
+
+    def board(_: Services, *args: str) -> dict[str, object]:
+        if args == ("receipts", old.message):
+            with claims.locked(world.state, wait=False):
+                claims.save(world.state / claims.NAME, {"O/N": {7: "brigid"}})
+            world.receipts = [{"recipient": "enki", "ping_state": "sent"}]
+        return world.board(*args)
+
+    monkeypatch.setattr(Services, "board", board)
+    ready = (inferred, repeat)
+    memory, lost = deliver_poll(poll, Memory(pending=(old, *ready)), ready, sink)
+    assert world.asked == [old.message]
+    assert [agent for agent, _ in world.dms] == ["brigid"]
+    assert (memory.pending, lost) == ((), False)
+
+
+def test_recovered_send_and_claim_writer_serialize_at_the_delivery_boundary(
+    world: World, tmp_path: Path
+) -> None:
+    inferred = Notice("enki", "red", "o/n", 7, "h1", tries=1)
+    poll = recovery_delivery(world, tmp_path, inferred)
+    sink, seen = written()
+    with claims.locked(world.state, wait=False):
+        memory, lost = deliver_poll(poll, Memory(pending=(inferred,)), (inferred,), sink)
+        assert [row["status"] for row in seen] == ["claims-busy"]
+        assert (memory.pending, lost, world.dms) == ((inferred,), False, [])
+        claims.save(world.state / claims.NAME, {"o/n": {7: "brigid"}})
+
+    def verify_lock() -> None:
+        with pytest.raises(BlockingIOError), claims.locked(world.state, wait=False):
+            pytest.fail("claim writer acquired the lock during the first recovered send")
+
+    world.on_dm = verify_lock
+    memory, lost = deliver_poll(poll, memory, (inferred,), sink)
+    assert [agent for agent, _ in world.dms] == ["brigid"]
+    assert (memory.pending, lost) == ((), False)
+
+
+def test_a_settled_receipt_prevents_a_recovered_repeat_even_when_claims_are_busy(
+    world: World, tmp_path: Path
+) -> None:
+    inferred = Notice("enki", "red", "o/n", 7, "h1")
+    stored = replace(inferred, message="cb_0123456789ab")
+    world.receipts = [{"recipient": "enki", "ping_state": "sent"}]
+    poll = recovery_delivery(world, tmp_path, inferred)
+    sink, _ = written()
+    with claims.locked(world.state, wait=False):
+        memory, lost = deliver_poll(poll, Memory(pending=(stored, inferred)), (inferred,), sink)
+    assert world.asked == [stored.message]
+    assert (memory.pending, lost, world.dms) == ((), False, [])
 
 
 def test_the_pause_is_checked_again_before_anything_is_sent(
@@ -664,10 +984,12 @@ def test_a_failed_wake_is_not_counted_while_its_agent_is_held_back(
     assert (memory.pending, lost) == ((), False)
 
 
+@pytest.mark.parametrize("recovered", [False, True], ids=["ordinary", "recovered"])
 def test_receipts_and_fresh_messages_each_get_a_turn(
-    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovered: bool
 ) -> None:
     clock = [0.0]
+    sent_at: list[float] = []
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     waiting = tuple(
         Notice("enki", "review", "o/n", n, "h1", message=f"cb_{n:012d}") for n in range(1, 9)
@@ -680,14 +1002,17 @@ def test_receipts_and_fresh_messages_each_get_a_turn(
             clock[0] += 10
             entry = {"recipient": "enki", "ping_state": "pending", "bellhop_id": "bh_1"}
             return {"status": "ok", "receipts": [entry]}
+        sent_at.append(clock[0])
         world.dms.append((args[1], args[2]))
         return {"status": "ok", "message": {"id": "cb_0123456789ab", "receipts": [SENT]}}
 
     monkeypatch.setattr(Services, "board", board)
     queue = Memory(pending=(*waiting, fresh))
     sink, _ = written()
-    memory, lost = deliver_poll(delivery(world, tmp_path), queue, queue.pending, sink)
+    poll = delivery(world, tmp_path, recovered=frozenset({fresh}) if recovered else frozenset())
+    memory, lost = deliver_poll(poll, queue, queue.pending, sink)
     assert [to for to, _ in world.dms] == ["lead"]
+    assert sent_at == [30.0]
     assert world.asked == [n.message for n in waiting[:6]]
     assert memory.pending == (*waiting[6:], *waiting[:6])
     clock[0] = 0.0

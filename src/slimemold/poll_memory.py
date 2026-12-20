@@ -2,6 +2,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 
 from slimemold.poll import (
     Event,
@@ -63,7 +64,9 @@ MEMORY = {
     "outage_told": FLAG,
     "faults": (dict,),
 }
-Claims = Mapping[str, Mapping[int, str]]
+Claims = Mapping[str, Mapping[int, str | None]]
+FindingTargets = Mapping[str, Mapping[int, str]]
+NO_CLAIMS: FindingTargets = MappingProxyType({})
 Line = dict[str, object]
 
 
@@ -141,7 +144,31 @@ def verdict(
     if notice.repo not in views:
         return WAIT
     _, snapshot, before, memory = views[notice.repo]
-    stands_now = stands(settings, repo, snapshot, memory, as_event(notice))
+    stands_now = stands(
+        settings,
+        repo,
+        snapshot,
+        replace(memory, finding_targets=before.finding_targets),
+        as_event(notice),
+    )
+    if (
+        stands_now is False
+        and repo.lead is None
+        and claimant is None
+        and before.finding_targets is None
+        and notice.kind in {"red", "conflict", "changes"}
+        and notice.number is not None
+        and notice.to is not None
+        and repo.owned_by(notice.to)
+        and stands(
+            settings,
+            repo,
+            snapshot,
+            replace(memory, finding_targets={notice.number: notice.to}),
+            as_event(notice),
+        )
+    ):
+        stands_now = None
     if notice.kind == "red-main" and notice.to not in main_recipients(repo, before, snapshot):
         stands_now = False
     return WAIT if stands_now is None else YES if stands_now else GONE
@@ -235,7 +262,14 @@ class Survey:
 CUT = "the list of merged pull requests is longer than was read"
 
 
-def surveyed(settings: Settings, known: Memory, claims: Claims, reader: Reader) -> Survey:
+def surveyed(
+    settings: Settings,
+    known: Memory,
+    claims: Claims,
+    reader: Reader,
+    *,
+    finding_targets: FindingTargets | None = NO_CLAIMS,
+) -> Survey:
     watched = {repo.slug for repo in settings.repos}
     done = Survey(
         {slug: memory for slug, memory in known.repos.items() if slug in watched},
@@ -262,6 +296,7 @@ def surveyed(settings: Settings, known: Memory, claims: Claims, reader: Reader) 
         held = replace(
             with_claims(before or RepoMemory(), claims.get(repo.slug, {})),
             red_main_assigned=assigned(known.pending, repo, snapshot),
+            finding_targets=None if finding_targets is None else finding_targets.get(repo.slug, {}),
         )
         outcome = observe(settings, repo, held, done.turns, snapshot)
         done.repos[repo.slug], done.turns = outcome.memory, outcome.turns
@@ -280,15 +315,17 @@ def surveyed(settings: Settings, known: Memory, claims: Claims, reader: Reader) 
     return done
 
 
-def advance(
+def advance(  # noqa: PLR0913
     settings: Settings,
     memory: Memory | None,
     claims: Claims,
     reader: Reader,
     now: int,
+    *,
+    finding_targets: FindingTargets | None = NO_CLAIMS,
 ) -> Round:
     known = memory or Memory()
-    done = surveyed(settings, known, claims, reader)
+    done = surveyed(settings, known, claims, reader, finding_targets=finding_targets)
     told = replace(known, outage_told=known.outage_told and not done.answered)
     after, late = outage(told, done.answered, done.silent, now)
     waiting = queued(known.pending, [*done.found, *late])
@@ -424,9 +461,11 @@ def decode(data: object) -> Memory:
     )
 
 
-def known(memory: Memory | None, claims: Claims) -> Known:
+def known(
+    memory: Memory | None, claims: Claims, *, finding_targets: FindingTargets | None = None
+) -> Known:
     if memory is None:
-        return Known(claims)
+        return Known(claims, finding_targets=finding_targets or {})
     pulls = {
         slug: {
             number: Seen(seen.agent, seen.reviewer, maintainer_involved=seen.maintainer_involved)
@@ -434,7 +473,7 @@ def known(memory: Memory | None, claims: Claims) -> Known:
         }
         for slug, repo in memory.repos.items()
     }
-    return Known(claims, pulls, memory.turns, memory.resume)
+    return Known(claims, pulls, memory.turns, memory.resume, finding_targets or {})
 
 
 def load(path: Path) -> Memory | None:

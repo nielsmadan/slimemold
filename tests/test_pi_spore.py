@@ -153,11 +153,18 @@ def start_pi(f: Fleet) -> tuple[str, str, int]:
     assert (f.path / "brief.md").read_text() in info["brief"]
     assert "Worker role." in Path(info["role"]).read_text()
 
-    (f.config / "slimemold/config.toml").unlink()
-    error = f.controller("spore", "start", request, ok=False)
-    assert "bellhop" in error["error"]
+    pending = f.controller("spore", "start", request)
+    assert (pending["attempt"], pending["state"]) == (attempt, "waiting")
     delivery = f.json("delivery.json")
     assert delivery["session"] == sid
+
+    (f.config / "slimemold/config.toml").unlink()
+    unavailable = f.path / "start-unavailable"
+    unavailable.touch()
+    error = f.controller("spore", "start", request, ok=False)
+    unavailable.unlink()
+    assert "bellhop" in error["error"]
+    assert f.json("delivery.json") == delivery
     challenge = delivery["body"].split()[-1].removesuffix(".")
     assert f.worker("spore", "answer", attempt, challenge)["state"] == "waiting"
     (f.path / "start-confirmed").touch()
