@@ -218,6 +218,64 @@ def test_keepalive_waits_for_evidence_from_an_unfinished_restart(
     assert case.backend.launches == []
 
 
+@pytest.mark.parametrize(
+    "view",
+    [Snapshot(None, frozenset({OLD})), Snapshot(None, frozenset(), codex=True)],
+    ids=["old-session-still-listed", "codex-generation-unavailable"],
+)
+def test_a_later_restart_of_an_absent_agent_waits_for_an_earlier_unfinished_restart(
+    case: TickCase, view: Snapshot
+) -> None:
+    earlier = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.save(earlier, Intent("restart", OLD))
+    case.backend.view = view
+    assert case.tick() == 0
+    event = json.loads(case.output[-2])
+    assert (event["status"], event["reason"]) == (
+        "deferred",
+        "previous restart teardown not confirmed",
+    )
+    assert case.backend.launches == []
+    case.backend.view = EMPTY
+    assert case.tick(1) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+
+
+def test_a_hold_that_clears_after_the_slot_window_leaves_the_launch_to_the_next_slot(
+    case: TickCase,
+) -> None:
+    earlier = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.save(earlier, Intent("restart", OLD))
+    case.backend.view = Snapshot(None, frozenset({OLD}))
+    assert case.tick() == 0
+    case.backend.view = EMPTY
+    assert case.tick(10) == 0
+    assert case.backend.launches == []
+    assert case.journal.pending(case.slot) is None
+
+
+def test_a_restart_that_asked_a_running_session_to_exit_still_launches_its_replacement(
+    case: TickCase,
+) -> None:
+    earlier = Slot(case.slot.job, case.slot.minute - 60)
+    case.journal.save(earlier, Intent("restart", OLD))
+    case.backend.view = Snapshot(NEW, frozenset({OLD, NEW}))
+    assert case.tick() == 0
+    assert [notice[0] for notice in case.backend.notices] == [NEW]
+    case.backend.view = Snapshot(None, frozenset({OLD}))
+    assert case.tick(1) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+
+
+def test_pending_restarts_can_leave_out_the_slot_that_asks(case: TickCase) -> None:
+    own = Intent("restart", "own-session")
+    case.journal.save(case.slot, own)
+    earlier = Slot(case.slot.job, case.slot.minute - 60)
+    other = Intent("restart", "earlier-session")
+    case.journal.save(earlier, other)
+    assert list(case.journal.pending_restarts("test", apart_from=case.slot)) == [other]
+
+
 def test_pending_restarts_selects_only_unfinished_restarts_for_the_agent(case: TickCase) -> None:
     wanted = Intent("restart", "unfinished-session")
     case.journal.save(case.slot, wanted)
