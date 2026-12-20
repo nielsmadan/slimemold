@@ -769,9 +769,9 @@ def test_a_record_of_forced_ends_that_cannot_be_read_keeps_the_result_open(
     assert shut(staying, force=False) == 3
     assert staying.said[-2] == "Shutdown abcdef01: all 2 sessions have ended."
     assert staying.said[-1] == (
-        f"Earlier forced ends could not be checked: {record}: unreadable record of forced ends "
-        "(Expecting property name enclosed in double quotes: line 1 column 2 (char 1)); it is "
-        "left as it is. Move it away and this command starts a new one; the processes noted in "
+        "Earlier forced ends could not be checked: unreadable record of forced ends "
+        f"(Expecting property name enclosed in double quotes: line 1 column 2 (char 1)): {record} "
+        "is left as it is. Move it away and this command starts a new one; the processes noted in "
         "it are then no longer looked at."
     )
 

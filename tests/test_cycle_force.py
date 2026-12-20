@@ -865,8 +865,8 @@ def test_nobody_is_ended_when_the_record_cannot_be_read(fleet: Fleet) -> None:
     path.chmod(0o600)
     assert blocked(fleet) == [
         (
-            f"Nobody is ended by force: {path}: unreadable record of forced ends (Expecting "
-            "property name enclosed in double quotes: line 1 column 2 (char 1)); it is left as it "
+            "Nobody is ended by force: unreadable record of forced ends (Expecting property "
+            f"name enclosed in double quotes: line 1 column 2 (char 1)): {path} is left as it "
             "is. Move it away and this command starts a new one; the processes noted in it are "
             "then no longer looked at. Run this again once that is repaired."
         )
@@ -886,7 +886,8 @@ def test_nobody_is_ended_when_the_record_would_be_too_large_and_the_way_out_is_n
 ) -> None:
     fleet.unsaved = (["x" * 1024] * (LIMIT // 1024), [])
     assert blocked(fleet)[0].endswith(
-        "the record of forced ends would exceed its size limit. Move it away and this command "
+        f"the record of forced ends would exceed its size limit: {fleet.directory / NAME}. Move "
+        "it away and this command "
         "starts a new one; the processes noted in it are then no longer looked at. Run this again "
         "once that is repaired."
     )

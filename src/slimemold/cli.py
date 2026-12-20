@@ -86,7 +86,7 @@ from slimemold.digest import (
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request
-from slimemold.events import CYCLE_FORCED, STDOUT, Sink, render, stamp
+from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
@@ -1284,7 +1284,7 @@ def run_cycle(args: argparse.Namespace) -> int:
         print(f"{name}: interrupted. {lost}", file=sys.stderr)
         return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
-        print(f"{name}: {cycle_record.plain(exc)}", file=sys.stderr)
+        print(f"{name}: {printable(exc)}", file=sys.stderr)
         return 1
 
 

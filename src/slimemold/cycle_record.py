@@ -119,13 +119,13 @@ def read[Decoded](
         return None if raw is None else decode(raw.decode("utf-8"))
     except (ValueError, TypeError, KeyError, RecursionError, OSError) as exc:
         raise ValueError(
-            f"{path}: unreadable {what} ({plain(exc)}); it is left as it is. {remedy}"
+            f"unreadable {what} ({plain(exc)}): {path} is left as it is. {remedy}"
         ) from None
 
 
 def write(path: Path, text: str, what: str, limit: int = LIMIT) -> None:
     if len(text.encode("utf-8")) > limit:
-        raise ValueError(f"{path}: the {what} would exceed its size limit")
+        raise ValueError(f"the {what} would exceed its size limit: {path}")
     replace_file(path, text, durable=True)
 
 
