@@ -1,7 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::OFlags;
@@ -130,7 +130,14 @@ fn pause_marker_from(policy: &str) -> Result<PathBuf, String> {
         .and_then(toml::Value::as_str)
         .map(PathBuf::from)
         .ok_or("pause_marker: expected a path string")?;
-    if !marker.is_absolute() || marker.parent().is_none_or(|dir| dir.as_os_str().is_empty()) {
+    let raw = marker.as_os_str().as_encoded_bytes();
+    if !marker.is_absolute()
+        || marker.file_name().is_none()
+        || raw.ends_with(b"/")
+        || raw.ends_with(b"/.")
+        || raw.contains(&0)
+        || marker.components().any(|part| part == Component::ParentDir)
+    {
         return Err(format!(
             "pause_marker: expected an absolute file path, got {}",
             marker.display()

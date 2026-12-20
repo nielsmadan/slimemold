@@ -19,7 +19,7 @@ commands:
 --config defaults to /etc/watchdog/config.toml.
 
 exit status: 0 done; 1 nothing was changed; 2 usage error;
-3 the pause or resume took effect, but writing the marker or one of its commands failed.";
+3 a marker or service change took effect, but the operation could not complete.";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -100,9 +100,7 @@ fn main() -> ExitCode {
         }),
         Command::Pause { reason } => killswitch::pause(&config, &who(), reason, now)
             .map(|outcomes| print_outcomes(&outcomes)),
-        Command::Resume => {
-            killswitch::resume(&config, now).map(|outcomes| print_outcomes(&outcomes))
-        }
+        Command::Resume => killswitch::resume(&config).map(|outcomes| print_outcomes(&outcomes)),
         Command::Status { json } => killswitch::status(&config, now).map(|status| {
             if json {
                 println!(

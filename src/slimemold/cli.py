@@ -27,7 +27,6 @@ from slimemold import (
     attempt_start,
     callboard_routes,
     clock_install,
-    codex_dispatch,
     cycle,
     cycle_force,
     cycle_gate,
@@ -36,6 +35,7 @@ from slimemold import (
     cycle_request_start,
     cycle_shutdown,
     cycle_start,
+    dispatch_observation,
     failure_preview,
     launch_retention,
     leftover_alerts,
@@ -1456,7 +1456,7 @@ def run_spore_close(args: argparse.Namespace) -> int:
 
 
 def retirement_caller(directory: Path, bindings: Path) -> Callable[[], str]:
-    dispatch = codex_dispatch.store_identity(directory)
+    dispatch = dispatch_observation.store_identity(directory)
     if dispatch is None:
         raise ValueError("dispatch state is missing")
 
@@ -1473,7 +1473,9 @@ def retirement_caller(directory: Path, bindings: Path) -> Callable[[], str]:
     def lead() -> str:
         before = binding_identity()
         agent = calling_agent(bindings)
-        if before != binding_identity() or dispatch != codex_dispatch.store_identity(directory):
+        if before != binding_identity() or dispatch != dispatch_observation.store_identity(
+            directory
+        ):
             raise ValueError("the fleet stores changed while checking the calling lead")
         return agent
 

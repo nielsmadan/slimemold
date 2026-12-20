@@ -43,8 +43,8 @@ def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str])
     owner, harness = row
     if owner != lead:
         raise ValueError("only the dispatching lead can close this receipt")
-    if harness not in ("codex", "pi"):
-        raise ValueError("spore close currently requires a Codex or Pi spore")
+    if harness not in ("codex", "pi", "claude"):
+        raise ValueError("spore close requires a supported harness")
 
     def confirm_lead() -> None:
         if caller() != lead:

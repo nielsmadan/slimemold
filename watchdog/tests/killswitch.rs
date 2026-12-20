@@ -105,14 +105,14 @@ fn pause_needs_no_readable_state() {
 }
 
 #[test]
-fn a_marker_that_cannot_be_written_still_runs_the_pause_commands() {
+fn a_missing_marker_directory_still_runs_the_pause_commands() {
     let fake = Fake::new("0.2.0");
     let config = fake.config();
     fs::remove_dir(fake.path("marker")).unwrap();
     let outcomes = killswitch::pause(&config, "niels", None, DEPLOYED).unwrap();
     assert_eq!((outcomes.failed, outcomes.took_effect), (true, true));
     assert!(
-        outcomes.lines[0].starts_with("FAILED to write the pause marker"),
+        outcomes.lines[0].starts_with("FAILED to check the pause marker"),
         "{outcomes:?}"
     );
     assert_eq!(fake.log("killswitch.log"), "pause\n");
@@ -144,7 +144,7 @@ fn resume_removes_the_marker_and_runs_the_resume_commands() {
     let fake = Fake::new("0.2.0");
     let config = fake.config();
     killswitch::pause(&config, "niels", None, DEPLOYED).unwrap();
-    let outcomes = killswitch::resume(&config, DEPLOYED).unwrap();
+    let outcomes = killswitch::resume(&config).unwrap();
     assert_eq!(outcomes.lines[0], "resumed");
     assert!(!fake.marker().exists());
     assert_eq!(fake.log("killswitch.log"), "pause\nresume\n");
@@ -163,10 +163,7 @@ fn resume_lifts_a_marker_it_cannot_read() {
             .map(|p| p.by),
         Some("unknown".into())
     );
-    assert_eq!(
-        killswitch::resume(&config, DEPLOYED).unwrap().lines[0],
-        "resumed"
-    );
+    assert_eq!(killswitch::resume(&config).unwrap().lines[0], "resumed");
     assert!(!fake.marker().exists());
 }
 
@@ -175,7 +172,7 @@ fn resume_when_not_paused_does_nothing() {
     let fake = Fake::new("0.2.0");
     let config = fake.config();
     assert_eq!(
-        killswitch::resume(&config, DEPLOYED).unwrap().lines,
+        killswitch::resume(&config).unwrap().lines,
         vec!["not paused".to_string()]
     );
     assert_eq!(fake.log("killswitch.log"), "");

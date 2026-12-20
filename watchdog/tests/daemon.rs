@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use watchdog::daemon::step;
 use watchdog::killswitch;
 use watchdog::store::Store;
-use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Stage, Verdict};
+use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Span, Stage, Verdict};
 
 fn last_good_at(fake: &Fake, version: &str) {
     let config = fake.config();
@@ -348,11 +348,182 @@ fn a_deploy_while_paused_is_checked_after_resume() {
     assert_eq!(state(&fake).deploy.unwrap().selfcheck, None);
     assert_eq!(fake.log("rollbacks.log"), "");
 
-    killswitch::resume(&config, DEPLOYED).unwrap();
+    killswitch::resume(&config).unwrap();
     let resumed = step(&config, DEPLOYED + 300).unwrap();
     assert!(matches!(resumed.verdict, Verdict::Withheld { .. }));
     assert_eq!(alert_events(&fake), ["rollback_withheld"]);
     assert_eq!(fake.log("rollbacks.log"), "");
+}
+
+#[test]
+fn an_unavailable_marker_directory_preserves_a_pause_until_a_verified_observation() {
+    for restore_marker in [false, true] {
+        let fake = Fake::new("0.2.0");
+        let mut config = fake.config();
+        let marker_dir = fake.path("marker");
+        let moved_dir = fake.path("offline");
+        let state_path = config.state_dir.join("state.json");
+        let previous = json!({
+            "schema_version": 1,
+            "deploy": {"version": "0.2.0", "detected_at": DEPLOYED},
+            "pauses": [{"start": DEPLOYED + 10, "seen": DEPLOYED + 20, "end": null}]
+        })
+        .to_string();
+        fs::create_dir(&config.state_dir).unwrap();
+        fs::write(&state_path, &previous).unwrap();
+        killswitch::pause(&config, "operator", None, DEPLOYED + 10).unwrap();
+        fs::rename(&marker_dir, &moved_dir).unwrap();
+
+        let version = fake.write_script(
+            "tracked-version",
+            "#!/bin/sh\necho version >> \"$(dirname \"$0\")/probes.log\"\necho 'slimemold 0.2.0'\n",
+        );
+        config.commands.version = vec![version.display().to_string()];
+        for now in [DEPLOYED + 30, DEPLOYED + 40] {
+            let error = step(&config, now).unwrap_err();
+            assert!(
+                error.starts_with("cannot verify pause marker directory"),
+                "{error}"
+            );
+        }
+        let unknown = killswitch::status(&config, DEPLOYED + 40).unwrap();
+        assert_eq!(
+            (
+                unknown.stage,
+                unknown.deploy_version.as_deref(),
+                unknown.window_ends_at
+            ),
+            (Stage::CantJudge, Some("0.2.0"), None)
+        );
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), previous);
+        assert_eq!(fake.log("probes.log"), "");
+        assert_eq!(alert_events(&fake), Vec::<String>::new());
+        assert_eq!(fake.log("rollbacks.log"), "");
+
+        if !restore_marker {
+            fs::remove_file(moved_dir.join("paused")).unwrap();
+        }
+        fs::rename(&moved_dir, &marker_dir).unwrap();
+        fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+        fake.health("0.2.0", "health_ok", 0);
+
+        let restored_at = DEPLOYED + 50;
+        assert_eq!(
+            step(&config, restored_at).unwrap().verdict,
+            Verdict::HealthySoFar
+        );
+        let state = state(&fake);
+        let (seen, end) = if restore_marker {
+            (restored_at, None)
+        } else {
+            (DEPLOYED + 20, Some(DEPLOYED + 20))
+        };
+        assert_eq!(
+            state.pauses,
+            [Span {
+                start: DEPLOYED + 10,
+                seen,
+                end
+            }]
+        );
+        let deploy = state.deploy.unwrap();
+        assert_eq!(
+            deploy.selfcheck,
+            (!restore_marker).then_some(SelfCheckResult::Passed)
+        );
+        assert_eq!(fake.log("probes.log"), "version\n");
+    }
+}
+
+#[test]
+fn losing_the_marker_directory_during_a_probe_discards_the_sample() {
+    let fake = Fake::new("0.1.0");
+    last_good_at_0_1_0(&fake);
+    let mut config = fake.config();
+    fake.set_version("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    fake.health("0.2.0", "health_ok", 0);
+    step(&config, DEPLOYED).unwrap();
+    fake.health("0.2.0", "health_launchd_failure", 0);
+    fake.health_code("0.2.0", 1);
+    let offline = fake.write_script(
+        "losing-health",
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nmv marker offline && exec ./slimemold health --json\n",
+    );
+    let health = config.commands.health.clone();
+    config.commands.health = vec![offline.display().to_string()];
+    let before = fs::read(config.state_dir.join("state.json")).unwrap();
+
+    let error = step(&config, DEPLOYED + 3_600).unwrap_err();
+    assert!(
+        error.starts_with("cannot verify pause marker directory"),
+        "{error}"
+    );
+    assert!(fake.path("offline").is_dir());
+    assert_eq!(
+        fs::read(config.state_dir.join("state.json")).unwrap(),
+        before
+    );
+    assert_eq!(alert_events(&fake), Vec::<String>::new());
+    assert_eq!(fake.log("rollbacks.log"), "");
+
+    fs::rename(fake.path("offline"), fake.path("marker")).unwrap();
+    config.commands.health = health;
+    let resumed = step(&config, DEPLOYED + 3_610).unwrap();
+    assert!(matches!(resumed.verdict, Verdict::Withheld { ref to, .. } if to == "0.1.0"));
+    assert_eq!(alert_events(&fake), ["rollback_withheld"]);
+    assert_eq!(fake.log("rollbacks.log"), "");
+}
+
+#[test]
+fn losing_the_marker_directory_during_a_failed_version_probe_holds_its_alert() {
+    let fake = Fake::new("0.1.0");
+    last_good_at_0_1_0(&fake);
+    let mut config = fake.config();
+    let offline = fake.write_script(
+        "losing-version",
+        "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nmv marker offline\nexit 1\n",
+    );
+    config.commands.version = vec![offline.display().to_string()];
+    let state_path = config.state_dir.join("state.json");
+    let before = fs::read(&state_path).unwrap();
+
+    let error = step(&config, DEPLOYED).unwrap_err();
+    assert!(
+        error.starts_with("cannot verify pause marker directory"),
+        "{error}"
+    );
+    assert!(fake.path("offline").is_dir());
+    assert_eq!(fs::read(state_path).unwrap(), before);
+    assert_eq!(alert_events(&fake), Vec::<String>::new());
+    assert_eq!(fake.log("rollbacks.log"), "");
+}
+
+#[test]
+fn a_marker_seen_during_a_failed_version_probe_is_recorded() {
+    let fake = Fake::new("0.1.0");
+    let mut config = fake.config();
+    let pausing = fake.write_script(
+        "pausing-version",
+        &format!(
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\necho '{{\"by\":\"operator\",\"at\":{DEPLOYED},\"reason\":null}}' > marker/paused\nexit 1\n"
+        ),
+    );
+    config.commands.version = vec![pausing.display().to_string()];
+
+    assert!(matches!(
+        step(&config, DEPLOYED + 10).unwrap().verdict,
+        Verdict::CantJudge { .. }
+    ));
+    assert_eq!(
+        state(&fake).pauses,
+        [Span {
+            start: DEPLOYED,
+            seen: DEPLOYED + 10,
+            end: None
+        }]
+    );
+    assert_eq!(alert_events(&fake), ["cant_judge"]);
 }
 
 #[test]
@@ -395,7 +566,7 @@ fn a_pause_during_a_poll_does_not_change_the_manual_rollback_requirement() {
     assert_eq!(fake.log("rollbacks.log"), "");
     assert_eq!(alert_events(&fake), ["rollback_withheld"]);
 
-    killswitch::resume(&config, DEPLOYED + 3_700).unwrap();
+    killswitch::resume(&config).unwrap();
     let resumed = step(&fake.config(), DEPLOYED + 3_900).unwrap();
     assert_eq!(resumed.verdict, report.verdict);
     assert_eq!(alert_events(&fake), ["rollback_withheld"]);

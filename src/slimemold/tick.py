@@ -196,8 +196,7 @@ class Dispatch:
             if intent and intent.generation
             else self.backend.inspect(agent)
         )
-        replacing = slot.job.action == "restart" and intent is not None and intent.old is not None
-        if not replacing and not view.blocked and view.live is None:
+        if not issued(intent) and not view.blocked and view.live is None:
             for prior in self.journal.pending_restarts(agent, apart_from=slot):
                 if (
                     prior.old in view.seen
