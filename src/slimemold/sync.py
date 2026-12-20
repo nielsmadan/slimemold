@@ -130,13 +130,19 @@ def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def daily(time: str) -> str:
+    hour, minute = map(int, time.split(":"))
+    return f"{minute} {hour} * * *"
+
+
 def schedule_rows(agent: Agent) -> list[str]:
     rows = []
     if agent.restart is not None:
-        hour, minute = map(int, agent.restart.split(":"))
-        rows.append({"agent": agent.name, "action": "restart", "cron": f"{minute} {hour} * * *"})
+        rows.append({"agent": agent.name, "action": "restart", "cron": daily(agent.restart)})
     if agent.keepalive:
         rows.append({"agent": agent.name, "action": "launch", "cron": "*/30 * * * *"})
+    if agent.wake is not None:
+        rows.append({"agent": agent.name, "action": "launch", "cron": daily(agent.wake)})
     return [json.dumps(row) + "\n" for row in rows]
 
 
