@@ -97,7 +97,7 @@ match program, args:
         reply = {**ok, "sessions": [{"session_id": sid, "agent": None, "harness": harness,
                                     "reachable": True, "route": {"pi": "pi-extension",
                                     "claude": "claude-relay"}[harness]}]}
-    case "bellhop", ["send", "--key", key, target, body, "--json"] if target == sid:
+    case "bellhop", ["send", "--key", key, target, body, "--session-only", "--json"] if target == sid:
         Path("delivery.json").write_text(json.dumps({"key": key, "body": body, "session": target}))
         if Path("start-unavailable").exists():
             raise SystemExit(1)
