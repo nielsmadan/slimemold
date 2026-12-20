@@ -90,7 +90,7 @@ FAILURES = ("error", "overdue", "ring-failed", "refused", "failed")
 
 
 def outcome_class(raw: str) -> str:
-    if raw in (*FAILURES, "worker-ledger-unread", "worker-ledger-unwritten"):
+    if raw in (*FAILURES, "worker-ledger-unread", "worker-ledger-unwritten", "worker-idle-error"):
         return "error"
     if raw in ("paused", "busy", "busy-lock", "disabled", "restart-window", "preview", "ignored"):
         return "skipped"
@@ -134,6 +134,7 @@ def poll_subject(body: Mapping[str, object]) -> Document:
     repo, number, finding = string(body, "repo"), body.get("number"), string(body, "kind")
     return {
         **({} if repo is None else {"repo": repo}),
+        **{k: v for k in ("task", "attempt") if (v := string(body, k)) is not None},
         **({"number": number} if type(number) is int else {}),
         **({} if finding is None else {"finding": finding}),
         **({} if (worker := string(body, "worker")) is None else {"worker": worker}),

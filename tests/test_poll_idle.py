@@ -1,0 +1,501 @@
+import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from poll_worker_fixture import ATTEMPT, Field, row, snap
+from slimemold import cli, poll_idle, service_policy
+from slimemold.clock_io import ServiceError, Services
+from slimemold.poll_memory import Notice
+from slimemold.schedule import Cron, Job
+from slimemold.sync import Settings, load_settings
+from test_poll_send import World, pull
+
+NOW = 1_800_000_000
+TEXT = f"project/task (attempt {ATTEMPT}) has been idle for 15 minutes."
+SYNC = """
+agents_dir = "."
+prompt_dir = "."
+wrapper_dir = "."
+bellhop_config = "."
+default_cwd = "."
+clock_recipients = ["lead"]
+[homes]
+"""
+
+
+class Clock(World):
+    def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
+        super().__init__(path, patch)
+        self.now = NOW
+        self.switch = path / poll_idle.CONFIG
+        self.switch.touch()
+        self.sync = path / "config/slimemold/config.toml"
+        self.sync.parent.mkdir(parents=True)
+        self.sync.write_text(SYNC)
+        self.field = Field(snapshot=snap(row(task="project/task", pulls=[])))
+        self.native("idle")
+        patch.setattr(time, "time", lambda: self.now)
+        patch.setattr(poll_idle, "probe", lambda env: self.field.call)
+        patch.setattr(poll_idle, "processes", self.field.processes)
+        patch.setattr(poll_idle, "read_snapshot", lambda directory: self.field.snapshot)
+        patch.setattr(poll_idle, "read_version", lambda directory: self.field.version)
+
+    def native(self, phase: str, *, ago: int = 900, subagents: int = 0) -> None:
+        self.field.native[0].update(
+            phase=phase,
+            observedAt=datetime.fromtimestamp(self.now - ago, UTC).isoformat(),
+            activity={"subagents": subagents},
+        )
+
+    def preview(self) -> int:
+        return cli.main(["poll", "--config", str(self.config), "--state-dir", str(self.state)])
+
+    def service(self, patch: pytest.MonkeyPatch) -> None:
+        paths = cli.ClockPaths(
+            self.sync.parent.parent.parent, self.sync.parent.parent, self.state, {}
+        )
+        self.config.rename(self.sync.with_name("poll.toml"))
+        self.switch.rename(self.sync.with_name(poll_idle.CONFIG))
+        patch.setattr(cli, "clock_paths", lambda args: paths)
+        patch.setattr(cli, "service_paths", lambda p: p)
+        patch.setattr(
+            service_policy,
+            "installed_policy",
+            lambda: service_policy.ClockPolicy(frozenset({"lead"})),
+        )
+
+    def ledger(self) -> poll_idle.Ledger:
+        return poll_idle.load(self.state / poll_idle.NAME)
+
+
+@pytest.fixture
+def clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Clock:
+    return Clock(tmp_path, monkeypatch)
+
+
+def test_periods_and_history(clock: Clock, capsys: pytest.CaptureFixture[str]) -> None:
+    clock.switch.write_text("idle_minutes = 2")
+    clock.native("idle", ago=119)
+    assert clock.preview() == 0
+    assert capsys.readouterr().out == ""
+    assert clock.run() == 0
+    assert clock.dms == []
+    capsys.readouterr()
+    clock.now += 1
+    assert clock.preview() == 0
+    event = json.loads(capsys.readouterr().out)
+    assert (event["kind"], event["to"], event["task"], event["attempt"], event["idle_minutes"]) == (
+        "worker-idle",
+        ["lead"],
+        "project/task",
+        ATTEMPT,
+        2,
+    )
+    assert [clock.run(), clock.run()] == [0, 0]
+    assert clock.dms == [("lead", TEXT.replace("15 minutes", "2 minutes"))]
+    assert cli.main(["trace", event["trigger"], "--state-dir", str(clock.state)]) == 0
+    trace = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert trace["trigger"]["target"] == "lead"
+    clock.native("idle", ago=0)
+    clock.now += 900
+    assert clock.run() == 0
+    assert len(clock.dms) == 1
+    clock.native("working", ago=0)
+    assert clock.run() == 0
+    clock.native("idle", ago=0)
+    assert clock.run() == 0
+    assert len(clock.dms) == 1
+    clock.now += 900
+    assert [clock.run(), clock.run()] == [0, 0]
+    assert clock.dms[1:] == [("lead", TEXT)]
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "working",
+        "children",
+        "claimed",
+        "finish",
+        "dropped",
+        "retired",
+        "not-ready",
+        "missing",
+        "pin",
+        "recipient",
+    ],
+)
+def test_pending_withdrawn(clock: Clock, cause: str, capsys: pytest.CaptureFixture[str]) -> None:
+    clock.refuse = ServiceError("fixture")
+    assert clock.run() == 0
+    assert [n.tries for n in clock.ledger().pending] == [1]
+    clock.refuse = None
+    if cause == "working":
+        clock.native("working")
+    elif cause == "children":
+        clock.native("idle", subagents=1)
+    elif cause == "missing":
+        clock.field.native.clear()
+    elif cause == "pin":
+        clock.field.table.clear()
+    elif cause == "recipient":
+        clock.sync.write_text(SYNC.replace('"lead"', '"other"'))
+    else:
+        changes: dict[str, dict[str, object]] = {
+            "claimed": {"pulls": [{"repo": "o/n", "number": 2}]},
+            "finish": {"state": "finish_requested"},
+            "dropped": {"dropped": True},
+            "retired": {"retirement": "requested"},
+            "not-ready": {"readiness": "pending"},
+        }
+        clock.field.snapshot = snap({**row(task="project/task", pulls=[]), **changes[cause]})
+    capsys.readouterr()
+    assert clock.preview() == 0
+    assert capsys.readouterr().out == ""
+    assert clock.run() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "withdrawn"
+    assert (clock.ledger().pending, clock.dms) == ((), [])
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "unreadable store",
+        "changed store",
+        "HLS down",
+        "ambiguous",
+        "invalid date",
+        "negative date",
+        "no processes",
+        "unknown children",
+        "bad task",
+    ],
+)
+def test_uncertain_evidence_holds_retry(clock: Clock, cause: str) -> None:
+    clock.refuse = ServiceError("fixture")
+    assert clock.run() == 0
+    clock.refuse = None
+    if cause == "unreadable store":
+        clock.field.snapshot = None
+    elif cause == "changed store":
+        clock.field.version = None
+    elif cause == "HLS down":
+        clock.field.broken = TimeoutError()
+    elif cause == "ambiguous":
+        clock.field.native *= 2
+    elif cause == "invalid date":
+        clock.field.native[0]["observedAt"] = "bad date"
+    elif cause == "negative date":
+        clock.field.native[0]["observedAt"] = "1969-12-01T00:00:00Z"
+    elif cause == "no processes":
+        clock.field.lost_table = OSError()
+    elif cause == "unknown children":
+        clock.field.native[0]["activity"] = {}
+    elif cause == "bad task":
+        clock.field.snapshot = snap(row(task="project/bad task", pulls=[]))
+    assert clock.run() == 0
+    assert clock.dms == []
+    assert [n.tries for n in clock.ledger().pending] == [1]
+
+
+def test_fresh_check_before_send(clock: Clock) -> None:
+    clock.field.on_probe = lambda: clock.native("working") if len(clock.field.probes) == 2 else None
+    assert clock.run() == 0
+    assert (clock.ledger().pending, clock.dms) == ((), [])
+
+
+def test_no_config(clock: Clock, capsys: pytest.CaptureFixture[str]) -> None:
+    clock.switch.unlink()
+    assert [clock.preview(), clock.run()] == [0, 0]
+    assert (clock.field.probes, clock.dms) == ([], [])
+    assert json.loads(capsys.readouterr().out)["status"] == "baseline"
+    assert not (clock.state / poll_idle.NAME).exists()
+
+
+def test_exhaustion_preserves_ordinary_round(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = []
+
+    def board(*args: str) -> dict[str, object]:
+        if args[0] == "dm" and args[2] == TEXT:
+            attempts.append(args[2])
+            raise ServiceError("fixture")
+        return clock.board(*args)
+
+    monkeypatch.setattr(Services, "board", staticmethod(board))
+    assert [clock.run(), clock.run()] == [0, 0]
+    assert [n.tries for n in clock.ledger().pending] == [2]
+    clock.pulls = (pull(),)
+    assert [clock.run(), clock.run()] == [1, 0]
+    assert attempts == [TEXT] * 3
+    assert [to for to, _ in clock.dms] == ["enki"]
+    assert clock.memory().pending == ()
+
+
+def test_stored_receipt(clock: Clock) -> None:
+    clock.wake, clock.handed = "pending", "bh_0123456789ab"
+    assert clock.run() == 0
+    assert [n.message for n in clock.ledger().pending] == ["cb_0123456789ab"]
+    clock.receipts[0]["ping_state"] = "sent"
+    assert [clock.run(), clock.run()] == [0, 0]
+    assert clock.dms == [("lead", TEXT)]
+    assert clock.asked == ["cb_0123456789ab"]
+
+
+@pytest.mark.parametrize("reason", ["paused", "restart-window"])
+def test_clock_holds_then_sends(clock: Clock, reason: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock.service(monkeypatch)
+    decision = service_policy.StartDecision("paused" if reason == "paused" else "allowed", "")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
+    jobs = [Job("lead", "restart", Cron.parse("* * * * *"))] if reason == "restart-window" else []
+    monkeypatch.setattr(cli, "scheduled", lambda schedule: jobs)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert clock.dms == []
+    assert [n.tries for n in clock.ledger().pending] == [0]
+    decision = service_policy.StartDecision("allowed", "")
+    jobs.clear()
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert clock.dms == [("lead", TEXT)]
+
+
+def test_pause_during_final_sync_read_holds_until_unpaused(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.service(monkeypatch)
+    marker = tmp_path / "paused"
+    policy = service_policy.ClockPolicy(frozenset({"lead"}), marker)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    monkeypatch.setattr(service_policy, "require_protected_directory", lambda *args: None)
+
+    def pause_on_final_read(path: Path, *, account_home: Path | None = None) -> Settings:
+        settings = load_settings(path, account_home=account_home)
+        if path == clock.sync and len(clock.field.probes) == 2:
+            marker.touch()
+        return settings
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "load_settings", pause_on_final_read)
+        assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert marker.is_file()
+    assert clock.dms == []
+    assert [n.tries for n in clock.ledger().pending] == [0]
+    marker.unlink()
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert clock.dms == [("lead", TEXT)]
+    assert clock.ledger().pending == ()
+
+
+def test_permission_gap_does_not_repeat(clock: Clock) -> None:
+    assert clock.run() == 0
+    clock.sync.write_text(SYNC.replace('"lead"', '"other"'))
+    assert clock.run() == 0
+    clock.sync.write_text(SYNC)
+    assert clock.run() == 0
+    clock.switch.unlink()
+    assert clock.run() == 0
+    clock.switch.touch()
+    assert clock.run() == 0
+    assert clock.dms == [("lead", TEXT)]
+
+
+@pytest.mark.parametrize("cause", ["switch", "lead"])
+def test_removed_during_last_probe(clock: Clock, cause: str) -> None:
+    def change() -> None:
+        if len(clock.field.probes) == 2:
+            if cause == "switch":
+                clock.switch.unlink()
+            else:
+                clock.sync.write_text(SYNC.replace('"lead"', '"other"'))
+
+    clock.field.on_probe = change
+    assert clock.run() == 0
+    assert clock.dms == []
+
+
+@pytest.mark.parametrize("cause", ["switch", "HLS", "dispatch"])
+def test_accepted_receipt_settles_without_eligibility(clock: Clock, cause: str) -> None:
+    clock.wake, clock.handed = "pending", "bh_0123456789ab"
+    assert clock.run() == 0
+    if cause == "switch":
+        clock.switch.unlink()
+    elif cause == "HLS":
+        clock.field.broken = TimeoutError()
+    else:
+        clock.field.snapshot = None
+    clock.receipts[0]["ping_state"] = "sent"
+    assert clock.run() == 0
+    assert clock.ledger().pending == ()
+    assert clock.dms == [("lead", TEXT)]
+    assert clock.asked == ["cb_0123456789ab"]
+
+
+def test_new_period_preview_while_old_receipt_waits(
+    clock: Clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock.wake, clock.handed = "pending", "bh_0123456789ab"
+    assert clock.run() == 0
+    (old,) = clock.ledger().pending
+    clock.native("working", ago=0)
+    assert clock.run() == 0
+    clock.native("idle", ago=0)
+    clock.now += 900
+    capsys.readouterr()
+    assert clock.preview() == 0
+    trigger = json.loads(capsys.readouterr().out)["trigger"]
+    assert trigger != old.trigger_id
+    clock.wake = "sent"
+    assert clock.run() == 0
+    assert cli.main(["trace", trigger, "--state-dir", str(clock.state)]) == 0
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["trigger"]["target"] == "lead"
+
+
+def test_invalid_config_and_ledger_are_visible(
+    clock: Clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clock.switch.write_text("idle_minutes = false")
+    assert clock.preview() == 1
+    assert "worker-idle.toml" in capsys.readouterr().err
+    assert clock.run() == 1
+    clock.switch.write_text("")
+    (clock.state / poll_idle.NAME).write_text("broken")
+    assert clock.run() == 1
+    assert clock.dms == []
+
+
+def test_receipts_not_reached_go_first_next_time(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.field.snapshot = snap()
+    assert clock.run() == 0
+    receipts = tuple(
+        Notice(
+            "lead", poll_idle.KIND, "project/task", None, f"{i:032x}-123", message=f"cb_{i:012x}"
+        )
+        for i in range(1, 21)
+    )
+    poll_idle.save(clock.state / poll_idle.NAME, poll_idle.Ledger(receipts))
+    monotonic = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic[0])
+
+    def board(*args: str) -> dict[str, object]:
+        assert args[0] == "receipts"
+        clock.asked.append(args[1])
+        monotonic[0] += 10
+        return {
+            "receipts": [
+                {"recipient": "lead", "ping_state": "pending", "bellhop_id": "bh_0123456789ab"}
+            ]
+        }
+
+    monkeypatch.setattr(Services, "board", staticmethod(board))
+    assert clock.run() == 0
+    checked = len(clock.asked)
+    assert 0 < checked < len(receipts)
+    assert clock.ledger().pending == (*receipts[checked:], *receipts[:checked])
+    assert clock.run() == 0
+    assert clock.asked[checked] == receipts[checked].message
+
+
+def test_configured_check_writes_fail_independently(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save = poll_idle.save
+
+    def fail_settlement(path: Path, ledger: poll_idle.Ledger) -> None:
+        if ledger.closed:
+            raise OSError("fixture disk full")
+        save(path, ledger)
+
+    monkeypatch.setattr(poll_idle, "save", fail_settlement)
+    assert clock.run() == 1
+    assert clock.dms == [("lead", TEXT)]
+    assert clock.memory().pending == ()
+
+
+def test_administrator_revokes_recipient_during_probe(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.service(monkeypatch)
+    allowed = frozenset({"lead"})
+    monkeypatch.setattr(
+        service_policy, "installed_policy", lambda: service_policy.ClockPolicy(allowed)
+    )
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", ""),
+    )
+
+    def revoke() -> None:
+        nonlocal allowed
+        if len(clock.field.probes) == 2:
+            allowed = frozenset({"other"})
+
+    clock.field.on_probe = revoke
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert (clock.dms, clock.ledger().pending) == ([], ())
+
+
+def test_corrupt_ledger_reported_even_when_dispatch_unreadable(
+    clock: Clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert clock.run() == 0
+    (clock.state / poll_idle.NAME).write_text("invalid")
+    clock.field.snapshot = None
+    assert clock.preview() == 1
+    assert poll_idle.NAME in capsys.readouterr().err
+
+
+def test_invalid_config_still_settles_receipt(clock: Clock) -> None:
+    clock.wake, clock.handed = "pending", "bh_0123456789ab"
+    assert clock.run() == 0
+    clock.switch.write_text("idle_minutes = false")
+    clock.receipts[0]["ping_state"] = "sent"
+    assert clock.run() == 1
+    assert clock.ledger().pending == ()
+    assert clock.dms == [("lead", TEXT)]
+
+
+def test_missing_dispatch_preserves_reported_period(clock: Clock) -> None:
+    assert clock.run() == 0
+    original = clock.field.snapshot
+    clock.field.snapshot = {"version": {"incarnation": "absent", "revision": 0}, "attempts": []}
+    clock.field.version = clock.field.snapshot["version"]
+    assert clock.run() == 0
+    clock.field.snapshot = original
+    clock.field.version = snap()["version"]
+    assert clock.run() == 0
+    assert clock.dms == [("lead", TEXT)]
+
+
+def test_other_probe_outage_does_not_keep_removed_recipient(clock: Clock) -> None:
+    clock.refuse = ServiceError("fixture")
+    assert clock.run() == 0
+    assert len(clock.ledger().pending) == 1
+    clock.sync.write_text(SYNC.replace('"lead"', '"other"'))
+    clock.field.snapshot = snap(
+        row(task="project/task", pulls=[]),
+        row(task="project/another", attempt="ef" * 16, lead="other", pulls=[]),
+    )
+    clock.field.broken = TimeoutError()
+    clock.refuse = None
+    assert clock.run() == 0
+    assert (clock.ledger().pending, clock.dms) == ((), [])
+
+
+def test_dispatch_change_during_final_authorization_holds_send(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configured = cli.idle_recipients
+
+    def recipients(paths: cli.ClockPaths, allowed: frozenset[str] | None) -> frozenset[str]:
+        if len(clock.field.probes) == 2:
+            clock.field.version = snap(revision=4)["version"]
+        return configured(paths, allowed)
+
+    monkeypatch.setattr(cli, "idle_recipients", recipients)
+    assert clock.run() == 0
+    assert clock.dms == []
+    assert [n.tries for n in clock.ledger().pending] == [0]

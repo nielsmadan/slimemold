@@ -344,6 +344,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else one of the owners: which one follows from the commit and the owners' names, so it stays the same from run to run, does not depend on the order they are listed in, and varies from commit to commit. Once an owner has been told, or has a notice waiting to be delivered, no other owner is, unless that owner is taken out of the config |
 | `update-red` | a configured bot's open, non-draft update has failed checks and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
+| `worker-idle` | a verified worker with an open task, no claimed PR and intact launch processes has been idle for the configured interval | idle period | the agent that made the task request |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-spore) supplies a recipient for PR findings |
 
@@ -396,10 +397,11 @@ The poll keeps observations, pending deliveries, receipt attempts and recipients
 With `--apply`, each finding is sent once:
 
 - **Standalone messages:** Each `red-main`, `update-red` and `update-stuck` gets its own DM with the repository, kind, link, full commit, checks link and task key. The task key uses the lowercase repository name and is omitted if it exceeds 64 characters or fails dispatch’s name check. The target branch is included when its name passes a conservative ASCII ref check. The recipient can pass the whole message on unchanged.
+- **Idle workers:** each `worker-idle` gets its own DM with the dispatch task, attempt ID and idle minutes.
 - **Other findings to an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
 - **To the room:** a pull request waiting for `maintainer` is one message under its key, so the [alert sender](#alerts) can deduplicate retries.
 - **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) goes to that worker's session, not to its lead. See [A spore's own pull request](#a-spores-own-pull-request).
-- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency notifications use their separate first-observation rule above.
+- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency and idle-worker notifications can send on their first qualifying observation.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
 - **Failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. An agent that is not in `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
@@ -456,6 +458,24 @@ Limits:
 - **Told once per finding.** A finding withdrawn while Bellhop held its message can still reach the worker.
 
 The counts, keys and Bellhop IDs are kept in `poll-workers.json` beside `poll.json`, which stays as it was, so an older build reads it unchanged and tells the lead. An entry goes when its finding leaves the queue, also while the clock is paused, and the file goes with the last entry. A file that cannot be read starts empty, logged as `worker-ledger-unread`; then a finding the lead already has can be offered to the worker once more, and a message Bellhop still holds is sent a second time under a new key. When the key cannot be saved the finding goes to the lead unsent, and a file that cannot be written at the end of the run fails the run as `worker-ledger-unwritten`.
+
+### Idle workers
+
+To enable `worker-idle`, create `worker-idle.toml` beside `poll.toml`. An empty file uses the default. To change the interval, set a positive whole number of minutes:
+
+```toml
+idle_minutes = 15
+```
+
+The preview shows the project/task key, attempt ID, idle minutes, recipient and trigger. With `--apply`, the clock sends one standalone Callboard DM to the agent that made the task request. That agent must be in `clock_recipients`. For example:
+
+```text
+widgets/fix-layout (attempt 0123456789abcdef0123456789abcdef) has been idle for 18 minutes.
+```
+
+The poll checks that the worker verified startup, still has the same pinned processes and has neither claimed a PR nor reported a finish, drop or retirement. HooklineSinker must list its native session as running and idle with zero subagents. The interval starts at its `observedAt` timestamp. After a notice the poll must see the session working before another idle period can send one. Missing or uncertain evidence sends nothing. An unsent DM is withdrawn if the worker resumes work, disappears, ends, claims a PR or loses its configured recipient. Removing the idle config withdraws unsent notices. Already stored receipts still settle, including while worker observations are unavailable. Restart windows and a paused clock hold delivery. Each idle period gets one successfully settled notice, but a send whose outcome stays unknown can repeat up to the shared attempt limit.
+
+The check runs after the ordinary round, with its own lock, using time left in the poll budget. Five-second activity probes and the usual 12-second Callboard timeout must fit in the remaining budget. Configuration and ledger failures are reported after the ordinary round. Its queue and record of reported attempts live in `poll-worker-idle.json` in the clock state directory. Older builds ignore that file, the lock and the optional config. Rollback requires no files to be removed.
 
 ## Spore task requests
 

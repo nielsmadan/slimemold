@@ -186,10 +186,7 @@ def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process
     return table
 
 
-def reports_generation(
-    call: Call, harness: str, sid: str, pin: ProcessPin, *, settled: bool = False
-) -> bool:
-    report = call(("hooklinesinker", "sessions", "--json"))
+def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSON | None:
     if (
         type(report.get("protocol")) is not int
         or report["protocol"] != 1
@@ -211,7 +208,7 @@ def reports_generation(
         if session.get("id") == sid:
             matches.append(row)
     if not candidates and not matches:
-        return False
+        return None
     if len(candidates) != 1 or matches != candidates:
         raise RouteMismatch("native session does not uniquely match the pinned harness process")
     row = candidates[0]
@@ -223,6 +220,15 @@ def reports_generation(
         or row["protocol"] != 1
     ):
         raise RouteMismatch("native session reports a different process generation")
+    return row
+
+
+def reports_generation(
+    call: Call, harness: str, sid: str, pin: ProcessPin, *, settled: bool = False
+) -> bool:
+    row = generation_row(call(("hooklinesinker", "sessions", "--json")), harness, sid, pin)
+    if row is None:
+        return False
     if not settled:
         return True
     activity = row.get("activity")
