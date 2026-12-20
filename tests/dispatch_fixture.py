@@ -133,7 +133,7 @@ class Worker:
         assert (
             args[:3] == ("bellhop", "send", "--key")
             and args[4] == self.sid
-            and args[6:] == ("--json",)
+            and args[6:] == ("--session-only", "--json")
         )
         self.keys.append(args[3])
         self.challenge = args[5].split()[-1].removesuffix(".")

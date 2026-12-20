@@ -312,7 +312,7 @@ def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge:
     body = (
         f"Startup check for {launch.key[0]}. Answer attempt {attempt} with challenge {challenge}."
     )
-    args = ("bellhop", "send", "--key", key, sid, body, "--json")
+    args = ("bellhop", "send", "--key", key, sid, body, "--session-only", "--json")
     response = call(args)
     rejected = rejected_push(response)
     if not rejected:
