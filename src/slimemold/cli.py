@@ -127,6 +127,7 @@ from slimemold.poll_delivery import (
 )
 from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
+from slimemold.rules import synchronize_rules
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import Process, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -149,7 +150,7 @@ from slimemold.store import (
     recording,
     window,
 )
-from slimemold.sync import load_settings, replace_file, synchronize
+from slimemold.sync import load_settings, replace_file
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
@@ -284,6 +285,19 @@ def add_failure_preview(commands: "argparse._SubParsersAction[argparse.ArgumentP
     )
 
 
+def add_sync(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
+) -> None:
+    sync = commands.add_parser("sync", help="render agent launch config")
+    sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
+    sync.add_argument(
+        "--rules-commit", metavar="OID", help="install rules from this full local commit ID"
+    )
+    sync.add_argument(
+        "--overwrite-rules", action="store_true", help="take repository versions over local edits"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
@@ -293,9 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
         "prepare-rollback", help="verify pending Codex teardown before downgrading the clock"
     )
     rollback.add_argument("--state-dir", type=Path, required=True, help="clock journal directory")
-    sync = commands.add_parser("sync", help="render agent launch config")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
+    add_sync(commands, config_home)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
     source = clock.add_mutually_exclusive_group()
     source.add_argument("--config", type=Path, help="sync config (interactive only)")
@@ -2760,9 +2773,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return queries[args.command]()
     if args.command == "sync":
         try:
-            names = synchronize(load_settings(args.config))
+            names, lines = synchronize_rules(
+                load_settings(args.config),
+                args.config,
+                args.rules_commit,
+                overwrite=args.overwrite_rules,
+            )
         except (ValueError, OSError) as exc:
             print(f"slimemold sync: {exc}", file=sys.stderr)
             return 1
+        for line in lines:
+            print(line)
         print(f"Synced {len(names)} agents: {', '.join(names)}")
     return 0

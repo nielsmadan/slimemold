@@ -355,18 +355,36 @@ def check_output_collisions(outputs: list[tuple[str, Path]]) -> None:
             check_output_group(parents[identity], group)
 
 
-def synchronize(settings: Settings) -> list[str]:
+@dataclass(frozen=True)
+class SyncPlan:
+    names: list[str]
+    writes: list[tuple[Path, str]]
+
+    def write(self) -> None:
+        for path, contents in self.writes:
+            replace_file(path, contents)
+
+
+def plan_outputs(settings: Settings, extra: tuple[tuple[str, Path], ...] = ()) -> SyncPlan:
     agents = load_agents(settings.agents_dir)
     path = settings.bellhop_config
     outputs = [("bellhop config", path)]
     outputs.extend((f"prompt {agent.name}", prompt_path(settings, agent)) for agent in agents)
     if settings.schedule_file is not None:
         outputs.append(("schedule", settings.schedule_file))
-    check_output_collisions(outputs)
+    if extra:
+        parents = {output.parent.resolve() for _, output in outputs}
+        ancestors = {ancestor for parent in parents for ancestor in (parent, *parent.parents)}
+        for ancestor in ancestors:
+            for reserved in extra:
+                check_output_collisions([reserved, ("output parent", ancestor)])
+    check_output_collisions([*outputs, *extra])
     for agent in agents:
         prompt = prompt_path(settings, agent)
         if prompt.is_symlink():
             raise ValueError(f"refusing to replace symlink: {prompt}")
+        if prompt.exists() and not prompt.is_file():
+            raise ValueError(f"expected a regular prompt file: {prompt}")
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError(f"expected a regular bellhop config: {path}")
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
@@ -383,10 +401,15 @@ def synchronize(settings: Settings) -> list[str]:
         )
     ):
         raise ValueError(f"refusing to overwrite unmanaged schedule: {schedule}")
-    for agent in agents:
-        replace_file(prompt_path(settings, agent), agent.prompt)
+    writes = [(prompt_path(settings, agent), agent.prompt) for agent in agents]
     if merged != existing:
-        replace_file(path, merged)
+        writes.append((path, merged))
     if schedule is not None:
-        replace_file(schedule, render_schedule(agents))
-    return [a.name for a in agents]
+        writes.append((schedule, render_schedule(agents)))
+    return SyncPlan([a.name for a in agents], writes)
+
+
+def synchronize(settings: Settings) -> list[str]:
+    plan = plan_outputs(settings)
+    plan.write()
+    return plan.names
