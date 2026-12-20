@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import terminal, terminal_fork
+from slimemold import cycle_gate, terminal, terminal_fork
 from slimemold.cli import main
 from slimemold.self_exit import Process, processes
 
@@ -28,6 +28,12 @@ def setup_fork(
         {"PATH": str(tmp_path), "HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path)},
     )
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(
+        terminal_fork,
+        "processes",
+        lambda: {os.getpid(): Process(0, datetime.fromisoformat(START), "sh")},
+    )
+    monkeypatch.setattr(cycle_gate, "calling_agent", lambda *a: None)
     folder = tmp_path / "agents" / "cedar"
     folder.mkdir(parents=True)
     (folder / "agent.toml").write_text(
@@ -37,6 +43,11 @@ def setup_fork(
     config.write_text(
         'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
         'bellhop_config = "bellhop/config.toml"\ndefault_cwd = "."\n[homes]\npi = "pi"\n'
+    )
+    bellhop_config = tmp_path / "bellhop" / "config.toml"
+    bellhop_config.parent.mkdir()
+    bellhop_config.write_text(
+        f'[agents.cedar]\nharness = "pi"\nenv = {{ PI_CODING_AGENT_DIR = "{tmp_path / "pi"}" }}\n'
     )
     path = tmp_path / "pi" / "sessions" / "--project--" / f"2026_{SID}.jsonl"
     path.parent.mkdir(parents=True)
@@ -327,14 +338,31 @@ def test_uncertain_launch_error_is_shown_and_not_retried(
     assert entered == []
 
 
-def test_cli_with_synthetic_bellhop_reporter_and_launcher(tmp_path: Path) -> None:
-    process = processes()[os.getpid()]
+@pytest.fixture
+def synthetic_owner() -> object:
+    process = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        yield process.pid
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_cli_with_synthetic_bellhop_reporter_and_launcher(
+    tmp_path: Path, synthetic_owner: int
+) -> None:
+    process = processes()[synthetic_owner]
     folder = tmp_path / "agents" / "cedar"
     folder.mkdir(parents=True)
     (folder / "agent.toml").write_text('harness = "pi"\nmodel = "p/m"\neffort = "high"\n')
     config = tmp_path / "config.toml"
     config.write_text(
         'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\nbellhop_config = "config/bellhop/config.toml"\ndefault_cwd = "."\n[homes]\npi = "pi"\n'
+    )
+    bellhop_config = tmp_path / "config" / "bellhop" / "config.toml"
+    bellhop_config.parent.mkdir(parents=True)
+    bellhop_config.write_text(
+        f'[agents.cedar]\nharness = "pi"\nenv = {{ PI_CODING_AGENT_DIR = "{tmp_path / "pi"}" }}\n'
     )
     session_file = tmp_path / "pi" / "sessions" / "--project--" / f"2026_{SID}.jsonl"
     session_file.parent.mkdir(parents=True)
@@ -355,7 +383,7 @@ def test_cli_with_synthetic_bellhop_reporter_and_launcher(tmp_path: Path) -> Non
                 SID,
                 "live",
                 "-S /srv/fleet cedar:%1",
-                os.getpid(),
+                synthetic_owner,
                 None,
                 process.start.isoformat(),
             ),
@@ -369,9 +397,9 @@ def test_cli_with_synthetic_bellhop_reporter_and_launcher(tmp_path: Path) -> Non
                 "agent": "pi",
                 "running": True,
                 "remoteHost": None,
-                "session": {"id": SID, "transcriptPath": None},
+                "session": {"id": SID, "transcriptPath": str(session_file)},
                 "process": {
-                    "pid": os.getpid(),
+                    "pid": synthetic_owner,
                     "startedAt": process.start.isoformat(),
                     "host": socket.gethostname(),
                 },
@@ -390,7 +418,7 @@ def test_cli_with_synthetic_bellhop_reporter_and_launcher(tmp_path: Path) -> Non
     scripts = {
         "hooklinesinker": f"print({json.dumps(report)!r})",
         "tmx": f"print({json.dumps(reply)!r})",
-        "tmux": f'import sys\nargs=sys.argv[1:]\nif "list-panes" in args: print("%1 {os.getpid()} $1 cedar")\nelif "display-message" in args: print("$7 forked")\nelif args == ["attach-session", "-t", "$7"]: print("ENTERED $7")\nelse: sys.exit(9)',
+        "tmux": f'import sys\nargs=sys.argv[1:]\nif "list-panes" in args: print("%1 {synthetic_owner} $1 cedar")\nelif "display-message" in args: print("$7 forked")\nelif args == ["attach-session", "-t", "$7"]: print("ENTERED $7")\nelse: sys.exit(9)',
     }
     for name, body in scripts.items():
         path = tmp_path / name
@@ -456,3 +484,105 @@ def test_deeply_nested_launcher_response_is_refused(
     assert main(["fork", "cedar", "--config", str(config)]) == 1
     assert "a fork may have been created" in capsys.readouterr().err
     assert entered == []
+
+
+def test_fleet_agent_cannot_launch_user_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _, entered = setup_fork(tmp_path, monkeypatch)
+    monkeypatch.setattr(cycle_gate, "calling_agent", lambda *a: "cedar")
+    assert main(["fork", "cedar", "--config", str(config)]) == 1
+    assert entered == []
+    assert not (tmp_path / "args.json").exists()
+
+
+def test_session_environment_cannot_launch_user_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _, entered = setup_fork(tmp_path, monkeypatch)
+    monkeypatch.setitem(os.environ, "PI_SESSION_ID", SID)
+    assert main(["fork", "cedar", "--config", str(config)]) == 1
+    assert entered == []
+    assert not (tmp_path / "args.json").exists()
+
+
+@pytest.mark.parametrize("during_target", [False, True])
+def test_interrupt_warns_without_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    during_target: bool,
+) -> None:
+    config, _, entered = setup_fork(tmp_path, monkeypatch)
+    reply = {
+        "schema_version": 1,
+        "status": "started",
+        "harness": "pi",
+        "source_session_id": SID,
+        "tmux_session": "forked",
+        "tmux_target": "$7",
+    }
+    calls: list[object] = []
+
+    def interrupted(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if during_target and len(calls) == 1:
+            return subprocess.CompletedProcess([], 0, json.dumps(reply), "")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        main(["fork", "cedar", "--config", str(config)])
+    error = capsys.readouterr().err
+    assert "a fork may have been created" in error
+    if during_target:
+        assert "$7" in error
+    assert len(calls) == (2 if during_target else 1)
+    assert entered == []
+
+
+def test_other_store_with_same_uuid_is_not_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, source, entered = setup_fork(tmp_path, monkeypatch)
+    source.write_text(json.dumps({"type": "session", "id": SID}) + '\n{"marker":"live"}\n')
+    stale = tmp_path / "stale" / "sessions" / source.parent.name / source.name
+    stale.parent.mkdir(parents=True)
+    stale.write_text(json.dumps({"type": "session", "id": SID}) + '\n{"marker":"stale"}\n')
+    config.write_text(config.read_text().replace('pi = "pi"', 'pi = "stale"'))
+    assert main(["fork", "cedar", "--config", str(config)]) == 1
+    assert entered == []
+    assert not (tmp_path / "args.json").exists()
+
+
+def test_new_bellhop_config_with_null_report_path_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _, entered = setup_fork(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        terminal_fork,
+        "config_version",
+        lambda *_: (1, 1, 1, 2_000_000_000_000_000_000, 2_000_000_000_000_000_000),
+    )
+    assert main(["fork", "cedar", "--config", str(config)]) == 1
+    assert entered == []
+    assert not (tmp_path / "args.json").exists()
+
+
+def test_unbound_agent_ancestor_cannot_launch_user_fork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _, entered = setup_fork(tmp_path, monkeypatch)
+    record = {
+        "agent": "pi",
+        "running": True,
+        "remoteHost": None,
+        "session": {"id": SID},
+        "process": {"pid": os.getpid(), "startedAt": START},
+    }
+    monkeypatch.setattr(
+        terminal, "reported_sessions", lambda *a, **k: ({("pi", SID): [record]}, [])
+    )
+    assert main(["fork", "cedar", "--config", str(config)]) == 1
+    assert entered == []
+    assert not (tmp_path / "args.json").exists()

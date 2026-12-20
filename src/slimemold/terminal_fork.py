@@ -6,13 +6,15 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from uuid import UUID
 
-from slimemold import terminal
+from slimemold import cycle_gate, terminal
 from slimemold.bindings import binding_store
 from slimemold.layout import load_agents
 from slimemold.leftover_sessions import store_version
+from slimemold.self_exit import ancestors, processes
 from slimemold.sync import load_settings
 
 SYNTAX_ERROR = 2
@@ -93,6 +95,48 @@ def configured_bellhop(path: Path) -> None:
         raise ValueError("bellhop_config does not match the current bellhop instance")
 
 
+def config_version(path: Path) -> tuple[int, int, int, int, int]:
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def launch_home(path: Path, name: str, home: Path) -> tuple[int, int, int, int, int]:
+    version = config_version(path)
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    agents = terminal.part(data, "agents")
+    selected = terminal.part(agents, name)
+    configured = terminal.text(terminal.part(selected, "env"), "PI_CODING_AGENT_DIR")
+    if (
+        terminal.text(selected, "harness") != "pi"
+        or configured is None
+        or not Path(configured).expanduser().is_absolute()
+        or Path(configured).expanduser().resolve() != home.resolve()
+    ):
+        raise ValueError("Bellhop's Pi launch home does not match homes.pi")
+    if config_version(path) != version:
+        raise ValueError("Bellhop launch settings changed while checking; run it again")
+    return version
+
+
+def require_launch_age(
+    version: tuple[int, int, int, int, int],
+    binding: terminal.Binding,
+    first: terminal.Record,
+    second: terminal.Record,
+) -> None:
+    if (
+        terminal.part(first, "session").get("transcriptPath") is not None
+        and terminal.part(second, "session").get("transcriptPath") is not None
+    ):
+        return
+    identity = terminal.process_identity(binding)
+    if identity is None or max(version[3:]) >= int(identity[1].timestamp()) * 1_000_000_000:
+        raise ValueError(
+            "Bellhop launch settings do not predate the Pi process; restart the agent "
+            "or obtain reporter source-path evidence"
+        )
+
+
 def selection(args: argparse.Namespace) -> tuple[str, Path, Path]:
     settings = load_settings(terminal.config_path(args, os.environ))
     configured_bellhop(settings.bellhop_config)
@@ -119,6 +163,8 @@ def selection(args: argparse.Namespace) -> tuple[str, Path, Path]:
     home = settings.homes.get("pi")
     if home is None:
         raise ValueError("homes.pi is not configured")
+    config = settings.bellhop_config
+    config_seen = launch_home(config, args.name, home)
     path = source_file(home, sid, terminal.part(record, "session").get("transcriptPath"))
     cwd = Path(agent.cwd).expanduser() if agent.cwd else settings.default_cwd
     if not cwd.is_absolute():
@@ -130,6 +176,7 @@ def selection(args: argparse.Namespace) -> tuple[str, Path, Path]:
     if not cwd.is_dir():
         raise ValueError("agent working directory is not a directory")
     current_report = report(binding)
+    require_launch_age(config_seen, binding, record, current_report)
     if (
         source_file(home, sid, terminal.part(current_report, "session").get("transcriptPath"))
         != path
@@ -143,19 +190,54 @@ def selection(args: argparse.Namespace) -> tuple[str, Path, Path]:
         or not unique_binding(args.name, after, binding)
         or isinstance(terminal.place(args.name, before, after), str)
         or not terminal.bindings_unchanged(store, version)
+        or config_version(config) != config_seen
     ):
         raise ValueError("agent binding changed or could not be verified; run it again")
     return sid, path, cwd
 
 
-def run(args: argparse.Namespace) -> int:  # noqa: PLR0911
+def ensure_operator() -> None:
+    if not sys.stdin.isatty():
+        raise ValueError("an interactive terminal is required")
+    if any(
+        os.environ.get(key)
+        for key in ("PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")
+    ):
+        raise ValueError("called from an agent session; run it from your own terminal")
+    table = processes()
+    agent = cycle_gate.calling_agent(binding_store(os.environ), os.getpid(), table)
+    if agent is not None:
+        raise ValueError(f"called from fleet agent {agent!r}; run it from your own terminal")
+    chain = set(ancestors(os.getpid(), table))
+    reported, problems = terminal.reported_sessions(terminal.command, strict=True)
+    if problems:
+        raise ValueError("cannot verify the calling terminal")
+    if any(
+        binding.owner in chain and terminal.process_matches(binding, table)
+        for _, binding, _ in terminal.native_sessions(reported, socket.gethostname())
+    ):
+        raise ValueError("called from an agent session; run it from your own terminal")
+
+
+def run(args: argparse.Namespace) -> int:
     try:
-        if not sys.stdin.isatty():
-            raise ValueError("an interactive terminal is required")
+        ensure_operator()
         sid, source, cwd = selection(args)
     except (OSError, ValueError, RecursionError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"slimemold fork: {exc}", file=sys.stderr)
         return 1
+    target: list[str] = []
+    try:
+        return launch(sid, source, cwd, target)
+    except KeyboardInterrupt:
+        location = f" ({target[0]})" if target else ""
+        print(
+            f"slimemold fork: interrupted; a fork may have been created{location}", file=sys.stderr
+        )
+        raise
+
+
+def launch(sid: str, source: Path, cwd: Path, known_target: list[str]) -> int:
     try:
         result = subprocess.run(
             ["tmx", "fork", "pi", "--source-id", sid, "--source-file", str(source), "-C", str(cwd)],
@@ -217,6 +299,7 @@ def run(args: argparse.Namespace) -> int:  # noqa: PLR0911
         ):
             raise ValueError("invalid or unsuccessful launcher response")
         target = reply["tmux_target"]
+        known_target.append(target)
     except (ValueError, KeyError, RecursionError) as exc:
         print(f"slimemold fork: {exc}; a fork may have been created", file=sys.stderr)
         return 1
