@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-from slimemold import claims
+from slimemold import claims, retirement_record
 from slimemold.attempt_finish import Task, finish_writer, ready_caller
 from slimemold.attempt_readiness import Call
 from slimemold.poll import Repo, Settings
@@ -61,6 +61,8 @@ def closed(db: sqlite3.Connection, task: Task) -> str | None:
         and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", attempt).fetchone()
     ):
         return "has finished"
+    if retirement_record.requested(db, task.attempt_id):
+        return "has a retirement request"
     if (
         exists(db, "attempt_drops")
         and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", attempt).fetchone()

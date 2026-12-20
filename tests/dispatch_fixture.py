@@ -156,11 +156,15 @@ class Worker:
         return answer_startup(self.directory, self.attempt, self.challenge, self.call)
 
 
-def finish_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
+def ready_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(attempt_finish, "processes", lambda: worker.table)
     monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
     assert worker.check().state == "waiting"
     assert worker.answer().state == "ready"
+
+
+def finish_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
+    ready_worker(worker, monkeypatch)
     report = FinishReport("dropped", "Withdrawn", {"decision": "fixture decision"})
     return finish_attempt(
         worker.directory,

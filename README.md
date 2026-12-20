@@ -607,6 +607,53 @@ Close supports Codex and Pi and uses the same clock and Bellhop stores under `XD
 as `spore drop`. Only the dispatching lead can close a known finish receipt.
 Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs.
 
+### Retiring an unfinished Codex spore
+
+From the dispatching lead's bound session, pass the **attempt ID** from `spore start`:
+
+```sh
+slimemold spore retire ATTEMPT_ID
+```
+
+This records a retirement request for one ready, pinned Codex launch. It does not send a
+message, wake the worker, or ask it for another turn. The registered Codex host checks the
+same process generations, paired terminal, and native session as for `spore close` before
+queuing a graceful drain. The command never escalates to a forced stop.
+
+Retry with the same attempt ID to recover the same retirement receipt, including after a
+lost reply or a lead restart. The JSON contains `attempt`, `receipt`, `state` and `queued`:
+
+| State | What was recorded |
+|---|---|
+| `requested` | Request saved; no close acknowledgment or verified exit. |
+| `accepted` | The paired host queued the graceful close, but the original processes have not all been verified gone. |
+| `exited` | The controller independently verified that every original pinned process generation is gone. |
+
+`queued` reports whether a host acknowledgment was saved, even after exit. For example,
+`exited` with `queued: false` does not attribute the exit to the request. An incomplete
+process snapshot cannot verify exit. If the check fails after the request was saved,
+the command exits nonzero, prints the saved receipt and its last known state, and tells
+you to retry the same attempt ID.
+
+**The already-running Codex host must support retirement.** A host started with an older
+build reads only finish-close requests; upgrading the lead's CLI does not update that
+process. On such a live host retirement stays `requested` without an acknowledgment.
+That state also covers a capable host that has not verified the pinned pair. There is no
+fallback that resumes, replaces, or forces the worker to stop.
+
+Retirement is not a drop, an acceptance, or a finish. The dispatch, original session,
+claimed PRs, and any earlier evidence remain on record. After retirement, new PR findings
+for those claims go to the lead; previously sent or stored Bellhop messages are not recalled.
+If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
+it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
+can only be replayed by the original live worker. A retirement receipt cannot be used with
+`spore close`. This command does not support Pi or Claude.
+
+Retirement checks the lead and dispatch against the two stores under the same XDG state
+root. Use private, launcher-owned stores; symlinks under that root cannot substitute one
+fleet's store for another. This is a CLI ownership check, not an isolation boundary
+against software that can write those stores as the launcher user.
+
 ### Claiming pull requests
 
 From the ready worker session, say which pull requests belong to the task as you open them:
@@ -661,7 +708,7 @@ diagnosis or a permission to start one.
 
 Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.
 
-Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the current store format, which has no durable transition timestamps.
+Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the start and finish projection. A retirement adds a separate `retirement` field (`requested`, `accepted`, or `exited`) without changing that projection or making the attempt eligible for workload cleanup through finished-dispatch evidence.
 
 Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the repository in lower case, ordered by repository and number. `pulls` is empty before the first claim, and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether that session still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the whole snapshot unavailable. `dropped` is true once the lead recorded a drop for the attempt, which the `state` does not show before the attempt finishes.
 

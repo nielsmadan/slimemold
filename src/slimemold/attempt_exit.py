@@ -1,11 +1,12 @@
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from slimemold.attempt_members import ProcessPin, stored
+from slimemold.attempt_members import PinnedLaunch, ProcessPin, stored
 from slimemold.dispatch import checked_id, transaction
 from slimemold.leftover_sessions import Generation
-from slimemold.self_exit import processes
+from slimemold.self_exit import Process, processes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_exits (
@@ -22,6 +23,18 @@ class ExitCheck:
     @property
     def exited(self) -> bool:
         return not self.remaining
+
+
+def remaining_processes(launch: PinnedLaunch) -> tuple[ProcessPin, ...]:
+    return live_pins(launch, processes(), os.getpid())
+
+
+def live_pins(
+    launch: PinnedLaunch, table: Mapping[int, Process], observer: int
+) -> tuple[ProcessPin, ...]:
+    if observer not in table:
+        raise ValueError("incomplete process snapshot")
+    return tuple(pin for pin in launch.processes if Generation(pin.pid, pin.started_at).live(table))
 
 
 def verify_exit(directory: Path, finish_receipt: str) -> ExitCheck:
@@ -45,12 +58,7 @@ def verify_exit(directory: Path, finish_receipt: str) -> ExitCheck:
         if launch is None:
             raise ValueError("finished attempt has no pinned launch")
 
-    table = processes()
-    if os.getpid() not in table:
-        raise ValueError("incomplete process snapshot")
-    remaining = tuple(
-        pin for pin in launch.processes if Generation(pin.pid, pin.started_at).live(table)
-    )
+    remaining = remaining_processes(launch)
     with transaction(directory, initialize=False) as db:
         if remaining:
             if db.execute(lookup, (finish_receipt,)).fetchone():
