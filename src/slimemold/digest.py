@@ -55,6 +55,13 @@ class Backlog:
 
 
 @dataclass(frozen=True)
+class TaskBoard:
+    finished: Sequence[str]
+    open: Sequence[str] | None
+    batch: str | None = None
+
+
+@dataclass(frozen=True)
 class Sources:
     files: Mapping[str, Sequence[str]]
     backlog: Backlog | None
@@ -62,6 +69,7 @@ class Sources:
     updates: Mapping[str, Entry] = field(default_factory=dict)
     maintainer_label: str | None = None
     merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
+    tasks: TaskBoard | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,7 @@ class Pending:
     room: str
     text: str
     seen: Mapping[str, Sequence[str]]
+    task_batch: str | None = None
 
 
 @dataclass(frozen=True)
@@ -142,7 +151,10 @@ def pending_from(value: object) -> Pending | None:
         or not names_by_directory(value.get("seen"))
     ):
         raise ValueError("invalid pending digest")
-    return Pending(value["date"], value["room"], value["text"], value["seen"])
+    batch = value.get("task_batch")
+    if batch is not None and not (isinstance(batch, str) and re.fullmatch(r"[0-9a-f]{64}", batch)):
+        raise ValueError("invalid pending task batch")
+    return Pending(value["date"], value["room"], value["text"], value["seen"], batch)
 
 
 def load_progress(path: Path) -> Progress | None:
@@ -164,7 +176,10 @@ def load_progress(path: Path) -> Progress | None:
 
 def save_progress(path: Path, progress: Progress) -> None:
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(asdict(progress)) + "\n")
+    data = asdict(progress)
+    if progress.pending and progress.pending.task_batch is None:
+        del data["pending"]["task_batch"]
+    temporary.write_text(json.dumps(data) + "\n")
     temporary.replace(path)
 
 
@@ -414,15 +429,21 @@ def draft(
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    finished, held = ([], []) if backlog is None else done_part(fresh(based[source], backlog.done))
-    board = (
-        [finished, plan_part(backlog.open, OPEN_ROOM - (200 if merges else 0))]
-        if backlog
-        else [[UNREADABLE]]
-    )
+    room = OPEN_ROOM - (200 if merges else 0)
+    held: list[str] = []
+    board: list[list[str]] = []
+    if tasks := sources.tasks:
+        board.append(list(tasks.finished))
+        if tasks.open is not None:
+            board.append(plan_part(tasks.open, room))
+    elif backlog is not None:
+        finished, held = done_part(fresh(based[source], backlog.done))
+        board = [finished, plan_part(backlog.open, room)]
+    elif settings.backlog:
+        board = [[UNREADABLE]]
     text = compose(
         [
-            *(board if settings.backlog else []),
+            *board,
             next_part(sources.notes, NEXT_ROOM - (250 if merges else 0)),
             updates_part(sources.updates, now),
             merges,
@@ -436,4 +457,7 @@ def draft(
     }
     if shown:
         reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
-    return Progress(current.sent, based, Pending(f"{now:%Y-%m-%d}", settings.room, text, reported))
+    batch = sources.tasks.batch if sources.tasks else None
+    return Progress(
+        current.sent, based, Pending(f"{now:%Y-%m-%d}", settings.room, text, reported, batch)
+    )
