@@ -184,6 +184,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     spore = commands.add_parser("spore", help="report on a dispatched task attempt")
     actions = spore.add_subparsers(dest="spore_action", required=True)
     start = actions.add_parser("start", help="advance startup for the calling lead's receipt")
+    start.add_argument("--wait", action="store_true", help="advance until ready, failed, or held")
     start.add_argument("receipt", help="receipt returned by slimemold dispatch")
     answer = actions.add_parser("answer", help="answer the startup challenge from this session")
     answer.add_argument("attempt", help="attempt ID in the startup check")
@@ -1214,14 +1215,25 @@ def run_spore_start(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
     try:
         lead = calling_agent()
-        progress = attempt_start.advance_startup(
-            directory,
-            args.receipt,
-            partial(spore_start.launcher_for, directory, os.environ),
-            attempt_readiness.session_command,
-            deadline=int(time.time()) + 300,
-            lead=lead,
-        )
+        deadline = int(time.time()) + 300
+        while True:
+            progress = attempt_start.advance_startup(
+                directory,
+                args.receipt,
+                partial(spore_start.launcher_for, directory, os.environ),
+                attempt_readiness.session_command,
+                deadline=deadline,
+                lead=lead,
+            )
+            if not args.wait or not isinstance(progress.status, attempt_readiness.Readiness):
+                break
+            if progress.status.state != "waiting":
+                break
+            time.sleep(1)
+            lead = calling_agent()
+    except KeyboardInterrupt:
+        print("slimemold spore start: interrupted; retry with the same receipt", file=sys.stderr)
+        return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore start: {exc}", file=sys.stderr)
         return 1
