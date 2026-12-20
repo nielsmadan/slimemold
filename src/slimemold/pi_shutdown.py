@@ -20,14 +20,18 @@ def check(
     owner = os.getppid()
     with transaction(directory, initialize=False, read_only=True, timeout=0) as db:
         waiting = pending(db, owner)
-    if len(waiting) != 1:
+    if not waiting:
         return None
-    request = waiting[0]
+    table = processes()
+    live = [request for request in waiting if request.owner.live(table)]
+    if len(live) != 1:
+        return None
+    request = live[0]
     if (
         request.launch.key != (agent, "pi", launch_id)
         or request.session != session
         or (accepted is not None and accepted != request.receipt)
-        or request.launch.process_mismatch(processes(), phase="shutdown")
+        or request.launch.process_mismatch(table, phase="shutdown")
         or os.getppid() != owner
     ):
         return None

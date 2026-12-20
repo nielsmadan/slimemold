@@ -8,12 +8,15 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
+from dispatch_fixture import Worker, finish_worker
+from slimemold.attempt_shutdown import request_shutdown
 from slimemold.dispatch import begin_attempt, transaction
 from slimemold.self_exit import processes
 
@@ -326,38 +329,96 @@ def check_unrelated_parent(f: Fleet, sid: str) -> None:
     assert attempted.stdout == ""
 
 
-@pytest.mark.parametrize("replaced", [False, True])
-def test_pi_spore_dispatch_through_verified_close(fleet: Fleet, *, replaced: bool) -> None:
+def queue_stale_close(f: Fleet, pid: int, monkeypatch: pytest.MonkeyPatch) -> str:
+    earlier = processes()[pid].start - timedelta(seconds=1)
+    with monkeypatch.context() as patch:
+        stale = Worker(f.state, "pi", patch, task="stale", first_process=(pid, earlier))
+        receipt = finish_worker(stale, patch)
+        assert request_shutdown(f.state, receipt) == "requested"
+    return receipt
+
+
+def start_transition(f: Fleet, event: str) -> str:
+    for name in ("before.json", "allow-transition", "transition-result.json"):
+        (f.path / name).unlink(missing_ok=True)
+    target = str(uuid4())
+    staged = f.path / "transition.tmp"
+    staged.write_text(json.dumps({"event": event, "target": target}))
+    staged.replace(f.path / "transition.json")
+    wait_until((f.path / "before.json").is_file)
+    assert f.json("before.json")["event"] == event
+    return target
+
+
+def allow_transition(f: Fleet) -> dict[str, Any]:
+    (f.path / "allow-transition").touch()
+    wait_until((f.path / "transition-result.json").is_file)
+    return f.json("transition-result.json")
+
+
+def finish_queued_close(f: Fleet, attempt: str, sid: str, pid: int, close: tuple[str, ...]) -> None:
+    assert (f.path / "shutdowns").read_text() == sid + "\n"
+    assert f.controller(*close)["state"] == "requested"
+    records = set((f.state / "launches").glob(f"spore-{attempt}.*"))
+    assert len(records) == 1
+    (f.path / "reload").touch()
+    wait_until((f.path / "reloaded.json").is_file)
+    assert f.json("reloaded.json") == {"session": sid, "agentInEnv": False, "launchIdInEnv": False}
+    start_transition(f, "session_before_switch")
+    assert allow_transition(f) == {"cancelled": True, "session": sid}
+    (f.path / "ack-allowed").touch()
+    wait_until(lambda: f.controller(*close)["state"] == "accepted")
+    assert pid in processes()
+    assert (f.path / "shutdowns").read_text() == sid + "\n"
+    assert set((f.state / "launches").glob(f"spore-{attempt}.*")) == records
+    (f.path / "allow-exit").touch()
+
+
+@pytest.mark.parametrize("order", ["close-first", "cancel-first", "unexpected-replacement"])
+def test_pi_spore_dispatch_through_verified_close(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, *, order: str
+) -> None:
     f = fleet
     attempt, sid, pid = start_pi(f)
     receipt = finish_pi(f, attempt)
     close = ("spore", "close", receipt)
-
+    stale = queue_stale_close(f, pid, monkeypatch)
     (f.path / "lead").write_text("other")
     assert "only the dispatching lead" in f.controller(*close, ok=False)["error"]
     (f.path / "lead").unlink()
-    if replaced:
-        (f.path / "switch").write_text(str(uuid4()))
+
+    if order == "unexpected-replacement":
+        staged = f.path / "switch.tmp"
+        staged.write_text(str(uuid4()))
+        staged.replace(f.path / "switch")
+    event = "session_before_fork" if order == "close-first" else "session_before_switch"
+    target = start_transition(f, event)
+    if order == "cancel-first":
+        assert allow_transition(f) == {"cancelled": True, "session": sid}
+    elif order == "unexpected-replacement":
+        assert allow_transition(f) == {"cancelled": False, "session": target}
+
     assert f.controller(*close)["state"] == "requested"
     check_unrelated_parent(f, sid)
     (f.path / "idle").touch()
-    if replaced:
+    if order == "unexpected-replacement":
         time.sleep(5.5)
         assert f.controller(*close)["state"] == "requested"
         assert not (f.path / "shutdowns").exists()
         (f.path / "stop").touch()
     else:
         wait_until((f.path / "ack-attempted").exists)
-        assert (f.path / "shutdowns").read_text() == sid + "\n"
-        assert f.controller(*close)["state"] == "requested"
-        (f.path / "ack-allowed").touch()
-        wait_until(lambda: f.controller(*close)["state"] == "accepted")
-        assert pid in processes()
-        assert (f.path / "shutdowns").read_text() == sid + "\n"
-        (f.path / "allow-exit").touch()
+        if order == "close-first":
+            assert allow_transition(f) == {"cancelled": True, "session": sid}
+        assert "must stay in its original native session" in (f.path / "notifications").read_text()
+        finish_queued_close(f, attempt, sid, pid, close)
 
     wait_until(lambda: f.controller(*close)["state"] == "exited")
     assert f.controller(*close)["receipt"] == receipt
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT accepted FROM attempt_shutdowns WHERE finish_receipt=?", (stale,)
+        ).fetchone() == (0,)
     wait_until(lambda: not list(f.runtime.glob("*.tmux")))
 
 

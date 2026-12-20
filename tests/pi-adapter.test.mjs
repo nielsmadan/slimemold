@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
-import { observeLaunch, register, registerSporeClose } from '../src/slimemold/adapters/pi.ts';
+import loadAdapter, { observeLaunch, register, registerSporeClose } from '../src/slimemold/adapters/pi.ts';
 
 for (const outcome of ['success','wrong receipt','failed tool','rebound','session switch','cleanup before result']) {
   test(outcome, {timeout: 3000}, async () => {
@@ -62,20 +62,20 @@ test('a session replacement during receipt verification cannot close either sess
         checks++;
         assert.equal(observed, session);
         return new Promise(reply => { finishCheck = reply; resolve(); });
-      }, 1);
+      }, { interval: 1 });
   });
   const keepAlive = setInterval(() => {}, 100);
   try {
     handlers.session_start({}, ctx);
     await polled;
-    handlers.session_shutdown();
+    handlers.session_shutdown({ reason: 'resume' });
     current = 'replacement';
     handlers.session_start({}, ctx);
     finishCheck('a'.repeat(32));
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.deepEqual({ checks, closed }, { checks: 1, closed: 0 });
   } finally {
-    handlers.session_shutdown();
+    handlers.session_shutdown({ reason: 'quit' });
     clearInterval(keepAlive);
   }
 });
@@ -91,7 +91,7 @@ test('a Pi spore waits for idle before requesting its own shutdown', { timeout: 
       'spore-' + session.replaceAll('-', ''), async (_session, ack) => {
         if (ack) resolve({ observations, closed, ack });
         return receipt;
-      }, 1);
+      }, { interval: 1 });
   });
   const keepAlive = setInterval(() => {}, 100);
   try {
@@ -102,7 +102,35 @@ test('a Pi spore waits for idle before requesting its own shutdown', { timeout: 
     });
     assert.deepEqual(await acknowledged, { observations: 3, closed: 1, ack: receipt });
   } finally {
-    handlers.session_shutdown();
+    handlers.session_shutdown({ reason: 'quit' });
     clearInterval(keepAlive);
   }
 });
+
+test('an unmanaged Pi session can switch and fork', async () => {
+  const handlers = {};
+  loadAdapter({ on: (name, handler) => { handlers[name] = handler; } });
+  const ctx = { sessionManager: { getSessionId: () => '8a01c911-2778-4b9e-9aaa-f6194ca9cb26' } };
+  handlers.session_start?.({ reason: 'startup' }, ctx);
+  for (const event of ['session_before_switch', 'session_before_fork']) {
+    const verdict = await handlers[event]?.({ type: event }, ctx);
+    const next = verdict?.cancel ? 'original' : 'replacement';
+    assert.equal(next, 'replacement');
+  }
+});
+
+for (const reason of ['quit', 'reload']) {
+  test('a late native transition is still cancelled after ' + reason, () => {
+    const handlers = {};
+    const session = 'a342a07c-5be6-4305-ba2a-c0109f4890ce';
+    const state = {};
+    const ctx = { sessionManager: { getSessionId: () => session } };
+    registerSporeClose({ on: (name, handler) => { handlers[name] = handler; } },
+      'spore-' + session.replaceAll('-', ''), async () => '', { state });
+    handlers.session_start({ reason: 'startup' }, ctx);
+    handlers.session_shutdown({ reason });
+    assert.deepEqual(handlers.session_before_fork({}, {
+      get hasUI() { throw Error('Pi runner invalidated'); },
+    }), { cancel: true });
+  });
+}

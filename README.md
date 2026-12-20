@@ -597,9 +597,11 @@ returns after one check. Retry with the same finish receipt while pending or aft
 The current bound session of the same lead can recover the saved result.
 
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
-pinned process and native session before requesting its own graceful shutdown. A session
-replacement cannot consume the old session's close request. A quick exit can move the receipt
-from `requested` directly to `exited` before the acknowledgment is saved.
+pinned process and native session before requesting its own graceful shutdown. A dispatched
+Pi spore stays in its original native session. Pi declines in-process switches and forks for
+that session because they can overlap receipt closure. Reloading the original session preserves
+the close request. A quick exit can move the receipt from `requested` directly to `exited`
+before the acknowledgment is saved.
 
 Close supports Codex and Pi and uses the same clock and Bellhop stores under `XDG_STATE_HOME`
 as `spore drop`. Only the dispatching lead can close a known finish receipt.
