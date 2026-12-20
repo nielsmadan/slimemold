@@ -256,3 +256,34 @@ def test_idle_notification_requires_affirmative_settled_stop(
         adapter.poll(child, a)
         child.terminate.assert_called_once_with()
         assert request_shutdown(worker.directory, receipt) == "accepted"
+
+
+@pytest.mark.parametrize("route", ["/fixture", "/unrelated"])
+def test_malformed_hook_withholds_close_only_on_owned_route(
+    close_fixture: tuple[Worker, DispatchClose, Mock, str], route: str
+) -> None:
+    worker, adapter, child, receipt = close_fixture
+    settle(adapter, worker.sid)
+    handler = claude_host.hook_handler(
+        child, worker.directory / "unused", claude_host.Gate(), "/fixture", adapter
+    )
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
+            http.request("POST", route, b"{malformed")
+            response = http.getresponse()
+            response.read()
+        thread.join(4)
+        assert response.status == 403
+        adapter.poll(child, server.socket)
+        if route == "/fixture":
+            child.terminate.assert_not_called()
+            assert request_shutdown(worker.directory, receipt) == "requested"
+            idle(adapter, worker.sid)
+            adapter.poll(child, server.socket)
+            child.terminate.assert_not_called()
+            settle(adapter, worker.sid)
+            adapter.poll(child, server.socket)
+        child.terminate.assert_called_once_with()
+        assert request_shutdown(worker.directory, receipt) == "accepted"

@@ -256,6 +256,8 @@ def hook_handler(
             try:
                 self.event()
             except IO_ERRORS:
+                if dispatch is not None and hmac.compare_digest(self.path, route):
+                    dispatch.clear_activity()
                 self.send_error(403)
                 return
             self.send_response(200)
@@ -275,13 +277,7 @@ def hook_handler(
             if dispatch is not None:
                 if not dispatch.settled_stop and raw.get("hook_event_name") not in STOP_EVENTS:
                     return
-                try:
-                    trusted = native_http(self.connection, child.pid)
-                except IO_ERRORS:
-                    dispatch.clear_activity()
-                    raise
-                if not trusted:
-                    dispatch.clear_activity()
+                if not native_http(self.connection, child.pid):
                     raise ValueError("not the owned Claude process")
                 dispatch.observe(raw)
                 return
