@@ -2191,8 +2191,8 @@ def deliver_poll(
     later = posting.reconcile(groups, deadline - POLL_SEND_SECONDS / 2)
     due = [n for n in posting.pending if n in ready and n not in delivery.recovered]
     posting.send_findings(due, branches)
-    posting.finish_receipts(later)
     posting.send_recovered(memory, set(posting.pending) & delivery.recovered)
+    posting.finish_receipts(later)
     return replace(kept, pending=posting.pending), posting.failed
 
 

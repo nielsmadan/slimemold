@@ -984,10 +984,12 @@ def test_a_failed_wake_is_not_counted_while_its_agent_is_held_back(
     assert (memory.pending, lost) == ((), False)
 
 
+@pytest.mark.parametrize("recovered", [False, True], ids=["ordinary", "recovered"])
 def test_receipts_and_fresh_messages_each_get_a_turn(
-    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovered: bool
 ) -> None:
     clock = [0.0]
+    sent_at: list[float] = []
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     waiting = tuple(
         Notice("enki", "review", "o/n", n, "h1", message=f"cb_{n:012d}") for n in range(1, 9)
@@ -1000,14 +1002,17 @@ def test_receipts_and_fresh_messages_each_get_a_turn(
             clock[0] += 10
             entry = {"recipient": "enki", "ping_state": "pending", "bellhop_id": "bh_1"}
             return {"status": "ok", "receipts": [entry]}
+        sent_at.append(clock[0])
         world.dms.append((args[1], args[2]))
         return {"status": "ok", "message": {"id": "cb_0123456789ab", "receipts": [SENT]}}
 
     monkeypatch.setattr(Services, "board", board)
     queue = Memory(pending=(*waiting, fresh))
     sink, _ = written()
-    memory, lost = deliver_poll(delivery(world, tmp_path), queue, queue.pending, sink)
+    poll = delivery(world, tmp_path, recovered=frozenset({fresh}) if recovered else frozenset())
+    memory, lost = deliver_poll(poll, queue, queue.pending, sink)
     assert [to for to, _ in world.dms] == ["lead"]
+    assert sent_at == [30.0]
     assert world.asked == [n.message for n in waiting[:6]]
     assert memory.pending == (*waiting[6:], *waiting[:6])
     clock[0] = 0.0
