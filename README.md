@@ -459,10 +459,10 @@ The JSON receipt identifies a waiting request. Run the command again with the sa
 The dispatching lead can start a Codex or Pi request and advance its startup check from the same bound agent, including after a session restart.
 
 ```sh
-slimemold spore start RECEIPT
+slimemold spore start --wait RECEIPT
 ```
 
-Run it again with the same receipt while the JSON `state` is `waiting`. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
+With `--wait`, the command advances the handshake until it settles and prints one JSON result. Without `--wait`, it makes one observation; run it again with the same receipt while the JSON `state` is `waiting`. After interruption or a service error, retry with the same receipt; the original deadline still applies once the start was admitted. A `ready` result includes the verified native session ID. The first admitted attempt has five minutes to finish its handshake. A paused or unavailable start policy reports its reason and leaves a new start retryable. A failed handshake or unavailable policy exits nonzero. An interrupted or uncertain launch keeps the original attempt on retry.
 
 For a new start, the sync configuration supplies the worker's initial working directory, fleet launcher directory and harness home (`homes.codex` or `homes.pi`). The selected table in `agents_dir/spores/profiles.toml` supplies the harness, model and effort. A Pi profile uses `harness = "pi"` and a `provider/model` value. The `fleet-pi` wrapper passes that model and the profile's effort to Pi as `--model` and `--thinking`. Choose a model and thinking level supported by the installed Pi and its provider. An unknown profile is refused before launch. The worker's role combines the fleet root and spores' `AGENTS.md` files. Its per-attempt filename assigns the Callboard handle. On a first launch, Slime Mold creates Bellhop’s private runtime directory if it is missing. The worker uses Bellhop's runtime directory and the same clock state under `XDG_STATE_HOME` as the lead. For fixtures, select that state root before recording the request.
 
