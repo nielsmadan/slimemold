@@ -2132,6 +2132,12 @@ class Posting:
         self.send_due([n for n in due if n in self.pending and n not in waiting], branches)
 
     def send_recovered(self, memory: Memory, ready: set[Notice]) -> None:
+        prior_receipts = {n.trigger_id for n in memory.pending if n.message is not None}
+        duplicates = {n for n in ready if n.trigger_id in prior_receipts}
+        if duplicates:
+            self.pending = tuple(n for n in self.pending if n not in duplicates)
+            self.save(self.pending, ())
+        ready = ready - duplicates
         if not ready or self.out_of_time():
             return
         state = self.delivery.paths.state_dir
@@ -2147,12 +2153,7 @@ class Posting:
                 return
             due = tuple(n for n in self.pending if n in ready)
             found = poll_memory.Round(replace(memory, pending=self.pending), (), False, due)
-            prior_receipts = frozenset(
-                n.trigger_id for n in memory.pending if n.message is not None
-            )
-            found = poll_worker.reroute_recovered(
-                found, ready, current, prior_receipts=prior_receipts
-            )
+            found = poll_worker.reroute_recovered(found, ready, current)
             for line in found.lines:
                 self.sink.write(stamp({**line, "apply": True}, self.now))
             self.pending = found.memory.pending

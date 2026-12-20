@@ -597,6 +597,20 @@ def test_recovered_send_and_claim_writer_serialize_at_the_delivery_boundary(
     assert (memory.pending, lost) == ((), False)
 
 
+def test_a_settled_receipt_prevents_a_recovered_repeat_even_when_claims_are_busy(
+    world: World, tmp_path: Path
+) -> None:
+    inferred = Notice("enki", "red", "o/n", 7, "h1")
+    stored = replace(inferred, message="cb_0123456789ab")
+    world.receipts = [{"recipient": "enki", "ping_state": "sent"}]
+    poll = recovery_delivery(world, tmp_path, inferred)
+    sink, _ = written()
+    with claims.locked(world.state, wait=False):
+        memory, lost = deliver_poll(poll, Memory(pending=(stored, inferred)), (inferred,), sink)
+    assert world.asked == [stored.message]
+    assert (memory.pending, lost, world.dms) == ((), False, [])
+
+
 def test_the_pause_is_checked_again_before_anything_is_sent(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

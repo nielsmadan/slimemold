@@ -146,14 +146,8 @@ def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snaps
     return recovered
 
 
-def reroute_recovered(
-    found: Round,
-    recovered: set[Notice],
-    claims: Claims,
-    *,
-    prior_receipts: frozenset[str] = frozenset(),
-) -> Round:
-    stored = prior_receipts | {n.trigger_id for n in found.memory.pending if n.message is not None}
+def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> Round:
+    stored = {n.trigger_id for n in found.memory.pending if n.message is not None}
     replacements: dict[Notice, Notice | None] = {}
     waiting: set[Notice] = set()
     conflicts: set[tuple[str, int]] = set()
