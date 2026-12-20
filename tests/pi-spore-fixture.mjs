@@ -78,6 +78,7 @@ const timer = setInterval(async () => {
   }
   if (existsSync('reload')) {
     renameSync('reload', 'reload.used');
+    if (existsSync('legacy-reload')) delete process[Symbol.for('slimemold.pi.sporeLaunch')].env.SLIMEMOLD_PI_RETIRE;
     emit('session_shutdown', 'reload');
     handlers.clear();
     await loadAdapter('reload');

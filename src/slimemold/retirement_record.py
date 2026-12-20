@@ -1,7 +1,9 @@
 import sqlite3
 
+TABLES = {"codex": "attempt_retirements", "pi": "attempt_pi_retirements"}
+
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS attempt_retirements (
+CREATE TABLE IF NOT EXISTS {table} (
     attempt_id TEXT PRIMARY KEY REFERENCES attempt_readiness(attempt_id),
     receipt TEXT NOT NULL UNIQUE,
     session TEXT NOT NULL,
@@ -14,14 +16,30 @@ CREATE TABLE IF NOT EXISTS attempt_retirements (
 REFUSAL = "this attempt has a retirement request"
 
 
+def source(db: sqlite3.Connection) -> str | None:
+    present = {
+        row[0]
+        for row in db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name IN (?, ?)",
+            tuple(TABLES.values()),
+        )
+    }
+    # The preceding inventory reader accepts only Codex rows in its retirement table.
+    parts = [
+        f"SELECT attempt_id,receipt,session,requested_at,queued_at,exited_at,'{harness}' AS harness FROM {table}"  # noqa: S608
+        for harness, table in TABLES.items()
+        if table in present
+    ]
+    return "(" + " UNION ALL ".join(parts) + ")" if parts else None
+
+
 def requested(db: sqlite3.Connection, attempt: str) -> bool:
+    records = source(db)
     return (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_retirements'"
-        ).fetchone()
-        is not None
+        records is not None
         and db.execute(
-            "SELECT 1 FROM attempt_retirements WHERE attempt_id=?", (attempt,)
+            f"SELECT 1 FROM {records} WHERE attempt_id=?",  # noqa: S608
+            (attempt,),
         ).fetchone()
         is not None
     )

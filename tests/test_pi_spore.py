@@ -2,22 +2,28 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_fixture import Worker, finish_worker
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from slimemold import attempt_retire, pi_shutdown
+from slimemold.attempt_members import PinnedLaunch, recover_launch
 from slimemold.attempt_shutdown import request_shutdown
-from slimemold.dispatch import begin_attempt, transaction
+from slimemold.attempt_snapshot import read_snapshot
+from slimemold.bindings import binding_store
+from slimemold.dispatch import NAME, begin_attempt, transaction
 from slimemold.self_exit import processes
 
 URL = "https://github.com/example/widgets/pull/42"
@@ -30,7 +36,7 @@ import sys
 from pathlib import Path
 from slimemold import cli, service_policy
 
-cli.calling_agent = lambda: Path('lead').read_text() if Path('lead').exists() else 'lead'
+cli.calling_agent = lambda *_: Path('lead').read_text() if Path('lead').exists() else 'lead'
 service_policy.installed_start_decision = lambda: service_policy.StartDecision('allowed', 'fixture')
 raise SystemExit(cli.main(sys.argv[1:]))
 """
@@ -136,7 +142,7 @@ class Fleet:
         assert result.returncode == (0 if ok else 1), result.stderr
         return document(result.stdout) if ok else {"error": result.stderr}
 
-    def worker(self, *args: str) -> dict[str, Any]:
+    def worker(self, *args: str, ok: bool = True) -> dict[str, Any]:
         staged, command, reply = (
             self.path / name for name in ("command.tmp", "command.json", "reply.json")
         )
@@ -145,8 +151,8 @@ class Fleet:
         wait_until(reply.exists)
         status, stdout, stderr = json.loads(reply.read_text())
         reply.unlink()
-        assert status == 0, stderr
-        return document(stdout)
+        assert status == (0 if ok else 1), stderr
+        return document(stdout) if ok else {"error": stderr}
 
     def json(self, file: str) -> dict[str, Any]:
         return document((self.path / file).read_text())
@@ -204,6 +210,7 @@ def fleet() -> Iterator[Fleet]:
             bins / "fixture-python",
             """
 if [ "$2" = "-m" ] && [ "$3" = "slimemold.pi_shutdown" ] && [ "$#" = 7 ]; then
+    if [ -e legacy-reload ] && [ -n "$SLIMEMOLD_PI_RETIRE" ]; then exit 1; fi
     touch ack-attempted
     [ -f ack-allowed ] || exit 1
 fi
@@ -221,6 +228,9 @@ exec """
             "export SLIMEMOLD_PYTHON=" + shlex.quote(str(bins / "fixture-python")) + "\n"
             "exec " + shlex.join((node, str(node_fixture), str(adapter), sys.executable)) + ' "$@"',
         )
+        bindings = binding_store(env)
+        bindings.parent.mkdir(parents=True)
+        bindings.touch(mode=0o600)
         f = Fleet(path, config, state / "slimemold/clock", runtime, env)
         try:
             yield f
@@ -397,11 +407,22 @@ def test_pi_spore_dispatch_through_verified_close(
     f = fleet
     attempt, sid, pid = start_pi(f)
     receipt = finish_pi(f, attempt)
+    assert (
+        "already finished; use spore close"
+        in f.controller("spore", "retire", attempt, ok=False)["error"]
+    )
     close = ("spore", "close", receipt)
     stale = queue_stale_close(f, pid, monkeypatch)
     (f.path / "lead").write_text("other")
     assert "only the dispatching lead" in f.controller(*close, ok=False)["error"]
     (f.path / "lead").unlink()
+
+    if order == "cancel-first":
+        # A reloaded adapter retains the finish-only capability of an older launch.
+        (f.path / "legacy-reload").touch()
+        (f.path / "reload").touch()
+        wait_until((f.path / "reloaded.json").is_file)
+        (f.path / "reloaded.json").unlink()
 
     if order == "unexpected-replacement":
         staged = f.path / "switch.tmp"
@@ -453,3 +474,157 @@ def test_a_stale_pi_socket_can_be_cleared_before_launch(fleet: Fleet) -> None:
     assert (start["attempt"], start["state"]) == (attempt, "waiting")
     wait_until((fleet.path / "native.json").is_file)
     assert (fleet.path / "launches").read_text() == "launched\n"
+
+
+def test_pi_retires_when_idle_and_recovers_the_same_receipt(fleet: Fleet) -> None:
+    attempt, sid, pid = start_pi(fleet)
+    retire = ("spore", "retire", attempt)
+    requested = fleet.controller(*retire)
+    receipt = requested["receipt"]
+    assert retirement_state(fleet) == "requested"
+    assert requested == {
+        "state": "requested",
+        "queued": False,
+        "attempt": attempt,
+        "receipt": receipt,
+    }
+    assert (
+        "unknown dispatch finish receipt"
+        in fleet.controller("spore", "close", receipt, ok=False)["error"]
+    )
+    refused = fleet.worker(
+        "spore", "finish", "--dropped", uuid4().hex, "--summary", "Done", ok=False
+    )
+    assert "this attempt has a retirement request" in refused["error"]
+    assert fleet.controller(*retire) == requested
+    (fleet.path / "idle").touch()
+    wait_until((fleet.path / "ack-attempted").is_file)
+    assert fleet.controller(*retire) == requested
+    assert (fleet.path / "shutdowns").read_text() == sid + "\n"
+    (fleet.path / "ack-allowed").touch()
+    wait_until(
+        lambda: fleet.controller(*retire) == {**requested, "state": "accepted", "queued": True}
+    )
+    assert pid in processes()
+    assert retirement_state(fleet) == "accepted"
+    (fleet.path / "allow-exit").touch()
+    exited = {**requested, "state": "exited", "queued": True}
+    wait_until(lambda: fleet.controller(*retire) == exited)
+    assert fleet.controller(*retire) == exited
+    assert retirement_state(fleet) == "exited"
+    assert (fleet.path / "shutdowns").read_text() == sid + "\n"
+
+
+def retirement_state(fleet: Fleet) -> object:
+    snapshot = read_snapshot(fleet.state)
+    assert snapshot is not None
+    [attempt] = snapshot["attempts"]
+    return attempt["retirement"]
+
+
+@pytest.fixture
+def pi_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Worker, PinnedLaunch, str]:
+    directory = tmp_path / "slimemold/clock"
+    worker = Worker(directory, "pi", monkeypatch, first_process=(70, STAMP))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(
+        pi_shutdown, "os", SimpleNamespace(getppid=lambda: worker.native, environ=os.environ)
+    )
+    ready_worker(worker, monkeypatch)
+    with transaction(directory, initialize=False) as db:
+        db.execute("UPDATE attempt_launches SET agent=?", (f"spore-{worker.attempt}",))
+    launch = recover_launch(directory, worker.attempt)
+    assert launch is not None
+    monkeypatch.setattr(pi_shutdown, "processes", lambda: worker.table)
+    first = attempt_retire.retire(directory, worker.attempt, lambda: "lead")
+    assert first.state == "requested"
+    return worker, launch, first.receipt
+
+
+@pytest.mark.parametrize("obstacle", ["different-session", "reused-pid", "unreadable-store"])
+def test_pi_helper_leaves_unverified_retirement_pending(
+    pi_retirement: tuple[Worker, PinnedLaunch, str], obstacle: str
+) -> None:
+    worker, launch, receipt = pi_retirement
+    session = str(uuid4()) if obstacle == "different-session" else worker.sid
+    store = worker.directory / NAME
+    if obstacle == "reused-pid":
+        original = worker.table[worker.native]
+        worker.table[worker.native] = replace(original, start=original.start + timedelta(seconds=1))
+    if obstacle == "unreadable-store":
+        store.rename(store.with_suffix(".offline"))
+    for ack in (None, receipt):
+        if obstacle == "unreadable-store":
+            with pytest.raises(FileNotFoundError):
+                pi_shutdown.check(
+                    worker.directory, launch.key, session, ack, include_retirements=True
+                )
+        else:
+            assert (
+                pi_shutdown.check(
+                    worker.directory,
+                    launch.key,
+                    session,
+                    ack,
+                    include_retirements=True,
+                )
+                is None
+            )
+    if obstacle == "unreadable-store":
+        store.with_suffix(".offline").rename(store)
+    if obstacle == "reused-pid":
+        worker.table[worker.native] = original
+    pending = attempt_retire.retire(worker.directory, worker.attempt, lambda: "lead")
+    assert (pending.state, pending.receipt, pending.queued_at) == ("requested", receipt, None)
+    del worker.table[worker.native]
+    exited = attempt_retire.retire(worker.directory, worker.attempt, lambda: "lead")
+    assert (exited.state, exited.receipt, exited.queued_at) == ("exited", receipt, None)
+
+
+def test_only_a_retirement_capable_pi_helper_call_returns_the_receipt(
+    pi_retirement: tuple[Worker, PinnedLaunch, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worker, launch, receipt = pi_retirement
+    monkeypatch.setattr(sys, "argv", ["pi_shutdown", launch.key[0], launch.key[2], worker.sid])
+    monkeypatch.delenv("SLIMEMOLD_PI_RETIRE", raising=False)
+    pi_shutdown.main()
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv("SLIMEMOLD_PI_RETIRE", "1")
+    pi_shutdown.main()
+    assert capsys.readouterr().out.strip() == receipt
+
+
+def test_snapshot_recovers_both_retirements_in_one_store(
+    pi_retirement: tuple[Worker, PinnedLaunch, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pi, _, pi_receipt = pi_retirement
+    codex = Worker(pi.directory, "codex", monkeypatch, task="neighbor")
+    ready_worker(codex, monkeypatch)
+    codex.table[pi.native] = pi.table[pi.native]
+    first = attempt_retire.retire(pi.directory, codex.attempt, lambda: "lead")
+    assert first.state == "requested"
+    assert attempt_retire.retire(pi.directory, pi.attempt, lambda: "lead").receipt == pi_receipt
+    del codex.table[pi.native]
+    exited = attempt_retire.retire(pi.directory, pi.attempt, lambda: "lead")
+    assert (exited.state, exited.receipt, exited.queued_at) == ("exited", pi_receipt, None)
+    snapshot = read_snapshot(pi.directory)
+    assert snapshot is not None
+    assert {row["attempt"]: row["retirement"] for row in snapshot["attempts"]} == {
+        pi.attempt: "exited",
+        codex.attempt: "requested",
+    }
+    with transaction(pi.directory, initialize=False) as db:
+        assert db.execute("SELECT attempt_id FROM attempt_retirements").fetchall() == [
+            (codex.attempt,)
+        ]
+        for attempt in (pi.attempt, codex.attempt):
+            with pytest.raises(
+                sqlite3.IntegrityError, match="this attempt has a retirement request"
+            ):
+                db.execute(
+                    "INSERT INTO attempt_finishes VALUES (?,?,?)", (attempt, uuid4().hex, "{}")
+                )
