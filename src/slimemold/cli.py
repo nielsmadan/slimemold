@@ -773,7 +773,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
             raise ValueError(
                 "unreadable digest task day; restore it before building a digest"
             ) from None
-        reserved = today
+        reserved = max(today, progress.pending.date)
     if progress is None or progress.pending is None:
         if reserved and reserved >= today and (progress is None or progress.sent != today):
             return
@@ -809,10 +809,11 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     if pending is None:
         return
     # A saved message may retry its key. A new message must never reuse that key.
-    if (reserved is None or reserved < today) and (
+    through = max(today, pending.date)
+    if (reserved is None or reserved < through) and (
         reserved or pending.task_batch or memory.exists()
     ):
-        replace_file(fence, today + "\n", durable=True)
+        replace_file(fence, through + "\n", durable=True)
     key = f"slimemold-digest-{pending.date}"
     delivered = True
     try:

@@ -309,12 +309,16 @@ def test_corrupt_memory_after_staging_does_not_hold_future_digests(
     assert daily.memory.read_bytes() == b"damaged"
 
 
-def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> None:
+def use_keyed_sender(daily: Daily) -> None:
     daily.sender.write_text(
         '#!/bin/sh\nset -eu\ncat > "$HOME/attempt"\n'
         'post="$HOME/$6"\nif [ -f "$post" ]; then echo \'{"ok":true,"repeated":true}\'; '
         'else cp "$HOME/attempt" "$post"; echo \'{"ok":true}\'; fi\n'
     )
+
+
+def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> None:
+    use_keyed_sender(daily)
     daily.run(1)
     daily.finished.write_text(document([task(1)]))
     daily.run(2)
@@ -332,6 +336,31 @@ def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> N
     daily.run(3)
     second = daily.home / "slimemold-digest-2026-01-03"
     assert second.read_text().split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+
+
+@pytest.mark.parametrize(("key_day", "retry_day"), [(2, 3), (3, 2)], ids=["late", "clock-back"])
+def test_a_saved_retry_reserves_both_the_key_day_and_delivery_day(
+    daily: Daily, monkeypatch: pytest.MonkeyPatch, key_day: int, retry_day: int
+) -> None:
+    use_keyed_sender(daily)
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+
+    def stop_before_reservation(*args: object, **kwargs: object) -> None:
+        raise SystemExit(75)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "replace_file", stop_before_reservation)
+        with pytest.raises(SystemExit):
+            daily.run(key_day)
+    saved = json.loads((daily.state / "digest.json").read_bytes())["pending"]
+    assert daily.run(retry_day) == saved["text"]
+    assert (daily.home / f"slimemold-digest-{saved['date']}").read_text() == saved["text"]
+    daily.finished.write_text(document([task(1), task(2)]))
+    assert daily.run(3) == ""
+    daily.run(4)
+    posted = (daily.home / "slimemold-digest-2026-01-04").read_text()
+    assert posted.split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
 
 
 def test_lost_initialized_memory_holds_unreported_work_until_restored(
