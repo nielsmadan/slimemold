@@ -629,10 +629,18 @@ the repository in lower case. The caller is found as for `spore finish`, and the
 the clock store's `dispatch.sqlite3`, bound to the attempt. The pull request must be in the
 task's own repository: the one in the installed `poll.toml` whose name is the task's project and
 whose `lead` or one of its `owners` dispatched it. For shared repositories the same command
-records the dispatching owner in `claims.json` for the poll. A conflicting owner claim is refused.
-If interrupted after recording the owner, the poll can already notify that owner. The same ready worker can retry
-the command to complete its claim. Claiming again answers `already-claimed`. A pull request another
-attempt holds is refused, and so is a new one once the attempt has finished or its lead has
+records the dispatching owner in `claims.json` for the poll. Before a first claim, GitHub must
+confirm the pull request was opened by the configured `dev` account at or after the attempt’s
+earliest recorded launcher start; if the evidence is unavailable, try again. This time comparison
+relies on the machine and GitHub clocks agreeing. It uses the same GitHub token environment
+variables as the poll. A shared-repository pull request already claimed
+by any agent is refused. This check cannot distinguish a lead’s own
+pull request or another worker’s pull request opened after the attempt started, so a worker can
+still claim one by mistake.
+If interrupted while recording a shared claim, the same ready worker can retry to complete it.
+If another owner claims it during that interruption, the retry is refused and that owner receives
+the findings. A claim interrupted under an older build may need the manual correction below.
+Claiming again answers `already-claimed`. A pull request another attempt holds is refused, and so is a new one once the attempt has finished or its lead has
 dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claimed URLs and
 `pull_holder(db, repo, number)` the task that holds one; a finish check that uses them reads
 the set again inside its own write, because a claim can arrive while it looks up evidence.
