@@ -3,9 +3,9 @@ use serde::Serialize;
 use crate::config::Config;
 use crate::contract::{self, Pause};
 use crate::runner;
-use crate::store::{self, Store};
+use crate::store::{self, MarkerRemoval, Store};
 use crate::timefmt::utc;
-use crate::verdict::{self, Pin, RecordedAlert, Stage, State, Window};
+use crate::verdict::{self, Pin, Progress, RecordedAlert, Stage, State};
 
 pub const STATUS_SCHEMA: u64 = 1;
 
@@ -13,6 +13,8 @@ pub const STATUS_SCHEMA: u64 = 1;
 pub struct Status {
     pub schema_version: u64,
     pub paused: Option<Pause>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_error: Option<String>,
     pub deploy_version: Option<String>,
     pub stage: Stage,
     pub stage_detail: Option<String>,
@@ -35,34 +37,38 @@ pub fn pause(
     reason: Option<String>,
     now: i64,
 ) -> Result<Outcomes, String> {
-    let (head, marked) = if let Ok(Some(existing)) = store::read_marker(&config.pause_marker, now) {
-        let ignored = match &reason {
-            Some(new) if existing.reason.as_ref() != Some(new) => {
-                "; the new reason was not recorded"
-            }
-            _ => "",
-        };
-        (
-            format!(
-                "already paused by {} since {}{ignored}; pause commands run again",
-                existing.by,
-                utc(existing.at)
-            ),
-            true,
-        )
-    } else {
-        let record = Pause {
-            by: who.to_string(),
-            at: now,
-            reason,
-        };
-        match store::write_marker(&config.pause_marker, &record) {
-            Ok(()) => (
-                format!("paused by {} at {}", record.by, utc(record.at)),
+    let (head, marked) = match store::read_marker(&config.pause_marker, now) {
+        Ok(Some(existing)) => {
+            let ignored = match &reason {
+                Some(new) if existing.reason.as_ref() != Some(new) => {
+                    "; the new reason was not recorded"
+                }
+                _ => "",
+            };
+            (
+                format!(
+                    "already paused by {} since {}{ignored}; pause commands run again",
+                    existing.by,
+                    utc(existing.at)
+                ),
                 true,
-            ),
-            Err(err) => (format!("FAILED to write the pause marker: {err}"), false),
+            )
         }
+        Ok(None) => {
+            let record = Pause {
+                by: who.to_string(),
+                at: now,
+                reason,
+            };
+            match store::write_marker(&config.pause_marker, &record) {
+                Ok(()) => (
+                    format!("paused by {} at {}", record.by, utc(record.at)),
+                    true,
+                ),
+                Err(err) => (format!("FAILED to write the pause marker: {err}"), false),
+            }
+        }
+        Err(err) => (format!("FAILED to check the pause marker: {err}"), false),
     };
     let outcomes = run_all(config, &config.commands.pause, head);
     Ok(Outcomes {
@@ -72,19 +78,25 @@ pub fn pause(
     })
 }
 
-pub fn resume(config: &Config, now: i64) -> Result<Outcomes, String> {
-    if store::read_marker(&config.pause_marker, now)?.is_none() {
-        return Ok(Outcomes {
+pub fn resume(config: &Config) -> Result<Outcomes, String> {
+    match store::remove_marker(&config.pause_marker)? {
+        MarkerRemoval::Absent => Ok(Outcomes {
             lines: vec!["not paused".into()],
             failed: false,
             took_effect: false,
-        });
+        }),
+        MarkerRemoval::Removed => Ok(Outcomes {
+            took_effect: true,
+            ..run_all(config, &config.commands.resume, "resumed".into())
+        }),
+        MarkerRemoval::RemovedButUnverified(err) => Ok(Outcomes {
+            lines: vec![format!(
+                "removed the pause marker, but could not verify its directory: {err}. Restore the directory, run pause to recreate the marker, then run resume."
+            )],
+            failed: true,
+            took_effect: true,
+        }),
     }
-    store::remove_marker(&config.pause_marker)?;
-    Ok(Outcomes {
-        took_effect: true,
-        ..run_all(config, &config.commands.resume, "resumed".into())
-    })
 }
 
 pub fn clear_pin(config: &Config) -> Result<String, String> {
@@ -104,50 +116,72 @@ pub fn clear_pin(config: &Config) -> Result<String, String> {
 }
 
 pub fn status(config: &Config, now: i64) -> Result<Status, String> {
-    let marker = store::read_marker(&config.pause_marker, now).unwrap_or_else(|err| {
-        Some(Pause {
-            by: "unknown".into(),
-            at: now,
-            reason: Some(format!(
-                "the pause marker cannot be checked, which Slime Mold treats as paused: {err}"
-            )),
-        })
-    });
-    let state = Store::new(&config.state_dir).read()?;
-    Ok(describe(&state, marker, &config.window(), now))
-}
-
-fn describe(state: &State, marker: Option<Pause>, window: &Window, now: i64) -> Status {
-    let observed = verdict::observe_pause(state, marker.as_ref(), now);
-    let progress = verdict::progress(&observed, window, now);
-    Status {
+    let marker = store::read_marker(&config.pause_marker, now);
+    let (state, state_error) = match Store::new(&config.state_dir).read() {
+        Ok(state) => (state, None),
+        Err(err) if marker.is_err() => (State::default(), Some(err)),
+        Err(err) => return Err(err),
+    };
+    let (paused, pause_error, progress) = match marker {
+        Ok(paused) => {
+            let observed = verdict::observe_pause(&state, paused.as_ref(), now);
+            let progress = verdict::progress(&observed, &config.window(), now);
+            (paused, None, progress)
+        }
+        Err(err) => {
+            let reason = format!("the pause marker cannot be checked: {err}");
+            let paused = Pause {
+                by: "unknown".into(),
+                at: now,
+                reason: Some(format!(
+                    "{reason}. Slime Mold holds work until it can be checked."
+                )),
+            };
+            let detail = match state_error {
+                Some(err) => format!("{reason}. Watchdog state is unavailable: {err}"),
+                None => reason,
+            };
+            let progress = Progress {
+                stage: Stage::CantJudge,
+                detail: Some(detail),
+                window_ends_at: None,
+            };
+            (Some(paused), Some(err), progress)
+        }
+    };
+    Ok(Status {
         schema_version: STATUS_SCHEMA,
-        paused: marker,
+        paused,
+        pause_error,
         deploy_version: state.deploy.as_ref().map(|d| d.version.clone()),
         stage: progress.stage,
         stage_detail: progress.detail,
         window_ends_at: progress.window_ends_at,
-        last_alert: state.last_alert.clone(),
-        last_good: state.last_good.clone(),
-        pin: state.pin.clone(),
-    }
+        last_alert: state.last_alert,
+        last_good: state.last_good,
+        pin: state.pin,
+    })
 }
 
 #[must_use]
 pub fn render(status: &Status) -> String {
-    let paused = status.paused.as_ref().map_or_else(
-        || "running".into(),
-        |p| {
-            format!(
-                "paused by {} since {}{}",
-                p.by,
-                utc(p.at),
-                p.reason
-                    .as_ref()
-                    .map_or_else(String::new, |r| format!(" ({r})"))
-            )
-        },
-    );
+    let paused = if status.pause_error.is_some() {
+        "unknown (work held)".into()
+    } else {
+        status.paused.as_ref().map_or_else(
+            || "running".into(),
+            |p| {
+                format!(
+                    "paused by {} since {}{}",
+                    p.by,
+                    utc(p.at),
+                    p.reason
+                        .as_ref()
+                        .map_or_else(String::new, |r| format!(" ({r})"))
+                )
+            },
+        )
+    };
     let stage = match (status.stage, &status.stage_detail, status.window_ends_at) {
         (Stage::InWindow, _, Some(end)) => format!("in health window until {}", utc(end)),
         (stage, Some(detail), _) => format!("{}: {detail}", stage_text(stage)),

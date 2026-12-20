@@ -1,9 +1,12 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
+use rustix::fs::{AtFlags, Mode, OFlags, Stat, fstat, open, openat, stat, statat, unlinkat};
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::Pause;
@@ -95,28 +98,89 @@ fn read_state(path: &Path) -> Result<State, String> {
     }
 }
 
+struct MarkerDirectory<'a> {
+    path: &'a Path,
+    fd: OwnedFd,
+}
+
+impl<'a> MarkerDirectory<'a> {
+    fn open(marker: &'a Path) -> Result<(Self, &'a OsStr), String> {
+        let (Some(path), Some(name)) = (marker.parent(), marker.file_name()) else {
+            return Err(format!("invalid pause marker path {}", marker.display()));
+        };
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            format!(
+                "cannot verify pause marker directory {}: {err}",
+                path.display()
+            )
+        })?;
+        Ok((Self { path, fd }, name))
+    }
+
+    fn marker_metadata(&self, name: &OsStr) -> Result<Option<Stat>, String> {
+        let entry = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW);
+        self.verify()?;
+        match entry {
+            Ok(meta) => Ok(Some(meta)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(err) => Err(format!(
+                "cannot check pause marker {}: {err}",
+                self.path.join(name).display()
+            )),
+        }
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        let fail = |err: Errno| {
+            format!(
+                "cannot verify pause marker directory {}: {err}",
+                self.path.display()
+            )
+        };
+        let opened = fstat(&self.fd).map_err(fail)?;
+        let current = stat(self.path).map_err(fail)?;
+        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) {
+            return Err(format!(
+                "pause marker directory {} changed during the check",
+                self.path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn read_marker(path: &Path, now: i64) -> Result<Option<Pause>, String> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("{}: {err}", path.display())),
+    let (dir, name) = MarkerDirectory::open(path)?;
+    let Some(meta) = dir.marker_metadata(name)? else {
+        return Ok(None);
     };
     let unreadable = || Pause {
         by: "unknown".into(),
-        at: meta
-            .modified()
-            .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-            .and_then(|at| i64::try_from(at.as_secs()).ok())
-            .unwrap_or(now),
+        at: if meta.st_mtime < 0 {
+            now
+        } else {
+            meta.st_mtime
+        },
         reason: Some("the pause marker could not be read".into()),
     };
-    Ok(Some(
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(unreadable),
-    ))
+    let mut text = String::new();
+    let pause = openat(
+        &dir.fd,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+    .and_then(|fd| File::from(fd).read_to_string(&mut text).ok())
+    .and_then(|_| serde_json::from_str(&text).ok())
+    .unwrap_or_else(unreadable);
+    dir.verify()?;
+    Ok(Some(pause))
 }
 
 pub fn write_marker(path: &Path, pause: &Pause) -> Result<(), String> {
@@ -124,10 +188,27 @@ pub fn write_marker(path: &Path, pause: &Pause) -> Result<(), String> {
     write_atomic(path, &format!("{text}\n"))
 }
 
-pub fn remove_marker(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Err(err) if err.kind() != ErrorKind::NotFound => Err(format!("{}: {err}", path.display())),
-        _ => Ok(()),
+pub(crate) enum MarkerRemoval {
+    Absent,
+    Removed,
+    RemovedButUnverified(String),
+}
+
+pub(crate) fn remove_marker(path: &Path) -> Result<MarkerRemoval, String> {
+    let (dir, name) = MarkerDirectory::open(path)?;
+    if dir.marker_metadata(name)?.is_none() {
+        return Ok(MarkerRemoval::Absent);
+    }
+    match unlinkat(&dir.fd, name, AtFlags::empty()) {
+        Ok(()) => Ok(match dir.verify() {
+            Ok(()) => MarkerRemoval::Removed,
+            Err(err) => MarkerRemoval::RemovedButUnverified(err),
+        }),
+        Err(Errno::NOENT) => {
+            dir.verify()?;
+            Ok(MarkerRemoval::Removed)
+        }
+        Err(err) => Err(format!("{}: {err}", path.display())),
     }
 }
 
@@ -161,4 +242,29 @@ fn write_new(tmp: &Path, text: &str) -> Result<(), String> {
         .map_err(fail)?;
     file.write_all(text.as_bytes()).map_err(fail)?;
     file.sync_all().map_err(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_open_directory_cannot_confirm_absence_after_it_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("marker");
+        fs::create_dir(&path).unwrap();
+        let marker = path.join("paused");
+        let (dir, name) = MarkerDirectory::open(&marker).unwrap();
+        fs::rename(&path, temp.path().join("old")).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let error = dir.marker_metadata(name).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "pause marker directory {} changed during the check",
+                path.display()
+            )
+        );
+    }
 }
