@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_cli_fixture import Fleet, dispatch, prepare_fleet, shim, wait_until
+from dispatch_cli_fixture import Fleet, dispatch, fail_before_join, prepare_fleet, shim, wait_until
 from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
 from slimemold import attempt_retire, pi_shutdown
 from slimemold.attempt_members import PinnedLaunch, recover_launch
@@ -353,6 +353,40 @@ def test_pi_retires_when_idle_and_recovers_the_same_receipt(fleet: Fleet) -> Non
     assert fleet.controller(*retire) == exited
     assert retirement_state(fleet) == "exited"
     assert (fleet.path / "shutdowns").read_text() == sid + "\n"
+
+
+def test_pi_retires_failed_start_after_drop(fleet: Fleet) -> None:
+    attempt = fail_before_join(fleet, "normal")
+    retire = ("spore", "retire", attempt)
+    (fleet.path / "lead").write_text("another")
+    assert "only the dispatching lead" in fleet.controller(*retire, ok=False)["error"]
+    (fleet.path / "lead").unlink()
+    drop = fleet.controller("spore", "drop", attempt, "--reason", "missed join")
+    requested = fleet.controller(*retire)
+    assert requested["state"] == "requested"
+    assert fleet.controller(*retire) == requested
+    assert (
+        "unknown dispatch finish receipt"
+        in fleet.controller("spore", "close", requested["receipt"], ok=False)["error"]
+    )
+    (fleet.path / "idle").touch()
+    (fleet.path / "ack-allowed").touch()
+    wait_until(lambda: fleet.controller(*retire)["state"] == "accepted")
+    (fleet.path / "allow-exit").touch()
+    exited = {**requested, "state": "exited", "queued": True}
+    wait_until(lambda: fleet.controller(*retire) == exited)
+    assert fleet.controller(*retire) == exited
+    assert fleet.controller("spore", "drop", attempt, "--reason", "missed join") == drop
+    snapshot = read_snapshot(fleet.state)
+    assert snapshot is not None
+    [row] = snapshot["attempts"]
+    assert (
+        row["readiness"],
+        row["native_session_id"],
+        row["failed_start_retirement"],
+        row["dropped"],
+    ) == ("failed", None, "exited", True)
+    assert (fleet.path / "shutdowns").read_text() == str(UUID(attempt)) + "\n"
 
 
 def retirement_state(fleet: Fleet) -> object:

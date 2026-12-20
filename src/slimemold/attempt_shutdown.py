@@ -6,7 +6,7 @@ from os import getpid
 from pathlib import Path
 from typing import Literal
 
-from slimemold import retirement_record
+from slimemold import failed_start, retirement_record
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_pulls import exists
@@ -88,6 +88,7 @@ class PendingClose:
     owner: Generation
     launch: PinnedLaunch
     retirement: bool = False
+    failed: bool = False
 
 
 FINISH_PENDING = (
@@ -110,6 +111,13 @@ RETIRE_PENDING = (
 )
 
 
+FAILED_PENDING = (
+    "SELECT s.attempt_id,s.receipt,s.session,p.started_at FROM attempt_failed_start_retirements s "
+    "JOIN attempt_processes p USING(attempt_id) WHERE s.queued_at IS NULL AND s.exited_at IS NULL "
+    "AND p.pid=? AND p.part='owner' AND p.role IN ('pi','codex-server','claude')"
+)
+
+
 def pending(
     db: sqlite3.Connection,
     pid: int,
@@ -117,22 +125,38 @@ def pending(
     *,
     include_retirements: bool = False,
 ) -> list[PendingClose]:
-    sources = [(FINISH_PENDING, False)] if exists(db, "attempt_shutdowns") else []
+    sources = [(FINISH_PENDING, False, False)] if exists(db, "attempt_shutdowns") else []
     if include_retirements and (records := retirement_record.source(db)):
-        sources.append((RETIRE_PENDING.format(records=records), True))
+        sources.append((RETIRE_PENDING.format(records=records), True, False))
+    if include_retirements and exists(db, failed_start.TABLE):
+        sources.append((FAILED_PENDING, True, True))
     suffix, args = ("", (pid,)) if start is None else (" AND p.started_at=?", (pid, start))
-    return [
-        PendingClose(
-            checked_id(receipt, "retirement receipt" if retirement else "finish receipt"),
-            sid,
-            Generation(pid, stamp),
-            launch,
-            retirement,
-        )
-        for sql, retirement in sources
-        for attempt, receipt, sid, stamp in db.execute(sql + suffix, args)
-        if sid and (launch := stored(db, attempt)) is not None
-    ]
+    waiting = []
+    for sql, retirement, failed in sources:
+        for attempt, receipt, sid, stamp in db.execute(sql + suffix, args):
+            launch = stored(db, attempt)
+            if launch is None or not sid:
+                continue
+            if failed:
+                pinned = db.execute(
+                    "SELECT harness,launch FROM attempt_failed_start_retirements WHERE receipt=?",
+                    (receipt,),
+                ).fetchone()
+                if pinned != (launch.key[1], failed_start.signature(launch)) or (
+                    failed_start.session_for(db, attempt, launch) != sid
+                ):
+                    raise ValueError("the failed-start retirement target changed")
+            waiting.append(
+                PendingClose(
+                    checked_id(receipt, "retirement receipt" if retirement else "finish receipt"),
+                    sid,
+                    Generation(pid, stamp),
+                    launch,
+                    retirement,
+                    failed,
+                )
+            )
+    return waiting
 
 
 def accept_shutdown(
@@ -164,8 +188,13 @@ def mark_accepted(db: sqlite3.Connection, receipt: str) -> None:
 
 def record_queued(db: sqlite3.Connection, request: PendingClose) -> None:
     if request.retirement:
+        table = (
+            failed_start.TABLE
+            if request.failed
+            else retirement_record.TABLES[request.launch.key[1]]
+        )
         db.execute(
-            f"UPDATE {retirement_record.TABLES[request.launch.key[1]]} SET queued_at=? WHERE receipt=?",  # noqa: S608
+            f"UPDATE {table} SET queued_at=? WHERE receipt=?",  # noqa: S608
             (int(time.time()), request.receipt),
         )
     else:

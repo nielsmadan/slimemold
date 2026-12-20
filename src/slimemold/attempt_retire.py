@@ -7,7 +7,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from slimemold import attempt_accept, attempt_drop, attempt_finish, attempt_pulls, retirement_record
+from slimemold import (
+    attempt_accept,
+    attempt_drop,
+    attempt_finish,
+    attempt_pulls,
+    failed_start,
+    retirement_record,
+)
 from slimemold.attempt_exit import remaining_processes
 from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.dispatch import checked_id, transaction
@@ -35,15 +42,52 @@ class ExitUnverified(ValueError):
         self.retirement = retirement
 
 
-def ready_target(db: sqlite3.Connection, attempt: str, lead: str) -> tuple[str, PinnedLaunch]:
-    _, session = attempt_accept.ready_task_session(db, attempt, lead, action="retire")
+@dataclass(frozen=True)
+class Target:
+    session: str | None
+    launch: PinnedLaunch
+    failed: bool
+
+    @property
+    def table(self) -> str:
+        return failed_start.TABLE if self.failed else retirement_record.TABLES[self.launch.key[1]]
+
+
+def retirement_target(db: sqlite3.Connection, attempt: str, lead: str) -> Target:
+    failure = None
+    if attempt_pulls.exists(db, "attempt_readiness"):
+        failure = db.execute(
+            "SELECT r.lead FROM attempts a JOIN requests r USING(receipt) "
+            "JOIN attempt_readiness v USING(attempt_id) WHERE a.attempt_id=? AND v.failure IS NOT NULL",
+            (attempt,),
+        ).fetchone()
+    if failure is None:
+        _, session = attempt_accept.ready_task_session(db, attempt, lead, action="retire")
+    elif failure[0] != lead:
+        raise ValueError("only the dispatching lead can retire this attempt")
     launch = stored(db, attempt) if has_ownership_tables(db) else None
     if launch is None or launch.key[1] not in retirement_record.TABLES:
         raise ValueError("spore retire requires a pinned Codex, Pi or Claude launch")
-    return session, launch
+    if failure is not None:
+        return Target(failed_start.session_for(db, attempt, launch), launch, True)
+    return Target(session, launch, False)
 
 
-def load(db: sqlite3.Connection, attempt: str, session: str, harness: str) -> Retirement | None:
+def load(db: sqlite3.Connection, attempt: str, target: Target) -> Retirement | None:
+    session, harness = target.session, target.launch.key[1]
+    if target.failed:
+        if not attempt_pulls.exists(db, failed_start.TABLE):
+            return None
+        row = db.execute(
+            "SELECT receipt,queued_at,exited_at,session,harness,launch FROM "
+            "attempt_failed_start_retirements WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row[3:] != (session, harness, failed_start.signature(target.launch)):
+            raise ValueError("the failed-start retirement target changed")
+        return Retirement(attempt, checked_id(row[0], "retirement receipt"), row[1], row[2])
     records = retirement_record.source(db)
     if records is None:
         return None
@@ -61,11 +105,16 @@ def load(db: sqlite3.Connection, attempt: str, session: str, harness: str) -> Re
     return Retirement(attempt, checked_id(row[0], "retirement receipt"), row[2], row[3])
 
 
-def guard_retired_attempt(db: sqlite3.Connection, harness: str) -> None:
-    records = retirement_record.TABLES[harness]
-    db.execute(retirement_record.SCHEMA.format(table=records))
+def guard_retired_attempt(db: sqlite3.Connection, target: Target) -> None:
+    harness = target.launch.key[1]
+    records = target.table
+    db.execute(
+        failed_start.SCHEMA if target.failed else retirement_record.SCHEMA.format(table=records)
+    )
     # Older tools may still write to this store.
     prefix = "retired" if harness == "codex" else f"{harness}_retired"
+    if target.failed:
+        prefix = "failed_start_retired"
     for table, schema in (
         ("attempt_finishes", attempt_finish.SCHEMA),
         ("attempt_drops", attempt_drop.SCHEMA),
@@ -80,42 +129,50 @@ def guard_retired_attempt(db: sqlite3.Connection, harness: str) -> None:
         )
 
 
-def request(db: sqlite3.Connection, attempt: str, session: str, harness: str) -> Retirement:
-    if previous := load(db, attempt, session, harness):
+def request(
+    db: sqlite3.Connection, attempt: str, target: Target, verified_exit: int | None
+) -> Retirement:
+    if previous := load(db, attempt, target):
         return previous
     if (
         attempt_pulls.exists(db, "attempt_finishes")
         and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)).fetchone()
     ):
         raise ValueError("attempt already finished; use spore close with its finish receipt")
-    guard_retired_attempt(db, harness)
-    table = retirement_record.TABLES[harness]
+    guard_retired_attempt(db, target)
     receipt = uuid4().hex
-    db.execute(
-        f"INSERT INTO {table}(attempt_id,receipt,session,requested_at) VALUES (?,?,?,?)",  # noqa: S608
-        (attempt, receipt, session, int(time.time())),
-    )
-    return Retirement(attempt, receipt, None, None)
+    values = (attempt, receipt, target.session, int(time.time()))
+    if target.failed:
+        db.execute(
+            "INSERT INTO attempt_failed_start_retirements"
+            "(attempt_id,receipt,session,requested_at,harness,launch,exited_at) VALUES (?,?,?,?,?,?,?)",
+            (*values, target.launch.key[1], failed_start.signature(target.launch), verified_exit),
+        )
+    else:
+        db.execute(
+            f"INSERT INTO {target.table}(attempt_id,receipt,session,requested_at) VALUES (?,?,?,?)",  # noqa: S608
+            values,
+        )
+    return Retirement(attempt, receipt, None, verified_exit)
 
 
 def check_exit(
     directory: Path,
     retirement: Retirement,
-    target: tuple[str, PinnedLaunch],
+    target: Target,
     lead: str,
     caller: Callable[[], str],
 ) -> Retirement:
-    session, launch = target
     attempt = retirement.attempt
     current = retirement
     try:
-        remaining = remaining_processes(launch)
+        remaining = remaining_processes(target.launch)
         with transaction(directory, initialize=False, read_only=bool(remaining)) as db:
             if caller() != lead:
                 raise ValueError("the calling lead changed while checking retirement")
-            if ready_target(db, attempt, lead) != target:
+            if retirement_target(db, attempt, lead) != target:
                 raise ValueError("the retirement target changed during exit verification")
-            latest = load(db, attempt, session, launch.key[1])
+            latest = load(db, attempt, target)
             if latest is None or latest.receipt != retirement.receipt:
                 raise ValueError("the retirement request changed during exit verification")
             current = latest
@@ -123,7 +180,7 @@ def check_exit(
                 return current
             exited_at = int(time.time())
             db.execute(
-                f"UPDATE {retirement_record.TABLES[launch.key[1]]} SET exited_at=? WHERE attempt_id=?",  # noqa: S608
+                f"UPDATE {target.table} SET exited_at=? WHERE attempt_id=?",  # noqa: S608
                 (exited_at, attempt),
             )
             return Retirement(attempt, current.receipt, current.queued_at, exited_at)
@@ -135,16 +192,22 @@ def retire(directory: Path, attempt: str, caller: Callable[[], str]) -> Retireme
     checked_id(attempt, "attempt ID")
     lead = caller()
     with transaction(directory, initialize=False, read_only=True) as db:
-        target = ready_target(db, attempt, lead)
-        session, launch = target
-        retirement = load(db, attempt, session, launch.key[1])
+        target = retirement_target(db, attempt, lead)
+        retirement = load(db, attempt, target)
     if retirement is None:
+        verified_exit = None
+        if target.session is None:
+            if remaining_processes(target.launch):
+                raise ValueError(
+                    "the original Codex thread was never recorded; cannot queue a graceful close"
+                )
+            verified_exit = int(time.time())
         with transaction(directory, initialize=False) as db:
-            if caller() != lead or ready_target(db, attempt, lead) != target:
+            if caller() != lead or retirement_target(db, attempt, lead) != target:
                 raise ValueError(
                     "the calling lead or retirement target changed while recording retirement"
                 )
-            retirement = request(db, attempt, session, launch.key[1])
+            retirement = request(db, attempt, target, verified_exit)
     if retirement.exited_at is not None:
         return retirement
     return check_exit(directory, retirement, target, lead, caller)

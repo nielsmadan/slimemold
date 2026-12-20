@@ -28,6 +28,7 @@ from slimemold import (
     attempt_snapshot,
     cli,
     codex_dispatch,
+    failed_start,
     github,
     poll_worker,
 )
@@ -1010,3 +1011,55 @@ def test_native_report_refuses_oversize_or_timeout(
     deadline = time.monotonic() + budget
     with pytest.raises(error, match=reason):
         read_report((sys.executable, "-I", "-c", code), {}, lambda: host.time_left(deadline))
+
+
+@pytest.mark.parametrize(
+    "evidence", ["unjoined", "joined", "replacement", "changed-pins", "legacy"]
+)
+def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evidence: str) -> None:
+    case = unfinished
+    w = case.worker
+    bind_lead(case, 50, "lead")
+    with transaction(w.directory, initialize=False) as db:
+        if evidence != "legacy":
+            failed_start.mark(db, w.attempt, "codex")
+        db.execute(
+            "UPDATE attempt_readiness SET answered=0,delivered=0,session=?,failure='startup timed out' WHERE attempt_id=?",
+            (None if evidence == "unjoined" else w.sid, w.attempt),
+        )
+    retire = ("retire", w.attempt)
+    if evidence == "legacy":
+        assert (
+            "did not record failed-start retirement support"
+            in invoke_spore(case, 50, *retire).stderr
+        )
+        return
+    if evidence == "unjoined":
+        assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+        with transaction(w.directory, initialize=False, read_only=True) as db:
+            assert not attempt_pulls.exists(db, failed_start.TABLE)
+        for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER, SERVER):
+            del w.table[pid]
+        receipt = retirement_reply(case, 50, "exited")
+        assert retirement_reply(case, 50, "exited") == receipt
+        return
+    receipt = retirement_reply(case, 50, "requested")
+    with case.registered():
+        if evidence == "replacement":
+            w.move_handle_to(str(uuid4()))
+        elif evidence == "changed-pins":
+            with transaction(w.directory, initialize=False) as db:
+                db.execute(
+                    "UPDATE attempt_processes SET nonce=? WHERE role='codex-terminal'",
+                    (uuid4().hex,),
+                )
+        case.poll()
+        if evidence == "joined":
+            assert retirement_reply(case, 50, "accepted", queued=True) == receipt
+            case.child.send_signal.assert_called_once_with(signal.SIGHUP)
+        else:
+            case.child.send_signal.assert_not_called()
+            if evidence == "changed-pins":
+                assert "target changed" in invoke_spore(case, 50, *retire).stderr
+            else:
+                assert retirement_reply(case, 50, "requested") == receipt

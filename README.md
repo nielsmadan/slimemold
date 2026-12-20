@@ -679,6 +679,18 @@ session and pinned generation checks as finish closure. A busy Claude worker rem
 requested until its own work settles and the idle notification arrives. The command never
 escalates to a forced stop.
 
+A dispatching lead can also retire a pinned attempt after a terminal startup failure.
+This requires a launch started with failed-start retirement support. The Pi and Claude
+launchers assign the native session UUID before startup, so the adapters can verify it
+even if the worker never joined Callboard. Codex requires an original thread UUID
+verified during startup. If none was recorded, the command refuses to drain a live
+Codex process. Once every pinned generation has gone, it can record the independent
+exit with `queued: false`. A pending startup remains ineligible.
+
+The dispatch inventory preserves `readiness: failed` and reports the separate
+`failed_start_retirement` state. An earlier drop remains visible. Older versions can
+read the same database and omit this additional outcome.
+
 Retry with the same attempt ID to recover the same retirement receipt, including after a
 lost reply or a lead restart. The JSON contains `attempt`, `receipt`, `state` and `queued`:
 

@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_cli_fixture import Fleet, dispatch, prepare_fleet, shim, wait_until
+from dispatch_cli_fixture import Fleet, dispatch, fail_before_join, prepare_fleet, shim, wait_until
 from slimemold.attempt_members import recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.bindings import binding_store
@@ -309,3 +309,20 @@ def test_claude_retirement_leaves_old_host_or_replacement_untouched(
     (f.path / "stop").touch()
     wait_until(lambda: f.controller(*retire) == {**requested, "state": "exited"})
     assert not (f.path / "shutdowns").exists()
+
+
+def test_claude_retires_failed_start_when_original_becomes_idle(claude_fleet: Fleet) -> None:
+    f = claude_fleet
+    attempt = fail_before_join(f, "claude-xhigh")
+    retire = ("spore", "retire", attempt)
+    requested = f.controller(*retire)
+    assert requested["state"] == "requested"
+    (f.path / "ambiguous-report").touch()
+    f.worker("spore", "answer", attempt, "unknown", ok=False)
+    wait_until((f.path / "ambiguity-observed").exists)
+    assert f.controller(*retire) == requested
+    (f.path / "ambiguous-report").unlink()
+    wait_until(lambda: f.controller(*retire)["state"] == "accepted")
+    (f.path / "allow-exit").touch()
+    wait_until(lambda: f.controller(*retire) == {**requested, "state": "exited", "queued": True})
+    assert (f.path / "shutdowns").read_text() == str(UUID(attempt)) + "\n"
