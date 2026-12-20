@@ -96,7 +96,7 @@ const owner = process as typeof process & {
   [sporeLaunch]?: {
     id: string;
     agent: string;
-    env: { HOME?: string; XDG_STATE_HOME?: string };
+    env: { HOME?: string; XDG_STATE_HOME?: string; SLIMEMOLD_PI_RETIRE?: string };
     close: SporeCloseState;
   };
 };
@@ -123,7 +123,8 @@ function registerLaunch(pi: ExtensionAPI, python: string) {
     if (sporeAgent.test(SLIMEMOLD_LAUNCH_AGENT)) {
       // Pi evaluates a new extension module when it reloads the same session.
       owner[sporeLaunch] ??= {
-        id: SLIMEMOLD_LAUNCH_ID, agent: SLIMEMOLD_LAUNCH_AGENT, env: { HOME, XDG_STATE_HOME }, close: {},
+        id: SLIMEMOLD_LAUNCH_ID, agent: SLIMEMOLD_LAUNCH_AGENT,
+        env: { HOME, XDG_STATE_HOME, SLIMEMOLD_PI_RETIRE: '1' }, close: {},
       };
     }
   }
