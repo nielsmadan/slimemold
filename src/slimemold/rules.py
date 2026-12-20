@@ -1,4 +1,3 @@
-import errno
 import fcntl
 import hashlib
 import json
@@ -6,7 +5,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +13,7 @@ from uuid import uuid4
 
 from slimemold import rule_source, service_policy
 from slimemold.alerts import load_room
-from slimemold.sync import Settings, SyncPlan, plan_outputs, synchronize
+from slimemold.sync import Settings, check_output_collisions
 
 STORE = ".slimemold-rules"
 MANIFEST = "manifest.json"
@@ -34,28 +33,16 @@ KINDS = {"alerts.toml": route_reader(load_room)}
 
 
 @contextmanager
-def install_lock(config: Path, *, shared: bool = False, legacy: bool = False) -> Iterator[None]:
-    fd = None
+def install_lock(config: Path) -> Iterator[None]:
+    fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
-            fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
-            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError("another sync is installing rules or writing agent outputs") from exc
-        except OSError as exc:
-            # On filesystems where a rule writer cannot lock, legacy rendering can still run.
-            if not legacy or exc.errno not in {
-                errno.EACCES,
-                errno.EPERM,
-                errno.ENOTSUP,
-                errno.ENOSYS,
-            }:
-                raise
+            raise ValueError("another sync is installing rules") from exc
         yield
     finally:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
 
 
 def regular_bytes(path: Path) -> bytes | None:
@@ -256,83 +243,83 @@ def generation(store: Path, contents: dict[str, bytes], manifest: Manifest) -> P
     return path
 
 
-@contextmanager
-def staged_link(path: Path, target: Path) -> Iterator[Path]:
+def switch_link(path: Path, target: Path) -> None:
     temp = path.parent / f".link-{uuid4().hex}"
     temp.symlink_to(target)
     try:
-        yield temp
+        os.replace(temp, path)
+        sync_directory(path.parent)
     finally:
         temp.unlink(missing_ok=True)
 
 
-def switch_link(source: Path, destination: Path) -> None:
-    os.replace(source, destination)
-    sync_directory(destination.parent)
+def publish(config: Path, old: Manifest, plan: Install) -> None:
+    if plan.manifest == old and not plan.links and plan.before == plan.after:
+        return
+    store = config / STORE
+    store.mkdir(mode=0o700, exist_ok=True)
+    new = generation(store, plan.after, plan.manifest)
+    if plan.links:
+        # Keep prior contents visible while converting ordinary paths into stable links.
+        bridge = generation(store, plan.before, old)
+        switch_link(store / "current", Path(bridge.name))
+        for name in plan.links:
+            switch_link(config / name, link_target(name))
+    switch_link(store / "current", Path(new.name))
 
 
-def publish(config: Path, old: Manifest, plan: Install, agents: SyncPlan) -> None:
-    with ExitStack() as stack:
-        outputs = agents.stage(stack)
-        current = config / STORE / "current"
-        switch = None
-        if plan.manifest.files and (
-            plan.manifest != old or plan.links or plan.before != plan.after
-        ):
-            store = current.parent
-            store.mkdir(mode=0o700, exist_ok=True)
-            new = generation(store, plan.after, plan.manifest)
-            switch = stack.enter_context(staged_link(current, Path(new.name)))
-            if plan.links:
-                # The bridge keeps old bytes visible while ordinary paths become stable links.
-                bridge = generation(store, plan.before, old)
-                with staged_link(current, Path(bridge.name)) as pointer:
-                    switch_link(pointer, current)
-                for name in plan.links:
-                    with staged_link(config / name, link_target(name)) as link:
-                        switch_link(link, config / name)
-        for temp, destination in outputs:
-            os.replace(temp, destination)
-        if switch is not None:
-            switch_link(switch, current)
+def check_rule_destinations(settings: Settings, config: Path, *, installing: bool) -> None:
+    directory = config.absolute().parent.resolve()
+    reserved = [directory / name for name in (*KINDS, STORE)]
+    if not installing:
+        reserved = [p for p in reserved if p.exists(follow_symlinks=False)]
+        if not reserved:
+            return
+    files = [config.absolute(), settings.bellhop_config, settings.prompt_dir]
+    if settings.schedule_file is not None:
+        files.append(settings.schedule_file)
+    paths = {path.parent.resolve() / path.name for path in files} | {
+        path.resolve() for path in files
+    }
+    for path in paths:
+        for entry in (path, *path.parents):
+            if entry.parent == directory or (
+                entry.parent.is_dir() and entry.parent.samefile(directory)
+            ):
+                for target in reserved:
+                    if installing:
+                        check_output_collisions([("rule path", target), ("configured path", entry)])
+                    elif entry.exists(follow_symlinks=False) and os.path.samestat(
+                        entry.lstat(), target.lstat()
+                    ):
+                        raise ValueError(
+                            f"output collision: rule path {target} and configured path {entry}"
+                        )
+                break
+
+
+def skipped_rules(settings: Settings, config: Path) -> str | None:
+    check_rule_destinations(settings, config, installing=False)
+    try:
+        if rule_source.has_rules(settings.agents_dir):
+            return "Rules skipped: supply --rules-commit to install rules"
+    except OSError as exc:
+        return f"Rules skipped: cannot inspect definitions directory ({exc})"
+    return None
 
 
 def synchronize_rules(
-    settings: Settings, config: Path, commit: str | None, *, overwrite: bool
-) -> tuple[list[str], list[str]]:
-    config = config.absolute()
-    if overwrite and commit is None:
-        raise ValueError("--overwrite-rules requires --rules-commit")
-    directory = config.parent
-    commit = commit.lower() if commit is not None else None
-    incoming = (
-        rule_source.read_rules(settings.agents_dir, commit, set(KINDS))
-        if commit is not None
-        else {}
-    )
-    store = directory / STORE
-    lines = []
-    if commit is None:
-        try:
-            if rule_source.has_rules(settings.agents_dir):
-                lines.append("Rules skipped: supply --rules-commit to install rules")
-        except OSError as exc:
-            lines.append(f"Rules skipped: cannot inspect definitions directory ({exc})")
-    legacy = not incoming and not store.exists(follow_symlinks=False)
-    with install_lock(directory, shared=commit is None, legacy=legacy):
-        if not incoming and not store.exists(follow_symlinks=False):
-            return synchronize(settings), lines
-        extra = (
-            ("rules directory", store),
-            ("sync config", config),
-            *((name, directory / name) for name in KINDS),
-        )
-        agents = plan_outputs(settings, extra)
-        if commit is None:
-            agents.write()
-            return agents.names, lines
-        old = current_manifest(store)
+    settings: Settings, config: Path, commit: str, *, overwrite: bool
+) -> list[str]:
+    directory = config.absolute().parent
+    commit = commit.lower()
+    incoming = rule_source.read_rules(settings.agents_dir, commit, set(KINDS))
+    with install_lock(directory):
+        old = current_manifest(directory / STORE)
+        if not incoming and not old.files:
+            return []
+        check_rule_destinations(settings, config, installing=True)
         revision = Revision(commit, incoming)
         plan = prepare(directory, old, revision, settings.clock_recipients, overwrite=overwrite)
-        publish(directory, old, plan, agents)
-    return agents.names, plan.lines
+        publish(directory, old, plan)
+    return plan.lines

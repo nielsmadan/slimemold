@@ -2,7 +2,9 @@ import errno
 import hashlib
 import json
 import os
+import stat
 import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,7 +108,7 @@ def test_optional_rules_preserve_legacy_sync(
     files = checkout.outputs()
     for _ in range(2):
         assert checkout.pin(commit) == 0
-        assert capsys.readouterr().out == SUCCESS
+        assert capsys.readouterr().out == ""
         assert checkout.outputs() == files
         (checkout.repo / "rules").mkdir(exist_ok=True)
     assert checkout.sync() == 0
@@ -143,6 +145,7 @@ def test_refuse_unknown_short_and_ambiguous_names(
 def test_unaccepted_tree_entry_refuses_before_writing(
     checkout: Checkout, kind: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert checkout.sync() == 0
     checkout.source(ALERT, FIRST)
     old = checkout.commit()
     assert checkout.pin(old) == 0
@@ -186,7 +189,7 @@ def test_adoption_updates_drift_and_retention(
     assert checkout.outputs() == baseline
     checkout.alert.write_bytes(FIRST)
     assert checkout.pin(first) == 0
-    assert capsys.readouterr().out == "alerts.toml: installed\n" + SUCCESS
+    assert capsys.readouterr().out == "alerts.toml: installed\n"
     assert checkout.alert.is_symlink()
     assert checkout.alert.read_bytes() == FIRST
     generation = checkout.current.readlink()
@@ -194,7 +197,7 @@ def test_adoption_updates_drift_and_retention(
     assert checkout.current.stat().st_mode & 0o777 == 0o700
     assert checkout.alert.stat().st_mode & 0o777 == 0o600
     assert checkout.pin(first) == 0
-    assert capsys.readouterr().out == "alerts.toml: unchanged\n" + SUCCESS
+    assert capsys.readouterr().out == "alerts.toml: unchanged\n"
     assert checkout.current.readlink() == generation
     assert set(checkout.current.parent.iterdir()) == generations
     second = checkout.commit()
@@ -221,6 +224,7 @@ def test_adoption_updates_drift_and_retention(
 def test_invalid_rule_leaves_even_pending_agent_changes_unwritten(
     checkout: Checkout, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert checkout.sync() == 0
     checkout.source(ALERT, FIRST)
     assert checkout.pin(checkout.commit()) == 0
     baseline = checkout.outputs()
@@ -284,40 +288,64 @@ def change_agent(checkout: Checkout) -> None:
     (agent / "AGENTS.md").write_text("new instructions")
 
 
-@pytest.mark.parametrize("blocked", ["rule store", "schedule directory"])
-def test_staging_refusal_preserves_all_outputs(
-    checkout: Checkout, blocked: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    schedule_dir = checkout.config.parent / "jobs"
-    checkout.config.write_text(checkout.config.read_text().replace('"schedule"', '"jobs/schedule"'))
+def test_read_only_store_preserves_active_outputs(checkout: Checkout) -> None:
+    assert checkout.sync() == 0
+    before = checkout.outputs()
     checkout.source(ALERT, FIRST)
     assert checkout.pin(checkout.commit()) == 0
-    paths = [
-        checkout.config.with_name("launch.toml"),
-        checkout.config.parent / "prompts/example.md",
-        schedule_dir / "schedule",
-        checkout.alert,
-        checkout.current / rules.MANIFEST,
-    ]
-    original = [p.read_bytes() for p in paths]
     pointer = checkout.current.readlink()
+    manifest = (checkout.current / rules.MANIFEST).read_bytes()
     change_agent(checkout)
     checkout.source(ALERT, SECOND)
     revision = checkout.commit()
-    parent = checkout.current.parent if blocked == "rule store" else schedule_dir
-    mode = parent.stat().st_mode
-    parent.chmod(0o500)
+    store = checkout.current.parent
+    store.chmod(0o500)
     try:
-        if os.access(parent, os.W_OK):
+        if os.access(store, os.W_OK):
             pytest.skip("test account can override directory permissions")
         assert checkout.pin(revision) == 1
-        assert str(parent) in capsys.readouterr().err
-        assert [p.read_bytes() for p in paths] == original
-        assert checkout.current.readlink() == pointer
     finally:
-        parent.chmod(mode)
+        store.chmod(0o700)
+    assert checkout.outputs() == before
+    assert checkout.current.readlink() == pointer
+    assert (checkout.current / rules.MANIFEST).read_bytes() == manifest
+    assert checkout.alert.read_bytes() == FIRST
     assert checkout.pin(revision) == 0
-    assert all(p.read_bytes() != old for p, old in zip(paths, original, strict=True))
+    assert checkout.outputs() == before
+
+
+@pytest.mark.parametrize("blocked", ["current", "schedule"])
+def test_rules_only_with_immutable_destination(checkout: Checkout, blocked: str) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("requires macOS immutable file flags")
+    assert checkout.sync() == 0
+    baseline = checkout.outputs()
+    checkout.source(ALERT, FIRST)
+    assert checkout.pin(checkout.commit()) == 0
+    original = checkout.current.readlink()
+    manifest = (checkout.current / rules.MANIFEST).read_bytes()
+    change_agent(checkout)
+    checkout.source(ALERT, SECOND)
+    revision = checkout.commit()
+    path = checkout.current if blocked == "current" else checkout.config.with_name("schedule")
+    flags = path.lstat().st_flags
+    os.chflags(path, flags | stat.UF_IMMUTABLE, follow_symlinks=False)
+    try:
+        assert path.lstat().st_flags & stat.UF_IMMUTABLE
+        if blocked == "current":
+            assert checkout.pin(revision) == 1
+            assert checkout.current.readlink() == original
+            assert (checkout.current / rules.MANIFEST).read_bytes() == manifest
+            assert checkout.alert.read_bytes() == FIRST
+        else:
+            assert checkout.pin(revision) == 0
+            assert checkout.alert.read_bytes() == SECOND
+        assert checkout.outputs() == baseline
+    finally:
+        os.chflags(path, flags, follow_symlinks=False)
+    assert checkout.pin(revision) == 0
+    assert checkout.alert.read_bytes() == SECOND
+    assert checkout.outputs() == baseline
 
 
 def test_configured_worktree_cannot_redirect_object_reads(
@@ -341,6 +369,7 @@ def test_interrupted_switch_preserves_complete_previous_generation(
     checkout: Checkout, routed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     route = checkout.config.with_name("routes.toml")
+    assert checkout.sync() == 0
     checkout.source(ALERT, FIRST)
     checkout.source(route.name, b'agent="example"')
     assert checkout.pin(checkout.commit()) == 0
@@ -351,9 +380,9 @@ def test_interrupted_switch_preserves_complete_previous_generation(
     change_agent(checkout)
     new = checkout.commit()
 
-    def interrupt(source: Path, destination: Path) -> None:
-        assert destination == checkout.current
-        assert (source / ALERT).read_bytes() == SECOND
+    def interrupt(path: Path, target: Path) -> None:
+        assert path == checkout.current
+        assert (path.parent / target / ALERT).read_bytes() == SECOND
         raise OSError("fixture stopped after staging")
 
     with monkeypatch.context() as fault:
@@ -361,10 +390,9 @@ def test_interrupted_switch_preserves_complete_previous_generation(
         assert checkout.pin(new) == 1
     assert checkout.current.readlink() == old
     assert (checkout.alert.read_bytes(), route.read_bytes()) == (FIRST, b'agent="example"')
-    updated = checkout.outputs()
-    assert all(new_bytes != baseline[name] for name, new_bytes in updated.items())
+    assert checkout.outputs() == baseline
     assert checkout.pin(new) == 0
-    assert checkout.outputs() == updated
+    assert checkout.outputs() == baseline
     assert (checkout.alert.read_bytes(), route.read_bytes()) == (SECOND, b'agent = "example"')
 
 
@@ -422,6 +450,7 @@ def test_interrupted_first_adoption_retries_without_exposing_new_bytes(
 )
 @pytest.mark.parametrize("pinned", [False, True])
 def test_managed_paths_are_reserved(checkout: Checkout, path: str, pinned: bool) -> None:
+    assert checkout.sync() == 0
     checkout.source(ALERT, FIRST)
     original = checkout.commit()
     assert checkout.pin(original) == 0
@@ -445,17 +474,16 @@ def test_unpinned_sync_without_git(checkout: Checkout, monkeypatch: pytest.Monke
     assert checkout.outputs()["schedule"].startswith(b"# Generated by slimemold sync")
 
 
-def test_unwritable_launch_outputs_do_not_activate_rules(checkout: Checkout) -> None:
+def test_rules_only_ignores_invalid_agent_definition(checkout: Checkout) -> None:
+    (checkout.repo / "definitions/example/agent.toml").write_text("invalid")
     checkout.source(ALERT, FIRST)
     assert checkout.pin(checkout.commit()) == 0
-    previous = checkout.current.readlink()
-    checkout.source(ALERT, SECOND)
-    prompt = checkout.config.parent / "prompts/example.md"
-    prompt.unlink()
-    prompt.mkdir()
-    assert checkout.pin(checkout.commit()) == 1
-    assert checkout.current.readlink() == previous
     assert checkout.alert.read_bytes() == FIRST
+    assert {p.name for p in checkout.config.parent.iterdir()} == {
+        checkout.config.name,
+        ALERT,
+        rules.STORE,
+    }
 
 
 def test_busy_installer_refuses_a_second_install(
@@ -486,11 +514,10 @@ def test_nonprivate_managed_directory_is_refused(checkout: Checkout, target: str
     assert checkout.alert.read_bytes() == FIRST
 
 
-def test_plain_sync_cannot_overlap_first_publication(checkout: Checkout) -> None:
+def test_plain_sync_renders_even_during_rule_install(checkout: Checkout) -> None:
     with rules.install_lock(checkout.config.parent):
-        assert checkout.sync() == 1
-    assert list(checkout.config.parent.iterdir()) == [checkout.config]
-    assert checkout.sync() == 0
+        assert checkout.sync() == 0
+        assert checkout.outputs()["schedule"].startswith(b"# Generated by slimemold sync")
 
 
 def test_legacy_sync_can_render_when_directory_locks_are_unsupported(
@@ -516,23 +543,37 @@ def test_first_install_reserves_rule_as_output_parent(checkout: Checkout) -> Non
     assert list(checkout.config.parent.iterdir()) == [checkout.config]
 
 
-def test_agent_write_failure_leaves_old_rules_active(
-    checkout: Checkout, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("pin_first", [False, True])
+def test_plain_and_pinned_run_independently_in_either_order(
+    checkout: Checkout, pin_first: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     checkout.source(ALERT, FIRST)
-    assert checkout.pin(checkout.commit()) == 0
-    before = checkout.current.readlink()
-    checkout.source(ALERT, SECOND)
     revision = checkout.commit()
-
-    replace = os.replace
-
-    def failed(source: Path, destination: Path) -> None:
-        if destination.name == "example.md":
-            raise OSError("fixture cannot write prompt")
-        replace(source, destination)
-
-    monkeypatch.setattr(os, "replace", failed)
-    assert checkout.pin(revision) == 1
-    assert checkout.current.readlink() == before
+    if not pin_first:
+        assert checkout.sync() == 0
+        baseline = checkout.outputs()
+        change_agent(checkout)
+    capsys.readouterr()
+    assert checkout.pin(revision) == 0
+    assert capsys.readouterr().out == "alerts.toml: installed\n"
+    if pin_first:
+        assert {p.name for p in checkout.config.parent.iterdir()} == {
+            checkout.config.name,
+            ALERT,
+            rules.STORE,
+        }
+    else:
+        assert checkout.outputs() == baseline
+    current = checkout.current.readlink()
+    manifest = (checkout.current / rules.MANIFEST).read_bytes()
+    checkout.source("unknown.toml", b"invalid")
+    assert checkout.sync() == 0
+    assert (
+        capsys.readouterr().out
+        == "Rules skipped: supply --rules-commit to install rules\n" + SUCCESS
+    )
+    if not pin_first:
+        assert all(data != baseline[name] for name, data in checkout.outputs().items())
     assert checkout.alert.read_bytes() == FIRST
+    assert checkout.current.readlink() == current
+    assert (checkout.current / rules.MANIFEST).read_bytes() == manifest

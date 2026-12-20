@@ -3,8 +3,6 @@ import os
 import tempfile
 import tomllib
 import uuid
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -111,8 +109,7 @@ def merge_config(existing: str, entries: list[str]) -> str:
     return result
 
 
-@contextmanager
-def staged_file(path: Path, contents: str, *, durable: bool = False) -> Iterator[Path]:
+def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
     if path.is_symlink():
         raise ValueError(f"refusing to replace symlink: {path}")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -123,13 +120,6 @@ def staged_file(path: Path, contents: str, *, durable: bool = False) -> Iterator
             if durable:
                 f.flush()
                 os.fsync(f.fileno())
-        yield Path(temp)
-    finally:
-        Path(temp).unlink(missing_ok=True)
-
-
-def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
-    with staged_file(path, contents, durable=durable) as temp:
         os.replace(temp, path)
         if durable:
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -137,6 +127,8 @@ def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
                 os.fsync(directory)
             finally:
                 os.close(directory)
+    finally:
+        Path(temp).unlink(missing_ok=True)
 
 
 def daily(time: str) -> str:
@@ -363,42 +355,18 @@ def check_output_collisions(outputs: list[tuple[str, Path]]) -> None:
             check_output_group(parents[identity], group)
 
 
-@dataclass(frozen=True)
-class SyncPlan:
-    names: list[str]
-    writes: list[tuple[Path, str]]
-
-    def stage(self, stack: ExitStack) -> list[tuple[Path, Path]]:
-        return [
-            (stack.enter_context(staged_file(path, contents)), path)
-            for path, contents in self.writes
-        ]
-
-    def write(self) -> None:
-        for path, contents in self.writes:
-            replace_file(path, contents)
-
-
-def plan_outputs(settings: Settings, extra: tuple[tuple[str, Path], ...] = ()) -> SyncPlan:
+def synchronize(settings: Settings) -> list[str]:
     agents = load_agents(settings.agents_dir)
     path = settings.bellhop_config
     outputs = [("bellhop config", path)]
     outputs.extend((f"prompt {agent.name}", prompt_path(settings, agent)) for agent in agents)
     if settings.schedule_file is not None:
         outputs.append(("schedule", settings.schedule_file))
-    if extra:
-        parents = {output.parent.resolve() for _, output in outputs}
-        ancestors = {ancestor for parent in parents for ancestor in (parent, *parent.parents)}
-        for ancestor in ancestors:
-            for reserved in extra:
-                check_output_collisions([reserved, ("output parent", ancestor)])
-    check_output_collisions([*outputs, *extra])
+    check_output_collisions(outputs)
     for agent in agents:
         prompt = prompt_path(settings, agent)
         if prompt.is_symlink():
             raise ValueError(f"refusing to replace symlink: {prompt}")
-        if prompt.exists() and not prompt.is_file():
-            raise ValueError(f"expected a regular prompt file: {prompt}")
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError(f"expected a regular bellhop config: {path}")
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
@@ -415,15 +383,10 @@ def plan_outputs(settings: Settings, extra: tuple[tuple[str, Path], ...] = ()) -
         )
     ):
         raise ValueError(f"refusing to overwrite unmanaged schedule: {schedule}")
-    writes = [(prompt_path(settings, agent), agent.prompt) for agent in agents]
+    for agent in agents:
+        replace_file(prompt_path(settings, agent), agent.prompt)
     if merged != existing:
-        writes.append((path, merged))
+        replace_file(path, merged)
     if schedule is not None:
-        writes.append((schedule, render_schedule(agents)))
-    return SyncPlan([a.name for a in agents], writes)
-
-
-def synchronize(settings: Settings) -> list[str]:
-    plan = plan_outputs(settings)
-    plan.write()
-    return plan.names
+        replace_file(schedule, render_schedule(agents))
+    return [a.name for a in agents]

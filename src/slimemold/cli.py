@@ -127,7 +127,7 @@ from slimemold.poll_delivery import (
 )
 from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
-from slimemold.rules import synchronize_rules
+from slimemold.rules import skipped_rules, synchronize_rules
 from slimemold.schedule import Job, parse_schedule
 from slimemold.self_exit import Process, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
@@ -150,7 +150,7 @@ from slimemold.store import (
     recording,
     window,
 )
-from slimemold.sync import load_settings, replace_file
+from slimemold.sync import load_settings, replace_file, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
@@ -291,7 +291,7 @@ def add_sync(
     sync = commands.add_parser("sync", help="render agent launch config")
     sync.add_argument("--config", type=Path, default=config_home / "slimemold" / "config.toml")
     sync.add_argument(
-        "--rules-commit", metavar="OID", help="install rules from this full local commit ID"
+        "--rules-commit", metavar="OID", help="install only rules from this full local commit ID"
     )
     sync.add_argument(
         "--overwrite-rules", action="store_true", help="take repository versions over local edits"
@@ -2741,6 +2741,28 @@ def prepare_rollback(directory: Path) -> int:
     return 0
 
 
+def run_sync(args: argparse.Namespace) -> int:
+    try:
+        settings = load_settings(args.config)
+        if args.rules_commit is not None:
+            for line in synchronize_rules(
+                settings, args.config, args.rules_commit, overwrite=args.overwrite_rules
+            ):
+                print(line)
+            return 0
+        if args.overwrite_rules:
+            raise ValueError("--overwrite-rules requires --rules-commit")
+        notice = skipped_rules(settings, args.config)
+        names = synchronize(settings)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold sync: {exc}", file=sys.stderr)
+        return 1
+    if notice:
+        print(notice)
+    print(f"Synced {len(names)} agents: {', '.join(names)}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "prepare-rollback":
@@ -2754,6 +2776,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in ("tick", "nudge", "poll"):
         return clock_command(args)
     queries: dict[str, Callable[[], int]] = {
+        "sync": partial(run_sync, args),
         "health": partial(run_health, args),
         "log": partial(run_query, args),
         "status": partial(run_query, args),
@@ -2771,18 +2794,4 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if args.command in queries:
         return queries[args.command]()
-    if args.command == "sync":
-        try:
-            names, lines = synchronize_rules(
-                load_settings(args.config),
-                args.config,
-                args.rules_commit,
-                overwrite=args.overwrite_rules,
-            )
-        except (ValueError, OSError) as exc:
-            print(f"slimemold sync: {exc}", file=sys.stderr)
-            return 1
-        for line in lines:
-            print(line)
-        print(f"Synced {len(names)} agents: {', '.join(names)}")
     return 0
