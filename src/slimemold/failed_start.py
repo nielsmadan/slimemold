@@ -44,14 +44,16 @@ def session_for(db: sqlite3.Connection, attempt: str, launch: PinnedLaunch) -> s
     if not exists(db, "attempt_start_identities"):
         raise ValueError("the launcher did not record failed-start retirement support")
     row = db.execute(
-        "SELECT i.session,r.session,s.agent,s.harness,s.token FROM attempt_start_identities i "
+        "SELECT i.session,r.session,s.agent,s.harness,s.token,r.failure FROM attempt_start_identities i "
         "JOIN attempt_starts s USING(attempt_id) JOIN attempt_readiness r USING(attempt_id) "
         "WHERE i.attempt_id=? AND r.failure IS NOT NULL",
         (attempt,),
     ).fetchone()
     if row is None:
         raise ValueError("the launch has no failed-start retirement identity")
-    assigned, joined, agent, harness, marker = row
+    assigned, joined, agent, harness, marker, failure = row
+    if not isinstance(failure, str) or not failure.strip():
+        raise ValueError("invalid dispatch readiness failure")
     if (
         launch.key[:2] != (agent, harness)
         or marker != (attempt[:8] if harness == "codex" else attempt)

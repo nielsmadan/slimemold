@@ -317,6 +317,10 @@ def test_claude_retires_failed_start_when_original_becomes_idle(claude_fleet: Fl
     retire = ("spore", "retire", attempt)
     requested = f.controller(*retire)
     assert requested["state"] == "requested"
+    assert (
+        "this attempt has a retirement request"
+        in f.controller("spore", "drop", attempt, "--reason", "withdraw", ok=False)["error"]
+    )
     (f.path / "ambiguous-report").touch()
     f.worker("spore", "answer", attempt, "unknown", ok=False)
     wait_until((f.path / "ambiguity-observed").exists)

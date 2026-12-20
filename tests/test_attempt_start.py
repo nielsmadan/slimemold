@@ -11,11 +11,17 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
-from slimemold import attempt_readiness, attempt_start, leftover_sessions, service_policy
+from slimemold import (
+    attempt_readiness,
+    attempt_retire,
+    attempt_start,
+    leftover_sessions,
+    service_policy,
+)
 from slimemold.attempt_members import PinnedLaunch, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
@@ -699,3 +705,81 @@ def test_claude_requires_relay_config_before_spawning(fixture: Fixture, config: 
     snapshot = read_snapshot(fixture.directory)
     assert snapshot is not None
     assert snapshot["attempts"][0]["start_marked"] is False
+
+
+def test_codex_launcher_retains_verified_join_for_failed_start_retirement(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = fixture
+    (f.directory / "records").touch()
+    deadline = int(time.time()) + 120
+    launcher = f.launcher("codex")
+    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    until = time.monotonic() + 8
+    while not all(
+        (f.directory / f"{role}.seen").exists() for role in (Kind.CODEX_SERVER, Kind.CODEX_TERMINAL)
+    ):
+        assert time.monotonic() < until
+        time.sleep(0.02)
+    result = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    assert result.launch is not None
+    pin = attempt_readiness.harness_process(result.launch)
+    sid = str(uuid4())
+    ok = {"schema_version": 1, "status": "ok"}
+    route = {
+        "session_id": sid,
+        "harness": "codex",
+        "agent": None,
+        "reachable": True,
+        "route": "codex-app-server",
+    }
+    reports: dict[tuple[str, str], JSON] = {
+        ("callboard", "who"): {
+            **ok,
+            "participants": [{"kind": "agent", "handle": f.role.stem, "route": sid}],
+        },
+        ("bellhop", "agents"): {**ok, "agents": []},
+        ("bellhop", "sessions"): {**ok, "sessions": [route]},
+        ("hooklinesinker", "sessions"): {
+            "protocol": 1,
+            "problems": [],
+            "sessions": [
+                {
+                    "protocol": 1,
+                    "agent": "codex",
+                    "running": True,
+                    "remoteHost": None,
+                    "process": {
+                        "pid": pin.pid,
+                        "startedAt": processes()[pin.pid].start.isoformat(),
+                    },
+                    "session": {"id": sid},
+                }
+            ],
+        },
+    }
+
+    def lookup(args: tuple[str, ...]) -> JSON:
+        if args[:2] == ("bellhop", "send"):
+            return {
+                **ok,
+                "message": {
+                    "target": {**route, "kind": "session"},
+                    "key": args[3],
+                    "state": "pending",
+                },
+            }
+        return reports[args[0], args[1]]
+
+    def check() -> attempt_readiness.Readiness:
+        return attempt_readiness.check_readiness(f.directory, first.attempt_id, deadline, lookup)
+
+    assert check() == attempt_readiness.Readiness("waiting", "waiting for startup reply", sid)
+    with monkeypatch.context() as patch:
+        patch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: deadline))
+        assert check() == attempt_readiness.Readiness("failed", "startup reply timed out", sid)
+    retirement = attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
+    assert retirement.state == "requested"
+    f.stop()
+    exited = attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
+    assert (exited.receipt, exited.state, exited.queued_at) == (retirement.receipt, "exited", None)

@@ -1014,7 +1014,7 @@ def test_native_report_refuses_oversize_or_timeout(
 
 
 @pytest.mark.parametrize(
-    "evidence", ["unjoined", "joined", "replacement", "changed-pins", "legacy"]
+    "evidence", ["unjoined", "joined", "replacement", "changed-pins", "invalid-failure", "legacy"]
 )
 def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evidence: str) -> None:
     case = unfinished
@@ -1038,8 +1038,11 @@ def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evide
         assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
         with transaction(w.directory, initialize=False, read_only=True) as db:
             assert not attempt_pulls.exists(db, failed_start.TABLE)
-        for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER, SERVER):
+        for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER):
             del w.table[pid]
+        assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+        del w.table[SERVER]
+        assert "incomplete process snapshot" in invoke_spore(case, 50, *retire, partial=True).stderr
         receipt = retirement_reply(case, 50, "exited")
         assert retirement_reply(case, 50, "exited") == receipt
         return
@@ -1053,6 +1056,11 @@ def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evide
                     "UPDATE attempt_processes SET nonce=? WHERE role='codex-terminal'",
                     (uuid4().hex,),
                 )
+        elif evidence == "invalid-failure":
+            with transaction(w.directory, initialize=False) as db:
+                db.execute(
+                    "UPDATE attempt_readiness SET failure=' ' WHERE attempt_id=?", (w.attempt,)
+                )
         case.poll()
         if evidence == "joined":
             assert retirement_reply(case, 50, "accepted", queued=True) == receipt
@@ -1061,5 +1069,9 @@ def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evide
             case.child.send_signal.assert_not_called()
             if evidence == "changed-pins":
                 assert "target changed" in invoke_spore(case, 50, *retire).stderr
+            elif evidence == "invalid-failure":
+                assert (
+                    "invalid dispatch readiness failure" in invoke_spore(case, 50, *retire).stderr
+                )
             else:
                 assert retirement_reply(case, 50, "requested") == receipt
