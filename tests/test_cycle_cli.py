@@ -476,7 +476,9 @@ def test_with_force_an_unreadable_record_of_forced_ends_stops_the_run_before_any
     record.write_text("{")
     record.chmod(0o600)
     assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 1
-    assert "unreadable record of forced ends" in capsys.readouterr().err
+    assert capsys.readouterr().err.startswith(
+        "slimemold cycle shutdown: unreadable record of forced ends (Expecting property name"
+    )
     assert installed.wire.calls == []
 
 
