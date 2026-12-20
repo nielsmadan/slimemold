@@ -199,7 +199,7 @@ def retire(directory: Path, attempt: str, caller: Callable[[], str]) -> Retireme
         if target.session is None:
             if remaining_processes(target.launch):
                 raise ValueError(
-                    "the original Codex thread was never recorded; cannot queue a graceful close"
+                    "the launch did not pin the original Codex thread; cannot queue a graceful close"
                 )
             verified_exit = int(time.time())
         with transaction(directory, initialize=False) as db:

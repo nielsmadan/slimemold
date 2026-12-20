@@ -682,10 +682,12 @@ escalates to a forced stop.
 A dispatching lead can also retire a pinned attempt after a terminal startup failure.
 This requires a launch started with failed-start retirement support. The Pi and Claude
 launchers assign the native session UUID before startup, so the adapters can verify it
-even if the worker never joined Callboard. Codex requires an original thread UUID
-verified during startup. If none was recorded, the command refuses to drain a live
-Codex process. Once every pinned generation has gone, it can record the independent
-exit with `queued: false`. A pending startup remains ineligible.
+even if the worker never joined Callboard. For a failed Codex startup, retirement can
+only verify exit. The launcher pins the terminal and server processes but does not
+record the thread it created. A subsequent Callboard join identifies a thread on the
+server. While any pinned generation is alive, the command refuses a drain. Once all
+have gone, it records the independent exit with `queued: false`. A pending startup
+remains ineligible.
 
 The dispatch inventory preserves `readiness: failed` and reports the separate
 `failed_start_retirement` state. An earlier drop remains visible. Older versions can

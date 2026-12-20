@@ -21,7 +21,7 @@ from dispatch_cli_fixture import Fleet, dispatch, fail_before_join, prepare_flee
 from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
 from slimemold import attempt_retire, pi_shutdown
 from slimemold.attempt_members import PinnedLaunch, recover_launch
-from slimemold.attempt_shutdown import request_shutdown
+from slimemold.attempt_shutdown import pending, request_shutdown
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.bindings import binding_store
 from slimemold.dispatch import NAME, begin_attempt, transaction
@@ -387,6 +387,30 @@ def test_pi_retires_failed_start_after_drop(fleet: Fleet) -> None:
         row["dropped"],
     ) == ("failed", None, "exited", True)
     assert (fleet.path / "shutdowns").read_text() == str(UUID(attempt)) + "\n"
+
+
+@pytest.mark.parametrize("changed", ["failure", "pins"])
+def test_failed_pi_retirement_refuses_inconsistent_evidence(fleet: Fleet, changed: str) -> None:
+    attempt = fail_before_join(fleet, "normal")
+    retire = ("spore", "retire", attempt)
+    requested = fleet.controller(*retire)
+    assert requested["state"] == "requested"
+    with transaction(fleet.state, initialize=False) as db:
+        if changed == "failure":
+            db.execute("UPDATE attempt_readiness SET failure=' ' WHERE attempt_id=?", (attempt,))
+            expected = "invalid dispatch readiness failure"
+        else:
+            db.execute(
+                "UPDATE attempt_processes SET nonce=? WHERE attempt_id=?", (uuid4().hex, attempt)
+            )
+            expected = "target changed"
+    assert expected in fleet.controller(*retire, ok=False)["error"]
+    with transaction(fleet.state, initialize=False, read_only=True) as db:
+        with pytest.raises(ValueError, match=expected):
+            pending(db, int(fleet.json("native.json")["pid"]), include_retirements=True)
+        assert db.execute(
+            "SELECT queued_at,exited_at FROM attempt_failed_start_retirements"
+        ).fetchone() == (None, None)
 
 
 def retirement_state(fleet: Fleet) -> object:

@@ -114,7 +114,7 @@ RETIRE_PENDING = (
 FAILED_PENDING = (
     "SELECT s.attempt_id,s.receipt,s.session,p.started_at FROM attempt_failed_start_retirements s "
     "JOIN attempt_processes p USING(attempt_id) WHERE s.queued_at IS NULL AND s.exited_at IS NULL "
-    "AND p.pid=? AND p.part='owner' AND p.role IN ('pi','codex-server','claude')"
+    "AND p.pid=? AND p.part='owner' AND p.role=s.harness AND s.harness IN ('pi','claude')"
 )
 
 

@@ -1047,53 +1047,21 @@ def test_failed_codex_refuses_unexpected_launch_assigned_session(unfinished: Cas
         assert not attempt_pulls.exists(db, failed_start.TABLE)
 
 
-def test_failed_codex_without_join_verifies_only_complete_exit(unfinished: Case) -> None:
+@pytest.mark.parametrize("joined", [False, True])
+def test_failed_codex_verifies_only_complete_exit(unfinished: Case, *, joined: bool) -> None:
     case = unfinished
     w = case.worker
-    retire = failed_codex(case, joined=False)
-    assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+    retire = failed_codex(case, joined=joined)
+    assert "did not pin the original Codex thread" in invoke_spore(case, 50, *retire).stderr
     with transaction(w.directory, initialize=False, read_only=True) as db:
         assert not attempt_pulls.exists(db, failed_start.TABLE)
+    with case.registered():
+        case.poll()
+        case.child.send_signal.assert_not_called()
     for pid in (TERMINAL_OWNER, TERMINAL, SERVER_OWNER):
         del w.table[pid]
-    assert "original Codex thread was never recorded" in invoke_spore(case, 50, *retire).stderr
+    assert "did not pin the original Codex thread" in invoke_spore(case, 50, *retire).stderr
     del w.table[SERVER]
     assert "incomplete process snapshot" in invoke_spore(case, 50, *retire, partial=True).stderr
     receipt = retirement_reply(case, 50, "exited")
     assert retirement_reply(case, 50, "exited") == receipt
-
-
-@pytest.mark.parametrize("evidence", ["joined", "replacement", "changed-pins", "invalid-failure"])
-def test_failed_codex_retirement_needs_original_evidence(unfinished: Case, evidence: str) -> None:
-    case = unfinished
-    w = case.worker
-    retire = failed_codex(case, joined=True)
-    receipt = retirement_reply(case, 50, "requested")
-    with case.registered():
-        if evidence == "replacement":
-            w.move_handle_to(str(uuid4()))
-        elif evidence == "changed-pins":
-            with transaction(w.directory, initialize=False) as db:
-                db.execute(
-                    "UPDATE attempt_processes SET nonce=? WHERE role='codex-terminal'",
-                    (uuid4().hex,),
-                )
-        elif evidence == "invalid-failure":
-            with transaction(w.directory, initialize=False) as db:
-                db.execute(
-                    "UPDATE attempt_readiness SET failure=' ' WHERE attempt_id=?", (w.attempt,)
-                )
-        case.poll()
-        if evidence == "joined":
-            assert retirement_reply(case, 50, "accepted", queued=True) == receipt
-            case.child.send_signal.assert_called_once_with(signal.SIGHUP)
-        else:
-            case.child.send_signal.assert_not_called()
-            if evidence == "changed-pins":
-                assert "target changed" in invoke_spore(case, 50, *retire).stderr
-            elif evidence == "invalid-failure":
-                assert (
-                    "invalid dispatch readiness failure" in invoke_spore(case, 50, *retire).stderr
-                )
-            else:
-                assert retirement_reply(case, 50, "requested") == receipt

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS attempt_failed_start_retirements (
     requested_at INTEGER NOT NULL,
     queued_at INTEGER,
     exited_at INTEGER,
+    CHECK (harness IN ('pi','claude') OR (harness='codex' AND session IS NULL)),
     CHECK (session IS NOT NULL OR (queued_at IS NULL AND exited_at IS NOT NULL))
 ) STRICT
 """
@@ -63,15 +64,9 @@ def session_for(db: sqlite3.Connection, attempt: str, launch: PinnedLaunch) -> s
     if harness == "codex":
         if assigned is not None:
             raise ValueError("the Codex launcher cannot assign an original thread")
-        session = joined
-    else:
-        if assigned != str(UUID(attempt)):
-            raise ValueError("failed startup has a different assigned session")
-        if joined is not None and joined != assigned:
-            raise ValueError("failed startup has conflicting native identities")
-        session = assigned
-    if session is None:
         return None
-    if not isinstance(session, str) or str(UUID(session)) != session:
-        raise ValueError("failed startup lacks a verified original native session")
-    return session
+    if assigned != str(UUID(attempt)):
+        raise ValueError("failed startup has a different assigned session")
+    if joined is not None and joined != assigned:
+        raise ValueError("failed startup has conflicting native identities")
+    return str(assigned)

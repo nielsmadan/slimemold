@@ -707,7 +707,7 @@ def test_claude_requires_relay_config_before_spawning(fixture: Fixture, config: 
     assert snapshot["attempts"][0]["start_marked"] is False
 
 
-def test_codex_launcher_retains_verified_join_for_failed_start_retirement(
+def test_verified_join_does_not_authorize_failed_codex_drain(
     fixture: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     f = fixture
@@ -778,8 +778,9 @@ def test_codex_launcher_retains_verified_join_for_failed_start_retirement(
     with monkeypatch.context() as patch:
         patch.setattr(attempt_readiness, "time", SimpleNamespace(time=lambda: deadline))
         assert check() == attempt_readiness.Readiness("failed", "startup reply timed out", sid)
-    retirement = attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
-    assert retirement.state == "requested"
+    with pytest.raises(ValueError, match="did not pin the original Codex thread"):
+        attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
     f.stop()
     exited = attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
-    assert (exited.receipt, exited.state, exited.queued_at) == (retirement.receipt, "exited", None)
+    assert (exited.state, exited.queued_at) == ("exited", None)
+    assert attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead) == exited
