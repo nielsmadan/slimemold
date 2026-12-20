@@ -187,6 +187,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     spore = commands.add_parser("spore", help="report on a dispatched task attempt")
     actions = spore.add_subparsers(dest="spore_action", required=True)
     start = actions.add_parser("start", help="advance startup for the calling lead's receipt")
+    start.add_argument("--wait", action="store_true", help="advance until ready, failed, or held")
     start.add_argument("receipt", help="receipt returned by slimemold dispatch")
     answer = actions.add_parser("answer", help="answer the startup challenge from this session")
     answer.add_argument("attempt", help="attempt ID in the startup check")
@@ -1227,14 +1228,25 @@ def run_spore_start(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
     try:
         lead = calling_agent()
-        progress = attempt_start.advance_startup(
-            directory,
-            args.receipt,
-            partial(spore_start.launcher_for, directory, os.environ),
-            attempt_readiness.session_command,
-            deadline=int(time.time()) + 300,
-            lead=lead,
-        )
+        deadline = int(time.time()) + 300
+        while True:
+            progress = attempt_start.advance_startup(
+                directory,
+                args.receipt,
+                partial(spore_start.launcher_for, directory, os.environ),
+                attempt_readiness.session_command,
+                deadline=deadline,
+                lead=lead,
+            )
+            if not args.wait or not isinstance(progress.status, attempt_readiness.Readiness):
+                break
+            if progress.status.state != "waiting":
+                break
+            time.sleep(1)
+            lead = calling_agent()
+    except KeyboardInterrupt:
+        print("slimemold spore start: interrupted; retry with the same receipt", file=sys.stderr)
+        return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(f"slimemold spore start: {exc}", file=sys.stderr)
         return 1
@@ -1288,11 +1300,21 @@ def run_spore_claim(args: argparse.Namespace) -> int:
 def claim_for_attempt(url: str, said: str) -> int:
     try:
         slug, number = pull_claims.parse(url)
-        settings = load_poll(poll_config_path())
-        if settings is None:
-            raise ValueError("the poll is off, so no repository is known")
+        config = poll_config_path()
+        settings, revision = accept_merges.scoped_settings(config)
+
+        def config_current() -> bool:
+            try:
+                return accept_merges.revision(config.stat()) == revision
+            except FileNotFoundError:
+                return False
+
         task, new = attempt_pulls.claim_pull(
-            clock_state_dir(None), slug, number, settings, attempt_readiness.session_command
+            clock_state_dir(None),
+            (slug, number),
+            settings,
+            attempt_readiness.session_command,
+            config_current,
         )
     except FileNotFoundError:
         print(f"{said}: no dispatch attempt is on record on this machine", file=sys.stderr)

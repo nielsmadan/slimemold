@@ -7,11 +7,22 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from typing import Literal
 
 import pytest
 
-from slimemold import attempt_drop, attempt_start, cli, service_policy
-from slimemold.dispatch import Request, begin_attempt, record_request
+from dispatch_fixture import Worker
+from slimemold import (
+    attempt_drop,
+    attempt_readiness,
+    attempt_start,
+    cli,
+    service_policy,
+    spore_start,
+)
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
+from slimemold.launch_records import Kind
+from slimemold.leftover_sessions import Generation
 from slimemold.spore_start import launcher_for, runtime_directory
 
 REQUEST = Request("widgets", "task", "lead", "normal", "Measure the title.")
@@ -167,3 +178,215 @@ def test_preparation_frees_the_writer_and_rechecks_pause(
         finally:
             release.set()
         assert future.result(timeout=3).held == decision
+
+
+def prepare_waiting_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    with transaction(worker.directory, initialize=False) as db:
+        attempt_readiness.load_exchange(db, worker.attempt, worker.deadline)
+    monkeypatch.setattr(cli, "clock_state_dir", lambda _: worker.directory)
+
+
+def test_wait_drives_late_join_and_answer(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    people = worker.people.copy()
+    worker.people.clear()
+    sleeps = 0
+
+    def sleep(_: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps == 1:
+            worker.people.extend(people)
+        elif sleeps == 2:
+            assert worker.answer().state == "ready"
+        else:
+            pytest.fail("unexpected extra poll")
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "attempt": worker.attempt,
+        "state": "ready",
+        "detail": "startup reply verified",
+        "session": worker.sid,
+    }
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+    assert exchange.challenge == worker.challenge
+    assert worker.keys == [f"startup-{worker.attempt}-{exchange.challenge}"]
+    assert sleeps == 2
+
+
+def test_wait_interrupt_resume_keeps_exchange_and_deadline(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    worker.confirmation = "sent"
+
+    def interrupt(_: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", interrupt)
+    args = ["spore", "start", "--wait", worker.receipt]
+    assert cli.main(args) == 130
+    output = capsys.readouterr()
+    assert output.out == "" and "same receipt" in output.err
+    with transaction(worker.directory, initialize=False) as db:
+        before = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert before is not None and before.challenge == worker.challenge
+    assert worker.answer().state == "waiting"
+    worker.confirmation = "confirmed"
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["attempt"] == worker.attempt
+    with transaction(worker.directory, initialize=False) as db:
+        after = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert after is not None
+    assert (after.deadline, after.challenge) == (before.deadline, before.challenge)
+    assert len(worker.keys) == 2 and len(set(worker.keys)) == 1
+
+
+def test_wait_respects_saved_deadline_on_resume(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    worker.people.clear()
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "waiting"
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+    now = [exchange.deadline - 1]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def expire(_: float) -> None:
+        assert now[0] == exchange.deadline - 1
+        now[0] = exchange.deadline
+
+    monkeypatch.setattr(time, "sleep", expire)
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == 1
+    assert json.loads(capsys.readouterr().out)["detail"] == "no verified join by deadline"
+
+
+def test_wait_rechecks_ownership_after_each_observation(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    worker.people.clear()
+    callers = iter(["lead", "other"])
+    monkeypatch.setattr(cli, "calling_agent", lambda: next(callers))
+    sleeps = iter([None])
+    monkeypatch.setattr(time, "sleep", lambda _: next(sleeps))
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == 1
+    output = capsys.readouterr()
+    assert output.out == "" and "only the dispatching lead" in output.err
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_wait_launches_once_and_recovers_identity(  # noqa: PLR0915
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interrupted: bool,
+) -> None:
+    directory = tmp_path / "state"
+    receipt = record_request(directory, Request("project", "work", "lead", "profile", "Fixture"))
+    role = tmp_path / "worker.md"
+    role.write_text("fixture")
+    launcher = attempt_start.FleetLauncher(
+        {"profile": attempt_start.Profile("pi", "fixture/model", "low")},
+        role,
+        tmp_path,
+        lambda _: pytest.fail("unexpected real launch"),
+    )
+    monkeypatch.setattr(cli, "clock_state_dir", lambda _: directory)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(spore_start, "launcher_for", lambda *_: launcher)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    workers: list[Worker] = []
+
+    def launch(_directory: Path, attempt: str, *_args: object) -> dict[Kind, Generation]:
+        worker = Worker(directory, "pi", monkeypatch, existing=(receipt, attempt))
+        worker.people.clear()
+        workers.append(worker)
+        return {}
+
+    monkeypatch.setattr(attempt_start, "launch_roots", launch)
+    monkeypatch.setattr(attempt_readiness, "session_command", lambda args: workers[0].call(args))  # noqa: PLW0108
+    sleeps = 0
+
+    def sleep(_: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        worker = workers[0]
+        if sleeps == 1:
+            worker.people.append({"kind": "agent", "handle": "worker", "route": worker.sid})
+        elif sleeps == 2:
+            if interrupted:
+                raise KeyboardInterrupt
+            assert worker.answer().state == "ready"
+        else:
+            pytest.fail("unexpected extra poll")
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    args = ["spore", "start", "--wait", receipt]
+    status = cli.main(args)
+    if interrupted:
+        assert status == 130
+        assert capsys.readouterr().out == ""
+        worker = workers[0]
+        with transaction(directory, initialize=False) as db:
+            before = attempt_readiness.saved_exchange(db, worker.attempt)
+        assert before is not None
+        assert worker.answer().state == "ready"
+        assert cli.main(args) == 0
+        with transaction(directory, initialize=False) as db:
+            after = attempt_readiness.saved_exchange(db, worker.attempt)
+        assert after is not None
+        assert (after.deadline, after.challenge) == (before.deadline, before.challenge)
+    else:
+        assert status == 0
+    result = json.loads(capsys.readouterr().out)
+    worker = workers[0]
+    assert result["state"] == "ready" and result["attempt"] == worker.attempt
+    with transaction(directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None and exchange.challenge == worker.challenge
+    assert worker.keys == [f"startup-{worker.attempt}-{exchange.challenge}"]
+    assert len(workers) == 1
+
+
+@pytest.mark.parametrize(("decision", "exit_code"), [("paused", 0), ("unavailable", 1)])
+def test_wait_returns_policy_hold_without_polling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    decision: Literal["paused", "unavailable"],
+    exit_code: int,
+) -> None:
+    directory = tmp_path / "state"
+    receipt = record_request(directory, REQUEST)
+    monkeypatch.setattr(cli, "clock_state_dir", lambda _: directory)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision(decision, "fixture hold"),
+    )
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("poll after hold"))
+    assert cli.main(["spore", "start", "--wait", receipt]) == exit_code
+    assert json.loads(capsys.readouterr().out)["state"] == decision

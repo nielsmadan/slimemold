@@ -26,7 +26,7 @@ STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class Worker:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         directory: Path,
         harness: str,
@@ -34,12 +34,16 @@ class Worker:
         *,
         task: str = "work",
         first_process: tuple[int, datetime] = (10, STAMP),
+        existing: tuple[str, str] | None = None,
     ) -> None:
         self.directory = directory
-        self.receipt = record_request(
-            directory, Request("project", task, "lead", "profile", "Fixture")
-        )
-        self.attempt = begin_attempt(directory, self.receipt).id
+        if existing is None:
+            self.receipt = record_request(
+                directory, Request("project", task, "lead", "profile", "Fixture")
+            )
+            self.attempt = begin_attempt(directory, self.receipt).id
+        else:
+            self.receipt, self.attempt = existing
         self.deadline = int(time.time()) + 60
         self.harness = harness
         self.sid = str(UUID(self.attempt)) if harness != "codex" else str(uuid4())

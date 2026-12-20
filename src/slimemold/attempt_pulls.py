@@ -1,9 +1,15 @@
+import os
+import re
 import sqlite3
+from collections.abc import Callable
+from contextlib import ExitStack
+from datetime import datetime
 from pathlib import Path
 
-from slimemold import claims, retirement_record
+from slimemold import claims, github, retirement_record
 from slimemold.attempt_finish import Task, finish_writer, ready_caller
 from slimemold.attempt_readiness import Call
+from slimemold.dispatch import transaction
 from slimemold.poll import Repo, Settings
 
 SCHEMA = """
@@ -71,30 +77,101 @@ def closed(db: sqlite3.Connection, task: Task) -> str | None:
     return None
 
 
+def start_time(db: sqlite3.Connection, task: Task) -> int:
+    if not exists(db, "attempt_starts") or not exists(db, "attempt_roots"):
+        raise ValueError("attempt start time is unavailable; cannot verify the pull request")
+    row = db.execute(
+        "SELECT MIN(started_at) FROM attempt_roots WHERE attempt_id=?", (task.attempt_id,)
+    ).fetchone()
+    if row is None or type(row[0]) is not int or row[0] <= 0:
+        raise ValueError("attempt start time is unavailable; cannot verify the pull request")
+    return int(row[0])
+
+
+def verify_github(slug: str, number: int, settings: Settings, started: int) -> None:
+    token = github.token_for(slug, os.environ)
+    try:
+        author, created = github.claim_evidence(slug, number, token)
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created) is None:
+            raise ValueError("invalid timestamp")
+        stamp = datetime.fromisoformat(created)
+    except github.Unreachable:
+        raise ValueError("GitHub could not be reached; try again") from None
+    except ValueError as exc:
+        if str(exc).startswith("GitHub refused the query with HTTP "):
+            raise ValueError("GitHub refused the query; try again") from None
+        raise ValueError("GitHub returned an incomplete answer; try again") from None
+    except (TypeError, OverflowError):
+        raise ValueError("GitHub returned an incomplete answer; try again") from None
+    if author != settings.dev:
+        raise ValueError("pull request was not opened by the configured dev account")
+    if stamp.timestamp() < started:
+        raise ValueError("pull request was created before this attempt started")
+
+
 def claim_pull(
-    directory: Path, slug: str, number: int, settings: Settings, call: Call
+    directory: Path,
+    pull: tuple[str, int],
+    settings: Settings,
+    call: Call,
+    config_current: Callable[[], bool] = lambda: True,
 ) -> tuple[Task, bool]:
+    slug, number = pull
     task, session, launch = ready_caller(directory)
     repo = check_scope(settings, slug, task)
-    with finish_writer(directory, task, session, launch, call) as db:
-        db.execute(SCHEMA)
+    with transaction(directory, initialize=False, read_only=True) as db:
         held = pull_holder(db, slug, number)
-        if held != task:
-            if held is not None:
+        if held is None and (reason := closed(db, task)):
+            raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+        started = start_time(db, task) if held is None else None
+    if started is not None:
+        verify_github(slug, number, settings, started)
+
+    def record(db: sqlite3.Connection, current: claims.Claims | None) -> bool:
+        held = pull_holder(db, slug, number)
+        if held is not None and held != task:
+            raise ValueError(
+                f"{slug}#{number} is already claimed by the attempt for task {held.task}"
+            )
+        if held is None:
+            if not config_current():
                 raise ValueError(
-                    f"{slug}#{number} is already claimed by the attempt for task {held.task}"
+                    "the poll configuration changed during claim verification; try again"
                 )
+            if started is None:
+                raise ValueError("claim changed during verification; try again")
             if reason := closed(db, task):
                 raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+            if current is not None and any(
+                name.lower() == slug.lower() and number in pulls for name, pulls in current.items()
+            ):
+                raise ValueError("pull request is already claimed by an agent")
+            db.execute(SCHEMA)
             db.execute(
                 "INSERT INTO attempt_pulls(repo, number, attempt_id) VALUES(?,?,?)",
                 (slug.lower(), number, task.attempt_id),
             )
-        if repo.owners:
+        return held is None
+
+    if not repo.owners:
+        with finish_writer(directory, task, session, launch, call) as db:
+            return task, record(db, None)
+    with ExitStack() as locks:
+        with finish_writer(directory, task, session, launch, call) as db:
+            locks.enter_context(claims.locked(directory, wait=False))
             path = directory / claims.NAME
-            with claims.locked(directory, wait=False):
-                current = claims.load(path)
-                after = claims.claimed(settings, current, repo.slug, number, task.lead)
-                if after != current:
-                    claims.save(path, after)
-        return task, held is None
+            current = claims.load(path)
+            if pull_holder(db, slug, number) == task and any(
+                name.lower() == slug.lower() and number in pulls and pulls[number] != task.lead
+                for name, pulls in current.items()
+            ):
+                raise ValueError("another agent holds the pull request and gets its findings")
+            new = record(db, current)
+            after = claims.claimed(settings, current, repo.slug, number, task.lead)
+            if after != current and not config_current():
+                raise ValueError(
+                    "the poll configuration changed during claim verification; try again"
+                )
+        if after != current:
+            claims.save(path, after)
+        return task, new

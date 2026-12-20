@@ -35,6 +35,21 @@ service_policy.installed_start_decision = lambda: service_policy.StartDecision('
 raise SystemExit(cli.main(sys.argv[1:]))
 """
 
+WORKER_COMMAND = """
+import json
+import os
+import sys
+from slimemold import cli, github
+
+os.environ['GH_TOKEN'] = 'fixture'
+github.post = lambda *_: json.dumps({
+    'data': {'repository': {'pullRequest': {
+        'author': {'login': 'fixture-dev'}, 'createdAt': '2099-01-01T00:00:00Z'
+    }}}
+}).encode()
+raise SystemExit(cli.main(sys.argv[1:]))
+"""
+
 SERVICES = r"""
 import json
 import sys
@@ -167,6 +182,7 @@ def fleet() -> Iterator[Fleet]:
         ).strip()
         if tuple(map(int, version.removeprefix("v").split(".")[:2])) < (22, 18):
             pytest.skip("Pi spore fixture needs Node 22.18 or newer")
+        (path / "worker-command.py").write_text(WORKER_COMMAND)
         (path / "agents/AGENTS.md").write_text("Fleet rules.\n")
         (path / "agents/spores/AGENTS.md").write_text("Worker role.\n")
         (path / "agents/spores/profiles.toml").write_text(

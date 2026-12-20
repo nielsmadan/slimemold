@@ -212,13 +212,13 @@ def snapshot(reply: Mapping[str, object]) -> Snapshot:
     return repository(reply, first_page)[0]
 
 
-Ask = Callable[[str, Mapping[str, str]], object]
+Ask = Callable[[str, Mapping[str, str | int]], object]
 
 
 def asking(slug: str, token: str, send: Post) -> Ask:
     owner, _, name = slug.partition("/")
 
-    def ask(query: str, more: Mapping[str, str]) -> object:
+    def ask(query: str, more: Mapping[str, str | int]) -> object:
         variables = {"owner": owner, "name": name, **more}
         answer = send(json.dumps({"query": query, "variables": variables}).encode(), token)
         try:
@@ -254,3 +254,25 @@ def fetch(
 def fetch_with_updates(slug: str, token: str, send: Post = post) -> Snapshot:
     reply = asking(slug, token, send)(UPDATES_QUERY, {})
     return repository(reply, lambda found: first_page(found, updates=True))[0]
+
+
+CLAIM_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { author { login } createdAt }
+  }
+}
+"""
+
+
+def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
+    def read(found: Mapping[str, object]) -> tuple[str, str]:
+        pull = found["pullRequest"]
+        if not isinstance(pull, dict) or not isinstance(pull.get("author"), dict):
+            raise TypeError("missing pull request")
+        author, created = pull["author"].get("login"), pull.get("createdAt")
+        if not isinstance(author, str) or not author or not isinstance(created, str):
+            raise TypeError("missing pull request evidence")
+        return author, created
+
+    return repository(asking(slug, token, post)(CLAIM_QUERY, {"number": number}), read)

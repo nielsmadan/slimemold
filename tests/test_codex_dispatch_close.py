@@ -28,6 +28,7 @@ from slimemold import (
     attempt_snapshot,
     cli,
     codex_dispatch,
+    github,
     poll_worker,
 )
 from slimemold import codex_host as host
@@ -478,7 +479,10 @@ def test_retirement_preserves_claims_and_refuses_new_claim_and_in_flight_accepta
     repo = Repo("example/project", "lead", (), "author", ())
     settings = Settings("dev", None, "maintainer", "alerts", {}, (repo,))
     url = f"https://github.com/{repo.slug}/pull/12"
-    task, added = attempt_pulls.claim_pull(directory, repo.slug, 12, settings, worker.call)
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+    github_evidence = Mock(return_value=("dev", "2026-01-02T00:00:00Z"))
+    monkeypatch.setattr(github, "claim_evidence", github_evidence)
+    task, added = attempt_pulls.claim_pull(directory, (repo.slug, 12), settings, worker.call)
     assert added
     notice = Notice("lead", "red", repo.slug, 12, "fixture check failed")
     assert poll_worker.route(attempt_snapshot.read_snapshot(directory), notice).to == "worker"
@@ -495,11 +499,12 @@ def test_retirement_preserves_claims_and_refuses_new_claim_and_in_flight_accepta
     with pytest.raises(ValueError, match="this attempt has a retirement request"):
         accept_merges.accept_merges(directory, task.attempt_id, [url], lambda: "lead", config)
     with pytest.raises(ValueError, match="cannot claim another pull request"):
-        attempt_pulls.claim_pull(directory, repo.slug, 13, settings, worker.call)
-    assert attempt_pulls.claim_pull(directory, repo.slug, 12, settings, worker.call) == (
+        attempt_pulls.claim_pull(directory, (repo.slug, 13), settings, worker.call)
+    assert attempt_pulls.claim_pull(directory, (repo.slug, 12), settings, worker.call) == (
         task,
         False,
     )
+    github_evidence.assert_called_once_with(repo.slug, 12, "fixture")
     snapshot = attempt_snapshot.read_snapshot(directory)
     assert snapshot is not None
     [row] = snapshot["attempts"]
@@ -519,6 +524,28 @@ def test_retirement_preserves_claims_and_refuses_new_claim_and_in_flight_accepta
     with transaction(directory, initialize=False, read_only=True) as db:
         assert attempt_pulls.claimed_pulls(db, task) == {url}
         assert attempt_accept.prior_acceptance(db, task) is None
+
+
+def test_retirement_first_refuses_claim_while_github_verification_is_in_flight(
+    unfinished: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = unfinished
+    worker = case.worker
+    bind_lead(case, 50, "lead")
+    repo = Repo("example/project", "lead", (), "author", ())
+    settings = Settings("dev", None, "maintainer", "alerts", {}, (repo,))
+    monkeypatch.setenv("GH_TOKEN_EXAMPLE", "fixture")
+
+    def evidence(slug: str, number: int, token: str) -> tuple[str, str]:
+        assert (slug, number, token) == (repo.slug, 12, "fixture")
+        retirement_reply(case, 50, "requested")
+        return "dev", "2026-01-02T00:00:00Z"
+
+    monkeypatch.setattr(github, "claim_evidence", evidence)
+    with pytest.raises(ValueError, match="this attempt has a retirement request"):
+        attempt_pulls.claim_pull(worker.directory, (repo.slug, 12), settings, worker.call)
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        assert attempt_pulls.pull_holder(db, repo.slug, 12) is None
 
 
 def test_spore_close_recovers_the_original_receipt_after_a_lead_restart(
