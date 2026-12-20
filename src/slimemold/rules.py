@@ -6,7 +6,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from slimemold import rule_source, service_policy
 from slimemold.alerts import load_room
-from slimemold.sync import Settings, plan_outputs, synchronize
+from slimemold.sync import Settings, SyncPlan, plan_outputs, synchronize
 
 STORE = ".slimemold-rules"
 MANIFEST = "manifest.json"
@@ -256,29 +256,45 @@ def generation(store: Path, contents: dict[str, bytes], manifest: Manifest) -> P
     return path
 
 
-def switch_link(path: Path, target: Path) -> None:
+@contextmanager
+def staged_link(path: Path, target: Path) -> Iterator[Path]:
     temp = path.parent / f".link-{uuid4().hex}"
     temp.symlink_to(target)
     try:
-        os.replace(temp, path)
-        sync_directory(path.parent)
+        yield temp
     finally:
         temp.unlink(missing_ok=True)
 
 
-def publish(config: Path, old: Manifest, plan: Install) -> None:
-    if plan.manifest == old and not plan.links and plan.before == plan.after:
-        return
-    store = config / STORE
-    store.mkdir(mode=0o700, exist_ok=True)
-    new = generation(store, plan.after, plan.manifest)
-    if plan.links:
-        # Keep each old lookup identical while converting ordinary paths into stable links.
-        bridge = generation(store, plan.before, old)
-        switch_link(store / "current", Path(bridge.name))
-        for name in plan.links:
-            switch_link(config / name, link_target(name))
-    switch_link(store / "current", Path(new.name))
+def switch_link(source: Path, destination: Path) -> None:
+    os.replace(source, destination)
+    sync_directory(destination.parent)
+
+
+def publish(config: Path, old: Manifest, plan: Install, agents: SyncPlan) -> None:
+    with ExitStack() as stack:
+        outputs = agents.stage(stack)
+        current = config / STORE / "current"
+        switch = None
+        if plan.manifest.files and (
+            plan.manifest != old or plan.links or plan.before != plan.after
+        ):
+            store = current.parent
+            store.mkdir(mode=0o700, exist_ok=True)
+            new = generation(store, plan.after, plan.manifest)
+            switch = stack.enter_context(staged_link(current, Path(new.name)))
+            if plan.links:
+                # The bridge keeps old bytes visible while ordinary paths become stable links.
+                bridge = generation(store, plan.before, old)
+                with staged_link(current, Path(bridge.name)) as pointer:
+                    switch_link(pointer, current)
+                for name in plan.links:
+                    with staged_link(config / name, link_target(name)) as link:
+                        switch_link(link, config / name)
+        for temp, destination in outputs:
+            os.replace(temp, destination)
+        if switch is not None:
+            switch_link(switch, current)
 
 
 def synchronize_rules(
@@ -318,7 +334,5 @@ def synchronize_rules(
         old = current_manifest(store)
         revision = Revision(commit, incoming)
         plan = prepare(directory, old, revision, settings.clock_recipients, overwrite=overwrite)
-        agents.write()
-        if plan.manifest.files:
-            publish(directory, old, plan)
+        publish(directory, old, plan, agents)
     return agents.names, plan.lines

@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 
-def git(directory: Path, *args: str) -> bytes:
+def git(directory: Path, *args: str, anchored: bool = False) -> bytes:
     env = {
         "PATH": os.environ.get("PATH", os.defpath),
         "LC_ALL": "C",
@@ -22,6 +22,7 @@ def git(directory: Path, *args: str) -> bytes:
         f"core.hooksPath={os.devnull}",
         "-C",
         str(directory),
+        *(["--git-dir", str(directory)] if anchored else []),
         *args,
     ]
     try:
@@ -30,10 +31,6 @@ def git(directory: Path, *args: str) -> bytes:
         ).stdout
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"cannot read local definitions repository ({args[0]})") from exc
-
-
-def repository(agents: Path) -> Path:
-    return Path(os.fsdecode(git(agents, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
 
 
 def has_rules(agents: Path) -> bool:
@@ -53,24 +50,29 @@ def entries(raw: bytes) -> list[tuple[bytes, bytes, str, str]]:
 
 
 def read_rules(agents: Path, commit: str, accepted: set[str]) -> dict[str, bytes]:
-    root = repository(agents)
-    fmt = git(root, "rev-parse", "--show-object-format=storage").strip()
+    raw = git(agents, "rev-parse", "--absolute-git-dir")
+    directory = Path(os.fsdecode(raw.removesuffix(b"\n")))
+
+    def read(*args: str) -> bytes:
+        return git(directory, *args, anchored=True)
+
+    fmt = read("rev-parse", "--show-object-format=storage").strip()
     width = {b"sha1": 40, b"sha256": 64}.get(fmt)
     if width is None or len(commit) != width or not re.fullmatch("[0-9a-f]+", commit):
         raise ValueError("rules commit must be a full hexadecimal object ID")
     if (
-        git(root, "rev-parse", f"--disambiguate={commit}").splitlines() != [commit.encode()]
-        or git(root, "cat-file", "-t", commit) != b"commit\n"
+        read("rev-parse", f"--disambiguate={commit}").splitlines() != [commit.encode()]
+        or read("cat-file", "-t", commit) != b"commit\n"
     ):
         raise ValueError(f"unknown or non-commit rules object: {commit}")
-    tree = entries(git(root, "ls-tree", "-z", commit, "--", "rules"))
+    tree = entries(read("ls-tree", "--full-tree", "-z", commit, "--", "rules"))
     if not tree:
         return {}
     mode, kind, oid, name = tree[0]
     if (mode, kind, name) != (b"040000", b"tree", "rules"):
         raise ValueError("rules: expected a directory")
-    blobs = entries(git(root, "ls-tree", "-z", oid))
+    blobs = entries(read("ls-tree", "--full-tree", "-z", oid))
     for mode, kind, _, name in blobs:
         if name not in accepted or mode not in {b"100644", b"100755"} or kind != b"blob":
             raise ValueError(f"refused rules entry {name!r}: expected an accepted regular file")
-    return {name: git(root, "cat-file", "blob", oid) for _, _, oid, name in blobs}
+    return {name: read("cat-file", "blob", oid) for _, _, oid, name in blobs}

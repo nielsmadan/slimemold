@@ -278,6 +278,65 @@ def test_each_routed_agent_needs_both_lists(
     assert checkout.alert.read_bytes() == FIRST
 
 
+def change_agent(checkout: Checkout) -> None:
+    agent = checkout.repo / "definitions/example"
+    (agent / "agent.toml").write_text('harness="codex"\nmodel="new"\neffort="high"\nwake="01:23"\n')
+    (agent / "AGENTS.md").write_text("new instructions")
+
+
+@pytest.mark.parametrize("blocked", ["rule store", "schedule directory"])
+def test_staging_refusal_preserves_all_outputs(
+    checkout: Checkout, blocked: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    schedule_dir = checkout.config.parent / "jobs"
+    checkout.config.write_text(checkout.config.read_text().replace('"schedule"', '"jobs/schedule"'))
+    checkout.source(ALERT, FIRST)
+    assert checkout.pin(checkout.commit()) == 0
+    paths = [
+        checkout.config.with_name("launch.toml"),
+        checkout.config.parent / "prompts/example.md",
+        schedule_dir / "schedule",
+        checkout.alert,
+        checkout.current / rules.MANIFEST,
+    ]
+    original = [p.read_bytes() for p in paths]
+    pointer = checkout.current.readlink()
+    change_agent(checkout)
+    checkout.source(ALERT, SECOND)
+    revision = checkout.commit()
+    parent = checkout.current.parent if blocked == "rule store" else schedule_dir
+    mode = parent.stat().st_mode
+    parent.chmod(0o500)
+    try:
+        if os.access(parent, os.W_OK):
+            pytest.skip("test account can override directory permissions")
+        assert checkout.pin(revision) == 1
+        assert str(parent) in capsys.readouterr().err
+        assert [p.read_bytes() for p in paths] == original
+        assert checkout.current.readlink() == pointer
+    finally:
+        parent.chmod(mode)
+    assert checkout.pin(revision) == 0
+    assert all(p.read_bytes() != old for p, old in zip(paths, original, strict=True))
+
+
+def test_configured_worktree_cannot_redirect_object_reads(
+    checkout: Checkout, tmp_path: Path
+) -> None:
+    checkout.source(ALERT, FIRST)
+    selected = checkout.commit()
+    other = Checkout(tmp_path / "other", checkout.config)
+    other.repo.mkdir()
+    other.git("init", "-q")
+    other.source(ALERT, SECOND)
+    unrelated = other.commit()
+    checkout.git("config", "core.worktree", str(other.repo))
+    assert checkout.pin(unrelated) == 1
+    assert list(checkout.config.parent.iterdir()) == [checkout.config]
+    assert checkout.pin(selected) == 0
+    assert checkout.alert.read_bytes() == FIRST
+
+
 def test_interrupted_switch_preserves_complete_previous_generation(
     checkout: Checkout, routed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -289,11 +348,12 @@ def test_interrupted_switch_preserves_complete_previous_generation(
     old = checkout.current.readlink()
     checkout.source(ALERT, SECOND)
     checkout.source(route.name, b'agent = "example"')
+    change_agent(checkout)
     new = checkout.commit()
 
-    def interrupt(path: Path, target: Path) -> None:
-        assert path == checkout.current
-        assert (path.parent / target / ALERT).read_bytes() == SECOND
+    def interrupt(source: Path, destination: Path) -> None:
+        assert destination == checkout.current
+        assert (source / ALERT).read_bytes() == SECOND
         raise OSError("fixture stopped after staging")
 
     with monkeypatch.context() as fault:
@@ -301,8 +361,10 @@ def test_interrupted_switch_preserves_complete_previous_generation(
         assert checkout.pin(new) == 1
     assert checkout.current.readlink() == old
     assert (checkout.alert.read_bytes(), route.read_bytes()) == (FIRST, b'agent="example"')
-    assert checkout.outputs() == baseline
+    updated = checkout.outputs()
+    assert all(new_bytes != baseline[name] for name, new_bytes in updated.items())
     assert checkout.pin(new) == 0
+    assert checkout.outputs() == updated
     assert (checkout.alert.read_bytes(), route.read_bytes()) == (SECOND, b'agent = "example"')
 
 
@@ -463,10 +525,14 @@ def test_agent_write_failure_leaves_old_rules_active(
     checkout.source(ALERT, SECOND)
     revision = checkout.commit()
 
-    def failed(path: Path, contents: str) -> None:
-        raise OSError("fixture cannot write prompt")
+    replace = os.replace
 
-    monkeypatch.setattr("slimemold.sync.replace_file", failed)
+    def failed(source: Path, destination: Path) -> None:
+        if destination.name == "example.md":
+            raise OSError("fixture cannot write prompt")
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", failed)
     assert checkout.pin(revision) == 1
     assert checkout.current.readlink() == before
     assert checkout.alert.read_bytes() == FIRST
