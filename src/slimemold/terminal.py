@@ -446,7 +446,9 @@ def command(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
     )
 
 
-def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tuple[Seen, list[str]]:
+def looked(
+    env: Mapping[str, str], run: Run, *, probe_panes: bool = True, probe_agent: str | None = None
+) -> tuple[Seen, list[str]]:
     problems: list[str] = []
     bound: dict[str, Binding] | None
     try:
@@ -454,7 +456,10 @@ def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tup
     except (OSError, ValueError, sqlite3.Error) as exc:
         bound = None
         problems.append(f"bindings unavailable: {exc}")
-    panes, noted = tmux_panes(bound or {}, run) if probe_panes else ({}, [])
+    to_probe = bound or {}
+    if probe_agent is not None:
+        to_probe = {name: item for name, item in to_probe.items() if name == probe_agent}
+    panes, noted = tmux_panes(to_probe, run) if probe_panes else ({}, [])
     try:
         running: Table = processes()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -599,6 +604,9 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "name", nargs="?", help="agent name or Callboard handle; without it, pick from a menu"
     )
     attach.add_argument("--config", type=Path, help="sync config to load")
+    fork = commands.add_parser("fork", help="fork a running Pi agent into a user session")
+    fork.add_argument("name", help="configured agent name")
+    fork.add_argument("--config", type=Path, help="sync config to load")
 
 
 def config_path(args: argparse.Namespace, env: Mapping[str, str]) -> Path:

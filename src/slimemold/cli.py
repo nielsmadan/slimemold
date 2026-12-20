@@ -46,6 +46,7 @@ from slimemold import (
     service_policy,
     spore_start,
     terminal,
+    terminal_fork,
     trace_links,
     triggers,
     updates,
@@ -1874,6 +1875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "resources": lambda: resource_cli.run(args),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args),
+        "fork": lambda: terminal_fork.run(args),
         "cycle": lambda: run_cycle(args),
     }
     if args.command in queries:
