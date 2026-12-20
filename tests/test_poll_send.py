@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from dispatch_fixture import STAMP, Worker, ready_worker
+from dispatch_fixture import Worker, ready_worker
 from poll_worker_fixture import (
     ATTEMPT,
     HANDLE,
@@ -23,6 +23,8 @@ from poll_worker_fixture import (
     snap,
 )
 from slimemold import (
+    attempt_exit,
+    attempt_members,
     attempt_pulls,
     attempt_retire,
     claims,
@@ -189,13 +191,23 @@ def test_the_first_run_remembers_and_the_next_change_is_sent_once(
     ]
 
 
+@pytest.mark.parametrize(
+    "retirement",
+    [
+        pytest.param(("codex", "exited"), id="codex-exited"),
+        pytest.param(("pi", "requested"), id="pi-requested"),
+        pytest.param(("pi", "exited"), id="pi-exited"),
+    ],
+)
 @pytest.mark.parametrize("intervening", [None, "before-fetch", "during-fetch"])
 def test_poll_recovers_interrupted_shared_claim_after_retirement(
     world: World,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     intervening: str | None,
+    retirement: tuple[str, str],
 ) -> None:
+    harness, state = retirement
     slug = "example/project"
     world.config.write_text(f"""
 dev = "dev"
@@ -215,22 +227,7 @@ owners = ["lead", "other"]
     settings = load_poll(world.config)
     assert settings is not None
     assert world.run() == 0
-    worker = Worker(world.state, "codex", monkeypatch)
-    with transaction(world.state, initialize=False) as db:
-        db.execute(STARTS)
-        db.execute(ROOTS)
-        db.execute(
-            "INSERT INTO attempt_starts VALUES (?,'worker','codex',?)",
-            (worker.attempt, worker.attempt[:8]),
-        )
-        db.executemany(
-            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
-            [
-                (worker.attempt, f"codex-{role}", pid, int(STAMP.timestamp()))
-                for role, pid in (("server", 10), ("terminal", 20))
-            ],
-        )
-    ready_worker(worker, monkeypatch)
+    worker = pinned_poll_worker(world.state, harness, monkeypatch)
 
     def interrupted(*_: object) -> None:
         raise OSError("fixture interruption after the dispatch claim committed")
@@ -241,15 +238,22 @@ owners = ["lead", "other"]
             attempt_pulls.claim_pull(world.state, (slug, 7), settings, worker.call)
 
     path = world.state / claims.NAME
-    for pid in (10, 11, 20, 21):
-        del worker.table[pid]
-    assert attempt_retire.retire(world.state, worker.attempt, lambda: "lead").state == "exited"
+    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    if state == "exited":
+        for pid in (10, 11, 20, 21):
+            worker.table.pop(pid, None)
+    assert attempt_retire.retire(world.state, worker.attempt, lambda: "lead").state == state
 
     world.main_checks, world.main_pull = "FAILURE", 7
     memory = world.memory()
     saved = replace(memory.repos[slug], red_main=MAIN_HEAD, red_main_told=("other",))
     poll_memory.save(world.state / poll_memory.NAME, replace(memory, repos={slug: saved}))
     assert_dispatch_claim(world.state, slug, worker.attempt)
+    snapshot = read_snapshot(world.state)
+    assert snapshot is not None
+    assert [(row["attempt"], row.get("retirement")) for row in snapshot["attempts"]] == [
+        (worker.attempt, state)
+    ]
     if intervening != "before-fetch":
         assert_unclaimed_reminder(world, slug)
     if intervening is None:
@@ -261,6 +265,30 @@ owners = ["lead", "other"]
         assert_failed_check_handoff(world, slug, path, intervening, patch)
     if intervening == "before-fetch":
         assert any(row["status"] == "dispatch-unread" and row["apply"] for row in lines(capsys))
+
+
+def pinned_poll_worker(state: Path, harness: str, patch: pytest.MonkeyPatch) -> Worker:
+    worker = Worker(state, harness, patch)
+    with transaction(state, initialize=False) as db:
+        launch = attempt_members.stored(db, worker.attempt)
+        assert launch is not None
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        agent, harness, launch_token = launch.key
+        marker = launch_token if harness == "codex" else worker.attempt
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,?,?,?)", (worker.attempt, agent, harness, marker)
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            [
+                (worker.attempt, pin.role, pin.pid, pin.started_at)
+                for pin in launch.processes
+                if pin.part == "owner"
+            ],
+        )
+    ready_worker(worker, patch)
+    return worker
 
 
 def assert_dispatch_unread_preview(world: World, capsys: pytest.CaptureFixture[str]) -> None:
