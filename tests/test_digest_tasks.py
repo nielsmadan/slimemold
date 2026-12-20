@@ -94,6 +94,7 @@ def test_absent_option_preserves_backlog_text_and_state(daily: Daily) -> None:
         "seen": {str(daily.backlog): ["New", "Old"]},
     }
     assert not daily.memory.exists()
+    assert not (daily.state / digest_tasks.DAY).exists()
 
 
 def test_only_a_fresh_due_digest_runs_commands_and_uses_their_lists(daily: Daily) -> None:
@@ -306,3 +307,69 @@ def test_corrupt_memory_after_staging_does_not_hold_future_digests(
     assert json.loads(capsys.readouterr().err)["status"] == "task-memory-unreadable"
     assert daily.run(3).endswith(digest_tasks.UNREADABLE)
     assert daily.memory.read_bytes() == b"damaged"
+
+
+def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> None:
+    daily.sender.write_text(
+        '#!/bin/sh\nset -eu\ncat > "$HOME/attempt"\n'
+        'post="$HOME/$6"\nif [ -f "$post" ]; then echo \'{"ok":true,"repeated":true}\'; '
+        'else cp "$HOME/attempt" "$post"; echo \'{"ok":true}\'; fi\n'
+    )
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+    daily.run(2)
+    first = daily.home / "slimemold-digest-2026-01-02"
+    assert first.read_text().split("\n\n")[1] == "Finished since the last digest:\n- P-1 A task"
+    config = daily.config / "digest.toml"
+    original = config.read_bytes()
+    config.unlink()
+    assert daily.run(2) == ""
+    assert not (daily.state / "digest.json").exists()
+    config.write_bytes(original)
+    daily.finished.write_text(document([task(1), task(2)]))
+    assert daily.run(2) == ""
+    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(1)]
+    daily.run(3)
+    second = daily.home / "slimemold-digest-2026-01-03"
+    assert second.read_text().split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+
+
+def test_lost_initialized_memory_holds_unreported_work_until_restored(
+    daily: Daily, capsys: pytest.CaptureFixture[str]
+) -> None:
+    daily.run(1)
+    backup = daily.memory.read_bytes()
+    rows = [task(i, "x" * 140) for i in range(9)]
+    daily.finished.write_text(document(rows))
+    fail = daily.home / "fail"
+    fail.touch()
+    pending = daily.run(2)
+    assert "5 more follow in the next digest." in pending
+    daily.memory.unlink()
+    fail.unlink()
+    capsys.readouterr()
+    assert daily.run(2) == pending
+    assert json.loads(capsys.readouterr().err)["status"] == "task-memory-unreadable"
+    daily.finished.write_text(document([*rows, task(9)]))
+    assert daily.run(3).endswith(digest_tasks.UNREADABLE)
+    assert not daily.memory.exists()
+    daily.memory.write_bytes(backup)
+    delivered = [daily.run(day) for day in (4, 5, 6)]
+    assert [
+        line.split()[1] for body in delivered for line in body.splitlines() if line.startswith("- ")
+    ] == [f"P-{i}" for i in range(10)]
+    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(i) for i in range(10)]
+
+
+def test_saved_message_can_retry_with_a_damaged_day_record(daily: Daily) -> None:
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+    fail = daily.home / "fail"
+    fail.touch()
+    pending = daily.run(2)
+    fence = daily.state / digest_tasks.DAY
+    fence.write_bytes(b"damaged")
+    fail.unlink()
+    assert daily.run(2) == pending
+    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(1)]
+    assert fence.read_bytes() == b"damaged"

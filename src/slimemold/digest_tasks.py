@@ -4,6 +4,7 @@ import math
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 
 from slimemold import task_list
@@ -14,6 +15,7 @@ from slimemold.sync import replace_file
 
 CONFIG = "digest-tasks.toml"
 STATE = "digest-tasks.json"
+DAY = "digest-tasks-day"
 UNREADABLE = "The task lists could not be read, so what was finished and the plan are missing."
 MAX_ROWS = 5_000
 TITLE = 140
@@ -129,7 +131,19 @@ def save(path: Path, memory: Memory) -> None:
     replace_file(path, data, durable=True)
 
 
-def prepare(switch: Path, path: Path, env: Mapping[str, str], day: str | None) -> TaskBoard | None:
+def reserved_day(path: Path) -> str | None:
+    raw = read_file(path, 11)
+    if raw is None:
+        return None
+    day = raw.decode("ascii").strip()
+    if date.fromisoformat(day).isoformat() != day:
+        raise ValueError("unreadable digest task day")
+    return day
+
+
+def prepare(
+    switch: Path, path: Path, env: Mapping[str, str], day: str | None, *, initialized: bool
+) -> TaskBoard | None:
     try:
         config = settings(switch)
         if config is None:
@@ -137,6 +151,8 @@ def prepare(switch: Path, path: Path, env: Mapping[str, str], day: str | None) -
         if day is None:
             return TaskBoard((), None)
         previous = load(path)
+        if initialized and previous is None:
+            return TaskBoard([UNREADABLE], None)
         finished = tasks(task_list.rows(config.finished, env), config)
         plan = tasks(task_list.rows(config.plan, env), config)
         seen = previous.seen if previous is not None else tuple(finished)

@@ -149,7 +149,7 @@ from slimemold.store import (
     recording,
     window,
 )
-from slimemold.sync import load_settings, synchronize
+from slimemold.sync import load_settings, replace_file, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
@@ -764,13 +764,26 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         return
     progress = load_progress(state)
     memory = paths.state_dir / digest_tasks.STATE
+    fence = paths.state_dir / digest_tasks.DAY
+    today = f"{now:%Y-%m-%d}"
+    try:
+        reserved = digest_tasks.reserved_day(fence)
+    except (OSError, ValueError):
+        if progress is None or progress.pending is None:
+            raise ValueError(
+                "unreadable digest task day; restore it before building a digest"
+            ) from None
+        reserved = today
     if progress is None or progress.pending is None:
+        if reserved and reserved >= today and (progress is None or progress.sent != today):
+            return
         building = due(settings, progress or Progress(None, {}), now)
         tasks = digest_tasks.prepare(
             paths.config_home / "slimemold" / digest_tasks.CONFIG,
             memory,
             paths.env,
-            f"{now:%Y-%m-%d}" if building else None,
+            today if building else None,
+            initialized=reserved is not None,
         )
         label, merges = listed_merges(paths) if building else (None, {})
         drafted = draft(
@@ -795,6 +808,11 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     pending = progress.pending
     if pending is None:
         return
+    # A saved message may retry its key. A new message must never reuse that key.
+    if (reserved is None or reserved < today) and (
+        reserved or pending.task_batch or memory.exists()
+    ):
+        replace_file(fence, today + "\n", durable=True)
     key = f"slimemold-digest-{pending.date}"
     delivered = True
     try:
@@ -808,7 +826,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     ):
         to_stderr(json.dumps({"event": "digest", "status": "task-memory-unreadable", "key": key}))
     reported = pending.seen if delivered else progress.seen
-    save_progress(state, Progress(f"{now:%Y-%m-%d}", reported))
+    save_progress(state, Progress(today, reported))
 
 
 def send_alerts(paths: ClockPaths, store: Path) -> None:
