@@ -64,8 +64,9 @@ MEMORY = {
     "outage_told": FLAG,
     "faults": (dict,),
 }
-Claims = Mapping[str, Mapping[int, str]]
-NO_CLAIMS: Claims = MappingProxyType({})
+Claims = Mapping[str, Mapping[int, str | None]]
+FindingTargets = Mapping[str, Mapping[int, str]]
+NO_CLAIMS: FindingTargets = MappingProxyType({})
 Line = dict[str, object]
 
 
@@ -267,7 +268,7 @@ def surveyed(
     claims: Claims,
     reader: Reader,
     *,
-    finding_targets: Claims | None = NO_CLAIMS,
+    finding_targets: FindingTargets | None = NO_CLAIMS,
 ) -> Survey:
     watched = {repo.slug for repo in settings.repos}
     done = Survey(
@@ -321,7 +322,7 @@ def advance(  # noqa: PLR0913
     reader: Reader,
     now: int,
     *,
-    finding_targets: Claims | None = NO_CLAIMS,
+    finding_targets: FindingTargets | None = NO_CLAIMS,
 ) -> Round:
     known = memory or Memory()
     done = surveyed(settings, known, claims, reader, finding_targets=finding_targets)
@@ -460,7 +461,9 @@ def decode(data: object) -> Memory:
     )
 
 
-def known(memory: Memory | None, claims: Claims, *, finding_targets: Claims | None = None) -> Known:
+def known(
+    memory: Memory | None, claims: Claims, *, finding_targets: FindingTargets | None = None
+) -> Known:
     if memory is None:
         return Known(claims, finding_targets=finding_targets or {})
     pulls = {

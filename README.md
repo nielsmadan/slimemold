@@ -660,7 +660,10 @@ assign reviewers, or change who is notified about the default branch. A claimant
 recorded in `claims.json` keeps those PR findings. If differently cased keys disagree,
 the poll reports `claims-ambiguous` and uses only an exact-key claim, if present. If
 dispatch evidence cannot be read, it reports `dispatch-unread` and continues polling
-without inferring a retired lead.
+without inferring a retired lead. Before sending a recovered finding, the poll rechecks
+claims under the same lock as the claim writer. If busy, it leaves the notice queued
+without charging a retry. GitHub reads and reconciliation of stored clock messages
+run outside this lock.
 If finish committed first, use `spore close FINISH_RECEIPT`. If retirement committed first,
 it prevents a new finish, claim, acceptance, or drop for that attempt. An identical claim
 can only be replayed by the original live worker. A retirement receipt cannot be used with

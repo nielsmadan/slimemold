@@ -507,7 +507,7 @@ def stands(
     return pull_stands(settings, repo, pull, memory.pull_state(pull.number), event)
 
 
-def with_claims(memory: RepoMemory, claims: Mapping[int, str]) -> RepoMemory:
+def with_claims(memory: RepoMemory, claims: Mapping[int, str | None]) -> RepoMemory:
     claimed = {
         number: replace(memory.pulls.get(number, Seen()), agent=agent)
         for number, agent in claims.items()
@@ -530,7 +530,7 @@ def describe(event: Event) -> dict[str, object]:
 
 @dataclass(frozen=True)
 class Known:
-    claims: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    claims: Mapping[str, Mapping[int, str | None]] = field(default_factory=dict)
     pulls: Mapping[str, Mapping[int, Seen]] = field(default_factory=dict)
     turns: Mapping[str, int] = field(default_factory=dict)
     resume: str | None = None

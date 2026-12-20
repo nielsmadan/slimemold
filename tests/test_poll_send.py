@@ -366,7 +366,11 @@ def test_poll_reports_conflicting_aliases_and_keeps_exact_claims(
     world.config.write_text(OWNED.format(owners='"enki", "brigid", "lu-ban"'))
     slug = "o/n"
     path = world.state / claims.NAME
+    world.state.mkdir()
+    claims.save(path, {slug: {7: "enki"}})
+    world.pulls = (pull(draft=True),)
     assert world.run() == 0
+    assert world.memory().repos[slug].pulls[7].agent == "enki"
     history = {"O/n": {7: "enki"}, "O/N": {7: "brigid"}}
     if exact is not None:
         history[slug] = {7: exact}
@@ -538,6 +542,59 @@ def written() -> tuple[Sink, list[Mapping[str, object]]]:
 QUEUE = Memory(
     pending=(Notice("enki", "review", "o/n", 7, "h1"), Notice("lead", "red", "o/n", 7, "h1"))
 )
+
+
+def recovery_delivery(world: World, tmp_path: Path, notice: Notice) -> PollDelivery:
+    world.config.write_text(OWNED.format(owners='"enki", "brigid"'))
+    return delivery(world, tmp_path, recovered=frozenset({notice}))
+
+
+def test_recovery_honors_a_claim_written_during_receipt_reconciliation(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = Notice("enki", "red", "o/n", 8, "h1", message="cb_0123456789ab")
+    repeat = replace(old, message=None)
+    inferred = Notice("enki", "red", "o/n", 7, "h1")
+    poll = replace(
+        recovery_delivery(world, tmp_path, inferred), recovered=frozenset({inferred, repeat})
+    )
+    sink, _ = written()
+
+    def board(_: Services, *args: str) -> dict[str, object]:
+        if args == ("receipts", old.message):
+            with claims.locked(world.state, wait=False):
+                claims.save(world.state / claims.NAME, {"O/N": {7: "brigid"}})
+            world.receipts = [{"recipient": "enki", "ping_state": "sent"}]
+        return world.board(*args)
+
+    monkeypatch.setattr(Services, "board", board)
+    ready = (inferred, repeat)
+    memory, lost = deliver_poll(poll, Memory(pending=(old, *ready)), ready, sink)
+    assert world.asked == [old.message]
+    assert [agent for agent, _ in world.dms] == ["brigid"]
+    assert (memory.pending, lost) == ((), False)
+
+
+def test_recovered_send_and_claim_writer_serialize_at_the_delivery_boundary(
+    world: World, tmp_path: Path
+) -> None:
+    inferred = Notice("enki", "red", "o/n", 7, "h1", tries=1)
+    poll = recovery_delivery(world, tmp_path, inferred)
+    sink, seen = written()
+    with claims.locked(world.state, wait=False):
+        memory, lost = deliver_poll(poll, Memory(pending=(inferred,)), (inferred,), sink)
+        assert [row["status"] for row in seen] == ["claims-busy"]
+        assert (memory.pending, lost, world.dms) == ((inferred,), False, [])
+        claims.save(world.state / claims.NAME, {"o/n": {7: "brigid"}})
+
+    def verify_lock() -> None:
+        with pytest.raises(BlockingIOError), claims.locked(world.state, wait=False):
+            pytest.fail("claim writer acquired the lock during the first recovered send")
+
+    world.on_dm = verify_lock
+    memory, lost = deliver_poll(poll, memory, (inferred,), sink)
+    assert [agent for agent, _ in world.dms] == ["brigid"]
+    assert (memory.pending, lost) == ((), False)
 
 
 def test_the_pause_is_checked_again_before_anything_is_sent(

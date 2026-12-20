@@ -13,6 +13,7 @@ from slimemold.layout import valid_name
 from slimemold.leftover_sessions import dispatch_attempt
 from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
+from slimemold.poll_memory import Claims as ObservedClaims
 from slimemold.poll_memory import Notice, Round
 from slimemold.sync import replace_file
 
@@ -102,7 +103,7 @@ def finding_claimants(current: Claims, slug: str, number: int) -> set[str]:
 
 def observed_claims(
     settings: Settings, current: Claims
-) -> tuple[Claims, tuple[tuple[str, int], ...]]:
+) -> tuple[ObservedClaims, tuple[tuple[str, int], ...]]:
     shared = {repo.slug.lower(): repo.slug for repo in settings.repos if repo.lead is None}
     aliases: dict[str, dict[int, str]] = {}
     ambiguous: set[tuple[str, int]] = set()
@@ -115,11 +116,11 @@ def observed_claims(
             exact = current.get(repo, {}).get(number)
             if selected.setdefault(number, owner) != owner or exact not in (None, owner):
                 ambiguous.add((repo, number))
-    resolved = {
+    resolved: ObservedClaims = {
         **current,
         **{
             repo: {
-                **{n: owner for n, owner in held.items() if (repo, n) not in ambiguous},
+                **{n: None if (repo, n) in ambiguous else owner for n, owner in held.items()},
                 **current.get(repo, {}),
             }
             for repo, held in aliases.items()
@@ -145,8 +146,14 @@ def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snaps
     return recovered
 
 
-def reroute_recovered(found: Round, recovered: set[Notice], claims: Claims) -> Round:
-    stored = {n.trigger_id for n in found.memory.pending if n.message is not None}
+def reroute_recovered(
+    found: Round,
+    recovered: set[Notice],
+    claims: Claims,
+    *,
+    prior_receipts: frozenset[str] = frozenset(),
+) -> Round:
+    stored = prior_receipts | {n.trigger_id for n in found.memory.pending if n.message is not None}
     replacements: dict[Notice, Notice | None] = {}
     waiting: set[Notice] = set()
     conflicts: set[tuple[str, int]] = set()

@@ -1597,7 +1597,7 @@ def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot
 
 def poll_claim_inputs(
     settings: PollSettings, state: Path
-) -> tuple[pull_claims.Claims, pull_claims.Claims | None, list[dict[str, object]]]:
+) -> tuple[poll_memory.Claims, pull_claims.Claims | None, list[dict[str, object]]]:
     path = state / pull_claims.NAME
     if not any(repo.owners for repo in settings.repos):
         return pull_claims.load(path), {}, []
@@ -1680,6 +1680,7 @@ class PollDelivery:
     paths: ClockPaths
     as_clock: bool
     round_is_current: Callable[[], bool] = lambda: True
+    recovered: frozenset[Notice] = frozenset()
 
 
 def run_poll_job(
@@ -1842,44 +1843,32 @@ def poll_once(delivery: PollDelivery, sink: Sink) -> tuple[int, Mapping[str, Sna
     )
     if finding_targets is None:
         sink.write(stamp({"event": "poll", "status": "dispatch-unread", "apply": True}, now))
-    found = recheck_recovered(state / pull_claims.NAME, found, claims, finding_targets or {}, sink)
+    recovered = recovered_notices(found.ready, claims, finding_targets or {})
     for line in (*diagnostics, *found.lines):
         sink.write(stamp(line, now))
     branches = {
         n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
     }
-    memory, delivery_failed = deliver_poll(delivery, found.memory, found.ready, sink, branches)
+    memory, delivery_failed = deliver_poll(
+        replace(delivery, recovered=recovered), found.memory, found.ready, sink, branches
+    )
     poll_memory.save(state / poll_memory.NAME, memory)
     return int(found.failed or delivery_failed), found.snapshots
 
 
-def recheck_recovered(
-    path: Path,
-    found: poll_memory.Round,
-    initial: pull_claims.Claims,
-    targets: pull_claims.Claims,
-    sink: Sink,
-) -> poll_memory.Round:
-    recovered = {
+def recovered_notices(
+    ready: Sequence[Notice], initial: poll_memory.Claims, targets: pull_claims.Claims
+) -> frozenset[Notice]:
+    return frozenset(
         n
-        for n in found.ready
+        for n in ready
         if n.message is None
         and n.number is not None
         and n.to is not None
         and n.kind in poll_worker.KINDS
         and targets.get(n.repo, {}).get(n.number) == n.to
         and initial.get(n.repo, {}).get(n.number) != n.to
-    }
-    if not recovered:
-        return found
-    try:
-        current = pull_claims.load(path)
-    except (OSError, ValueError) as exc:
-        sink.write(
-            stamp({"event": "poll", "status": "claims-unread", "error": str(exc)}, time.time())
-        )
-        return replace(found, ready=tuple(n for n in found.ready if n not in recovered))
-    return poll_worker.reroute_recovered(found, recovered, current)
+    )
 
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
@@ -2136,6 +2125,41 @@ class Posting:
                 break
             self.post(letter)
 
+    def send_findings(
+        self, due: Sequence[Notice], branches: Mapping[str, str | None] | None = None
+    ) -> None:
+        waiting = self.forget() if held(self.delivery, None) else self.workers(due)
+        self.send_due([n for n in due if n in self.pending and n not in waiting], branches)
+
+    def send_recovered(self, memory: Memory, ready: set[Notice]) -> None:
+        if not ready or self.out_of_time():
+            return
+        state = self.delivery.paths.state_dir
+        with contextlib.ExitStack() as locks:
+            try:
+                locks.enter_context(pull_claims.locked(state, wait=False))
+                current = pull_claims.load(state / pull_claims.NAME)
+            except BlockingIOError:
+                self.note("claims-busy", waiting=len(ready))
+                return
+            except (OSError, ValueError) as exc:
+                self.note("claims-unread", error=str(exc))
+                return
+            due = tuple(n for n in self.pending if n in ready)
+            found = poll_memory.Round(replace(memory, pending=self.pending), (), False, due)
+            prior_receipts = frozenset(
+                n.trigger_id for n in memory.pending if n.message is not None
+            )
+            found = poll_worker.reroute_recovered(
+                found, ready, current, prior_receipts=prior_receipts
+            )
+            for line in found.lines:
+                self.sink.write(stamp({**line, "apply": True}, self.now))
+            self.pending = found.memory.pending
+            self.save(self.pending, ())
+            if found.ready:
+                self.send_findings(found.ready)
+
 
 def deliver_poll(
     delivery: PollDelivery,
@@ -2162,10 +2186,10 @@ def deliver_poll(
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")
     groups = list(stored(posting.pending).items())
     later = posting.reconcile(groups, deadline - POLL_SEND_SECONDS / 2)
-    due = [n for n in posting.pending if n in ready]
-    waiting = posting.forget() if held(delivery, None) else posting.workers(due)
-    posting.send_due([n for n in due if n in posting.pending and n not in waiting], branches)
+    due = [n for n in posting.pending if n in ready and n not in delivery.recovered]
+    posting.send_findings(due, branches)
     posting.finish_receipts(later)
+    posting.send_recovered(memory, set(posting.pending) & delivery.recovered)
     return replace(kept, pending=posting.pending), posting.failed
 
 
