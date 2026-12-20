@@ -1287,11 +1287,21 @@ def run_spore_claim(args: argparse.Namespace) -> int:
 def claim_for_attempt(url: str, said: str) -> int:
     try:
         slug, number = pull_claims.parse(url)
-        settings = load_poll(poll_config_path())
-        if settings is None:
-            raise ValueError("the poll is off, so no repository is known")
+        config = poll_config_path()
+        settings, revision = accept_merges.scoped_settings(config)
+
+        def config_current() -> bool:
+            try:
+                return accept_merges.revision(config.stat()) == revision
+            except FileNotFoundError:
+                return False
+
         task, new = attempt_pulls.claim_pull(
-            clock_state_dir(None), slug, number, settings, attempt_readiness.session_command
+            clock_state_dir(None),
+            (slug, number),
+            settings,
+            attempt_readiness.session_command,
+            config_current,
         )
     except FileNotFoundError:
         print(f"{said}: no dispatch attempt is on record on this machine", file=sys.stderr)
