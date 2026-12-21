@@ -9,7 +9,15 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_cli_fixture import Fleet, dispatch, fail_before_join, prepare_fleet, shim, wait_until
+from dispatch_cli_fixture import (
+    Fleet,
+    dispatch,
+    fail_before_join,
+    prepare_fleet,
+    shim,
+    stop_fleet,
+    wait_until,
+)
 from slimemold.attempt_members import recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.bindings import binding_store
@@ -67,8 +75,7 @@ def claude_fleet() -> Iterator[Fleet]:
         try:
             yield f
         finally:
-            (path / "stop").touch()
-            wait_until(lambda: not list(f.runtime.glob("*.tmux")))
+            stop_fleet(f)
 
 
 def ready(f: Fleet, profile: str, model: str, effort: str) -> tuple[str, str, int]:
