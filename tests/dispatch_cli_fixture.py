@@ -165,6 +165,40 @@ class Fleet:
         return document((self.path / file).read_text())
 
 
+def launch_writer_owners(f: Fleet) -> set[str]:
+    owners: set[str] = set()
+    for record in (f.state / "launches").glob("*.json"):
+        data = json.loads(record.read_text())
+        owners |= {str(data[side]["pid"]) for side in ("owner", "child") if data[side]}
+    if (f.path / "native.json").exists():
+        owners.add(str(f.json("native.json")["pid"]))
+    return owners
+
+
+def running_launch_writers(owners: set[str]) -> bool:
+    # With no pid to scope by, any writer counts.
+    listing = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,command="],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
+    return any(
+        "slimemold.launch_records" in line and (not owners or owners & set(line.split()[1:]))
+        for line in listing.splitlines()
+    )
+
+
+def stop_fleet(f: Fleet) -> None:
+    (f.path / "stop").touch()
+    wait_until(lambda: not list(f.runtime.glob("*.tmux")))
+    # The launch-record writers are detached from the sessions that spawned them.
+    if (f.path / "launches").exists():
+        owners = launch_writer_owners(f)
+        wait_until(lambda: not running_launch_writers(owners))
+
+
 def fail_before_join(f: Fleet, profile: str) -> str:
     (f.path / "without-join").touch()
     request = dispatch(f, profile)
