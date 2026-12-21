@@ -18,6 +18,7 @@ from slimemold.poll import (
     changes_on_head,
     maintainer_due,
     review_due,
+    waits_for_maintainer,
 )
 from slimemold.poll_memory import Claims, FindingTargets
 from slimemold.sync import replace_file
@@ -32,7 +33,7 @@ LINE_LIMIT = 200
 RUNNING = ("PENDING", "EXPECTED")
 CHECKS = ("passing", "failing", "running", "none")
 STATES = ("draft", "open", "closed", "merged")
-KINDS = ("maintainer", "reviewer", "checks", "conflict", "author", "nobody", "nothing")
+KINDS = ("maintainer", "reviewer", "checks", "conflict", "merge", "author", "nobody", "nothing")
 
 
 @dataclass(frozen=True)
@@ -105,7 +106,13 @@ def waiting_for(
         (review_due(settings, repo, pull, seen), Waiting("reviewer", reviewer)),
         (pull.checks in RUNNING, Waiting("checks", None)),
     )
-    return next((found for holds, found in rules if holds), Waiting("author", agent))
+    ready = (
+        not pull.draft
+        and pull.mergeable == "MERGEABLE"
+        and not waits_for_maintainer(settings, repo, pull, seen)
+    )
+    rest = Waiting("merge" if ready else "author", agent)
+    return next((found for holds, found in rules if holds), rest)
 
 
 def shown(value: str, limit: int | None = None) -> str:

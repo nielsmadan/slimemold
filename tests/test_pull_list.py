@@ -149,7 +149,15 @@ WAITING = [
         "o/project", pull(draft=True), Seen(), None, ("author", "lead-a"), id="draft-green"
     ),
     pytest.param(
-        "o/project", pull(reviews=approved()), Seen(), None, ("author", "lead-a"), id="to-merge"
+        "o/project", pull(reviews=approved()), Seen(), None, ("merge", "lead-a"), id="to-merge"
+    ),
+    pytest.param(
+        "o/project",
+        pull(reviews=approved(), mergeable="UNKNOWN"),
+        Seen(),
+        None,
+        ("author", "lead-a"),
+        id="mergeable-unknown",
     ),
     pytest.param("o/shared", pull(), Seen(), None, ("nobody", None), id="unclaimed"),
     pytest.param("o/shared", pull(), Seen(agent="alder"), None, ("reviewer", None), id="claimed"),
