@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -8,13 +9,14 @@ from pathlib import Path
 import pytest
 
 from dispatch_fixture import Worker, finish_worker
+from pty_driver import Driver, terminal_on
 from slimemold import cycle, terminal
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_snapshot import Snapshot, read_snapshot
 from slimemold.cli import main
 from slimemold.dispatch import NAME, Request, record_request
 from slimemold.self_exit import Process
-from test_terminal import ALDER, ALDER_LIVE, BEGAN, RUNNING, Answers, envelope, fleet
+from test_terminal import ALDER, ALDER_LIVE, BEGAN, OTHER, RUNNING, Answers, envelope, fleet
 
 
 def setup(
@@ -275,3 +277,41 @@ def test_cycle_observation_does_not_turn_a_spore_into_a_bound_agent(
         ],
         [],
     )
+
+
+def attachable_spore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    config, worker, run = setup(tmp_path, monkeypatch)
+    ready(worker)
+    worker.report["tmux"] = {"socket": OTHER, "pane": "%7", "sessionName": "project-work"}
+    run.states = envelope(worker.report)
+    run.panes[OTHER] = ["%7 500 $8 project-work\n"]
+    return config
+
+
+def test_the_numbered_menu_offers_an_attachable_spore_but_the_picker_leaves_it_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    driven: list[Driver],
+) -> None:
+    config = attachable_spore(tmp_path, monkeypatch)
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "0")
+    assert main(["attach", "--config", str(config)]) == 1
+    menu = capsys.readouterr().out.splitlines()
+    assert [line.split()[1] for line in menu[1:]] == ["alder", "project-work"]
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    def work(fd: int) -> object:
+        with terminal_on(monkeypatch, fd, (100, 10)):
+            return main(["attach", "--config", str(config)])
+
+    driver = Driver(work, 100, 10)
+    driven.append(driver)
+    driver.seen("1 of 1")
+    assert "alder" in driver.screen.text()
+    assert "project-work" not in driver.screen.text()
+    driver.send(b"\x1b")
+    assert driver.finish() == 1
