@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from pty_driver import Driver, terminal_on
 from slimemold import callboard_routes, cli, leftover_sessions, terminal
 from slimemold.cli import main
 from slimemold.layout import Agent
@@ -1261,6 +1262,7 @@ def menu(
     run = Answers(envelope(), main="%1 90 $4 alder\n%2 190 $5 2\n")
     monkeypatch.setattr(terminal, "command", run)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
 
     def typed(prompt: str) -> str:
         if isinstance(answer, str):
@@ -1295,6 +1297,7 @@ def unmanaged_menu(
     )
     monkeypatch.setattr(terminal, "command", answers)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     monkeypatch.setattr("builtins.input", lambda _: "2")
     return config, answers
 
@@ -1413,6 +1416,7 @@ def test_the_menu_distinguishes_same_named_native_sessions_on_distinct_sockets(
     )
     monkeypatch.setattr(terminal, "command", answers)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
     monkeypatch.setattr("builtins.input", lambda _: "2")
     main(["attach", "--config", str(config)])
     head, *entries = capsys.readouterr().out.splitlines()
@@ -1549,6 +1553,87 @@ def test_bindings_that_cannot_be_read_again_after_the_menu_stop_the_attach(
         "slimemold attach: alder could not be checked again; run it again\n"
     )
     assert attached == []
+
+
+def typing_at_the_picker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driven: list[Driver]
+) -> tuple[Driver, list[str]]:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    monkeypatch.setattr(terminal, "command", Answers(envelope(), main="%1 90 $4 alder\n"))
+    monkeypatch.setenv("TERM", "xterm-256color")
+    asked: list[str] = []
+
+    def start(agent: str, ready: object) -> int:
+        asked.append(agent)
+        return 2
+
+    monkeypatch.setattr(cli, "start_for_attach", start)
+
+    def work(fd: int) -> object:
+        with terminal_on(monkeypatch, fd, (90, 12)):
+            return main(["attach", "--config", str(config)])
+
+    driver = Driver(work, 90, 12)
+    driven.append(driver)
+    driver.seen("2 of 2")
+    return driver, asked
+
+
+def test_bare_attach_on_a_terminal_picks_a_running_session_and_attaches_as_before(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attached: list[list[str]],
+    driven: list[Driver],
+) -> None:
+    driver, asked = typing_at_the_picker(tmp_path, monkeypatch, driven)
+    driver.send(b"ALD\r")
+    assert driver.finish() == 1
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+    assert asked == []
+
+
+def test_bare_attach_on_a_terminal_asks_before_starting_an_agent_that_is_not_running(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attached: list[list[str]],
+    driven: list[Driver],
+) -> None:
+    driver, asked = typing_at_the_picker(tmp_path, monkeypatch, driven)
+    driver.send(b"bir\r")
+    driver.seen("birch is not running. Start it and attach? [y/N]")
+    assert asked == []
+    driver.send(b"y\n")
+    assert driver.finish() == 2
+    assert asked == ["birch"]
+    assert attached == []
+
+
+def test_declining_the_question_after_the_picker_starts_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    driven: list[Driver],
+) -> None:
+    driver, asked = typing_at_the_picker(tmp_path, monkeypatch, driven)
+    driver.send(b"bir\r")
+    driver.seen("Start it and attach? [y/N]")
+    driver.send(b"\n")
+    assert driver.finish() == 1
+    assert asked == []
+    assert capsys.readouterr().err == "slimemold attach: birch was not started\n"
+
+
+def test_leaving_the_picker_attaches_to_nothing_and_exits_with_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attached: list[list[str]],
+    driven: list[Driver],
+) -> None:
+    driver, asked = typing_at_the_picker(tmp_path, monkeypatch, driven)
+    driver.send(b"\x1b")
+    assert driver.finish() == 1
+    assert (attached, asked) == ([], [])
+    assert driver.restored()
 
 
 def test_attach_without_a_name_needs_a_terminal_and_something_to_attach_to(

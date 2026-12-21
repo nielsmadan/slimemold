@@ -17,8 +17,8 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from slimemold import callboard_routes
-from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
+from slimemold import attach_picker, callboard_routes
+from slimemold.attempt_snapshot import Snapshot, Version, read_snapshot, read_version
 from slimemold.bindings import binding_store
 from slimemold.launch_records import Kind, clock_directory, state_home
 from slimemold.layout import Agent, load_agents, valid_name
@@ -37,6 +37,7 @@ STATE_TIMEOUT = 10
 PROCESS_TIMEOUT = 3
 DIAGNOSTIC_CHARS = 200
 MENU_DIGITS = 4
+START_TAG = "[start]"
 NOT_RUNNING, UNKNOWN = "not running", "unknown"
 CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
 PANE_FORMAT = "#{pane_id} #{pane_pid} #{session_id} #{session_name}"
@@ -672,31 +673,43 @@ def spore_row(item: Unmanaged, label: DispatchLabel | None, table: Table) -> Row
     return item.row
 
 
-def session_listing(
-    agents: Sequence[Agent], env: Mapping[str, str], run: Run
-) -> tuple[list[Row], list[str]]:
+def dispatch_clock(env: Mapping[str, str]) -> tuple[Path | None, Version | None]:
     root = state_home(env)
     clock = clock_directory(root) if root is not None else None
-    version = read_version(clock) if clock is not None else None
-    view = observed(agents, env, run)
+    return clock, read_version(clock) if clock is not None else None
+
+
+def listed_outside(
+    view: Inventory, clock: Path | None, version: Version | None
+) -> tuple[list[tuple[Unmanaged, Row]], list[str]]:
+    plain = [(item, item.row) for item in view.unmanaged]
     if not any(item.unique for item in view.unmanaged):
-        return view.rows(), view.problems
+        return plain, []
     snapshot = read_snapshot(clock) if clock is not None and version is not None else None
-    unavailable = [*view.problems, "dispatch session identities unavailable"]
+    unavailable = ["dispatch session identities unavailable"]
     if clock is None or snapshot is None or snapshot["version"] != version:
-        return view.rows(), unavailable
+        return plain, unavailable
     labels = dispatch_labels(snapshot, view.seen.table)
     candidates = [(item, spore_label(item, labels)) for item in view.unmanaged]
     if not any(label is not None for _, label in candidates):
-        return view.rows(), view.problems
+        return plain, []
     try:
         current = processes()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return view.rows(), [*view.problems, f"dispatch process verification unavailable: {exc}"]
+        return plain, [f"dispatch process verification unavailable: {exc}"]
     if read_version(clock) != version:
-        return view.rows(), unavailable
-    outside = sorted((spore_row(item, label, current) for item, label in candidates), key=row_order)
-    return [*view.managed, *outside], view.problems
+        return plain, unavailable
+    return [(item, spore_row(item, label, current)) for item, label in candidates], []
+
+
+def session_listing(
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run
+) -> tuple[list[Row], list[str]]:
+    clock, version = dispatch_clock(env)
+    view = observed(agents, env, run)
+    outside, problems = listed_outside(view, clock, version)
+    rows = sorted((row for _, row in outside), key=row_order)
+    return [*view.managed, *rows], [*view.problems, *problems]
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -772,10 +785,18 @@ def confirmed(item: Row) -> ToStart | None:
     return ToStart(item.name)
 
 
+def offered_table(offered: Sequence[Row], startable: Sequence[Row], now: float) -> list[str]:
+    names = {shown(item.name) for item in offered}
+    return table(offered, now, show_ids=len(names) < len(offered), startable=startable)
+
+
+def settled(chosen: Row, startable: Sequence[Row]) -> Row | ToStart | None:
+    return confirmed(chosen) if chosen in startable else chosen
+
+
 def picked(open_now: Sequence[Row], startable: Sequence[Row], now: float) -> Row | ToStart | None:
     offered = [*open_now, *startable]
-    names = {shown(item.name) for item in offered}
-    lines = table(offered, now, show_ids=len(names) < len(offered), startable=startable)
+    lines = offered_table(offered, startable, now)
     print("\n".join(f"{'' if n == 0 else n:>3}  {line}" for n, line in enumerate(lines)))
     answer = asked("attach to (number): ")
     if answer is None:
@@ -784,15 +805,47 @@ def picked(open_now: Sequence[Row], startable: Sequence[Row], now: float) -> Row
     if not plain or not 0 < int(answer) <= len(offered):
         print(f"slimemold attach: {answer!r} is not a number on the list", file=sys.stderr)
         return None
-    chosen = offered[int(answer) - 1]
-    return confirmed(chosen) if chosen in startable else chosen
+    return settled(offered[int(answer) - 1], startable)
+
+
+def no_workers() -> list[Row]:
+    return []
+
+
+def picked_live(
+    open_now: Sequence[Row],
+    startable: Sequence[Row],
+    now: float,
+    workers: Callable[[], Collection[Row]] = no_workers,
+) -> Row | ToStart | None:
+    hidden = workers()
+    offered = [item for item in (*open_now, *startable) if item.task is None and item not in hidden]
+    if not offered:
+        print(
+            "slimemold attach: no session to pick from; name one to attach to it", file=sys.stderr
+        )
+        return None
+    head, *lines = offered_table(offered, startable, now)
+    tags = [START_TAG if item in startable else "" for item in offered]
+    items = [
+        attach_picker.Item(n, shown(item.name), f"{tag:<{len(START_TAG)}}  {line}")
+        for n, (item, tag, line) in enumerate(zip(offered, tags, lines, strict=True))
+    ]
+    found = attach_picker.pick(
+        items, f"{'':<{len(START_TAG)}}  {head}", sys.stdin.fileno(), sys.stdout.fileno()
+    )
+    if found is None:
+        return None
+    return settled(offered[found.key], startable)
 
 
 def can_start(item: Row) -> bool:
     return item.managed and item.task is None and item.state == NOT_RUNNING
 
 
-def choice(listed: Sequence[Row], name: str | None) -> Row | ToStart | None:
+def choice(
+    listed: Sequence[Row], name: str | None, workers: Callable[[], Collection[Row]] = no_workers
+) -> Row | ToStart | None:
     open_now = [item for item in listed if item.attachable]
     if name is not None:
         named = next((item for item in open_now if item.name == name), None)
@@ -802,13 +855,22 @@ def choice(listed: Sequence[Row], name: str | None) -> Row | ToStart | None:
             return ToStart(name)
         print(f"slimemold attach: {refusal(listed, name)}", file=sys.stderr)
         return None
-    startable = [item for item in listed if can_start(item)]
+    return menu_choice(open_now, [item for item in listed if can_start(item)], workers)
+
+
+def menu_choice(
+    open_now: Sequence[Row],
+    startable: Sequence[Row],
+    workers: Callable[[], Collection[Row]] = no_workers,
+) -> Row | ToStart | None:
     if not open_now and not startable:
         print("slimemold attach: no verified attachable session", file=sys.stderr)
         return None
     if not sys.stdin.isatty():
         print("slimemold attach: name a session, or run it in a terminal", file=sys.stderr)
         return None
+    if attach_picker.usable(os.environ, sys.stdin, sys.stdout):
+        return picked_live(open_now, startable, time.time(), workers)
     return picked(open_now, startable, time.time())
 
 
@@ -1042,11 +1104,19 @@ def attachment(
             return unmanaged_target(name, env, run)
         seen, problems = looked(env, run)
         view = Inventory(seen, rows(agents, seen, {}), [], problems)
+        clock, version = None, None
     else:
+        clock, version = dispatch_clock(env)
         view = observed(agents, env, run)
     if name is None:
         print_problems(view.problems)
-    chosen = choice(view.rows(), name)
+
+    def workers() -> list[Row]:
+        outside, notes = listed_outside(view, clock, version)
+        print_problems(notes)
+        return [item.row for item, row in outside if row.task is not None]
+
+    chosen = choice(view.rows(), name, workers)
     if chosen is None:
         if name is not None:
             print_problems(view.problems)
