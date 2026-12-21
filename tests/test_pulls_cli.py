@@ -1,16 +1,24 @@
+import copy
+import io
 import json
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
+from email.message import Message
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from slimemold import cli, poll_memory, pull_list
+from slimemold import cli, github, poll_memory, pull_list
 from slimemold.clock_io import Services
-from slimemold.github import Unreachable
+from slimemold.github import URL, Unreachable
 from slimemold.poll import Closed, Listed, Merge, Pull, Snapshot
+from test_github import REPLY
 from test_poll_send import MAIN_HEAD, World, lines
 
 CONFIG = """
@@ -294,7 +302,8 @@ def test_the_poll_memory_and_the_list_live_side_by_side(
     "text",
     [
         pytest.param(
-            '{"version": 2, "dev": "dev", "repos": {"o/read": {"later": true}}}', id="future-schema"
+            '{"version": 2, "dev": "dev", "label": null, "repos": {"o/read": {"later": true}}}',
+            id="future-schema",
         ),
         pytest.param('{"version": 1, "repos": {"o/read": {', id="damaged"),
     ],
@@ -339,3 +348,53 @@ def test_a_list_kept_for_another_dev_account_is_rebuilt(
     assert fleet.run() == 0
     shown = document(fleet, capsys)
     assert [(r["repo"], r["pulls"]) for r in shown["repos"]] == [("o/read", []), ("o/failed", [])]  # type: ignore[attr-defined]
+
+
+def answering(head: str, refuse: Callable[[str], bool]) -> Callable[..., object]:
+    def opened(request: urllib.request.Request, timeout: float) -> object:
+        query = json.loads(request.data)["query"]  # type: ignore[arg-type]
+        if refuse(query):
+            raise urllib.error.HTTPError(URL, 504, "Gateway Timeout", Message(), None)
+        reply: Any = copy.deepcopy(REPLY)
+        pulled = reply["data"]["repository"]["open"]["nodes"][0]
+        pulled["headRefOid"] = head
+        pulled["commits"]["nodes"][0]["commit"]["oid"] = head
+        return closing(io.BytesIO(json.dumps(reply).encode()))
+
+    return opened
+
+
+@pytest.mark.parametrize("label", [None, "Pat"])
+def test_a_listing_github_fails_to_answer_leaves_the_poll_s_findings_as_they_were(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    label: str | None,
+) -> None:
+    monkeypatch.setenv("GH_TOKEN_O", "secret")
+    found: dict[str, list[tuple[int, list[dict[str, object]]]]] = {}
+    for name in ("today", "listing"):
+        (tmp_path / name).mkdir()
+        fleet = Fleet(tmp_path / name, monkeypatch)
+        if label:
+            fleet.config.with_name("reviewed-merges.toml").write_text(
+                f'maintainer_label = "{label}"'
+            )
+        monkeypatch.setattr(cli, "send", fleet.send)
+        monkeypatch.setattr(Services, "board", fleet.board)
+
+        def today(*args: object, listing: bool, **more: object) -> object:
+            return github.fetch(*args, **more)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(cli, "fetch", today if name == "today" else github.fetch)
+        found[name] = []
+        for head in ("h1", "h2"):
+            monkeypatch.setattr(
+                urllib.request, "urlopen", answering(head, lambda q: "closed:" in q)
+            )
+            code, lines = round_of(fleet, capsys)
+            found[name].append(
+                (code, [line for line in lines if line["status"] != "listing-unread"])
+            )
+    assert found["listing"] == found["today"]
+    assert any(line.get("kind") == "red" for line in found["today"][1][1])

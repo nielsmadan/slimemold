@@ -313,7 +313,7 @@ def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[
     }
 
 
-def encode(stored: Mapping[str, Entry], dev: str) -> str:
+def encode(stored: Mapping[str, Entry], dev: str, label: str | None) -> str:
     repos = {
         slug: {
             "read_at": e.read_at,
@@ -323,7 +323,8 @@ def encode(stored: Mapping[str, Entry], dev: str) -> str:
         }
         for slug, e in stored.items()
     }
-    return json.dumps({"version": VERSION, "dev": dev, "repos": repos}, sort_keys=True) + "\n"
+    kept = {"version": VERSION, "dev": dev, "label": label, "repos": repos}
+    return json.dumps(kept, sort_keys=True) + "\n"
 
 
 TEXT, NUMBER, FLAG, NONE = (str,), (int,), (bool,), (type(None),)
@@ -386,8 +387,8 @@ class OtherAccount(ValueError):
     pass
 
 
-def decode(data: object, dev: str) -> dict[str, Entry]:
-    found = exact(data, {"version": NUMBER, "dev": TEXT, "repos": (dict,)})
+def decode(data: object, dev: str) -> tuple[str | None, dict[str, Entry]]:
+    found = exact(data, {"version": NUMBER, "dev": TEXT, "label": TEXT + NONE, "repos": (dict,)})
     if found["version"] != VERSION:
         raise ValueError("unknown version")
     if found["dev"] != dev:
@@ -401,10 +402,10 @@ def decode(data: object, dev: str) -> dict[str, Entry]:
             tuple(valid(slug, p) for p in repo["pulls"]),  # type: ignore[attr-defined]
             repo["covered_from"],  # type: ignore[arg-type]
         )
-    return result
+    return found["label"], result  # type: ignore[return-value]
 
 
-def load(path: Path, dev: str) -> dict[str, Entry] | None:
+def labelled(path: Path, dev: str) -> tuple[str | None, dict[str, Entry]] | None:
     try:
         return decode(json.loads(path.read_text(encoding="utf-8")), dev)
     except FileNotFoundError:
@@ -417,12 +418,28 @@ def load(path: Path, dev: str) -> dict[str, Entry] | None:
         raise ValueError(f"{path}: unreadable pull request list") from None
 
 
-def previous(path: Path, dev: str) -> dict[str, Entry]:
+def load(path: Path, dev: str) -> dict[str, Entry] | None:
+    found = labelled(path, dev)
+    return None if found is None else found[1]
+
+
+def unanswered(found: Entry) -> Entry:
+    blank = {"answers": Answers(None, None), "maintainer_text": None, "look_closer_text": None}
+    return replace(found, pulls=tuple(replace(p, **blank) for p in found.pulls))  # type: ignore[arg-type]
+
+
+def previous(path: Path, dev: str, label: str | None) -> dict[str, Entry]:
     try:
-        return load(path, dev) or {}
+        found = labelled(path, dev)
     except (ValueError, OSError):
         return {}
+    if found is None:
+        return {}
+    kept_label, stored = found
+    if kept_label == label:
+        return stored
+    return {slug: unanswered(entry) for slug, entry in stored.items()}
 
 
-def save(path: Path, stored: Mapping[str, Entry], dev: str) -> None:
-    replace_file(path, encode(stored, dev))
+def save(path: Path, stored: Mapping[str, Entry], dev: str, label: str | None) -> None:
+    replace_file(path, encode(stored, dev, label))

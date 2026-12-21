@@ -2131,8 +2131,9 @@ def keep_pull_list(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
     if unlisted:
         line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
         sink.write(stamp(line, reading.now))
-    dev = reading.settings.dev
-    pull_list.save(path, pull_list.refreshed(pull_list.previous(path, dev), reading), dev)
+    dev, label = reading.settings.dev, reading.label
+    kept = pull_list.previous(path, dev, label)
+    pull_list.save(path, pull_list.refreshed(kept, reading), dev, label)
 
 
 def run_pulls(args: argparse.Namespace) -> int:

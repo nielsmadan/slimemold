@@ -114,6 +114,10 @@ class Unreachable(RuntimeError):
     pass
 
 
+class Answered(Unreachable):
+    pass
+
+
 class Unexpected(ValueError):
     pass
 
@@ -138,7 +142,7 @@ def post(body: bytes, token: str) -> bytes:
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403, 404):
             raise ValueError(f"GitHub refused the query with HTTP {exc.code}") from None
-        raise Unreachable(f"GitHub answered HTTP {exc.code}") from None
+        raise Answered(f"GitHub answered HTTP {exc.code}") from None
     except (OSError, http.client.HTTPException) as exc:
         raise Unreachable(f"GitHub is unreachable: {type(exc).__name__}") from None
     except ValueError:
@@ -467,7 +471,11 @@ def fetch(  # noqa: PLR0913
                     partial(parse, levels[at]),
                 )
             except (ValueError, Unreachable) as exc:
-                outage = isinstance(exc, Unreachable) and levels[at].listing
+                outage = (
+                    isinstance(exc, Unreachable)
+                    and not isinstance(exc, Answered)
+                    and levels[at].listing
+                )
                 if outage and not label:
                     raise
                 if expired():

@@ -558,7 +558,7 @@ def failing(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
     ("failure", "expected"),
     [
         (urllib.error.HTTPError("u", 401, "secret", Message(), None), ValueError),
-        (urllib.error.HTTPError("u", 502, "secret", Message(), None), github.Unreachable),
+        (urllib.error.HTTPError("u", 502, "secret", Message(), None), github.Answered),
         (urllib.error.URLError("secret"), github.Unreachable),
         (TimeoutError("secret"), github.Unreachable),
         (ConnectionResetError("secret"), github.Unreachable),

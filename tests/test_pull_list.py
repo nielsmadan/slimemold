@@ -503,16 +503,18 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
         {}, reading(settings, snapshots={"o/project": found}, read_at={"o/project": NOW})
     )
     path = tmp_path / pull_list.NAME
-    pull_list.save(path, stored, "dev")
+    pull_list.save(path, stored, "dev", "Pat")
     assert pull_list.load(path, "dev") == stored
-    assert pull_list.previous(path, "dev") == stored
+    assert pull_list.previous(path, "dev", "Pat") == stored
 
 
 @pytest.mark.parametrize(
     "text",
     [
         pytest.param("{", id="not-json"),
-        pytest.param('{"version": 2, "dev": "dev", "repos": {}}', id="future-schema"),
+        pytest.param(
+            '{"version": 2, "dev": "dev", "label": null, "repos": {}}', id="future-schema"
+        ),
         pytest.param('{"version": 1, "repos": {"o/project": []}}', id="wrong-shape"),
         pytest.param("[]", id="not-an-object"),
     ],
@@ -520,7 +522,7 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
 def test_a_damaged_or_future_file_reads_as_absent(tmp_path: Path, text: str) -> None:
     path = tmp_path / pull_list.NAME
     path.write_text(text)
-    assert pull_list.previous(path, "dev") == {}
+    assert pull_list.previous(path, "dev", "Pat") == {}
     with pytest.raises(ValueError, match="unreadable pull request list"):
         pull_list.load(path, "dev")
 
@@ -546,16 +548,16 @@ def test_a_stored_pull_request_with_a_bad_value_makes_the_file_unreadable(
             settings, snapshots={"o/project": snapshot(pulls=(pull(),))}, read_at={"o/project": NOW}
         ),
     )
-    data = json.loads(pull_list.encode(stored, "dev"))
+    data = json.loads(pull_list.encode(stored, "dev", "Pat"))
     data["repos"]["o/project"]["pulls"][0][key] = value
     path = tmp_path / pull_list.NAME
     path.write_text(json.dumps(data))
-    assert pull_list.previous(path, "dev") == {}
+    assert pull_list.previous(path, "dev", "Pat") == {}
 
 
 def test_a_missing_file_loads_as_nothing(tmp_path: Path) -> None:
     assert pull_list.load(tmp_path / pull_list.NAME, "dev") is None
-    assert pull_list.previous(tmp_path / pull_list.NAME, "dev") == {}
+    assert pull_list.previous(tmp_path / pull_list.NAME, "dev", "Pat") == {}
 
 
 def read_once(settings: Settings, found: Snapshot, at: int, before: dict[str, Entry]) -> Entry:
@@ -655,11 +657,11 @@ def test_a_stored_pull_request_beyond_its_bounds_makes_the_file_unreadable(
     settings: Settings, tmp_path: Path, key: str, value: object
 ) -> None:
     stored = {"o/project": read_once(settings, snapshot(pulls=(pull(),)), NOW, {})}
-    data = json.loads(pull_list.encode(stored, "dev"))
+    data = json.loads(pull_list.encode(stored, "dev", "Pat"))
     data["repos"]["o/project"]["pulls"][0][key] = value
     path = tmp_path / pull_list.NAME
     path.write_text(json.dumps(data))
-    assert pull_list.previous(path, "dev") == {}
+    assert pull_list.previous(path, "dev", "Pat") == {}
 
 
 def test_a_cut_second_is_not_counted_as_whole(settings: Settings) -> None:
@@ -681,9 +683,9 @@ def test_a_list_kept_for_another_account_reads_as_absent(
 ) -> None:
     stored = {"o/project": read_once(settings, snapshot(merges=(merged(9, 1),)), NOW, {})}
     path = tmp_path / pull_list.NAME
-    pull_list.save(path, stored, "dev")
+    pull_list.save(path, stored, "dev", "Pat")
     assert pull_list.load(path, "dev") == stored
-    assert pull_list.previous(path, "other-dev") == {}
+    assert pull_list.previous(path, "other-dev", "Pat") == {}
     with pytest.raises(ValueError, match="another account"):
         pull_list.load(path, "other-dev")
 
@@ -697,3 +699,34 @@ def test_the_document_applies_the_window_when_it_is_read(settings: Settings) -> 
 
     assert [p["number"] for p in project(NOW)["pulls"]] == [9]  # type: ignore[attr-defined]
     assert (project(NOW + 1)["pulls"], project(NOW + 1)["history_since"]) == ([], NOW + 1 - WINDOW)
+
+
+REVIEWED = (
+    "## Reviewed\n\n⚠️ **For Pat:** Yes — review\n✅ **What:** a\n✅ **Why:** b\n"
+    "✅ **Review:** c\n✅ **Findings:** d\n✅ **QA:** e\n⚠️ **Look closer:** No\n"
+)
+
+
+def test_answers_read_under_another_label_are_forgotten(settings: Settings, tmp_path: Path) -> None:
+    body = replace(merged(9, 1), listed=replace(merged(9, 1).listed, body=REVIEWED))  # type: ignore[type-var]
+    stored = {"o/project": read_once(settings, snapshot(merges=(body,)), NOW, {})}
+    assert stored["o/project"].pulls[0].maintainer_text == "Yes — review"
+    path = tmp_path / pull_list.NAME
+    pull_list.save(path, stored, "dev", "Pat")
+    assert pull_list.previous(path, "dev", "Pat") == stored
+    kept = pull_list.previous(path, "dev", None)
+    unlabelled = reading(
+        settings,
+        snapshots={"o/project": snapshot()},
+        read_at={"o/project": NOW + 60},
+        now=NOW + 60,
+        label=None,
+    )
+    row = refreshed(kept, unlabelled)["o/project"].pulls[0]
+    assert (row.number, row.state, row.answers, row.maintainer_text, row.look_closer_text) == (
+        9,
+        "merged",
+        pull_list.Answers(None, None),
+        None,
+        None,
+    )
