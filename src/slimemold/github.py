@@ -458,10 +458,11 @@ def fetch(  # noqa: PLR0913
                     optional_bodies(ask(widened(query, levels[at]), variables)),
                     partial(parse, levels[at]),
                 )
-            except (ValueError, Unreachable):
+            except (ValueError, Unreachable) as exc:
                 if expired():
                     raise ReadDeadline from None
-                at += 1
+                unreachable = isinstance(exc, Unreachable) and levels[at].listing
+                at = len(levels) - 1 if unreachable else at + 1
         return repository(ask(query, variables), partial(parse, levels[at]))
 
     found, oldest, cursor = page(

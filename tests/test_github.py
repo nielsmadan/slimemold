@@ -845,3 +845,15 @@ def test_a_missing_open_description_does_not_cost_the_listing() -> None:
     assert found.listed
     assert found.pulls[0].listed is not None
     assert found.pulls[0].listed.body is None
+
+
+def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        raise github.Unreachable("GitHub is unreachable: TimeoutError")
+
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert [("closed:" in q, " body " in q) for q in queries] == [(True, True), (False, False)]
