@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from pty_driver import Driver, Emulator, settled, terminal_on
+from pty_driver import Driver, Emulator, terminal_on
 from slimemold import attach_picker, terminal
 from slimemold.attach_picker import Item, Key, Outcome, State, filtered, parse, rank, render, step
 from slimemold.terminal import Row, ToStart
@@ -363,22 +363,21 @@ def test_interact_gives_up_on_an_input_that_has_closed() -> None:
         os.close(sink)
 
 
-def test_interact_gives_up_on_an_input_that_cannot_be_read(
-    monkeypatch: pytest.MonkeyPatch,
+def test_pick_ends_quietly_and_restores_the_terminal_when_reading_fails(
+    driven: list[Driver], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    read, write = os.pipe()
-    os.write(write, b"a")
+    driver = start_pick(driven, named("alder"))
+    real_read = os.read
 
-    def broken(fd: int, count: int) -> bytes:
-        raise OSError(errno.EIO, "hung up")
+    def read(fd: int, count: int) -> bytes:
+        if fd == driver.slave:
+            raise OSError(errno.EIO, "hung up")
+        return real_read(fd, count)
 
-    monkeypatch.setattr(os, "read", broken)
-    sink = os.open(os.devnull, os.O_WRONLY)
-    try:
-        assert attach_picker.interact(named("alder"), "HEAD", read, sink, lambda: (60, 12)) is None
-    finally:
-        for fd in (read, write, sink):
-            os.close(fd)
+    monkeypatch.setattr(os, "read", read)
+    driver.send(b"a")
+    assert driver.finish() is None
+    assert left_cleanly(driver)
 
 
 ENDED_WHILE_PICKING = """
@@ -387,7 +386,8 @@ from slimemold import attach_picker
 
 master, slave = pty.openpty()
 before = termios.tcgetattr(slave)
-handler = signal.getsignal(signal.SIGTERM)
+sent_signal = getattr(signal, sys.argv[1])
+handler = signal.getsignal(sent_signal)
 output = bytearray()
 done = threading.Event()
 
@@ -399,7 +399,7 @@ def read_and_signal_once_drawn():
             output.extend(os.read(master, 4096))
         if b"> " in output and not sent:
             sent = True
-            os.kill(os.getpid(), getattr(signal, sys.argv[1]))
+            os.kill(os.getpid(), sent_signal)
 
 
 reader = threading.Thread(target=read_and_signal_once_drawn, daemon=True)
@@ -413,7 +413,7 @@ reader.join(5)
 while select.select([master], [], [], 0.05)[0]:
     output.extend(os.read(master, 4096))
 same = lambda attrs: [*attrs[:3], attrs[3] & ~termios.PENDIN, *attrs[4:]]
-print(code, same(termios.tcgetattr(slave)) == same(before), signal.getsignal(signal.SIGTERM) == handler,
+print(code, same(termios.tcgetattr(slave)) == same(before), signal.getsignal(sent_signal) == handler,
       bytes(output).endswith(attach_picker.LEAVE_SCREEN.encode()))
 """
 
@@ -462,9 +462,8 @@ def test_terminal_size_reads_the_window_and_falls_back_when_it_cannot() -> None:
             os.close(fd)
 
 
-def test_pick_gives_up_when_the_terminal_hangs_up_and_restores_the_settings() -> None:
+def test_pick_gives_up_when_the_terminal_hangs_up() -> None:
     master, slave = pty.openpty()
-    before = termios.tcgetattr(slave)
     result: list[Item | None] = []
     worker = threading.Thread(
         target=lambda: result.append(
@@ -486,7 +485,6 @@ def test_pick_gives_up_when_the_terminal_hangs_up_and_restores_the_settings() ->
         worker.join(5)
         assert not worker.is_alive()
         assert result == [None]
-        assert settled(termios.tcgetattr(slave)) == settled(before)
     finally:
         if not hung_up:
             os.close(master)
@@ -530,7 +528,14 @@ def test_pick_decodes_utf8_split_across_reads(driven: list[Driver]) -> None:
     assert driver.finish() == items[0]
 
 
-def row(name: str, state: str = "idle", *, task: str | None = None, tmux: bool = True) -> Row:
+def row(
+    name: str,
+    state: str = "idle",
+    *,
+    task: str | None = None,
+    tmux: bool = True,
+    managed: bool | None = None,
+) -> Row:
     return Row(
         name,
         "claude",
@@ -538,7 +543,7 @@ def row(name: str, state: str = "idle", *, task: str | None = None, tmux: bool =
         tmux if state != "not running" else False,
         observed_at=STAMP,
         task=task,
-        managed=task is None,
+        managed=task is None if managed is None else managed,
     )
 
 
@@ -572,7 +577,7 @@ def start_choice(
     return driver
 
 
-def test_the_picker_lists_everything_but_workers_and_marks_what_would_be_started(
+def test_the_picker_lists_only_configured_agents_and_marks_what_would_be_started(
     driven: list[Driver], monkeypatch: pytest.MonkeyPatch, real_terminal: None
 ) -> None:
     driver = start_choice(driven, monkeypatch)
@@ -672,7 +677,7 @@ def test_names_cannot_move_the_cursor_or_change_the_screen(
     assert driver.finish() is None
 
 
-def test_a_list_of_workers_only_says_so_and_does_not_open_the_picker(
+def test_a_list_without_a_configured_agent_says_so_and_does_not_open_the_picker(
     monkeypatch: pytest.MonkeyPatch, real_terminal: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
@@ -680,13 +685,18 @@ def test_a_list_of_workers_only_says_so_and_does_not_open_the_picker(
     monkeypatch.setattr(
         attach_picker, "pick", lambda *args: pytest.fail("the picker opened with nothing to pick")
     )
-    assert terminal.choice([row("project/task", task="project/task")], None) is None
+    assert (
+        terminal.choice(
+            [row("project/task", task="project/task"), row("ad-hoc", managed=False)], None
+        )
+        is None
+    )
     assert capsys.readouterr().err == (
         "slimemold attach: no session to pick from; name one to attach to it\n"
     )
 
 
-def test_the_numbered_menu_still_lists_a_worker_and_takes_its_number(
+def test_the_numbered_menu_still_lists_unmanaged_sessions_and_takes_their_number(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("TERM", "dumb")
@@ -695,6 +705,30 @@ def test_the_numbered_menu_still_lists_a_worker_and_takes_its_number(
     running, _ = fleet_rows()
     assert running[3].task == "project/task-a"
     assert terminal.choice(running, None) == running[3]
+
+
+def test_an_unmanaged_session_without_a_task_is_in_the_numbered_menu_but_not_the_picker(
+    driven: list[Driver], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = [row("alder"), row("ad-hoc", managed=False)]
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: "2")
+    assert terminal.choice(listed, None) == listed[1]
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+
+    def work(fd: int) -> object:
+        with terminal_on(monkeypatch, fd, (100, 10)):
+            return terminal.choice(listed, None)
+
+    driver = Driver(work, 100, 10)
+    driven.append(driver)
+    driver.seen("1 of 1")
+    assert "alder" in driver.screen.text()
+    assert "ad-hoc" not in driver.screen.text()
+    driver.send(b"\r")
+    assert driver.finish() == listed[0]
 
 
 def test_the_picker_adds_the_conversation_column_when_names_collide(
