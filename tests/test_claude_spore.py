@@ -1,5 +1,7 @@
+import json
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -10,6 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from dispatch_cli_fixture import (
+    CONTROLLER,
     Fleet,
     dispatch,
     fail_before_join,
@@ -286,6 +289,73 @@ def test_claude_retirement_waits_for_settled_original_idle_and_verifies_exit(
     with transaction(f.state, initialize=False, read_only=True) as db:
         assert db.execute("SELECT count(*) FROM attempt_finishes").fetchone() == (0,)
     assert (f.path / "shutdowns").read_text() == sid + "\n"
+
+
+def test_claude_joined_unanswered_timeout_retires_after_idle(claude_fleet: Fleet) -> None:
+    f = claude_fleet
+    (f.path / "hold-join").touch()
+    request = dispatch(f, "claude-xhigh")
+    attempt = str(f.controller("spore", "start", request)["attempt"])
+    sid = str(UUID(attempt))
+    wait_until(
+        lambda: (
+            (f.path / "native.json").exists() and bool(list((f.state / "launches").glob("*.json")))
+        )
+    )
+    assert f.worker("callboard", "join", "spore-" + attempt)["handle"] == "spore-" + attempt
+    assert f.controller("spore", "start", request)["state"] == "waiting"
+    with transaction(f.state, initialize=False) as db:
+        assert db.execute(
+            "SELECT session,answered,failure FROM attempt_readiness WHERE attempt_id=?", (attempt,)
+        ).fetchone() == (sid, 0, None)
+        db.execute(
+            "UPDATE attempt_readiness SET deadline=? WHERE attempt_id=?",
+            (int(time.time()) - 1, attempt),
+        )
+    f.controller("spore", "start", request, ok=False)
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT session,answered,failure FROM attempt_readiness WHERE attempt_id=?", (attempt,)
+        ).fetchone() == (sid, 0, "startup reply timed out")
+    pid = int(f.json("native.json")["pid"])
+    retire = ("spore", "retire", attempt)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", CONTROLLER, *retire],
+        cwd=f.path,
+        env=f.env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0
+    requested = json.loads(result.stdout)
+    assert requested == {
+        "attempt": attempt,
+        "receipt": requested["receipt"],
+        "state": "requested",
+        "queued": False,
+    }
+    assert result.stderr == (
+        "slimemold spore retire: request saved; no close acknowledged or exit verified. "
+        "Retry spore retire with the same attempt ID to check progress. "
+        "A host-queued close requires retirement support in the original host or adapter.\n"
+    )
+    assert f.controller(*retire) == requested
+    assert pid in processes()
+    (f.path / "allow-stop").touch()
+    wait_until((f.path / "join-stop").exists)
+    assert f.controller(*retire) == requested
+    (f.path / "allow-idle").touch()
+    accepted = {**requested, "state": "accepted", "queued": True}
+    wait_until(lambda: f.controller(*retire) == accepted)
+    wait_until((f.path / "shutdowns").exists)
+    assert (f.path / "shutdowns").read_text() == sid + "\n"
+    assert pid in processes()
+    (f.path / "allow-exit").touch()
+    exited = {**accepted, "state": "exited"}
+    wait_until(lambda: f.controller(*retire) == exited)
+    assert f.controller(*retire) == exited
 
 
 @pytest.mark.parametrize("obstacle", ["legacy-host", "replacement"])

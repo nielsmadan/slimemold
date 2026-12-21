@@ -1703,8 +1703,9 @@ def run_spore_retire(args: argparse.Namespace) -> int:
     )
     if status == 0 and retirement.state == "requested":
         print(
-            "slimemold spore retire: no close acknowledged; "
-            "requires a retirement-capable Codex host, Pi adapter or Claude host",
+            "slimemold spore retire: request saved; no close acknowledged or exit verified. "
+            "Retry spore retire with the same attempt ID to check progress. "
+            "A host-queued close requires retirement support in the original host or adapter.",
             file=sys.stderr,
         )
     return status
