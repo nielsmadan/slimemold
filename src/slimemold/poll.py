@@ -151,6 +151,26 @@ def commit_id(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class Listed:
+    title: str
+    body: str | None
+    created: str
+    updated: str
+    head: str | None = None
+    closed: str | None = None
+    closed_by: str | None = None
+    merged_by: str | None = None
+    comment: str | None = None
+
+
+@dataclass(frozen=True)
+class Closed:
+    number: int
+    author: str
+    listed: Listed
+
+
+@dataclass(frozen=True)
 class Pull:
     number: int
     author: str
@@ -168,6 +188,7 @@ class Pull:
     requested_cut: bool = False
     created: float | None = None
     base: str | None = None
+    listed: Listed | None = None
 
 
 class ReadDeadline(Exception):
@@ -186,6 +207,7 @@ class Merge:
     author: str
     at: str
     answers: ReviewAnswers | None = None
+    listed: Listed | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +220,10 @@ class Snapshot:
     truncated: bool = False
     merges_cut: bool = False
     branch: str | None = None
+    listed: bool = False
+    closed: tuple[Closed, ...] = ()
+    closed_more: str | None = None
+    merged_more: str | None = None
 
 
 @dataclass(frozen=True)

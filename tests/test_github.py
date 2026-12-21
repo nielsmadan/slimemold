@@ -14,7 +14,7 @@ import pytest
 
 from slimemold import github, poll_memory
 from slimemold.cli import main
-from slimemold.poll import Merge, Pull, RepoMemory, Review, Seen
+from slimemold.poll import Closed, Listed, Merge, Pull, ReadDeadline, RepoMemory, Review, Seen
 from slimemold.poll_memory import Memory
 
 WHOLE = {"hasNextPage": False}
@@ -696,3 +696,152 @@ def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
     printed = capsys.readouterr()
     assert [json.loads(line)["status"] for line in printed.out.splitlines()] == ["error", "error"]
     assert "ret" not in printed.out + printed.err
+
+
+LISTED_OPEN = {
+    "title": "Add a list",
+    "body": "text",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-02T00:00:00Z",
+}
+LISTED_MERGED = {
+    "title": "Ship",
+    "body": None,
+    "createdAt": "2026-01-01T00:00:00Z",
+    "closedAt": "2026-01-02T00:00:00Z",
+    "headRefOid": "h6",
+    "mergedBy": {"login": "dev"},
+}
+CLOSED_NODE = {
+    "number": 5,
+    "title": "Another way",
+    "body": None,
+    "createdAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-04T00:00:00Z",
+    "closedAt": "2026-01-03T00:00:00Z",
+    "headRefOid": "h5",
+    "author": {"login": "dev"},
+    "timelineItems": {
+        "nodes": [
+            {"__typename": "IssueComment", "bodyText": "first"},
+            {"__typename": "ClosedEvent", "actor": {"login": "closer"}},
+            {"__typename": "IssueComment", "bodyText": "Replaced by #7."},
+        ]
+    },
+}
+
+
+def listing_reply(reply: Any, more_closed: bool = False) -> None:
+    node(reply).update(LISTED_OPEN)
+    reply["data"]["repository"]["merged"]["nodes"][0].update(LISTED_MERGED)
+    reply["data"]["repository"]["closed"] = {
+        "pageInfo": {"hasNextPage": more_closed},
+        "nodes": [CLOSED_NODE],
+    }
+
+
+def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        return changed(lambda reply: listing_reply(reply, more_closed=True))
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    assert len(queries) == 1
+    assert "closed: pullRequests(states: CLOSED, first: 30" in queries[0]
+    assert " body " not in queries[0]
+    assert found.listed
+    assert found.pulls[0].listed == Listed(
+        "Add a list", "text", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
+    )
+    assert found.merges[0].listed == Listed(
+        "Ship",
+        None,
+        "2026-01-01T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        head="h6",
+        closed="2026-01-02T00:00:00Z",
+        merged_by="dev",
+    )
+    assert found.closed == (
+        Closed(
+            5,
+            "dev",
+            Listed(
+                "Another way",
+                None,
+                "2026-01-01T00:00:00Z",
+                "2026-01-04T00:00:00Z",
+                head="h5",
+                closed="2026-01-03T00:00:00Z",
+                closed_by="closer",
+                comment="Replaced by #7.",
+            ),
+        ),
+    )
+    assert (found.closed_more, found.merged_more) == ("2026-01-04T00:00:00Z", None)
+
+
+def test_a_listing_with_a_label_asks_for_descriptions() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        return changed(listing_reply)
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert found.listed
+    assert "isDraft headRefOid mergeable title body createdAt" in queries[0]
+    assert "nodes { number body mergedAt" in queries[0]
+
+
+def test_a_failed_listing_falls_back_to_the_ordinary_read_inside_the_deadline() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        query = json.loads(body)["query"]
+        queries.append(query)
+        if "closed:" in query:
+            return b'{"errors": [{"message": "refused fixture field"}]}'
+        return json.dumps(REPLY).encode()
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert ["closed:" in q for q in queries] == [True, False]
+    assert "number body mergedAt" in queries[1]
+    assert not found.listed
+    assert found.pulls[0].listed is None
+    queries.clear()
+    with pytest.raises(ReadDeadline):
+        github.fetch("o/n", "secret", send, expired=lambda: True, listing=True)
+    assert len(queries) == 1
+
+
+def test_a_listing_with_an_unexpected_value_is_not_used() -> None:
+    def odd(reply: Any) -> None:
+        listing_reply(reply)
+        node(reply)["createdAt"] = 7
+
+    def send(body: bytes, token: str) -> bytes:
+        if "closed:" in json.loads(body)["query"]:
+            return changed(odd)
+        return json.dumps(REPLY).encode()
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    assert not found.listed
+    assert found.pulls[0].number == 7
+
+
+def test_a_missing_open_description_does_not_cost_the_listing() -> None:
+    def send(body: bytes, token: str) -> bytes:
+        def change(reply: Any) -> None:
+            listing_reply(reply)
+            node(reply)["body"] = None
+            reply["errors"] = [{"path": ["repository", "open", "nodes", 0, "body"]}]
+
+        return changed(change)
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert found.listed
+    assert found.pulls[0].listed is not None
+    assert found.pulls[0].listed.body is None

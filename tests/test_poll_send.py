@@ -97,15 +97,24 @@ class World:
         monkeypatch.setattr(cli, "send", self.send)
         monkeypatch.setattr(Services, "board", self.board)
 
-    def fetch(
+    def fetch(  # noqa: PLR0913
         self,
         slug: str,
         token: str,
         since: str | None = None,
         expired: Callable[[], bool] = lambda: False,
+        *,
+        label: str | None = None,
+        listing: bool = False,
     ) -> Snapshot:
         return Snapshot(
-            MAIN_HEAD, self.main_checks, self.main_pull, self.pulls, self.merges, branch=self.branch
+            MAIN_HEAD,
+            self.main_checks,
+            self.main_pull,
+            self.pulls,
+            self.merges,
+            branch=self.branch,
+            listed=listing,
         )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:

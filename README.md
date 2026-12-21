@@ -429,11 +429,55 @@ maintainer_label = "Pat"
 
 Use the name as written in the pull request summary (1–64 printable characters). The first complete poll of each repository with this file present takes its current merges as past. Subsequent polls record only pull requests opened by `dev`. The two routing answers describe the review route; the poll does not verify review history.
 
-The ordinary merged-pull-request query and each page after a gap also request the description. Parsing reads at most its first 8 KiB. It expects an opening `## Reviewed` heading, a blank line and seven marked lines labelled **For Pat**, **What**, **Why**, **Review**, **Findings**, **QA**, **Look closer**, in that order. The first and last answers must begin with a literal `Yes` or `No`. Only `No` followed by `Yes` and unreadable summaries enter the digest. The poll keeps no title, description or explanation from a merged pull request. A missing description counts as unreadable. If the enhanced query fails, the poll retries that page with its ordinary query once if time remains, then uses ordinary queries for the rest of the repository. Merges read without descriptions count as unreadable. If the first page cannot be retried before the deadline, the repository waits for the next run. If a later page runs out of time, the poll still delivers findings from the first page. An incomplete traversal holds both merge cursors and adds no merges to the digest. If two PRs in one repository merge in the same second and the second is first seen in a later poll, the ordinary merge notice and this list both miss that second PR.
+The ordinary merged-pull-request query and each page after a gap also request the description. Parsing reads at most its first 8 KiB. It expects an opening `## Reviewed` heading, a blank line and seven marked lines labelled **For Pat**, **What**, **Why**, **Review**, **Findings**, **QA**, **Look closer**, in that order. The first and last answers must begin with a literal `Yes` or `No`. Only `No` followed by `Yes` and unreadable summaries enter the digest. The merge list keeps no title, description or explanation from a merged pull request; only the [pull request list](#pull-request-list) keeps titles and the two answer lines. A missing description counts as unreadable. If the enhanced query fails, the poll retries that page with the next simpler query if time remains (the [pull request list](#pull-request-list)'s query, then this one, then the ordinary one), and uses that one for the rest of the repository. Merges read without descriptions count as unreadable. If the first page cannot be retried before the deadline, the repository waits for the next run. If a later page runs out of time, the poll still delivers findings from the first page. An incomplete traversal holds both merge cursors and adds no merges to the digest. If two PRs in one repository merge in the same second and the second is first seen in a later poll, the ordinary merge notice and this list both miss that second PR.
 
 The poll saves its ordinary memory first. In `reviewed-merges.json` it then keeps each repository's classification label, cursor and outstanding PR numbers, merge dates and unreadable flags. The digest saves the numbers it actually lists with its pending message; a successful poll drops numbers acknowledged in `digest.json`. A failure to read or save the merge list produces a `reviewed-merges-error` and fails the run after the ordinary round has completed. Merges from that failed update are skipped. A digest that cannot read the option or list reports the error and delivers its other sections. If the configured name changes, outstanding entries under the former name appear as unreadable for the new name. Ownership is determined by the configured developer account at collection time. Removing the option disables collection and the next poll removes the list.
 
 Rolling back to build `59c2d80` needs no preparation. It ignores the separate option and list, reads `poll.json` and delivers a saved digest unchanged. Its next nudge can forget which merges that digest showed. Entries already recorded in the merge list survive and may be shown once more after re-upgrading. The older build does not collect merges. Any merges its ordinary poll cursor passes while it runs stay out of the list after re-upgrading, with no backfill.
+
+### Pull request list
+
+`slimemold pulls --json` prints the pull requests `dev` opened in each repository of `poll.toml`, as the poll last read them, and what each one waits for. It calls nothing on GitHub: with `--apply` the poll writes what it read to `pulls.json` in the clock's state directory, once per run, after it has sent its findings and saved `poll.json`. The command finds `poll.toml` and the state directory as `poll` does, with the same `--config`, `--state-dir` and `--as-clock`. It exits 0 with one JSON document, and 1 with one line on stderr when the poll is off or `pulls.json` is missing or unreadable.
+
+```json
+{"schema_version": 1, "generated_at": 1766400000, "maintainer": "owner", "warnings": [],
+ "repos": [{"repo": "owner/project", "read_at": 1766399700, "complete": true,
+   "pulls": [{"number": 12, "url": "https://github.com/owner/project/pull/12", "title": "Add the list",
+     "state": "open", "agent": "project-lead", "head": "<sha>", "checks": "passing", "conflict": false,
+     "created_at": 1766300000, "updated_at": 1766390000, "closed_at": null, "closed_by": null,
+     "closing_comment": null, "merged_at": null, "merged_by": null,
+     "answers": {"maintainer": false, "look_closer": true},
+     "maintainer_text": "No — routine", "look_closer_text": "Yes — the query",
+     "waiting_for": {"kind": "reviewer", "who": "alder"}}]}]}
+```
+
+Times are Unix seconds, and an absent value is `null`. Every repository in `poll.toml` has an entry. `read_at` is `null` for a repository never read. `complete` is `false` when the last read failed, ran out of time or could not get the list's fields. The pull requests shown are then those of the last good read, and `read_at` is that read's time. `complete` is also `false` when a read was cut: more than 50 open pull requests, reviews or review requests left unread, a merge traversal cut short, or, on a repository's first list only, more closed or merged pull requests within 14 days than one read returns. A cut read shows what it read.
+
+- `state` is `draft`, `open`, `closed` (closed without merging) or `merged`. Only pull requests opened by `dev` are listed. Open ones are those the poll reads (at most 50). Closed ones are listed for 14 days, at most 30, newest first. Merged ones are listed for 14 days. Each read adds the 30 most recently updated closed pull requests and the merges it read to those already kept.
+- `agent` is the lead, else the claim, else the agent the list had while the pull request was open. `checks` is `passing`, `failing`, `running` or `none`, and `conflict` is `true`, `false` or `null` when GitHub has not decided. Neither is read for closed and merged pull requests, which show `none` and `null`.
+- `closing_comment` is the last comment on a closed pull request, as plain text cut to 300 characters. `closed_by` is whoever closed it. Both are `null` for merged pull requests, which have `merged_by`.
+- `answers`, `maintainer_text` and `look_closer_text` come from the `## Reviewed` block that [reviewed merge summaries](#reviewed-merge-summaries) parse. They need `reviewed-merges.toml`, and they are `null` without it or when the block does not parse. The two texts are the rest of the **For** and **Look closer** lines, from `Yes` or `No` on, cut to 200 characters.
+- Titles and other text are shown with control characters replaced by spaces and are never interpreted.
+
+`waiting_for` comes from the same rules that decide the poll's findings, so the list and the findings agree. The first case that holds decides:
+
+| `kind` | `who` | When |
+|---|---|---|
+| `nothing` | `null` | closed or merged |
+| `maintainer` | `maintainer` | the poll would tell, or has told, the room (the `maintainer` finding's conditions, without its once-per-head rule) |
+| `checks` | the agent | checks failed (the `red` finding) |
+| `conflict` | the agent | GitHub reports a conflict (`conflict`) |
+| `author` | the agent | `review` or `maintainer` asked for changes on the head commit (`changes`) |
+| `nobody` | `null` | no agent is known (`unclaimed`) |
+| `reviewer` | the selected reviewer, or `null` when none is allowed | an agent's review is due (`review`, `no-reviewer`) |
+| `checks` | `null` | checks are still running |
+| `author` | the agent | anything else: a green draft, or approved and ready to merge |
+
+"The agent" in the table is whoever receives that finding: the lead, the claim or a retired claim's recipient.
+
+The list rides on the poll's own query. That query also asks for open pull requests' titles and times, and the merged pull requests' titles, times, head and merger. It asks for the 30 most recently updated closed pull requests with their last five close and comment events, and it asks for descriptions when `reviewed-merges.toml` exists. By GitHub's rate-limit formula this costs 235 requests' worth instead of 204, still 2 points per repository, and 3,321 nodes instead of 3,141. If GitHub refuses that query or its answer is unexpected, the poll reads the repository with its previous query within the same deadline, and the list keeps that repository's last good read. A run then prints one `listing-unread` line naming those repositories. A list that cannot be written prints `pulls-unsaved` and changes nothing else the run does, its exit code included.
+
+`pulls.json` is a separate file written whole (a temporary file renamed into place). A build without this command ignores it. This build treats a damaged file, or one written by a later schema, as absent, and the next run writes a fresh one.
 
 ### Dependency updates
 
