@@ -297,7 +297,11 @@ def test_claude_joined_unanswered_timeout_retires_after_idle(claude_fleet: Fleet
     request = dispatch(f, "claude-xhigh")
     attempt = str(f.controller("spore", "start", request)["attempt"])
     sid = str(UUID(attempt))
-    wait_until((f.path / "native.json").exists)
+    wait_until(
+        lambda: (
+            (f.path / "native.json").exists() and bool(list((f.state / "launches").glob("*.json")))
+        )
+    )
     assert f.worker("callboard", "join", "spore-" + attempt)["handle"] == "spore-" + attempt
     assert f.controller("spore", "start", request)["state"] == "waiting"
     with transaction(f.state, initialize=False) as db:
