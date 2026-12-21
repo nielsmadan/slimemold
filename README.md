@@ -473,7 +473,8 @@ Times are Unix seconds, and an absent value is `null`. Every repository in `poll
 | `nobody` | `null` | no agent is known (`unclaimed`) |
 | `reviewer` | the selected reviewer, or `null` when none is allowed | an agent's review is due (`review`, `no-reviewer`) |
 | `checks` | `null` | checks are still running |
-| `author` | the agent | anything else: a green draft, or approved and ready to merge |
+| `merge` | the agent | not a draft, GitHub reports it mergeable, and no review by the maintainer is outstanding: nothing is left but the merge |
+| `author` | the agent | anything else, such as a green draft |
 
 "The agent" in the table is whoever receives that finding: the lead, the claim or a retired claim's recipient.
 
