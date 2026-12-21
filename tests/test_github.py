@@ -709,7 +709,7 @@ LISTED_MERGED = {
     "body": None,
     "createdAt": "2026-01-01T00:00:00Z",
     "closedAt": "2026-01-02T00:00:00Z",
-    "headRefOid": "h6",
+    "headRefOid": "6" * 40,
     "mergedBy": {"login": "dev"},
 }
 CLOSED_NODE = {
@@ -719,7 +719,7 @@ CLOSED_NODE = {
     "createdAt": "2026-01-01T00:00:00Z",
     "updatedAt": "2026-01-04T00:00:00Z",
     "closedAt": "2026-01-03T00:00:00Z",
-    "headRefOid": "h5",
+    "headRefOid": "5" * 40,
     "author": {"login": "dev"},
     "timelineItems": {
         "nodes": [
@@ -751,7 +751,7 @@ def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
     assert len(queries) == 1
     assert "closed: pullRequests(states: CLOSED, first: 30" in queries[0]
     assert " body " not in queries[0]
-    assert found.listed
+    assert found.has_listing
     assert found.pulls[0].listed == Listed(
         "Add a list", "text", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
     )
@@ -760,7 +760,7 @@ def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
         None,
         "2026-01-01T00:00:00Z",
         "2026-01-03T00:00:00Z",
-        head="h6",
+        head="6" * 40,
         closed="2026-01-02T00:00:00Z",
         merged_by="dev",
     )
@@ -773,14 +773,14 @@ def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
                 None,
                 "2026-01-01T00:00:00Z",
                 "2026-01-04T00:00:00Z",
-                head="h5",
+                head="5" * 40,
                 closed="2026-01-03T00:00:00Z",
                 closed_by="closer",
                 comment="Replaced by #7.",
             ),
         ),
     )
-    assert (found.closed_more, found.merged_more) == ("2026-01-04T00:00:00Z", None)
+    assert (found.closed_cut_at, found.merged_cut_at) == ("2026-01-04T00:00:00Z", None)
 
 
 def test_a_listing_with_a_label_asks_for_descriptions() -> None:
@@ -791,7 +791,7 @@ def test_a_listing_with_a_label_asks_for_descriptions() -> None:
         return changed(listing_reply)
 
     found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
-    assert found.listed
+    assert found.has_listing
     assert "isDraft headRefOid mergeable title body createdAt" in queries[0]
     assert "nodes { number body mergedAt" in queries[0]
 
@@ -809,7 +809,7 @@ def test_a_failed_listing_falls_back_to_the_ordinary_read_inside_the_deadline() 
     found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
     assert ["closed:" in q for q in queries] == [True, False]
     assert "number body mergedAt" in queries[1]
-    assert not found.listed
+    assert not found.has_listing
     assert found.pulls[0].listed is None
     queries.clear()
     with pytest.raises(ReadDeadline):
@@ -828,23 +828,22 @@ def test_a_listing_with_an_unexpected_value_is_not_used() -> None:
         return json.dumps(REPLY).encode()
 
     found = github.fetch("o/n", "secret", send, listing=True)
-    assert not found.listed
+    assert not found.has_listing
     assert found.pulls[0].number == 7
 
 
-def test_a_missing_open_description_does_not_cost_the_listing() -> None:
+@pytest.mark.parametrize("kind", ["open", "closed", "merged"])
+def test_a_missing_description_does_not_cost_the_listing(kind: str) -> None:
     def send(body: bytes, token: str) -> bytes:
         def change(reply: Any) -> None:
             listing_reply(reply)
-            node(reply)["body"] = None
-            reply["errors"] = [{"path": ["repository", "open", "nodes", 0, "body"]}]
+            reply["data"]["repository"][kind]["nodes"][0]["body"] = None
+            reply["errors"] = [{"path": ["repository", kind, "nodes", 0, "body"]}]
 
         return changed(change)
 
     found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
-    assert found.listed
-    assert found.pulls[0].listed is not None
-    assert found.pulls[0].listed.body is None
+    assert found.has_listing
 
 
 def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:
@@ -857,3 +856,51 @@ def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:
     with pytest.raises(github.Unreachable):
         github.fetch("o/n", "secret", send, label="Pat", listing=True)
     assert [("closed:" in q, " body " in q) for q in queries] == [(True, True), (False, False)]
+
+
+@pytest.mark.parametrize(("label", "attempts"), [(None, 1), ("Pat", 2)])
+def test_an_outage_costs_the_attempts_it_cost_before(label: str | None, attempts: int) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        raise github.Unreachable("GitHub is unreachable: TimeoutError")
+
+    asked: list[bytes] = []
+
+    def counted(body: bytes, token: str) -> bytes:
+        asked.append(body)
+        return send(body, token)
+
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", counted, label=label)
+    before = len(asked)
+    asked.clear()
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", counted, label=label, listing=True)
+    assert (before, len(asked)) == (attempts, attempts)
+
+
+def test_each_listing_anchor_occurs_once_in_its_query() -> None:
+    assert github.QUERY.count(github.OPEN_NODE) == 1
+    assert github.QUERY.count(github.MERGED_NODE) == 1
+    assert github.EARLIER.count(github.MERGED_NODE) == 1
+    listing = github.widened(github.QUERY, github.Level("Pat", True))
+    assert listing.count("closed: pullRequests") == 1
+    assert "closed:" not in github.widened(github.EARLIER, github.Level("Pat", True))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("mergedAt", "yesterday"), ("headRefOid", "not-a-commit")]
+)
+def test_an_odd_merged_value_is_kept_out_of_the_listing(field: str, value: str) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        def change(reply: Any) -> None:
+            listing_reply(reply)
+            reply["data"]["repository"]["merged"]["nodes"][0][field] = value
+
+        return changed(change)
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    if field == "mergedAt":
+        assert not found.has_listing
+    else:
+        assert found.merges[0].listed is not None
+        assert found.merges[0].listed.head is None

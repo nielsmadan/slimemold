@@ -114,7 +114,7 @@ class World:
             self.pulls,
             self.merges,
             branch=self.branch,
-            listed=listing,
+            has_listing=listing,
         )
 
     def send(self, room: str, alert: Alert, env: Mapping[str, str], *, command: object) -> None:

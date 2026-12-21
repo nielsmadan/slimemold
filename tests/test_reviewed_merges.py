@@ -167,7 +167,7 @@ def test_opt_in_baselines_then_classifies_only_owned_merges(clock: Clock) -> Non
 
 
 @pytest.mark.parametrize("extra", ["", "do-not-retain-" * 160_000])
-def test_free_text_changes_neither_saved_rows_nor_output(
+def test_free_text_reaches_only_the_two_answer_lines_of_the_pull_request_list(
     clock: Clock, capsys: pytest.CaptureFixture[str], extra: str
 ) -> None:
     clock.enable()
@@ -186,9 +186,11 @@ def test_free_text_changes_neither_saved_rows_nor_output(
     assert "do-not-retain" not in logs.out + logs.err
     kept = [f for f in clock.state.iterdir() if f.is_file() and f.name != pull_list.NAME]
     assert all(b"do-not-retain" not in f.read_bytes() for f in kept)
-    listed = json.loads((clock.state / pull_list.NAME).read_text())["repos"]["org/project"]
+    listing = (clock.state / pull_list.NAME).read_text()
+    assert [word for word in ("reason", "independent", "checked") if word in listing] == []
+    listed = json.loads(listing)["repos"]["org/project"]
     assert [(p["maintainer_text"], p["look_closer_text"]) for p in listed["pulls"]] == [
-        ("No do-not-retain", pull_list.printable("Yes do-not-retain" + extra, 200))
+        ("No do-not-retain", pull_list.shown("Yes do-not-retain" + extra, 200))
     ]
 
 
@@ -348,7 +350,9 @@ def test_depleted_body_fallback_budget_preserves_cursor(
     def fetch(  # noqa: PLR0913
         slug: str, token: str, *, since: str | None, expired: object, label: str, listing: bool
     ) -> object:
-        return github.fetch(slug, token, clock.post, since, lambda: True, label=label)
+        return github.fetch(
+            slug, token, clock.post, since, lambda: True, label=label, listing=listing
+        )
 
     with monkeypatch.context() as patch:
         patch.setattr(cli, "fetch", fetch)
@@ -378,7 +382,13 @@ def test_late_page_deadline_delivers_conflict_and_holds_both_merge_cursors(
         slug: str, token: str, *, since: str | None, expired: object, label: str, listing: bool
     ) -> object:
         return github.fetch(
-            slug, token, clock.post, since, lambda: (1, True) in clock.calls, label=label
+            slug,
+            token,
+            clock.post,
+            since,
+            lambda: (1, True) in clock.calls,
+            label=label,
+            listing=listing,
         )
 
     sent: list[tuple[str, ...]] = []

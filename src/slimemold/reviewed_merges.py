@@ -30,31 +30,33 @@ def load_label(path: Path) -> str | None:
     return label
 
 
-def reviewed(body: object, label: str) -> re.Match[str] | None:
+def summary(body: object, label: str) -> tuple[ReviewAnswers, str, str] | None:
     if not isinstance(body, str):
         return None
     prefix = body[: PREFIX + 1].encode("utf-8", errors="replace")
     text = prefix[:PREFIX].decode("utf-8", errors="ignore")
     if len(prefix) > PREFIX:
         text += "…"  # A cut in the middle of an answer is not a word boundary.
-    answer = r":\*\* +((Yes|No)(?=[ \t\\]|$)[^\n]*)"
     rows = (
-        MARK + re.escape(f"For {label}") + answer,
+        MARK + re.escape(f"For {label}") + answer("first"),
         *(MARK + name + r":\*\*" for name in MIDDLE),
-        MARK + "Look closer" + answer,
+        MARK + "Look closer" + answer("last"),
     )
     pattern = r"\A## Reviewed\n\n" + r"[^\n]*\n".join(rows)
-    return re.match(pattern, text.replace("\r\n", "\n"), re.MULTILINE)
+    match = re.match(pattern, text.replace("\r\n", "\n"), re.MULTILINE)
+    if match is None:
+        return None
+    found = ReviewAnswers(match["first"] == "Yes", match["last"] == "Yes")
+    return found, written(match["first_line"]), written(match["last_line"])
+
+
+def answer(name: str) -> str:
+    return rf":\*\* +(?P<{name}_line>(?P<{name}>Yes|No)(?=[ \t\\]|$)[^\n]*+)"
 
 
 def answers(body: object, label: str) -> ReviewAnswers | None:
-    match = reviewed(body, label)
-    return ReviewAnswers(match[2] == "Yes", match[4] == "Yes") if match else None
-
-
-def texts(body: object, label: str) -> tuple[str, str] | None:
-    match = reviewed(body, label)
-    return (written(match[1]), written(match[3])) if match else None
+    found = summary(body, label)
+    return found[0] if found else None
 
 
 def written(line: str) -> str:

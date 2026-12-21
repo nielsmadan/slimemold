@@ -6,7 +6,6 @@ from pathlib import Path
 
 from slimemold import reviewed_merges
 from slimemold.poll import (
-    CHANGES,
     FAILED,
     Closed,
     Listed,
@@ -16,12 +15,11 @@ from slimemold.poll import (
     Seen,
     Settings,
     Snapshot,
-    decided_on_head,
-    involves_maintainer,
-    review_by,
-    steward_first,
-    waits_for_maintainer,
+    changes_on_head,
+    maintainer_due,
+    review_due,
 )
+from slimemold.poll_memory import Claims, FindingTargets
 from slimemold.sync import replace_file
 
 NAME = "pulls.json"
@@ -35,7 +33,6 @@ RUNNING = ("PENDING", "EXPECTED")
 CHECKS = ("passing", "failing", "running", "none")
 STATES = ("draft", "open", "closed", "merged")
 KINDS = ("maintainer", "reviewer", "checks", "conflict", "author", "nobody", "nothing")
-Claims = Mapping[str, Mapping[int, str | None]]
 
 
 @dataclass(frozen=True)
@@ -78,14 +75,15 @@ class Entry:
     read_at: int | None
     complete: bool
     pulls: tuple[Item, ...]
+    covered_from: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class Reading:
     settings: Settings
     seen: Mapping[str, Mapping[int, Seen]]
     claims: Claims
-    finding_targets: Claims
+    finding_targets: FindingTargets
     snapshots: Mapping[str, Snapshot]
     read_at: Mapping[str, int]
     label: str | None
@@ -94,40 +92,29 @@ class Reading:
 
 def waiting_for(
     settings: Settings, repo: Repo, pull: Pull, seen: Seen, finding_to: str | None
-) -> tuple[str, str | None]:
+) -> Waiting:
     agent = repo.lead or seen.agent
     finding = repo.lead or finding_to or seen.agent
-    steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
-    changes = any(
-        review is not None and review.state == CHANGES and review.commit == pull.head
-        for review in (steward, maintainer)
-    )
-    review_due = (
-        steward_first(repo, involves_maintainer(settings, repo, pull, seen))
-        and not pull.draft
-        and pull.checks not in FAILED
-        and not decided_on_head(pull, steward)
-    )
     reviewer = seen.reviewer if seen.reviewer in settings.reviewers.get(agent or "", ()) else None
-    rules: tuple[tuple[bool, tuple[str, str | None]], ...] = (
-        (waits_for_maintainer(settings, repo, pull, seen), ("maintainer", settings.maintainer)),
-        (bool(finding) and pull.checks in FAILED, ("checks", finding)),
-        (bool(finding) and pull.mergeable == "CONFLICTING", ("conflict", finding)),
-        (bool(finding) and changes, ("author", finding)),
-        (agent is None, ("nobody", None)),
-        (review_due, ("reviewer", reviewer)),
-        (pull.checks in RUNNING, ("checks", None)),
+    rules: tuple[tuple[bool, Waiting], ...] = (
+        (maintainer_due(settings, repo, pull, seen), Waiting("maintainer", settings.maintainer)),
+        (bool(finding) and pull.checks in FAILED, Waiting("checks", finding)),
+        (bool(finding) and pull.mergeable == "CONFLICTING", Waiting("conflict", finding)),
+        (bool(finding) and changes_on_head(settings, pull), Waiting("author", finding)),
+        (agent is None, Waiting("nobody", None)),
+        (review_due(settings, repo, pull, seen), Waiting("reviewer", reviewer)),
+        (pull.checks in RUNNING, Waiting("checks", None)),
     )
-    return next((found for holds, found in rules if holds), ("author", agent))
+    return next((found for holds, found in rules if holds), Waiting("author", agent))
 
 
-def printable(value: str, limit: int | None = None) -> str:
-    shown = "".join(char if char.isprintable() else " " for char in value)
-    return shown if limit is None or len(shown) <= limit else shown[: limit - 1] + "…"
+def shown(value: str, limit: int | None = None) -> str:
+    cleaned = "".join(char if char.isprintable() else " " for char in value)
+    return cleaned if limit is None or len(cleaned) <= limit else cleaned[: limit - 1] + "…"
 
 
 def plain(value: str, limit: int | None = None) -> str:
-    return printable(" ".join(printable(value).split()), limit)
+    return shown(" ".join(shown(value).split()), limit)
 
 
 def maybe(value: str | None, limit: int | None = None) -> str | None:
@@ -149,12 +136,14 @@ def checks(state: str | None) -> str:
 
 
 def reviewed(body: str | None, label: str | None) -> tuple[Answers, str | None, str | None]:
-    answers = reviewed_merges.answers(body, label) if label else None
-    lines = reviewed_merges.texts(body, label) if label else None
+    found = reviewed_merges.summary(body, label) if label else None
+    if found is None:
+        return Answers(None, None), None, None
+    answers, maintainer_line, look_closer_line = found
     return (
-        Answers(answers.maintainer, answers.look_closer) if answers else Answers(None, None),
-        printable(lines[0], LINE_LIMIT) if lines else None,
-        printable(lines[1], LINE_LIMIT) if lines else None,
+        Answers(answers.maintainer, answers.look_closer),
+        shown(maintainer_line, LINE_LIMIT),
+        shown(look_closer_line, LINE_LIMIT),
     )
 
 
@@ -185,9 +174,8 @@ def item(  # noqa: PLR0913
     )
 
 
-def open_item(found: Reading, repo: Repo, pull: Pull, listed: Listed, seen: Seen) -> Item:
-    finding_to = found.finding_targets.get(repo.slug, {}).get(pull.number)
-    kind, who = waiting_for(found.settings, repo, pull, seen, finding_to)
+def open_item(reading: Reading, repo: Repo, pull: Pull, listed: Listed, seen: Seen) -> Item:
+    finding_to = reading.finding_targets.get(repo.slug, {}).get(pull.number)
     return replace(
         item(
             repo.slug,
@@ -195,12 +183,12 @@ def open_item(found: Reading, repo: Repo, pull: Pull, listed: Listed, seen: Seen
             listed,
             state="draft" if pull.draft else "open",
             agent=repo.lead or seen.agent,
-            label=found.label,
+            label=reading.label,
         ),
         head=pull.head,
         checks=checks(pull.checks),
         conflict={"CONFLICTING": True, "MERGEABLE": False}.get(pull.mergeable),
-        waiting_for=Waiting(kind, who),
+        waiting_for=waiting_for(reading.settings, repo, pull, seen, finding_to),
     )
 
 
@@ -234,61 +222,76 @@ def recent(pulls: Sequence[Item], now: int) -> tuple[Item, ...]:
     return tuple(sorted((*current, *closed, *merged), key=lambda p: p.number, reverse=True))
 
 
-def within(moment: str | None, now: int) -> bool:
-    return moment is not None and epoch(moment) >= now - WINDOW
+def covered(snapshot: Snapshot, before: Entry | None) -> int | None:
+    cuts = [epoch(cut) for cut in (snapshot.closed_cut_at, snapshot.merged_cut_at) if cut]
+    reach = max(cuts, default=None)
+    if before is None or before.covered_from is None or before.read_at is None:
+        return 0 if reach is None else reach
+    if reach is None or reach <= before.read_at:
+        return before.covered_from
+    return reach
 
 
-def entry(found: Reading, repo: Repo, snapshot: Snapshot, before: Entry | None) -> Entry:
-    dev, label = found.settings.dev, found.label
+def entry(reading: Reading, repo: Repo, snapshot: Snapshot, before: Entry | None) -> Entry:
+    dev, label = reading.settings.dev, reading.label
     earlier = {p.number: p for p in before.pulls} if before else {}
-    claimed = found.claims.get(repo.slug, {})
-    seen = found.seen.get(repo.slug, {})
+    claimed = reading.claims.get(repo.slug, {})
+    seen = reading.seen.get(repo.slug, {})
 
     def agent(number: int) -> str | None:
         kept = earlier.get(number)
         return repo.lead or claimed.get(number) or (kept.agent if kept else None)
 
     mine = [p for p in snapshot.pulls if p.author == dev]
-    opened = [
-        open_item(found, repo, p, p.listed, seen.get(p.number, Seen()))
-        for p in mine
-        if p.listed is not None
+    fresh = [
+        *(
+            open_item(reading, repo, p, p.listed, seen.get(p.number, Seen()))
+            for p in mine
+            if p.listed is not None
+        ),
+        *(
+            closed_item(repo.slug, gone, agent(gone.number), label)
+            for gone in snapshot.closed
+            if gone.author == dev
+        ),
+        *(
+            merged_item(repo.slug, m, m.listed, agent(m.number), label)
+            for m in snapshot.merges
+            if m.author == dev and m.listed is not None
+        ),
     ]
-    closed = [
-        closed_item(repo.slug, gone, agent(gone.number), label)
-        for gone in snapshot.closed
-        if gone.author == dev
-    ]
-    merged = [
-        merged_item(repo.slug, m, m.listed, agent(m.number), label)
-        for m in snapshot.merges
-        if m.author == dev and m.listed is not None
-    ]
-    fresh = {p.number for p in (*opened, *closed, *merged)}
+    unique = list({p.number: p for p in reversed(fresh)}.values())
+    numbers = {p.number for p in unique}
     kept = [
         p
         for number, p in earlier.items()
-        if number not in fresh and p.state in ("closed", "merged")
+        if number not in numbers and p.state in ("closed", "merged")
     ]
-    first_cut = before is None and (
-        within(snapshot.closed_more, found.now) or within(snapshot.merged_more, found.now)
-    )
-    cut = (
-        snapshot.truncated or snapshot.merges_cut or first_cut or any(not p.complete for p in mine)
-    )
-    pulls = recent([*opened, *closed, *merged, *kept], found.now)
-    return Entry(found.read_at[repo.slug], not cut, pulls)
+    covered_from = covered(snapshot, before)
+    whole = not (snapshot.truncated or snapshot.merges_cut or any(not p.complete for p in mine))
+    complete = whole and covered_from is not None and covered_from <= reading.now - WINDOW
+    pulls = recent([*unique, *kept], reading.now)
+    return Entry(reading.read_at[repo.slug], complete, pulls, covered_from)
 
 
-def refreshed(previous: Mapping[str, Entry], found: Reading) -> dict[str, Entry]:
+def unlisted(reading: Reading, snapshot: Snapshot | None, before: Entry) -> Entry:
+    since = before.read_at or 0
+    missed = snapshot is not None and any(
+        m.author == reading.settings.dev and epoch(m.at) > since for m in snapshot.merges
+    )
+    covered_from = reading.now if missed else before.covered_from
+    return Entry(before.read_at, False, recent(before.pulls, reading.now), covered_from)
+
+
+def refreshed(previous: Mapping[str, Entry], reading: Reading) -> dict[str, Entry]:
     result = {}
-    for repo in found.settings.repos:
+    for repo in reading.settings.repos:
         before = previous.get(repo.slug)
-        snapshot = found.snapshots.get(repo.slug)
-        if snapshot is not None and snapshot.listed and repo.slug in found.read_at:
-            result[repo.slug] = entry(found, repo, snapshot, before)
+        snapshot = reading.snapshots.get(repo.slug)
+        if snapshot is not None and snapshot.has_listing and repo.slug in reading.read_at:
+            result[repo.slug] = entry(reading, repo, snapshot, before)
         elif before is not None:
-            result[repo.slug] = Entry(before.read_at, False, recent(before.pulls, found.now))
+            result[repo.slug] = unlisted(reading, snapshot, before)
     return result
 
 
@@ -314,7 +317,12 @@ def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[
 
 def encode(stored: Mapping[str, Entry]) -> str:
     repos = {
-        slug: {"read_at": e.read_at, "complete": e.complete, "pulls": [asdict(p) for p in e.pulls]}
+        slug: {
+            "read_at": e.read_at,
+            "complete": e.complete,
+            "covered_from": e.covered_from,
+            "pulls": [asdict(p) for p in e.pulls],
+        }
         for slug, e in stored.items()
     }
     return json.dumps({"version": VERSION, "repos": repos}, sort_keys=True) + "\n"
@@ -342,9 +350,15 @@ FIELDS: Mapping[str, tuple[type, ...]] = {
     "look_closer_text": TEXT + NONE,
     "waiting_for": (dict,),
 }
+REPO = {"read_at": NUMBER + NONE, "complete": FLAG, "covered_from": NUMBER + NONE, "pulls": (list,)}
+LIMITS = {
+    "closing_comment": COMMENT_LIMIT,
+    "maintainer_text": LINE_LIMIT,
+    "look_closer_text": LINE_LIMIT,
+}
 
 
-def shaped(data: object, kinds: Mapping[str, tuple[type, ...]]) -> dict[str, object]:
+def exact(data: object, kinds: Mapping[str, tuple[type, ...]]) -> dict[str, object]:
     if not isinstance(data, dict) or data.keys() != kinds.keys():
         raise TypeError("unexpected shape")
     for key, value in data.items():
@@ -353,50 +367,51 @@ def shaped(data: object, kinds: Mapping[str, tuple[type, ...]]) -> dict[str, obj
     return data
 
 
-def valid(data: object) -> Item:
-    fields = shaped(data, FIELDS)
-    answers = shaped(fields["answers"], {"maintainer": FLAG + NONE, "look_closer": FLAG + NONE})
-    waiting = shaped(fields["waiting_for"], {"kind": TEXT, "who": TEXT + NONE})
+def valid(slug: str, data: object) -> Item:
+    fields = exact(data, FIELDS)
+    answers = exact(fields["answers"], {"maintainer": FLAG + NONE, "look_closer": FLAG + NONE})
+    waiting = exact(fields["waiting_for"], {"kind": TEXT, "who": TEXT + NONE})
     pull = Item(**{**fields, "answers": Answers(**answers), "waiting_for": Waiting(**waiting)})  # type: ignore[arg-type]
     if (
-        pull.state not in STATES
+        pull.number <= 0
+        or pull.url != url(slug, pull.number)
+        or pull.state not in STATES
         or pull.checks not in CHECKS
         or pull.waiting_for.kind not in KINDS
-        or pull.number <= 0
+        or any(len(str(fields[key] or "")) > limit for key, limit in LIMITS.items())
     ):
         raise ValueError("unexpected value")
     return pull
 
 
 def decode(data: object) -> dict[str, Entry]:
-    found = shaped(data, {"version": NUMBER, "repos": (dict,)})
+    found = exact(data, {"version": NUMBER, "repos": (dict,)})
     if found["version"] != VERSION:
         raise ValueError("unknown version")
     result = {}
     for slug, value in found["repos"].items():  # type: ignore[attr-defined]
-        repo = shaped(value, {"read_at": NUMBER + NONE, "complete": FLAG, "pulls": (list,)})
+        repo = exact(value, REPO)
         result[slug] = Entry(
             repo["read_at"],  # type: ignore[arg-type]
             repo["complete"],  # type: ignore[arg-type]
-            tuple(valid(p) for p in repo["pulls"]),  # type: ignore[attr-defined]
+            tuple(valid(slug, p) for p in repo["pulls"]),  # type: ignore[attr-defined]
+            repo["covered_from"],  # type: ignore[arg-type]
         )
     return result
 
 
-def read(path: Path) -> dict[str, Entry]:
+def load(path: Path) -> dict[str, Entry] | None:
     try:
-        text = path.read_text(encoding="utf-8")
+        return decode(json.loads(path.read_text(encoding="utf-8")))
     except FileNotFoundError:
-        raise ValueError(f"{path}: no pull request list yet; the poll writes it") from None
-    try:
-        return decode(json.loads(text))
+        return None
     except (ValueError, TypeError, AttributeError, RecursionError):
         raise ValueError(f"{path}: unreadable pull request list") from None
 
 
 def previous(path: Path) -> dict[str, Entry]:
     try:
-        return read(path)
+        return load(path) or {}
     except (ValueError, OSError):
         return {}
 

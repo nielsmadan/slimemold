@@ -18,6 +18,7 @@ from slimemold.poll import (
     Review,
     Snapshot,
     branch_name,
+    commit_id,
 )
 
 URL = "https://api.github.com/graphql"
@@ -193,6 +194,9 @@ class Level:
     listing: bool
 
 
+PLAIN = Level(None, False)
+
+
 def widened(query: str, level: Level) -> str:
     if level.listing:
         open_fields = OPEN_NODE.replace("\n", " title body createdAt updatedAt\n")
@@ -217,7 +221,7 @@ def text(value: object) -> str | None:
     return value
 
 
-def listed(node: Mapping[str, object], **more: str | None) -> Listed:
+def listed(node: Mapping[str, object]) -> Listed:
     title = node["title"]
     if not isinstance(title, str):
         raise Unexpected("invalid title")
@@ -226,7 +230,15 @@ def listed(node: Mapping[str, object], **more: str | None) -> Listed:
         body=text(node.get("body")),
         created=moment(node["createdAt"]),
         updated=moment(node["updatedAt"]),
-        **more,
+    )
+
+
+def finished(node: Mapping[str, object]) -> Listed:
+    head = node.get("headRefOid")
+    return replace(
+        listed(node),
+        head=head if isinstance(head, str) and commit_id(head) else None,
+        closed=moment(node["closedAt"]),
     )
 
 
@@ -238,10 +250,8 @@ def closing(node: Mapping[str, object]) -> Closed:
     return Closed(
         int(node["number"]),  # type: ignore[call-overload]
         login(node),
-        listed(
-            node,
-            head=text(node.get("headRefOid")),
-            closed=moment(node["closedAt"]),
+        replace(
+            finished(node),
             closed_by=(closers[-1] or None) if closers else None,
             comment=text(comments[-1]) if comments else None,
         ),
@@ -249,7 +259,11 @@ def closing(node: Mapping[str, object]) -> Closed:
 
 
 def pull(
-    node: Mapping[str, object], updates: bool = False, notify: bool = False, listing: bool = False
+    node: Mapping[str, object],
+    updates: bool = False,
+    notify: bool = False,
+    *,
+    listing: bool = False,
 ) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
@@ -296,7 +310,7 @@ def update_fields(node: Mapping[str, object], notify: bool) -> dict[str, object]
 
 
 def merged(
-    connection: Mapping[str, object], label: str | None = None, listing: bool = False
+    connection: Mapping[str, object], level: Level = PLAIN
 ) -> tuple[tuple[Merge, ...], str, str | None]:
     nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
     cursor = None if whole(connection) else str(connection["pageInfo"]["endCursor"])  # type: ignore[index]
@@ -305,15 +319,10 @@ def merged(
             Merge(
                 int(n["number"]),  # type: ignore[call-overload]
                 login(n),
-                str(n["mergedAt"]),
-                reviewed_merges.answers(n.get("body"), label) if label else None,
-                listed(
-                    n,
-                    head=text(n.get("headRefOid")),
-                    closed=moment(n["closedAt"]),
-                    merged_by=login(n, "mergedBy") or None,
-                )
-                if listing
+                moment(n["mergedAt"]) if level.listing else str(n["mergedAt"]),
+                reviewed_merges.answers(n.get("body"), level.label) if level.label else None,
+                replace(finished(n), merged_by=login(n, "mergedBy") or None)
+                if level.listing
                 else None,
             )
             for n in nodes
@@ -354,27 +363,26 @@ def first_page(
     found: Mapping[str, object],
     updates: bool = False,
     notify: bool = False,
-    label: str | None = None,
-    listing: bool = False,
+    level: Level = PLAIN,
 ) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
-    merges, oldest, cursor = merged(found["merged"], label, listing)  # type: ignore[arg-type]
-    gone, closed_more = closed_page(found) if listing else ((), None)
+    merges, oldest, cursor = merged(found["merged"], level)  # type: ignore[arg-type]
+    gone, closed_cut_at = closed_page(found) if level.listing else ((), None)
     snapshot = Snapshot(
         main=str(head["oid"]),
         branch=branch_name(found["defaultBranchRef"].get("name")),  # type: ignore[attr-defined]
         main_checks=rollup(head),
         main_pull=int(produced[0]["number"]) if produced else None,
         pulls=tuple(
-            pull(node, updates, notify, listing)
+            pull(node, updates, notify, listing=level.listing)
             for node in found["open"]["nodes"]  # type: ignore[index]
         ),
         merges=merges,
         truncated=not whole(found["open"]),  # type: ignore[arg-type]
-        listed=listing,
+        has_listing=level.listing,
         closed=gone,
-        closed_more=closed_more,
+        closed_cut_at=closed_cut_at,
     )
     return snapshot, oldest, cursor
 
@@ -459,15 +467,15 @@ def fetch(  # noqa: PLR0913
                     partial(parse, levels[at]),
                 )
             except (ValueError, Unreachable) as exc:
+                outage = isinstance(exc, Unreachable) and levels[at].listing
+                if outage and not label:
+                    raise
                 if expired():
                     raise ReadDeadline from None
-                unreachable = isinstance(exc, Unreachable) and levels[at].listing
-                at = len(levels) - 1 if unreachable else at + 1
+                at = len(levels) - 1 if outage else at + 1
         return repository(ask(query, variables), partial(parse, levels[at]))
 
-    found, oldest, cursor = page(
-        QUERY, {}, lambda level, data: first_page(data, label=level.label, listing=level.listing)
-    )
+    found, oldest, cursor = page(QUERY, {}, lambda level, data: first_page(data, level=level))
     merges = found.merges
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
@@ -476,7 +484,7 @@ def fetch(  # noqa: PLR0913
             earlier_merges, oldest, cursor = page(
                 EARLIER,
                 {"after": cursor},
-                lambda level, earlier: merged(earlier["merged"], level.label, level.listing),  # type: ignore[arg-type]
+                lambda level, earlier: merged(earlier["merged"], level),  # type: ignore[arg-type]
             )
         except ReadDeadline:
             break
@@ -486,8 +494,8 @@ def fetch(  # noqa: PLR0913
         found,
         merges=merges,
         merges_cut=cut,
-        listed=levels[at].listing,
-        merged_more=None if cursor is None else oldest,
+        has_listing=levels[at].listing,
+        merged_cut_at=None if cursor is None else oldest,
     )
 
 

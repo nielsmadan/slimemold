@@ -20,7 +20,7 @@ from slimemold.poll import (
     load_settings,
     observe_pull,
 )
-from slimemold.pull_list import Entry, Reading, refreshed, waiting_for
+from slimemold.pull_list import WINDOW, Entry, Reading, Waiting, refreshed, waiting_for
 
 CONFIG = """
 dev = "dev"
@@ -153,6 +153,33 @@ WAITING = [
     ),
     pytest.param("o/shared", pull(), Seen(), None, ("nobody", None), id="unclaimed"),
     pytest.param("o/shared", pull(), Seen(agent="alder"), None, ("reviewer", None), id="claimed"),
+    pytest.param(
+        "o/project",
+        pull(checks="FAILURE", mergeable="CONFLICTING"),
+        Seen(),
+        None,
+        ("checks", "lead-a"),
+        id="red-before-conflict",
+    ),
+    pytest.param(
+        "o/project",
+        pull(mergeable="CONFLICTING", reviews=approved("CHANGES_REQUESTED")),
+        Seen(),
+        None,
+        ("conflict", "lead-a"),
+        id="conflict-before-changes",
+    ),
+    pytest.param(
+        "o/guarded", pull(checks="FAILURE"), Seen(), None, ("checks", "lead-g"), id="guarded-red"
+    ),
+    pytest.param(
+        "o/guarded",
+        pull(reviews=approved("COMMENTED", by="keeper")),
+        Seen(),
+        None,
+        ("author", "lead-g"),
+        id="maintainer-commented-on-head",
+    ),
 ]
 
 
@@ -165,7 +192,9 @@ def test_each_open_pull_request_waits_for_one_party(  # noqa: PLR0913, PLR0917
     finding_to: str | None,
     expected: tuple[str, str | None],
 ) -> None:
-    assert waiting_for(settings, repo(settings, slug), found, seen, finding_to) == expected
+    assert waiting_for(settings, repo(settings, slug), found, seen, finding_to) == Waiting(
+        *expected
+    )
 
 
 AGREE = [
@@ -216,23 +245,33 @@ def test_the_list_and_the_poll_s_notice_name_the_same_party(  # noqa: PLR0913, P
 ) -> None:
     where = repo(settings, slug)
     events, seen, _ = observe_pull(settings, where, found, PullState(Seen(), finding_to), {})
-    kinds = {event.kind: event for event in events}
-    assert notice in kinds
-    assert waiting_for(settings, where, found, seen, finding_to) == expected
-    event = kinds[notice]
-    if event.alert is not None:
-        assert expected == ("maintainer", settings.maintainer)
-    elif event.to:
-        assert expected[1] == event.to[0]
+    event = {event.kind: event for event in events}[notice]
+    listed = waiting_for(settings, where, found, seen, finding_to)
+    assert listed == Waiting(*expected)
+    if notice == "maintainer":
+        assert (event.to, event.alert) == ((), f"{slug.partition('/')[2]}-pr-7-review")
+    elif notice == "unclaimed":
+        assert event.to == ()
+    else:
+        assert event.to == (listed.who,)
 
 
 def reading(settings: Settings, **changes: object) -> Reading:
-    base = Reading(settings, {}, {}, {}, {}, {}, "Pat", NOW)
+    base = Reading(
+        settings=settings,
+        seen={},
+        claims={},
+        finding_targets={},
+        snapshots={},
+        read_at={},
+        label="Pat",
+        now=NOW,
+    )
     return replace(base, **changes)  # type: ignore[arg-type]
 
 
 def snapshot(**changes: object) -> Snapshot:
-    base = Snapshot("m", "SUCCESS", None, (), (), listed=True)
+    base = Snapshot("m", "SUCCESS", None, (), (), has_listing=True)
     return replace(base, **changes)  # type: ignore[arg-type]
 
 
@@ -365,7 +404,7 @@ def test_a_failed_read_keeps_the_last_good_one_and_says_so(settings: Settings) -
     )
     later = reading(
         settings,
-        snapshots={"o/shared": snapshot(listed=False)},
+        snapshots={"o/shared": snapshot(has_listing=False)},
         read_at={"o/shared": NOW + 300},
         now=NOW + 300,
     )
@@ -384,18 +423,16 @@ def test_a_failed_read_keeps_the_last_good_one_and_says_so(settings: Settings) -
 
 
 @pytest.mark.parametrize(
-    ("found", "before"),
+    "found",
     [
-        pytest.param(snapshot(truncated=True), None, id="more-open"),
-        pytest.param(snapshot(merges_cut=True), None, id="merges-cut"),
-        pytest.param(snapshot(pulls=(pull(complete=False),)), None, id="reviews-unread"),
-        pytest.param(snapshot(closed_more=iso(NOW - DAY)), None, id="first-closed-cut"),
-        pytest.param(snapshot(merged_more=iso(NOW - DAY)), None, id="first-merged-cut"),
+        pytest.param(snapshot(truncated=True), id="more-open"),
+        pytest.param(snapshot(merges_cut=True), id="merges-cut"),
+        pytest.param(snapshot(pulls=(pull(complete=False),)), id="reviews-unread"),
+        pytest.param(snapshot(closed_cut_at=iso(NOW - DAY)), id="first-closed-cut"),
+        pytest.param(snapshot(merged_cut_at=iso(NOW - DAY)), id="first-merged-cut"),
     ],
 )
-def test_a_cut_read_lists_what_it_read_as_incomplete(
-    settings: Settings, found: Snapshot, before: Entry | None
-) -> None:
+def test_a_cut_read_lists_what_it_read_as_incomplete(settings: Settings, found: Snapshot) -> None:
     stored = refreshed(
         {}, reading(settings, snapshots={"o/project": found}, read_at={"o/project": NOW})
     )
@@ -410,7 +447,7 @@ def test_a_later_cut_of_closed_pull_requests_is_covered_by_what_was_kept(
     )
     later = reading(
         settings,
-        snapshots={"o/project": snapshot(closed_more=iso(NOW - DAY))},
+        snapshots={"o/project": snapshot(closed_cut_at=iso(NOW - DAY))},
         read_at={"o/project": NOW + 300},
         now=NOW + 300,
     )
@@ -447,7 +484,7 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
     )
     path = tmp_path / pull_list.NAME
     pull_list.save(path, stored)
-    assert pull_list.read(path) == stored
+    assert pull_list.load(path) == stored
     assert pull_list.previous(path) == stored
 
 
@@ -465,7 +502,7 @@ def test_a_damaged_or_future_file_reads_as_absent(tmp_path: Path, text: str) -> 
     path.write_text(text)
     assert pull_list.previous(path) == {}
     with pytest.raises(ValueError, match="unreadable pull request list"):
-        pull_list.read(path)
+        pull_list.load(path)
 
 
 @pytest.mark.parametrize(
@@ -496,6 +533,97 @@ def test_a_stored_pull_request_with_a_bad_value_makes_the_file_unreadable(
     assert pull_list.previous(path) == {}
 
 
-def test_a_missing_file_is_named(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="no pull request list yet"):
-        pull_list.read(tmp_path / pull_list.NAME)
+def test_a_missing_file_loads_as_nothing(tmp_path: Path) -> None:
+    assert pull_list.load(tmp_path / pull_list.NAME) is None
+    assert pull_list.previous(tmp_path / pull_list.NAME) == {}
+
+
+def read_once(settings: Settings, found: Snapshot, at: int, before: dict[str, Entry]) -> Entry:
+    later = reading(settings, snapshots={"o/project": found}, read_at={"o/project": at}, now=at)
+    return refreshed(before, later)["o/project"]
+
+
+def test_a_first_read_cut_older_than_the_window_is_complete(settings: Settings) -> None:
+    found = snapshot(closed_cut_at=iso(NOW - WINDOW - 1), merged_cut_at=iso(NOW - WINDOW))
+    assert read_once(settings, found, NOW, {}).complete
+
+
+def test_a_read_that_does_not_reach_the_last_one_leaves_a_gap(settings: Settings) -> None:
+    first = read_once(settings, snapshot(pulls=(pull(number=3),)), NOW - 3 * DAY, {})
+    assert first.complete
+    gap = read_once(settings, snapshot(closed_cut_at=iso(NOW - DAY)), NOW, {"o/project": first})
+    assert (gap.complete, [p.number for p in gap.pulls]) == (False, [])
+    later = read_once(settings, snapshot(closed_cut_at=iso(NOW)), NOW + DAY, {"o/project": gap})
+    assert not later.complete
+    healed = read_once(settings, snapshot(), NOW - DAY + WINDOW, {"o/project": later})
+    assert healed.complete
+
+
+def test_merges_read_without_a_listing_leave_a_gap(settings: Settings) -> None:
+    first = read_once(settings, snapshot(), NOW, {})
+    quiet = reading(
+        settings,
+        snapshots={"o/project": snapshot(has_listing=False)},
+        read_at={"o/project": NOW + 300},
+        now=NOW + 300,
+    )
+    kept = refreshed({"o/project": first}, quiet)["o/project"]
+    assert (kept.complete, kept.read_at) == (False, NOW)
+    assert read_once(settings, snapshot(), NOW + 600, {"o/project": kept}).complete
+    busy = replace(
+        quiet,
+        snapshots={
+            "o/project": snapshot(has_listing=False, merges=(Merge(9, "dev", iso(NOW + 200)),))
+        },
+    )
+    missed = refreshed({"o/project": first}, busy)["o/project"]
+    assert not read_once(settings, snapshot(), NOW + 600, {"o/project": missed}).complete
+
+
+def test_the_window_keeps_its_last_second(settings: Settings) -> None:
+    edge = 14.0
+    found = snapshot(
+        closed=(closed(5, edge), closed(4, edge + 1 / DAY)),
+        merges=(merged(3, edge), merged(2, edge + 1 / DAY)),
+    )
+    assert [p.number for p in read_once(settings, found, NOW, {}).pulls] == [5, 3]
+
+
+def test_without_a_label_the_reviewed_answers_are_unknown(settings: Settings) -> None:
+    body = (
+        "## Reviewed\n\n⚠️ **For Pat:** Yes\n✅ **What:** a\n✅ **Why:** b\n"
+        "✅ **Review:** c\n✅ **Findings:** d\n✅ **QA:** e\n⚠️ **Look closer:** No\n"
+    )
+    found = snapshot(pulls=(pull(listed=listed(body=body)),))
+    labelled = reading(settings, snapshots={"o/project": found}, read_at={"o/project": NOW})
+    assert only(refreshed({}, labelled))[0]["answers"] == {"maintainer": True, "look_closer": False}
+    row = only(refreshed({}, replace(labelled, label=None)))[0]
+    assert (row["answers"], row["maintainer_text"], row["look_closer_text"]) == (
+        {"maintainer": None, "look_closer": None},
+        None,
+        None,
+    )
+
+
+def test_a_pull_request_read_twice_is_listed_once(settings: Settings) -> None:
+    found = snapshot(merges=(merged(4, 1), merged(4, 1)), pulls=(pull(number=4),))
+    assert [(p.number, p.state) for p in read_once(settings, found, NOW, {}).pulls] == [(4, "open")]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("url", "https://example.invalid/pull/7"),
+        ("closing_comment", "x" * 301),
+        ("maintainer_text", "x" * 201),
+    ],
+)
+def test_a_stored_pull_request_beyond_its_bounds_makes_the_file_unreadable(
+    settings: Settings, tmp_path: Path, key: str, value: object
+) -> None:
+    stored = {"o/project": read_once(settings, snapshot(pulls=(pull(),)), NOW, {})}
+    data = json.loads(pull_list.encode(stored))
+    data["repos"]["o/project"]["pulls"][0][key] = value
+    path = tmp_path / pull_list.NAME
+    path.write_text(json.dumps(data))
+    assert pull_list.previous(path) == {}

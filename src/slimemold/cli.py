@@ -2110,24 +2110,23 @@ def poll_once(
         review_failed = True
     try:
         reading = pull_list.Reading(
-            delivery.settings,
-            {slug: repo.pulls for slug, repo in memory.repos.items()},
-            claims,
-            finding_targets or {},
-            found.snapshots,
-            read_at,
-            label,
-            int(time.time()),
+            settings=delivery.settings,
+            seen={slug: repo.pulls for slug, repo in memory.repos.items()},
+            claims=claims,
+            finding_targets=finding_targets or {},
+            snapshots=found.snapshots,
+            read_at=read_at,
+            label=label,
+            now=int(time.time()),
         )
         keep_pull_list(state / pull_list.NAME, reading, sink)
     except Exception as exc:  # noqa: BLE001
-        reason = printable(f"{type(exc).__name__}: {exc}")
-        sink.write(stamp({"event": "poll", "status": "pulls-unsaved", "error": reason}, now))
+        update_error(sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}")))
     return int(found.failed or delivery_failed or review_failed), found.snapshots
 
 
 def keep_pull_list(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
-    unlisted = sorted(slug for slug, found in reading.snapshots.items() if not found.listed)
+    unlisted = sorted(slug for slug, found in reading.snapshots.items() if not found.has_listing)
     if unlisted:
         line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
         sink.write(stamp(line, reading.now))
@@ -2141,7 +2140,10 @@ def run_pulls(args: argparse.Namespace) -> int:
         settings = load_poll(config)
         if settings is None:
             raise ValueError(f"the poll is off: {config} does not exist")
-        stored = pull_list.read(paths.state_dir / pull_list.NAME)
+        path = paths.state_dir / pull_list.NAME
+        stored = pull_list.load(path)
+        if stored is None:
+            raise ValueError(f"{path}: no pull request list yet; the poll writes it")
     except (ValueError, OSError) as exc:
         print(f"slimemold pulls: {printable(exc)}", file=sys.stderr)
         return 1

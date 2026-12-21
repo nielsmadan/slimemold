@@ -1,6 +1,8 @@
 import json
+import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -26,10 +28,15 @@ review = "maintainer"
 """
 LATER = '[repo."o/never"]\nlead = "lead-n"\nreview = "author"\n'
 HEAD = "c" * 40
+STARTED = int(time.time())
+
+
+def ago(hours: float) -> str:
+    return f"{datetime.fromtimestamp(STARTED - hours * 3600, UTC):%Y-%m-%dT%H:%M:%SZ}"
 
 
 def listed(title: str, **more: str) -> Listed:
-    return Listed(title, None, "2026-12-20T10:00:00Z", "2026-12-21T09:00:00Z", **more)
+    return Listed(title, None, ago(30), ago(5), **more)
 
 
 def opened(number: int, title: str, **changes: object) -> Pull:
@@ -57,10 +64,10 @@ class Fleet(World):
                     Merge(
                         9,
                         "dev",
-                        "2026-12-21T08:00:00Z",
+                        ago(6),
                         listed=listed(
                             "Ship it",
-                            closed="2026-12-21T08:00:00Z",
+                            closed=ago(6),
                             head=HEAD,
                             merged_by="dev",
                         ),
@@ -72,7 +79,7 @@ class Fleet(World):
                         "dev",
                         listed(
                             "Try another way",
-                            closed="2026-12-21T07:00:00Z",
+                            closed=ago(7),
                             closed_by="dev",
                             comment="Replaced by #12.",
                         ),
@@ -94,7 +101,7 @@ class Fleet(World):
     ) -> Snapshot:
         if slug in self.down:
             raise Unreachable("fixture outage")
-        return replace(self.read[slug], listed=listing and slug not in self.unlisted)
+        return replace(self.read[slug], has_listing=listing and slug not in self.unlisted)
 
     def show(self, *more: str) -> int:
         return cli.main(
@@ -118,12 +125,14 @@ def document(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> dict[str, obje
 
 
 def test_the_list_shows_a_complete_a_failed_and_a_never_read_repository(
-    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(time, "time", lambda: STARTED)
     assert fleet.run() == 0
     first = document(fleet, capsys)
     first_read = {r["repo"]: r["read_at"] for r in first["repos"]}  # type: ignore[attr-defined]
     fleet.down.add("o/failed")
+    monkeypatch.setattr(time, "time", lambda: STARTED + 300)
     assert fleet.run() == 0
     fleet.config.write_text(CONFIG + LATER)
     shown = document(fleet, capsys)
@@ -131,7 +140,7 @@ def test_the_list_shows_a_complete_a_failed_and_a_never_read_repository(
     repos = {r["repo"]: r for r in shown["repos"]}  # type: ignore[attr-defined]
     assert list(repos) == ["o/read", "o/failed", "o/never"]
     assert repos["o/read"]["complete"] is True
-    assert repos["o/read"]["read_at"] >= first_read["o/read"]
+    assert (first_read["o/read"], repos["o/read"]["read_at"]) == (STARTED, STARTED + 300)
     assert [
         (p["number"], p["state"], p["agent"], p["checks"], p["conflict"], p["waiting_for"])
         for p in repos["o/read"]["pulls"]
@@ -198,13 +207,12 @@ def test_a_list_that_cannot_be_written_changes_nothing_the_poll_does(
             )
             rounds[name].append(round_of(fleet, capsys))
     unsaved = [
-        [line for line in found if line["status"] == "pulls-unsaved"]
-        for _, found in rounds["broken"]
+        [line for line in found if line["status"] == "pulls-error"] for _, found in rounds["broken"]
     ]
     assert [len(found) for found in unsaved] == [1, 1]
     assert "fixture" in str(unsaved[0][0]["error"])
     assert [
-        (code, [line for line in found if line["status"] != "pulls-unsaved"])
+        (code, [line for line in found if line["status"] != "pulls-error"])
         for code, found in rounds["broken"]
     ] == rounds["kept"]
     assert [code for code, _ in rounds["kept"]] == [0, 0]
@@ -230,16 +238,49 @@ def test_a_listing_the_query_could_not_read_is_reported_once_per_round(
     assert [(r["read_at"], r["complete"]) for r in shown["repos"]] == [(None, False), (None, False)]  # type: ignore[attr-defined]
 
 
+EARLIER_MEMORY = {
+    "version": 1,
+    "repos": {
+        "o/read": {
+            "red_main": None,
+            "merged_at": "2026-01-01T00:00:00Z",
+            "pulls": {"12": {"agent": "lead-r", "red_head": "e" * 40, "unclaimed": 0}},
+            "red_main_told": [],
+        }
+    },
+    "turns": {"lead-r": 2},
+    "pending": [],
+    "resume": None,
+    "unreachable_since": None,
+    "outage_told": False,
+    "faults": {},
+}
+
+
 def test_the_poll_memory_and_the_list_live_side_by_side(
-    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    fleet.state.mkdir(parents=True)
+    (fleet.state / poll_memory.NAME).write_text(json.dumps(EARLIER_MEMORY))
+    monkeypatch.setattr(time, "time", lambda: STARTED)
     assert fleet.run() == 0
-    memory = json.loads((fleet.state / poll_memory.NAME).read_text())
-    assert memory.keys() == poll_memory.MEMORY.keys()
-    assert poll_memory.load(fleet.state / poll_memory.NAME) == fleet.memory()
-    before = (fleet.state / pull_list.NAME).read_bytes()
+    saved = json.loads((fleet.state / poll_memory.NAME).read_text())
+    assert saved.keys() == EARLIER_MEMORY.keys()
+    assert saved["turns"] == {"lead-r": 2}
+    assert saved["repos"]["o/read"]["pulls"]["12"]["agent"] == "lead-r"
+    first = pull_list.load(fleet.state / pull_list.NAME)
+    assert first is not None
+    monkeypatch.setattr(time, "time", lambda: STARTED + 300)
     assert fleet.run() == 0
-    assert pull_list.read(fleet.state / pull_list.NAME) == pull_list.decode(json.loads(before))
+    second = pull_list.load(fleet.state / pull_list.NAME)
+    assert second is not None
+    assert {slug: entry.read_at for slug, entry in second.items()} == {
+        "o/read": STARTED + 300,
+        "o/failed": STARTED + 300,
+    }
+    assert {slug: entry.pulls for slug, entry in second.items()} == {
+        slug: entry.pulls for slug, entry in first.items()
+    }
 
 
 @pytest.mark.parametrize(
