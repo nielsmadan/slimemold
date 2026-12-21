@@ -158,7 +158,14 @@ def test_the_list_shows_a_complete_a_failed_and_a_never_read_repository(
     assert [(p["number"], p["waiting_for"]) for p in repos["o/failed"]["pulls"]] == [
         (4, {"kind": "maintainer", "who": "keeper"})
     ]
-    assert repos["o/never"] == {"repo": "o/never", "read_at": None, "complete": False, "pulls": []}
+    assert repos["o/never"] == {
+        "repo": "o/never",
+        "read_at": None,
+        "complete": False,
+        "history_since": None,
+        "pulls": [],
+    }
+    assert repos["o/read"]["history_since"] == STARTED + 300 - pull_list.WINDOW
 
 
 def round_of(

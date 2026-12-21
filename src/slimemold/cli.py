@@ -2069,8 +2069,9 @@ def poll_once(
 
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
+        started = int(time.time())
         found = fetch(repo.slug, token, since=since, expired=expired, label=label, listing=True)
-        read_at[repo.slug] = int(time.time())
+        read_at[repo.slug] = started
         return found
 
     reader = Reader(read, Unreachable, expired)

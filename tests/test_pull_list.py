@@ -426,10 +426,7 @@ def test_a_failed_read_keeps_the_last_good_one_and_says_so(settings: Settings) -
     "found",
     [
         pytest.param(snapshot(truncated=True), id="more-open"),
-        pytest.param(snapshot(merges_cut=True), id="merges-cut"),
         pytest.param(snapshot(pulls=(pull(complete=False),)), id="reviews-unread"),
-        pytest.param(snapshot(closed_cut_at=iso(NOW - DAY)), id="first-closed-cut"),
-        pytest.param(snapshot(merged_cut_at=iso(NOW - DAY)), id="first-merged-cut"),
     ],
 )
 def test_a_cut_read_lists_what_it_read_as_incomplete(settings: Settings, found: Snapshot) -> None:
@@ -439,19 +436,40 @@ def test_a_cut_read_lists_what_it_read_as_incomplete(settings: Settings, found: 
     assert (stored["o/project"].read_at, stored["o/project"].complete) == (NOW, False)
 
 
+def since(found: Entry, now: int = NOW) -> int | None:
+    return pull_list.history_since(found, now)
+
+
+@pytest.mark.parametrize(
+    ("found", "reached"),
+    [
+        pytest.param(snapshot(), NOW - WINDOW, id="whole"),
+        pytest.param(snapshot(closed_cut_at=iso(NOW - DAY)), NOW - DAY, id="closed-cut"),
+        pytest.param(
+            snapshot(merges_cut=True, merged_cut_at=iso(NOW - 2 * DAY)), NOW - 2 * DAY, id="merges"
+        ),
+        pytest.param(
+            snapshot(closed_cut_at=iso(NOW - WINDOW - 1), merged_cut_at=iso(NOW - WINDOW)),
+            NOW - WINDOW,
+            id="older-than-the-window",
+        ),
+    ],
+)
+def test_a_first_read_states_how_far_back_its_history_reaches(
+    settings: Settings, found: Snapshot, reached: int
+) -> None:
+    entry = read_once(settings, found, NOW, {})
+    assert (entry.complete, since(entry)) == (True, reached)
+
+
 def test_a_later_cut_of_closed_pull_requests_is_covered_by_what_was_kept(
     settings: Settings,
 ) -> None:
-    first = refreshed(
-        {}, reading(settings, snapshots={"o/project": snapshot()}, read_at={"o/project": NOW})
+    first = read_once(settings, snapshot(), NOW, {})
+    later = read_once(
+        settings, snapshot(closed_cut_at=iso(NOW - DAY)), NOW + 300, {"o/project": first}
     )
-    later = reading(
-        settings,
-        snapshots={"o/project": snapshot(closed_cut_at=iso(NOW - DAY))},
-        read_at={"o/project": NOW + 300},
-        now=NOW + 300,
-    )
-    assert refreshed(first, later)["o/project"].complete
+    assert since(later, NOW + 300) == NOW + 300 - WINDOW
 
 
 def test_the_agent_of_a_closed_pull_request_comes_from_its_claim_or_the_last_list(
@@ -543,23 +561,17 @@ def read_once(settings: Settings, found: Snapshot, at: int, before: dict[str, En
     return refreshed(before, later)["o/project"]
 
 
-def test_a_first_read_cut_older_than_the_window_is_complete(settings: Settings) -> None:
-    found = snapshot(closed_cut_at=iso(NOW - WINDOW - 1), merged_cut_at=iso(NOW - WINDOW))
-    assert read_once(settings, found, NOW, {}).complete
-
-
 def test_a_read_that_does_not_reach_the_last_one_leaves_a_gap(settings: Settings) -> None:
     first = read_once(settings, snapshot(pulls=(pull(number=3),)), NOW - 3 * DAY, {})
-    assert first.complete
     gap = read_once(settings, snapshot(closed_cut_at=iso(NOW - DAY)), NOW, {"o/project": first})
-    assert (gap.complete, [p.number for p in gap.pulls]) == (False, [])
+    assert (gap.complete, since(gap), [p.number for p in gap.pulls]) == (True, NOW - DAY, [])
     later = read_once(settings, snapshot(closed_cut_at=iso(NOW)), NOW + DAY, {"o/project": gap})
-    assert not later.complete
-    healed = read_once(settings, snapshot(), NOW - DAY + WINDOW, {"o/project": later})
-    assert healed.complete
+    assert since(later, NOW + DAY) == NOW - DAY
+    healed = NOW - DAY + WINDOW
+    assert since(read_once(settings, snapshot(), healed, {"o/project": later}), healed) == NOW - DAY
 
 
-def test_merges_read_without_a_listing_leave_a_gap(settings: Settings) -> None:
+def test_merges_read_without_a_listing_are_found_by_the_next_list(settings: Settings) -> None:
     first = read_once(settings, snapshot(), NOW, {})
     quiet = reading(
         settings,
@@ -569,7 +581,8 @@ def test_merges_read_without_a_listing_leave_a_gap(settings: Settings) -> None:
     )
     kept = refreshed({"o/project": first}, quiet)["o/project"]
     assert (kept.complete, kept.read_at) == (False, NOW)
-    assert read_once(settings, snapshot(), NOW + 600, {"o/project": kept}).complete
+    after = read_once(settings, snapshot(), NOW + 600, {"o/project": kept})
+    assert since(after, NOW + 600) == NOW + 600 - WINDOW
     busy = replace(
         quiet,
         snapshots={
@@ -577,7 +590,22 @@ def test_merges_read_without_a_listing_leave_a_gap(settings: Settings) -> None:
         },
     )
     missed = refreshed({"o/project": first}, busy)["o/project"]
-    assert not read_once(settings, snapshot(), NOW + 600, {"o/project": missed}).complete
+    whole = read_once(
+        settings,
+        snapshot(merges=(merged(9, 0),), merged_cut_at=iso(NOW - DAY)),
+        NOW + 600,
+        {"o/project": missed},
+    )
+    assert (since(whole, NOW + 600), [p.number for p in whole.pulls]) == (NOW + 600 - WINDOW, [9])
+    short = read_once(
+        settings, snapshot(merged_cut_at=iso(NOW + 400)), NOW + 600, {"o/project": missed}
+    )
+    assert since(short, NOW + 600) == NOW + 400
+
+
+def test_history_is_unknown_without_a_read(settings: Settings) -> None:
+    shown = pull_list.document(settings, {}, NOW)
+    assert [r["history_since"] for r in shown["repos"]] == [None] * 4  # type: ignore[attr-defined]
 
 
 def test_the_window_keeps_its_last_second(settings: Settings) -> None:

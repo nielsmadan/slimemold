@@ -267,20 +267,13 @@ def entry(reading: Reading, repo: Repo, snapshot: Snapshot, before: Entry | None
         for number, p in earlier.items()
         if number not in numbers and p.state in ("closed", "merged")
     ]
-    covered_from = covered(snapshot, before)
-    whole = not (snapshot.truncated or snapshot.merges_cut or any(not p.complete for p in mine))
-    complete = whole and covered_from is not None and covered_from <= reading.now - WINDOW
+    complete = not (snapshot.truncated or any(not p.complete for p in mine))
     pulls = recent([*unique, *kept], reading.now)
-    return Entry(reading.read_at[repo.slug], complete, pulls, covered_from)
+    return Entry(reading.read_at[repo.slug], complete, pulls, covered(snapshot, before))
 
 
-def unlisted(reading: Reading, snapshot: Snapshot | None, before: Entry) -> Entry:
-    since = before.read_at or 0
-    missed = snapshot is not None and any(
-        m.author == reading.settings.dev and epoch(m.at) > since for m in snapshot.merges
-    )
-    covered_from = reading.now if missed else before.covered_from
-    return Entry(before.read_at, False, recent(before.pulls, reading.now), covered_from)
+def unlisted(reading: Reading, before: Entry) -> Entry:
+    return Entry(before.read_at, False, recent(before.pulls, reading.now), before.covered_from)
 
 
 def refreshed(previous: Mapping[str, Entry], reading: Reading) -> dict[str, Entry]:
@@ -291,8 +284,12 @@ def refreshed(previous: Mapping[str, Entry], reading: Reading) -> dict[str, Entr
         if snapshot is not None and snapshot.has_listing and repo.slug in reading.read_at:
             result[repo.slug] = entry(reading, repo, snapshot, before)
         elif before is not None:
-            result[repo.slug] = unlisted(reading, snapshot, before)
+            result[repo.slug] = unlisted(reading, before)
     return result
+
+
+def history_since(found: Entry, now: int) -> int | None:
+    return None if found.covered_from is None else max(found.covered_from, now - WINDOW)
 
 
 def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[str, object]:
@@ -307,6 +304,7 @@ def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[
                 "repo": repo.slug,
                 "read_at": found.read_at,
                 "complete": found.complete,
+                "history_since": history_since(found, now),
                 "pulls": [asdict(p) for p in found.pulls],
             }
             for repo in settings.repos

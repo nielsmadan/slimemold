@@ -441,7 +441,7 @@ Rolling back to build `59c2d80` needs no preparation. It ignores the separate op
 
 ```json
 {"schema_version": 1, "generated_at": 1766400000, "maintainer": "owner", "warnings": [],
- "repos": [{"repo": "owner/project", "read_at": 1766399700, "complete": true,
+ "repos": [{"repo": "owner/project", "read_at": 1766399700, "complete": true, "history_since": 1765190400,
    "pulls": [{"number": 12, "url": "https://github.com/owner/project/pull/12", "title": "Add the list",
      "state": "open", "agent": "project-lead", "head": "<sha>", "checks": "passing", "conflict": false,
      "created_at": 1766300000, "updated_at": 1766390000, "closed_at": null, "closed_by": null,
@@ -451,9 +451,9 @@ Rolling back to build `59c2d80` needs no preparation. It ignores the separate op
      "waiting_for": {"kind": "reviewer", "who": "alder"}}]}]}
 ```
 
-Times are Unix seconds, and an absent value is `null`. Every repository in `poll.toml` has an entry. `read_at` is `null` for a repository never read. `complete` is `false` when the last read failed, ran out of time or could not get the list's fields. The pull requests shown are then those of the last good read, and `read_at` is that read's time. `complete` is also `false` when a read was cut: more than 50 open pull requests, reviews or review requests left unread, or a merge traversal cut short. A cut read shows what it read.
+Times are Unix seconds, and an absent value is `null`. Every repository in `poll.toml` has an entry. `read_at` is `null` for a repository never read. `complete` is `false` when the last read failed, ran out of time or could not get the list's fields. The pull requests shown are then those of the last good read, and `read_at` is that read's time. `complete` is also `false` when the open list was cut: more than 50 open pull requests, or reviews or review requests left unread. A cut read shows what it read.
 
-`complete` also stays `false` until the list has seen the last 14 days whole. A read that returns only the 30 most recently updated closed pull requests, or one page of merges, covers back only to the oldest of them. If that does not reach the previous read, pull requests closed or merged in between may be missing. The same holds after a run that read merges without the list's fields. Such a gap counts until it is 14 days old. So a repository's first list, and the list after a gap, is `complete` only once 14 days have passed, unless its read reached back that far.
+`history_since` says from when on the closed and merged lists are whole: a Unix second no earlier than 14 days ago, or `null` when unknown (a repository never read). A read returns only the 30 most recently updated closed pull requests and the merges back to the poll's last place. It covers back to the oldest of those, and whatever it reaches is joined to what earlier reads kept. When a read does not reach back to the previous one, pull requests closed or merged in between may be missing, and `history_since` moves forward to the oldest point that read covered. A run that read a repository without the list's fields leaves its last list in place, and the next list has to reach back to that list's read. `read_at` is the time the read began. A repository's first list therefore starts at the oldest point its first read covered, and `history_since` moves back day by day until it reaches 14 days.
 
 - `state` is `draft`, `open`, `closed` (closed without merging) or `merged`. Only pull requests opened by `dev` are listed. Open ones are those the poll reads (at most 50). Closed ones are listed for 14 days, at most the 30 most recently closed. Merged ones are listed for 14 days. Each read adds the 30 most recently updated closed pull requests and the merges it read to those already kept.
 - `agent` is the lead, else the claim, else the agent the list had while the pull request was open. `checks` is `passing`, `failing`, `running` or `none`, and `conflict` is `true`, `false` or `null` when GitHub has not decided. Neither is read for closed and merged pull requests, which show `none` and `null`.
