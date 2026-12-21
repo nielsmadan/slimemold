@@ -151,6 +151,26 @@ def commit_id(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class Listed:
+    title: str
+    body: str | None
+    created: str
+    updated: str
+    head: str | None = None
+    closed: str | None = None
+    closed_by: str | None = None
+    merged_by: str | None = None
+    comment: str | None = None
+
+
+@dataclass(frozen=True)
+class Closed:
+    number: int
+    author: str
+    listed: Listed
+
+
+@dataclass(frozen=True)
 class Pull:
     number: int
     author: str
@@ -168,6 +188,7 @@ class Pull:
     requested_cut: bool = False
     created: float | None = None
     base: str | None = None
+    listed: Listed | None = None
 
 
 class ReadDeadline(Exception):
@@ -186,6 +207,7 @@ class Merge:
     author: str
     at: str
     answers: ReviewAnswers | None = None
+    listed: Listed | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +220,10 @@ class Snapshot:
     truncated: bool = False
     merges_cut: bool = False
     branch: str | None = None
+    has_listing: bool = False
+    closed: tuple[Closed, ...] = ()
+    closed_cut_at: str | None = None
+    merged_cut_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +329,22 @@ def waits_for_maintainer(settings: Settings, repo: Repo, pull: Pull, seen: Seen)
     return involved and ready and not decided_on_head(pull, maintainer)
 
 
+def review_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
+    return (
+        steward_first(repo, involves_maintainer(settings, repo, pull, seen))
+        and not pull.draft
+        and pull.checks not in FAILED
+        and not decided_on_head(pull, review_by(pull, settings.review))
+    )
+
+
+def changes_on_head(settings: Settings, pull: Pull) -> bool:
+    return any(
+        review is not None and review.state == CHANGES and review.commit == pull.head
+        for review in (review_by(pull, settings.review), review_by(pull, settings.maintainer))
+    )
+
+
 def maintainer_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
     maintainer = review_by(pull, settings.maintainer)
     asked = (
@@ -333,12 +375,8 @@ def observe_pull(
 
     if agent is not None:
         allowed = settings.reviewers.get(agent, ())
-        if (
-            steward_first(repo, involved)
-            and not pull.draft
-            and pull.checks not in FAILED
-            and not decided_on_head(pull, steward)
-            and (seen.review_head != pull.head or seen.reviewer not in allowed)
+        if review_due(settings, repo, pull, seen) and (
+            seen.review_head != pull.head or seen.reviewer not in allowed
         ):
             reviewer, turns = reviewer_for(settings, agent, seen, turns)
             if reviewer is None:
@@ -454,7 +492,6 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
     seen = state.seen
     agent = repo.lead or seen.agent
     finding_agent = repo.lead or state.finding_to or seen.agent
-    steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     if event.kind == "maintainer":
         return (
             maintainer_due(settings, repo, pull, seen) and str(seen.maintainer_rounds) == event.mark
@@ -462,16 +499,10 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
     if event.kind == "unclaimed":
         return agent is None
     held = {
-        "review": steward_first(repo, involves_maintainer(settings, repo, pull, seen))
-        and not pull.draft
-        and pull.checks not in FAILED
-        and not decided_on_head(pull, steward)
+        "review": review_due(settings, repo, pull, seen)
         and event.to == ((seen.reviewer,) if seen.reviewer else ())
         and seen.reviewer in settings.reviewers.get(agent or "", ()),
-        "changes": any(
-            review is not None and review.state == CHANGES and review.commit == pull.head
-            for review in (steward, maintainer)
-        ),
+        "changes": changes_on_head(settings, pull),
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
     }

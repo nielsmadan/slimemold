@@ -226,6 +226,9 @@ def answer() -> bytes:
         "headRefOid": "h",
         "mergeable": "MERGEABLE",
         "title": "bump widget from 1 to 2",
+        "body": None,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
         "autoMergeRequest": None,
         "files": {"pageInfo": whole, "nodes": [{"path": "uv.lock"}]},
         "author": {"login": "dependabot"},
@@ -253,6 +256,7 @@ def answer() -> bytes:
         "defaultBranchRef": {"target": head},
         "open": {"pageInfo": whole, "nodes": [update]},
         "merged": {"pageInfo": whole, "nodes": []},
+        "closed": {"pageInfo": whole, "nodes": []},
     }
     return json.dumps({"data": {"repository": repository}}).encode()
 

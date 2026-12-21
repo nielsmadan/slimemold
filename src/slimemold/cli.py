@@ -49,6 +49,7 @@ from slimemold import (
     poll_updates,
     poll_worker,
     poll_worker_send,
+    pull_list,
     queries,
     resource_cli,
     resource_delivery,
@@ -179,6 +180,14 @@ def add_poll(
         "--apply", action="store_true", help="remember and send; default previews what stands now"
     )
     poll.add_argument("--config", type=Path, help="poll config (interactive only)")
+    pulls = commands.add_parser(
+        "pulls", help="list the pull requests the poll last read, and what each waits for"
+    )
+    pulls.add_argument("--json", action="store_true", help="print one JSON document (always on)")
+    pulls.add_argument(
+        "--as-clock", action="store_true", help="read the clock's own config and state"
+    )
+    pulls.add_argument("--config", type=Path, help="poll config (interactive only)")
     pr = commands.add_parser("pr", help="say that a pull request is the caller's")
     claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
         "claim",
@@ -187,7 +196,7 @@ def add_poll(
     )
     claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
     claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
-    for command in (poll, claim):
+    for command in (poll, pulls, claim):
         command.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
@@ -2056,11 +2065,14 @@ def poll_once(
     def expired() -> bool:
         return time.monotonic() >= deadline
 
+    read_at: dict[str, int] = {}
+
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
-        if label:
-            return fetch(repo.slug, token, since=since, expired=expired, label=label)
-        return fetch(repo.slug, token, since=since, expired=expired)
+        started = int(time.time())
+        found = fetch(repo.slug, token, since=since, expired=expired, label=label, listing=True)
+        read_at[repo.slug] = started
+        return found
 
     reader = Reader(read, Unreachable, expired)
     found = advance(
@@ -2097,7 +2109,49 @@ def poll_once(
     except (OSError, ValueError) as exc:
         update_error(sink, "reviewed-merges-error", exc)
         review_failed = True
+    try:
+        reading = pull_list.Reading(
+            settings=delivery.settings,
+            seen={slug: repo.pulls for slug, repo in memory.repos.items()},
+            claims=claims,
+            finding_targets=finding_targets or {},
+            snapshots=found.snapshots,
+            read_at=read_at,
+            label=label,
+            now=int(time.time()),
+        )
+        keep_pull_list(state / pull_list.NAME, reading, sink)
+    except Exception as exc:  # noqa: BLE001
+        update_error(sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}")))
     return int(found.failed or delivery_failed or review_failed), found.snapshots
+
+
+def keep_pull_list(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
+    unlisted = sorted(slug for slug, found in reading.snapshots.items() if not found.has_listing)
+    if unlisted:
+        line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
+        sink.write(stamp(line, reading.now))
+    dev, label = reading.settings.dev, reading.label
+    kept = pull_list.previous(path, dev, label)
+    pull_list.save(path, pull_list.refreshed(kept, reading), dev, label)
+
+
+def run_pulls(args: argparse.Namespace) -> int:
+    try:
+        paths = clock_paths(args)
+        config = args.config or paths.config_home / "slimemold/poll.toml"
+        settings = load_poll(config)
+        if settings is None:
+            raise ValueError(f"the poll is off: {config} does not exist")
+        path = paths.state_dir / pull_list.NAME
+        stored = pull_list.load(path, settings.dev)
+        if stored is None:
+            raise ValueError(f"{path}: no pull request list yet; the poll writes it")
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pulls: {printable(exc)}", file=sys.stderr)
+        return 1
+    print(json.dumps(pull_list.document(settings, stored, int(time.time()))))
+    return 0
 
 
 def recovered_notices(
@@ -2911,6 +2965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
         "pr": lambda: run_claim(args),
+        "pulls": lambda: run_pulls(args),
         "dispatch": lambda: run_dispatch(args),
         "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),
