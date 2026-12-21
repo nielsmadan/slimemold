@@ -233,7 +233,7 @@ def retirement_reply(case: Case, parent: int, state: str, *, queued: bool = Fals
         "queued": queued,
     }
     if state == "requested":
-        assert "requires a retirement-capable Codex host" in reply.stderr
+        assert "A host-queued close requires retirement support" in reply.stderr
     return str(receipt)
 
 
