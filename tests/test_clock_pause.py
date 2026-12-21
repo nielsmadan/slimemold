@@ -1546,7 +1546,7 @@ def test_the_digest_goes_out_once_a_day_after_its_time(
     assert sent[1].startswith("Slime Mold, ") and sent[1].endswith(today)
     assert sent[2:-1] == [
         "",
-        "Finished since the last digest:",
+        "Tasks closed since the last digest:",
         "- Second item (Sample)",
         "",
         "The plan, in order:",
@@ -1689,7 +1689,7 @@ def test_a_missing_backlog_is_reported_and_nothing_old_is_news_when_it_returns(
     digesting.backlog.write_text(original)
     digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
-    assert "Nothing was finished since the last digest." in digesting.messages()[len(absent) :]
+    assert "No task was closed since the last digest." in digesting.messages()[len(absent) :]
 
 
 def test_news_in_a_digest_stagedoor_could_not_deliver_is_carried_to_the_next_day(

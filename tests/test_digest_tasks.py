@@ -85,7 +85,7 @@ def test_absent_option_preserves_backlog_text_and_state(daily: Daily) -> None:
     daily.run(1, hour=7)
     daily.backlog.write_text("## Done\n- Old.\n- New.\n## Open\n1. **Legacy**\n")
     assert daily.run(1) == (
-        "Slime Mold, Thursday 2026-01-01\n\nFinished since the last digest:\n- New\n\n"
+        "Slime Mold, Thursday 2026-01-01\n\nTasks closed since the last digest:\n- New\n\n"
         "The plan, in order:\n1. Legacy"
     )
     assert json.loads((daily.state / "digest.json").read_bytes()) == {
@@ -109,15 +109,18 @@ def test_only_a_fresh_due_digest_runs_commands_and_uses_their_lists(daily: Daily
     assert daily.run(1, 7) == ""
     assert not probe.exists()
     assert daily.run(1) == (
-        "Slime Mold, Thursday 2026-01-01\n\nNothing was finished since the last digest.\n\n"
+        "Slime Mold, Thursday 2026-01-01\n\nNo task was closed since the last digest.\n\n"
         "The plan, in order:\nP-6 A task\nP-2 A task (ann)\nP-11 A task\nP-5 A task"
     )
     assert json.loads(daily.memory.read_bytes())["seen"] == [uid(9)]
     daily.finished.write_text(document([task(9, "Renamed"), task(1, "Fold maps", assignee="ann")]))
     assert daily.run(1) == ""
     assert probe.read_text().splitlines() == ["read"]
-    assert daily.run(2).split("\n\n")[1] == "Finished since the last digest:\n- P-1 Fold maps (ann)"
-    assert daily.run(3).split("\n\n")[1] == "Nothing was finished since the last digest."
+    assert (
+        daily.run(2).split("\n\n")[1]
+        == "Tasks closed since the last digest:\n- P-1 Fold maps (ann)"
+    )
+    assert daily.run(3).split("\n\n")[1] == "No task was closed since the last digest."
     assert json.loads(daily.memory.read_bytes())["seen"] == [uid(9), uid(1)]
 
 
@@ -140,7 +143,7 @@ def test_a_failed_send_retries_the_saved_message_with_its_own_uids(daily: Daily)
     assert not (daily.home / "unexpected-read").exists()
     daily.switch()
     daily.finished.write_text(document([task(1), task(2)]))
-    assert daily.run(4).split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+    assert daily.run(4).split("\n\n")[1] == "Tasks closed since the last digest:\n- P-2 A task"
 
 
 def test_an_undeliverable_message_does_not_consume_its_tasks(daily: Daily) -> None:
@@ -151,7 +154,7 @@ def test_an_undeliverable_message_does_not_consume_its_tasks(daily: Daily) -> No
     daily.run(2)
     assert json.loads(daily.memory.read_bytes())["seen"] == []
     fail.unlink()
-    assert daily.run(3).split("\n\n")[1] == "Finished since the last digest:\n- P-1 A task"
+    assert daily.run(3).split("\n\n")[1] == "Tasks closed since the last digest:\n- P-1 A task"
 
 
 def test_crash_after_delivery_leaves_identical_message_for_keyed_retry(
@@ -171,7 +174,7 @@ def test_crash_after_delivery_leaves_identical_message_for_keyed_retry(
     first_key = (daily.home / "args").read_bytes()
     assert daily.run(2) == attempted
     assert (daily.home / "args").read_bytes() == first_key
-    assert daily.run(3).split("\n\n")[1] == "Nothing was finished since the last digest."
+    assert daily.run(3).split("\n\n")[1] == "No task was closed since the last digest."
 
 
 @pytest.mark.parametrize(
@@ -289,7 +292,7 @@ def test_failed_staging_preserves_other_sections_and_carries_tasks_forward(
         patch.setattr(digest_tasks, "MEMORY_BYTES", len(before))
         assert digest_tasks.UNREADABLE in daily.run(2)
     assert daily.memory.read_bytes() == before
-    assert daily.run(3).split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+    assert daily.run(3).split("\n\n")[1] == "Tasks closed since the last digest:\n- P-2 A task"
 
 
 def test_corrupt_memory_after_staging_does_not_hold_future_digests(
@@ -323,7 +326,7 @@ def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> N
     daily.finished.write_text(document([task(1)]))
     daily.run(2)
     first = daily.home / "slimemold-digest-2026-01-02"
-    assert first.read_text().split("\n\n")[1] == "Finished since the last digest:\n- P-1 A task"
+    assert first.read_text().split("\n\n")[1] == "Tasks closed since the last digest:\n- P-1 A task"
     config = daily.config / "digest.toml"
     original = config.read_bytes()
     config.unlink()
@@ -335,7 +338,9 @@ def test_reenabling_digest_keeps_the_days_sender_key_reserved(daily: Daily) -> N
     assert json.loads(daily.memory.read_bytes())["seen"] == [uid(1)]
     daily.run(3)
     second = daily.home / "slimemold-digest-2026-01-03"
-    assert second.read_text().split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+    assert (
+        second.read_text().split("\n\n")[1] == "Tasks closed since the last digest:\n- P-2 A task"
+    )
 
 
 @pytest.mark.parametrize(("key_day", "retry_day"), [(2, 3), (3, 2)], ids=["late", "clock-back"])
@@ -360,7 +365,7 @@ def test_a_saved_retry_reserves_both_the_key_day_and_delivery_day(
     assert daily.run(3) == ""
     daily.run(4)
     posted = (daily.home / "slimemold-digest-2026-01-04").read_text()
-    assert posted.split("\n\n")[1] == "Finished since the last digest:\n- P-2 A task"
+    assert posted.split("\n\n")[1] == "Tasks closed since the last digest:\n- P-2 A task"
 
 
 def test_lost_initialized_memory_holds_unreported_work_until_restored(
