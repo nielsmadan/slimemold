@@ -444,12 +444,14 @@ def since(found: Entry, now: int = NOW) -> int | None:
     ("found", "reached"),
     [
         pytest.param(snapshot(), NOW - WINDOW, id="whole"),
-        pytest.param(snapshot(closed_cut_at=iso(NOW - DAY)), NOW - DAY, id="closed-cut"),
+        pytest.param(snapshot(closed_cut_at=iso(NOW - DAY)), NOW - DAY + 1, id="closed-cut"),
         pytest.param(
-            snapshot(merges_cut=True, merged_cut_at=iso(NOW - 2 * DAY)), NOW - 2 * DAY, id="merges"
+            snapshot(merges_cut=True, merged_cut_at=iso(NOW - 2 * DAY)),
+            NOW - 2 * DAY + 1,
+            id="merges",
         ),
         pytest.param(
-            snapshot(closed_cut_at=iso(NOW - WINDOW - 1), merged_cut_at=iso(NOW - WINDOW)),
+            snapshot(closed_cut_at=iso(NOW - WINDOW - 2), merged_cut_at=iso(NOW - WINDOW - 1)),
             NOW - WINDOW,
             id="older-than-the-window",
         ),
@@ -501,16 +503,16 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
         {}, reading(settings, snapshots={"o/project": found}, read_at={"o/project": NOW})
     )
     path = tmp_path / pull_list.NAME
-    pull_list.save(path, stored)
-    assert pull_list.load(path) == stored
-    assert pull_list.previous(path) == stored
+    pull_list.save(path, stored, "dev")
+    assert pull_list.load(path, "dev") == stored
+    assert pull_list.previous(path, "dev") == stored
 
 
 @pytest.mark.parametrize(
     "text",
     [
         pytest.param("{", id="not-json"),
-        pytest.param('{"version": 2, "repos": {}}', id="future-schema"),
+        pytest.param('{"version": 2, "dev": "dev", "repos": {}}', id="future-schema"),
         pytest.param('{"version": 1, "repos": {"o/project": []}}', id="wrong-shape"),
         pytest.param("[]", id="not-an-object"),
     ],
@@ -518,9 +520,9 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
 def test_a_damaged_or_future_file_reads_as_absent(tmp_path: Path, text: str) -> None:
     path = tmp_path / pull_list.NAME
     path.write_text(text)
-    assert pull_list.previous(path) == {}
+    assert pull_list.previous(path, "dev") == {}
     with pytest.raises(ValueError, match="unreadable pull request list"):
-        pull_list.load(path)
+        pull_list.load(path, "dev")
 
 
 @pytest.mark.parametrize(
@@ -544,16 +546,16 @@ def test_a_stored_pull_request_with_a_bad_value_makes_the_file_unreadable(
             settings, snapshots={"o/project": snapshot(pulls=(pull(),))}, read_at={"o/project": NOW}
         ),
     )
-    data = json.loads(pull_list.encode(stored))
+    data = json.loads(pull_list.encode(stored, "dev"))
     data["repos"]["o/project"]["pulls"][0][key] = value
     path = tmp_path / pull_list.NAME
     path.write_text(json.dumps(data))
-    assert pull_list.previous(path) == {}
+    assert pull_list.previous(path, "dev") == {}
 
 
 def test_a_missing_file_loads_as_nothing(tmp_path: Path) -> None:
-    assert pull_list.load(tmp_path / pull_list.NAME) is None
-    assert pull_list.previous(tmp_path / pull_list.NAME) == {}
+    assert pull_list.load(tmp_path / pull_list.NAME, "dev") is None
+    assert pull_list.previous(tmp_path / pull_list.NAME, "dev") == {}
 
 
 def read_once(settings: Settings, found: Snapshot, at: int, before: dict[str, Entry]) -> Entry:
@@ -564,11 +566,14 @@ def read_once(settings: Settings, found: Snapshot, at: int, before: dict[str, En
 def test_a_read_that_does_not_reach_the_last_one_leaves_a_gap(settings: Settings) -> None:
     first = read_once(settings, snapshot(pulls=(pull(number=3),)), NOW - 3 * DAY, {})
     gap = read_once(settings, snapshot(closed_cut_at=iso(NOW - DAY)), NOW, {"o/project": first})
-    assert (gap.complete, since(gap), [p.number for p in gap.pulls]) == (True, NOW - DAY, [])
-    later = read_once(settings, snapshot(closed_cut_at=iso(NOW)), NOW + DAY, {"o/project": gap})
-    assert since(later, NOW + DAY) == NOW - DAY
-    healed = NOW - DAY + WINDOW
-    assert since(read_once(settings, snapshot(), healed, {"o/project": later}), healed) == NOW - DAY
+    assert (gap.complete, since(gap), [p.number for p in gap.pulls]) == (True, NOW - DAY + 1, [])
+    later = read_once(settings, snapshot(closed_cut_at=iso(NOW - 1)), NOW + DAY, {"o/project": gap})
+    assert since(later, NOW + DAY) == NOW - DAY + 1
+    healed = NOW - DAY + 1 + WINDOW
+    still = read_once(
+        settings, snapshot(closed_cut_at=iso(NOW + DAY - 1)), healed, {"o/project": later}
+    )
+    assert since(still, healed) == NOW - DAY + 1
 
 
 def test_merges_read_without_a_listing_are_found_by_the_next_list(settings: Settings) -> None:
@@ -600,7 +605,7 @@ def test_merges_read_without_a_listing_are_found_by_the_next_list(settings: Sett
     short = read_once(
         settings, snapshot(merged_cut_at=iso(NOW + 400)), NOW + 600, {"o/project": missed}
     )
-    assert since(short, NOW + 600) == NOW + 400
+    assert since(short, NOW + 600) == NOW + 401
 
 
 def test_history_is_unknown_without_a_read(settings: Settings) -> None:
@@ -650,8 +655,45 @@ def test_a_stored_pull_request_beyond_its_bounds_makes_the_file_unreadable(
     settings: Settings, tmp_path: Path, key: str, value: object
 ) -> None:
     stored = {"o/project": read_once(settings, snapshot(pulls=(pull(),)), NOW, {})}
-    data = json.loads(pull_list.encode(stored))
+    data = json.loads(pull_list.encode(stored, "dev"))
     data["repos"]["o/project"]["pulls"][0][key] = value
     path = tmp_path / pull_list.NAME
     path.write_text(json.dumps(data))
-    assert pull_list.previous(path) == {}
+    assert pull_list.previous(path, "dev") == {}
+
+
+def test_a_cut_second_is_not_counted_as_whole(settings: Settings) -> None:
+    cut_at = NOW - DAY
+    first = read_once(settings, snapshot(merged_cut_at=iso(cut_at)), NOW, {})
+    assert since(first) == cut_at + 1
+    same = read_once(settings, snapshot(closed_cut_at=iso(NOW)), NOW + 60, {"o/project": first})
+    assert since(same, NOW + 60) == NOW + 1
+
+
+def test_a_read_that_sees_both_histories_uncut_restores_the_window(settings: Settings) -> None:
+    gap = read_once(settings, snapshot(closed_cut_at=iso(NOW - DAY)), NOW, {})
+    whole = read_once(settings, snapshot(), NOW + 60, {"o/project": gap})
+    assert since(whole, NOW + 60) == NOW + 60 - WINDOW
+
+
+def test_a_list_kept_for_another_account_reads_as_absent(
+    settings: Settings, tmp_path: Path
+) -> None:
+    stored = {"o/project": read_once(settings, snapshot(merges=(merged(9, 1),)), NOW, {})}
+    path = tmp_path / pull_list.NAME
+    pull_list.save(path, stored, "dev")
+    assert pull_list.load(path, "dev") == stored
+    assert pull_list.previous(path, "other-dev") == {}
+    with pytest.raises(ValueError, match="another account"):
+        pull_list.load(path, "other-dev")
+
+
+def test_the_document_applies_the_window_when_it_is_read(settings: Settings) -> None:
+    stored = {"o/project": read_once(settings, snapshot(merges=(merged(9, 14),)), NOW, {})}
+
+    def project(now: int) -> dict[str, object]:
+        shown = pull_list.document(settings, stored, now)["repos"]
+        return next(r for r in shown if r["repo"] == "o/project")  # type: ignore[attr-defined]
+
+    assert [p["number"] for p in project(NOW)["pulls"]] == [9]  # type: ignore[attr-defined]
+    assert (project(NOW + 1)["pulls"], project(NOW + 1)["history_since"]) == ([], NOW + 1 - WINDOW)

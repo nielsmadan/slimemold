@@ -275,11 +275,11 @@ def test_the_poll_memory_and_the_list_live_side_by_side(
     assert saved.keys() == EARLIER_MEMORY.keys()
     assert saved["turns"] == {"lead-r": 2}
     assert saved["repos"]["o/read"]["pulls"]["12"]["agent"] == "lead-r"
-    first = pull_list.load(fleet.state / pull_list.NAME)
+    first = pull_list.load(fleet.state / pull_list.NAME, "dev")
     assert first is not None
     monkeypatch.setattr(time, "time", lambda: STARTED + 300)
     assert fleet.run() == 0
-    second = pull_list.load(fleet.state / pull_list.NAME)
+    second = pull_list.load(fleet.state / pull_list.NAME, "dev")
     assert second is not None
     assert {slug: entry.read_at for slug, entry in second.items()} == {
         "o/read": STARTED + 300,
@@ -293,7 +293,9 @@ def test_the_poll_memory_and_the_list_live_side_by_side(
 @pytest.mark.parametrize(
     "text",
     [
-        pytest.param('{"version": 2, "repos": {"o/read": {"later": true}}}', id="future-schema"),
+        pytest.param(
+            '{"version": 2, "dev": "dev", "repos": {"o/read": {"later": true}}}', id="future-schema"
+        ),
         pytest.param('{"version": 1, "repos": {"o/read": {', id="damaged"),
     ],
 )
@@ -322,3 +324,18 @@ def test_the_command_says_why_it_has_nothing_to_show(
     fleet.config.unlink()
     assert fleet.show() == 1
     assert "the poll is off" in capsys.readouterr().err
+
+
+def test_a_list_kept_for_another_dev_account_is_rebuilt(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert fleet.run() == 0
+    fleet.config.write_text(CONFIG.replace('dev = "dev"', 'dev = "dev-two"'))
+    capsys.readouterr()
+    assert fleet.show() == 1
+    printed = capsys.readouterr()
+    assert (printed.out, printed.err.count("\n")) == ("", 1)
+    assert "written for another account" in printed.err
+    assert fleet.run() == 0
+    shown = document(fleet, capsys)
+    assert [(r["repo"], r["pulls"]) for r in shown["repos"]] == [("o/read", []), ("o/failed", [])]  # type: ignore[attr-defined]

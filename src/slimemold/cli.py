@@ -2131,7 +2131,8 @@ def keep_pull_list(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
     if unlisted:
         line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
         sink.write(stamp(line, reading.now))
-    pull_list.save(path, pull_list.refreshed(pull_list.previous(path), reading))
+    dev = reading.settings.dev
+    pull_list.save(path, pull_list.refreshed(pull_list.previous(path, dev), reading), dev)
 
 
 def run_pulls(args: argparse.Namespace) -> int:
@@ -2142,7 +2143,7 @@ def run_pulls(args: argparse.Namespace) -> int:
         if settings is None:
             raise ValueError(f"the poll is off: {config} does not exist")
         path = paths.state_dir / pull_list.NAME
-        stored = pull_list.load(path)
+        stored = pull_list.load(path, settings.dev)
         if stored is None:
             raise ValueError(f"{path}: no pull request list yet; the poll writes it")
     except (ValueError, OSError) as exc:

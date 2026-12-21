@@ -222,14 +222,14 @@ def recent(pulls: Sequence[Item], now: int) -> tuple[Item, ...]:
     return tuple(sorted((*current, *closed, *merged), key=lambda p: p.number, reverse=True))
 
 
-def covered(snapshot: Snapshot, before: Entry | None) -> int | None:
-    cuts = [epoch(cut) for cut in (snapshot.closed_cut_at, snapshot.merged_cut_at) if cut]
+def covered(snapshot: Snapshot, before: Entry | None) -> int:
+    cuts = [epoch(cut) + 1 for cut in (snapshot.closed_cut_at, snapshot.merged_cut_at) if cut]
     reach = max(cuts, default=None)
+    if reach is None:
+        return 0
     if before is None or before.covered_from is None or before.read_at is None:
-        return 0 if reach is None else reach
-    if reach is None or reach <= before.read_at:
-        return before.covered_from
-    return reach
+        return reach
+    return before.covered_from if reach <= before.read_at else reach
 
 
 def entry(reading: Reading, repo: Repo, snapshot: Snapshot, before: Entry | None) -> Entry:
@@ -305,7 +305,7 @@ def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[
                 "read_at": found.read_at,
                 "complete": found.complete,
                 "history_since": history_since(found, now),
-                "pulls": [asdict(p) for p in found.pulls],
+                "pulls": [asdict(p) for p in recent(found.pulls, now)],
             }
             for repo in settings.repos
             for found in (stored.get(repo.slug, absent),)
@@ -313,7 +313,7 @@ def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[
     }
 
 
-def encode(stored: Mapping[str, Entry]) -> str:
+def encode(stored: Mapping[str, Entry], dev: str) -> str:
     repos = {
         slug: {
             "read_at": e.read_at,
@@ -323,7 +323,7 @@ def encode(stored: Mapping[str, Entry]) -> str:
         }
         for slug, e in stored.items()
     }
-    return json.dumps({"version": VERSION, "repos": repos}, sort_keys=True) + "\n"
+    return json.dumps({"version": VERSION, "dev": dev, "repos": repos}, sort_keys=True) + "\n"
 
 
 TEXT, NUMBER, FLAG, NONE = (str,), (int,), (bool,), (type(None),)
@@ -382,10 +382,16 @@ def valid(slug: str, data: object) -> Item:
     return pull
 
 
-def decode(data: object) -> dict[str, Entry]:
-    found = exact(data, {"version": NUMBER, "repos": (dict,)})
+class OtherAccount(ValueError):
+    pass
+
+
+def decode(data: object, dev: str) -> dict[str, Entry]:
+    found = exact(data, {"version": NUMBER, "dev": TEXT, "repos": (dict,)})
     if found["version"] != VERSION:
         raise ValueError("unknown version")
+    if found["dev"] != dev:
+        raise OtherAccount("written for another account")
     result = {}
     for slug, value in found["repos"].items():  # type: ignore[attr-defined]
         repo = exact(value, REPO)
@@ -398,21 +404,25 @@ def decode(data: object) -> dict[str, Entry]:
     return result
 
 
-def load(path: Path) -> dict[str, Entry] | None:
+def load(path: Path, dev: str) -> dict[str, Entry] | None:
     try:
-        return decode(json.loads(path.read_text(encoding="utf-8")))
+        return decode(json.loads(path.read_text(encoding="utf-8")), dev)
     except FileNotFoundError:
         return None
+    except OtherAccount:
+        raise ValueError(
+            f"{path}: written for another account; the next poll rebuilds it"
+        ) from None
     except (ValueError, TypeError, AttributeError, RecursionError):
         raise ValueError(f"{path}: unreadable pull request list") from None
 
 
-def previous(path: Path) -> dict[str, Entry]:
+def previous(path: Path, dev: str) -> dict[str, Entry]:
     try:
-        return load(path) or {}
+        return load(path, dev) or {}
     except (ValueError, OSError):
         return {}
 
 
-def save(path: Path, stored: Mapping[str, Entry]) -> None:
-    replace_file(path, encode(stored))
+def save(path: Path, stored: Mapping[str, Entry], dev: str) -> None:
+    replace_file(path, encode(stored, dev))
