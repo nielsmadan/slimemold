@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -89,6 +92,75 @@ def test_the_release_policy_runs_recipes_the_justfile_defines() -> None:
 
     assert named
     assert named <= set(RECIPE.findall((ROOT / "Justfile").read_text()))
+
+
+@pytest.mark.parametrize(
+    ("recipe", "arguments"),
+    [
+        ("test", ["run", "--locked", "pytest", "-q"]),
+        ("coverage", ["run", "--locked", "pytest", "--cov", "--cov-report=term-missing", "-q"]),
+    ],
+)
+@pytest.mark.parametrize("tmpdir_name", ["temporary directory", None])
+def test_python_recipes_scrub_inherited_environment(
+    tmp_path: Path, recipe: str, arguments: list[str], tmpdir_name: str | None
+) -> None:
+    just = shutil.which("just")
+    if just is None:
+        pytest.skip("just is not installed")
+
+    home = tmp_path / "home"
+    workdir = tmp_path / "working directory"
+    tempdir = tmp_path / tmpdir_name if tmpdir_name else None
+    uv_bin = tmp_path / "bin"
+    home.mkdir()
+    workdir.mkdir()
+    uv_bin.mkdir()
+    if tempdir is not None:
+        tempdir.mkdir()
+    uv = uv_bin / "uv"
+    uv_script = uv_bin / "uv.py"
+    uv_script.write_text(
+        "import json, os, subprocess, sys\n"
+        "child = subprocess.run([sys.executable, '-c', \"import os; raise SystemExit(0 if not os.getenv('FLEET_TEST_UNKNOWN') and not os.getenv('FLEET_TEST_CREDENTIAL') and os.getenv('TMPDIR') else 1)\"])\n"
+        "result = {'arguments': sys.argv[1:], 'cwd': os.getcwd(), 'tmpdir': os.getenv('TMPDIR'), 'unknown_absent': os.getenv('FLEET_TEST_UNKNOWN') is None, 'credential_absent': os.getenv('FLEET_TEST_CREDENTIAL') is None, 'child_succeeded': child.returncode == 0}\n"
+        "with open(os.path.join(os.environ['HOME'], 'result.json'), 'w') as stream: json.dump(result, stream)\n"
+        "raise SystemExit(7)\n"
+    )
+    uv.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(uv_script))} "$@"\n'
+    )
+    uv.chmod(0o755)
+    env = {
+        "PATH": os.pathsep.join(
+            (str(uv_bin), str(Path(just).parent), str(Path(sys.executable).parent), os.defpath)
+        ),
+        "HOME": str(home),
+        "FLEET_TEST_UNKNOWN": "synthetic-marker",
+        "FLEET_TEST_CREDENTIAL": "fabricated-marker",
+    }
+    if tempdir is not None:
+        env["TMPDIR"] = str(tempdir)
+    expected_tmpdir = str(tempdir) if tempdir is not None else str(Path(os.sep) / "tmp")
+
+    result = subprocess.run(
+        [just, "--justfile", str(ROOT / "Justfile"), "--working-directory", str(workdir), recipe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 7, result.stderr
+    observation = json.loads((home / "result.json").read_text())
+    assert observation == {
+        "arguments": arguments,
+        "cwd": str(workdir),
+        "tmpdir": expected_tmpdir,
+        "unknown_absent": True,
+        "credential_absent": True,
+        "child_succeeded": True,
+    }
 
 
 def test_the_release_policy_names_this_project() -> None:

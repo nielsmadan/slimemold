@@ -7,10 +7,10 @@ setup:
     @lefthook install
 
 test:
-    @uv run --locked pytest -q
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest -q
 
 coverage:
-    @uv run --locked pytest --cov --cov-report=term-missing -q
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest --cov --cov-report=term-missing -q
 
 format:
     @uv run --locked ruff format
