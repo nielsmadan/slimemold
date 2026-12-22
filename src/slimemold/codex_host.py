@@ -493,7 +493,7 @@ def main(args: Sequence[str]) -> int:
     version = subprocess.run(
         [binary, "--version"], env=env, capture_output=True, text=True, timeout=5, check=True
     )
-    if version.stdout.strip() != "codex-cli 0.172.0":
+    if version.stdout.strip() not in {"codex-cli 0.172.0", "codex-cli 0.179.0"}:
         print("slimemold: unverified Codex version; launching without self-exit", file=sys.stderr)
         os.execve(binary, [binary, *args], env)  # noqa: S606
     run = run_server if role == "server" else run_terminal

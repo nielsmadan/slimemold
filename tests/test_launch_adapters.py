@@ -115,10 +115,9 @@ def test_claude_host_starts_without_resolving_a_host_name(tmp_path: Path) -> Non
     run_adapter(["-c", CLAUDE_WHERE_NAMES_RESOLVE_SLOWLY, "--session-id", "native-1"], env)
 
 
-def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path) -> None:
-    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
-        "FIXTURE_CODEX_VERSION": "codex-cli 0.172.0"
-    }
+@pytest.mark.parametrize("version", ["codex-cli 0.172.0", "codex-cli 0.179.0"])
+def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path, version: str) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {"FIXTURE_CODEX_VERSION": version}
     server, terminal = records.Kind.CODEX_SERVER, records.Kind.CODEX_TERMINAL
     launch = records.identity(env, server)
     assert launch is not None
@@ -136,10 +135,13 @@ def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path) -> None:
     assert app["owner"] != tty["owner"]
 
 
-def test_unverified_codex_exec_strips_launch_metadata_and_preserves_exit(tmp_path: Path) -> None:
-    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
-        "FIXTURE_CODEX_VERSION": "codex-cli 0.0.0"
-    }
+@pytest.mark.parametrize(
+    "version", ["codex-cli 0.0.0", "codex-cli 0.179.1", "codex-cli 0.179.0-dev"]
+)
+def test_unverified_codex_exec_strips_launch_metadata_and_preserves_exit(
+    tmp_path: Path, version: str
+) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {"FIXTURE_CODEX_VERSION": version}
     launch = records.identity(env, records.Kind.CODEX_TERMINAL)
     assert launch is not None
     with tempfile.TemporaryDirectory(prefix="slimemold-codex-", dir="/tmp") as runtime:
