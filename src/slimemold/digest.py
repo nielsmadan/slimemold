@@ -10,6 +10,9 @@ from slimemold import reviewed_merges
 from slimemold.layout import valid_name
 from slimemold.updates import Entry, Leftover
 
+RATE_LIMIT_SESSIONS = 50
+RATE_LIMIT_ROOM = 250
+MESSAGE_LIMIT = 3500
 NAMES = 5
 LINE = 200
 DIRECTORY = 40
@@ -46,6 +49,7 @@ class DigestSettings:
     watch: tuple[Path, ...]
     backlog: Path | None = None
     next: tuple[tuple[str, Path], ...] = ()
+    rate_limit_sessions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,7 @@ class Sources:
     maintainer_label: str | None = None
     merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
     tasks: TaskBoard | None = None
+    rate_limited: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -100,24 +105,29 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     data = tomllib.loads(text)
     room, at, watch = data.get("room"), data.get("at"), data.get("watch", [])
     backlog, following = data.get("backlog"), data.get("next", {})
+    rate_limit_sessions = data.get("rate_limit_sessions", [])
     try:
         when = datetime.strptime(at, "%H:%M").time() if isinstance(at, str) else None
     except ValueError:
         when = None
     if (
-        data.keys() - {"room", "at", "watch", "backlog", "next"}
+        data.keys() - {"room", "at", "watch", "backlog", "next", "rate_limit_sessions"}
         or not isinstance(room, str)
         or not valid_name(room)
         or when is None
         or not isinstance(watch, list)
         or not all(located(d) for d in watch)
         or not (backlog is None or located(backlog))
+        or not isinstance(rate_limit_sessions, list)
+        or not all(isinstance(name, str) and valid_name(name) for name in rate_limit_sessions)
+        or len(rate_limit_sessions) > RATE_LIMIT_SESSIONS
+        or len(set(rate_limit_sessions)) != len(rate_limit_sessions)
         or not isinstance(following, dict)
         or not all(valid_name(name) and located(file) for name, file in following.items())
     ):
         raise ValueError(
             f"{path}: expected room, at as HH:MM, watch as a list of directories, "
-            "backlog as a file and next as a table of files"
+            "backlog as a file, next as a table of files, and rate_limit_sessions as a list of up to 50 distinct names"
         )
 
     def place(value: str) -> Path:
@@ -129,6 +139,7 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
         tuple(place(d) for d in watch),
         None if backlog is None else place(backlog),
         tuple((name, place(file)) for name, file in following.items()),
+        tuple(rate_limit_sessions),
     )
 
 
@@ -451,6 +462,17 @@ def draft(
         ],
         now,
     )
+    notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
+    room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(text) - 2)
+    for count in range(len(notices), 0, -1):
+        more = len(notices) - count
+        lines = [
+            *notices[:count],
+            *([f"and {more} more last turns were rate-limited"] if more else []),
+        ]
+        if lines and len("\n".join(lines)) <= room:
+            text += "\n\n" + "\n".join(lines)
+            break
     reported = {
         key: sorted({*names, *found.get(key, [])} - set(held if key == source else []))
         for key, names in based.items()

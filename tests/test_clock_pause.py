@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -15,15 +16,19 @@ import pytest
 
 from slimemold import (
     clock_install,
+    digest_rate_limits,
     leftover_alerts,
     leftover_coverage,
     resource_history,
     service_policy,
+    terminal,
 )
 from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
+from slimemold.clock_io import Services
 from slimemold.nudge import State
 from slimemold.resource_sample import Sample
+from slimemold.self_exit import Process
 from slimemold.store import (
     NAME,
     Entry,
@@ -1770,3 +1775,264 @@ def test_without_a_digest_file_nothing_is_sent_or_remembered(
     digesting.at(monkeypatch, 9, day=1)
     assert main(NUDGE) == 0
     assert len(digesting.keys()) == 1 and not digesting.progress.exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "notice"),
+    [
+        ("matching", True),
+        ("old", False),
+        ("replaced", False),
+        ("mismatch", False),
+        ("unavailable", False),
+        ("codex", False),
+        ("cleared", False),
+        ("unconfigured", False),
+    ],
+)
+def test_digest_rate_limit_observation(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, case: str, notice: bool
+) -> None:
+    config = digesting.config / "digest.toml"
+    config.write_text(
+        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
+    )
+    started = datetime(2020, 1, 1, tzinfo=UTC)
+    binding = terminal.Binding(
+        "codex" if case == "codex" else "claude", "s1", None, 100, started.isoformat()
+    )
+    record = {
+        "protocol": 1,
+        "agent": "claude",
+        "running": True,
+        "remoteHost": None,
+        "process": {"pid": 101 if case == "old" else 100, "startedAt": started.isoformat()},
+        "session": {"id": "other" if case == "mismatch" else "s1"},
+        "observedAt": "2020-01-02T00:00:00Z",
+        "activity": {"problem": None if case == "cleared" else "rate_limit"},
+    }
+    rows = {("claude", "other" if case == "mismatch" else "s1"): [record]}
+    monkeypatch.setattr(terminal, "binding_snapshot", lambda path: (None, {"sample": binding}))
+    monkeypatch.setattr(terminal, "bindings_unchanged", lambda *args: case != "replaced")
+    monkeypatch.setattr(
+        digest_rate_limits, "processes", lambda: {100: Process(1, started, "claude")}
+    )
+    if case == "unavailable":
+
+        def timeout_report(argv: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired("hooklinesinker", 5)
+
+        monkeypatch.setattr(subprocess, "run", timeout_report)
+    else:
+        monkeypatch.setattr(terminal, "reported_sessions", lambda *args, **kwargs: (rows, []))
+    monkeypatch.setattr(
+        Services,
+        "call",
+        lambda *args, **kwargs: {
+            "schema_version": 1,
+            "status": "ok",
+            "agents": [
+                {
+                    "agent": "sample",
+                    "configured": case != "unconfigured",
+                    "harness": "claude",
+                    "binding": {"state": "live", "session_id": "s1"},
+                }
+            ],
+        },
+    )
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    text = "\n".join(digesting.messages())
+    assert ("sample: Last Claude turn was rate-limited" in text) is notice
+    assert "The plan, in order:" in text
+
+
+def test_digest_observes_only_a_new_due_digest_and_retries_saved_text(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    def observe(*args: object) -> tuple[str, ...]:
+        calls.append(1)
+        return ("sample",)
+
+    monkeypatch.setattr(digest_rate_limits, "observe", observe)
+    digesting.at(monkeypatch, 7)
+    assert main(NUDGE) == 0 and calls == []
+    config = digesting.config / "digest.toml"
+    config.write_text(
+        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
+    )
+    assert main(NUDGE) == 0 and calls == []
+    digesting.at(monkeypatch, 9)
+    digesting.sender("echo unavailable >&2; exit 3")
+    assert main(NUDGE) == 0 and calls == [1]
+    pending = json.loads(digesting.progress.read_text())["pending"]["text"]
+    digesting.sender(digesting.record)
+    assert main(NUDGE) == 0 and calls == [1]
+    assert "\n".join(digesting.messages()[1:-1]) == pending
+    assert main(NUDGE) == 0 and calls == [1]
+
+
+def digest_report_rows(
+    case: str, started: datetime, socket: str, session: str
+) -> list[dict[str, object]]:
+    record: dict[str, object] = {
+        "protocol": 1,
+        "agent": "claude",
+        "running": True,
+        "remoteHost": None,
+        "process": {"pid": 100, "startedAt": started.isoformat()},
+        "session": {"id": "s1"},
+        "observedAt": "2020-01-02T00:00:00Z",
+        "activity": {"problem": "rate_limit"},
+    }
+    tmux = {
+        "matching_pane": {"socket": socket, "pane": "%3"},
+        "wrong_pane": {"socket": socket, "pane": "%4"},
+        "wrong_session": {"socket": socket, "pane": "%3", "sessionName": "other"},
+        "unprintable_session": {"socket": socket, "pane": "%3", "sessionName": session},
+        "empty_tmux": {},
+    }.get(case)
+    if tmux is not None:
+        record["tmux"] = tmux
+    if case == "duplicate":
+        return [record, record]
+    if case == "malformed":
+        return [record, {"protocol": 2}]
+    if case not in (
+        "competing_pid",
+        "unknown_running",
+        "malformed_running",
+        "unknown_host",
+        "other_generation",
+        "stopped_claim",
+    ):
+        return [record]
+    process: dict[str, object] = {"pid": 100}
+    if case == "other_generation":
+        process["startedAt"] = (started - timedelta(minutes=1)).isoformat()
+    other = {**record, "process": process, "session": {"id": "s2"}}
+    if case == "unknown_running":
+        del other["running"]
+    elif case == "malformed_running":
+        other["running"] = 0
+    elif case == "unknown_host":
+        del other["remoteHost"]
+    elif case == "stopped_claim":
+        other["running"] = False
+    return [record, other]
+
+
+@pytest.mark.parametrize(
+    ("case", "notice"),
+    [
+        ("matching", True),
+        ("duplicate", False),
+        ("malformed", False),
+        ("timeout", False),
+        ("missing_start", False),
+        ("competing_pid", False),
+        ("unknown_running", False),
+        ("malformed_running", False),
+        ("unknown_host", False),
+        ("other_generation", True),
+        ("stopped_claim", True),
+        ("matching_pane", True),
+        ("wrong_pane", False),
+        ("wrong_session", False),
+        ("unprintable_session", False),
+        ("empty_tmux", False),
+    ],
+)
+def test_digest_with_raw_service_and_binding_fixtures(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch, case: str, notice: bool
+) -> None:
+    config = digesting.config / "digest.toml"
+    config.write_text(
+        config.read_text().replace("[next]", 'rate_limit_sessions = ["sample"]\n[next]')
+    )
+    home = digesting.config.parents[1]
+    database = home / ".local/state/bellhop/bellhop.sqlite"
+    database.parent.mkdir(parents=True, exist_ok=True)
+    started = datetime(2020, 1, 1, tzinfo=UTC)
+    socket = str(home / "fixture.tmux")
+    session = "sam\tple" if case == "unprintable_session" else "sample"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE meta (key TEXT, value TEXT)")
+        db.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+        db.execute(
+            "CREATE TABLE bindings (agent TEXT, harness TEXT, session_id TEXT, state TEXT, tmux_target TEXT, pid INTEGER, app_server_pid INTEGER, process_started_at TEXT)"
+        )
+        db.execute(
+            "INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "sample",
+                "claude",
+                "s1",
+                "live",
+                shlex.join(("-S", socket, f"{session}:%3")),
+                100,
+                None,
+                started.isoformat(),
+            ),
+        )
+        if case == "missing_start":
+            db.execute(
+                "INSERT INTO bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("other", "claude", "s2", "live", None, 100, None, None),
+            )
+    database.chmod(0o600)
+    reports = digest_report_rows(case, started, socket, session)
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert isinstance(kwargs.get("env"), Mapping) and kwargs["env"]["HOME"] == str(home)  # type: ignore[index]
+        if argv == ["bellhop", "agents", "--read-only", "--json"]:
+            body = {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "agents": [
+                    {
+                        "agent": "sample",
+                        "configured": True,
+                        "harness": "claude",
+                        "binding": {"state": "live", "session_id": "s1"},
+                    }
+                ],
+            }
+        else:
+            assert argv == ["hooklinesinker", "sessions", "--json"]
+            if case == "timeout":
+                raise subprocess.TimeoutExpired(argv, 5)
+            body = {"protocol": 1, "sessions": reports, "problems": []}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        digest_rate_limits, "processes", lambda: {100: Process(1, started, "claude")}
+    )
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    text = "\n".join(digesting.messages())
+    assert ("sample: Last Claude turn was rate-limited" in text) is notice
+    assert "The plan, in order:" in text
+    assert calls == [
+        ["bellhop", "agents", "--read-only", "--json"],
+        ["hooklinesinker", "sessions", "--json"],
+    ]
+
+
+def test_due_digest_default_off_skips_observation(
+    digesting: Digesting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(*args: object) -> tuple[str, ...]:
+        pytest.fail("default-off digest called observation")
+
+    monkeypatch.setattr(digest_rate_limits, "observe", unexpected)
+    digesting.at(monkeypatch, 9)
+    assert main(NUDGE) == 0
+    assert "The plan, in order:" in digesting.messages()

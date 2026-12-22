@@ -37,6 +37,7 @@ from slimemold import (
     cycle_request_start,
     cycle_shutdown,
     cycle_start,
+    digest_rate_limits,
     digest_tasks,
     dispatch_observation,
     failure_preview,
@@ -850,6 +851,11 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 label,
                 merges,
                 tasks,
+                rate_limited=(
+                    digest_rate_limits.observe(settings.rate_limit_sessions, paths.env)
+                    if building and settings.rate_limit_sessions
+                    else ()
+                ),
             ),
             now,
         )

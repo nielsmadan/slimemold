@@ -472,3 +472,40 @@ def test_the_updates_part_keeps_to_its_share_and_counts_the_repositories_left_ou
     assert lines[-1] == f"and {12 - (len(lines) - 2)} more repositories"
     assert 2 < len(lines) < 14
     assert len("\n".join(lines)) <= 250
+
+
+def test_rate_limit_sessions_are_optional_and_validated(tmp_path: Path) -> None:
+    path = tmp_path / "digest.toml"
+    path.write_text('room = "digest"\nat = "08:00"\nrate_limit_sessions = ["alder"]\n')
+    assert load_settings(path, tmp_path).rate_limit_sessions == ("alder",)  # type: ignore[union-attr]
+    path.write_text('room = "digest"\nat = "08:00"\nrate_limit_sessions = ["alder", "alder"]\n')
+    with pytest.raises(ValueError):
+        load_settings(path, tmp_path)
+
+
+def test_rate_limit_notices_fit_without_changing_busy_digest() -> None:
+    busy = Sources(
+        {},
+        Backlog(
+            tuple(f"finished {n} " + "x" * 180 for n in range(50)),
+            tuple(f"{n} " + "y" * 180 for n in range(50)),
+        ),
+        {f"agent{n}": "## Next\n" + "z" * 500 for n in range(20)},
+    )
+    settings = DigestSettings("digest", time(8), (), Path(BOARD))
+    progress = Progress(None, {BOARD: []})
+    base = draft(settings, progress, busy, NOW).pending
+    with_notice = draft(
+        settings,
+        progress,
+        Sources(
+            busy.files,
+            busy.backlog,
+            busy.notes,
+            rate_limited=tuple(f"agent{n}" for n in range(100)),
+        ),
+        NOW,
+    ).pending
+    assert base is not None and with_notice is not None
+    assert with_notice.text.startswith(base.text)
+    assert len(with_notice.text) < 3500
