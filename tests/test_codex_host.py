@@ -1,3 +1,4 @@
+import ctypes
 import json
 import os
 import select
@@ -6,6 +7,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import sysconfig
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
@@ -17,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 
 from slimemold import codex_host as host
-from slimemold import codex_tool
+from slimemold import codex_tool, codex_transport
 from slimemold.codex_dispatch import DispatchHost
 from slimemold.codex_exit import CodexGeneration, capture, teardown_complete
 from slimemold.codex_pane import pane_root
@@ -271,6 +273,94 @@ def test_transport_requires_both_distinct_pipe_peers() -> None:
     assert not paired_pipes([{**worker[0], "t": "REG"}, worker[1]], server)
 
 
+@pytest.mark.parametrize(
+    ("command", "images", "pipes", "expected"),
+    [
+        ("/venv/python -I -m slimemold.codex_tool", (None, None), True, True),
+        (
+            "/framework/Python -I -m slimemold.codex_tool",
+            ("/framework/Python", "/framework/Python"),
+            True,
+            True,
+        ),
+        ("/framework/Python -I -m slimemold.codex_tool", (None, "/framework/Python"), True, False),
+        ("/framework/Python -I -m slimemold.codex_tool", ("/framework/Python", None), True, False),
+        (
+            "/framework/Python -I -m slimemold.codex_tool",
+            ("/framework/Python", "/other/Python"),
+            True,
+            False,
+        ),
+        (
+            "/framework/Python -I -m slimemold.codex_tool extra",
+            ("/framework/Python", "/framework/Python"),
+            True,
+            False,
+        ),
+        (
+            "/framework/Python -I -m slimemold.codex_tool",
+            ("/framework/Python", "/framework/Python"),
+            False,
+            False,
+        ),
+    ],
+)
+def test_native_tool_requires_exact_command_and_image(
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    images: tuple[str | None, str | None],
+    pipes: bool,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(
+        codex_transport,
+        "tool_command",
+        lambda: ["/venv/python", "-I", "-m", "slimemold.codex_tool"],
+    )
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=command))
+    monkeypatch.setattr(
+        codex_transport,
+        "executable_image",
+        lambda pid: images[0] if pid == os.getpid() else images[1],
+    )
+    monkeypatch.setattr(codex_transport, "files", lambda *a, **k: [])
+    monkeypatch.setattr(codex_transport, "paired_pipes", lambda *_: pipes)
+    assert native_tool(123456, 123457) is expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "length", "expected"),
+    [
+        (b"/framework/Python", 17, "/framework/Python"),
+        (b"/framework/Python", 0, None),
+        (b"/framework/Python", 16, None),
+        (b"/" + b"x" * 4094, 4095, None),
+        (b"relative", 8, None),
+        (b"/invalid\xff", 9, None),
+    ],
+)
+def test_executable_image_rejects_invalid_os_results(
+    monkeypatch: pytest.MonkeyPatch, raw: bytes, length: int, expected: str | None
+) -> None:
+    def pidpath(pid: int, buffer: ctypes.Array[ctypes.c_char], size: int) -> int:
+        assert pid == 123 and size == 4096
+        ctypes.memmove(buffer, raw, len(raw))
+        return length
+
+    monkeypatch.setattr(
+        ctypes, "CDLL", lambda _: SimpleNamespace(proc_pidpath=Mock(side_effect=pidpath))
+    )
+    assert codex_transport.executable_image(123) == expected
+
+
+def test_executable_image_refuses_unavailable_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(_: str) -> object:
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(ctypes, "CDLL", unavailable)
+    assert codex_transport.executable_image(123) is None
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin pipe endpoints")
 def test_native_tool_requires_real_pipes_to_expected_parent(tmp_path: Path) -> None:
     cmd = [sys.executable, "-I", "-m", "slimemold.codex_tool"]
@@ -284,7 +374,19 @@ def test_native_tool_requires_real_pipes_to_expected_parent(tmp_path: Path) -> N
             reply = os.read(tool.stdout.fileno(), 1024)
             assert reply, "Codex tool closed stdout before answering ping"
             assert json.loads(reply) == {"jsonrpc": "2.0", "id": 1, "result": {}}
+            if sysconfig.get_config_var("PYTHONFRAMEWORK"):
+                image = codex_transport.executable_image(os.getpid())
+                assert image and codex_transport.executable_image(tool.pid) == image
+                observed = subprocess.run(
+                    ["/bin/ps", "-ww", "-p", str(tool.pid), "-o", "command="],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=2,
+                ).stdout.strip()
+                assert observed == " ".join([image, *cmd[1:]])
             assert native_tool(tool.pid, os.getpid())
+            assert not native_tool(tool.pid, tool.pid)
         finally:
             tool.kill()
     with (

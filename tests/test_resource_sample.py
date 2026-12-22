@@ -3,6 +3,7 @@ import errno
 import os
 import socket
 import struct
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -298,13 +299,18 @@ def test_descriptor_reading_rejects_reuse_during_observation(native: Mock) -> No
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires native macOS process APIs")
 def test_native_collector_observes_an_owned_live_process_and_its_sockets() -> None:
-    snapshot = sampling.collect()
+    with subprocess.Popen(["/bin/sleep", "30"]) as child:
+        try:
+            snapshot = sampling.collect()
+            observed = next(process for process in snapshot.processes if process.pid == child.pid)
+            assert observed.executable == "sleep"
+        finally:
+            child.terminate()
     pid = os.getpid()
     current = next(process for process in snapshot.processes if process.pid == pid)
     assert current.uid == os.geteuid()
     assert current.parent == os.getppid()
     assert current.rss_bytes > 0
-    assert current.executable == os.path.basename(os.path.realpath(sys.executable))
     assert sampling.boot_identity() == snapshot.boot
     assert snapshot.awake is not None and 0 < snapshot.awake <= snapshot.elapsed
 
