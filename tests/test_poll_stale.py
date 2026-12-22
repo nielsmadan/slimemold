@@ -491,6 +491,60 @@ def test_a_claim_removed_after_the_first_look_stops_the_message(
     assert not claimed.ledger.exists()
 
 
+@pytest.mark.parametrize("moment", ["before the first look", "after the first look"])
+@pytest.mark.parametrize("edit", ["lead", "off", "damaged"])
+def test_poll_settings_changed_after_the_list_was_stored_hold_new_messages(
+    board: Nudged, monkeypatch: pytest.MonkeyPatch, moment: str, edit: str
+) -> None:
+    whole = board.config.read_text()
+    moved = whole.replace("lead-r", "alder")
+    round_, look = cli.run_idle_round, poll_stale.advance
+
+    def change() -> None:
+        if edit == "off":
+            board.config.unlink()
+        else:
+            board.config.write_text(moved if edit == "lead" else "{")
+
+    def idle(*args: Any) -> bool:
+        change()
+        return round_(*args)
+
+    def advance(*args: Any) -> object:
+        found = look(*args)
+        change()
+        return found
+
+    with monkeypatch.context() as patch:
+        if moment == "before the first look":
+            patch.setattr(cli, "run_idle_round", idle)
+        else:
+            patch.setattr(poll_stale, "advance", advance)
+        assert board.run() == 0
+    assert board.nudges() == []
+    board.config.write_text(moved)
+    assert board.run() == 0
+    assert [to for to, _ in board.nudges()] == ["alder"]
+
+
+def test_a_receipt_is_settled_when_the_poll_settings_changed(
+    board: Nudged, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board.wake, board.handed = "pending", "bh_0123456789ab"
+    assert board.run() == 0
+    board.receipts[0]["ping_state"] = "sent"
+    round_ = cli.run_idle_round
+
+    def idle(*args: Any) -> bool:
+        board.config.write_text(board.config.read_text().replace("lead-r", "alder"))
+        return round_(*args)
+
+    monkeypatch.setattr(cli, "run_idle_round", idle)
+    assert board.run() == 0
+    assert told(board)["pending"] == []
+    assert [to for to, _ in board.nudges()] == ["lead-r"]
+
+
 def test_a_pull_request_claimed_after_the_last_read_waits_for_the_next_one(
     board: Nudged, capsys: Capture
 ) -> None:

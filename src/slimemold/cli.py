@@ -3011,9 +3011,9 @@ def run_stale_round(
     path = state / poll_stale.NAME
 
     def look() -> StaleView | None:
-        if not listed:
-            return None
         try:
+            if not listed or load_poll(config) != delivery.settings:
+                return None
             inputs = stale_inputs(config, state, delivery.settings)
             return None if inputs is None else (stale_view(inputs, state), inputs.stored)
         except (OSError, ValueError):
