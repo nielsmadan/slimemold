@@ -455,6 +455,93 @@ def test_a_pull_request_waiting_for_the_owner_goes_to_the_room(
     assert world.dms == []
 
 
+ROOM = "o/n#7 waits for your review: https://github.com/o/n/pull/7"
+
+
+def asked(head: str = "h1", mergeable: str = "MERGEABLE") -> Pull:
+    return pull(
+        head=head,
+        mergeable=mergeable,
+        requested=frozenset({"maintainer"}),
+        reviews=(Review("rev", "APPROVED", head),),
+    )
+
+
+def look(world: World, found: Pull) -> list[str]:
+    before = len(world.alerts)
+    world.pulls = (found,)
+    assert world.run() == 0
+    return [key for _, key, _ in world.alerts[before:]]
+
+
+def test_a_ready_pull_request_in_conflict_goes_to_its_agent_and_not_to_the_room(
+    world: World,
+) -> None:
+    assert world.run() == 0
+    assert look(world, asked(mergeable="CONFLICTING")) == []
+    conflict = (
+        "From the clock, about pull requests:\n- o/n#7 conflicts with its base branch: "
+        "https://github.com/o/n/pull/7"
+    )
+    assert world.dms == [("lead", conflict)]
+    assert world.memory().pending == ()
+
+
+@pytest.mark.parametrize("mergeable", ["MERGEABLE", "UNKNOWN"])
+def test_a_ready_pull_request_with_no_remembered_conflict_goes_to_the_room(
+    world: World, mergeable: str
+) -> None:
+    assert world.run() == 0
+    world.pulls = (asked(mergeable=mergeable),)
+    assert world.run() == 0
+    assert world.alerts == [("alerts", "n-pr-7-review", ROOM)]
+    assert world.dms == []
+
+
+def test_a_queued_room_notice_is_not_sent_while_the_conflict_stands(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert world.run() == 0
+    world.refuse = ServiceError("alert command: no route")
+    assert look(world, asked()) == []
+    assert [(n.kind, n.key) for n in world.memory().pending] == [("maintainer", "n-pr-7-review")]
+    world.refuse = None
+    capsys.readouterr()
+    assert look(world, asked(mergeable="CONFLICTING")) == []
+    withdrawn = [row["trigger"] for row in lines(capsys) if row["status"] == "withdrawn"]
+    assert withdrawn == ["poll:o/n#7:maintainer:1"]
+    assert world.memory().pending == ()
+    assert look(world, asked(mergeable="UNKNOWN")) == []
+    assert look(world, asked()) == ["n-pr-7-review-2"]
+    assert look(world, asked()) == []
+
+
+def test_a_sent_room_notice_is_repeated_only_for_a_new_head_after_a_conflict(
+    world: World,
+) -> None:
+    assert world.run() == 0
+    assert look(world, asked()) == ["n-pr-7-review"]
+    assert look(world, asked(mergeable="CONFLICTING")) == []
+    assert look(world, asked(mergeable="UNKNOWN")) == []
+    assert look(world, asked()) == []
+    assert look(world, asked("h2", "CONFLICTING")) == []
+    assert look(world, asked("h2", "UNKNOWN")) == []
+    assert look(world, asked("h2")) == ["n-pr-7-review-2"]
+
+
+def test_a_remembered_conflict_holds_through_unknown_until_github_reports_it_gone(
+    world: World,
+) -> None:
+    assert world.run() == 0
+    assert look(world, asked(mergeable="CONFLICTING")) == []
+    for _ in range(3):
+        assert look(world, asked(mergeable="UNKNOWN")) == []
+        assert world.memory().repos["o/n"].pulls[7].conflicted
+    assert look(world, asked()) == ["n-pr-7-review"]
+    assert not world.memory().repos["o/n"].pulls[7].conflicted
+    assert [to for to, _ in world.dms] == ["lead"]
+
+
 @pytest.mark.parametrize("command", ["relative", "/srv/helpers/../alert"])
 def test_an_invalid_room_sender_preserves_its_notice_without_blocking_a_dm(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], command: str

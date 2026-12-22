@@ -326,12 +326,17 @@ def steward_first(repo: Repo, involved: bool) -> bool:
     return repo.review == STEWARD and not (involved and repo.requested == ALONE)
 
 
+def in_conflict(pull: Pull, seen: Seen) -> bool:
+    return pull.mergeable == "CONFLICTING" or (pull.mergeable == "UNKNOWN" and seen.conflicted)
+
+
 def waits_for_maintainer(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
     steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     involved = involves_maintainer(settings, repo, pull, seen)
     approved = decided_on_head(pull, steward) and steward is not None and steward.state == APPROVED
     ready = (
         not pull.draft
+        and not in_conflict(pull, seen)
         and pull.checks in ("SUCCESS", None)
         and (approved or not steward_first(repo, involved))
     )
