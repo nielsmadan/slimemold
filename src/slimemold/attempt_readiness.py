@@ -113,6 +113,17 @@ def update(
         return updated
 
 
+def record_start_failure(directory: Path, attempt: str, reason: str) -> Exchange:
+    checked_id(attempt, "attempt ID")
+    with transaction(directory, initialize=False) as db:
+        require_attempt(db, attempt)
+        exchange = load_exchange(db, attempt, None)
+        if exchange.result().state != "waiting":
+            return exchange
+        db.execute("UPDATE attempt_readiness SET failure=? WHERE attempt_id=?", (reason, attempt))
+        return replace(exchange, failure=reason)
+
+
 TRANSPORTS = {
     "pi": ("pi-extension",),
     "codex": ("codex-app-server",),

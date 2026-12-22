@@ -3,12 +3,13 @@ import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import overload
 from uuid import UUID
 
-from slimemold import failed_start, service_policy
+from slimemold import codex_start_failure, failed_start, service_policy
 from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
@@ -24,6 +25,7 @@ from slimemold.attempt_readiness import (
     check_readiness,
     create_exchange,
     load_exchange,
+    record_start_failure,
     saved_exchange,
 )
 from slimemold.codex_transport import control_path, terminal_socket
@@ -328,6 +330,28 @@ def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] |
     return (row[0], row[1]) if row is not None else None
 
 
+def record_refusal(
+    directory: Path,
+    attempt: str,
+    agent: str,
+    roots: Mapping[Kind, Generation],
+    *,
+    deadline: int | None,
+) -> None:
+    if deadline is None:
+        return
+    reason = codex_start_failure.read_failure(
+        directory, attempt, agent, roots.get(Kind.CODEX_SERVER)
+    )
+    if reason is not None:
+        recorded = record_start_failure(directory, attempt, reason)
+        if recorded.failure == reason:
+            with suppress(OSError):
+                (directory / codex_start_failure.DIRECTORY / f"{attempt}.json").unlink(
+                    missing_ok=True
+                )
+
+
 @overload
 def _try_start(
     directory: Path, receipt: str, attempt_id: str, launcher: FleetLauncher, deadline: int | None
@@ -405,4 +429,5 @@ def _try_start(
         if saved_deadline is not None and time.time() >= saved_deadline:
             return StartResult(attempt_id, None)
         roots = launch_roots(directory, attempt_id, *launch)
+    record_refusal(directory, attempt_id, agent, roots, deadline=deadline)
     return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))
