@@ -8,7 +8,8 @@ import pytest
 
 from slimemold import cli, poll_updates
 from slimemold.clock_io import ServiceError, Services, request
-from slimemold.poll import Merge, Pull, Snapshot, branch_name
+from slimemold.poll import WITHHELD, Merge, Pull, Repo, Snapshot, branch_name
+from slimemold.poll_memory import Notice
 from test_poll_send import World, pull
 
 HEAD = "abc123def456" * 3 + "abcd"
@@ -439,3 +440,26 @@ def test_newer_round_between_summaries_holds_the_remaining_sender(clock: Clock) 
     assert [(n.kind, n.tries) for n in clock.ledger().pending] == [("update-stuck", 0)]
     assert clock.run() == 0
     assert (len(clock.dms), clock.ledger().pending) == (1, ())
+
+
+def test_a_queued_update_notice_is_held_while_the_checks_are_unknown() -> None:
+    item = poll_updates.Observation("o/n", 42, poll_updates.RED, HEAD, "stable/v1.0_rc-2")
+    waiting = Notice("lead", poll_updates.RED, "o/n", 42, HEAD)
+    ledger = poll_updates.Ledger(("update-bot",), (item,), (waiting,))
+    repos = [Repo("o/n", "lead", (), "steward", ())]
+    unknown = Snapshot("m", "SUCCESS", None, (replace(BOT, checks=WITHHELD),), ())
+    held = poll_updates.refresh(ledger, "o/n", unknown, NOW)
+    assert held.observations == (replace(item, readable=False),)
+    after, ready = poll_updates.advance(held, repos, {"o/n": unknown}, "o/n")
+    assert (after.pending, ready, after.observations) == ((waiting,), (), held.observations)
+    green = Snapshot("m", "SUCCESS", None, (replace(BOT, checks="SUCCESS"),), ())
+    cleared = poll_updates.refresh(ledger, "o/n", green, NOW)
+    assert poll_updates.advance(cleared, repos, {"o/n": green}, None)[0].pending == ()
+    red = Snapshot("m", "SUCCESS", None, (BOT,), ())
+    again = poll_updates.refresh(held, "o/n", red, NOW)
+    assert poll_updates.advance(again, repos, {"o/n": red}, "o/n")[1] == (waiting,)
+
+
+def test_unknown_checks_make_no_update_observation() -> None:
+    assert poll_updates.finding("o/n", replace(BOT, checks=WITHHELD), NOW) is None
+    assert poll_updates.finding("o/n", replace(STUCK, checks=WITHHELD), NOW) is None

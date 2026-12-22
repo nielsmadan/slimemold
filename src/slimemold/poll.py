@@ -8,6 +8,7 @@ from pathlib import Path
 from slimemold.layout import valid_name
 
 FAILED = ("FAILURE", "ERROR")
+WITHHELD = "WITHHELD"
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
 DECIDED = (APPROVED, CHANGES)
 STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
@@ -224,6 +225,14 @@ class Snapshot:
     closed: tuple[Closed, ...] = ()
     closed_cut_at: str | None = None
     merged_cut_at: str | None = None
+
+    @property
+    def withheld_commits(self) -> int:
+        commits = [
+            (self.main, self.main_checks),
+            *((pull.head, pull.checks) for pull in self.pulls),
+        ]
+        return len({commit for commit, state in commits if state == WITHHELD})
 
 
 @dataclass(frozen=True)
@@ -534,17 +543,25 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
     return replace(memory, pulls={**memory.pulls, event.number: undone.get(event.kind, seen)})
 
 
+def main_stands(snapshot: Snapshot, event: Event) -> bool | None:
+    if snapshot.main != event.mark:
+        return False
+    return None if snapshot.main_checks == WITHHELD else snapshot.main_checks in FAILED
+
+
 def stands(
     settings: Settings, repo: Repo, snapshot: Snapshot, memory: RepoMemory, event: Event
 ) -> bool | None:
     if event.kind == "merged":
         return True
     if event.kind == "red-main":
-        return snapshot.main == event.mark and snapshot.main_checks in FAILED
+        return main_stands(snapshot, event)
     pull = next((pull for pull in snapshot.pulls if pull.number == event.number), None)
     if pull is None:
         return None if snapshot.truncated else False
     if not pull.complete or (event.kind == "conflict" and pull.mergeable == "UNKNOWN"):
+        return None
+    if pull.checks == WITHHELD and event.kind in ("red", "maintainer"):
         return None
     return pull_stands(settings, repo, pull, memory.pull_state(pull.number), event)
 
@@ -555,6 +572,17 @@ def with_claims(memory: RepoMemory, claims: Mapping[int, str | None]) -> RepoMem
         for number, agent in claims.items()
     }
     return replace(memory, pulls={**memory.pulls, **claimed})
+
+
+def withheld_line(repo: Repo, snapshot: Snapshot) -> dict[str, object] | None:
+    if not snapshot.withheld_commits:
+        return None
+    return {
+        "event": "poll",
+        "status": "checks-withheld",
+        "repo": repo.slug,
+        "commits": snapshot.withheld_commits,
+    }
 
 
 def describe(event: Event) -> dict[str, object]:
@@ -621,6 +649,9 @@ def survey(
         )
         outcome = observe(settings, repo, memory, turns, snapshot)
         turns = outcome.turns
+        if (withheld := withheld_line(repo, snapshot)) is not None:
+            failed = True
+            lines.append(withheld)
         if outcome.unread or snapshot.truncated:
             lines.append(
                 {

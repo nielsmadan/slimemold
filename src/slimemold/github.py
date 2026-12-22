@@ -4,12 +4,14 @@ import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
 
 from slimemold import reviewed_merges
 from slimemold.poll import (
+    WITHHELD,
     Closed,
     Listed,
     Merge,
@@ -170,12 +172,21 @@ def own_workflow(run: object) -> bool:
     return isinstance(run, dict) and run["event"] in OWN_EVENTS
 
 
+class Unreadable:
+    pass
+
+
+UNREADABLE = Unreadable()
+
+
 def rollup(commit: Mapping[str, object]) -> str | None:
     state = commit["statusCheckRollup"]
-    if state is not None and state["state"] not in CHECKS:  # type: ignore[index]
+    if state is not None and state is not UNREADABLE and state["state"] not in CHECKS:  # type: ignore[index]
         raise Unexpected("unknown check state")
     if unstartable(commit):
         return "FAILURE"
+    if state is UNREADABLE:
+        return WITHHELD
     return None if state is None else str(state["state"])  # type: ignore[index]
 
 
@@ -345,11 +356,47 @@ def suites_withheld(error: object) -> bool:
     )
 
 
+def rollup_withheld(error: object) -> tuple[object, ...] | None:
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return None
+    match error.get("path"):
+        case ["repository", "defaultBranchRef", "target", "statusCheckRollup"] as path:
+            return tuple(path)
+        case [
+            "repository",
+            "open",
+            "nodes",
+            int(index),
+            "commits",
+            "nodes",
+            int(first),
+            "commit",
+            "statusCheckRollup",
+        ] as path if type(index) is int and index >= 0 and type(first) is int and first == 0:
+            return tuple(path)
+    return None
+
+
+def with_withheld(data: object, withheld: set[tuple[object, ...]]) -> object:
+    marked = deepcopy(data)
+    for path in withheld:
+        holder = marked
+        for key in path[1:-1]:
+            holder = holder[key]  # type: ignore[index]
+        if holder[path[-1]] is not None:  # type: ignore[index]
+            raise Unexpected("a withheld check state came with a value")
+        holder[path[-1]] = UNREADABLE  # type: ignore[index]
+    return marked
+
+
 def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T:
     try:
-        if not all(suites_withheld(error) for error in reply.get("errors") or ()):  # type: ignore[attr-defined]
+        errors = [e for e in reply.get("errors") or () if not suites_withheld(e)]  # type: ignore[attr-defined]
+        withheld = {rollup_withheld(error) for error in errors}
+        if None in withheld:
             raise Unexpected("it carries errors, so nothing was read from it")
-        return read(reply["data"]["repository"])  # type: ignore[index]
+        data = reply["data"]["repository"]  # type: ignore[index]
+        return read(with_withheld(data, withheld) if withheld else data)  # type: ignore[arg-type]
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
         reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None

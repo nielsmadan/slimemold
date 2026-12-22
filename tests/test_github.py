@@ -4,7 +4,7 @@ import io
 import json
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, closing
 from email.message import Message
 from pathlib import Path
@@ -904,3 +904,173 @@ def test_an_odd_merged_value_is_kept_out_of_the_listing(field: str, value: str) 
     else:
         assert found.merges[0].listed is not None
         assert found.merges[0].listed.head is None
+
+
+MAIN_ROLLUP = ["repository", "defaultBranchRef", "target", "statusCheckRollup"]
+HEAD_ROLLUP = [
+    "repository",
+    "open",
+    "nodes",
+    0,
+    "commits",
+    "nodes",
+    0,
+    "commit",
+    "statusCheckRollup",
+]
+
+
+def refused(*paths: Sequence[object], message: str = "private text") -> Callable[[Any], None]:
+    def refuse(reply: Any) -> None:
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["statusCheckRollup"] = None
+        head = node(reply)["commits"]["nodes"][0]["commit"]
+        head["statusCheckRollup"] = None
+        reply["errors"] = [{"type": "FORBIDDEN", "path": p, "message": message} for p in paths]
+
+    return refuse
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        ([MAIN_ROLLUP], ("WITHHELD", None)),
+        ([HEAD_ROLLUP], (None, "WITHHELD")),
+        ([MAIN_ROLLUP, HEAD_ROLLUP], ("WITHHELD", "WITHHELD")),
+        ([MAIN_ROLLUP, MAIN_ROLLUP], ("WITHHELD", None)),
+    ],
+)
+def test_a_check_state_the_token_may_not_read_is_unknown_for_that_commit_only(
+    paths: list[list[Any]], expected: tuple[str | None, str | None]
+) -> None:
+    found = github.fetch("o/n", "t", lambda *_: changed(refused(*paths)))
+    assert (found.main, found.main_checks, found.pulls[0].checks) == ("m1", *expected)
+    assert (found.pulls[0].mergeable, found.merges[0].number) == ("CONFLICTING", 6)
+
+
+def test_a_commit_whose_check_state_was_not_refused_keeps_what_null_means() -> None:
+    found = github.fetch("o/n", "t", lambda *_: changed(refused(HEAD_ROLLUP)))
+    assert found.main_checks is None
+
+
+def test_the_unknown_state_is_counted_per_commit() -> None:
+    both = github.fetch("o/n", "t", lambda *_: changed(refused(MAIN_ROLLUP, HEAD_ROLLUP)))
+    one = github.fetch("o/n", "t", lambda *_: changed(refused(HEAD_ROLLUP)))
+    plain = github.fetch("o/n", "t", lambda *_: changed(lambda reply: None))
+    assert (both.withheld_commits, one.withheld_commits, plain.withheld_commits) == (2, 1, 0)
+
+
+def test_a_refused_check_state_is_still_a_failure_when_a_check_suite_could_not_start() -> None:
+    def broken(reply: Any) -> None:
+        refused(MAIN_ROLLUP, HEAD_ROLLUP)(reply)
+        suite = {**UNSTARTABLE, "workflowRun": {"event": "push"}}
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
+            "nodes": [suite]
+        }
+        node(reply)["commits"]["nodes"][0]["commit"]["checkSuites"] = {"nodes": [suite]}
+
+    found = github.fetch("o/n", "t", lambda *_: changed(broken))
+    assert (found.main_checks, found.pulls[0].checks) == ("FAILURE", "FAILURE")
+
+
+def test_a_refused_check_state_beside_withheld_check_suites_is_unknown() -> None:
+    def both(reply: Any) -> None:
+        refused(MAIN_ROLLUP)(reply)
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = None
+        reply["errors"].append({"type": "FORBIDDEN", "path": ["repository", "main", "checkSuites"]})
+
+    found = github.fetch("o/n", "t", lambda *_: changed(both))
+    assert (found.main_checks, found.pulls[0].checks) == ("WITHHELD", None)
+
+
+def test_the_updates_read_takes_a_refused_check_state_the_same_way() -> None:
+    def refusing(reply: Any) -> None:
+        refused(HEAD_ROLLUP)(reply)
+        node(reply).update(UPDATE)
+
+    found = github.fetch_with_updates("o/n", "t", lambda *_: changed(refusing))
+    assert found.pulls[0].checks == "WITHHELD"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP[:-1], "oid"]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:-1], "oid"]},
+        {"type": "FORBIDDEN", "path": ["repository", "open", "nodes", 0, "reviewRequests"]},
+        {"type": "NOT_FOUND", "path": MAIN_ROLLUP},
+        {"type": "NOT_FOUND", "path": HEAD_ROLLUP},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], 1, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], -1, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], False, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], "0", *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:6], 1, *HEAD_ROLLUP[7:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:6], False, *HEAD_ROLLUP[7:]]},
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP, "state"]},
+        {"type": "FORBIDDEN", "path": ["repository", "statusCheckRollup"]},
+        {"type": "FORBIDDEN", "path": ["repository", "merged", "nodes", 0, "statusCheckRollup"]},
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP[1:]]},
+        {"type": "FORBIDDEN", "path": "statusCheckRollup"},
+        {"type": "FORBIDDEN", "path": None},
+        {"type": "FORBIDDEN"},
+        {"path": MAIN_ROLLUP},
+        {"type": "forbidden", "path": MAIN_ROLLUP},
+        "FORBIDDEN statusCheckRollup",
+        None,
+    ],
+)
+def test_any_other_error_beside_a_refused_check_state_still_refuses_the_answer(
+    error: object,
+) -> None:
+    def mixed(reply: Any) -> None:
+        refused(MAIN_ROLLUP)(reply)
+        reply["errors"].append(error)
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.fetch("o/n", "t", lambda *_: changed(mixed))
+
+
+@pytest.mark.parametrize("path", [MAIN_ROLLUP, HEAD_ROLLUP])
+def test_a_refusal_for_a_check_state_that_came_with_a_value_refuses_the_answer(
+    path: list[object],
+) -> None:
+    def valued(reply: Any) -> None:
+        reply["errors"] = [{"type": "FORBIDDEN", "path": path}]
+        target = reply["data"]["repository"]["defaultBranchRef"]["target"]
+        target["statusCheckRollup"] = {"state": "SUCCESS"}
+
+    with pytest.raises(ValueError, match="a withheld check state came with a value"):
+        github.fetch("o/n", "t", lambda *_: changed(valued))
+
+
+@pytest.mark.parametrize("where", ["no-open", "empty-open", "null-node"])
+def test_a_refusal_naming_a_commit_that_is_not_in_the_answer_refuses_it(where: str) -> None:
+    def elsewhere(reply: Any) -> None:
+        refused(HEAD_ROLLUP)(reply)
+        opened = reply["data"]["repository"]["open"]
+        if where == "empty-open":
+            opened["nodes"] = []
+        elif where == "null-node":
+            opened["nodes"] = [None]
+        else:
+            del reply["data"]["repository"]["open"]
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.fetch("o/n", "t", lambda *_: changed(elsewhere))
+
+
+def test_a_refused_check_state_names_nothing_of_what_github_said() -> None:
+    def leaky(reply: Any) -> None:
+        refused(MAIN_ROLLUP, message="secret-token-text")(reply)
+        reply["errors"].append({"type": "FORBIDDEN", "path": "secret-token-text"})
+
+    with pytest.raises(ValueError, match="unexpected answer") as exc:
+        github.fetch("o/n", "t", lambda *_: changed(leaky))
+    assert "secret-token-text" not in str(exc.value)
+
+
+def test_a_repository_is_not_changed_by_marking_its_refused_commits() -> None:
+    reply = copy.deepcopy(REPLY)
+    refused(MAIN_ROLLUP, HEAD_ROLLUP)(reply)
+    before = copy.deepcopy(reply)
+    github.snapshot(reply)
+    assert reply == before
