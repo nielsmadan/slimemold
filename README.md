@@ -86,6 +86,8 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 
 When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
+Installation wrappers can opt in to the [packaged launcher core](docs/launcher.md) for the start check, harness arguments and launch identity. Installing the core does not select or replace a wrapper.
+
 ## Scheduler
 
 To publish the schedule, add `schedule_file = "jobs.schedule"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.
