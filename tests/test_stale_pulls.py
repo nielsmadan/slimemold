@@ -10,6 +10,7 @@ import pytest
 
 from slimemold import claims, cli, pull_list, stale_pulls
 from slimemold.poll import Closed, Merge, Pull, Snapshot
+from test_poll_idle import SYNC
 from test_poll_send import MAIN_HEAD, lines
 from test_pulls_cli import CONFIG, STARTED, Fleet, listed, opened
 
@@ -38,6 +39,8 @@ class Board(Fleet):
         self.config.parent.mkdir(parents=True)
         self.state = tmp_path / "xdg-state/slimemold/clock"
         self.config.write_text(CONFIG + SHARED)
+        self.sync = self.config.with_name("config.toml")
+        self.sync.write_text(SYNC)
         self.rule = self.config.with_name("stale-pulls.toml")
         self.rule.write_text("quiet_days = 3\n")
         self.parked = self.state / "parked.json"
@@ -262,12 +265,11 @@ def test_without_the_rule_file_nothing_is_known_stored_or_forgotten(
     assert board.parked.read_bytes() == kept
     board.parked.unlink()
     board.parked.with_name("parked.lock").unlink()
-    held = {p.name for p in board.state.iterdir()}
     assert board.run() == 0
-    assert {p.name for p in board.state.iterdir()} == held
+    assert list(board.state.glob("parked*")) == []
     board.rule.write_text("quiet_days = 3\n")
     assert board.run() == 0
-    assert {p.name for p in board.state.iterdir()} == held
+    assert list(board.state.glob("parked*")) == []
 
 
 def ended_by_close(pull: Pull) -> Snapshot:

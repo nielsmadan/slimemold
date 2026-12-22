@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -127,6 +127,17 @@ def observed_claims(
         },
     }
     return resolved, tuple(sorted(ambiguous))
+
+
+def agent_now(settings: Settings, current: Claims) -> Callable[[Repo, int], str | None]:
+    observed, ambiguous = observed_claims(settings, current)
+
+    def agent(repo: Repo, number: int) -> str | None:
+        if repo.lead or (repo.slug, number) in ambiguous:
+            return repo.lead
+        return observed.get(repo.slug, {}).get(number)
+
+    return agent
 
 
 def retired_finding_targets(settings: Settings, current: Claims, snapshot: Snapshot) -> Claims:

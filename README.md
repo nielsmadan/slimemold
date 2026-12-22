@@ -316,12 +316,13 @@ sample = "~/team/notes/sample.md"
 
 `room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to seven parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to eight parts:
 
 - **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. By default, the entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** By default, the items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
 - **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), while `updates.toml` exists: the first two updates with their number and why they wait, a count of the rest, and a note when the repository could not be read, has more open pull requests than were read, or was last read more than 26 hours ago. A line stays within 80 characters by naming fewer updates, down to the bare count, never by dropping the count or a note; so at least two repositories are named, and further ones are counted. The part is left out when nothing waits, and repeats each day until the updates are merged or closed.
+- **Open without progress.** Stale and parked pull requests, while `stale-pulls.toml` exists; [its section](#in-the-digest) shows the part.
 - **Merged without review by the maintainer after an independent review.** With [reviewed merge summaries](#reviewed-merge-summaries) enabled, the heading uses the configured maintainer label. A line such as `project: #129, #131` lists the merges whose opening summary says the maintainer was not needed and a closer look was. A separate line such as `project: no readable summary on #140` accounts for a missing or malformed summary. Only numbers printed in a delivered digest count as reported. The section has 450 characters, including its heading and overflow count. Numbers that do not fit wait for the next digest, as do the numbers in an undeliverable digest. An empty section is omitted.
 - **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
 - **Last Claude turns that were rate-limited.** An optional notice for named agents, shown only when the session reporter and live binding agree.
@@ -347,7 +348,7 @@ Keys must match `[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}`. Titles drop backticks and non
 
 A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
 
-Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
+Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The shares of a day with every part add up to 3,496. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
 
 To include last-turn rate limits, set `rate_limit_sessions = ["sample"]` (up to 50 distinct names) in `digest.toml` before any table headings. For each named configured Bellhop Claude agent whose current live binding and reporter agree, the digest says “Last Claude turn was rate-limited” when that marker is present. The observation can be unavailable, and does not establish an active quota, reset time or recovery. A saved retry keeps its original text. The notice uses up to 250 characters of space left after the other sections and counts omitted names when space permits. The clock must find `hooklinesinker` on its service PATH. Observation failures are reported on stderr.
 
@@ -393,7 +394,7 @@ review = "maintainer"
 
 `dev` and `review` are the GitHub accounts the agents write and review as, `maintainer` the person whose review protected changes wait for, and `alerts_room` the [alert sender's destination](#alerts) for that person. `[reviewers]` lists, per agent, the agents that may review its pull requests. `review` at the top and `[reviewers]` are needed only while some repository is `steward`, which is also what a repository without a `review` line is; with every repository set to `author` or `maintainer` both can be left out, and then only `maintainer`'s reviews are read. Each repository has either a `lead`, the one agent its pull requests belong to, or `owners`, the agents that share it. `review` is `steward` (the default: an agent from `[reviewers]` reviews), `maintainer` (only that person reviews) or `author` (the author reviews its own change and no agent is asked; that person is still told when requested on a pull request, as soon as its checks pass, and the author still hears of a review that asks for changes; for that person it behaves as `requested = "alone"` does, so a `requested` line has to be removed from such a repository). `requested` says what happens to a pull request in a `steward` repository on which `maintainer` is a requested reviewer: `after` (the default) has an agent review first and then tells that person, and `alone` asks no agent and tells that person once checks pass, for a repository where some paths are that person's alone. `merged` names agents that are told about every merge, besides the pull request's own agent (the lead, or whoever claimed it). Two repositories may not share a name under different owners, since the room's keys use the name alone.
 
-Pull request findings cover changes opened by `dev` and, when enabled, [dependency updates](#dependency-updates). One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID:
+Pull request findings cover changes opened by `dev` and, when enabled, [dependency updates](#dependency-updates). One line of JSON is printed per finding, with its `kind`, the repository and number, the agents it would go `to`, the `alert` key when it would go to the room instead, and a `trigger` ID. `stale` has one line per agent, [described below](#asking-the-agent):
 
 | `kind` | When | Once per | To |
 |---|---|---|---|
@@ -407,6 +408,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `task-pickup` | the configured command lists a waiting task | task UID and recipient, until the UID leaves the list | the agent for its area, or the triage recipient |
 | `worker-idle` | a verified worker with an open task, no claimed PR and intact launch processes has been idle for the configured interval | idle period | the agent that made the task request |
+| `stale` | a pull request had no update for `quiet_days`, is not parked and does not wait for the maintainer; only with [`stale-pulls.toml`](#stale-pull-requests) | last update and agent, and again after each further `quiet_days` | the pull request's agent, all of its own in one message |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-spore) supplies a recipient for PR findings |
 
@@ -493,7 +495,7 @@ The 14-day window is applied again when the command runs, so the closed and merg
 
 ### Stale pull requests
 
-A pull request that nobody touches is easy to lose. To have the list say which ones are, put `stale-pulls.toml` beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)):
+A pull request that nobody touches is easy to lose. To have the list say which ones are, their agents asked about them and the [daily digest](#daily-digest) name them, put `stale-pulls.toml` beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)):
 
 ```toml
 quiet_days = 3
@@ -516,11 +518,51 @@ The reason is one line of plain text: control characters and line breaks become 
 
 A parked pull request stays parked until it is unparked. There is no expiry. Unparking an old one makes it stale at once. The parking is forgotten when the poll sees the pull request closed or merged, when a complete read no longer shows it open, and when its repository leaves `poll.toml`. A pull request that is merely missing from a read that failed or was cut stays parked.
 
-The poll reads the 50 most recently updated open pull requests of a repository. With more than 50 open, the quietest are the ones left out: they are neither shown nor called stale, a parking they have is kept, and they cannot be parked anew. The repository's `complete` is `false` then.
+The poll reads the 50 most recently updated open pull requests of a repository. With more than 50 open, the quietest are the ones left out: they are neither shown nor called stale nor asked about, a parking they have is kept, and they cannot be parked anew. The repository's `complete` is `false` then.
 
 Parking is kept in `parked.json` in the clock's state directory, apart from `pulls.json`, and the two are joined when `slimemold pulls` runs. A `parked.json` or a rule file that cannot be read is named in `warnings` and by `pr park`, and left alone. The poll then prints one `stale-pulls-error` line and otherwise runs as usual, its exit code included.
 
-Rolling back to `4d81f6c` or `a8bc52b` needs nothing removed: they ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` alone.
+#### Asking the agent
+
+Each `slimemold poll --apply` ends by sending every agent that has stale pull requests one Callboard DM with all of them, oldest first:
+
+```text
+From the clock: these pull requests have had no update for 3 days or more.
+- owner/gadgets#12: 9 days, waits for its merge: https://github.com/owner/gadgets/pull/12
+- owner/gadgets#15: 4 days, its checks failed: https://github.com/owner/gadgets/pull/15
+For each one, do one of these: continue it, park it with a reason (slimemold pr park <url> --reason "<why it waits>"), or close it.
+```
+
+Days are whole days, rounded down. With a single pull request the command holds its URL. A message names at most 15; the rest follow with the next run. The clock closes, labels and comments on nothing.
+
+- **How often:** a pull request is told once, then again after each further `quiet_days` without an update. An update starts both times over. A new agent is told once, also inside that time.
+- **The first run tells.** Whatever is stale when the rule file arrives is in the first messages. `slimemold poll` prints them beforehand, one line for each agent, with the `text` and the `triggers`. The preview judges the list that the last `slimemold poll --apply` stored and does not look at pauses or restart windows. If that list, the rule file or the parking cannot be read, or no list is stored yet, it prints `stale-pulls-error` instead, with its exit code unaffected.
+- **Who gets it:** the agent the pull request has at that moment, as for parking: the repository's `lead`, or the agent whose claim stands, if it is in `clock_recipients` of the sync config, which this needs. For any other the run and the preview print `recipient-removed` with the `target`, and nothing is sent. A pull request that nobody claims, or whose claims name different agents, is not told to anybody, even while the list still shows its last agent. One claimed since the last read waits for the next run.
+- **Before each message** the rule file, the parking, the claims, the recipients, the clock policy, the pause and the restart window are read again. What changed in between is respected; a message that no longer applies is withdrawn. If `poll.toml` is no longer what it was when the run started, the run sends no further message; the next one lists and asks with the new settings.
+- **Failures:** a message that could not be delivered is tried again on the next two runs and does not count as told. After the third failure the run fails once, naming the agent and the pull requests. That counts as told, so the next try is `quiet_days` later. A message that Callboard stored is not written again while its ring is on the way, however long that takes; the quiet time then counts from its delivery. The digest shows the pull request meanwhile.
+
+The message is the narrower of the two. It rests only on a repository that this run read completely and on a list that this run could store. If storing it failed (`pulls-error`), nobody is asked, but a message already stored is still followed to its receipt. It also skips a pull request whose `checks` are `unknown`, since such a one might be waiting for the maintainer. The list and the digest still show both: a list may show what was last known, with the time of the read, but an agent should not be asked to act on it.
+
+What was told is kept in `poll-stale.json` in the clock's state directory, with its own lock `stale.lock`: agent, last update, time and round for each pull request, and no titles. An entry goes when its pull request ends. A file that cannot be read, or is over 1 MiB, is left alone; nothing is sent and the run fails with `stale-nudge-error` until it is repaired or removed, also after the rule file is gone. After a removal every stale pull request is told once more.
+
+#### In the digest
+
+While the rule file exists, the digest has one part for stale and parked pull requests. This one is at its limit:
+
+```text
+Open without progress:
+gadgets#12: 9 days, alder
+widgets#3: 6 days, no agent, read 30h ago
+gadgets#15: 4 days, alder
+gadgets#9: 14 days, birch, parked: waits for the upstream release that fixes th…
+and 3 more parked
+```
+
+Stale ones come first, then parked ones, each oldest first. A line is cut at 80 characters; the full reason is in `slimemold pulls --json`. The part has 300 characters. It takes 150 from the plan and 150 from what comes next, and only on a day it appears. What does not fit is counted. If the rule file, the list or the parking cannot be read, the part is one sentence that says so. A digest that was saved and is sent again keeps its text.
+
+#### Going back
+
+Rolling back to `fb07c6e`, `7d52f35`, `4d81f6c` or `a8bc52b` needs nothing removed. `fb07c6e` and `7d52f35` keep the list values and the parking and send no messages. All four ignore `poll-stale.json` and `stale.lock`, and send a saved digest unchanged. The older two also ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither of those two can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` and `poll-stale.json` alone, except that a message already stored is followed until its receipt is settled.
 
 ### Dependency updates
 
@@ -557,21 +599,22 @@ With `--apply`, each finding is sent once:
 - **Standalone messages:** Each `red-main`, `update-red` and `update-stuck` gets its own DM with the repository, kind, link, full commit, checks link and task key. The task key uses the lowercase repository name and is omitted if it exceeds 64 characters or fails dispatch’s name check. The target branch is included when its name passes a conservative ASCII ref check. The recipient can pass the whole message on unchanged.
 - **Waiting tasks:** one DM per recipient lists up to 15 task keys with their permitted tags. See [Waiting tasks](#waiting-tasks).
 - **Idle workers:** each `worker-idle` gets its own DM with the dispatch task, attempt ID and idle minutes.
+- **Stale pull requests:** one DM per agent and run lists up to 15 of its own. See [Asking the agent](#asking-the-agent).
 - **Other findings to an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
 - **To the room:** a pull request waiting for `maintainer` is one message under its key, so the [alert sender](#alerts) can deduplicate retries.
 - **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) goes to that worker's session, not to its lead. See [A spore's own pull request](#a-spores-own-pull-request).
-- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency, idle-worker and waiting-task notifications can send on their first qualifying observation.
+- **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency, idle-worker, waiting-task and stale notifications can send on their first qualifying observation.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
-- **GitHub and idle-worker delivery failures:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. For GitHub findings, an agent outside `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
+- **Delivery failures of GitHub findings, idle workers and stale pull requests:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. For GitHub findings, an agent outside `clock_recipients` counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
 - **Waiting:** nothing is sent to an agent whose scheduled restart is near, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
 - **Unclaimed:** the `owners` are told once, on the third run a pull request is still unclaimed.
 - **Faults:** a repository whose answer is refused or makes no sense fails the run, which the failed-run alert reports. The same fault on the next runs is only logged, so a standing fault alerts once.
 - **Withheld checks:** when the token may not read the check state of some commits (the paragraph on the token below), the run still reads, delivers and remembers everything else in that repository, treats those commits' checks as unknown, and writes one `checks-withheld` line per such repository, with `commits` for how many commits were affected and no text from GitHub. A commit with unknown checks produces no `red`, `red-main`, `maintainer`, `update-red` or `update-stuck` finding and is not listed as an update with no checks. A `red` or `red-main` notice already told is not forgotten and is not told again, and one still waiting to be sent, as is a `maintainer` or an update notice, waits for as long as the state stays unknown (the other findings of that repository go out meanwhile); all are handled as usual once the state can be read again. A review is still asked for, since unknown is not failed. The first run that meets it fails like any other fault (it is stored in `poll.json` under `faults`), the same fault on later runs is only logged, and the fault clears once a read has none. The preview (without `--apply`) prints the same line and exits 1 on every run that meets it, since it keeps no faults. A commit that is withheld and also has a check suite that could not start counts as failed and is not counted in `commits`. The operator's remedy is to grant the token read access to commit statuses (checks) on that repository.
 - **GitHub away:** an unreachable GitHub is a line in the log and the run succeeds. After an hour without any answer the room gets one message.
-- **History:** each sent GitHub or idle-worker finding is a row in the run history with its `trigger` ID, so `slimemold trace <trigger>` shows who was told.
+- **History:** each sent GitHub, idle-worker or stale finding is a row in the run history with its `trigger` ID, so `slimemold trace <trigger>` shows who was told.
 
-Without `--apply` the poll leaves its state untouched and sends nothing. It prints current GitHub findings, including previously reported findings. Idle-worker and task previews omit settled notices.
+Without `--apply` the poll leaves its state untouched and sends nothing. It prints current GitHub findings, including previously reported findings. Idle-worker, task and stale previews omit settled notices.
 
 Before rolling back to a build without update notifications, remove the `notify` key from `updates.toml`. That build ignores `poll-updates.json` and reads the other state files as before. It delivers a waiting `red-main` in its original format.
 

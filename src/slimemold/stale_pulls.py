@@ -1,7 +1,7 @@
 import json
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -63,6 +63,28 @@ def parked_of(value: object) -> Parked:
     return Parked(reason, at, by)
 
 
+def decode_rows[T](
+    repos: Mapping[str, Mapping[str, object]], row_of: Callable[[object], T]
+) -> dict[str, dict[int, T]]:
+    if not all(
+        SLUG.fullmatch(slug) and all(NUMBER.fullmatch(number) for number in pulls)
+        for slug, pulls in repos.items()
+    ):
+        raise ValueError("unexpected pull request")
+    return {
+        slug: {int(number): row_of(value) for number, value in pulls.items()}
+        for slug, pulls in repos.items()
+    }
+
+
+def encode_rows(rows: Mapping[str, Mapping[int, object]]) -> dict[str, object]:
+    return {
+        slug: {str(number): dict(vars(pulls[number])) for number in sorted(pulls)}
+        for slug, pulls in rows.items()
+        if pulls
+    }
+
+
 def decode(data: object) -> dict[str, dict[int, Parked]]:
     if (
         not isinstance(data, dict)
@@ -71,16 +93,7 @@ def decode(data: object) -> dict[str, dict[int, Parked]]:
         or data["version"] != VERSION
     ):
         raise ValueError("unexpected version")
-    repos = data["repos"]
-    if not all(
-        SLUG.fullmatch(slug) and all(NUMBER.fullmatch(number) for number in pulls)
-        for slug, pulls in repos.items()
-    ):
-        raise ValueError("unexpected pull request")
-    return {
-        slug: {int(number): parked_of(value) for number, value in pulls.items()}
-        for slug, pulls in repos.items()
-    }
+    return decode_rows(data["repos"], parked_of)
 
 
 def load(path: Path) -> dict[str, dict[int, Parked]]:
@@ -95,12 +108,7 @@ def load(path: Path) -> dict[str, dict[int, Parked]]:
 
 
 def encode(held: Store) -> dict[str, object]:
-    repos = {
-        slug: {str(number): asdict(pulls[number]) for number in sorted(pulls)}
-        for slug, pulls in held.items()
-        if pulls
-    }
-    return {"version": VERSION, "repos": repos}
+    return {"version": VERSION, "repos": encode_rows(held)}
 
 
 def save(path: Path, held: Store) -> None:
@@ -151,12 +159,14 @@ def still_open(found: Entry | None, number: int) -> bool:
     return row.state in OPEN if row is not None else not found.complete
 
 
-def remaining(held: Store, settings: Settings, stored: Mapping[str, Entry]) -> Store:
+def remaining[T](
+    held: Mapping[str, Mapping[int, T]], settings: Settings, stored: Mapping[str, Entry]
+) -> Mapping[str, Mapping[int, T]]:
     slugs = {repo.slug.lower(): repo.slug for repo in settings.repos}
     return {
         slug: {
-            number: parked
-            for number, parked in pulls.items()
+            number: kept
+            for number, kept in pulls.items()
             if still_open(stored.get(slugs[slug]), number)
         }
         for slug, pulls in held.items()
@@ -172,6 +182,43 @@ def quiet(days: int, found: Entry, item: Item) -> bool:
 
 def stale(days: int, found: Entry, item: Item, parked: Parked | None) -> bool:
     return quiet(days, found, item) and parked is None and item.waiting_for.kind != "maintainer"
+
+
+def days_quiet(found: Entry, item: Item) -> int:
+    return max(0, (found.read_at or 0) - item.updated_at) // DAY
+
+
+@dataclass(frozen=True)
+class Standing:
+    repo: str
+    number: int
+    days: int
+    agent: str | None
+    read_at: int
+    reason: str | None = None
+
+
+def standing(
+    settings: Settings, stored: Mapping[str, Entry], held: Store, quiet_days: int
+) -> tuple[Standing, ...]:
+    rows: list[tuple[bool, int, Standing]] = []
+    for repo in settings.repos:
+        found = stored.get(repo.slug, Entry(None, False, ()))
+        for item in found.pulls:
+            parked = find(held, repo.slug, item.number)
+            if item.state in OPEN and (parked or stale(quiet_days, found, item, parked)):
+                row = Standing(
+                    repo.slug,
+                    item.number,
+                    days_quiet(found, item),
+                    item.agent,
+                    found.read_at or 0,
+                    None if parked is None else parked.reason,
+                )
+                rows.append((parked is not None, item.updated_at, row))
+    return tuple(
+        row for *_, row in sorted(rows, key=lambda r: (r[0], r[1], r[2].repo, r[2].number))
+    )
 
 
 def facts(*, rule: Path, store: Path) -> tuple[Facts, list[str]]:
