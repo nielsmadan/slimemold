@@ -1,5 +1,5 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -8,7 +8,7 @@ from slimemold.alerts import counted
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
 from slimemold.leftover_alerts import read_file
-from slimemold.poll import Settings
+from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import LINES, MORE, TRIES
 from slimemold.poll_memory import Notice, pending_notice
 from slimemold.pull_list import Entry, Item, url
@@ -74,7 +74,7 @@ def view(
     parked: stale_pulls.Store,
     *,
     quiet_days: int,
-    since: int,
+    agent_now: Callable[[Repo, int], str | None],
 ) -> View:
     sure: dict[Key, Stale] = {}
     unsure: set[Key] = set()
@@ -85,11 +85,12 @@ def view(
             cut[repo.slug.lower()] = frozenset(item.number for item in found.pulls)
         for item in found.pulls:
             held = stale_pulls.find(parked, repo.slug, item.number)
-            if item.agent is None or not stale_pulls.stale(quiet_days, found, item, held):
+            agent = agent_now(repo, item.number) if item.agent is not None else None
+            if agent is None or not stale_pulls.stale(quiet_days, found, item, held):
                 continue
             key = repo.slug.lower(), item.number
-            if found.complete and (found.read_at or 0) >= since and item.checks != "unknown":
-                sure[key] = Stale(repo.slug, item.agent, item, days_quiet(found, item))
+            if found.complete and item.checks != "unknown":
+                sure[key] = Stale(repo.slug, agent, item, days_quiet(found, item))
             else:
                 unsure.add(key)
     return View(quiet_days, sure, frozenset(unsure), cut)

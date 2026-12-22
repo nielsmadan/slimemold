@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from slimemold import claims as pull_claims
 from slimemold import cli, poll_stale, pull_list, service_policy
 from slimemold.alerts import lock
 from slimemold.clock_io import ServiceError
@@ -426,6 +427,107 @@ def test_a_claimed_pull_request_is_nudged_at_its_claimant(board: Nudged) -> None
     board.agent = "alder"
     assert board.pr("claim", "o/shared#7", "--config", str(board.config)) == board.run() == 0
     assert [to for to, _ in board.nudges()] == ["alder"]
+
+
+@pytest.fixture
+def claimed(board: Nudged) -> Nudged:
+    board.read = {**board.read, "o/read": snapshot(), "o/shared": board.unclaimed}
+    board.agent = "alder"
+    assert board.pr("claim", "o/shared#7", "--config", str(board.config)) == 0
+    return board
+
+
+@pytest.mark.parametrize(
+    "claims", [None, {}, {"O/Shared": {7: "lead-r"}, "o/shared": {7: "alder"}}]
+)
+def test_a_listed_agent_whose_claim_no_longer_stands_is_not_nudged(
+    claimed: Nudged, capsys: Capture, claims: dict[str, dict[int, str]] | None
+) -> None:
+    claimed.recipients("lead-r")
+    assert claimed.run() == 0
+    assert claimed.nudges() == []
+    path = claimed.state / pull_claims.NAME
+    path.unlink()
+    if claims is not None:
+        pull_claims.save(path, claims)
+    claimed.recipients("lead-r", "alder")
+    claimed.later(60)
+    capsys.readouterr()
+    assert claimed.preview() == 0
+    assert nudge_lines(capsys) == []
+    assert claimed.run() == 0
+    assert claimed.nudges() == []
+    assert claimed.park("o/shared#7") == 1
+    capsys.readouterr()
+    assert claimed.show() == 0
+    listed = json.loads(capsys.readouterr().out)["repos"]
+    shared = next(r for r in listed if r["repo"] == "o/shared")["pulls"][0]
+    assert (shared["agent"], shared["stale"]) == ("alder", True)
+
+
+def test_a_waiting_message_follows_the_claim(claimed: Nudged, capsys: Capture) -> None:
+    claimed.refuse = ServiceError("fixture")
+    assert claimed.run() == 0
+    claimed.refuse = None
+    pull_claims.save(claimed.state / pull_claims.NAME, {"o/shared": {7: "lead-r"}})
+    capsys.readouterr()
+    assert claimed.run() == 0
+    assert [to for to, _ in claimed.nudges()] == ["lead-r"]
+
+
+def test_a_claim_removed_after_the_first_look_stops_the_message(
+    claimed: Nudged, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = poll_stale.advance
+
+    def advance(*args: Any) -> object:
+        found = real(*args)
+        (claimed.state / pull_claims.NAME).unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(poll_stale, "advance", advance)
+    assert claimed.run() == 0
+    assert claimed.nudges() == []
+    assert not claimed.ledger.exists()
+
+
+def test_a_pull_request_claimed_after_the_last_read_waits_for_the_next_one(
+    board: Nudged, capsys: Capture
+) -> None:
+    board.read = {**board.read, "o/read": snapshot(), "o/shared": board.unclaimed}
+    assert board.run() == 0
+    board.agent = "alder"
+    assert board.pr("claim", "o/shared#7", "--config", str(board.config)) == 0
+    capsys.readouterr()
+    assert board.preview() == 0
+    assert nudge_lines(capsys) == []
+    assert board.run() == 0
+    assert [to for to, _ in board.nudges()] == ["alder"]
+
+
+def test_a_list_this_poll_could_not_store_asks_nobody_even_within_one_second(
+    board: Nudged, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board.rule.unlink()
+    assert board.run() == 0
+    board.rule.write_text("quiet_days = 3\n")
+    board.read["o/read"] = snapshot()
+    with monkeypatch.context() as patch:
+        patch.setattr(pull_list, "save", refuse_to_save)
+        assert board.run() == 0
+    assert board.nudges() == []
+
+
+def test_a_list_that_could_not_be_stored_still_settles_a_receipt(
+    board: Nudged, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board.wake, board.handed = "pending", "bh_0123456789ab"
+    assert board.run() == 0
+    board.receipts[0]["ping_state"] = "sent"
+    monkeypatch.setattr(pull_list, "save", refuse_to_save)
+    assert board.run() == 0
+    assert told(board)["pending"] == []
+    assert len(board.nudges()) == 1
 
 
 @pytest.mark.parametrize("doubt", ["down", "cut", "cut off", "withheld", "not stored"])

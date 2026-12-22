@@ -2059,24 +2059,26 @@ def run_poll_job(
             recipients = recipients & loaded.clock_recipients
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
     deadline = time.monotonic() + POLL_SECONDS
-    started = int(time.time())
-    result = ordinary_round(config, delivery, sink, deadline)
-    if result is None:
+    polled = ordinary_round(config, delivery, sink, deadline)
+    if polled is None:
         return 0
+    result, listed = polled
     idle_failed = run_idle_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     task_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     stale_failed = run_stale_round(
-        config, delivery, sink, deadline + POLL_SEND_SECONDS, since=started
+        config, delivery, sink, deadline + POLL_SEND_SECONDS, listed=listed
     )
     return int(bool(result) or idle_failed or stale_failed)
 
 
-def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> int | None:
+def ordinary_round(
+    config: Path, delivery: PollDelivery, sink: Sink, deadline: float
+) -> tuple[int, bool] | None:
     paths = delivery.paths
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
-                code, snapshots = poll_once(
+                code, snapshots, listed = poll_once(
                     delivery, sink, config.with_name(reviewed_merges.CONFIG)
                 )
                 # Reserve the update turn in survey order, then release poll.lock before any work.
@@ -2087,10 +2089,10 @@ def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: f
                     memory_file = locks.enter_context(memory_path.open("rb"))
                     saved = os.fstat(memory_file.fileno())
                 except BlockingIOError:
-                    return code
+                    return code, listed
                 except OSError as exc:
                     update_error(sink, "updates-unread", exc)
-                    return code
+                    return code, listed
         except BlockingIOError:
             sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
             return None
@@ -2102,7 +2104,7 @@ def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: f
         except (OSError, ValueError) as exc:
             update_error(sink, "update-notices-error", exc)
             failed = True
-    return int(bool(code) or failed)
+    return int(bool(code) or failed), listed
 
 
 def refresh_updates(
@@ -2198,7 +2200,7 @@ def update_round(
 
 def poll_once(
     delivery: PollDelivery, sink: Sink, review_config: Path
-) -> tuple[int, Mapping[str, Snapshot]]:
+) -> tuple[int, Mapping[str, Snapshot], bool]:
     now = time.time()
     state = delivery.paths.state_dir
     claims, finding_targets, diagnostics = poll_claim_inputs(delivery.settings, state)
@@ -2259,23 +2261,29 @@ def poll_once(
     except (OSError, ValueError) as exc:
         update_error(sink, "reviewed-merges-error", exc)
         review_failed = True
+    reading = pull_list.Reading(
+        settings=delivery.settings,
+        seen={slug: repo.pulls for slug, repo in memory.repos.items()},
+        claims=claims,
+        finding_targets=finding_targets or {},
+        snapshots=found.snapshots,
+        read_at=read_at,
+        label=label,
+        now=int(time.time()),
+    )
+    listed = store_pull_list(state, reading, sink, review_config.with_name(stale_pulls.CONFIG))
+    return int(found.failed or delivery_failed or review_failed), found.snapshots, listed
+
+
+def store_pull_list(state: Path, reading: pull_list.Reading, sink: Sink, switch: Path) -> bool:
+    listed = False
     try:
-        reading = pull_list.Reading(
-            settings=delivery.settings,
-            seen={slug: repo.pulls for slug, repo in memory.repos.items()},
-            claims=claims,
-            finding_targets=finding_targets or {},
-            snapshots=found.snapshots,
-            read_at=read_at,
-            label=label,
-            now=int(time.time()),
-        )
         stored = keep_pull_list(state / pull_list.NAME, reading, sink)
-        switch = review_config.with_name(stale_pulls.CONFIG)
-        forget_parked(delivery.settings, stored, sink, switch=switch, state=state)
+        listed = True
+        forget_parked(reading.settings, stored, sink, switch=switch, state=state)
     except Exception as exc:  # noqa: BLE001
         update_error(sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}")))
-    return int(found.failed or delivery_failed or review_failed), found.snapshots
+    return listed
 
 
 def keep_pull_list(
@@ -2433,6 +2441,7 @@ def worker_reach(delivery: PollDelivery, until: float) -> poll_worker_send.Reach
 
 
 Stored = tuple[tuple[str, str], tuple[Notice, ...]]
+StaleView = tuple[poll_stale.View, Mapping[str, pull_list.Entry]]
 SEND_ERRORS = (Retained, RuntimeError, ValueError, OSError, subprocess.SubprocessError)
 
 
@@ -2951,9 +2960,14 @@ def stale_inputs(
     return StaleInputs(settings, quiet_days, parked, stored_pulls(settings, state))
 
 
-def stale_view(inputs: StaleInputs, since: int) -> poll_stale.View:
+def stale_view(inputs: StaleInputs, state: Path) -> poll_stale.View:
+    claims = pull_claims.load(state / pull_claims.NAME)
     return poll_stale.view(
-        inputs.settings, inputs.stored, inputs.parked, quiet_days=inputs.quiet_days, since=since
+        inputs.settings,
+        inputs.stored,
+        inputs.parked,
+        quiet_days=inputs.quiet_days,
+        agent_now=poll_worker.agent_now(inputs.settings, claims),
     )
 
 
@@ -2963,12 +2977,12 @@ def preview_stale(
     state = paths.state_dir
     try:
         inputs = stale_inputs(config, state, settings)
+        if inputs is None:
+            return False
+        seen = stale_view(inputs, state)
     except (ValueError, OSError) as exc:
         update_error(STDOUT, "stale-pulls-error", exc)
         return False
-    if inputs is None:
-        return False
-    seen = stale_view(inputs, 0)
     try:
         _, ready = poll_stale.advance(
             poll_stale.load(state / poll_stale.NAME), seen, int(time.time())
@@ -2991,28 +3005,31 @@ def preview_stale(
 
 
 def run_stale_round(
-    config: Path, delivery: PollDelivery, sink: Sink, deadline: float, *, since: int
+    config: Path, delivery: PollDelivery, sink: Sink, deadline: float, *, listed: bool
 ) -> bool:
     state = delivery.paths.state_dir
     path = state / poll_stale.NAME
 
-    def look() -> StaleInputs | None:
+    def look() -> StaleView | None:
+        if not listed:
+            return None
         try:
-            return stale_inputs(config, state, delivery.settings)
+            inputs = stale_inputs(config, state, delivery.settings)
+            return None if inputs is None else (stale_view(inputs, state), inputs.stored)
         except (OSError, ValueError):
             return None
 
     try:
-        inputs = look()
-        if inputs is None:
+        looked = look()
+        if looked is None:
             needed = poll_stale.awaits_receipt(path)
         else:
-            needed = bool(stale_view(inputs, since).sure) or path.exists()
+            needed = bool(looked[0].sure) or path.exists()
         if not needed:
             return False
         with alerts_lock(state / poll_stale.LOCK):
             queue = StaleQueue(path, poll_stale.load(path), sink)
-            send = partial(send_stale, look, since, queue)
+            send = partial(send_stale, look, queue)
             return deliver_queue(queue, send, delivery, deadline, "stale-nudge-error")
     except BlockingIOError:
         return False
@@ -3021,17 +3038,15 @@ def run_stale_round(
         return True
 
 
-def send_stale(
-    look: Callable[[], StaleInputs | None], since: int, queue: StaleQueue, posting: Posting
-) -> None:
+def send_stale(look: Callable[[], StaleView | None], queue: StaleQueue, posting: Posting) -> None:
     delivery = posting.delivery
 
     def refresh() -> tuple[poll_stale.View, tuple[Notice, ...]] | None:
-        inputs = look()
-        if inputs is None:
+        looked = look()
+        if looked is None:
             return None
-        seen = stale_view(inputs, since)
-        told = stale_pulls.remaining(queue.ledger.told, delivery.settings, inputs.stored)
+        seen, stored = looked
+        told = stale_pulls.remaining(queue.ledger.told, delivery.settings, stored)
         ledger, ready = poll_stale.advance(replace(queue.ledger, told=told), seen, int(time.time()))
         queue.keep(ledger)
         posting.pending = queue.ledger.pending
