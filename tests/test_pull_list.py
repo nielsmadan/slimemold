@@ -563,6 +563,41 @@ def test_a_stored_pull_request_with_a_bad_value_makes_the_file_unreadable(
     assert pull_list.previous(path, "dev", "Pat") == {}
 
 
+def test_a_stored_list_holding_unknown_checks_is_read_and_keeps_its_history(
+    settings: Settings, tmp_path: Path
+) -> None:
+    first = refreshed(
+        {},
+        reading(
+            settings,
+            snapshots={"o/project": snapshot(pulls=(pull(number=3),), merges=(merged(4, 2),))},
+            read_at={"o/project": NOW},
+        ),
+    )
+    path = tmp_path / pull_list.NAME
+    pull_list.save(path, first, "dev", "Pat")
+    data = json.loads(path.read_text())
+    (open_row,) = [p for p in data["repos"]["o/project"]["pulls"] if p["number"] == 3]
+    open_row["checks"] = "unknown"
+    path.write_text(json.dumps(data))
+    kept = pull_list.previous(path, "dev", "Pat")
+    assert sorted((p.number, p.checks) for p in kept["o/project"].pulls) == [
+        (3, "unknown"),
+        (4, "none"),
+    ]
+    behind = snapshot(
+        pulls=(pull(number=3),),
+        merges=(merged(9, 0),),
+        merges_cut=True,
+        merged_cut_at=iso(NOW - DAY),
+    )
+    later = refreshed(
+        kept,
+        reading(settings, snapshots={"o/project": behind}, read_at={"o/project": NOW + 300}),
+    )
+    assert sorted(p.number for p in later["o/project"].pulls) == [3, 4, 9]
+
+
 def test_a_missing_file_loads_as_nothing(tmp_path: Path) -> None:
     assert pull_list.load(tmp_path / pull_list.NAME, "dev") is None
     assert pull_list.previous(tmp_path / pull_list.NAME, "dev", "Pat") == {}
