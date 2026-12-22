@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from pathlib import Path
 
-from slimemold import reviewed_merges
+from slimemold import reviewed_merges, stale_pulls
+from slimemold.alerts import counted
 from slimemold.layout import valid_name
 from slimemold.updates import Entry, Leftover
 
@@ -25,6 +26,7 @@ NEXT_ROOM = 1200
 FILES_ROOM = 300
 UPDATES_ROOM = 250
 MERGES_ROOM = 450
+STALE_ROOM = 300
 UPDATES_OLD = 26 * 3600
 UPDATES_SHOWN = 2
 UPDATE_LINE = 80
@@ -38,6 +40,7 @@ WHY = {
 }
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
+STALE_UNREAD = "Pull requests open without progress could not be read."
 UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
 OPEN_ITEM = re.compile(r"(\d+)\. \*\*(.+?)\*\*(?: (\([^)]*\)))?")
 
@@ -75,6 +78,7 @@ class Sources:
     merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
     tasks: TaskBoard | None = None
     rate_limited: tuple[str, ...] = ()
+    standing: Sequence[stale_pulls.Standing] | None = ()
 
 
 @dataclass(frozen=True)
@@ -370,6 +374,35 @@ def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:
     return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
 
 
+def standing_line(row: stale_pulls.Standing, now: datetime) -> str:
+    age = int(now.timestamp()) - row.read_at
+    name = cut(row.repo.partition("/")[2] or row.repo, UPDATE_NAME)
+    words = [
+        counted(row.days, "day"),
+        row.agent or "no agent",
+        *([f"read {age // 3600}h ago"] if age >= UPDATES_OLD else []),
+        *([] if row.reason is None else [f"parked: {row.reason}"]),
+    ]
+    return cut(f"{name}#{row.number}: {', '.join(words)}", UPDATE_LINE)
+
+
+def standing_part(rows: Sequence[stale_pulls.Standing] | None, now: datetime) -> list[str]:
+    if rows is None:
+        return [STALE_UNREAD]
+    if not rows:
+        return []
+    heading = "Open without progress:"
+    lines = [standing_line(row, now) for row in rows]
+    kept = part(heading, lines, STALE_ROOM, "")[1]
+    left = [row.reason is None for row in rows[kept:]]
+    counts = [
+        *([f"{left.count(True)} more"] if left.count(True) else []),
+        *([f"{left.count(False)} more parked"] if left.count(False) else []),
+    ]
+    rest = [f"and {', '.join(counts)}"] if counts else []
+    return [heading, *lines[:kept], *rest]
+
+
 def merges_part(
     sources: Sources, reported: Sequence[str]
 ) -> tuple[list[str], list[str], list[str]]:
@@ -440,7 +473,9 @@ def draft(
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    room = OPEN_ROOM - (200 if merges else 0)
+    standing = standing_part(sources.standing, now)
+    given = STALE_ROOM // 2 if standing else 0
+    room = OPEN_ROOM - (200 if merges else 0) - given
     held: list[str] = []
     board: list[list[str]] = []
     if tasks := sources.tasks:
@@ -455,8 +490,9 @@ def draft(
     text = compose(
         [
             *board,
-            next_part(sources.notes, NEXT_ROOM - (250 if merges else 0)),
+            next_part(sources.notes, NEXT_ROOM - (250 if merges else 0) - given),
             updates_part(sources.updates, now),
+            standing,
             merges,
             files_part(added(based, files)),
         ],

@@ -46,6 +46,7 @@ from slimemold import (
     leftover_coverage,
     poll_idle,
     poll_memory,
+    poll_stale,
     poll_tasks,
     poll_updates,
     poll_worker,
@@ -836,6 +837,17 @@ def listed_merges(paths: ClockPaths) -> tuple[str | None, dict[str, reviewed_mer
         return None, {}
 
 
+def listed_standing(paths: ClockPaths) -> tuple[stale_pulls.Standing, ...] | None:
+    try:
+        found = stale_inputs(paths.config_home / "slimemold/poll.toml", paths.state_dir)
+    except (OSError, ValueError) as exc:
+        to_stderr(json.dumps(error_event("stale-pulls", exc)))
+        return None
+    if found is None:
+        return ()
+    return stale_pulls.standing(found.settings, found.stored, found.parked, found.quiet_days)
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
@@ -884,6 +896,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                     if building and settings.rate_limit_sessions
                     else ()
                 ),
+                standing=listed_standing(paths) if building else (),
             ),
             now,
         )
@@ -2012,7 +2025,8 @@ def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None)
         STDOUT.write(stamp(line, now))
     idle_failed = preview_idle(config, paths, recipients, deadline)
     task_preview(config, settings, paths, recipients, deadline + POLL_SEND_SECONDS)
-    return int(failed or idle_failed)
+    stale_failed = preview_stale(config, settings, paths, recipients)
+    return int(failed or idle_failed or stale_failed)
 
 
 @dataclass(frozen=True)
@@ -2045,12 +2059,16 @@ def run_poll_job(
             recipients = recipients & loaded.clock_recipients
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
     deadline = time.monotonic() + POLL_SECONDS
+    started = int(time.time())
     result = ordinary_round(config, delivery, sink, deadline)
     if result is None:
         return 0
     idle_failed = run_idle_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     task_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
-    return int(bool(result) or idle_failed)
+    stale_failed = run_stale_round(
+        config, delivery, sink, deadline + POLL_SEND_SECONDS, since=started
+    )
+    return int(bool(result) or idle_failed or stale_failed)
 
 
 def ordinary_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> int | None:
@@ -2469,7 +2487,9 @@ class Posting:
                 self.sink.write(stamp(row, self.now), notice.trigger_id)
         elif given_up:
             self.failed = True
-            reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}"
+            named = [n for n in given_up if n.kind == poll_stale.KIND]
+            pulls = f" ({poll_stale.refs(named)})" if named else ""
+            reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}{pulls}"
             self.note("gave-up", target=target, error=reason)
         else:
             self.note("send-failed", target=target, message=message, reason=error)
@@ -2760,10 +2780,13 @@ def run_idle_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: f
     switch = config.with_name(poll_idle.CONFIG)
     state = delivery.paths.state_dir
     try:
-        if not switch.exists() and not (state / poll_idle.NAME).exists():
+        path = state / poll_idle.NAME
+        if not switch.exists() and not path.exists():
             return False
         with alerts_lock(state / "worker-idle.lock"):
-            return deliver_idle(switch, delivery, sink, deadline)
+            queue = IdleQueue(path, poll_idle.load(path), sink)
+            send = partial(send_idle, switch, queue)
+            return deliver_queue(queue, send, delivery, deadline, "worker-idle-error")
     except BlockingIOError:
         return False
     except (OSError, ValueError) as exc:
@@ -2802,17 +2825,43 @@ class IdleQueue:
         poll_idle.save(self.path, self.ledger)
 
 
-def deliver_idle(switch: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
-    path = delivery.paths.state_dir / poll_idle.NAME
-    queue = IdleQueue(path, poll_idle.load(path), sink)
-    send_until = deadline - BOARD_SECONDS
-    posting = Posting(delivery, sink, queue.ledger.pending, queue.persist, time.time(), send_until)
-    groups = list(stored(queue.ledger.pending).items())
-    later = posting.reconcile(groups, (time.monotonic() + send_until) / 2)
+@dataclass
+class StaleQueue:
+    path: Path
+    ledger: poll_stale.Ledger
+    sink: Sink
+
+    def keep(self, current: poll_stale.Ledger) -> None:
+        if current == self.ledger:
+            return
+        triggers = {n.trigger_id for n in current.pending}
+        gone = [n for n in self.ledger.pending if n.trigger_id not in triggers]
+        poll_stale.save(self.path, current)
+        self.ledger = current
+        for n in gone:
+            self.sink.write(stamp(poll_memory.withdrawn(n), time.time()))
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        now = int(time.time())
+        self.ledger = poll_stale.settled(self.ledger, pending, finished, now)
+        poll_stale.save(self.path, self.ledger)
+
+
+def deliver_queue(
+    queue: IdleQueue | StaleQueue,
+    send: Callable[[Posting], None],
+    delivery: PollDelivery,
+    deadline: float,
+    status: str,
+) -> bool:
+    until = deadline - BOARD_SECONDS
+    pending = queue.ledger.pending
+    posting = Posting(delivery, queue.sink, pending, queue.persist, time.time(), until)
+    later = posting.reconcile(list(stored(pending).items()), (time.monotonic() + until) / 2)
     try:
-        send_idle(switch, queue, posting)
+        send(posting)
     except (OSError, ValueError) as exc:
-        update_error(sink, "worker-idle-error", exc)
+        update_error(queue.sink, status, exc)
         posting.failed = True
     posting.finish_receipts(later)
     if posting.pending != queue.ledger.pending:
@@ -2881,6 +2930,132 @@ def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
         if not watch.current():
             break
         posting.post(Letter(notice.to, (notice,), poll_idle.body(notice, fresh[key].minutes)))
+
+
+@dataclass(frozen=True)
+class StaleInputs:
+    settings: PollSettings
+    quiet_days: int
+    parked: stale_pulls.Store
+    stored: Mapping[str, pull_list.Entry]
+
+
+def stale_inputs(
+    config: Path, state: Path, settings: PollSettings | None = None
+) -> StaleInputs | None:
+    quiet_days = stale_pulls.load_quiet_days(config.with_name(stale_pulls.CONFIG))
+    if quiet_days is None:
+        return None
+    settings = settings or poll_settings(config)
+    parked = stale_pulls.load(state / stale_pulls.NAME)
+    return StaleInputs(settings, quiet_days, parked, stored_pulls(settings, state))
+
+
+def stale_view(inputs: StaleInputs, since: int) -> poll_stale.View:
+    return poll_stale.view(
+        inputs.settings, inputs.stored, inputs.parked, quiet_days=inputs.quiet_days, since=since
+    )
+
+
+def preview_stale(
+    config: Path, settings: PollSettings, paths: ClockPaths, allowed: frozenset[str] | None
+) -> bool:
+    state = paths.state_dir
+    try:
+        inputs = stale_inputs(config, state, settings)
+    except (ValueError, OSError) as exc:
+        update_error(STDOUT, "stale-pulls-error", exc)
+        return False
+    if inputs is None:
+        return False
+    seen = stale_view(inputs, 0)
+    try:
+        _, ready = poll_stale.advance(
+            poll_stale.load(state / poll_stale.NAME), seen, int(time.time())
+        )
+        recipients = idle_recipients(paths, allowed) if ready else frozenset()
+    except (ValueError, OSError) as exc:
+        to_stderr(json.dumps(error_event("poll", exc)))
+        return True
+    for agent in dict.fromkeys(n.to or "" for n in ready):
+        mine, waiting = poll_stale.batch(ready, agent)
+        shown = (
+            {"status": "preview", "to": [agent], "text": poll_stale.body(seen, mine, waiting)}
+            if agent in recipients
+            else {"status": "recipient-removed", "target": agent}
+        )
+        triggers = [n.trigger_id for n in mine]
+        line = {"event": "poll", "kind": poll_stale.KIND, **shown, "triggers": triggers}
+        STDOUT.write(stamp(line, time.time()))
+    return False
+
+
+def run_stale_round(
+    config: Path, delivery: PollDelivery, sink: Sink, deadline: float, *, since: int
+) -> bool:
+    state = delivery.paths.state_dir
+    path = state / poll_stale.NAME
+
+    def look() -> StaleInputs | None:
+        try:
+            return stale_inputs(config, state, delivery.settings)
+        except (OSError, ValueError):
+            return None
+
+    try:
+        inputs = look()
+        if inputs is None:
+            needed = poll_stale.awaits_receipt(path)
+        else:
+            needed = bool(stale_view(inputs, since).sure) or path.exists()
+        if not needed:
+            return False
+        with alerts_lock(state / poll_stale.LOCK):
+            queue = StaleQueue(path, poll_stale.load(path), sink)
+            send = partial(send_stale, look, since, queue)
+            return deliver_queue(queue, send, delivery, deadline, "stale-nudge-error")
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError) as exc:
+        update_error(sink, "stale-nudge-error", exc)
+        return True
+
+
+def send_stale(
+    look: Callable[[], StaleInputs | None], since: int, queue: StaleQueue, posting: Posting
+) -> None:
+    delivery = posting.delivery
+
+    def refresh() -> tuple[poll_stale.View, tuple[Notice, ...]] | None:
+        inputs = look()
+        if inputs is None:
+            return None
+        seen = stale_view(inputs, since)
+        told = stale_pulls.remaining(queue.ledger.told, delivery.settings, inputs.stored)
+        ledger, ready = poll_stale.advance(replace(queue.ledger, told=told), seen, int(time.time()))
+        queue.keep(ledger)
+        posting.pending = queue.ledger.pending
+        return seen, ready
+
+    first = refresh()
+    if first is None:
+        return
+    agents = dict.fromkeys(n.to for n in first[1])
+    for agent in posting.available(agents, lambda agent: agent):
+        allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+        hold = poll_send_gate(delivery, agent, allowed)
+        if hold is not None:
+            posting.note(hold, target=agent)
+            if hold == "paused":
+                break
+            continue
+        current = refresh()
+        if current is None:
+            break
+        seen, ready = current
+        mine, waiting = poll_stale.batch(ready, agent or "")
+        if mine and not posting.out_of_time():
+            posting.post(Letter(agent, mine, poll_stale.body(seen, mine, waiting)))
 
 
 TASK_ERRORS = (ValueError, OSError, TypeError, KeyError, RecursionError, OverflowError)

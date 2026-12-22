@@ -492,6 +492,7 @@ def test_a_finding_told_to_a_worker_is_traced_to_its_bellhop_message(
     status = query(tmp_path, capsys, "status")
     assert [agent["agent"] for agent in status["agents"]] == ["lead"]
     assert outcome_class("worker-ledger-unwritten") == "error"
+    assert outcome_class("stale-nudge-error") == "error"
     with closing(connect(tmp_path / NAME)) as db:
         event(db, 20, {**finding, "status": "sent", "worker": "spore-a", "key": "other"}, "t2")
         event(db, 21, {**waited, "key": key}, "t3")
