@@ -565,6 +565,7 @@ EXCLUDED = [
     "digest.toml",
     "config.toml",
     "digest-tasks.toml",
+    "work.toml",
     "worker-idle.toml",
     "leftover-alerts.toml",
     "leftover-coverage-alerts.toml",
