@@ -11,6 +11,7 @@ from slimemold.poll import Settings
 from slimemold.sync import replace_file
 
 NAME = "claims.json"
+LOCK = "claims.lock"
 PULL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,8})/?")
 Claims = Mapping[str, Mapping[int, str]]
 
@@ -59,9 +60,9 @@ def save(path: Path, claims: Claims) -> None:
 
 
 @contextmanager
-def locked(directory: Path, *, wait: bool = True) -> Iterator[None]:
+def locked(directory: Path, *, wait: bool = True, name: str = LOCK) -> Iterator[None]:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(directory / "claims.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         yield

@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from slimemold import poll, resource_delivery, rule_source, service_policy, updates
+from slimemold import poll, resource_delivery, rule_source, service_policy, stale_pulls, updates
 from slimemold.alerts import load_room
 from slimemold.sync import Settings, check_output_collisions
 
@@ -47,6 +47,7 @@ KINDS = {
     "alerts.toml": route_reader(load_room),
     "poll.toml": route_reader(poll.load_settings, poll_agents),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
+    stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
     updates.NAME: route_reader(updates.load_settings),
 }
 

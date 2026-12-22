@@ -478,7 +478,7 @@ def test_a_failed_read_keeps_the_last_good_one_and_says_so(settings: Settings) -
     assert second["o/project"].pulls == first["o/project"].pulls
     assert (second["o/shared"].read_at, second["o/shared"].complete) == (NOW, False)
     assert "o/guarded" not in second
-    document = pull_list.document(settings, second, NOW + 301)
+    document = pull_list.document(settings, second, NOW + 301, pull_list.unknown_facts, ())
     assert [(r["repo"], r["read_at"], r["complete"]) for r in document["repos"]] == [  # type: ignore[attr-defined]
         ("o/shared", NOW, False),
         ("o/project", NOW, False),
@@ -725,7 +725,7 @@ def test_merges_read_without_a_listing_are_found_by_the_next_list(settings: Sett
 
 
 def test_history_is_unknown_without_a_read(settings: Settings) -> None:
-    shown = pull_list.document(settings, {}, NOW)
+    shown = pull_list.document(settings, {}, NOW, pull_list.unknown_facts, ())
     assert [r["history_since"] for r in shown["repos"]] == [None] * 4  # type: ignore[attr-defined]
 
 
@@ -808,7 +808,7 @@ def test_the_document_applies_the_window_when_it_is_read(settings: Settings) -> 
     stored = {"o/project": read_once(settings, snapshot(merges=(merged(9, 14),)), NOW, {})}
 
     def project(now: int) -> dict[str, object]:
-        shown = pull_list.document(settings, stored, now)["repos"]
+        shown = pull_list.document(settings, stored, now, pull_list.unknown_facts, ())["repos"]
         return next(r for r in shown if r["repo"] == "o/project")  # type: ignore[attr-defined]
 
     assert [p["number"] for p in project(NOW)["pulls"]] == [9]  # type: ignore[attr-defined]
