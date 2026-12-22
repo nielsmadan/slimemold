@@ -1,8 +1,9 @@
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict
 
 from slimemold import reviewed_merges
 from slimemold.poll import (
@@ -34,7 +35,8 @@ COMMENT_LIMIT = 300
 LINE_LIMIT = 200
 RUNNING = ("PENDING", "EXPECTED")
 CHECKS = ("passing", "failing", "running", "none", "unknown")
-STATES = ("draft", "open", "closed", "merged")
+OPEN = ("draft", "open")
+STATES = (*OPEN, "closed", "merged")
 KINDS = ("maintainer", "reviewer", "checks", "conflict", "merge", "author", "nobody", "nothing")
 
 
@@ -227,7 +229,7 @@ def recent(pulls: Sequence[Item], now: int) -> tuple[Item, ...]:
         reverse=True,
     )[:CLOSED_LIMIT]
     merged = [p for p in pulls if p.state == "merged" and (p.merged_at or 0) >= since]
-    current = [p for p in pulls if p.state in ("draft", "open")]
+    current = [p for p in pulls if p.state in OPEN]
     return tuple(sorted((*current, *closed, *merged), key=lambda p: p.number, reverse=True))
 
 
@@ -301,20 +303,41 @@ def history_since(found: Entry, now: int) -> int | None:
     return None if found.covered_from is None else max(found.covered_from, now - WINDOW)
 
 
-def document(settings: Settings, stored: Mapping[str, Entry], now: int) -> dict[str, object]:
+class Marks(TypedDict):
+    stale: bool | None
+    parked: Mapping[str, object] | None
+
+
+Facts = Callable[[str, Entry, Item], Marks]
+
+
+def unknown_facts(_slug: str, _found: Entry, _item: Item) -> Marks:
+    return {"stale": None, "parked": None}
+
+
+def document(
+    settings: Settings,
+    stored: Mapping[str, Entry],
+    now: int,
+    facts: Facts,
+    warnings: Sequence[str],
+) -> dict[str, object]:
     absent = Entry(None, False, ())
     return {
         "schema_version": SCHEMA,
         "generated_at": now,
         "maintainer": settings.maintainer,
-        "warnings": [],
+        "warnings": list(warnings),
         "repos": [
             {
                 "repo": repo.slug,
                 "read_at": found.read_at,
                 "complete": found.complete,
                 "history_since": history_since(found, now),
-                "pulls": [asdict(p) for p in recent(found.pulls, now)],
+                "pulls": [
+                    {**asdict(p), **(facts(repo.slug, found, p) if p.state in OPEN else {})}
+                    for p in recent(found.pulls, now)
+                ],
             }
             for repo in settings.repos
             for found in (stored.get(repo.slug, absent),)

@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -57,6 +57,7 @@ from slimemold import (
     reviewed_merges,
     service_policy,
     spore_start,
+    stale_pulls,
     task_list,
     terminal,
     trace_links,
@@ -115,7 +116,7 @@ from slimemold.nudge import (
 )
 from slimemold.poll import Repo as PollRepo
 from slimemold.poll import Settings as PollSettings
-from slimemold.poll import Snapshot, describe, survey
+from slimemold.poll import Snapshot, describe, survey, watched
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
@@ -189,14 +190,25 @@ def add_poll(
         "--as-clock", action="store_true", help="read the clock's own config and state"
     )
     pulls.add_argument("--config", type=Path, help="poll config (interactive only)")
-    pr = commands.add_parser("pr", help="say that a pull request is the caller's")
-    claim = pr.add_subparsers(dest="pr_command", required=True).add_parser(
+    pr = commands.add_parser("pr", help="say whose a pull request is, or that it rightly waits")
+    actions = pr.add_subparsers(dest="pr_command", required=True)
+    claim = actions.add_parser(
         "claim",
         help="record a pull request as the calling agent's, or as the calling dispatched "
         "worker's in a repository that has a lead",
     )
-    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    park = actions.add_parser(
+        "park", help="say why a pull request of the calling agent waits, so it is not called stale"
+    )
+    unpark = actions.add_parser(
+        "unpark", help="end the parking of a pull request of the calling agent"
+    )
+    for command in (claim, park, unpark):
+        command.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
     claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+    park.add_argument(
+        "--reason", required=True, help="what it waits for, in one line; cut at 200 characters"
+    )
     for command in (poll, pulls, claim):
         command.add_argument("--state-dir", type=Path, help="clock state directory")
 
@@ -1563,6 +1575,21 @@ def run_spore_drop(args: argparse.Namespace) -> int:
     return 0
 
 
+def poll_settings(config: Path) -> PollSettings:
+    settings = load_poll(config)
+    if settings is None:
+        raise ValueError(f"the poll is off: {config} does not exist")
+    return settings
+
+
+def stored_pulls(settings: PollSettings, state: Path) -> dict[str, pull_list.Entry]:
+    path = state / pull_list.NAME
+    stored = pull_list.load(path, settings.dev)
+    if stored is None:
+        raise ValueError(f"{path}: no pull request list yet; the poll writes it")
+    return stored
+
+
 def poll_config_path() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return config_home / "slimemold" / "poll.toml"
@@ -1783,9 +1810,7 @@ def run_claim(args: argparse.Namespace) -> int:
     directory = clock_state_dir(args.state_dir)
     try:
         slug, number = pull_claims.parse(args.url)
-        settings = load_poll(args.config)
-        if settings is None:
-            raise ValueError(f"the poll is off: {args.config} does not exist")
+        settings = poll_settings(args.config)
         lead = next((r.lead for r in settings.repos if r.slug.lower() == slug.lower()), None)
         if lead is not None:
             owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
@@ -1802,6 +1827,91 @@ def run_claim(args: argparse.Namespace) -> int:
     claim = {"event": "claim", "status": status, "repo": slug, "number": number, "agent": agent}
     STDOUT.write(stamp(claim, time.time()))
     return 0
+
+
+def claimant(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> str:
+    path = state / pull_claims.NAME
+    observed, ambiguous = poll_worker.observed_claims(settings, pull_claims.load(path))
+    if (repo.slug, number) in ambiguous:
+        raise ValueError(f"{path}: the claims of {repo.slug}#{number} name different agents")
+    holder = observed.get(repo.slug, {}).get(number)
+    if holder is None:
+        raise ValueError(f"no agent has claimed {repo.slug}#{number}; its agent claims it first")
+    return holder
+
+
+def parking_agent(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> str:
+    holder = repo.lead or claimant(settings, repo, number, state)
+    rule = (
+        f"only {holder}, the agent of {repo.slug}#{number}, may park or unpark it, "
+        f"and a dispatched worker asks {holder}"
+    )
+    try:
+        agent = calling_agent()
+    except ValueError as exc:
+        raise ValueError(f"{exc}; {rule}") from None
+    if agent != holder:
+        raise ValueError(f"{agent} is calling; {rule}")
+    return agent
+
+
+def check_listed(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> None:
+    if not stale_pulls.listed_open(stored_pulls(settings, state), repo, number):
+        raise ValueError(
+            f"the list does not show {repo.slug}#{number} as open or draft; a new pull request "
+            "is listed after the next poll, and of more than 50 open ones only the 50 last updated"
+        )
+
+
+def run_park(args: argparse.Namespace) -> int:
+    return change_parking(args, args.reason)
+
+
+def run_unpark(args: argparse.Namespace) -> int:
+    return change_parking(args, None)
+
+
+def change_parking(args: argparse.Namespace, given: str | None) -> int:
+    state, config = clock_state_dir(None), poll_config_path()
+    path, switch = state / stale_pulls.NAME, config.with_name(stale_pulls.CONFIG)
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = poll_settings(config)
+        if stale_pulls.load_quiet_days(switch) is None:
+            raise ValueError(f"parking is off: {switch} does not exist")
+        repo = watched(settings, slug)
+        reason = None if given is None else stale_pulls.reason_text(given)
+        agent = parking_agent(settings, repo, number, state)
+        with stale_pulls.locked(state):
+            held = stale_pulls.load(path)
+            if reason is None:
+                after = stale_pulls.without_parked(held, repo.slug, number)
+            else:
+                check_listed(settings, repo, number, state)
+                parked = stale_pulls.Parked(reason, int(time.time()), agent)
+                after = stale_pulls.with_parked(held, repo.slug, number, parked)
+            if after != held:
+                stale_pulls.save(path, after)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pr {args.pr_command}: {printable(exc)}", file=sys.stderr)
+        return 1
+    done, same = ("unparked", "not-parked") if reason is None else ("parked", "already-parked")
+    kept = stale_pulls.find(after, repo.slug, number)
+    said = {
+        "event": args.pr_command,
+        "status": same if after == held else done,
+        "repo": repo.slug,
+        "number": number,
+        "agent": agent,
+        "parked": None if kept is None else asdict(kept),
+    }
+    STDOUT.write(stamp(said, time.time()))
+    return 0
+
+
+def run_pr(args: argparse.Namespace) -> int:
+    commands = {"claim": run_claim, "park": run_park, "unpark": run_unpark}
+    return commands[args.pr_command](args)
 
 
 def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot:
@@ -1987,8 +2097,8 @@ def refresh_updates(
         if current is None:
             path.unlink(missing_ok=True)
         return None
-    watched = {known.slug for known in settings.repos}
-    still = {slug: seen for slug, seen in listing.items() if slug in watched}
+    slugs = {known.slug for known in settings.repos}
+    still = {slug: seen for slug, seen in listing.items() if slug in slugs}
     try:
         updates.save(path, {**still, repo.slug: found}, bots)
     except OSError as exc:
@@ -2126,37 +2236,64 @@ def poll_once(
             label=label,
             now=int(time.time()),
         )
-        keep_pull_list(state / pull_list.NAME, reading, sink)
+        stored = keep_pull_list(state / pull_list.NAME, reading, sink)
+        switch = review_config.with_name(stale_pulls.CONFIG)
+        forget_parked(delivery.settings, stored, sink, switch=switch, state=state)
     except Exception as exc:  # noqa: BLE001
         update_error(sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}")))
     return int(found.failed or delivery_failed or review_failed), found.snapshots
 
 
-def keep_pull_list(path: Path, reading: pull_list.Reading, sink: Sink) -> None:
+def keep_pull_list(
+    path: Path, reading: pull_list.Reading, sink: Sink
+) -> dict[str, pull_list.Entry]:
     unlisted = sorted(slug for slug, found in reading.snapshots.items() if not found.has_listing)
     if unlisted:
         line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
         sink.write(stamp(line, reading.now))
     dev, label = reading.settings.dev, reading.label
     kept = pull_list.previous(path, dev, label)
-    pull_list.save(path, pull_list.refreshed(kept, reading), dev, label)
+    stored = pull_list.refreshed(kept, reading)
+    pull_list.save(path, stored, dev, label)
+    return stored
+
+
+def forget_parked(
+    settings: PollSettings,
+    stored: Mapping[str, pull_list.Entry],
+    sink: Sink,
+    *,
+    switch: Path,
+    state: Path,
+) -> None:
+    path = state / stale_pulls.NAME
+    try:
+        if stale_pulls.load_quiet_days(switch) is None or not path.exists():
+            return
+        with stale_pulls.locked(state, wait=False):
+            held = stale_pulls.load(path)
+            left = stale_pulls.remaining(held, settings, stored)
+            if left != held:
+                stale_pulls.save(path, left)
+    except BlockingIOError:
+        return
+    except (OSError, ValueError) as exc:
+        update_error(sink, "stale-pulls-error", exc)
 
 
 def run_pulls(args: argparse.Namespace) -> int:
     try:
         paths = clock_paths(args)
         config = args.config or paths.config_home / "slimemold/poll.toml"
-        settings = load_poll(config)
-        if settings is None:
-            raise ValueError(f"the poll is off: {config} does not exist")
-        path = paths.state_dir / pull_list.NAME
-        stored = pull_list.load(path, settings.dev)
-        if stored is None:
-            raise ValueError(f"{path}: no pull request list yet; the poll writes it")
+        settings = poll_settings(config)
+        facts, warnings = stale_pulls.facts(
+            rule=config.with_name(stale_pulls.CONFIG), store=paths.state_dir / stale_pulls.NAME
+        )
+        stored = stored_pulls(settings, paths.state_dir)
     except (ValueError, OSError) as exc:
         print(f"slimemold pulls: {printable(exc)}", file=sys.stderr)
         return 1
-    print(json.dumps(pull_list.document(settings, stored, int(time.time()))))
+    print(json.dumps(pull_list.document(settings, stored, int(time.time()), facts, warnings)))
     return 0
 
 
@@ -2970,7 +3107,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "trace": partial(run_query, args),
         "selfcheck": partial(run_selfcheck, args),
         "policy": run_start_check,
-        "pr": lambda: run_claim(args),
+        "pr": lambda: run_pr(args),
         "pulls": lambda: run_pulls(args),
         "dispatch": lambda: run_dispatch(args),
         "failure-preview": lambda: run_failure_preview(args),

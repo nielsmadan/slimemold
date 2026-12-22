@@ -41,6 +41,13 @@ class Settings:
     repos: tuple[Repo, ...]
 
 
+def watched(settings: Settings, slug: str) -> Repo:
+    repo = next((repo for repo in settings.repos if repo.slug.lower() == slug.lower()), None)
+    if repo is None:
+        raise ValueError(f"{slug} is not a repository the poll watches")
+    return repo
+
+
 def login(data: Mapping[str, object], key: str) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value or not value.replace("-", "").isalnum():

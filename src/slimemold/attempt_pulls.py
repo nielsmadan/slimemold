@@ -10,7 +10,7 @@ from slimemold import claims, github, retirement_record
 from slimemold.attempt_finish import Task, finish_writer, ready_caller
 from slimemold.attempt_readiness import Call
 from slimemold.dispatch import transaction
-from slimemold.poll import Repo, Settings
+from slimemold.poll import Repo, Settings, watched
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_pulls (
@@ -49,9 +49,7 @@ def pull_holder(db: sqlite3.Connection, slug: str, number: int) -> Task | None:
 
 
 def check_scope(settings: Settings, slug: str, task: Task) -> Repo:
-    repo = next((repo for repo in settings.repos if repo.slug.lower() == slug.lower()), None)
-    if repo is None:
-        raise ValueError(f"{slug} is not a repository the poll watches")
+    repo = watched(settings, slug)
     if not repo.owned_by(task.lead) or repo.slug.partition("/")[2].lower() != task.project:
         raise ValueError(
             f"{slug} is not the repository of this attempt's task "

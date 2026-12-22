@@ -1,0 +1,193 @@
+import json
+import re
+import tomllib
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from slimemold import claims
+from slimemold.layout import valid_name
+from slimemold.poll import Repo, Settings
+from slimemold.pull_list import OPEN, Entry, Facts, Item, Marks, plain, unknown_facts
+from slimemold.sync import replace_file
+
+CONFIG = "stale-pulls.toml"
+NAME = "parked.json"
+LOCK = "parked.lock"
+VERSION = 1
+DAY = 86400
+REASON_LIMIT = 200
+SLUG = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+NUMBER = re.compile(r"[1-9][0-9]{0,8}")
+
+
+def load_quiet_days(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="utf-8")
+        data = tomllib.loads(text)
+    except FileNotFoundError:
+        return None
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    days = data.get("quiet_days")
+    if data.keys() != {"quiet_days"} or type(days) is not int or days < 1:
+        raise ValueError(f"{path}: expected only quiet_days, a whole number of at least 1")
+    return days
+
+
+@dataclass(frozen=True)
+class Parked:
+    reason: str
+    at: int
+    by: str
+
+
+Store = Mapping[str, Mapping[int, Parked]]
+
+
+def parked_of(value: object) -> Parked:
+    if not isinstance(value, dict) or value.keys() != {"reason", "at", "by"}:
+        raise TypeError("unexpected shape")
+    reason, at, by = value["reason"], value["at"], value["by"]
+    if (
+        not isinstance(reason, str)
+        or not reason
+        or plain(reason, REASON_LIMIT) != reason
+        or type(at) is not int
+        or at < 0
+        or not isinstance(by, str)
+        or not valid_name(by)
+    ):
+        raise ValueError("unexpected value")
+    return Parked(reason, at, by)
+
+
+def decode(data: object) -> dict[str, dict[int, Parked]]:
+    if (
+        not isinstance(data, dict)
+        or data.keys() != {"version", "repos"}
+        or type(data["version"]) is not int
+        or data["version"] != VERSION
+    ):
+        raise ValueError("unexpected version")
+    repos = data["repos"]
+    if not all(
+        SLUG.fullmatch(slug) and all(NUMBER.fullmatch(number) for number in pulls)
+        for slug, pulls in repos.items()
+    ):
+        raise ValueError("unexpected pull request")
+    return {
+        slug: {int(number): parked_of(value) for number, value in pulls.items()}
+        for slug, pulls in repos.items()
+    }
+
+
+def load(path: Path) -> dict[str, dict[int, Parked]]:
+    try:
+        return decode(json.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        raise ValueError(
+            f"{path}: unreadable parked pull requests; nothing changed and the file left alone"
+        ) from None
+
+
+def encode(held: Store) -> dict[str, object]:
+    repos = {
+        slug: {str(number): asdict(pulls[number]) for number in sorted(pulls)}
+        for slug, pulls in held.items()
+        if pulls
+    }
+    return {"version": VERSION, "repos": repos}
+
+
+def save(path: Path, held: Store) -> None:
+    if not any(held.values()):
+        path.unlink(missing_ok=True)
+        return
+    replace_file(path, json.dumps(encode(held), sort_keys=True) + "\n")
+
+
+def locked(directory: Path, *, wait: bool = True) -> AbstractContextManager[None]:
+    return claims.locked(directory, wait=wait, name=LOCK)
+
+
+def reason_text(given: str) -> str:
+    text = plain(given, REASON_LIMIT)
+    if not text:
+        raise ValueError("expected a reason that says what the pull request waits for")
+    return text
+
+
+def find(held: Store, slug: str, number: int) -> Parked | None:
+    return held.get(slug.lower(), {}).get(number)
+
+
+def without_parked(held: Store, slug: str, number: int) -> Store:
+    if find(held, slug, number) is None:
+        return held
+    left = {n: parked for n, parked in held.get(slug.lower(), {}).items() if n != number}
+    return {**held, slug.lower(): left}
+
+
+def with_parked(held: Store, slug: str, number: int, parked: Parked) -> Store:
+    before = find(held, slug, number)
+    if before is not None and (before.reason, before.by) == (parked.reason, parked.by):
+        return held
+    return {**held, slug.lower(): {**held.get(slug.lower(), {}), number: parked}}
+
+
+def listed_open(stored: Mapping[str, Entry], repo: Repo, number: int) -> bool:
+    found = stored.get(repo.slug)
+    return found is not None and any(p.number == number and p.state in OPEN for p in found.pulls)
+
+
+def still_open(found: Entry | None, number: int) -> bool:
+    if found is None:
+        return True
+    row = next((p for p in found.pulls if p.number == number), None)
+    return row.state in OPEN if row is not None else not found.complete
+
+
+def remaining(held: Store, settings: Settings, stored: Mapping[str, Entry]) -> Store:
+    slugs = {repo.slug.lower(): repo.slug for repo in settings.repos}
+    return {
+        slug: {
+            number: parked
+            for number, parked in pulls.items()
+            if still_open(stored.get(slugs[slug]), number)
+        }
+        for slug, pulls in held.items()
+        if slug in slugs
+    }
+
+
+def quiet(days: int, found: Entry, item: Item) -> bool:
+    if item.state not in OPEN or found.read_at is None:
+        return False
+    return found.read_at - item.updated_at >= days * DAY
+
+
+def stale(days: int, found: Entry, item: Item, parked: Parked | None) -> bool:
+    return quiet(days, found, item) and parked is None and item.waiting_for.kind != "maintainer"
+
+
+def facts(*, rule: Path, store: Path) -> tuple[Facts, list[str]]:
+    try:
+        days = load_quiet_days(rule)
+        held = {} if days is None else load(store)
+    except (ValueError, OSError) as exc:
+        return unknown_facts, [plain(str(exc))]
+    if days is None:
+        return unknown_facts, []
+
+    def known(slug: str, found: Entry, item: Item) -> Marks:
+        parked = find(held, slug, item.number)
+        return {
+            "stale": stale(days, found, item, parked),
+            "parked": None if parked is None else asdict(parked),
+        }
+
+    return known, []

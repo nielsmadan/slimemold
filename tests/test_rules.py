@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from rules_fixture import ALERT, Checkout, install_policy, sync_config
-from slimemold import accept_merges, alerts, poll, resource_delivery, rules, updates
+from slimemold import accept_merges, alerts, poll, resource_delivery, rules, stale_pulls, updates
 
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
@@ -527,12 +527,14 @@ SET = {
     ALERT: FIRST,
     "poll.toml": POLL,
     "resources.toml": b'monitor = "other"\n',
+    "stale-pulls.toml": b"quiet_days = 3\n",
     "updates.toml": b'bots = ["dependabot"]\n',
 }
 NEXT = {
     ALERT: SECOND,
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
     "resources.toml": b'monitor = "example"\n',
+    "stale-pulls.toml": b"quiet_days = 5\n",
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
 }
 INVALID = {
@@ -545,12 +547,17 @@ INVALID = {
         b"monitor = 3\n",
         "resources.toml must contain only monitor, a configured agent name",
     ),
+    "stale-pulls.toml": (
+        b"quiet_days = 0\n",
+        "expected only quiet_days, a whole number of at least 1",
+    ),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
 }
 READERS = {
     ALERT: alerts.load_room,
     "poll.toml": poll.load_settings,
     "resources.toml": resource_delivery.monitor_name,
+    stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     updates.NAME: updates.load_settings,
 }
 EXCLUDED = [
@@ -845,7 +852,8 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     assert full.pin(dropped) == 0
     assert capsys.readouterr().out == lines(
         {ALERT: "unchanged", "poll.toml": "kept (absent from commit)"}
-        | {"resources.toml": "kept (absent from commit)", "updates.toml": "unchanged"}
+        | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
+        | {"updates.toml": "unchanged"}
     )
 
 

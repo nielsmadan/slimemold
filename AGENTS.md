@@ -43,7 +43,8 @@ workflow call, covered by `tests/test_release.py`.
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues
   what still has to be delivered. `pull_list.py` builds the list `slimemold pulls` prints (`pulls.json`) and
-  what each pull request waits for, from the poll's snapshot and memory. `poll_worker.py` decides from the dispatch snapshot whether a
+  what each pull request waits for, from the poll's snapshot and memory. `stale_pulls.py` holds the
+  rule for a stale pull request and the parking (`parked.json`), joined to that list when it is shown. `poll_worker.py` decides from the dispatch snapshot whether a
   finding belongs to a worker, reads Bellhop's receipt and keeps `poll-workers.json`;
   `poll_worker_live.py` checks that the worker still runs and has one route;
   `poll_worker_send.py` takes one finding through the checks, the send and the three-run rule,
