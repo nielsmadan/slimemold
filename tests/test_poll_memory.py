@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from slimemold.poll import (
+    WITHHELD,
     Known,
     Merge,
     Pull,
@@ -19,7 +20,9 @@ from slimemold.poll import (
 )
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_memory import (
+    CUT,
     OUTAGE,
+    WITHHELD_FAULT,
     Memory,
     Notice,
     Reader,
@@ -492,6 +495,44 @@ def test_a_standing_fault_fails_only_the_run_that_first_meets_it(settings: Setti
         failed.append(found.failed)
         memory = found.memory
     assert failed == [True, False, True, False, True]
+
+
+def test_a_repository_going_from_a_read_error_to_withheld_checks_fails_once_more(
+    settings: Settings,
+) -> None:
+    error: Views = {"o/project": ValueError("GitHub refused the query")}
+    withheld: Views = {"o/project": replace(snap(pull()), main_checks=WITHHELD)}
+    memory = rounds(settings, {}).memory
+    failed = []
+    for views in (error, error, withheld, withheld, {}, withheld):
+        found = step(settings, memory, views)
+        failed.append(found.failed)
+        memory = found.memory
+    assert failed == [True, False, True, False, False, True]
+
+
+def test_a_cut_list_of_merges_and_withheld_checks_are_one_fault_with_both_reasons(
+    settings: Settings,
+) -> None:
+    both = project(pull(), main_checks=WITHHELD, merges_cut=True)
+    found = step(settings, rounds(settings, {}).memory, both)
+    assert (found.failed, found.memory.faults) == (
+        True,
+        {"o/project": f"{CUT}; {WITHHELD_FAULT}"},
+    )
+
+
+def test_withheld_checks_are_logged_on_every_run_that_meets_them(settings: Settings) -> None:
+    withheld = replace(snap(pull(checks=WITHHELD)), main_checks=WITHHELD)
+    first = step(settings, None, {"o/project": withheld})
+    again = step(settings, first.memory, {"o/project": withheld})
+    clear = step(settings, again.memory, {})
+    row = {"event": "poll", "status": "checks-withheld", "repo": "o/project", "commits": 2}
+    assert [line for line in first.lines if line["status"] == "checks-withheld"] == [row]
+    assert [line for line in again.lines if line["status"] == "checks-withheld"] == [row]
+    assert [line["status"] for line in clear.lines] == []
+    assert (first.failed, again.failed, clear.failed) == (True, False, False)
+    assert clear.memory.faults == {}
 
 
 def test_a_cut_list_of_merges_fails_the_first_run_it_is_met(settings: Settings) -> None:

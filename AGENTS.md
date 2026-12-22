@@ -42,7 +42,8 @@ workflow call, covered by `tests/test_release.py`.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues
-  what still has to be delivered. `poll_worker.py` decides from the dispatch snapshot whether a
+  what still has to be delivered. `pull_list.py` builds the list `slimemold pulls` prints (`pulls.json`) and
+  what each pull request waits for, from the poll's snapshot and memory. `poll_worker.py` decides from the dispatch snapshot whether a
   finding belongs to a worker, reads Bellhop's receipt and keeps `poll-workers.json`;
   `poll_worker_live.py` checks that the worker still runs and has one route;
   `poll_worker_send.py` takes one finding through the checks, the send and the three-run rule,
@@ -52,17 +53,20 @@ workflow call, covered by `tests/test_release.py`.
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request
   from the pause marker, which the paused service tick serves; `cycle_request_start.py`
   is the note of a served request and the steps by which the ticks after the pause start that
-  shutdown's agents once. `attach_start.py` starts one configured agent for `slimemold attach`
-  (wired in `cli.py`) under the same caller gate and the cycle lock, which it holds for the start
-  and its wait. `cycle_force.py` is the only code that ends another session
-  (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history, which
-  `alerts.py` turns into a message.
+  shutdown's agents once. `attach_picker.py` is the picker bare `slimemold attach` shows on a
+  terminal (ranking, key handling and rendering as functions around a thin raw-mode loop;
+  `terminal.py` keeps its numbered menu off a terminal). `attach_start.py` starts one configured
+  agent for `slimemold attach` (wired in `cli.py`) under the same caller gate and the cycle lock,
+  which it holds for the start and its wait. `cycle_force.py` is the only code that ends another
+  session (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
+  which `alerts.py` turns into a message.
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
   and example config live beside it.
 - `tests/`: pytest per module; `pi-adapter.test.mjs` runs from `test_lifecycle_recovery.py` and
-  is skipped without Node 22.18+.
+  is skipped without Node 22.18+. `pty_driver.py` runs code on a pseudo-terminal and reads the
+  screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas
 

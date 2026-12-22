@@ -91,13 +91,14 @@ while not Path("stop").exists():
         # The controller can hold the native Stop until after it has queued the receipt.
         finish = command[:2] == ["spore", "finish"]
         ready = command[:2] == ["spore", "answer"]
-        held = finish or (ready and Path("hold-ready").exists())
+        joined = command[:2] == ["callboard", "join"] and Path("hold-join").exists()
+        held = finish or (ready and Path("hold-ready").exists()) or joined
         if held:
             while not Path("allow-stop").exists() and not Path("stop").exists():
                 time.sleep(0.025)
         post("Stop", background_tasks=[], session_crons=[])
         if held:
-            Path("finish-stop" if finish else "ready-stop").touch()
+            Path("finish-stop" if finish else "join-stop" if joined else "ready-stop").touch()
             while not Path("allow-idle").exists() and not Path("stop").exists():
                 time.sleep(0.025)
         post("Notification", notification_type="idle_prompt")

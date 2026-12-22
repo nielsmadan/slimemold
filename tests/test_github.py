@@ -4,7 +4,7 @@ import io
 import json
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, closing
 from email.message import Message
 from pathlib import Path
@@ -14,7 +14,7 @@ import pytest
 
 from slimemold import github, poll_memory
 from slimemold.cli import main
-from slimemold.poll import Merge, Pull, RepoMemory, Review, Seen
+from slimemold.poll import Closed, Listed, Merge, Pull, ReadDeadline, RepoMemory, Review, Seen
 from slimemold.poll_memory import Memory
 
 WHOLE = {"hasNextPage": False}
@@ -558,7 +558,7 @@ def failing(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
     ("failure", "expected"),
     [
         (urllib.error.HTTPError("u", 401, "secret", Message(), None), ValueError),
-        (urllib.error.HTTPError("u", 502, "secret", Message(), None), github.Unreachable),
+        (urllib.error.HTTPError("u", 502, "secret", Message(), None), github.Answered),
         (urllib.error.URLError("secret"), github.Unreachable),
         (TimeoutError("secret"), github.Unreachable),
         (ConnectionResetError("secret"), github.Unreachable),
@@ -696,3 +696,381 @@ def test_poll_prints_nothing_from_an_answer_with_errors_or_a_bad_token(
     printed = capsys.readouterr()
     assert [json.loads(line)["status"] for line in printed.out.splitlines()] == ["error", "error"]
     assert "ret" not in printed.out + printed.err
+
+
+LISTED_OPEN = {
+    "title": "Add a list",
+    "body": "text",
+    "createdAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-02T00:00:00Z",
+}
+LISTED_MERGED = {
+    "title": "Ship",
+    "body": None,
+    "createdAt": "2026-01-01T00:00:00Z",
+    "closedAt": "2026-01-02T00:00:00Z",
+    "headRefOid": "6" * 40,
+    "mergedBy": {"login": "dev"},
+}
+CLOSED_NODE = {
+    "number": 5,
+    "title": "Another way",
+    "body": None,
+    "createdAt": "2026-01-01T00:00:00Z",
+    "updatedAt": "2026-01-04T00:00:00Z",
+    "closedAt": "2026-01-03T00:00:00Z",
+    "headRefOid": "5" * 40,
+    "author": {"login": "dev"},
+    "timelineItems": {
+        "nodes": [
+            {"__typename": "IssueComment", "bodyText": "first"},
+            {"__typename": "ClosedEvent", "actor": {"login": "closer"}},
+            {"__typename": "IssueComment", "bodyText": "Replaced by #7."},
+        ]
+    },
+}
+
+
+def listing_reply(reply: Any, more_closed: bool = False) -> None:
+    node(reply).update(LISTED_OPEN)
+    reply["data"]["repository"]["merged"]["nodes"][0].update(LISTED_MERGED)
+    reply["data"]["repository"]["closed"] = {
+        "pageInfo": {"hasNextPage": more_closed},
+        "nodes": [CLOSED_NODE],
+    }
+
+
+def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        return changed(lambda reply: listing_reply(reply, more_closed=True))
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    assert len(queries) == 1
+    assert "closed: pullRequests(states: CLOSED, first: 30" in queries[0]
+    assert " body " not in queries[0]
+    assert found.has_listing
+    assert found.pulls[0].listed == Listed(
+        "Add a list", "text", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"
+    )
+    assert found.merges[0].listed == Listed(
+        "Ship",
+        None,
+        "2026-01-01T00:00:00Z",
+        "2026-01-03T00:00:00Z",
+        head="6" * 40,
+        closed="2026-01-02T00:00:00Z",
+        merged_by="dev",
+    )
+    assert found.closed == (
+        Closed(
+            5,
+            "dev",
+            Listed(
+                "Another way",
+                None,
+                "2026-01-01T00:00:00Z",
+                "2026-01-04T00:00:00Z",
+                head="5" * 40,
+                closed="2026-01-03T00:00:00Z",
+                closed_by="closer",
+                comment="Replaced by #7.",
+            ),
+        ),
+    )
+    assert (found.closed_cut_at, found.merged_cut_at) == ("2026-01-04T00:00:00Z", None)
+
+
+def test_a_listing_with_a_label_asks_for_descriptions() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        return changed(listing_reply)
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert found.has_listing
+    assert "isDraft headRefOid mergeable title body createdAt" in queries[0]
+    assert "nodes { number body mergedAt" in queries[0]
+
+
+def test_a_failed_listing_falls_back_to_the_ordinary_read_inside_the_deadline() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        query = json.loads(body)["query"]
+        queries.append(query)
+        if "closed:" in query:
+            return b'{"errors": [{"message": "refused fixture field"}]}'
+        return json.dumps(REPLY).encode()
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert ["closed:" in q for q in queries] == [True, False]
+    assert "number body mergedAt" in queries[1]
+    assert not found.has_listing
+    assert found.pulls[0].listed is None
+    queries.clear()
+    with pytest.raises(ReadDeadline):
+        github.fetch("o/n", "secret", send, expired=lambda: True, listing=True)
+    assert len(queries) == 1
+
+
+def test_a_listing_with_an_unexpected_value_is_not_used() -> None:
+    def odd(reply: Any) -> None:
+        listing_reply(reply)
+        node(reply)["createdAt"] = 7
+
+    def send(body: bytes, token: str) -> bytes:
+        if "closed:" in json.loads(body)["query"]:
+            return changed(odd)
+        return json.dumps(REPLY).encode()
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    assert not found.has_listing
+    assert found.pulls[0].number == 7
+
+
+@pytest.mark.parametrize("kind", ["open", "closed", "merged"])
+def test_a_missing_description_does_not_cost_the_listing(kind: str) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        def change(reply: Any) -> None:
+            listing_reply(reply)
+            reply["data"]["repository"][kind]["nodes"][0]["body"] = None
+            reply["errors"] = [{"path": ["repository", kind, "nodes", 0, "body"]}]
+
+        return changed(change)
+
+    found = github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert found.has_listing
+
+
+def test_an_unreachable_listing_costs_no_more_attempts_than_before() -> None:
+    queries: list[str] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        queries.append(json.loads(body)["query"])
+        raise github.Unreachable("GitHub is unreachable: TimeoutError")
+
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", send, label="Pat", listing=True)
+    assert [("closed:" in q, " body " in q) for q in queries] == [(True, True), (False, False)]
+
+
+@pytest.mark.parametrize(("label", "attempts"), [(None, 1), ("Pat", 2)])
+def test_an_outage_costs_the_attempts_it_cost_before(label: str | None, attempts: int) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        raise github.Unreachable("GitHub is unreachable: TimeoutError")
+
+    asked: list[bytes] = []
+
+    def counted(body: bytes, token: str) -> bytes:
+        asked.append(body)
+        return send(body, token)
+
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", counted, label=label)
+    before = len(asked)
+    asked.clear()
+    with pytest.raises(github.Unreachable):
+        github.fetch("o/n", "secret", counted, label=label, listing=True)
+    assert (before, len(asked)) == (attempts, attempts)
+
+
+def test_each_listing_anchor_occurs_once_in_its_query() -> None:
+    assert github.QUERY.count(github.OPEN_NODE) == 1
+    assert github.QUERY.count(github.MERGED_NODE) == 1
+    assert github.EARLIER.count(github.MERGED_NODE) == 1
+    listing = github.widened(github.QUERY, github.Level("Pat", True))
+    assert listing.count("closed: pullRequests") == 1
+    assert "closed:" not in github.widened(github.EARLIER, github.Level("Pat", True))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("mergedAt", "yesterday"), ("headRefOid", "not-a-commit")]
+)
+def test_an_odd_merged_value_is_kept_out_of_the_listing(field: str, value: str) -> None:
+    def send(body: bytes, token: str) -> bytes:
+        def change(reply: Any) -> None:
+            listing_reply(reply)
+            reply["data"]["repository"]["merged"]["nodes"][0][field] = value
+
+        return changed(change)
+
+    found = github.fetch("o/n", "secret", send, listing=True)
+    if field == "mergedAt":
+        assert not found.has_listing
+    else:
+        assert found.merges[0].listed is not None
+        assert found.merges[0].listed.head is None
+
+
+MAIN_ROLLUP = ["repository", "defaultBranchRef", "target", "statusCheckRollup"]
+HEAD_ROLLUP = [
+    "repository",
+    "open",
+    "nodes",
+    0,
+    "commits",
+    "nodes",
+    0,
+    "commit",
+    "statusCheckRollup",
+]
+
+
+def refused(*paths: Sequence[object], message: str = "private text") -> Callable[[Any], None]:
+    def refuse(reply: Any) -> None:
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["statusCheckRollup"] = None
+        head = node(reply)["commits"]["nodes"][0]["commit"]
+        head["statusCheckRollup"] = None
+        reply["errors"] = [{"type": "FORBIDDEN", "path": p, "message": message} for p in paths]
+
+    return refuse
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        ([MAIN_ROLLUP], ("WITHHELD", None)),
+        ([HEAD_ROLLUP], (None, "WITHHELD")),
+        ([MAIN_ROLLUP, HEAD_ROLLUP], ("WITHHELD", "WITHHELD")),
+        ([MAIN_ROLLUP, MAIN_ROLLUP], ("WITHHELD", None)),
+    ],
+)
+def test_a_check_state_the_token_may_not_read_is_unknown_for_that_commit_only(
+    paths: list[list[Any]], expected: tuple[str | None, str | None]
+) -> None:
+    found = github.fetch("o/n", "t", lambda *_: changed(refused(*paths)))
+    assert (found.main, found.main_checks, found.pulls[0].checks) == ("m1", *expected)
+    assert (found.pulls[0].mergeable, found.merges[0].number) == ("CONFLICTING", 6)
+
+
+def test_a_commit_whose_check_state_was_not_refused_keeps_what_null_means() -> None:
+    found = github.fetch("o/n", "t", lambda *_: changed(refused(HEAD_ROLLUP)))
+    assert found.main_checks is None
+
+
+def test_the_unknown_state_is_counted_per_commit() -> None:
+    both = github.fetch("o/n", "t", lambda *_: changed(refused(MAIN_ROLLUP, HEAD_ROLLUP)))
+    one = github.fetch("o/n", "t", lambda *_: changed(refused(HEAD_ROLLUP)))
+    plain = github.fetch("o/n", "t", lambda *_: changed(lambda reply: None))
+    assert (both.withheld_commits, one.withheld_commits, plain.withheld_commits) == (2, 1, 0)
+
+
+def test_a_refused_check_state_is_still_a_failure_when_a_check_suite_could_not_start() -> None:
+    def broken(reply: Any) -> None:
+        refused(MAIN_ROLLUP, HEAD_ROLLUP)(reply)
+        suite = {**UNSTARTABLE, "workflowRun": {"event": "push"}}
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = {
+            "nodes": [suite]
+        }
+        node(reply)["commits"]["nodes"][0]["commit"]["checkSuites"] = {"nodes": [suite]}
+
+    found = github.fetch("o/n", "t", lambda *_: changed(broken))
+    assert (found.main_checks, found.pulls[0].checks) == ("FAILURE", "FAILURE")
+
+
+def test_a_refused_check_state_beside_withheld_check_suites_is_unknown() -> None:
+    def both(reply: Any) -> None:
+        refused(MAIN_ROLLUP)(reply)
+        reply["data"]["repository"]["defaultBranchRef"]["target"]["checkSuites"] = None
+        reply["errors"].append({"type": "FORBIDDEN", "path": ["repository", "main", "checkSuites"]})
+
+    found = github.fetch("o/n", "t", lambda *_: changed(both))
+    assert (found.main_checks, found.pulls[0].checks) == ("WITHHELD", None)
+
+
+def test_the_updates_read_takes_a_refused_check_state_the_same_way() -> None:
+    def refusing(reply: Any) -> None:
+        refused(HEAD_ROLLUP)(reply)
+        node(reply).update(UPDATE)
+
+    found = github.fetch_with_updates("o/n", "t", lambda *_: changed(refusing))
+    assert found.pulls[0].checks == "WITHHELD"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP[:-1], "oid"]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:-1], "oid"]},
+        {"type": "FORBIDDEN", "path": ["repository", "open", "nodes", 0, "reviewRequests"]},
+        {"type": "NOT_FOUND", "path": MAIN_ROLLUP},
+        {"type": "NOT_FOUND", "path": HEAD_ROLLUP},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], 1, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], -1, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], False, *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:3], "0", *HEAD_ROLLUP[4:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:6], 1, *HEAD_ROLLUP[7:]]},
+        {"type": "FORBIDDEN", "path": [*HEAD_ROLLUP[:6], False, *HEAD_ROLLUP[7:]]},
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP, "state"]},
+        {"type": "FORBIDDEN", "path": ["repository", "statusCheckRollup"]},
+        {"type": "FORBIDDEN", "path": ["repository", "merged", "nodes", 0, "statusCheckRollup"]},
+        {"type": "FORBIDDEN", "path": [*MAIN_ROLLUP[1:]]},
+        {"type": "FORBIDDEN", "path": "statusCheckRollup"},
+        {"type": "FORBIDDEN", "path": None},
+        {"type": "FORBIDDEN"},
+        {"path": MAIN_ROLLUP},
+        {"type": "forbidden", "path": MAIN_ROLLUP},
+        "FORBIDDEN statusCheckRollup",
+        None,
+    ],
+)
+def test_any_other_error_beside_a_refused_check_state_still_refuses_the_answer(
+    error: object,
+) -> None:
+    def mixed(reply: Any) -> None:
+        refused(MAIN_ROLLUP)(reply)
+        reply["errors"].append(error)
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.fetch("o/n", "t", lambda *_: changed(mixed))
+
+
+@pytest.mark.parametrize("path", [MAIN_ROLLUP, HEAD_ROLLUP])
+def test_a_refusal_for_a_check_state_that_came_with_a_value_refuses_the_answer(
+    path: list[object],
+) -> None:
+    def valued(reply: Any) -> None:
+        reply["errors"] = [{"type": "FORBIDDEN", "path": path}]
+        target = reply["data"]["repository"]["defaultBranchRef"]["target"]
+        target["statusCheckRollup"] = {"state": "SUCCESS"}
+
+    with pytest.raises(ValueError, match="a withheld check state came with a value"):
+        github.fetch("o/n", "t", lambda *_: changed(valued))
+
+
+@pytest.mark.parametrize("where", ["no-open", "empty-open", "null-node"])
+def test_a_refusal_naming_a_commit_that_is_not_in_the_answer_refuses_it(where: str) -> None:
+    def elsewhere(reply: Any) -> None:
+        refused(HEAD_ROLLUP)(reply)
+        opened = reply["data"]["repository"]["open"]
+        if where == "empty-open":
+            opened["nodes"] = []
+        elif where == "null-node":
+            opened["nodes"] = [None]
+        else:
+            del reply["data"]["repository"]["open"]
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.fetch("o/n", "t", lambda *_: changed(elsewhere))
+
+
+def test_a_refused_check_state_names_nothing_of_what_github_said() -> None:
+    def leaky(reply: Any) -> None:
+        refused(MAIN_ROLLUP, message="secret-token-text")(reply)
+        reply["errors"].append({"type": "FORBIDDEN", "path": "secret-token-text"})
+
+    with pytest.raises(ValueError, match="unexpected answer") as exc:
+        github.fetch("o/n", "t", lambda *_: changed(leaky))
+    assert "secret-token-text" not in str(exc.value)
+
+
+def test_a_repository_is_not_changed_by_marking_its_refused_commits() -> None:
+    reply = copy.deepcopy(REPLY)
+    refused(MAIN_ROLLUP, HEAD_ROLLUP)(reply)
+    before = copy.deepcopy(reply)
+    github.snapshot(reply)
+    assert reply == before

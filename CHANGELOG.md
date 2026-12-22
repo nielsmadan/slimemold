@@ -6,6 +6,53 @@ User-facing changes to slimemold. While it is on `0.x`, a minor release may brea
 Don't edit this file by hand or add an `Unreleased` section; `curtains` refuses to release while
 one is present.
 
+## 0.5.0 - 2026-12-22
+
+### Features
+
+- Start the fleet again after a shutdown the pause marker asked for (#105)
+- Monitor sustained resource use and follow orphaned workloads (#108)
+- Tell a spore about its own pull request (#107)
+- Support spore pull requests in shared repositories
+- Preview clock failure diagnosis
+- Dispatch and close Pi spores (#113)
+- Wait for spore startup (#116)
+- Retire unfinished Codex spores (#115)
+- End a session that does not exit during a shutdown (#76)
+- Retire unfinished Pi spores (#124)
+- Dispatch and close Claude spores (#125)
+- Retire unfinished Claude spores (#130)
+- Start an idle agent once a day with a wake time (#129)
+- Notify dispatchers about idle workers (#133)
+- Notify agents about waiting tasks (#138)
+- Read daily digest sections from task lists (#139)
+- Install clock rules from a pinned definitions commit (#140)
+- Install poll, updates and resources rules from the definitions commit (#142)
+- Start an agent that is not running when attaching to it (#141)
+- Pick the session to attach to from a list that narrows as you type (#147)
+- List the fleet's pull requests and what each waits for (#148)
+- Say when a pull request waits only for its merge (#149)
+
+### Fixes
+
+- Leave a Claude spore's pull request findings with its lead (#109)
+- Verify pull requests before worker claims (#117)
+- Hold a later restart while an earlier one is unfinished (#123)
+- Hold a restart whose exit notice was never stored (#128)
+- Hold watchdog verdicts when pause state is unknown (#126)
+- Recover interrupted claims after retirement (#122)
+- Accept a tmux pane listed once per linked window (#119)
+- Say why a cycle record is unreadable before its path (#120)
+- Reject overlapping sync outputs (#127)
+- Count a workflow that cannot start as failed checks (#131)
+- Count only a commit's own workflows that cannot start (#132)
+- Leave an idle worker already notified out of the poll preview (#135)
+- Send startup challenges to exact sessions (#137)
+- Word the digest's first part as closed tasks, not finished work (#144)
+- Clarify pending retirement status (#146)
+- Keep reading a repository when GitHub withholds a commit's check state (#150)
+- Isolate Python test environments (#152)
+
 ## 0.4.0 - 2026-12-19
 
 ### Features

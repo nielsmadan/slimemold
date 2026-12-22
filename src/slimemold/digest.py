@@ -301,9 +301,9 @@ def part(heading: str, lines: Sequence[str], room: int, more: str) -> tuple[list
 
 def done_part(titles: Sequence[str]) -> tuple[list[str], list[str]]:
     if not titles:
-        return ["Nothing was finished since the last digest."], []
+        return ["No task was closed since the last digest."], []
     lines, kept = part(
-        "Finished since the last digest:",
+        "Tasks closed since the last digest:",
         [f"- {cut(name, LINE)}" for name in titles],
         DONE_ROOM,
         "{count} more follow in the next digest.",

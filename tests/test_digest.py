@@ -132,7 +132,7 @@ def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> Non
     assert drafted.pending.text.splitlines() == [
         "Slime Mold, Friday 2027-01-15",
         "",
-        "Finished since the last digest:",
+        "Tasks closed since the last digest:",
         "- First lead, start and pause",
         "",
         "The plan, in order:",
@@ -156,7 +156,7 @@ def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> Non
 def test_a_quiet_day_still_says_so_and_a_digest_without_a_backlog_has_no_plan() -> None:
     quiet = draft(PLAIN, Progress(None, {BOARD: []}), sources([]), NOW).pending
     assert quiet is not None and quiet.text.splitlines()[2:] == [
-        "Nothing was finished since the last digest.",
+        "No task was closed since the last digest.",
         "",
         "Nothing is open in the plan.",
     ]
@@ -237,13 +237,13 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     assert drafted.pending is not None
     parts = [part.splitlines() for part in drafted.pending.text.split("\n\n")]
     assert [(part[0][:12], len(part), part[-1]) for part in parts[1:]] == [
-        ("Finished sin", 5, "37 more follow in the next digest."),
+        ("Tasks closed", 5, "37 more follow in the next digest."),
         ("The plan, in", 6, "and 36 more open items"),
         ("Next:", 14, "and 8 more"),
         ("Dependency u", 4, "and 18 more repositories"),
         (f"New in {'d' * 5}", 5, "and new files in 5 more directories"),
     ]
-    assert [len("\n".join(part)) for part in parts[1:]] == [675, 846, 1156, 194, 279]
+    assert [len("\n".join(part)) for part in parts[1:]] == [679, 846, 1156, 194, 279]
     assert parts[5][0] == f"New in {'d' * 39}…: 9 new files"
     assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
     assert drafted.pending.seen[BOARD] == sorted(f"Done {n} " + "d" * 300 for n in range(3))

@@ -1,9 +1,11 @@
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from dispatch_fixture import Worker
+from pty_driver import Driver
 from slimemold import service_policy
 from slimemold.launch_records import AGENT, LAUNCH
 
@@ -12,6 +14,14 @@ from slimemold.launch_records import AGENT, LAUNCH
 def clear_launch_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(AGENT, raising=False)
     monkeypatch.delenv(LAUNCH, raising=False)
+
+
+@pytest.fixture
+def driven() -> Iterator[list[Driver]]:
+    made: list[Driver] = []
+    yield made
+    for driver in made:
+        driver.close()
 
 
 @pytest.fixture

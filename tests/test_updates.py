@@ -13,7 +13,7 @@ import pytest
 from slimemold import cli, github
 from slimemold.alerts import lock
 from slimemold.cli import main
-from slimemold.poll import Pull, Repo, Snapshot
+from slimemold.poll import WITHHELD, Pull, Repo, Snapshot
 from slimemold.updates import (
     Entry,
     Leftover,
@@ -110,6 +110,11 @@ def test_an_update_that_is_handled_elsewhere_is_not_listed(change: dict[str, obj
 def test_an_update_without_checks_is_never_counted_as_green() -> None:
     assert found(replace(GREEN, checks=None)) == [(9, "no checks")]
     assert found(replace(GREEN, checks=None, auto_merge=True)) == [(9, "no checks")]
+
+
+@pytest.mark.parametrize("auto_merge", [False, True])
+def test_an_update_whose_checks_are_unknown_is_not_listed_as_anything(auto_merge: bool) -> None:
+    assert found(replace(GREEN, checks=WITHHELD, auto_merge=auto_merge)) == []
 
 
 @pytest.mark.parametrize(
@@ -226,6 +231,9 @@ def answer() -> bytes:
         "headRefOid": "h",
         "mergeable": "MERGEABLE",
         "title": "bump widget from 1 to 2",
+        "body": None,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z",
         "autoMergeRequest": None,
         "files": {"pageInfo": whole, "nodes": [{"path": "uv.lock"}]},
         "author": {"login": "dependabot"},
@@ -253,6 +261,7 @@ def answer() -> bytes:
         "defaultBranchRef": {"target": head},
         "open": {"pageInfo": whole, "nodes": [update]},
         "merged": {"pageInfo": whole, "nodes": []},
+        "closed": {"pageInfo": whole, "nodes": []},
     }
     return json.dumps({"data": {"repository": repository}}).encode()
 

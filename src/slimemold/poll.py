@@ -8,6 +8,7 @@ from pathlib import Path
 from slimemold.layout import valid_name
 
 FAILED = ("FAILURE", "ERROR")
+WITHHELD = "WITHHELD"
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
 DECIDED = (APPROVED, CHANGES)
 STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
@@ -151,6 +152,26 @@ def commit_id(value: object) -> bool:
 
 
 @dataclass(frozen=True)
+class Listed:
+    title: str
+    body: str | None
+    created: str
+    updated: str
+    head: str | None = None
+    closed: str | None = None
+    closed_by: str | None = None
+    merged_by: str | None = None
+    comment: str | None = None
+
+
+@dataclass(frozen=True)
+class Closed:
+    number: int
+    author: str
+    listed: Listed
+
+
+@dataclass(frozen=True)
 class Pull:
     number: int
     author: str
@@ -168,6 +189,7 @@ class Pull:
     requested_cut: bool = False
     created: float | None = None
     base: str | None = None
+    listed: Listed | None = None
 
 
 class ReadDeadline(Exception):
@@ -186,6 +208,7 @@ class Merge:
     author: str
     at: str
     answers: ReviewAnswers | None = None
+    listed: Listed | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +221,18 @@ class Snapshot:
     truncated: bool = False
     merges_cut: bool = False
     branch: str | None = None
+    has_listing: bool = False
+    closed: tuple[Closed, ...] = ()
+    closed_cut_at: str | None = None
+    merged_cut_at: str | None = None
+
+    @property
+    def withheld_commits(self) -> int:
+        commits = [
+            (self.main, self.main_checks),
+            *((pull.head, pull.checks) for pull in self.pulls),
+        ]
+        return len({commit for commit, state in commits if state == WITHHELD})
 
 
 @dataclass(frozen=True)
@@ -303,6 +338,22 @@ def waits_for_maintainer(settings: Settings, repo: Repo, pull: Pull, seen: Seen)
     return involved and ready and not decided_on_head(pull, maintainer)
 
 
+def review_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
+    return (
+        steward_first(repo, involves_maintainer(settings, repo, pull, seen))
+        and not pull.draft
+        and pull.checks not in FAILED
+        and not decided_on_head(pull, review_by(pull, settings.review))
+    )
+
+
+def changes_on_head(settings: Settings, pull: Pull) -> bool:
+    return any(
+        review is not None and review.state == CHANGES and review.commit == pull.head
+        for review in (review_by(pull, settings.review), review_by(pull, settings.maintainer))
+    )
+
+
 def maintainer_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
     maintainer = review_by(pull, settings.maintainer)
     asked = (
@@ -333,12 +384,8 @@ def observe_pull(
 
     if agent is not None:
         allowed = settings.reviewers.get(agent, ())
-        if (
-            steward_first(repo, involved)
-            and not pull.draft
-            and pull.checks not in FAILED
-            and not decided_on_head(pull, steward)
-            and (seen.review_head != pull.head or seen.reviewer not in allowed)
+        if review_due(settings, repo, pull, seen) and (
+            seen.review_head != pull.head or seen.reviewer not in allowed
         ):
             reviewer, turns = reviewer_for(settings, agent, seen, turns)
             if reviewer is None:
@@ -454,7 +501,6 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
     seen = state.seen
     agent = repo.lead or seen.agent
     finding_agent = repo.lead or state.finding_to or seen.agent
-    steward, maintainer = review_by(pull, settings.review), review_by(pull, settings.maintainer)
     if event.kind == "maintainer":
         return (
             maintainer_due(settings, repo, pull, seen) and str(seen.maintainer_rounds) == event.mark
@@ -462,16 +508,10 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
     if event.kind == "unclaimed":
         return agent is None
     held = {
-        "review": steward_first(repo, involves_maintainer(settings, repo, pull, seen))
-        and not pull.draft
-        and pull.checks not in FAILED
-        and not decided_on_head(pull, steward)
+        "review": review_due(settings, repo, pull, seen)
         and event.to == ((seen.reviewer,) if seen.reviewer else ())
         and seen.reviewer in settings.reviewers.get(agent or "", ()),
-        "changes": any(
-            review is not None and review.state == CHANGES and review.commit == pull.head
-            for review in (steward, maintainer)
-        ),
+        "changes": changes_on_head(settings, pull),
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
     }
@@ -503,17 +543,25 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
     return replace(memory, pulls={**memory.pulls, event.number: undone.get(event.kind, seen)})
 
 
+def main_stands(snapshot: Snapshot, event: Event) -> bool | None:
+    if snapshot.main != event.mark:
+        return False
+    return None if snapshot.main_checks == WITHHELD else snapshot.main_checks in FAILED
+
+
 def stands(
     settings: Settings, repo: Repo, snapshot: Snapshot, memory: RepoMemory, event: Event
 ) -> bool | None:
     if event.kind == "merged":
         return True
     if event.kind == "red-main":
-        return snapshot.main == event.mark and snapshot.main_checks in FAILED
+        return main_stands(snapshot, event)
     pull = next((pull for pull in snapshot.pulls if pull.number == event.number), None)
     if pull is None:
         return None if snapshot.truncated else False
     if not pull.complete or (event.kind == "conflict" and pull.mergeable == "UNKNOWN"):
+        return None
+    if pull.checks == WITHHELD and event.kind in ("red", "maintainer"):
         return None
     return pull_stands(settings, repo, pull, memory.pull_state(pull.number), event)
 
@@ -524,6 +572,17 @@ def with_claims(memory: RepoMemory, claims: Mapping[int, str | None]) -> RepoMem
         for number, agent in claims.items()
     }
     return replace(memory, pulls={**memory.pulls, **claimed})
+
+
+def withheld_line(repo: Repo, snapshot: Snapshot) -> dict[str, object] | None:
+    if not snapshot.withheld_commits:
+        return None
+    return {
+        "event": "poll",
+        "status": "checks-withheld",
+        "repo": repo.slug,
+        "commits": snapshot.withheld_commits,
+    }
 
 
 def describe(event: Event) -> dict[str, object]:
@@ -590,6 +649,9 @@ def survey(
         )
         outcome = observe(settings, repo, memory, turns, snapshot)
         turns = outcome.turns
+        if (withheld := withheld_line(repo, snapshot)) is not None:
+            failed = True
+            lines.append(withheld)
         if outcome.unread or snapshot.truncated:
             lines.append(
                 {

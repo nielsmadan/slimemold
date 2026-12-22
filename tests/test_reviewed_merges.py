@@ -5,12 +5,25 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import cli, github, reviewed_merges
+from slimemold import cli, github, pull_list, reviewed_merges
 from slimemold.alerts import Alert, Retained
 from slimemold.clock_io import Services
 from test_github import NODE
 
 HEADING = "Merged without review by Pat (Jr.) after an independent review"
+OPEN_LISTING = {
+    "title": "t",
+    "body": None,
+    "createdAt": "2027-01-01T00:00:00Z",
+    "updatedAt": "2027-01-01T00:00:00Z",
+}
+MERGED_LISTING = {
+    "title": "t",
+    "createdAt": "2027-01-01T00:00:00Z",
+    "closedAt": "2027-01-02T00:00:00Z",
+    "headRefOid": "h",
+    "mergedBy": {"login": "dev"},
+}
 
 
 def block(first: str = "No", last: str = "Yes", note: str = "details") -> str:
@@ -74,10 +87,10 @@ class Clock:
         if self.reject == index and bodies:
             return b'{"errors":[{"message":"refused fixture field"}]}'
         nodes = self.pages[index]
+        shown = nodes if bodies else [{k: v for k, v in n.items() if k != "body"} for n in nodes]
+        listing = "mergedBy" in request["query"]
         merged = {
-            "nodes": nodes
-            if bodies
-            else [{k: v for k, v in n.items() if k != "body"} for n in nodes],
+            "nodes": [{**n, **MERGED_LISTING} for n in shown] if listing else shown,
             "pageInfo": {"hasNextPage": index + 1 < len(self.pages), "endCursor": str(index + 1)},
         }
         repository = {
@@ -89,8 +102,16 @@ class Clock:
                     "associatedPullRequests": {"nodes": []},
                 }
             },
-            "open": {"nodes": self.pulls, "pageInfo": {"hasNextPage": False}},
+            "open": {
+                "nodes": [{**n, **OPEN_LISTING} for n in self.pulls] if listing else self.pulls,
+                "pageInfo": {"hasNextPage": False},
+            },
             "merged": merged,
+            **(
+                {"closed": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
+                if "closed:" in request["query"]
+                else {}
+            ),
         }
         return json.dumps(
             {"data": {"repository": repository}, "errors": self.errors if bodies else []}
@@ -146,7 +167,7 @@ def test_opt_in_baselines_then_classifies_only_owned_merges(clock: Clock) -> Non
 
 
 @pytest.mark.parametrize("extra", ["", "do-not-retain-" * 160_000])
-def test_free_text_changes_neither_saved_rows_nor_output(
+def test_free_text_reaches_only_the_two_answer_lines_of_the_pull_request_list(
     clock: Clock, capsys: pytest.CaptureFixture[str], extra: str
 ) -> None:
     clock.enable()
@@ -163,7 +184,14 @@ def test_free_text_changes_neither_saved_rows_nor_output(
     assert clock.digest(2)[2:] == [HEADING, "project: #7"]
     logs = capsys.readouterr()
     assert "do-not-retain" not in logs.out + logs.err
-    assert all(b"do-not-retain" not in f.read_bytes() for f in clock.state.iterdir() if f.is_file())
+    kept = [f for f in clock.state.iterdir() if f.is_file() and f.name != pull_list.NAME]
+    assert all(b"do-not-retain" not in f.read_bytes() for f in kept)
+    listing = (clock.state / pull_list.NAME).read_text()
+    assert [word for word in ("reason", "independent", "checked") if word in listing] == []
+    listed = json.loads(listing)["repos"]["org/project"]
+    assert [(p["maintainer_text"], p["look_closer_text"]) for p in listed["pulls"]] == [
+        ("No do-not-retain", pull_list.shown("Yes do-not-retain" + extra, 200))
+    ]
 
 
 def test_each_page_uses_optional_field_until_one_falls_back(clock: Clock) -> None:
@@ -178,7 +206,7 @@ def test_each_page_uses_optional_field_until_one_falls_back(clock: Clock) -> Non
     ]
     clock.reject = 2
     assert clock.poll() == 0
-    assert clock.calls[1:] == [(0, True), (1, True), (2, True), (2, False), (3, False)]
+    assert clock.calls[1:] == [(0, True), (1, True), (2, True), (2, True), (2, False), (3, False)]
     assert clock.digest(2)[2:] == [HEADING, "project: #4, #5", "project: no readable summary on #3"]
 
 
@@ -319,8 +347,12 @@ def test_depleted_body_fallback_budget_preserves_cursor(
     clock.pages = [[merge(3, block())]]
     clock.reject = 0
 
-    def fetch(slug: str, token: str, *, since: str | None, expired: object, label: str) -> object:
-        return github.fetch(slug, token, clock.post, since, lambda: True, label=label)
+    def fetch(  # noqa: PLR0913
+        slug: str, token: str, *, since: str | None, expired: object, label: str, listing: bool
+    ) -> object:
+        return github.fetch(
+            slug, token, clock.post, since, lambda: True, label=label, listing=listing
+        )
 
     with monkeypatch.context() as patch:
         patch.setattr(cli, "fetch", fetch)
@@ -346,9 +378,17 @@ def test_late_page_deadline_delivers_conflict_and_holds_both_merge_cursors(
     clock.pages = [[merge(3, block())], [merge(1, block())]]
     clock.reject = 1
 
-    def fetch(slug: str, token: str, *, since: str | None, expired: object, label: str) -> object:
+    def fetch(  # noqa: PLR0913
+        slug: str, token: str, *, since: str | None, expired: object, label: str, listing: bool
+    ) -> object:
         return github.fetch(
-            slug, token, clock.post, since, lambda: (1, True) in clock.calls, label=label
+            slug,
+            token,
+            clock.post,
+            since,
+            lambda: (1, True) in clock.calls,
+            label=label,
+            listing=listing,
         )
 
     sent: list[tuple[str, ...]] = []

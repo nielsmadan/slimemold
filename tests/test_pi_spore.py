@@ -17,7 +17,15 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_cli_fixture import Fleet, dispatch, fail_before_join, prepare_fleet, shim, wait_until
+from dispatch_cli_fixture import (
+    Fleet,
+    dispatch,
+    fail_before_join,
+    prepare_fleet,
+    shim,
+    stop_fleet,
+    wait_until,
+)
 from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
 from slimemold import attempt_retire, pi_shutdown
 from slimemold.attempt_members import PinnedLaunch, recover_launch
@@ -85,8 +93,7 @@ exec """
         try:
             yield f
         finally:
-            (path / "stop").touch()
-            wait_until(lambda: not list(f.runtime.glob("*.tmux")))
+            stop_fleet(f)
 
 
 @pytest.mark.parametrize("unsupported", [False, True])
