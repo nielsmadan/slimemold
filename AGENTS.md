@@ -39,6 +39,8 @@ workflow call, covered by `tests/test_release.py`.
   `schedule.py`, `journal.py` and `clock_io.py` are the clock; `nudge.py`; `store.py` is the
   append-only run history (`history.sqlite3`); `health.py` and `selfcheck.py` produce the
   contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
+  `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
+  request list, the dispatch store and the session view, and only reads.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues

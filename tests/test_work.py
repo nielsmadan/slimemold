@@ -1,0 +1,1387 @@
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dispatch_fixture import Worker, finish_worker, ready_worker
+from slimemold import (
+    clock_install,
+    pull_list,
+    service_policy,
+    stale_pulls,
+    task_list,
+    terminal,
+    work,
+)
+from slimemold.attempt_exit import verify_exit
+from slimemold.attempt_readiness import SCHEMA
+from slimemold.attempt_snapshot import read_snapshot
+from slimemold.attempt_start import ROOTS, STARTS
+from slimemold.cli import main
+from slimemold.dispatch import NAME as DISPATCH
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
+from slimemold.launch_records import Kind
+from slimemold.poll import Listed
+from slimemold.self_exit import Process
+from test_terminal import BEGAN, MAIN, RUNNING, STARTED, Answers, envelope, record, store
+
+NOW = int(time.time())
+DAY = 86400
+REPORTED = int(datetime(2027, 1, 15, 8, tzinfo=UTC).timestamp())
+SPAWNED = int(BEGAN.timestamp())
+POLL = """
+dev = "dev"
+maintainer = "keeper"
+alerts_room = "alerts"
+
+[repo."o/project"]
+lead = "lead"
+review = "maintainer"
+
+[repo."o/other"]
+lead = "birch"
+review = "maintainer"
+"""
+WORK = {
+    "owner_field": "who",
+    "hold_field": "why",
+    "in_progress_states": ["doing"],
+    "blocked_states": ["waiting", "blocked"],
+    "maintainer_tag": "for-keeper",
+    "stale_after_days": 5,
+    "extra_owners": ["liaison", "absent"],
+}
+BOUND = (
+    ("lead", "claude", "s1", "live", f"-S {MAIN} lead:%1", 100, None, STARTED),
+    ("birch", "codex", "s2", "live", f"-S {MAIN} birch:%2", 7, 200, STARTED),
+)
+RECORDS = (
+    record("claude", "s1"),
+    record("codex", "s2", phase="compacting", session={"id": "s2", "title": "Sort\nthe  list"}),
+    record(
+        "claude",
+        "s9",
+        phase="permission",
+        running=True,
+        remoteHost=None,
+        process={"pid": 300, "startedAt": STARTED},
+        tmux={"socket": MAIN, "sessionName": "liaison", "pane": "%9"},
+        session={"id": "s9"},
+    ),
+)
+
+
+def stamp(epoch: float) -> str:
+    return f"{datetime.fromtimestamp(epoch, UTC):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def task(number: int, **fields: object) -> dict[str, object]:
+    base = {
+        "uid": f"u{number}",
+        "key": f"P-{number}",
+        "title": f"Task {number}",
+        "fields": {},
+        "tags": [],
+    }
+    return {**base, **fields}
+
+
+TASKS = (
+    task(1, fields={"who": "lead"}, state="doing", updated=stamp(NOW - 5 * DAY)),
+    task(2, fields={"who": "lead", "why": "waits for P-9"}, state="waiting", updated=stamp(0)),
+    task(3, fields={"who": "lead"}, state="blocked", updated=stamp(NOW - 5 * DAY + 1)),
+    task(4, fields={"who": "birch"}, tags=["for-keeper"]),
+    task(5, fields={"who": "somebody"}, state="ready", updated=stamp(NOW)),
+    task(6, tags=["other", "for-keeper"], state="blocked"),
+    task(7, fields={"who": "liaison"}, state="doing", updated=None),
+)
+
+
+class Reporter(Answers):
+    def __init__(self) -> None:
+        super().__init__(envelope(*RECORDS))
+        self.returncode = 0
+        self.raising: Exception | None = None
+        self.environments: list[Mapping[str, str] | None] = []
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        timeout: float = 10,
+        env: Mapping[str, str] | None = None,
+    ) -> "subprocess.CompletedProcess[str]":
+        assert argv[0] == "hooklinesinker", f"unexpected command: {argv}"
+        self.calls.append(list(argv))
+        self.environments.append(env)
+        if self.raising is not None:
+            raise self.raising
+        return subprocess.CompletedProcess(list(argv), self.returncode, self.states, "")
+
+
+class Fleet:
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.root, self.patch = root, monkeypatch
+        for folder, harness in (("leads/lead", "claude"), ("stewards/birch", "codex")):
+            self.agent(folder, harness)
+        self.agent("cedar", "pi")
+        self.config = root / "config.toml"
+        self.config.write_text(
+            'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
+            'bellhop_config = "bellhop.toml"\ndefault_cwd = "."\n[homes]\n'
+        )
+        (root / "poll.toml").write_text(POLL)
+        self.state = root / "state/slimemold/clock"
+        self.state.mkdir(parents=True)
+        self.bindings = store(root / "state/bellhop/bellhop.sqlite", *BOUND)
+        self.listed = root / "listed.json"
+        self.table = dict(RUNNING) | {300: RUNNING[200]}
+        self.reporter = Reporter()
+        monkeypatch.setenv("XDG_STATE_HOME", str(root / "state"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(root / "data"))
+        monkeypatch.setattr(terminal, "command", self.reporter)
+        monkeypatch.setattr(terminal, "processes", lambda: self.table)
+        monkeypatch.setattr(work, "processes", lambda: self.table)
+        monkeypatch.setattr(socket, "gethostname", lambda: "fixture-host")
+
+    def agent(self, folder: str, harness: str) -> None:
+        directory = self.root / "agents" / folder
+        directory.mkdir(parents=True)
+        model = "provider/model" if harness == "pi" else "model"
+        (directory / "agent.toml").write_text(
+            f'harness = "{harness}"\nmodel = "{model}"\neffort = "high"\n'
+        )
+
+    def tasks(self, *rows: object, command: Sequence[str] | None = None, **changes: object) -> None:
+        self.listed.write_text(json.dumps({"schema_version": 1, "tasks": list(rows)}))
+        printing = "import sys; sys.stdout.write(open(sys.argv[1]).read())"
+        chosen = {**WORK, **changes}
+        chosen["list_command"] = list(command or (sys.executable, "-c", printing, str(self.listed)))
+        lines = [f"{k} = {json.dumps(v)}" for k, v in chosen.items() if v is not None]
+        (self.root / "work.toml").write_text("\n".join(lines) + "\n")
+
+    def pulls(
+        self,
+        *rows: pull_list.Item,
+        other: int | None = NOW - 100,
+        complete: bool = True,
+        others: tuple[pull_list.Item, ...] = (),
+    ) -> None:
+        stored = {
+            "o/project": pull_list.Entry(NOW - 300, True, rows),
+            "o/other": pull_list.Entry(other, complete, others),
+        }
+        pull_list.save(self.state / pull_list.NAME, stored, "dev", None)
+
+    def run(self, capsys: pytest.CaptureFixture[str], *more: str) -> dict[str, Any]:
+        self.patch.setattr(time, "time", lambda: float(NOW))
+        assert main(["work", "--json", "--config", str(self.config), *more]) == 0
+        printed = capsys.readouterr()
+        assert printed.err == ""
+        document: dict[str, Any] = json.loads(printed.out)
+        return document
+
+
+def pull(number: int, title: str, **changes: object) -> pull_list.Item:
+    listed = Listed(title, None, stamp(NOW - 3000), stamp(NOW - 2000))
+    base = pull_list.item("o/project", number, listed, state="open", agent="lead", label=None)
+    return replace(base, **changes)  # type: ignore[arg-type]
+
+
+PULLS = (
+    pull(14, "Waits for the keeper", waiting_for=pull_list.Waiting("maintainer", "keeper")),
+    pull(13, "Draft", state="draft", agent="birch"),
+    pull(12, "Nobody's", agent=None),
+    pull(11, "Closed", state="closed", closed_at=NOW - 10),
+    pull(10, "Merged", state="merged", merged_at=NOW - 10),
+)
+
+
+@pytest.fixture
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
+    return Fleet(tmp_path, monkeypatch)
+
+
+def spore(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, task_name: str, pid: int, harness: str = "claude"
+) -> Worker:
+    worker = Worker(fleet.state, harness, monkeypatch, task=task_name, first_process=(pid, BEGAN))
+    fleet.table |= worker.table
+    return worker
+
+
+def full(fleet: Fleet) -> None:
+    fleet.tasks(*TASKS)
+    fleet.pulls(*PULLS)
+
+
+def owners(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {owner["name"]: owner for owner in document["owners"]}
+
+
+def shown(number: int, **fields: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "key": f"P-{number}",
+        "title": f"Task {number}",
+        "state": None,
+        "phase": "unknown",
+        "hold_reason": None,
+        "updated_at": None,
+        "for_maintainer": False,
+        "stale": None,
+    }
+    return {**base, **fields}
+
+
+def test_the_whole_document_with_all_four_sources(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    ready_worker(spore(fleet, monkeypatch, "add-list", 500), monkeypatch)
+    assert main(["pulls", "--json", "--config", str(fleet.root / "poll.toml")]) == 0
+    listing = json.loads(capsys.readouterr().out)["repos"][0]["pulls"]
+    rows = {row["number"]: {"repo": "o/project", **row} for row in listing}
+
+    document = fleet.run(capsys)
+
+    nothing: dict[str, object] = {"tasks": [], "pulls": [], "workers": []}
+    empty = {
+        "in_progress": 0,
+        "blocked": 0,
+        "for_maintainer": 0,
+        "pulls": 0,
+        "workers": 0,
+        "stale": 0,
+    }
+    idle = {"state": "not running", "since": None, "title": None}
+    read = {"status": "ok", "read_at": NOW}
+    assert document == {
+        "schema_version": 1,
+        "generated_at": NOW,
+        "stale_after_days": 5,
+        "warnings": [],
+        "sources": {
+            "tasks": read,
+            "pulls": {"status": "ok", "read_at": NOW - 300},
+            "workers": read,
+            "sessions": read,
+        },
+        "owners": [
+            {
+                "name": "birch",
+                "group": "stewards",
+                "kind": "managed",
+                "session": {"state": "compacting", "since": REPORTED, "title": "Sort the list"},
+                "counts": {**empty, "for_maintainer": 1, "pulls": 1},
+                "tasks": [shown(4, for_maintainer=True)],
+                "pulls": [rows[13]],
+                "workers": [],
+            },
+            {
+                "name": "cedar",
+                "group": None,
+                "kind": "managed",
+                "session": idle,
+                "counts": empty,
+                **nothing,
+            },
+            {
+                "name": "lead",
+                "group": "leads",
+                "kind": "managed",
+                "session": {"state": "idle", "since": REPORTED, "title": "Fix the title"},
+                "counts": {
+                    "in_progress": 1,
+                    "blocked": 2,
+                    "for_maintainer": 1,
+                    "pulls": 1,
+                    "workers": 1,
+                    "stale": 1,
+                },
+                "tasks": [
+                    shown(
+                        1,
+                        state="doing",
+                        phase="in_progress",
+                        updated_at=NOW - 5 * DAY,
+                        stale=True,
+                    ),
+                    shown(
+                        2,
+                        state="waiting",
+                        phase="blocked",
+                        hold_reason="waits for P-9",
+                        updated_at=0,
+                        stale=False,
+                    ),
+                    shown(
+                        3,
+                        state="blocked",
+                        phase="blocked",
+                        updated_at=NOW - 5 * DAY + 1,
+                        stale=False,
+                    ),
+                ],
+                "pulls": [rows[14]],
+                "workers": [
+                    {
+                        "project": "project",
+                        "task": "add-list",
+                        "profile": "profile",
+                        "state": "running",
+                        "since": SPAWNED,
+                    }
+                ],
+            },
+            {
+                "name": "liaison",
+                "group": None,
+                "kind": "extra",
+                "session": {"state": "permission", "since": REPORTED, "title": None},
+                "counts": {**empty, "in_progress": 1},
+                "tasks": [shown(7, state="doing", phase="in_progress")],
+                "pulls": [],
+                "workers": [],
+            },
+            {
+                "name": "absent",
+                "group": None,
+                "kind": "extra",
+                "session": idle,
+                "counts": empty,
+                **nothing,
+            },
+        ],
+        "unowned": {
+            "count": 2,
+            "counts": {
+                "in_progress": 0,
+                "blocked": 1,
+                "for_maintainer": 1,
+                "pulls": None,
+                "workers": None,
+                "stale": 0,
+            },
+            "tasks": [
+                shown(6, state="blocked", phase="blocked", for_maintainer=True),
+                shown(5, state="ready", phase="other", updated_at=NOW, stale=False),
+            ],
+        },
+    }
+    assert rows[14]["waiting_for"] == {"kind": "maintainer", "who": "keeper"}
+    assert list(document["owners"][2]["pulls"][0]) == ["repo", *listing[0]]
+
+
+def files(root: Path) -> dict[str, tuple[int, int]]:
+    return {
+        str(path.relative_to(root)): (path.stat().st_mtime_ns, path.stat().st_size)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_the_command_writes_nothing(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    ready_worker(spore(fleet, monkeypatch, "add-list", 500), monkeypatch)
+    before = files(fleet.root)
+
+    fleet.run(capsys)
+
+    assert files(fleet.root) == before
+
+
+def test_without_a_task_config_the_other_sources_still_answer(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls(*PULLS)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["tasks"] == {"status": "unconfigured", "read_at": None}
+    assert document["sources"]["pulls"]["status"] == "ok"
+    assert document["warnings"] == ["No task source is configured."]
+    assert document["stale_after_days"] is None
+    assert [o["name"] for o in document["owners"]] == ["birch", "cedar", "lead"]
+    assert owners(document)["lead"]["counts"] == {
+        "in_progress": None,
+        "blocked": None,
+        "for_maintainer": 1,
+        "pulls": 1,
+        "workers": 0,
+        "stale": None,
+    }
+    assert owners(document)["lead"]["tasks"] == []
+    assert document["unowned"] == {
+        "count": None,
+        "counts": {
+            "in_progress": None,
+            "blocked": None,
+            "for_maintainer": None,
+            "pulls": None,
+            "workers": None,
+            "stale": None,
+        },
+        "tasks": [],
+    }
+
+
+def unreadable_tasks(
+    document: dict[str, Any], warning: str = "The task list could not be read."
+) -> None:
+    assert document["sources"]["tasks"] == {"status": "unreadable", "read_at": None}
+    assert document["warnings"] == [warning]
+    lead = owners(document)["lead"]
+    assert lead["tasks"] == []
+    assert lead["counts"] == {
+        "in_progress": None,
+        "blocked": None,
+        "for_maintainer": None,
+        "pulls": 1,
+        "workers": 0,
+        "stale": None,
+    }
+    assert document["unowned"]["count"] is None
+    assert document["unowned"]["counts"]["for_maintainer"] is None
+    assert document["unowned"]["tasks"] == []
+
+
+def python(code: str) -> tuple[str, ...]:
+    return (sys.executable, "-c", code)
+
+
+def printing(document: object) -> tuple[str, ...]:
+    return python(f"print({json.dumps(document)!r})")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        python('print(\'{"schema_version": 1, "tasks": []}\'); raise SystemExit(3)'),
+        python("import time; time.sleep(30)"),
+        python("print('{\"schema_version\": 1, \"tasks\": [' + ' ' * 1100000 + ']}')"),
+        python("print('secret failure text')"),
+        printing({"schema_version": 2, "tasks": []}),
+        printing({"schema_version": 1, "tasks": {}}),
+        printing({"schema_version": 1, "tasks": ["row"]}),
+        printing({"schema_version": 1, "tasks": [task(1, uid="")]}),
+        printing({"schema_version": 1, "tasks": [task(1, uid=7)]}),
+        printing({"schema_version": 1, "tasks": [task(1, key=7)]}),
+        printing({"schema_version": 1, "tasks": [task(1, title=None)]}),
+        printing({"schema_version": 1, "tasks": [task(1, fields=[])]}),
+        printing({"schema_version": 1, "tasks": [task(1, tags="for-keeper")]}),
+        printing({"schema_version": 1, "tasks": [task(1, state=7)]}),
+        printing({"schema_version": 1, "tasks": [task(1), task(1, title="Another")]}),
+        ("/nonexistent/tracker",),
+    ],
+)
+def test_a_task_command_that_fails_is_unreadable(
+    fleet: Fleet,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(task_list, "SECONDS", 1)
+    fleet.pulls(*PULLS)
+    fleet.tasks(command=command)
+
+    document = fleet.run(capsys)
+
+    unreadable_tasks(document)
+    assert document["stale_after_days"] == 5
+    assert [o["name"] for o in document["owners"] if o["kind"] == "extra"] == ["liaison", "absent"]
+
+
+BAD_CONFIG = "The task source's config could not be read."
+PARTIAL = "Some repositories of the pull request list have not been read in full."
+PRINTS_NONE = json.dumps([sys.executable, "-c", 'print(\'{"schema_version": 1, "tasks": []}\')'])
+GOOD = f"list_command = {PRINTS_NONE}\n"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "list_command = [",
+        GOOD + 'state_field = "status"\n',
+        'owner_field = "who"\n',
+        'list_command = "x"\n',
+        GOOD + "stale_after_days = 0\n",
+        GOOD + "stale_after_days = true\n",
+        GOOD + 'in_progress_states = "doing"\n',
+        GOOD + 'blocked_states = [""]\n',
+        GOOD + 'in_progress_states = ["a"]\nblocked_states = ["a"]\n',
+        GOOD + 'extra_owners = ["Not A Name"]\n',
+        GOOD + 'owner_field = ""\n',
+    ],
+)
+def test_a_task_config_that_cannot_be_read_is_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], content: str
+) -> None:
+    fleet.pulls(*PULLS)
+    (fleet.root / "work.toml").write_text(GOOD)
+    assert fleet.run(capsys)["sources"]["tasks"]["status"] == "ok"
+    (fleet.root / "work.toml").write_text(content)
+
+    document = fleet.run(capsys)
+
+    unreadable_tasks(document, BAD_CONFIG)
+    assert document["stale_after_days"] is None
+    assert [o["name"] for o in document["owners"]] == ["birch", "cedar", "lead"]
+
+
+def test_a_linked_task_config_is_refused(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+    fleet.pulls(*PULLS)
+    fleet.tasks(*TASKS)
+    (fleet.root / "work.toml").rename(fleet.root / "elsewhere.toml")
+    (fleet.root / "work.toml").symlink_to(fleet.root / "elsewhere.toml")
+
+    unreadable_tasks(fleet.run(capsys), BAD_CONFIG)
+
+
+def test_more_than_five_thousand_tasks_are_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls(*PULLS)
+    rows = [{"uid": str(n), "key": "", "title": ""} for n in range(work.MAX_ROWS + 1)]
+    fleet.tasks(*rows)
+
+    unreadable_tasks(fleet.run(capsys))
+
+    fleet.tasks(*rows[:-1])
+    assert fleet.run(capsys)["unowned"]["count"] == 5000
+
+
+def test_the_task_command_gets_only_path_home_and_lang(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("FIXTURE_TOKEN", "not-for-the-tracker")
+    code = (
+        "import json, os, sys; names = sorted(set(os.environ) - {'__CF_USER_TEXT_ENCODING',"
+        " 'LC_CTYPE'}); print(json.dumps({'schema_version': 1, 'tasks': [{'uid': '1',"
+        " 'key': ','.join(names), 'title': sys.stdin.read()}]}))"
+    )
+    fleet.pulls()
+    fleet.tasks(command=python(code))
+
+    [found] = fleet.run(capsys)["unowned"]["tasks"]
+
+    assert (found["key"], found["title"]) == ("HOME,LANG,PATH", "")
+
+
+def test_a_tracker_that_prints_only_uid_key_and_title(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls()
+    bare = {"uid": "1", "key": "#4", "title": "Bare"}
+    nulls = {"uid": "2", "key": "#5", "title": "Nulls", "fields": None, "tags": None, "state": None}
+    fleet.tasks(bare, nulls)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert document["warnings"] == []
+    assert document["unowned"]["tasks"] == [
+        shown(0, key="#4", title="Bare"),
+        shown(0, key="#5", title="Nulls"),
+    ]
+    assert document["unowned"]["count"] == 2
+
+
+def test_unnamed_fields_leave_owner_and_hold_reason_unread(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls()
+    row = task(1, fields={"who": "lead", "why": "a reason"}, tags=["for-keeper"], state="doing")
+    fleet.tasks(
+        row,
+        owner_field=None,
+        hold_field=None,
+        maintainer_tag=None,
+        in_progress_states=None,
+        blocked_states=None,
+    )
+
+    [found] = fleet.run(capsys)["unowned"]["tasks"]
+
+    assert found == shown(1, state="doing", phase="other")
+
+
+def test_an_update_time_is_read_counted_or_left_unknown(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    good = (
+        "2026-01-02T03:04:05Z",
+        "2026-01-02t03:04:05.123456789z",
+        "2026-01-02 05:04:05+02:00",
+    )
+    bad = (
+        "yesterday",
+        "2026-01-02T03:04:05",
+        "2026-13-02T03:04:05Z",
+        "20260102T030405Z",
+        1767323045,
+        "",
+    )
+    values = (*good, None, *bad)
+    rows = [task(n, updated=value) for n, value in enumerate(values)]
+    fleet.pulls()
+    fleet.tasks(*rows, task(len(values)))
+
+    document = fleet.run(capsys)
+
+    expected = int(datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC).timestamp())
+    stamps = [t["updated_at"] for t in document["unowned"]["tasks"]]
+    assert stamps == [expected] * 3 + [None] * (len(bad) + 2)
+    assert document["warnings"] == ["6 tasks have an unreadable update time."]
+
+    fleet.tasks(task(1, updated="soon"))
+    assert fleet.run(capsys)["warnings"] == ["1 task has an unreadable update time."]
+
+
+@pytest.mark.parametrize(
+    ("age", "expected"), [(5 * DAY - 1, False), (5 * DAY, True), (5 * DAY + 1, True), (-60, False)]
+)
+def test_a_task_is_stale_from_the_boundary_day_on(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], age: int, expected: bool
+) -> None:
+    fleet.pulls()
+    fleet.tasks(task(1, updated=stamp(NOW - age)))
+
+    [found] = fleet.run(capsys)["unowned"]["tasks"]
+
+    assert found["stale"] is expected
+
+
+@pytest.mark.parametrize("updated", [stamp(0), None])
+def test_a_blocked_task_with_a_hold_reason_is_never_stale(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], updated: str | None
+) -> None:
+    fleet.pulls()
+    fleet.tasks(task(1, state="waiting", fields={"why": "a reason"}, updated=updated))
+
+    document = fleet.run(capsys)
+
+    assert document["unowned"]["tasks"][0]["stale"] is False
+    assert document["unowned"]["counts"]["stale"] == 0
+
+
+def test_only_a_blocked_task_with_a_hold_reason_is_spared(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = stamp(0)
+    fleet.pulls()
+    fleet.tasks(
+        task(1, state="waiting", updated=old),
+        task(2, state="doing", fields={"why": "a leftover reason"}, updated=old),
+    )
+
+    found = fleet.run(capsys)["unowned"]["tasks"]
+
+    assert [(t["phase"], t["stale"]) for t in found] == [("blocked", True), ("in_progress", True)]
+
+
+def test_the_same_row_twice_is_one_task(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+    fleet.pulls()
+    fleet.tasks(task(1), task(1))
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert document["unowned"]["count"] == 1
+
+
+def test_tagged_tasks_and_waiting_pulls_of_every_repository_add_up(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks(task(1, fields={"who": "birch"}, tags=["for-keeper"]))
+    listed = Listed("Elsewhere", None, stamp(NOW - 3000), stamp(NOW - 2000))
+    elsewhere = pull_list.item("o/other", 5, listed, state="open", agent="birch", label=None)
+    waiting = replace(elsewhere, waiting_for=pull_list.Waiting("maintainer", "keeper"))
+    fleet.pulls(*PULLS, others=(waiting,))
+
+    birch = owners(fleet.run(capsys))["birch"]
+
+    assert [(p["repo"], p["number"]) for p in birch["pulls"]] == [("o/project", 13), ("o/other", 5)]
+    assert birch["counts"]["for_maintainer"] == 2
+
+
+def test_a_member_added_to_the_pull_list_arrives_here(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = pull_list.document
+
+    def grown(*args: Any) -> dict[str, object]:
+        document: dict[str, Any] = original(*args)
+        for repo in document["repos"]:
+            repo["pulls"] = [{**row, "added_later": True} for row in repo["pulls"]]
+        return document
+
+    full(fleet)
+    monkeypatch.setattr(pull_list, "document", grown)
+
+    [row] = owners(fleet.run(capsys))["lead"]["pulls"]
+
+    assert row["added_later"] is True
+
+
+def test_pull_rows_say_which_are_stale_and_which_are_parked(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = NOW - 3 * DAY
+    fleet.pulls(pull(14, "Quiet", updated_at=old), pull(15, "Parked", updated_at=old))
+    (fleet.root / "stale-pulls.toml").write_text("quiet_days = 1\n")
+    held = stale_pulls.Parked("waits for a release", NOW - DAY, "lead")
+    stale_pulls.save(fleet.state / stale_pulls.NAME, {"o/project": {15: held}})
+
+    rows = owners(fleet.run(capsys))["lead"]["pulls"]
+
+    assert [(p["number"], p["stale"], p["parked"]) for p in rows] == [
+        (15, False, {"reason": "waits for a release", "at": NOW - DAY, "by": "lead"}),
+        (14, True, None),
+    ]
+
+
+def test_an_agent_is_grouped_by_the_directory_it_sits_in(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.agent("stewards/night/rowan", "claude")
+
+    assert owners(fleet.run(capsys))["rowan"]["group"] == "night"
+
+
+def test_the_state_directory_can_be_named(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+    fleet.state = fleet.root / "elsewhere"
+    fleet.state.mkdir()
+    fleet.pulls(*PULLS)
+    begun(fleet, "early")
+
+    lead = owners(fleet.run(capsys, "--state-dir", str(fleet.state)))["lead"]
+
+    assert (lead["counts"]["pulls"], [w["task"] for w in lead["workers"]]) == (1, ["early"])
+
+
+def test_without_a_threshold_nothing_is_called_stale_or_fresh(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls()
+    old = task(1, fields={"who": "lead", "why": "r"}, state="waiting", updated=stamp(0))
+    fleet.tasks(old, task(2, updated=stamp(0)), stale_after_days=None)
+
+    document = fleet.run(capsys)
+
+    assert document["stale_after_days"] is None
+    lead = owners(document)["lead"]
+    assert (lead["tasks"][0]["stale"], lead["counts"]["stale"]) == (None, None)
+    assert document["unowned"]["tasks"][0]["stale"] is None
+    assert document["unowned"]["counts"]["stale"] is None
+
+
+def test_unowned_tasks_are_counted_truly_and_cut_at_fifty_in_order(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plain = [task(n) for n in range(60)]
+    blocked = [task(n, state="blocked") for n in range(60, 80)]
+    tagged = [task(n, tags=["for-keeper"]) for n in range(80, 100)]
+    both = task(100, tags=["for-keeper"], state="blocked")
+    fleet.pulls()
+    fleet.tasks(*plain, *blocked, *tagged, both, task(101, fields={"who": 7}))
+
+    unowned = fleet.run(capsys)["unowned"]
+
+    assert unowned["count"] == 102
+    assert unowned["counts"]["for_maintainer"] == 21
+    assert unowned["counts"]["blocked"] == 21
+    keys = [t["key"] for t in unowned["tasks"]]
+    assert keys == [f"P-{n}" for n in (*range(80, 101), *range(60, 80), *range(9))]
+
+
+def test_an_extra_owner_named_like_an_agent_is_skipped_and_named(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls()
+    fleet.tasks(extra_owners=["lead", "liaison", "cedar", "liaison"])
+
+    document = fleet.run(capsys)
+
+    assert [(o["name"], o["kind"]) for o in document["owners"]] == [
+        ("birch", "managed"),
+        ("cedar", "managed"),
+        ("lead", "managed"),
+        ("liaison", "extra"),
+    ]
+    assert document["warnings"] == [
+        "Extra owners skipped because a configured agent has the name: lead, cedar."
+    ]
+
+
+def damaged(path: Path) -> None:
+    path.write_text("secret damage")
+
+
+def nested(path: Path) -> None:
+    path.write_text("a = " + "[" * 100_000)
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        lambda root: (root / "state/slimemold/clock/pulls.json").unlink(),
+        lambda root: damaged(root / "state/slimemold/clock/pulls.json"),
+        lambda root: (root / "poll.toml").unlink(),
+        lambda root: damaged(root / "poll.toml"),
+        lambda root: nested(root / "poll.toml"),
+    ],
+    ids=["no list", "damaged list", "poll off", "damaged poll config", "nested poll config"],
+)
+def test_a_pull_request_list_that_cannot_be_read(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], broken: Any
+) -> None:
+    full(fleet)
+    broken(fleet.root)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["pulls"] == {"status": "unreadable", "read_at": None}
+    assert document["warnings"] == ["The pull request list could not be read."]
+    lead = owners(document)["lead"]
+    assert lead["pulls"] == []
+    assert lead["counts"]["pulls"] is None
+    assert lead["counts"]["for_maintainer"] is None
+    assert lead["counts"]["in_progress"] == 1
+    assert document["unowned"]["counts"]["for_maintainer"] == 1
+
+
+def test_an_unconfigured_tracker_and_an_unread_list_leave_nothing_to_count(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    document = fleet.run(capsys)
+
+    assert owners(document)["lead"]["counts"]["for_maintainer"] is None
+    assert document["warnings"] == [
+        "No task source is configured.",
+        "The pull request list could not be read.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("other", "complete", "expected", "warnings"),
+    [
+        (NOW - 900, True, NOW - 900, []),
+        (NOW - 900, False, NOW - 900, [PARTIAL]),
+        (None, False, NOW - 300, [PARTIAL]),
+    ],
+    ids=["all read", "one cut short", "one never read"],
+)
+def test_the_pull_list_says_how_old_it_is_and_whether_it_is_whole(  # noqa: PLR0913, PLR0917
+    fleet: Fleet,
+    capsys: pytest.CaptureFixture[str],
+    other: int | None,
+    complete: bool,
+    expected: int,
+    warnings: list[str],
+) -> None:
+    fleet.tasks()
+    fleet.pulls(*PULLS, other=other, complete=complete)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["pulls"] == {"status": "ok", "read_at": expected}
+    assert document["warnings"] == warnings
+    assert owners(document)["lead"]["counts"]["pulls"] == 1
+
+
+def test_a_pull_request_list_with_no_repository_ever_read_is_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks()
+    never = pull_list.Entry(None, False, ())
+    stored = {"o/project": never, "o/other": never}
+    pull_list.save(fleet.state / pull_list.NAME, stored, "dev", None)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["pulls"] == {"status": "unreadable", "read_at": None}
+    assert document["warnings"] == ["The pull request list could not be read."]
+    assert owners(document)["lead"]["counts"]["pulls"] is None
+
+
+def unreadable_workers(document: dict[str, Any]) -> None:
+    assert document["sources"]["workers"] == {"status": "unreadable", "read_at": None}
+    assert "The dispatched workers could not be read." in document["warnings"]
+    lead = owners(document)["lead"]
+    assert (lead["workers"], lead["counts"]["workers"]) == ([], None)
+
+
+def test_a_damaged_dispatch_store_is_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    damaged(fleet.state / DISPATCH)
+
+    unreadable_workers(fleet.run(capsys))
+
+
+def test_workers_are_unreadable_without_a_process_table(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failing() -> None:
+        raise OSError("secret process failure")
+
+    full(fleet)
+    monkeypatch.setattr(work, "processes", failing)
+
+    document = fleet.run(capsys)
+
+    unreadable_workers(document)
+    assert document["warnings"] == ["The dispatched workers could not be read."]
+
+
+def test_a_request_that_was_never_started_is_no_worker(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    record_request(fleet.state, Request("project", "waiting", "lead", "profile", "Fixture"))
+
+    assert fleet.run(capsys)["sources"]["workers"]["status"] == "ok"
+
+    begin_attempt(
+        fleet.state,
+        record_request(fleet.state, Request("project", "begun", "lead", "profile", "Fixture")),
+    )
+    assert owners(fleet.run(capsys))["lead"]["workers"] == []
+
+
+def states(document: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(w["task"], w["state"]) for w in owners(document)["lead"]["workers"]]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_a_worker_is_starting_running_closing_and_then_gone(
+    fleet: Fleet,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    harness: str,
+) -> None:
+    full(fleet)
+    spore(fleet, monkeypatch, "fresh", 500, harness)
+    ready_worker(spore(fleet, monkeypatch, "busy", 600, harness), monkeypatch)
+    finishing = spore(fleet, monkeypatch, "done", 700, harness)
+    receipt = finish_worker(finishing, monkeypatch)
+
+    assert states(fleet.run(capsys)) == [
+        ("busy", "running"),
+        ("done", "closing"),
+        ("fresh", "starting"),
+    ]
+
+    for pid in (700, 701, 710, 711):
+        fleet.table.pop(pid, None)
+    finishing.table = dict(fleet.table)
+    assert verify_exit(fleet.state, receipt).exited
+    assert states(fleet.run(capsys)) == [("busy", "running"), ("fresh", "starting")]
+
+
+def test_a_worker_whose_processes_are_gone_is_not_listed(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    ready_worker(spore(fleet, monkeypatch, "server", 500, "codex"), monkeypatch)
+
+    fleet.table.pop(501)
+    fleet.table.pop(500)
+    assert states(fleet.run(capsys)) == [("server", "running")]
+
+    fleet.table.pop(510)
+    fleet.table.pop(511)
+    assert states(fleet.run(capsys)) == []
+
+
+def inventory_row(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    ready_worker(spore(fleet, monkeypatch, "one", 500), monkeypatch)
+    snapshot = read_snapshot(fleet.state)
+    assert snapshot is not None
+    [row] = snapshot["attempts"]
+    return row
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        ({}, "running"),
+        ({"dropped": True}, "running"),
+        ({"state": "verified_exit"}, None),
+        ({"retirement": "requested"}, "closing"),
+        ({"retirement": "accepted"}, "closing"),
+        ({"retirement": "exited"}, None),
+        ({"failed_start_retirement": "requested"}, "closing"),
+        ({"failed_start_retirement": "exited"}, None),
+        ({"state": "unknown", "readiness": "failed", "native_session_id": None}, "closing"),
+        ({"state": "unknown", "readiness": "pending", "native_session_id": None}, "starting"),
+    ],
+)
+def test_what_the_record_says_about_a_live_worker(
+    fleet: Fleet,
+    monkeypatch: pytest.MonkeyPatch,
+    changes: dict[str, object],
+    expected: str | None,
+) -> None:
+    row = {**inventory_row(fleet, monkeypatch), **changes}
+
+    found = work.worker(row, "profile", fleet.table, NOW)
+
+    assert (found.state if found else None) == expected
+
+
+def begun(  # noqa: PLR0913
+    fleet: Fleet,
+    name: str,
+    *,
+    profile: str = "profile",
+    harness: str = "claude",
+    roots: Sequence[tuple[str, int, int]] = (),
+    readiness: str = "pending",
+    deadline: int = NOW + 60,
+) -> None:
+    receipt = record_request(fleet.state, Request("project", name, "lead", profile, "Fix"))
+    attempt = begin_attempt(fleet.state, receipt).id
+    failure = "no answer" if readiness == "failed" else None
+    with transaction(fleet.state, initialize=False) as db:
+        for table in (STARTS, ROOTS):
+            db.execute(table.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
+        db.execute(SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?,'worker',?,?)",
+            (attempt, harness, attempt[:8] if harness == "codex" else attempt),
+        )
+        db.executemany(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)", [(attempt, *root) for root in roots]
+        )
+        db.execute(
+            "INSERT INTO attempt_readiness VALUES (?,?,?,NULL,0,0,?)",
+            (attempt, deadline, attempt, failure),
+        )
+
+
+@pytest.mark.parametrize(
+    ("root", "alive", "readiness", "deadline", "listed"),
+    [
+        (True, True, "pending", NOW - 1, True),
+        (True, False, "pending", NOW + 60, False),
+        (False, True, "pending", NOW + 60, True),
+        (False, True, "pending", NOW - 1, False),
+        (False, True, "failed", NOW + 60, False),
+    ],
+)
+def test_a_start_that_has_not_pinned_its_processes_yet(  # noqa: PLR0913, PLR0917
+    fleet: Fleet,
+    capsys: pytest.CaptureFixture[str],
+    root: bool,
+    alive: bool,
+    readiness: str,
+    deadline: int,
+    listed: bool,
+) -> None:
+    full(fleet)
+    roots = [("claude", 100, SPAWNED)] if root else []
+    begun(fleet, "early", roots=roots, readiness=readiness, deadline=deadline)
+    if not alive:
+        fleet.table.pop(100)
+
+    document = fleet.run(capsys)
+
+    since = SPAWNED if root else None
+    expected = {
+        "project": "project",
+        "task": "early",
+        "profile": "profile",
+        "state": "starting",
+        "since": since,
+    }
+    assert document["sources"]["workers"]["status"] == "ok"
+    assert owners(document)["lead"]["workers"] == ([expected] if listed else [])
+
+
+def test_each_worker_has_its_own_profile_and_the_start_of_its_first_process(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    later = SPAWNED + 60
+    fleet.table[600] = Process(1, datetime.fromtimestamp(later, UTC), "fixture")
+    fleet.table[601] = Process(1, BEGAN, "fixture")
+    begun(fleet, "one", profile="small")
+    roots = [(Kind.CODEX_SERVER, 600, later), (Kind.CODEX_TERMINAL, 601, SPAWNED)]
+    begun(fleet, "two", profile="large", harness="codex", roots=roots)
+
+    workers = owners(fleet.run(capsys))["lead"]["workers"]
+
+    assert [(w["task"], w["profile"], w["since"]) for w in workers] == [
+        ("one", "small", None),
+        ("two", "large", SPAWNED),
+    ]
+
+
+def unreadable_sessions(document: dict[str, Any]) -> None:
+    assert document["sources"]["sessions"] == {"status": "unreadable", "read_at": None}
+    assert document["warnings"] == ["Session state could not be read."]
+    assert [o["session"] for o in document["owners"]] == [None] * 5
+
+
+@pytest.mark.parametrize(
+    ("states_printed", "returncode", "raising"),
+    [
+        ("", 0, FileNotFoundError("secret path")),
+        ("", 0, subprocess.TimeoutExpired("hooklinesinker", 10)),
+        (envelope(*RECORDS), 1, None),
+        ("not json", 0, None),
+        ('{"protocol": 2, "sessions": []}', 0, None),
+        ('{"protocol": 1, "sessions": {}}', 0, None),
+        ('{"protocol": 1, "sessions": [], "problems": "secret"}', 0, None),
+        ("[" * 100_000, 0, None),
+    ],
+)
+def test_a_session_reporter_that_does_not_answer_is_unreadable(
+    fleet: Fleet,
+    capsys: pytest.CaptureFixture[str],
+    states_printed: str,
+    returncode: int,
+    raising: Exception | None,
+) -> None:
+    full(fleet)
+    fleet.reporter.states = states_printed
+    fleet.reporter.returncode = returncode
+    fleet.reporter.raising = raising
+
+    unreadable_sessions(fleet.run(capsys))
+
+
+def test_a_session_view_that_cannot_be_built_is_unreadable(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def failing() -> str:
+        raise OSError("secret host failure")
+
+    full(fleet)
+    monkeypatch.setattr(socket, "gethostname", failing)
+
+    unreadable_sessions(fleet.run(capsys))
+
+
+def test_unreadable_bindings_make_sessions_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    damaged(fleet.bindings)
+
+    unreadable_sessions(fleet.run(capsys))
+
+
+def test_one_bad_record_does_not_hide_the_other_sessions(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    fleet.reporter.states = envelope(*RECORDS, "bad", problems=["a record is damaged"])
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["sessions"]["status"] == "ok"
+    assert owners(document)["lead"]["session"]["state"] == "idle"
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        ("working", "working"),
+        ("idle", "idle"),
+        ("compacting", "compacting"),
+        ("permission", "permission"),
+        ("dreaming", "unknown"),
+    ],
+)
+def test_the_session_state_is_the_word_sessions_prints(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], phase: str, expected: str
+) -> None:
+    full(fleet)
+    fleet.reporter.states = envelope(record("claude", "s1", phase=phase, observedAt="never"))
+
+    found = owners(fleet.run(capsys))
+
+    assert found["lead"]["session"] == {
+        "state": expected,
+        "since": None,
+        "title": "Fix the title",
+    }
+    assert found["birch"]["session"] == {"state": "unknown", "since": None, "title": None}
+
+
+def test_two_sessions_under_an_extra_owners_name_are_unknown(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    second = {**RECORDS[2], "session": {"id": "s10"}, "tmux": {**RECORDS[2]["tmux"]}}  # type: ignore[dict-item]
+    second["tmux"]["pane"] = "%10"  # type: ignore[index]
+    second["process"] = {"pid": 200, "startedAt": STARTED}
+    fleet.table[200] = RUNNING[200]
+    fleet.bindings.unlink()
+    store(fleet.bindings, BOUND[0])
+    fleet.reporter.states = envelope(RECORDS[2], second)
+
+    session = owners(fleet.run(capsys))["liaison"]["session"]
+
+    assert session == {"state": "unknown", "since": None, "title": None}
+
+
+def test_an_extra_owner_missing_from_an_incomplete_view_is_unknown(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full(fleet)
+    fleet.reporter.states = envelope(*RECORDS, problems=["a record is damaged"])
+
+    found = owners(fleet.run(capsys))
+
+    assert found["absent"]["session"] == {"state": "unknown", "since": None, "title": None}
+    assert found["liaison"]["session"]["state"] == "permission"
+    assert found["cedar"]["session"]["state"] == "not running"
+
+
+def test_shown_text_is_cleaned_and_cut(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+    long = "a" * 250
+    row = task(
+        1,
+        key="P\x1b-1",
+        title=f"  Two\nlines\x1b[31m {long}",
+        state="wait\ting",
+        fields={"who": "lead", "why": f"because\r\n{long}"},
+    )
+    fleet.tasks(row, task(2, title="t" * 140, state="\x00", fields={"who": "lead"}))
+    fleet.pulls(pull(14, "p" * 141))
+    fleet.reporter.states = envelope(
+        record("claude", "s1", session={"id": "s1", "title": f"\x07{long}"})
+    )
+
+    lead = owners(fleet.run(capsys))["lead"]
+
+    first, second = lead["tasks"]
+    assert first["key"] == "P -1"
+    assert first["title"] == ("Two lines [31m " + long)[:139] + "…"
+    assert first["state"] == "wait ing"
+    assert first["hold_reason"] == ("because " + long)[:199] + "…"
+    assert (second["title"], second["state"], second["phase"]) == ("t" * 140, None, "unknown")
+    assert lead["pulls"][0]["title"] == "p" * 139 + "…"
+    assert lead["session"]["title"] == "a" * 139 + "…"
+
+
+def test_a_state_word_matches_the_table_as_the_tracker_wrote_it(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls()
+    fleet.tasks(task(1, state="Doing"), task(2, state=""), task(3, state=" doing "))
+
+    found = fleet.run(capsys)["unowned"]["tasks"]
+
+    assert [(t["state"], t["phase"]) for t in found] == [
+        ("Doing", "other"),
+        (None, "unknown"),
+        ("doing", "other"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        lambda root: (root / "config.toml").unlink(),
+        lambda root: damaged(root / "config.toml"),
+        lambda root: damaged(root / "agents/cedar/agent.toml"),
+        lambda root: nested(root / "config.toml"),
+    ],
+    ids=["missing", "damaged", "damaged agent", "nested"],
+)
+def test_an_unreadable_clock_config_exits_1_with_one_line(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], broken: Any
+) -> None:
+    broken(fleet.root)
+
+    assert main(["work", "--json", "--config", str(fleet.config)]) == 1
+
+    printed = capsys.readouterr()
+    assert printed.out == ""
+    assert printed.err.startswith("slimemold work: ")
+    assert printed.err.count("\n") == 1
+
+
+def test_as_clock_takes_no_other_location(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["work", "--as-clock", "--config", "x"]) == 1
+    assert "--as-clock uses installed policy" in capsys.readouterr().err
+
+
+def unreadable_launch_agent(home: Path, uid: int) -> None:
+    raise ValueError("secret launch agent failure")
+
+
+INSTALLED = "/opt/fixture/bin:/usr/bin"
+
+
+def installed(home: Path, uid: int) -> clock_install.ClockInstallation:
+    return clock_install.ClockInstallation("label", INSTALLED)
+
+
+@pytest.mark.parametrize(
+    ("discover", "path"),
+    [
+        (lambda home, uid: None, os.defpath),
+        (unreadable_launch_agent, os.defpath),
+        (installed, INSTALLED),
+    ],
+    ids=["no launch agent", "unreadable launch agent", "installed"],
+)
+def test_as_clock_reads_the_service_accounts_config_and_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    discover: Any,
+    path: str,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    fleet = Fleet(home / ".config/slimemold", monkeypatch)
+    clock = home / ".local/state/slimemold/clock"
+    clock.parent.mkdir(parents=True)
+    fleet.state = clock
+    clock.mkdir()
+    store(home / ".local/state/bellhop/bellhop.sqlite", *BOUND)
+    fleet.pulls(*PULLS)
+    seen = "import json, os; print(json.dumps({'schema_version': 1, 'tasks': [{'uid': '1', "
+    seen += "'key': os.environ['PATH'], 'title': ''}]}))"
+    fleet.tasks(command=python(seen))
+    monkeypatch.setattr(service_policy, "service_home", lambda: home)
+    monkeypatch.setattr(clock_install, "discover", discover)
+    monkeypatch.setattr(time, "time", lambda: float(NOW))
+
+    assert main(["work", "--as-clock"]) == 0
+
+    document = json.loads(capsys.readouterr().out)
+    assert [s["status"] for s in document["sources"].values()] == [
+        "ok",
+        "ok",
+        "ok",
+        "ok",
+    ]
+    assert [t["key"] for t in document["unowned"]["tasks"]] == [path]
+    assert owners(document)["lead"]["counts"]["pulls"] == 1
+    assert fleet.reporter.environments == [{"HOME": str(home), "PATH": path, "LANG": "en_US.UTF-8"}]
+
+
+def test_a_command_given_an_environment_runs_in_it() -> None:
+    printed = terminal.command(
+        python("import os; print(os.environ['ONLY_HERE'])"), env={"ONLY_HERE": "yes"}
+    )
+
+    assert printed.stdout == "yes\n"

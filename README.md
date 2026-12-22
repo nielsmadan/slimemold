@@ -42,7 +42,7 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 ### Installing clock rules
 
-To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `poll.toml`, `resources.toml`, `stale-pulls.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [GitHub poll](#github-poll), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes the files that carry a command or a machine path along with routing (`tasks.toml`, `digest.toml`, `digest-tasks.toml`, `config.toml`), which stay hand-written.
+To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `poll.toml`, `resources.toml`, `stale-pulls.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [GitHub poll](#github-poll), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes the files that carry a command or a machine path along with routing (`tasks.toml`, `digest.toml`, `digest-tasks.toml`, `work.toml`, `config.toml`), which stay hand-written.
 
 An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `leftover_alerts.read_file`, which opens with `O_NOFOLLOW` and refuses a link. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
 
@@ -1003,6 +1003,99 @@ The `readiness` field is `unobserved` when no readiness row exists, `pending` wh
 | `verified_exit` | Exit verification recorded all pinned process generations gone. |
 
 After collecting health evidence, compare `read_version(clock_dir)` with the original snapshot’s entire version. A failed read or different token gives incomplete coverage. The recheck reads file metadata only and is meaningful after a successful snapshot. Treat the token fields as opaque and compare for equality. An atomic replacement changes the file identity. Commits from older writers, in-place rewrites, and WAL changes also invalidate the token. The reader opens SQLite only on private copies, leaving source files and sidecars untouched. The producer returns unavailable if SQLite cannot checkpoint the entire copied WAL, including when a reset leaves unused frames at its end. The database and WAL together must fit within the 64 MiB snapshot limit. Restore a WAL database and its matching sidecars together with writers stopped.
+
+## Open work
+
+`slimemold work --json` prints one JSON document that says, for every permanent agent of the installation, what it has open: its tasks from a task source, its open pull requests from the [pull request list](#pull-request-list), the workers it dispatched that are running, and whether its session is alive. It is meant for a view that reads nothing else. It writes no state, takes no lock and sends nothing. Every source is read when the command runs.
+
+```sh
+slimemold work --json
+```
+
+`--config` names the [sync config](#sync-agent-definitions) (default `~/.config/slimemold/config.toml`). `poll.toml`, `work.toml` and [`stale-pulls.toml`](#stale-pull-requests) are read beside it. `--state-dir` names the clock state directory, which holds `pulls.json`, `parked.json` and `dispatch.sqlite3`, and `--as-clock` reads the clock's own config and state. The command exits 0 with the document even when sources are missing or unreadable. It exits 1 with one line on stderr when the sync config or its agent definitions cannot be read, or when `--as-clock` is combined with another location.
+
+```json
+{"schema_version": 1, "generated_at": 1766400000, "stale_after_days": 5, "warnings": [],
+ "sources": {
+   "tasks":    {"status": "ok", "read_at": 1766400000},
+   "pulls":    {"status": "ok", "read_at": 1766399700},
+   "workers":  {"status": "ok", "read_at": 1766400000},
+   "sessions": {"status": "ok", "read_at": 1766400000}},
+ "owners": [
+  {"name": "lead-a", "group": "leads", "kind": "managed",
+   "session": {"state": "idle", "since": 1766390000, "title": "Fix the list"},
+   "counts": {"in_progress": 0, "blocked": 1, "for_maintainer": 0, "pulls": 1, "workers": 1, "stale": 0},
+   "tasks": [{"key": "P-12", "title": "Document retries", "state": "blocked", "phase": "blocked",
+     "hold_reason": "waits for P-9", "updated_at": 1766300000, "for_maintainer": false, "stale": false}],
+   "pulls": [{"repo": "owner/project", "number": 12, "url": "https://github.com/owner/project/pull/12",
+     "title": "Add the list", "state": "open", "agent": "lead-a", "head": "<sha>", "checks": "passing",
+     "conflict": false, "created_at": 1766300000, "updated_at": 1766390000, "closed_at": null,
+     "closed_by": null, "closing_comment": null, "merged_at": null, "merged_by": null,
+     "answers": {"maintainer": false, "look_closer": true},
+     "maintainer_text": "No — routine", "look_closer_text": "Yes — the query",
+     "waiting_for": {"kind": "reviewer", "who": "alder"}, "stale": false, "parked": null}],
+   "workers": [{"project": "project", "task": "add-list", "profile": "mid", "state": "running",
+     "since": 1766395000}]}],
+ "unowned": {"count": 1,
+   "counts": {"in_progress": 0, "blocked": 0, "for_maintainer": 1, "pulls": null, "workers": null, "stale": 0},
+   "tasks": [{"key": "P-15", "title": "Choose a name", "state": "ready", "phase": "other",
+     "hold_reason": null, "updated_at": 1766399000, "for_maintainer": true, "stale": false}]}}
+```
+
+Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200.
+
+### Sources
+
+`sources.<name>.status` is `ok`, `unconfigured` (tasks only) or `unreadable`, and `read_at` is `null` unless it is `ok`. When a source is not `ok`, its lists are `[]` for every owner, its counts are `null` (never 0), and `warnings` names it in one fixed sentence that carries nothing from the failure. A `work.toml` that cannot be read has a sentence of its own, apart from the one for its command. An unavailable session source gives `"session": null`.
+
+| Source | Unreadable when | `read_at` |
+|---|---|---|
+| `tasks` | `work.toml` cannot be read, or its command fails, times out, prints too much or prints something else. Without `work.toml` it is `unconfigured`. | the time of the run |
+| `pulls` | the poll is off, `poll.toml` cannot be read, `pulls.json` is missing or damaged, or none of its repositories has been read yet | the oldest `read_at` among its repositories |
+| `workers` | the dispatch store is damaged, over 64 MiB or changes while it is read, or processes cannot be listed. No store yet means no workers. | the time of the run |
+| `sessions` | Bellhop's bindings cannot be read, or the session reporter cannot be run, exits nonzero or does not answer in protocol 1 | the time of the run |
+
+When some repositories of the pull request list have never been read, or a read was cut short, `pulls` stays `ok` and one warning says so: the rows and counts may then lack pull requests.
+
+### Owners
+
+`owners` lists every agent of the sync config, by name, and then the `extra_owners` of `work.toml` in their order. An agent with nothing open is still listed. `kind` is `managed` or `extra`. `group` is the name of the directory the agent's definition directory sits in under `agents_dir` (`leads` for `agents_dir/leads/lead-a`), and `null` directly under `agents_dir` and for an extra owner. An extra owner that has an agent's name is skipped, and one warning names it.
+
+- **`session`.** `state` uses the words [`slimemold sessions`](#at-the-terminal) prints: `working`, `idle`, `compacting`, `permission`, `not running` and `unknown`. Any other word shows as `unknown`. `since` is the reporter's `observedAt`: the time of its latest report of that state, which for a working session is the last report and not when the work began. `since` and `title` can be `null`. An extra owner's session is looked up by its name among the sessions without an agent definition, which that command lists after the agents. With none under that name it is `not running`, or `unknown` when reading the processes, session reporter or Callboard roster reported a problem; with more than one it is `unknown`.
+- **`tasks`.** What the task command returns, in its order, and nothing else. `state` is the tracker's own word and `phase` is its reading through `work.toml`: `in_progress`, `blocked`, `other`, or `unknown` when the tracker gives no state. `for_maintainer` is `true` when the task carries `maintainer_tag`. `stale` is `null` when no threshold is configured or `updated_at` is unknown, and otherwise `true` once the update is at least `stale_after_days` days old. A blocked task that has a hold reason is never stale.
+- **`pulls`.** The owner's `open` and `draft` rows of [`slimemold pulls --json`](#pull-request-list), each with its `repo`, those whose `agent` is this owner. A row has every member it has there, so a member added to that list appears here too. `waiting_for`, `stale` and `parked` mean what they mean there; why `stale` is `null` is said only in that list's `warnings`, which are not repeated here.
+- **`workers`.** The workers this owner dispatched that have started and not exited. `state` is `starting` while the startup check is pending, `running` once it has passed, and `closing` when a finish or retirement is recorded or a failed start still has processes. `since` is the start of its earliest process, or `null` before one is recorded. A worker none of whose processes still run is left out, whether or not its exit was recorded. A dropped task whose worker still runs stays listed.
+- **`counts`.** `in_progress`, `blocked` and `stale` count tasks. `stale` is also `null` when no threshold is configured. `for_maintainer` counts the tasks tagged for the maintainer and the pull requests whose `waiting_for.kind` is `maintainer`. Without a task source it counts the pull requests alone; when tasks or pulls are unreadable it is `null`.
+
+`unowned` holds the tasks whose owner is missing or is not a listed owner. `count` is how many there are. `counts` is as for an owner, with `pulls` and `workers` `null`. `tasks` holds at most 50 of them: those for the maintainer first, then blocked ones, then the rest.
+
+### Task source
+
+The command names no task tracker. It runs a command you configure in `work.toml` beside the sync config. The file carries a command, so it is written by hand, a link is refused and [rules installation](#installing-clock-rules) refuses it.
+
+```toml
+list_command = ["/usr/local/bin/team-list", "open"]
+owner_field = "assignee"
+hold_field = "hold_reason"
+in_progress_states = ["doing"]
+blocked_states = ["blocked", "waiting"]
+maintainer_tag = "for-maintainer"
+stale_after_days = 5
+extra_owners = ["liaison"]
+```
+
+Only `list_command` is required. `owner_field` and `hold_field` name members of a task's `fields`. Without one, every task is unowned or has no hold reason. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. A key this list does not name, or a word in both state lists, makes the file unreadable.
+
+The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
+
+```json
+{"schema_version": 1, "tasks": [
+  {"uid": "9f1c", "key": "P-12", "title": "Document retries", "state": "blocked",
+   "updated": "2026-12-20T09:30:00+01:00",
+   "fields": {"assignee": "lead-a", "hold_reason": "waits for P-9"}, "tags": ["for-maintainer"]}]}
+```
+
+Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `state` (a string), `updated` (an RFC 3339 time with an offset), `fields` (an object) and `tags` (an array) are optional, `null` in any of them is the same as leaving it out, and other members are ignored. A missing `updated` means the age is unknown; one that cannot be read is also counted in one warning. One malformed row, or two different rows with one `uid`, makes the whole list unreadable. Any tracker that prints this shape works, including one that prints only `uid`, `key` and `title`: what it lacks shows as `null` or `unknown`.
 
 ## At the terminal
 

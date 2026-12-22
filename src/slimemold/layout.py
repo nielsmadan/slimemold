@@ -1,7 +1,7 @@
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
@@ -18,6 +18,7 @@ class Agent:
     restart: str | None = None
     keepalive: bool = False
     wake: str | None = None
+    group: str | None = field(default=None, compare=False)
 
 
 def valid_name(name: str) -> bool:
@@ -99,7 +100,8 @@ def load_agents(root: Path) -> list[Agent]:
             (p, read_source(root / p)) for p in paths if (root / p).exists(follow_symlinks=False)
         ]
         try:
-            agents[folder.name] = parse_agent(folder.name, read_source(manifest), layers)
+            agent = parse_agent(folder.name, read_source(manifest), layers)
+            agents[folder.name] = replace(agent, group=rel.parent.name or None)
         except ValueError as exc:
             raise ValueError(f"{manifest}: {exc}") from exc
     return sorted(agents.values(), key=lambda a: a.name)

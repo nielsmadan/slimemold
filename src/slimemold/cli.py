@@ -63,6 +63,7 @@ from slimemold import (
     trace_links,
     triggers,
     updates,
+    work,
 )
 from slimemold import claims as pull_claims
 from slimemold._build import ARCHIVED, build_of
@@ -211,6 +212,20 @@ def add_poll(
     )
     for command in (poll, pulls, claim):
         command.add_argument("--state-dir", type=Path, help="clock state directory")
+
+
+def add_work(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    parser = commands.add_parser("work", help="list what every permanent agent has open")
+    parser.add_argument("--json", action="store_true", help="print one JSON document (always on)")
+    parser.add_argument(
+        "--as-clock", action="store_true", help="read the clock's own config and state"
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="sync config, with poll.toml and work.toml beside it (interactive only)",
+    )
+    parser.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
 def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -362,6 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     terminal.add_parsers(commands)
     cycle.add_parsers(commands)
     add_poll(commands, config_home)
+    add_work(commands)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
     check = policy_commands.add_parser("start-check", help="check whether a fleet launch may start")
@@ -2281,19 +2297,49 @@ def forget_parked(
         update_error(sink, "stale-pulls-error", exc)
 
 
+def listed_pulls(config: Path, state_dir: Path) -> dict[str, object]:
+    settings = poll_settings(config)
+    facts, warnings = stale_pulls.facts(
+        rule=config.with_name(stale_pulls.CONFIG), store=state_dir / stale_pulls.NAME
+    )
+    stored = stored_pulls(settings, state_dir)
+    return pull_list.document(settings, stored, int(time.time()), facts, warnings)
+
+
 def run_pulls(args: argparse.Namespace) -> int:
     try:
         paths = clock_paths(args)
         config = args.config or paths.config_home / "slimemold/poll.toml"
-        settings = poll_settings(config)
-        facts, warnings = stale_pulls.facts(
-            rule=config.with_name(stale_pulls.CONFIG), store=paths.state_dir / stale_pulls.NAME
-        )
-        stored = stored_pulls(settings, paths.state_dir)
+        document = listed_pulls(config, paths.state_dir)
     except (ValueError, OSError) as exc:
         print(f"slimemold pulls: {printable(exc)}", file=sys.stderr)
         return 1
-    print(json.dumps(pull_list.document(settings, stored, int(time.time()), facts, warnings)))
+    print(json.dumps(document))
+    return 0
+
+
+def run_work(args: argparse.Namespace) -> int:
+    try:
+        paths = clock_paths(args)
+        if args.as_clock:
+            with contextlib.suppress(OSError, ValueError):
+                paths = service_paths(paths)
+        config = args.config or paths.config_home / "slimemold/config.toml"
+        agents = load_agents(load_settings(config, account_home=paths.home).agents_dir)
+    except (ValueError, OSError, RecursionError) as exc:
+        print(f"slimemold work: {printable(exc)}", file=sys.stderr)
+        return 1
+    document = work.report(
+        agents,
+        config.parent,
+        paths.state_dir,
+        env=paths.env if args.as_clock else os.environ,
+        task_env=paths.env,
+        run=partial(terminal.command, env=paths.env) if args.as_clock else terminal.command,
+        listing=partial(listed_pulls, config.with_name("poll.toml"), paths.state_dir),
+        now=int(time.time()),
+    )
+    print(json.dumps(document))
     return 0
 
 
@@ -3109,6 +3155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_pr(args),
         "pulls": lambda: run_pulls(args),
+        "work": lambda: run_work(args),
         "dispatch": lambda: run_dispatch(args),
         "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),

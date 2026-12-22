@@ -146,6 +146,7 @@ class Inventory:
     managed: list[Row]
     unmanaged: list[Unmanaged]
     problems: list[str]
+    heard: bool = False
 
     def rows(self) -> list[Row]:
         return [*self.managed, *(item.row for item in self.unmanaged)]
@@ -294,18 +295,26 @@ def speaks(data: Mapping[str, object]) -> bool:
     return type(version) is int and version == PROTOCOL
 
 
+def envelope_lists(printed: str) -> tuple[list[object], list[object]]:
+    try:
+        envelope = json.loads(printed)
+    except ValueError:
+        raise ValueError("the session reporter did not print JSON") from None
+    if not isinstance(envelope, dict) or not speaks(envelope):
+        raise ValueError(f"the session reporter does not speak protocol {PROTOCOL}")
+    listed, problems = envelope.get("sessions"), envelope.get("problems", [])
+    if not isinstance(listed, list) or not isinstance(problems, list):
+        raise TypeError("the session reporter's answer has an unexpected shape")
+    return listed, problems
+
+
 def decoded(
     printed: str, *, strict: bool = False
 ) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
     try:
-        envelope = json.loads(printed)
-    except ValueError:
-        return {}, ["the session reporter did not print JSON"]
-    if not isinstance(envelope, dict) or not speaks(envelope):
-        return {}, [f"the session reporter does not speak protocol {PROTOCOL}"]
-    listed, problems = envelope.get("sessions"), envelope.get("problems", [])
-    if not isinstance(listed, list) or not isinstance(problems, list):
-        return {}, ["the session reporter's answer has an unexpected shape"]
+        listed, problems = envelope_lists(printed)
+    except (TypeError, ValueError) as exc:
+        return {}, [str(exc)]
     found: dict[tuple[str, str], list[Record]] = {}
     invalid = False
     for record in listed:
@@ -323,18 +332,33 @@ def decoded(
     return found, noted
 
 
-def reported_sessions(
+def answered(result: "subprocess.CompletedProcess[str]") -> bool:
+    try:
+        envelope_lists(result.stdout)
+    except (TypeError, ValueError):
+        return False
+    return result.returncode == 0
+
+
+def reporter_answer(
     run: Run, *, strict: bool = False
-) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
+) -> tuple[dict[tuple[str, str], list[Record]], list[str], bool]:
     try:
         result = run(["hooklinesinker", "sessions", "--json"])
     except UnicodeError:
-        return {}, ["the session reporter's output could not be decoded"]
+        return {}, ["the session reporter's output could not be decoded"], False
     except (OSError, subprocess.SubprocessError) as exc:
-        return {}, [f"session states unavailable: {exc}"]
+        return {}, [f"session states unavailable: {exc}"], False
     found, problems = decoded(result.stdout, strict=strict)
     if result.returncode != 0:
         problems.append(f"the session reporter exited {result.returncode}")
+    return found, problems, answered(result)
+
+
+def reported_sessions(
+    run: Run, *, strict: bool = False
+) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
+    found, problems, _ = reporter_answer(run, strict=strict)
     return found, problems
 
 
@@ -551,9 +575,11 @@ def table(
 
 
 def command(
-    argv: Sequence[str], timeout: float = STATE_TIMEOUT
+    argv: Sequence[str], timeout: float = STATE_TIMEOUT, env: Mapping[str, str] | None = None
 ) -> "subprocess.CompletedProcess[str]":
-    return subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, check=False)
+    return subprocess.run(
+        list(argv), capture_output=True, text=True, timeout=timeout, check=False, env=env
+    )
 
 
 def looked(env: Mapping[str, str], run: Run, *, probe_panes: bool = True) -> tuple[Seen, list[str]]:
@@ -577,8 +603,8 @@ def observed(
     agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, probe_panes: bool = True
 ) -> Inventory:
     seen, problems = looked(env, run, probe_panes=probe_panes)
-    reported, heard = reported_sessions(run, strict=True)
-    problems.extend(heard)
+    reported, noted, usable = reporter_answer(run, strict=True)
+    problems.extend(noted)
     native = native_sessions(reported, socket.gethostname())
     bound = seen.bound
     candidates = [
@@ -589,7 +615,7 @@ def observed(
         and not overlaps_binding(binding, bound, reported_tmux=part(record, "tmux"))
     ]
     if not candidates:
-        return Inventory(seen, rows(agents, seen, reported), [], problems)
+        return Inventory(seen, rows(agents, seen, reported), [], problems, usable)
     reserved = {*(agent.name for agent in agents), *(seen.bound or {})}
     handles, roster_problems = local_handles(env, reserved)
     problems.extend(roster_problems)
@@ -598,7 +624,7 @@ def observed(
         for _, item, _ in candidates
         if item.target and item.target.socket not in seen.panes
     }
-    panes, pane_problems = panes_at(sockets, run) if probe_panes and not heard else ({}, [])
+    panes, pane_problems = panes_at(sockets, run) if probe_panes and not noted else ({}, [])
     problems.extend(pane_problems)
     seen = Seen(seen.bound, {**seen.panes, **panes}, seen.table)
     counts = Counter(
@@ -613,7 +639,7 @@ def observed(
             (route, binding, record),
             handles.get(route),
             seen,
-            unique=not heard and counts[route] == 1 and owners[process_identity(binding)] == 1,
+            unique=not noted and counts[route] == 1 and owners[process_identity(binding)] == 1,
         )
         for route, binding, record in candidates
     ]
@@ -622,6 +648,7 @@ def observed(
         rows(agents, seen, reported),
         sorted(outside, key=lambda item: row_order(item.row)),
         problems,
+        usable,
     )
 
 
