@@ -17,7 +17,7 @@ Before Bellhop's arguments the adapter accepts `-c`/`--config` pairs. Any other 
 
 **That option is a trust decision by the operator, not a convenience.** It is accepted only on the terminal's arguments, but its effect is not limited to the terminal: Codex 0.172.0 sends it to the paired app-server as an override for the thread, and the server then runs every enabled hook without the persisted trust it normally requires. Codex warns at startup: "Enabled hooks may run without review for this invocation." A hook that is new or has changed since it was last reviewed runs as it is. Opt a launcher in only where the hook sources are vetted another way, for example hooks generated from a reviewed repository into a home the session cannot edit, and check the enabled hooks before adding the option. Without it, a new or changed hook stops an unattended start at Codex's review screen until a person approves it.
 
-Keep the real `codex` on the launcher's PATH. A running session does not acquire the adapter retroactively. The adapter is verified for `codex-cli 0.172.0` on macOS; other Codex versions launch without it. It expects a private Bellhop runtime directory and an absolute tmux socket in the schema-3 binding.
+Keep the real `codex` on the launcher's PATH. A running session does not acquire the adapter retroactively. The adapter is verified for `codex-cli 0.172.0` and `codex-cli 0.179.0` on macOS; other Codex versions launch without it. It expects a private Bellhop runtime directory and an absolute tmux socket in the schema-3 binding.
 
 The app-server registers a stdio MCP server named `slimemold`, with one tool, `exit`, and no target argument. Codex supplies the calling thread ID on its native tool transport. The owner checks the transport process's ancestry and pipe endpoints, its bound PID and start time, the matching root thread and socket in Bellhop, and the paired terminal under the same pane. A different thread on the same server cannot initiate shutdown. A repeated accepted request does not send another signal.
 
@@ -34,6 +34,12 @@ Use the native tool, **not an escalated shell command**. Normal Codex tool appro
 | Overlapping scheduler tick | Zero due | Zero due |
 
 The check used real Codex servers and terminals, Bellhop, Callboard, tmux and an applying Slime Mold tick. Model responses were scripted over loopback. A fixture reported session inventory from the private servers' actual loaded threads in place of HooklineSinker. The initial drain-only comparison used a fixture trigger. In the adapter acceptance run, an actual model tool call checked the pending record and saved both state files, then another native tool call requested exit. The old server waited for the held final response. A secondary thread's real call to `exit` was refused before the successful restart. The clock recorded one replacement and the original witness answered a new prompt.
+
+## Private-board check (Codex 0.179.0)
+
+An isolated launch with a local scripted model reached dispatch readiness on its original thread and recorded both launch members with matching live process generations. A synthetic finished-worker record then drove the managed close from request through exit of all four pinned processes. The fixture supplied that finish record; it did not exercise the worker's finish-report path.
+
+A separate private board ran two named sessions. A native `slimemold.exit` call on the first returned `requested`; its server, socket and pane disappeared. The witness retained its server generation and answered on its original thread. The provider responses were scripted over loopback, and the fixture closed only its own board.
 
 ## Repeating the check
 
