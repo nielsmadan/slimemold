@@ -354,7 +354,10 @@ def answering(head: str, refuse: Callable[[str], bool]) -> Callable[..., object]
     def opened(request: urllib.request.Request, timeout: float) -> object:
         query = json.loads(request.data)["query"]  # type: ignore[arg-type]
         if refuse(query):
-            raise urllib.error.HTTPError(URL, 504, "Gateway Timeout", Message(), None)
+            with closing(
+                urllib.error.HTTPError(URL, 504, "Gateway Timeout", Message(), io.BytesIO())
+            ) as error:
+                raise error
         reply: Any = copy.deepcopy(REPLY)
         pulled = reply["data"]["repository"]["open"]["nodes"][0]
         pulled["headRefOid"] = head

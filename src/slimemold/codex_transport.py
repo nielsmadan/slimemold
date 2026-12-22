@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import json
 import os
@@ -99,6 +100,21 @@ def paired_pipes(worker: list[dict[str, str]], server: list[dict[str, str]]) -> 
     return set(peers) == {"0", "1"} and peers["0"] != peers["1"] and set(peers.values()) <= ends
 
 
+def executable_image(pid: int) -> str | None:
+    try:
+        proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+        proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        proc_pidpath.restype = ctypes.c_int
+        path = ctypes.create_string_buffer(4096)
+        length = proc_pidpath(pid, path, len(path))
+        raw = path.value
+        if not (0 < length == len(raw) < len(path) - 1 and raw.startswith(b"/")):
+            return None
+        return raw.decode("utf-8")
+    except (OSError, AttributeError, UnicodeDecodeError):
+        return None
+
+
 def native_tool(worker: int, server: int) -> bool:
     name = subprocess.run(
         ["/bin/ps", "-ww", "-p", str(worker), "-o", "command="],
@@ -107,6 +123,13 @@ def native_tool(worker: int, server: int) -> bool:
         check=True,
         timeout=2,
     ).stdout.strip()
-    return name == " ".join(tool_command()) and paired_pipes(
-        files(worker, "ftn", "-d", "0,1"), files(server, "ftd")
-    )
+    command = tool_command()
+    if name != " ".join(command):
+        image = executable_image(os.getpid())
+        if (
+            image is None
+            or executable_image(worker) != image
+            or name != " ".join([image, *command[1:]])
+        ):
+            return False
+    return paired_pipes(files(worker, "ftn", "-d", "0,1"), files(server, "ftd"))

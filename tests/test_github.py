@@ -549,7 +549,11 @@ def test_a_value_that_cannot_be_a_token_is_refused_by_name_only(token: str) -> N
 
 def failing(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
     def fail(request: object, timeout: float) -> None:
-        raise failure
+        try:
+            raise failure
+        finally:
+            if isinstance(failure, urllib.error.HTTPError):
+                failure.close()
 
     monkeypatch.setattr(urllib.request, "urlopen", fail)
 
@@ -557,8 +561,8 @@ def failing(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
 @pytest.mark.parametrize(
     ("failure", "expected"),
     [
-        (urllib.error.HTTPError("u", 401, "secret", Message(), None), ValueError),
-        (urllib.error.HTTPError("u", 502, "secret", Message(), None), github.Answered),
+        (urllib.error.HTTPError("u", 401, "secret", Message(), io.BytesIO()), ValueError),
+        (urllib.error.HTTPError("u", 502, "secret", Message(), io.BytesIO()), github.Answered),
         (urllib.error.URLError("secret"), github.Unreachable),
         (TimeoutError("secret"), github.Unreachable),
         (ConnectionResetError("secret"), github.Unreachable),
