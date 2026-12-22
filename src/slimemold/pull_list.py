@@ -31,7 +31,7 @@ CLOSED_LIMIT = 30
 COMMENT_LIMIT = 300
 LINE_LIMIT = 200
 RUNNING = ("PENDING", "EXPECTED")
-CHECKS = ("passing", "failing", "running", "none")
+CHECKS = ("passing", "failing", "running", "none", "unknown")
 STATES = ("draft", "open", "closed", "merged")
 KINDS = ("maintainer", "reviewer", "checks", "conflict", "merge", "author", "nobody", "nothing")
 
