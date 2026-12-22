@@ -17,7 +17,8 @@ Call `slimemold.launcher.prepare_launch(harness, args, *, home, runtime_dir=None
 invocation, including once for each Codex leg. Pass `claude`, `codex` or `pi`, the untouched
 argument list, and the absolute account home, not a harness config home. Capture the configured
 Bellhop runtime directory before injecting anything. Pass it as an absolute `Path`, or pass
-`None` if it is not configured.
+`None` if it is not configured. Without it, the core still checks the Unix URI syntax but cannot
+check directory containment. Supply the directory if the wrapper relies on that check.
 
 The core runs the pinned runtime's `slimemold policy start-check --json` first, with closed stdin,
 a minimal environment and a five-second deadline. It only proceeds on a matching allowed reply.
@@ -34,16 +35,17 @@ The API returns a `LaunchPlan` with these fields:
 | --- | --- |
 | `role` | Select the child environment: `claude`, `codex-server`, `codex-ui`, or `pi`. |
 | `argv` | Execute this exact command. It selects the checked runtime's Python host or installed Pi extension. |
-| `identity_env` | Add only this launch's `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, if present. Do not forward inherited launch identity. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
+| `identity_env` | Add only this launch's `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, if present, by copying the read-only mapping into the child environment. An empty mapping means the core could not derive an identity; the invocation can still be valid. Omit inherited launch identity in either case. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
 | `prompt_file` | The validated prompt path, retained for the wrapper's private handoff. |
 | `native_session_id` | The parsed Claude or Pi UUID, or `None`. The original UUID argument stays unchanged in `argv`. |
-| `dispatch_handle` | The dispatch handle for dispatched Pi or Codex server startup, or `None`. Translate it into any installation-specific startup metadata in the wrapper. |
+| `dispatch_handle` | For Pi or Codex server, the `spore-<32 lowercase hex digits>` prompt stem when its grandparent directory is named `spores`; otherwise `None`. Reserve that naming/layout combination for dispatch role files. This is a startup hint, not proof of dispatch ownership. Wrappers with a custom role layout need their own trusted dispatch context. |
 | `runtime_dir` | Set `BELLHOP_RUNTIME_DIR` to this resolved directory, or leave it unset if `None`. This is the directory the core used to validate the Codex endpoint. Do not let the injector replace it. |
 
 The wrapper owns harness homes, the executable search path, caller terminal metadata, Git identity,
 credential selection and injection, and any hold log. Build an explicit environment for the child.
-The detached Codex UI gets neither provider nor Git credentials, even when the injector provides
-both. Don't forward an injected `SLIMEMOLD_PYTHON` override to Pi: the installed extension can
+Preserve the account `HOME` and configured `XDG_STATE_HOME` used by the same Bellhop and clock
+instance through injection; bindings and launch records depend on them. The remote Codex UI gets
+neither provider nor Git credentials, even when the injector provides both. Don't forward an injected `SLIMEMOLD_PYTHON` override to Pi: the installed extension can
 find its own pinned interpreter. Use `exec` where possible so the harness inherits the terminal
 and returns its own exit result.
 
@@ -56,11 +58,18 @@ directory but preserves the literal URI. Pinning the Slime Mold runtime or the c
 does not pin filesystem aliases. A wrapper can recheck the resolved endpoint parent before exec;
 that comparison only describes the path at the instant of the check.
 
+Prompt validation is point-in-time. Claude and Pi reopen the prompt path at startup; only the
+Codex server receives the already-read text in argv. Use trusted prompt paths and Bellhop-generated
+Claude relay files, and keep their paths and contents protected through harness use. The relay
+check validates the argument shape, not the file's contents or provenance.
+
 If injection requires a second process, carry the prepared argv, role and metadata through the
 wrapper's private handoff. The handoff isn't a Bellhop argument or an entry point for callers.
 Don't resolve the runtime pointer again, rerun the policy check, or accept replacements for the
 captured metadata from the injector. Codex server argv contains the developer prompt; do not log
-that argv or write the plan to a persistent file.
+that argv or write the plan to a persistent file. The core rejects a Codex server vector that
+already exceeds the platform argument budget; leave room for the wrapper's own handoff, the
+adapter's arguments and the final child environment.
 
 ## Upgrade and rollback
 

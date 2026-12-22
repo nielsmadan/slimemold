@@ -2,10 +2,12 @@ import json
 import os
 import re
 import subprocess
+import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import NoReturn
+from typing import NoReturn, cast
 from uuid import UUID
 
 import pytest
@@ -17,6 +19,23 @@ SESSION = "FC0813C6-0581-4ADD-A42B-2841DA123F04"
 HANDLE = f"spore-{UUID(SESSION).hex}"
 MESSAGE = "[Bellhop test] one literal argument; $(false)"
 PROMPT = 'Synthetic "prompt"\nline two 🐈\n'
+SOURCE = Path(launcher.__file__).resolve().parents[1]
+FIFO_PROBE = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+source, target, session = sys.argv[1:]
+sys.path.insert(0, source)
+from slimemold import launcher
+
+prompt = Path(target)
+with patch.object(launcher, '_runtime_python', return_value=Path(sys.executable)), patch.object(launcher, '_check_start'):
+    try:
+        launcher.prepare_launch('pi', ('provider/model', 'max', target, '--session-id', session), home=prompt.parent)
+    except ValueError as error:
+        sys.exit(str(error))
+"""
 
 
 def reply(decision: str, reason: str = "fixture reason") -> bytes:
@@ -168,7 +187,12 @@ def test_codex_two_roles_and_one_identity(
         uri,
         MESSAGE,
     )
-    assert server.identity_env == ui.identity_env == {AGENT: HANDLE, LAUNCH: "2f7ca337"}
+    expected_identity = {AGENT: HANDLE, LAUNCH: "2f7ca337"}
+    child_env = dict(server.identity_env)
+    child_env[AGENT] = "child-only"
+    with pytest.raises(TypeError):
+        cast(dict[str, str], server.identity_env)[AGENT] = "child-only"
+    assert server.identity_env == ui.identity_env == expected_identity
     assert (server.dispatch_handle, ui.dispatch_handle) == (HANDLE, None)
     assert (server.native_session_id, ui.native_session_id) == (None, None)
     assert "developer_instructions" not in repr(server)
@@ -191,7 +215,27 @@ def test_codex_two_roles_and_one_identity(
             (69, "unavailable", "start-check exited 75 with an unexpected decision"),
         ),
         (2, b"no command", (69, "unavailable", "start-check exited 2 without a valid reply")),
+        (
+            2,
+            reply("allowed"),
+            (69, "unavailable", "start-check exited 2 with an unexpected decision"),
+        ),
         (0, b"\xff", (69, "unavailable", "start-check exited 0 without a valid reply")),
+        (
+            0,
+            b'{"schema_version":1,"decision":"allowed"}',
+            (69, "unavailable", "start-check exited 0 without a valid reply"),
+        ),
+        (
+            0,
+            b'{"schema_version":1,"decision":"allowed","reason":42}',
+            (69, "unavailable", "start-check exited 0 without a valid reply"),
+        ),
+        (
+            0,
+            b'{"schema_version":1,"decision":"paused","decision":"allowed","reason":"r"}',
+            (69, "unavailable", "start-check exited 0 without a valid reply"),
+        ),
         (
             0,
             b'{"schema_version":true,"decision":"allowed","reason":"r"}',
@@ -356,10 +400,194 @@ def test_does_not_follow_a_final_symlink_when_opening_prompt(tmp_path: Path, che
         )
 
 
-def test_a_pipe_is_not_a_prompt(tmp_path: Path, check: object) -> None:
+def test_a_pipe_is_not_a_prompt(tmp_path: Path) -> None:
     target = tmp_path / "pipe.md"
     os.mkfifo(target)
-    with pytest.raises(ValueError, match="prompt must be a regular file"):
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", FIFO_PROBE, str(SOURCE), str(target), SESSION],
+        env={"HOME": str(tmp_path), "PATH": os.defpath},
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (1, b"prompt must be a regular file\n")
+
+
+@pytest.mark.parametrize("text", ["a" * 1200, "é" * 600, '"' * 600])
+def test_codex_refuses_prompt_larger_than_argv_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: object, text: str
+) -> None:
+    prompt = prompt_file(tmp_path)
+    prompt.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(os, "sysconf", lambda _: 1024)
+    with pytest.raises(ValueError, match="Codex launch arguments exceed the platform size limit"):
         launcher.prepare_launch(
-            "pi", ("provider/model", "max", str(target), "--session-id", SESSION), home=tmp_path
+            "codex",
+            (
+                "model",
+                "high",
+                str(prompt),
+                "app-server",
+                "--listen",
+                f"unix://{tmp_path}/socket.sock",
+            ),
+            home=tmp_path,
         )
+
+
+def test_codex_quotes_prompt_as_a_toml_string(tmp_path: Path, check: object) -> None:
+    text = "synthetic with DEL \x7f and Unicode 🐈\n"
+    prompt = prompt_file(tmp_path)
+    prompt.write_text(text, encoding="utf-8")
+    plan = launcher.prepare_launch(
+        "codex",
+        ("model", "high", str(prompt), "app-server", "--listen", f"unix://{tmp_path}/socket.sock"),
+        home=tmp_path,
+    )
+    assert tomllib.loads(plan.argv[5]) == {"developer_instructions": text}
+
+
+def test_rejects_invalid_utf8_late_in_a_path_only_prompt(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path)
+    prompt.write_bytes(b"valid\n" * 5000 + b"\xff")
+    with pytest.raises(ValueError, match="expected a UTF-8 prompt file"):
+        launcher.prepare_launch(
+            "pi",
+            ("provider/model", "high", str(prompt), "--session-id", SESSION),
+            home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("message", ["-literal", "@literal.txt"])
+def test_rejects_pi_message_prefix(tmp_path: Path, check: object, message: str) -> None:
+    with pytest.raises(ValueError, match="expected a Pi session ID and optional message"):
+        launcher.prepare_launch(
+            "pi",
+            ("provider/model", "max", str(prompt_file(tmp_path)), "--session-id", SESSION, message),
+            home=tmp_path,
+        )
+
+
+def test_rejects_codex_ui_option_like_message(tmp_path: Path, check: object) -> None:
+    with pytest.raises(ValueError, match="expected a local Codex server or remote UI command"):
+        launcher.prepare_launch(
+            "codex",
+            (
+                "model",
+                "high",
+                str(prompt_file(tmp_path)),
+                "--remote",
+                f"unix://{tmp_path}/socket.sock",
+                "-literal",
+            ),
+            home=tmp_path,
+            runtime_dir=tmp_path,
+        )
+
+
+def test_rejects_relative_claude_relay(tmp_path: Path, check: object) -> None:
+    with pytest.raises(ValueError, match="expected a Claude session ID and relay"):
+        launcher.prepare_launch(
+            "claude",
+            (
+                "model",
+                "high",
+                str(prompt_file(tmp_path)),
+                "--session-id",
+                SESSION,
+                "--mcp-config",
+                "relative-relay.json",
+            ),
+            home=tmp_path,
+        )
+
+
+@pytest.mark.parametrize(("model", "effort"), [("-model", "high"), ("model", "-effort")])
+def test_rejects_option_like_model_or_effort(
+    tmp_path: Path, check: object, model: str, effort: str
+) -> None:
+    with pytest.raises(ValueError, match="invalid model or effort"):
+        launcher.prepare_launch(
+            "claude",
+            (
+                model,
+                effort,
+                str(prompt_file(tmp_path)),
+                "--session-id",
+                SESSION,
+                "--mcp-config",
+                str(tmp_path / "relay.json"),
+            ),
+            home=tmp_path,
+        )
+
+
+def test_rejects_socket_traversal(tmp_path: Path, check: object) -> None:
+    (tmp_path / "child").mkdir()
+    with pytest.raises(ValueError, match="socket path without traversal"):
+        launcher.prepare_launch(
+            "codex",
+            (
+                "model",
+                "high",
+                str(prompt_file(tmp_path)),
+                "--remote",
+                f"unix://{tmp_path}/child/../socket.sock",
+                MESSAGE,
+            ),
+            home=tmp_path,
+            runtime_dir=tmp_path,
+        )
+
+
+@pytest.mark.parametrize("uri", ["tcp://local:9", "unix:///runtime/nonprintable\nsocket.sock"])
+def test_rejects_invalid_uri_without_containment(tmp_path: Path, check: object, uri: str) -> None:
+    with pytest.raises(ValueError, match="expected a local Codex endpoint"):
+        launcher.prepare_launch(
+            "codex",
+            ("model", "high", str(prompt_file(tmp_path)), "--remote", uri, MESSAGE),
+            home=tmp_path,
+        )
+
+
+def test_rejects_relative_runtime_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: object
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    with pytest.raises(ValueError, match="expected an absolute Bellhop runtime directory"):
+        launcher.prepare_launch(
+            "codex",
+            (
+                "model",
+                "high",
+                str(prompt_file(tmp_path)),
+                "--remote",
+                f"unix://{runtime}/socket.sock",
+                MESSAGE,
+            ),
+            home=tmp_path,
+            runtime_dir=Path("runtime"),
+        )
+
+
+@pytest.mark.parametrize("harness", ["pi", "codex"])
+@pytest.mark.parametrize(("parent", "stem"), [("standing", HANDLE), ("spores", "tester")])
+def test_does_not_classify_a_standing_prompt_as_a_dispatch(
+    tmp_path: Path, check: object, harness: str, parent: str, stem: str
+) -> None:
+    prompt = tmp_path / parent / "attempt" / f"{stem}.md"
+    prompt.parent.mkdir(parents=True)
+    prompt.write_text(PROMPT)
+    if harness == "pi":
+        model = "provider/model"
+        tail = ("--session-id", SESSION, MESSAGE)
+    else:
+        model = "model"
+        tail = ("app-server", "--listen", f"unix://{tmp_path}/codex-{stem}-2f7ca337.sock")
+    plan = launcher.prepare_launch(harness, (model, "high", str(prompt), *tail), home=tmp_path)
+    assert plan.role == ("pi" if harness == "pi" else "codex-server")
+    assert plan.prompt_file == prompt
+    assert plan.identity_env[AGENT] == stem
+    assert plan.dispatch_handle is None

@@ -14,7 +14,9 @@ def event(root: Path, label: str) -> None:
 
 
 def inject(root: Path, encoded_plan: str) -> None:
-    role, argv, identity, prompt, native, handle, runtime = json.loads(encoded_plan)
+    plan = json.loads(encoded_plan)
+    role, argv = plan["role"], plan["argv"]
+    runtime, handle = plan["runtime"], plan["handle"]
     event(root, f"inject:{role}")
     if (root / "rotate").is_file():
         replacement = root / "next"
@@ -30,14 +32,15 @@ def inject(root: Path, encoded_plan: str) -> None:
             sys.exit("Codex endpoint parent changed after preparation")
     env = {
         "HOME": str(root / "home"),
-        "XDG_STATE_HOME": str(root / "state"),
         "PATH": f"{root / 'bin'}:/usr/bin:/bin",
         "CLAUDE_CONFIG_DIR": str(root / "homes/claude"),
         "CODEX_HOME": str(root / "homes/codex"),
         "PI_CODING_AGENT_DIR": str(root / "homes/pi/agent"),
         "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
-        **identity,
+        **plan["identity"],
     }
+    if plan["state"] is not None:
+        env["XDG_STATE_HOME"] = plan["state"]
     if runtime is not None:
         env["BELLHOP_RUNTIME_DIR"] = runtime
     if role != "codex-ui":
@@ -45,13 +48,14 @@ def inject(root: Path, encoded_plan: str) -> None:
     if handle is not None and role == "codex-server":
         env["AC_CODEX_SPORE_STARTUP"] = "1"
     if handle is not None and role == "pi":
-        assert Path(prompt).stem == handle and native is not None
-        env.update({"AC_PI_SPORE_HANDLE": handle, "AC_PI_SPORE_SESSION": native})
+        assert Path(plan["prompt"]).stem == handle and plan["native"] is not None
+        env.update({"AC_PI_SPORE_HANDLE": handle, "AC_PI_SPORE_SESSION": plan["native"]})
     os.execvpe(argv[0], argv, env)  # noqa: S606
 
 
 def prepare(root: Path, harness: str, args: list[str]) -> int:
     configured = os.environ.get("BELLHOP_RUNTIME_DIR")
+    state = os.environ.get("XDG_STATE_HOME")
     try:
         plan = prepare_launch(
             harness, args, home=root / "home", runtime_dir=Path(configured) if configured else None
@@ -63,15 +67,16 @@ def prepare(root: Path, harness: str, args: list[str]) -> int:
         print(error, file=sys.stderr)
         return 1
     payload = json.dumps(
-        [
-            plan.role,
-            plan.argv,
-            plan.identity_env,
-            str(plan.prompt_file),
-            str(plan.native_session_id) if plan.native_session_id else None,
-            plan.dispatch_handle,
-            str(plan.runtime_dir) if plan.runtime_dir is not None else None,
-        ]
+        {
+            "role": plan.role,
+            "argv": plan.argv,
+            "identity": dict(plan.identity_env),
+            "prompt": str(plan.prompt_file),
+            "native": str(plan.native_session_id) if plan.native_session_id else None,
+            "handle": plan.dispatch_handle,
+            "runtime": str(plan.runtime_dir) if plan.runtime_dir is not None else None,
+            "state": state,
+        }
     )
     os.execve(  # noqa: S606
         sys.executable,
@@ -80,6 +85,10 @@ def prepare(root: Path, harness: str, args: list[str]) -> int:
             "PATH": "/usr/bin:/bin",
             "HOME": str(root / "home"),
             "BELLHOP_RUNTIME_DIR": str(root / "wrong-runtime"),
+            "XDG_STATE_HOME": str(root / "wrong-state"),
+            "SLIMEMOLD_PYTHON": str(root / "wrong-python"),
+            "SLIMEMOLD_LAUNCH_ID": "injected-id",
+            "SLIMEMOLD_LAUNCH_AGENT": "injected-agent",
             **dict.fromkeys(CREDENTIALS, "synthetic-only"),
         },
     )

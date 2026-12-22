@@ -4,9 +4,10 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -38,7 +39,7 @@ class StartHeld(Exception):
 class LaunchPlan:
     role: Role
     argv: tuple[str, ...] = field(repr=False)
-    identity_env: dict[str, str]
+    identity_env: Mapping[str, str]
     prompt_file: Path
     native_session_id: UUID | None
     dispatch_handle: str | None
@@ -87,9 +88,16 @@ def _check_start(python: Path, home: Path) -> None:
     _require_allowed(done.returncode, done.stdout)
 
 
+def _policy_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate policy field")
+    return fields
+
+
 def _require_allowed(code: int, stdout: bytes) -> None:
     try:
-        reply = json.loads(stdout)
+        reply = json.loads(stdout, object_pairs_hook=_policy_object)
     except (ValueError, RecursionError):
         reply = None
     if not (
@@ -158,22 +166,30 @@ def _pi(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invoca
     return _Invocation("pi", (*options, *tail), native)
 
 
-def _codex(model: str, effort: str, tail: tuple[str, ...], runtime_dir: Path | None) -> _Invocation:
+def _codex(tail: tuple[str, ...], runtime_dir: Path | None) -> _Invocation:
     match tail:
         case ("app-server", "--listen", uri):
-            options = tuple(
-                arg
-                for key, value in (
-                    ("model", model),
-                    ("model_reasoning_effort", effort),
-                )
-                for arg in ("-c", f"{key}={json.dumps(value, ensure_ascii=False)}")
-            )
-            return _Invocation("codex-server", (*options, *tail), socket=_socket(uri, runtime_dir))
+            return _Invocation("codex-server", tail, socket=_socket(uri, runtime_dir))
         case ("--remote", uri, message) if not message.startswith("-"):
             return _Invocation("codex-ui", (HOOK_TRUST, *tail), socket=_socket(uri, runtime_dir))
         case _:
             raise ValueError("expected a local Codex server or remote UI command from Bellhop")
+
+
+def _codex_options(prompt: str, model: str, effort: str) -> tuple[str, ...]:
+    settings = (
+        ("developer_instructions", prompt),
+        ("model", model),
+        ("model_reasoning_effort", effort),
+    )
+    return tuple(
+        arg
+        for key, value in settings
+        for arg in (
+            "-c",
+            f"{key}=" + json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f"),
+        )
+    )
 
 
 def _identity(agent: str, socket: Path | None) -> dict[str, str]:
@@ -202,12 +218,19 @@ def _open_prompt(path: str, flags: int) -> int:
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
-def _read_prompt(prompt: Path) -> str:
+def _read_prompt(prompt: Path, limit: int | None) -> str:
     try:
         with open(prompt, encoding="utf-8", opener=_open_prompt) as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("prompt must be a regular file")
-            return stream.read()
+            if limit is None:
+                while stream.read(8192):
+                    pass
+                return ""
+            text = stream.read(limit + 1)
+            if len(text) > limit:
+                raise ValueError("Codex launch arguments exceed the platform size limit")
+            return text
     except UnicodeError:
         raise ValueError("expected a UTF-8 prompt file") from None
 
@@ -242,13 +265,15 @@ def prepare_launch(
         case "pi":
             invocation = _pi(model, effort, prompt, tuple(tail))
         case _:
-            invocation = _codex(model, effort, tuple(tail), runtime_dir)
-    prompt_text = _read_prompt(prompt)
-    prompt_options = (
-        ("-c", "developer_instructions=" + json.dumps(prompt_text, ensure_ascii=False))
-        if invocation.role == "codex-server"
-        else ()
-    )
+            invocation = _codex(tuple(tail), runtime_dir)
+    limit = os.sysconf("SC_ARG_MAX") if invocation.role == "codex-server" else None
+    if limit is not None and limit <= 0:
+        raise ValueError("cannot determine the platform argument size limit")
+    prompt_text = _read_prompt(prompt, limit)
+    options = _codex_options(prompt_text, model, effort) if limit is not None else ()
+    argv = (*_adapter(harness, python), *options, *invocation.args)
+    if limit is not None and sum(len(os.fsencode(arg)) + 1 for arg in argv) > limit:
+        raise ValueError("Codex launch arguments exceed the platform size limit")
     agent = prompt.stem
     dispatch = (
         agent
@@ -259,8 +284,8 @@ def prepare_launch(
     )
     return LaunchPlan(
         invocation.role,
-        (*_adapter(harness, python), *prompt_options, *invocation.args),
-        _identity(agent, invocation.socket),
+        argv,
+        MappingProxyType(_identity(agent, invocation.socket)),
         prompt,
         invocation.session_id,
         dispatch,
