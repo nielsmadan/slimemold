@@ -96,6 +96,21 @@ def test_original_deadline_survives_retry(
         assert w.keys == []
 
 
+def test_late_start_failure_does_not_replace_a_terminal_result(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = worker
+    w.people.clear()
+    assert w.check().state == "waiting"
+    monkeypatch.setattr(time, "time", lambda: w.deadline)
+    terminal = w.check()
+    assert terminal == Readiness("failed", "no verified join by deadline", None)
+    assert (
+        attempt_readiness.record_start_failure(w.directory, w.attempt, "other failure").result()
+        == terminal
+    )
+
+
 @pytest.mark.parametrize("problem", ["route", "generation", "target", "exit"])
 def test_failed_check_explains_the_reason_and_stays_failed(worker: Worker, problem: str) -> None:
     w = worker

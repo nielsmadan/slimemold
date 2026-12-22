@@ -25,8 +25,9 @@ if [ "${SLIMEMOLD_LAUNCH_ID+x}" ] || [ "${SLIMEMOLD_LAUNCH_AGENT+x}" ]; then
 fi
 if [ "$1" = --version ]; then
     printf '%s\n' "$FIXTURE_CODEX_VERSION"
-    exit 0
+    exit "${FIXTURE_VERSION_EXIT:-0}"
 fi
+if [ -n "$FIXTURE_PAYLOAD" ]; then printf payload > "$FIXTURE_PAYLOAD"; fi
 if [ "${0##*/}" = claude ] && [ -z "$SLIMEMOLD_EXIT_ADAPTER" ]; then exit 91; fi
 if [ -n "$FIXTURE_MEMBER" ]; then
     attempt=0
@@ -135,17 +136,121 @@ def test_codex_hosts_record_two_members_of_one_launch(tmp_path: Path, version: s
     assert app["owner"] != tty["owner"]
 
 
+@pytest.mark.parametrize("role", ["server", "terminal"])
 @pytest.mark.parametrize(
-    "version", ["codex-cli 0.0.0", "codex-cli 0.179.1", "codex-cli 0.179.0-dev"]
+    ("version", "probe_exit", "detected"),
+    [
+        ("codex-cli 0.0.0", "0", "codex-cli 0.0.0"),
+        ("codex-cli 0.179.0-dev", "0", "codex-cli 0.179.0-dev"),
+        ("codex-cli 0.179.0", "1", "unavailable"),
+        ("bad\x1b[31m\nforged", "0", "unavailable"),
+    ],
 )
-def test_unverified_codex_exec_strips_launch_metadata_and_preserves_exit(
-    tmp_path: Path, version: str
+def test_unverified_codex_refuses_before_payload(
+    tmp_path: Path, role: str, version: str, probe_exit: str, detected: str
 ) -> None:
-    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {"FIXTURE_CODEX_VERSION": version}
+    payload = tmp_path / "payload"
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID) | {
+        "FIXTURE_CODEX_VERSION": version,
+        "FIXTURE_VERSION_EXIT": probe_exit,
+        "FIXTURE_PAYLOAD": str(payload),
+    }
     launch = records.identity(env, records.Kind.CODEX_TERMINAL)
     assert launch is not None
     with tempfile.TemporaryDirectory(prefix="slimemold-codex-", dir="/tmp") as runtime:
         endpoint = f"unix://{runtime}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
-        result = run_adapter(["-c", CODEX_ON_FIXTURE_PLATFORM, "--remote", endpoint], env)
-    assert b"unverified Codex version; launching without self-exit" in result.stderr
+        args = ["app-server", "--listen", endpoint] if role == "server" else ["--remote", endpoint]
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", CODEX_ON_FIXTURE_PLATFORM, *args],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=9,
+        )
+    assert result.returncode == 1
+    assert result.stderr.decode() == (
+        f"slimemold: unverified Codex version: {detected}; "
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+    )
+    assert not payload.exists()
     assert not launch.directory.exists()
+
+
+def test_terminal_refusal_does_not_write_server_failure_record(tmp_path: Path) -> None:
+    attempt = "a" * 32
+    env = fixture_env(tmp_path, "codex", attempt[:8]) | {
+        records.AGENT: f"spore-{attempt}",
+        "FIXTURE_CODEX_VERSION": "codex-cli 9.9.9",
+    }
+    endpoint = f"unix://{tmp_path}/codex-spore-{attempt}-{attempt[:8]}.sock"
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", CODEX_ON_FIXTURE_PLATFORM, "--remote", endpoint],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=9,
+    )
+    assert result.returncode == 1
+    assert b"codex-cli 9.9.9" in result.stderr
+    assert not (tmp_path / "slimemold/clock/codex-start-failures").exists()
+
+
+@pytest.mark.parametrize("role", ["server", "terminal"])
+def test_timed_out_version_probe_is_unavailable(tmp_path: Path, role: str) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID)
+    binary = tmp_path / "codex"
+    binary.write_text("#!/bin/sh\nexec /bin/sleep 8\n")
+    binary.chmod(0o700)
+    endpoint = f"unix://{tmp_path}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
+    args = ["app-server", "--listen", endpoint] if role == "server" else ["--remote", endpoint]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", CODEX_ON_FIXTURE_PLATFORM, *args],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=9,
+    )
+    assert result.returncode == 1
+    assert result.stderr == (
+        b"slimemold: unverified Codex version: unavailable; "
+        b"tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+    )
+
+
+@pytest.mark.parametrize("role", ["server", "terminal"])
+def test_non_ascii_version_probe_is_unavailable(tmp_path: Path, role: str) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID)
+    binary = tmp_path / "codex"
+    binary.write_text("#!/bin/sh\nprintf '\\377'\n")
+    binary.chmod(0o700)
+    endpoint = f"unix://{tmp_path}/codex-test-agent-{CODEX_LAUNCH_ID}.sock"
+    args = ["app-server", "--listen", endpoint] if role == "server" else ["--remote", endpoint]
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", CODEX_ON_FIXTURE_PLATFORM, *args],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=9,
+    )
+    assert result.returncode == 1
+    assert result.stderr == (
+        b"slimemold: unverified Codex version: unavailable; "
+        b"tested: codex-cli 0.172.0, codex-cli 0.179.0\n"
+    )
+
+
+def test_direct_codex_does_not_use_adapter(tmp_path: Path) -> None:
+    env = fixture_env(tmp_path, "codex", CODEX_LAUNCH_ID)
+    env.pop(records.AGENT)
+    env.pop(records.LAUNCH)
+    payload = tmp_path / "direct-payload"
+    env["FIXTURE_PAYLOAD"] = str(payload)
+    result = subprocess.run(
+        [str(tmp_path / "codex"), "--remote", "example"],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=9,
+    )
+    assert result.returncode == HARNESS_EXIT
+    assert payload.read_text() == "payload"

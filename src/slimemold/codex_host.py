@@ -19,6 +19,7 @@ from slimemold.bindings import binding_db, binding_store
 from slimemold.child_io import forward_stop, readable, watch_exits
 from slimemold.codex_dispatch import DispatchHost, DispatchPair, dispatch_host, native_matches
 from slimemold.codex_pane import pane_root
+from slimemold.codex_start_failure import TESTED, diagnostic, write_failure
 from slimemold.codex_transport import (
     connected_terminal,
     control_path,
@@ -490,12 +491,22 @@ def main(args: Sequence[str]) -> int:
         raise ValueError("codex is not on the launcher PATH")
     binary = str(Path(found).resolve(strict=True))
     env = harness_env(os.environ)
-    version = subprocess.run(
-        [binary, "--version"], env=env, capture_output=True, text=True, timeout=5, check=True
-    )
-    if version.stdout.strip() not in {"codex-cli 0.172.0", "codex-cli 0.179.0"}:
-        print("slimemold: unverified Codex version; launching without self-exit", file=sys.stderr)
-        os.execve(binary, [binary, *args], env)  # noqa: S606
+    try:
+        version = (
+            subprocess.run(
+                [binary, "--version"], env=env, capture_output=True, timeout=5, check=True
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        version = ""
+    if version not in TESTED:
+        if role == "server":
+            with suppress(*IO_ERRORS):
+                write_failure(dict(os.environ), version)
+        print(diagnostic(version), file=sys.stderr)
+        return 1
     run = run_server if role == "server" else run_terminal
     code = run(binary, args, path, channel)
     return code if code >= 0 else 128 - code

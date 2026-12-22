@@ -13,7 +13,9 @@ from typing import Any
 
 import pytest
 
-from slimemold.attempt_start import FleetLauncher, Profile, plan, start_waiting
+from slimemold import attempt_start, service_policy
+from slimemold.attempt_readiness import Readiness
+from slimemold.attempt_start import FleetLauncher, Profile, advance_startup, plan, start_waiting
 from slimemold.codex_dispatch import recorded_roots
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
@@ -65,6 +67,9 @@ try:
     while folder.is_dir() and not (folder / "record").exists() and time.monotonic() < deadline:
         time.sleep(.025)
     if (folder / "record").exists():
+        if role == Kind.CODEX_SERVER:
+            os.write(2, b"server still running after controller exit\n")
+            (folder / "server-stderr-ok").touch()
         started(launch, Member(role, uuid4().hex, os.getpid(), child.pid), processes())
         (folder / (role + ".ready")).touch()
     while folder.is_dir() and not (folder / "stop").exists() and time.monotonic() < deadline:
@@ -156,6 +161,128 @@ def wait_until(predicate: Callable[[], bool]) -> None:
         time.sleep(0.025)
 
 
+def missing_root_outcome(f: Fixture, attempt: str, payload: Path) -> None:
+    refusal = f.state / "codex-start-failures" / f"{attempt}.json"
+    wait_until(refusal.is_file)
+    owner = json.loads(refusal.read_text())["ancestry"][0][0]
+    wait_until(lambda: owner not in processes())
+    with transaction(f.state, initialize=False) as db:
+        db.execute("UPDATE attempt_readiness SET deadline=?", (int(time.time()) - 1,))
+    assert not payload.exists()
+    assert list(f.runtime.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Codex adapter requires macOS")
+@pytest.mark.parametrize("scenario", ["normal", "recover-after-deadline", "missing-root"])
+def test_refused_version_reaches_dispatch_readiness(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    f = fixture
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    bins = f.root / "bin"
+    payload = f.work / "payload"
+    shim(
+        bins / "codex",
+        f'if [ "$1" = --version ]; then echo "codex-cli 9.9.9"; exit; fi\ntouch {shlex.quote(str(payload))}',
+    )
+    shim(
+        bins / "fleet-codex",
+        "exec "
+        + shlex.join(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                (
+                    "import os,sys; from pathlib import Path; "
+                    "agent=Path(sys.argv[3]).stem; "
+                    "os.environ['SLIMEMOLD_LAUNCH_AGENT']=agent; "
+                    "os.environ['SLIMEMOLD_LAUNCH_ID']=agent[-32:-24]; "
+                    "from slimemold.codex_host import main; raise SystemExit(main(sys.argv[4:]))"
+                ),
+            ]
+        )
+        + ' "$@"',
+    )
+    receipt = record_request(f.state, REQUEST)
+    attempt = begin_attempt(f.state, receipt).id
+    role = f.work / f"spore-{attempt}.md"
+    role.write_text("Fixture role.")
+    spawner = CodexSpawner(f.state, f.work, f.env)
+    launcher = FleetLauncher({"normal": PROFILE}, role, f.runtime, spawner)
+
+    def no_call(*args: object, **kwargs: object) -> dict[str, object]:
+        pytest.fail("a refused launch must not send a startup challenge")
+
+    deadline = int(time.time()) + 60
+    if scenario == "missing-root":
+        monkeypatch.setattr(attempt_start, "generation", lambda child: None)
+        pending = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+        assert isinstance(pending.status, Readiness)
+        assert pending.status.state == "waiting"
+        missing_root_outcome(f, attempt, payload)
+        final = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+        assert final.status == Readiness("failed", "no verified join by deadline", None)
+        return
+    if scenario == "recover-after-deadline":
+        crash = """
+import os, sys
+from pathlib import Path
+from slimemold import attempt_start, service_policy
+from slimemold.codex_spawn import CodexSpawner
+state, work, role, runtime = map(Path, sys.argv[1:5])
+service_policy.installed_start_decision = lambda: service_policy.StartDecision("allowed", "fixture")
+attempt_start.record_refusal = lambda *a, **k: os._exit(77)
+spawn = CodexSpawner(state, work, os.environ)
+launcher = attempt_start.FleetLauncher({"normal": attempt_start.Profile("codex", "model", "medium")}, role, runtime, spawn)
+attempt_start.start_for_readiness(state, sys.argv[5], launcher, deadline=int(sys.argv[6]))
+"""
+        crashed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                crash,
+                str(f.state),
+                str(f.work),
+                str(role),
+                str(f.runtime),
+                receipt,
+                str(deadline),
+            ],
+            env=f.env,
+            cwd=f.root,
+            capture_output=True,
+            timeout=12,
+            check=False,
+        )
+        assert crashed.returncode == 77
+        assert (f.state / "codex-start-failures" / f"{attempt}.json").is_file()
+        with transaction(f.state, initialize=False) as db:
+            db.execute("UPDATE attempt_readiness SET deadline=?", (int(time.time()) - 1,))
+    result = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+    assert isinstance(result.status, Readiness)
+    assert result.status.state == "failed"
+    assert result.status.detail == (
+        "slimemold: unverified Codex version: codex-cli 9.9.9; "
+        "tested: codex-cli 0.172.0, codex-cli 0.179.0"
+    )
+    retry = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+    assert retry == result
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        roots = recorded_roots(db, (role.stem, "codex", attempt[:8]))
+    assert roots is not None
+    assert not roots[Kind.CODEX_SERVER].live(processes())
+    assert not payload.exists()
+    assert list(f.runtime.iterdir()) == []
+    assert not (f.state / "launches").exists()
+    assert list((f.state / "codex-start-failures").iterdir()) == []
+
+
 def never_spawn(_: tuple[str, ...]) -> subprocess.Popen[bytes]:
     pytest.fail("the existing receipt must not launch again")
 
@@ -228,6 +355,8 @@ def test_pair_is_pinned_and_recoverable_after_its_controller_exits(
         assert roots[Kind.CODEX_TERMINAL].pid == table[terminal["pid"]].parent
         (f.work / "record").touch()
         wait_until(lambda: all((f.work / (kind + ".ready")).exists() for kind in roles))
+        assert (f.work / "server-stderr-ok").is_file()
+        assert roots[Kind.CODEX_SERVER].live(processes())
         retry = FleetLauncher({}, f.role, f.runtime, never_spawn)
         result = start_waiting(f.state, receipt, retry)
         assert result.launch is not None
