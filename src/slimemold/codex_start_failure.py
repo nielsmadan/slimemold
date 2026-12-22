@@ -10,6 +10,7 @@ from slimemold.self_exit import ancestors, processes
 
 TESTED = ("codex-cli 0.172.0", "codex-cli 0.179.0")
 VERSION = r"codex-cli [A-Za-z0-9.+_-]{1,64}"
+DIRECTORY = "codex-start-failures"
 MAX_ANCESTRY = 64
 ATTEMPT = re.compile(r"spore-([0-9a-f]{32})")
 
@@ -30,7 +31,7 @@ def write_failure(env: dict[str, str], version: str) -> None:
     chain = ancestors(os.getpid(), table)
     if len(chain) > MAX_ANCESTRY:
         return
-    path = launch.directory.parent / "codex-start-failures"
+    path = launch.directory.parent / DIRECTORY
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     check_directory(path)
     record = {
@@ -58,7 +59,7 @@ def write_failure(env: dict[str, str], version: str) -> None:
 def read_failure(directory: Path, attempt: str, agent: str, root: Generation | None) -> str | None:
     if root is None or ATTEMPT.fullmatch(agent) is None or agent != f"spore-{attempt}":
         return None
-    path = directory / "codex-start-failures"
+    path = directory / DIRECTORY
     try:
         check_directory(path)
         raw = opened(path / f"{attempt}.json")

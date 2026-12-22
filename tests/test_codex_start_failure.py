@@ -35,6 +35,11 @@ def test_refusal_is_bound_to_attempt_and_root(
     assert failure.read_failure(directory, ATTEMPT, "spore-" + "b" * 32, ROOT) is None
     path = directory / "codex-start-failures" / f"{ATTEMPT}.json"
     assert list((directory / "codex-start-failures").iterdir()) == [path]
+    valid = json.loads(path.read_text())
+    path.write_text(json.dumps({**valid, "agent": "spore-" + "b" * 32}))
+    assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) is None
+    path.write_text(json.dumps({**valid, "message": "unrelated launcher failure"}))
+    assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) is None
     path.write_text('{"attempt":')
     assert failure.read_failure(directory, ATTEMPT, AGENT, ROOT) is None
     path.write_text(json.dumps({"attempt": ATTEMPT}))

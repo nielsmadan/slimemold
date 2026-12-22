@@ -271,7 +271,6 @@ def advance_startup(  # noqa: PLR0913
     start = start_for_readiness(directory, receipt, launcher, deadline=deadline, lead=lead)
     if start.held is not None:
         return StartupProgress(start.attempt_id, start.held)
-    recover_refusal(directory, start.attempt_id, deadline)
     status = check_readiness(directory, start.attempt_id, deadline, call)
     return StartupProgress(start.attempt_id, status)
 
@@ -348,23 +347,9 @@ def record_refusal(
         recorded = record_start_failure(directory, attempt, reason)
         if recorded.failure == reason:
             with suppress(OSError):
-                (directory / "codex-start-failures" / f"{attempt}.json").unlink(missing_ok=True)
-
-
-def recover_refusal(directory: Path, attempt: str, deadline: int) -> None:
-    with transaction(directory, initialize=False) as db:
-        row = recorded_start(db, attempt)
-        if row is None:
-            return
-        agent, harness = row
-        roots = {
-            Kind(kind): Generation(pid, at)
-            for kind, pid, at in db.execute(
-                "SELECT role, pid, started_at FROM attempt_roots WHERE attempt_id=?", (attempt,)
-            )
-        }
-    if harness == "codex":
-        record_refusal(directory, attempt, agent, roots, deadline=deadline)
+                (directory / codex_start_failure.DIRECTORY / f"{attempt}.json").unlink(
+                    missing_ok=True
+                )
 
 
 @overload
