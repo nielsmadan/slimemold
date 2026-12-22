@@ -7,6 +7,7 @@ import pytest
 
 from slimemold import pull_list
 from slimemold.poll import (
+    WITHHELD,
     Closed,
     Listed,
     Merge,
@@ -161,6 +162,38 @@ WAITING = [
     ),
     pytest.param("o/shared", pull(), Seen(), None, ("nobody", None), id="unclaimed"),
     pytest.param("o/shared", pull(), Seen(agent="alder"), None, ("reviewer", None), id="claimed"),
+    pytest.param(
+        "o/project",
+        pull(reviews=approved(), checks=WITHHELD),
+        Seen(),
+        None,
+        ("checks", None),
+        id="unknown-checks-blame-no-one",
+    ),
+    pytest.param(
+        "o/guarded",
+        pull(checks=WITHHELD),
+        Seen(),
+        None,
+        ("checks", None),
+        id="unknown-checks-ask-no-maintainer",
+    ),
+    pytest.param(
+        "o/project",
+        pull(mergeable="CONFLICTING", checks=WITHHELD),
+        Seen(),
+        None,
+        ("conflict", "lead-a"),
+        id="unknown-checks-leave-a-conflict-to-its-agent",
+    ),
+    pytest.param(
+        "o/project",
+        pull(checks=WITHHELD),
+        Seen(reviewer="birch"),
+        None,
+        ("reviewer", "birch"),
+        id="unknown-checks-leave-a-review-due",
+    ),
     pytest.param(
         "o/project",
         pull(checks="FAILURE", mergeable="CONFLICTING"),
@@ -596,6 +629,20 @@ def test_a_stored_list_holding_unknown_checks_is_read_and_keeps_its_history(
         reading(settings, snapshots={"o/project": behind}, read_at={"o/project": NOW + 300}),
     )
     assert sorted(p.number for p in later["o/project"].pulls) == [3, 4, 9]
+
+
+def test_a_pull_request_with_unknown_checks_is_listed_as_unknown_and_read_back(
+    settings: Settings, tmp_path: Path
+) -> None:
+    found = snapshot(pulls=(pull(checks=WITHHELD, reviews=approved()),))
+    stored = refreshed(
+        {}, reading(settings, snapshots={"o/project": found}, read_at={"o/project": NOW})
+    )
+    (row,) = stored["o/project"].pulls
+    assert (row.checks, row.waiting_for) == ("unknown", Waiting("checks", None))
+    path = tmp_path / pull_list.NAME
+    pull_list.save(path, stored, "dev", "Pat")
+    assert pull_list.load(path, "dev") == stored
 
 
 def test_a_missing_file_loads_as_nothing(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ from slimemold.poll import (
     stands,
     told_of,
     with_claims,
+    withheld_line,
 )
 from slimemold.sync import replace_file
 
@@ -261,6 +262,7 @@ class Survey:
 
 
 CUT = "the list of merged pull requests is longer than was read"
+WITHHELD_FAULT = "GitHub withheld the check state of some commits"
 
 
 def surveyed(
@@ -306,7 +308,11 @@ def surveyed(
         outcome = observe(settings, repo, held, done.turns, snapshot)
         done.repos[repo.slug], done.turns = outcome.memory, outcome.turns
         done.views[repo.slug] = (repo, snapshot, held, outcome.memory)
-        done.fault(repo, CUT if snapshot.merges_cut else None)
+        reasons = ((CUT, snapshot.merges_cut), (WITHHELD_FAULT, snapshot.withheld_commits))
+        faults = [text for text, found in reasons if found]
+        done.fault(repo, "; ".join(faults) or None)
+        if (withheld := withheld_line(repo, snapshot)) is not None:
+            done.lines.append(withheld)
         if snapshot.merges_cut:
             done.resume = done.resume or repo.slug
         if before is None:

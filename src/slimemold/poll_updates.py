@@ -6,6 +6,7 @@ from pathlib import Path
 from slimemold.layout import valid_name
 from slimemold.poll import (
     FAILED,
+    WITHHELD,
     Event,
     Pull,
     Repo,
@@ -68,7 +69,9 @@ def refresh(ledger: Ledger, repo: str, snapshot: Snapshot | None, now: float) ->
 
     def uncertain(item: Observation) -> bool:
         pull = pulls.get(item.number)
-        return not pull.complete if pull else snapshot is None or snapshot.truncated
+        if pull:
+            return not pull.complete or pull.checks == WITHHELD
+        return snapshot is None or snapshot.truncated
 
     others = [o for o in ledger.observations if o.repo != repo]
     held = [
@@ -113,7 +116,7 @@ def verdict(item: Observation, snapshot: Snapshot | None, bots: Sequence[str]) -
     pull = next((p for p in snapshot.pulls if p.number == item.number), None)
     if pull is None:
         return WAIT if snapshot.truncated else GONE
-    if not pull.complete:
+    if not pull.complete or pull.checks == WITHHELD:
         return WAIT
     checks = FAILED if item.kind == RED else ("SUCCESS",)
     if pull.head != item.head or pull.draft or pull.author not in bots or pull.checks not in checks:
