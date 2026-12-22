@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -15,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from dispatch_cli_fixture import dispatch, prepare_fleet, shim, wait_until
 from slimemold import (
     attempt_readiness,
     attempt_retire,
@@ -22,7 +24,8 @@ from slimemold import (
     leftover_sessions,
     service_policy,
 )
-from slimemold.attempt_members import PinnedLaunch, recover_launch
+from slimemold.attempt_exit import remaining_processes
+from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
 from slimemold.clock_io import JSON
@@ -192,6 +195,107 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     assert len(result.launch.processes) == {"pi": 1, "claude": 2, "codex": 4}[harness]
     f.stop()
     assert start_waiting(f.directory, receipt, retry) == result
+
+
+def assert_synthetic_root_inventory(native: ProcessPin, started_at: datetime) -> None:
+    original_id, replacement_id = str(uuid4()), str(uuid4())
+
+    def report_row(session: str, *, age: int = 0) -> JSON:
+        return {
+            "protocol": 1,
+            "agent": "antigravity",
+            "remoteHost": None,
+            "running": True,
+            "session": {"id": session},
+            "process": {
+                "pid": native.pid,
+                "startedAt": (started_at - timedelta(seconds=age)).isoformat(),
+            },
+        }
+
+    def match(session: str, *rows: JSON) -> JSON | None:
+        return attempt_readiness.generation_row(
+            {"protocol": 1, "problems": [], "sessions": list(rows)}, "antigravity", session, native
+        )
+
+    original, replacement = report_row(original_id), report_row(replacement_id)
+    assert match(original_id) is None
+    assert match(original_id, original) == original
+    assert match(replacement_id, replacement) == replacement
+    for rows in ((replacement,), (original, replacement), (replacement, original)):
+        with pytest.raises(attempt_readiness.RouteMismatch, match="does not uniquely match"):
+            match(original_id, *rows)
+    with pytest.raises(attempt_readiness.RouteMismatch, match="different process generation"):
+        match(original_id, report_row(original_id, age=1))
+
+
+def test_process_pins_recover_without_a_join_or_original_root(fixture: Fixture) -> None:
+    f = fixture
+    launcher = f.launcher("claude")
+    deadline = int(time.time()) + 300
+    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    assert first.launch is None
+    (f.directory / "records").touch()
+    wait_until((f.directory / "claude.seen").exists)
+
+    retry = replace(launcher, spawn=no_start)
+    result = start_for_readiness(f.directory, f.receipt, retry, deadline=deadline + 600)
+    launch = recover_launch(f.directory, first.attempt_id)
+    assert launch is not None
+    assert result == attempt_start.StartResult(first.attempt_id, launch)
+    owner = next(pin for pin in launch.processes if pin.part == "owner")
+    native = next(pin for pin in launch.processes if pin.part == "child")
+    table = processes()
+    assert owner.pid == f.children[0].pid
+    assert table[native.pid].parent == owner.pid
+    assert (owner.started_at, native.started_at) == (
+        int(table[owner.pid].start.timestamp()),
+        int(table[native.pid].start.timestamp()),
+    )
+    assert_synthetic_root_inventory(native, table[native.pid].start)
+
+    calls: list[tuple[str, ...]] = []
+
+    def no_join(args: tuple[str, ...]) -> JSON:
+        calls.append(args)
+        return {"schema_version": 1, "status": "ok", "participants": []}
+
+    progress = attempt_start.advance_startup(
+        f.directory, f.receipt, retry, no_join, deadline=deadline + 600
+    )
+    assert calls == [("callboard", "who", "--json")]
+    assert progress.status == attempt_readiness.Readiness(
+        "waiting", "waiting for joined session", None
+    )
+    with transaction(f.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT deadline, session, delivered, answered FROM attempt_readiness"
+        ).fetchone() == (deadline, None, 0, 0)
+    assert set(remaining_processes(launch)) == {owner, native}
+    f.stop()
+    assert start_for_readiness(f.directory, f.receipt, retry, deadline=deadline + 600) == result
+    assert remaining_processes(launch) == ()
+
+
+def test_antigravity_profile_refused_before_invoking_wrapper(tmp_path: Path) -> None:
+    f = prepare_fleet(
+        tmp_path,
+        "/usr/bin/false",
+        "claude",
+        "claude",
+        '[candidate]\nharness="antigravity"\nmodel="fixture-model"\neffort="medium"\n',
+    )
+    shim(f.path / "bin/fleet-antigravity", "touch launched")
+    request = dispatch(f, "candidate")
+    error = f.controller("spore", "start", request, ok=False)
+    assert "unsupported spore start harness: antigravity" in error["error"]
+    assert f.controller("spore", "start", request, ok=False) == error
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert (
+            db.execute("SELECT name FROM sqlite_schema WHERE name='attempt_starts'").fetchone()
+            is None
+        )
+    assert not (f.path / "launched").exists()
 
 
 def test_lost_start_reply_stays_pending_without_trusting_an_unattributed_process(
