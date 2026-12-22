@@ -176,6 +176,30 @@ def test_the_list_shows_a_complete_a_failed_and_a_never_read_repository(
     assert repos["o/read"]["history_since"] == STARTED + 300 - pull_list.WINDOW
 
 
+def waiting(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> dict[int, object]:
+    assert fleet.run() == 0
+    repos = {repo["repo"]: repo for repo in document(fleet, capsys)["repos"]}  # type: ignore[attr-defined]
+    return {found["number"]: found["waiting_for"] for found in repos["o/failed"]["pulls"]}
+
+
+def test_the_list_gives_a_conflicted_pull_request_to_its_agent_until_github_reports_it_gone(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def read(*found: Pull) -> None:
+        fleet.read["o/failed"] = Snapshot(MAIN_HEAD, "SUCCESS", None, found, ())
+
+    held = {"kind": "conflict", "who": "lead-f"}
+    ready = {"kind": "maintainer", "who": "keeper"}
+    clean = opened(5, "Clean change")
+    read(opened(4, "Guarded change", mergeable="CONFLICTING"), clean)
+    assert waiting(fleet, capsys) == {4: held, 5: ready}
+    read(opened(4, "Guarded change", mergeable="UNKNOWN"), clean)
+    for _ in range(3):
+        assert waiting(fleet, capsys) == {4: held, 5: ready}
+    read(opened(4, "Guarded change"), clean)
+    assert waiting(fleet, capsys) == {4: ready, 5: ready}
+
+
 def round_of(
     fleet: Fleet, capsys: pytest.CaptureFixture[str]
 ) -> tuple[int, list[dict[str, object]]]:

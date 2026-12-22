@@ -399,7 +399,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 |---|---|---|---|
 | `review` | in a repository where `review` is `steward`: open, not a draft, checks not failed, no approval or request for changes from `review` on the head commit | head commit | one allowed reviewer, in rotation; the same one for later commits |
 | `changes` | `review` or `maintainer` asked for changes on the head commit | review | the pull request's agent |
-| `maintainer` | `maintainer` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
+| `maintainer` | `maintainer` is a requested reviewer, has reviewed or commented before, or reviews everything in this repository; checks passed or absent; GitHub does not report it `CONFLICTING`, nor `UNKNOWN` while the last conflict is still remembered; where an agent reviews first, its approval is on the head commit; and that person's last review is not on the head commit, unless a review is requested | head commit, and each time a review is requested again | the room, key `<name>-pr-<number>-review`, later rounds with `-<round>` |
 | `red` | the head commit's checks failed | head commit | the pull request's agent |
 | `conflict` | GitHub reports a conflict with the base branch | each time one begins | the pull request's agent |
 | `red-main` | the default branch's head commit has failed checks | commit | the lead, else the agent of the pull request that produced it, else one of the owners: which one follows from the commit and the owners' names, so it stays the same from run to run, does not depend on the order they are listed in, and varies from commit to commit. Once an owner has been told, or has a notice waiting to be delivered, no other owner is, unless that owner is taken out of the config |
@@ -475,7 +475,7 @@ Times are Unix seconds, and an absent value is `null`. Every repository in `poll
 | `nothing` | `null` | closed or merged |
 | `maintainer` | `maintainer` | the `maintainer` finding's conditions hold, whether or not the room has been told yet |
 | `checks` | the agent | checks failed (the `red` finding) |
-| `conflict` | the agent | GitHub reports a conflict (`conflict`) |
+| `conflict` | the agent | GitHub reports a conflict, or has not decided since one the poll remembers (`conflict`) |
 | `author` | the agent | `review` or `maintainer` asked for changes on the head commit (`changes`) |
 | `nobody` | `null` | no agent is known (`unclaimed`) |
 | `reviewer` | the selected reviewer, or `null` when none is allowed | an agent's review is due (`review`, `no-reviewer`) |

@@ -17,6 +17,7 @@ from slimemold.poll import (
     Settings,
     Snapshot,
     changes_on_head,
+    in_conflict,
     maintainer_due,
     review_due,
     waits_for_maintainer,
@@ -101,7 +102,7 @@ def waiting_for(
     rules: tuple[tuple[bool, Waiting], ...] = (
         (maintainer_due(settings, repo, pull, seen), Waiting("maintainer", settings.maintainer)),
         (bool(finding) and pull.checks in FAILED, Waiting("checks", finding)),
-        (bool(finding) and pull.mergeable == "CONFLICTING", Waiting("conflict", finding)),
+        (bool(finding) and in_conflict(pull, seen), Waiting("conflict", finding)),
         (bool(finding) and changes_on_head(settings, pull), Waiting("author", finding)),
         (agent is None, Waiting("nobody", None)),
         (review_due(settings, repo, pull, seen), Waiting("reviewer", reviewer)),
