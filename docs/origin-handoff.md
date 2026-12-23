@@ -13,16 +13,17 @@ model = "gemini-3.6-flash-medium"
 effort = "medium"
 ```
 
-In the same `slimemold/config.toml` used by `spore start`, set `wrapper_dir` to the ack-capable ac checkout's `bin` directory and configure:
+In the same `slimemold/config.toml` used by `spore start`, set `wrapper_dir` to the installation's ack-capable wrapper directory and configure:
 
 ```toml
 [antigravity_spore]
 home = "/path/to/private/harness/antigravity"
 bootstrap_python = "/path/to/python3"
+launcher_source = "/path/to/installed-wrapper/launch"
 native_entry = "/path/to/agy"
 ```
 
-The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it with the managed startup hook and the Antigravity spore settings. These settings do not register an Antigravity fleet agent or install a provider. The public `fleet-antigravity` alias must resolve to that checkout's `fleet/launch`. Set `python_image` or `native_image` explicitly when the respective entry execs into a different executable image. These pins are chosen by the operator, not inferred from a receipt. The configured `agy` entry must resolve on the launch PATH and the observer checks the actual image separately. Use the same private state and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
+The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it with the managed startup hook and the Antigravity spore settings. These settings do not register an Antigravity fleet agent or install a provider. The public `fleet-antigravity` alias must resolve to the pinned `launcher_source`, which defaults to `../fleet/launch` relative to the wrapper directory for legacy layouts. Set `python_image` or `native_image` explicitly when the respective entry execs into a different executable image. See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers) for the installed core and exact inner argv. These pins are chosen by the operator, not inferred from a receipt. The configured `agy` entry must resolve on the launch PATH and the observer checks the actual image separately. Use the same private state and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
 
 From the dispatching lead's bound session:
 
@@ -31,7 +32,7 @@ slimemold dispatch --project example --task check-input --profile native-diagnos
 slimemold spore start RECEIPT --wait
 ```
 
-`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the ac acknowledgement barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
+`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the acknowledgment barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
 
 If `spore start --wait` reports a native observation timeout, retry with the same dispatch receipt. The retry checks the existing attempt; it does not relaunch the worker, extend its original deadline, or resend a startup check whose Bellhop message ID was saved.
 

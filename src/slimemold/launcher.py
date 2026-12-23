@@ -54,7 +54,7 @@ class _Invocation:
     socket: Path | None = None
 
 
-def _runtime_python(prefix: Path, origin: Path, *, isolated: bool) -> Path:
+def runtime_python(prefix: Path, origin: Path, *, isolated: bool) -> Path:
     try:
         pinned = prefix.is_absolute() and prefix.resolve(strict=True) == prefix and prefix.is_dir()
         installed = origin.resolve(strict=True).is_relative_to(prefix)
@@ -67,7 +67,7 @@ def _runtime_python(prefix: Path, origin: Path, *, isolated: bool) -> Path:
     return prefix / "bin/python"
 
 
-def _check_start(python: Path, home: Path) -> None:
+def check_start(python: Path, home: Path) -> None:
     if not home.is_absolute():
         raise StartHeld("unavailable", "expected an absolute account home")
     try:
@@ -238,8 +238,8 @@ def _read_prompt(prompt: Path, limit: int | None) -> str:
 def prepare_launch(
     harness: str, args: Sequence[str], *, home: Path, runtime_dir: Path | None = None
 ) -> LaunchPlan:
-    python = _runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
-    _check_start(python, home)
+    python = runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
+    check_start(python, home)
     if harness not in ("claude", "codex", "pi"):
         raise ValueError("unknown harness")
     match args:

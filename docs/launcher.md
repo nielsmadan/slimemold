@@ -71,6 +71,83 @@ that argv or write the plan to a persistent file. The core rejects a Codex serve
 already exceeds the platform argument budget; leave room for the wrapper's own handoff, the
 adapter's arguments and the final child environment.
 
+## Antigravity worker wrappers
+
+Antigravity uses a separate two-stage API because the injected process must be observed before
+it execs `agy`. It supports dispatched spore roles, not standing agents or resume. It does not
+establish readiness; the dispatcher still verifies the original conversation, delivery and answer.
+
+Use the same pinned environment directory and isolated Python as above. Before injecting anything:
+
+```python
+from slimemold.antigravity_launch import prepare_antigravity
+
+handoff = prepare_antigravity(
+    args,  # MODEL EFFORT ROLE [--require-origin-ack] -- MESSAGE
+    account_home=account_home,
+    app_home=app_home,
+    state_home=xdg_state_home,
+    fleet_root=role_catalog_root,
+    hooklinesinker=hooklinesinker_executable,
+    origin_env=caller_environment,
+)
+```
+
+All paths are absolute. `app_home` is the canonical, private (0700) native home, separate from the
+account home. `state_home` is the shared XDG state root, not its `slimemold/clock` descendant.
+`fleet_root` is the installation's base for `~/<name>` paths in the fleet role text. Its last
+folder name must match `<name>` so the hook can tell the worker which absolute path to use.
+`hooklinesinker` is the absolute executable to query, after its configured ingestion hook runs.
+Pass the original caller's origin assignment; do not reconstruct it from injected variables. A
+`StartHeld` aborts before injection. The handoff is an opaque string for trusted private argv,
+not a public flag or credential; do not log it, persist it, or let callers replace it.
+
+For supervised launches the injector's command must have this exact argv (one value per
+placeholder, including empty terminal metadata and a single unsplit message):
+
+```text
+<RUNTIME>/bin/python -I -B <RESOLVED_WRAPPER_SOURCE> --fleet-core-injected antigravity <RUNTIME> <TMUX> <PANE> <ACCOUNT_HOME> <APP_HOME> <XDG_CONFIG_HOME> <XDG_DATA_HOME> <XDG_STATE_HOME> <HANDOFF> MODEL EFFORT ROLE --require-origin-ack -- MESSAGE
+```
+
+The wrapper rejects the private stage marker at its public entry. After successful injection, it
+builds its explicit child environment and calls:
+
+```python
+from slimemold.antigravity_launch import exec_antigravity
+
+exec_antigravity(handoff, untouched_args, env=filtered_child_environment)
+```
+
+The installation owns account selection, XDG config/data, PATH, credentials, subscription, Git
+identity, sandbox and hook provisioning. The core restores the admitted native `HOME` and shared
+`XDG_STATE_HOME`, drops inherited origin and conversation assignments, and installs the private
+startup pointer. It carries the original wall deadline and monotonic cap through injection. After
+acknowledgment it execs `agy --model MODEL --effort EFFORT --prompt-interactive INITIAL` in place.
+It does not spawn another process for native startup. With no origin assignment no clock receipt
+is written; if the supervisor selects acknowledgment, the whole assignment and original deadline
+are required. See [the v1 wire protocol](origin-handoff.md) for the ready, ack and receipt records.
+
+Register a `SessionStart` hook **after** Hooklinesinker ingestion. It must run the same pinned
+runtime's absolute Python (shell-quote the path as needed):
+
+```sh
+/example/runtimes/slimemold/version/bin/python -I -m slimemold.antigravity_hook
+```
+
+A stable installation-owned registration shim can exec that vector from a trusted absolute
+interpreter value supplied by the wrapper. The core preserves the wrapper's filtered environment;
+it does not choose a runtime from injected metadata or require an installation-specific key. Keep
+that runtime installed until the launch and hook finish. The hook consumes the first root's slot,
+requires the matching initial input and unique local Hooklinesinker process/session, publishes the
+original receipt before exact `callboard join`, and injects the role only after the join is
+confirmed. It does not send the dispatcher's startup check or write readiness.
+
+Ship the observer that recognizes the installed stage before switching the wrapper. It also
+recognizes the legacy `-I -S ... --fleet-injected antigravity` stage. Configure `python_image`
+for the actual injected Python executable image (not just the outer adapter), and `native_image`
+if the `agy` PATH entry execs another image. Older observers only recognize the legacy stage;
+restore the legacy wrapper, hook, and observer pins before rolling back to one.
+
 ## Upgrade and rollback
 
 Install the runtime with the core first; leave the existing wrappers selected. Switching wrappers
@@ -87,6 +164,18 @@ uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv ver
 uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv version --short).tar.gz
 ```
 
-The replay uses temporary runtimes, a synthetic policy result and injector, and fake harness
-binaries. It does not activate a wrapper, read the live policy or load real credentials. It covers
-an opt-in consumer, not the upgrade matrix for a replacement installation wrapper.
+For the installed Antigravity worker and hook:
+
+```sh
+uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv version --short)-py3-none-any.whl
+uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv version --short).tar.gz
+```
+
+The replays use temporary runtimes, a synthetic policy result and injector, and fake harness
+binaries. The [Antigravity fixture consumer](../tests/fixtures/antigravity_consumer.py) shows the
+private two-stage argv and preserves the installation's configured hook interpreter through exec.
+The Antigravity replay checks the original role, exact claim and receipt, and fails closed on
+replay, a replacement root, a non-isolated hook, a bad ack and a policy hold. It does not activate a wrapper, read the live policy
+or load real credentials. For actual native CLI evidence, use a fresh, isolated installation
+fixture with the same loopback and network-isolation prerequisites as [the paired QA](origin-handoff.md#disposable-qa).
+Neither replay is the upgrade matrix for a replacement installation wrapper.

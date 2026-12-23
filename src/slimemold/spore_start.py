@@ -83,9 +83,11 @@ def native_observer(
         if not program.is_file() or not os.access(program, os.X_OK):
             raise ValueError("expected executable Antigravity spore programs")
     wrapper = wrapper.parent.resolve(strict=True) / wrapper.name
-    launcher = (wrapper.parent.parent / "fleet/launch").resolve(strict=True)
+    launcher = (config.launcher_source or wrapper.parent.parent / "fleet/launch").resolve(
+        strict=True
+    )
     if wrapper.resolve(strict=True) != launcher:
-        raise ValueError("fleet-antigravity must resolve to the configured ac fleet launcher")
+        raise ValueError("fleet-antigravity must resolve to the configured launcher source")
     path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
     path = os.pathsep.join((str(wrapper.parent), path))
     agy = shutil.which("agy", path=path)
