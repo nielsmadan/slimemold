@@ -33,6 +33,17 @@ SHARED = CONFIG.replace('example"]\nlead = "lead"', 'example"]\nowners = ["lead"
 PULL = "https://github.com/example/example/pull/12"
 SECOND = "https://github.com/example/example/pull/13"
 THIRD = "https://github.com/example/example/pull/14"
+ABSENT = "https://github.com/example/example/pull/999"
+NO_SUCH_PULL: JSON = {
+    "data": {"repository": {"pullRequest": None}},
+    "errors": [
+        {
+            "type": "NOT_FOUND",
+            "path": ["repository", "pullRequest"],
+            "message": "Could not resolve to a PullRequest with the number of 999.",
+        }
+    ],
+}
 CREATED = "2026-01-02T00:00:00Z"
 OPEN: JSON = {"author": "dev", "createdAt": CREATED, "state": "OPEN"}
 GH = """#!{python}
@@ -85,6 +96,8 @@ class CodeTask:
             f"{variables['number']}"
         )
         self.queries.append(url)
+        if url not in self.pulls:
+            return json.dumps(NO_SUCH_PULL).encode()
         found = self.pulls[url]
         pull = {"author": {"login": found["author"]}, "createdAt": found["createdAt"]}
         if "state" in asked["query"]:
@@ -151,15 +164,26 @@ class CodeTask:
                 )
             }
 
-    def finish(self, evidence: dict[str, str], code: int = 0) -> JSON:
-        args = ("spore", "finish", "--attempt", self.attempt)
+    def ask_finish(self, *extra: str) -> None:
         self.site.new_exchange()
-        asked = self.run(*args)[0]
+        asked = self.run("spore", "finish", "--attempt", self.attempt, *extra)[0]
+        assert asked["state"] == "waiting", asked
+
+    def report_finish(
+        self, evidence: dict[str, str], outcome: str = "merged", code: int = 0
+    ) -> JSON:
         challenge = self.site.sends[-1][3].rsplit("-", 1)[-1]
-        report = {"outcome": "merged", "summary": "Merged (fixture).", "evidence": evidence}
+        report = {"outcome": outcome, "summary": "Finished (fixture).", "evidence": evidence}
         self.worker(f"FINISH_REPORT {self.attempt} {challenge} " + json.dumps(report))
-        assert asked["state"] == "waiting"
-        return self.run(*args, code=code)[0]
+        return self.run("spore", "finish", "--attempt", self.attempt, code=code)[0]
+
+    def finish(self, evidence: dict[str, str], code: int = 0) -> JSON:
+        self.ask_finish()
+        return self.report_finish(evidence, code=code)
+
+    def drop(self) -> str:
+        dropped = self.run("spore", "drop", self.attempt, "--reason", "no longer needed")[0]
+        return str(dropped["decision"])
 
     def accept(self, *urls: str, code: int = 0) -> tuple[JSON, str]:
         merged = [part for url in urls for part in ("--merged", url)]
@@ -432,14 +456,129 @@ def test_a_diagnosis_and_merged_work_exclude_each_other(task: CodeTask, first: s
         assert task.held() == {}
 
 
-def test_a_dropped_attempt_claims_and_accepts_nothing_new(task: CodeTask) -> None:
-    task.report_claim(PULL)
+def test_a_drop_while_the_worker_answers_claims_and_accepts_nothing_new(task: CodeTask) -> None:
+    first = task.report_claim(PULL)
     task.merge(PULL)
-    claimed = task.claim()
-    task.run("spore", "drop", task.attempt, "--reason", "no longer needed")
-    assert "was dropped by its lead" in task.accept(PULL, code=1)[1]
-    failed = task.report_claim(SECOND, extra=("--retry", claimed["challenge"]), code=1)
+    task.ask("--retry", first["challenge"])
+    task.drop()
+    task.worker(task.line(SECOND))
+    failed = task.claim(code=1)
     assert "was dropped by its lead" in failed["detail"]
+    assert "was dropped by its lead" in task.accept(PULL, code=1)[1]
+    assert task.held() == {PULL: task.attempt}
+
+
+@pytest.mark.parametrize(
+    ("closure", "reason"), [("drop", "was dropped by its lead"), ("finish", "has finished")]
+)
+def test_a_closed_attempt_refuses_a_new_claim_before_prompting_the_worker(
+    task: CodeTask, closure: str, reason: str
+) -> None:
+    task.report_claim(PULL)
+    claimed = task.claim()
+    if closure == "drop":
+        task.drop()
+    else:
+        merged = task.merge(PULL)
+        task.accept(PULL)
+        assert task.finish(merged)["state"] == "finished"
+    task.site.new_exchange()
+    args = ("spore", "claim", "--attempt", task.attempt, "--retry", claimed["challenge"])
+    assert task.run(*args, code=1)[1] == (
+        f"slimemold spore claim: this attempt {reason}; it cannot claim another pull request\n"
+    )
+    assert task.site.sends == []
+    assert task.claim() == claimed
+
+
+@pytest.mark.parametrize("exchange", ["none", "unsent"])
+def test_a_dropped_attempt_is_never_sent_its_first_claim_prompt(
+    task: CodeTask, exchange: str
+) -> None:
+    task.site.new_exchange()
+    if exchange == "unsent":
+        original = task.site.reported_root
+        task.site.reported_root = str(uuid4())
+        assert task.claim()["detail"] == "current original root is not verified"
+        task.site.reported_root = original
+    task.drop()
+    error = task.run("spore", "claim", "--attempt", task.attempt, code=1)[1]
+    assert "was dropped by its lead" in error
+    assert task.site.sends == []
+
+
+@pytest.mark.parametrize("drop_lands", ["before-the-prompt", "before-the-reply"])
+def test_a_drop_after_merge_acceptance_takes_precedence_at_finish(
+    task: CodeTask, drop_lands: str
+) -> None:
+    task.report_claim(PULL)
+    merged = task.merge(PULL)
+    task.accept(PULL)
+    if drop_lands == "before-the-prompt":
+        decision = task.drop()
+        task.ask_finish()
+    else:
+        task.ask_finish()
+        decision = task.drop()
+    failed = task.report_finish(merged, code=1)
+    assert (failed["state"], failed["detail"], failed["receipt"]) == (
+        "failed",
+        "this attempt was dropped by its lead",
+        None,
+    )
+    task.ask_finish("--retry", failed["challenge"])
+    done = task.report_finish({"decision": decision}, outcome="dropped")
+    assert done["state"] == "finished" and done["receipt"]
+
+
+def test_an_acceptance_during_a_second_claims_lookup_refuses_the_new_pull_request(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = task.report_claim(PULL)
+    merged = task.merge(PULL)
+    task.ask("--retry", first["challenge"])
+    task.worker(task.line(SECOND))
+    real = github.post
+    accepted: list[JSON] = []
+
+    def accepting(body: bytes, token: str) -> bytes:
+        accepted.append(task.accept(PULL)[0])
+        return real(body, token)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "post", accepting)
+        failed = task.claim(code=1)
+    assert (failed["state"], failed["detail"]) == (
+        "failed",
+        "this attempt was already accepted by its lead; it cannot claim another pull request",
+    )
+    assert len(accepted) == 1
+    assert task.held() == {PULL: task.attempt}
+    assert task.accept(PULL)[0] == accepted[0]
+    assert task.finish(merged)["state"] == "finished"
+
+
+def test_only_github_reporting_no_such_pull_request_fails_the_claim_at_once(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task.ask()
+    task.worker(task.line(PULL, ABSENT))
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "post", lambda *_: b'{"data":{"repository":{"pullRequest":null}}}')
+        waiting = task.claim()
+    assert (waiting["state"], waiting["detail"]) == (
+        "waiting",
+        "GitHub returned an incomplete answer; try again",
+    )
+    failed = task.claim(code=1)
+    assert (failed["state"], failed["detail"]) == (
+        "failed",
+        "GitHub found no pull request example/example#999",
+    )
+    assert task.held() == {}
+    assert len(task.site.sends) == 1
+    claimed = task.report_claim(PULL, extra=("--retry", failed["challenge"]))
+    assert claimed["state"] == "claimed"
     assert task.held() == {PULL: task.attempt}
 
 

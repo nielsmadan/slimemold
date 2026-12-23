@@ -81,6 +81,11 @@ def closed(db: sqlite3.Connection, task: Task) -> str | None:
     return None
 
 
+def require_claimable(db: sqlite3.Connection, task: Task, refusal: Refusal = closed) -> None:
+    if reason := refusal(db, task):
+        raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+
+
 def start_time(db: sqlite3.Connection, task: Task) -> int:
     if not exists(db, "attempt_starts") or not exists(db, "attempt_roots"):
         raise ValueError("attempt start time is unavailable; cannot verify the pull request")
@@ -107,6 +112,8 @@ def verify_github(
         stamp = datetime.fromisoformat(created)
     except github.Unreachable:
         raise Unavailable("GitHub could not be reached; try again") from None
+    except github.NoSuchPull:
+        raise ValueError(f"GitHub found no pull request {slug}#{number}") from None
     except ValueError as exc:
         if str(exc).startswith("GitHub refused the query with HTTP "):
             raise Unavailable("GitHub refused the query; try again") from None
@@ -136,8 +143,8 @@ def claim_pulls(  # noqa: PLR0913
     repos = {pull: check_scope(settings, pull[0], task) for pull in pulls}
     with transaction(directory, initialize=False, read_only=True) as db:
         unheld = [pull for pull in pulls if pull_holder(db, *pull) is None]
-        if unheld and (reason := refusal(db, task)):
-            raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+        if unheld:
+            require_claimable(db, task, refusal)
         since = started(db, task) if unheld else 0
     for slug, number in unheld:
         verify_github(slug, number, settings, since, open_only=open_only)
@@ -156,8 +163,7 @@ def claim_pulls(  # noqa: PLR0913
             raise Unavailable("the poll configuration changed during claim verification; try again")
         if not set(new) <= set(unheld):
             raise Unavailable("claim changed during verification; try again")
-        if reason := refusal(db, task):
-            raise ValueError(f"this attempt {reason}; it cannot claim another pull request")
+        require_claimable(db, task, refusal)
         if current is not None and any(
             name.lower() == slug.lower() and number in held
             for slug, number in new

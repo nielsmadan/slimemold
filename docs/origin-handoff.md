@@ -34,6 +34,8 @@ slimemold spore start RECEIPT --wait
 
 `spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the acknowledgment barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
 
+Once `spore start RECEIPT --wait` reports ready, the dispatching lead sends the worker a direct message that confirms readiness and asks for its plan. The worker ends its turn after its plain-text reply and has no command result that would tell it to go on.
+
 If `spore start --wait` reports a native observation timeout, retry with the same dispatch receipt. The retry checks the existing attempt; it does not relaunch the worker, extend its original deadline, or resend a startup check whose Bellhop message ID was saved.
 
 Before rolling back to a build that predates configured Antigravity startup, remove `[antigravity_spore]` from `slimemold/config.toml`. Older builds reject the section and cannot resume a configured Antigravity attempt.
@@ -87,6 +89,10 @@ A pull request is recorded only when both of these hold.
 - **GitHub agrees.** The controller asks GitHub with the lead's poll token. Each pull request not yet recorded must be in the task's own repository under the dispatching lead, opened by the configured `dev` account no earlier than the observed native process birth, and open. It must not belong to another attempt or agent, and the attempt must not be finished, dropped, retired or accepted.
 
 GitHub cannot tell two pull requests from the `dev` account in the same repository apart. Which one belongs to this attempt rests on the worker's own statement, as it does for `spore claim` from the other harnesses. The first claim of a pull request wins.
+
+A finished, dropped or retired attempt is never sent a claim prompt. A call that would send one for a finished or dropped attempt fails with `this attempt …; it cannot claim another pull request` and saves no new exchange, so after a refused `--retry` a plain `claim` still returns the earlier result. An accepted, unfinished attempt is still asked and then refused.
+
+GitHub answers a number that has no pull request with `data.repository.pullRequest` null and one error of type `NOT_FOUND` at path `["repository", "pullRequest"]`. Only that answer fails the claim with `GitHub found no pull request <owner>/<repo>#<number>`, and `--retry` works at once. Any other incomplete answer, including a null pull request without that error and `NOT_FOUND` for the repository (which can mean the token cannot see it), leaves the report staged as `GitHub returned an incomplete answer; try again`.
 
 The controller checks the whole set before it records any of it. A later exchange adds to the claims and never removes one, and a pull request already recorded stays claimed after it merges. A claim that was not made while the pull request was open cannot be made later, so the attempt can then only be dropped. The same holds for a claimed pull request that is closed without merging, because acceptance needs every claim merged.
 

@@ -125,6 +125,10 @@ class Unexpected(ValueError):
     pass
 
 
+class NoSuchPull(LookupError):
+    pass
+
+
 def token_for(slug: str, env: Mapping[str, str]) -> str:
     owner = "".join(c if c.isalnum() else "_" for c in slug.partition("/")[0]).upper()
     keys = (f"GH_TOKEN_{owner}", "GH_TOKEN")
@@ -583,8 +587,25 @@ def _claimed(found: Mapping[str, object]) -> tuple[str, str]:
     return author, created
 
 
+def _ask_pull[T](
+    slug: str,
+    number: int,
+    token: str,
+    query: str,
+    read: Callable[[Mapping[str, object]], T],
+) -> T:
+    reply = asking(slug, token, post)(query, {"number": number})
+    match reply:
+        case {
+            "data": {"repository": {"pullRequest": None}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest"]}],
+        }:
+            raise NoSuchPull
+    return repository(reply, read)
+
+
 def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
-    return repository(asking(slug, token, post)(CLAIM_QUERY, {"number": number}), _claimed)
+    return _ask_pull(slug, number, token, CLAIM_QUERY, _claimed)
 
 
 def open_claim_evidence(slug: str, number: int, token: str) -> tuple[str, str, str]:
@@ -597,4 +618,4 @@ def open_claim_evidence(slug: str, number: int, token: str) -> tuple[str, str, s
         return author, created, state
 
     query = CLAIM_QUERY.replace("createdAt", "createdAt state")
-    return repository(asking(slug, token, post)(query, {"number": number}), read)
+    return _ask_pull(slug, number, token, query, read)

@@ -7,7 +7,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from slimemold import attempt_origin, attempt_origin_exchange
+from slimemold import agy_transcript, attempt_origin, attempt_origin_exchange
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_finish import Task
 from slimemold.attempt_observed import Controller
@@ -19,6 +19,7 @@ from slimemold.attempt_pulls import (
     claim_pulls,
     closed,
     pull_holder,
+    require_claimable,
 )
 from slimemold.claims import parse
 from slimemold.dispatch import transaction
@@ -122,6 +123,23 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
 
     def resolve(self, state: State, deadline: int) -> Result:
         return self._record(state)
+
+    def _start(
+        self, db: sqlite3.Connection, original: Ready, now: float, *, previous: str | None = None
+    ) -> State:
+        require_claimable(db, original.task)
+        return super()._start(db, original, now, previous=previous)
+
+    def _send(
+        self,
+        native: Controller,
+        state: State,
+        session: str,
+        baseline: agy_transcript.Snapshot,
+    ) -> Result:
+        with transaction(self.directory, initialize=False, read_only=True) as db:
+            require_claimable(db, state.ready.task)
+        return super()._send(native, state, session, baseline)
 
     def _receive(
         self, native: Controller, state: State, path: Path, cursor: Cursor, mid: str
