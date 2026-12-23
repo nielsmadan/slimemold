@@ -226,6 +226,14 @@ When every member has been idle for `idle_minutes`, it sends one Callboard DM to
 
 Each run prints one `nudge` event with `status`, `target` and `apply`. `sent` means two things. In a preview (`apply` is false) a target was chosen and nothing was sent. In an applied run Callboard's command for the DM answered with success, and `message` is that DM's ID, or `null` when the answer carried none. In neither case does it say that the recipient received, read or acted on the nudge.
 
+### Unreached direct messages
+
+On its five-minute `nudge --as-clock --apply` run, the clock checks Callboard for direct messages from the last 24 hours whose ring never reached its recipient. This works without an idle `[nudge]` or GitHub poll config. Only configured permanent agents on both `clock_recipients` lists can be woken, and only if Callboard routes the handle to that same agent and Bellhop shows it is stopped. The clock rechecks the message, the recipient's route and away status, the binding, both lists, the pause marker and the restart window. A pending restart with a recorded old session holds a wake even outside its window. A message sent with `--no-ping` or held because the agent was away does not qualify. A message already shown in a session's last seconds but not acted on is outside this check.
+
+Each wake uses `bellhop send --wake` with a message ID and `callboard read <id>`, never the original text. Multiple waiting messages share one wake; the pointer directs the recipient to the inbox for the others. The clock durably records their IDs in `dm-recovery.json` in the clock state directory before asking Bellhop, so a failed start, lost reply or crash cannot cause a retry. The ledger prunes old attempts and refuses new ones if it fills up. The clock log and, if enabled, daily digest report explicit refusals and unknown replies. A command that accepts a wake may still fail later while the session is starting; this check does not follow it to readiness or wake agents whose last launch failed. No separate alert is sent.
+
+Each scan reads up to four pages within a 45-second recovery budget for service calls. If it hits the page limit, it logs that and can act on listed messages. An unavailable or unreadable source, including an older Callboard without the command, prevents further wakes in that pass and is logged without stopping the rest of the clock. To roll back, run the previous Slime Mold build with the same config and state. It ignores the recovery ledger; keep the ledger so a later upgrade remembers recent attempts.
+
 ## Alerts
 
 The clock can tell a person when one of its own runs fails. Alerting is off until `alerts.toml` exists beside the sync config (`~/.config/slimemold/alerts.toml` for the clock service; write it by hand or [install it from the definitions repository](#installing-clock-rules)), holding one key:
@@ -318,7 +326,7 @@ sample = "~/team/notes/sample.md"
 
 `room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to eight parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
 - **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. By default, the entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** By default, the items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
@@ -327,6 +335,7 @@ At the first `nudge` the clock service runs at or after `at` each day, it sends 
 - **Open without progress.** [Stale and parked pull requests](#in-the-digest) and [overdue stalled tasks](#stalled-tasks-in-the-digest), when their respective rules are enabled.
 - **Merged without review by the maintainer after an independent review.** With [reviewed merge summaries](#reviewed-merge-summaries) enabled, the heading uses the configured maintainer label. A line such as `project: #129, #131` lists the merges whose opening summary says the maintainer was not needed and a closer look was. A separate line such as `project: no readable summary on #140` accounts for a missing or malformed summary. Only numbers printed in a delivered digest count as reported. The section has 450 characters, including its heading and overflow count. Numbers that do not fit wait for the next digest, as do the numbers in an undeliverable digest. An empty section is omitted.
 - **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
+- **Direct-message wake problems.** Failed or unknown [recovery wakes](#unreached-direct-messages) not yet reported by a delivered digest, within the clock history retention period. The summary names the agent and the first Callboard message ID of up to two wakes, then counts any more. Full batches remain in the clock log.
 - **Last Claude turns that were rate-limited.** An optional notice for named agents, shown only when the session reporter and live binding agree.
 
 To read these first two parts from task lists, add `digest-tasks.toml` beside `digest.toml`. When this file exists the digest skips the backlog file, even if `backlog` is set.

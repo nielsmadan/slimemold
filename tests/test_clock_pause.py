@@ -25,7 +25,7 @@ from slimemold import (
 )
 from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
-from slimemold.clock_io import Services
+from slimemold.clock_io import BOARD_SECONDS, JSON, Services
 from slimemold.nudge import State
 from slimemold.resource_sample import Sample
 from slimemold.self_exit import Process
@@ -87,6 +87,22 @@ def clock_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         pytest.fail(f"unexpected service call: {argv}")
 
     monkeypatch.setattr("slimemold.clock_io.subprocess.run", unexpected)
+    service_call = Services.call
+
+    def no_recovery_candidates(self: Services, *args: str, timeout: float = BOARD_SECONDS) -> JSON:
+        if args[:5] == ("callboard", "--as", "slimemold-clock", "admin", "recovery-candidates"):
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "candidates": [],
+                "next_cursor": None,
+                "incomplete": False,
+                "skipped": [],
+            }
+        return service_call(self, *args, timeout=timeout)
+
+    monkeypatch.setattr(Services, "call", no_recovery_candidates)
     return home / ".local/state/slimemold/clock"
 
 

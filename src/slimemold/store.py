@@ -194,6 +194,12 @@ def events_after(path: Path, after: int, name: str) -> Page:
     return scan(path, NAMED_AFTER, (after, name), after)
 
 
+def named_since(
+    path: Path, name: str, since: int, *, after: int = 0, until: int = 2**63 - 1
+) -> Page:
+    return scan(path, "at BETWEEN ? AND ? AND " + NAMED_AFTER, (since, until, after, name), after)
+
+
 def latest_seq(path: Path) -> int:
     return scan(path, "seq = (SELECT max(seq) FROM events)", (), 0).last
 

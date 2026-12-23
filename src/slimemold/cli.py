@@ -44,6 +44,7 @@ from slimemold import (
     digest_stalled,
     digest_tasks,
     dispatch_observation,
+    dm_recovery,
     failure_preview,
     launch_retention,
     leftover_alerts,
@@ -164,7 +165,7 @@ from slimemold.store import (
     window,
 )
 from slimemold.sync import Settings as SyncSettings
-from slimemold.sync import load_settings, replace_file, synchronize
+from slimemold.sync import load_settings, parse_settings, replace_file, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
 PROBLEM_LIMIT = 20
@@ -671,8 +672,10 @@ def run_nudge(
     return 0
 
 
-def scheduled(schedule: Path | None) -> list[Job]:
-    jobs, errors = parse_schedule(schedule.read_text() if schedule else "")
+def scheduled(
+    schedule: Path | None, read_text: Callable[[Path], str] = Path.read_text
+) -> list[Job]:
+    jobs, errors = parse_schedule(read_text(schedule) if schedule else "")
     if errors:
         raise ValueError(f"{schedule}: " + "; ".join(errors))
     return jobs
@@ -786,8 +789,11 @@ def run_clock(args: argparse.Namespace) -> int:
             raise policy_error
         if install_error is not None:
             raise install_error
-        if args.as_clock and args.apply and args.command == "tick":
-            start_after_request(policy, paths, sink)
+        if args.as_clock and args.apply:
+            if args.command == "tick":
+                start_after_request(policy, paths, sink)
+            elif args.command == "nudge" and recipients:
+                recover_direct_messages(paths, recipients, sink)
         return command(args, paths, recipients, sink)
 
     if not args.apply:
@@ -803,6 +809,50 @@ def run_clock(args: argparse.Namespace) -> int:
             send_digest(paths, datetime.now())
             deliver_resource_findings(paths)
     return 1 if run.failure else run.exit
+
+
+def recover_direct_messages(paths: ClockPaths, recipients: frozenset[str], sink: Sink) -> None:
+    config = paths.config_home / "slimemold/config.toml"
+
+    def settings() -> SyncSettings:
+        sync = parse_settings(config, dm_recovery.read_regular(config), account_home=paths.home)
+        if (paths.config_home / "bellhop/config.toml").resolve() != sync.bellhop_config.resolve():
+            raise ValueError("bellhop_config does not match the current bellhop instance")
+        return sync
+
+    try:
+        allowed = settings().clock_recipients & recipients
+    except (OSError, ValueError):
+        sink.write(
+            stamp(
+                {
+                    "event": dm_recovery.EVENT,
+                    "status": "skipped",
+                    "reason": "recovery recipient list unavailable",
+                },
+                time.time(),
+            )
+        )
+        return
+    if not allowed:
+        return
+
+    def gate(agent: str) -> str | None:
+        sync = settings()
+        reason = clock_send_gate(
+            agent,
+            sync.clock_recipients,
+            scheduled(sync.schedule_file, dm_recovery.read_regular),
+            as_clock=True,
+        )
+        if reason is not None:
+            return reason
+        pending = Journal(paths.state_dir).pending_restarts(
+            agent, read_text=dm_recovery.read_regular
+        )
+        return "pending-restart" if next(pending, None) is not None else None
+
+    dm_recovery.recover(paths.state_dir, Services(paths.env, allowed), allowed, gate, sink)
 
 
 def deliver_resource_findings(paths: ClockPaths) -> None:
@@ -890,6 +940,14 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
             initialized=reserved is not None,
         )
         label, merges = listed_merges(paths) if building else (None, {})
+        recovery_notices: tuple[str, ...] = ()
+        recovery_seen: tuple[str, ...] = ()
+        if building:
+            now_seconds = int(now.timestamp())
+            seen = progress.seen.get(dm_recovery.DIGEST_SEEN, ()) if progress else ()
+            recovery_notices, recovery_seen = dm_recovery.digest_notices(
+                paths.state_dir / NAME, now_seconds - RETENTION, now_seconds, seen
+            )
         drafted = draft(
             settings,
             progress,
@@ -909,6 +967,8 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                     else ()
                 ),
                 standing=listed_standing(paths) if building else (),
+                recovery_notices=recovery_notices,
+                recovery_seen=recovery_seen,
                 stalled=(
                     digest_stalled.listed(
                         paths.config_home / "slimemold",
@@ -2991,14 +3051,20 @@ def deliver_queue(
 def poll_send_gate(
     delivery: PollDelivery, target: str | None, allowed: frozenset[str]
 ) -> str | None:
-    if delivery.as_clock:
+    return clock_send_gate(target, allowed, delivery.jobs, as_clock=delivery.as_clock)
+
+
+def clock_send_gate(
+    target: str | None, allowed: frozenset[str], jobs: Sequence[Job], *, as_clock: bool
+) -> str | None:
+    if as_clock:
         policy = service_policy.installed_policy()
         if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
             return "paused"
         allowed = allowed & policy.recipients
     if target is None or target not in allowed:
         return "recipient-removed"
-    return "restart-window" if restart_near(delivery.jobs, [target], time.time()) else None
+    return "restart-window" if restart_near(jobs, [target], time.time()) else None
 
 
 def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:

@@ -72,6 +72,19 @@ class Wire:
             people: list[dict[str, object]] = [{"handle": CLOCK, "kind": "human", "route": None}]
             people += [{"handle": h, "kind": "agent", "route": r} for h, r in self.joined.items()]
             return answer(argv, {"status": "ok", "you": CLOCK, "participants": people})
+        if command == "admin" and rest[0] == "recovery-candidates":
+            return answer(
+                argv,
+                {
+                    "schema_version": 1,
+                    "status": "ok",
+                    "warnings": [],
+                    "candidates": [],
+                    "next_cursor": None,
+                    "incomplete": False,
+                    "skipped": [],
+                },
+            )
         if command == "history":
             agent = rest[0].removeprefix("@")
             if agent not in self.history:

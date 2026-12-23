@@ -9,12 +9,14 @@ from pathlib import Path
 from slimemold import reviewed_merges, stale_pulls
 from slimemold.alerts import counted
 from slimemold.digest_stalled import Overdue
+from slimemold.dm_recovery import DIGEST_SEEN
 from slimemold.layout import valid_name
 from slimemold.updates import Entry, Leftover
 
 RATE_LIMIT_SESSIONS = 50
 RATE_LIMIT_ROOM = 250
 MESSAGE_LIMIT = 3500
+RECOVERY_ROOM = 250
 NAMES = 5
 LINE = 200
 DIRECTORY = 40
@@ -84,6 +86,8 @@ class Sources:
     rate_limited: tuple[str, ...] = ()
     standing: Sequence[stale_pulls.Standing] | None = ()
     stalled: Sequence[Overdue] | None = ()
+    recovery_notices: tuple[str, ...] = ()
+    recovery_seen: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -488,6 +492,18 @@ def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
     return "\n\n".join("\n".join(part) for part in (title, *parts) if part)
 
 
+def recovery_part(notices: Sequence[str], room: int) -> str:
+    for count in range(min(2, len(notices)), -1, -1):
+        more = len(notices) - count
+        lines = [
+            *notices[:count],
+            *([f"{more} more direct-message wake problems (see clock log)."] if more else []),
+        ]
+        if lines and len(section := "\n".join(lines)) <= room:
+            return "\n\n" + section
+    return ""
+
+
 def draft(
     settings: DigestSettings,
     progress: Progress | None,
@@ -503,6 +519,8 @@ def draft(
     previous_refs = seen.get(reviewed_merges.SEEN, [])
     if previous_refs:
         based[reviewed_merges.SEEN] = previous_refs
+    if DIGEST_SEEN in seen:
+        based[DIGEST_SEEN] = seen[DIGEST_SEEN]
     current = Progress(None if progress is None else progress.sent, based)
     if not due(settings, current, now):
         return current
@@ -527,13 +545,22 @@ def draft(
     text = compose(
         [
             *board,
-            next_part(sources.notes, NEXT_ROOM - (250 if merges else 0) - given),
+            next_part(
+                sources.notes,
+                NEXT_ROOM
+                - (250 if merges else 0)
+                - given
+                - (RECOVERY_ROOM if sources.recovery_notices else 0),
+            ),
             updates_part(sources.updates, now),
             standing,
             merges,
             files_part(added(based, files)),
         ],
         now,
+    )
+    text += recovery_part(
+        sources.recovery_notices, min(RECOVERY_ROOM, MESSAGE_LIMIT - len(text) - 2)
     )
     notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
     room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(text) - 2)
@@ -546,12 +573,14 @@ def draft(
         if lines and len("\n".join(lines)) <= room:
             text += "\n\n" + "\n".join(lines)
             break
-    reported = {
+    reported: dict[str, Sequence[str]] = {
         key: sorted({*names, *found.get(key, [])} - set(held if key == source else []))
         for key, names in based.items()
     }
     if shown:
         reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
+    if sources.recovery_seen:
+        reported[DIGEST_SEEN] = sources.recovery_seen
     batch = sources.tasks.batch if sources.tasks else None
     return Progress(
         current.sent, based, Pending(f"{now:%Y-%m-%d}", settings.room, text, reported, batch)
