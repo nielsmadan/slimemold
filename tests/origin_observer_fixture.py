@@ -2,16 +2,19 @@ import argparse
 import json
 import os
 import pwd
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Never
+from uuid import uuid4
 
-from slimemold import service_policy
+from slimemold import attempt_origin, retirement_record, service_policy
 from slimemold.attempt_origin import ownership, require_private_directory
+from slimemold.attempt_origin_shutdown import Action, Input, Kind, shutdown
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
-from slimemold.dispatch import Request, begin_attempt, record_request
+from slimemold.dispatch import Request, begin_attempt, record_request, table_exists, transaction
 from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Ready
 from slimemold.origin_terminal import Identity, Pane
 from slimemold.private_terminal import OwnedTerminal
@@ -203,12 +206,119 @@ def check_ownership(home: Path, evidence: Path) -> object:
     }
 
 
+def fixture_attempt(evidence: Path) -> str:
+    attempt: str = json.loads((evidence / "request.json").read_bytes())["attempt"]
+    return attempt
+
+
+def seed_finish(home: Path, evidence: Path) -> object:
+    attempt = fixture_attempt(evidence)
+    with transaction(clock(home)[1], initialize=False) as db:
+        origin = attempt_origin.stored(db, attempt)
+        if origin is None or origin.session is None:
+            raise ValueError("synthetic finish needs a bound origin")
+        retirement_record.require_not_retired(db, attempt)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS fixture_accepted_finishes ("
+            "attempt_id TEXT PRIMARY KEY REFERENCES attempt_origin_starts(attempt_id),"
+            "receipt TEXT NOT NULL UNIQUE) STRICT"
+        )
+        db.execute(
+            "INSERT INTO fixture_accepted_finishes VALUES (?,?) ON CONFLICT(attempt_id) DO NOTHING",
+            (attempt, uuid4().hex),
+        )
+        return {"finish_receipt": accepted_finish(db, attempt)}
+
+
+def accepted_finish(db: sqlite3.Connection, attempt: str) -> str | None:
+    if not table_exists(db, "fixture_accepted_finishes"):
+        return None
+    row = db.execute(
+        "SELECT receipt FROM fixture_accepted_finishes WHERE attempt_id=?", (attempt,)
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
+def stopped(events: list[dict[str, object]], root: object) -> bool:
+    if not events or not isinstance(root, str):
+        return False
+    last = events[-1]
+    if (
+        last.get("event") != "Stop"
+        or last.get("session") != root
+        or last.get("root") != root
+        or last.get("idle") is not True
+        or not last.get("binding")
+    ):
+        return False
+    prior = next((event for event in reversed(events[:-1]) if event.get("session") == root), {})
+    invocation = prior.get("invocation")
+    return (
+        prior.get("event") == "PreInvocation"
+        and prior.get("root") == root
+        and prior.get("binding") == last.get("binding")
+        and type(invocation) is int
+        and invocation >= 0
+    )
+
+
+def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) -> object:
+    directory = clock(home)[1]
+    attempt = fixture_attempt(evidence)
+    with transaction(directory, initialize=False, read_only=True) as db:
+        origin = attempt_origin.stored(db, attempt)
+    if origin is None:
+        raise ValueError("missing fixture origin")
+    if args.after_event < 0:
+        raise ValueError("expected a nonnegative fixture activity offset")
+
+    def activity() -> tuple[list[dict[str, object]], bool]:
+        try:
+            with (evidence / "activity.jsonl").open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                return [], False
+            events = [json.loads(row) for row in raw.splitlines()][args.after_event :]
+            matches = origin.process is not None and all(
+                row.get("pid") == origin.process.pid
+                and row.get("started_at") == origin.process.started_at
+                for row in events
+            )
+            return events, matches
+        except (OSError, ValueError, AttributeError):
+            return [], False
+
+    def idle() -> bool:
+        events, matches = activity()
+        return matches and bool(events) and stopped(events, events[-1].get("root"))
+
+    events, matches = activity()
+    settled = matches and stopped(events, origin.session)
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(home)}
+    if not all(Path(path).is_absolute() for path in env["PATH"].split(os.pathsep)):
+        raise ValueError("expected an explicit fixture PATH")
+    result = shutdown(
+        directory,
+        Action(attempt, kind, getattr(args, "finish_receipt", None)),
+        lambda: args.lead,
+        Input(home / "origin.sock", env, idle),
+        accepted_finish,
+    )
+    return {**asdict(result), "original_settlement": "settled" if settled else "unverified"}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Disposable origin-only controller fixture")
     commands = parser.add_subparsers(dest="command", required=True)
     launch = commands.add_parser("start")
     recovery = commands.add_parser("recover")
     commands.add_parser("ownership")
+    commands.add_parser("seed-finish")
+    close = commands.add_parser("close")
+    close.add_argument("--finish-receipt", required=True)
+    for command in (close, commands.add_parser("retire")):
+        command.add_argument("--after-event", type=int, default=0)
+        command.add_argument("--lead", default="fixture-lead")
     for command in commands.choices.values():
         command.add_argument("--home", type=Path, required=True)
     for command in (launch, recovery):
@@ -233,6 +343,13 @@ def main() -> None:
         payload = start(args, home, evidence)
     elif args.command == "recover":
         payload = recover(args, home, evidence)
+    elif args.command == "seed-finish":
+        payload = seed_finish(home, evidence)
+    elif args.command in ("close", "retire"):
+        try:
+            payload = lifecycle(args, home, evidence, args.command)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
     else:
         payload = check_ownership(home, evidence)
     print(json.dumps(payload))
