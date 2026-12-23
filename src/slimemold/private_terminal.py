@@ -1,4 +1,5 @@
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -6,6 +7,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.clock_io import child_environment
@@ -14,6 +16,15 @@ from slimemold.layout import HOME_KEYS
 
 START_SECONDS = 5.0
 CHILD_EXIT_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class OwnedTerminal:
+    root: subprocess.Popen[bytes]
+    source: tuple[int, int]
+    session: bytes
+    pane: bytes
+    pane_pid: int
 
 
 def binary(name: str, env: Mapping[str, str]) -> str:
@@ -132,12 +143,11 @@ class PrivateTerminalSpawner:
         raise OSError(f"private {self._label} terminal server did not start")
 
     def _terminal(self, argv: tuple[str, ...], sock: Path, name: str) -> subprocess.Popen[bytes]:
-        root, _ = self._owned_terminal(argv, sock, name)
-        return root
+        return self._owned_terminal(argv, sock, name).root
 
     def _owned_terminal(
         self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
-    ) -> tuple[subprocess.Popen[bytes], tuple[int, int]]:
+    ) -> OwnedTerminal:
         if os.path.lexists(sock):
             raise FileExistsError("private terminal socket already exists")
         if deadline is not None and time.monotonic() >= deadline:
@@ -173,6 +183,9 @@ class PrivateTerminalSpawner:
                 "new-session",
                 "-d",
                 "-E",
+                "-P",
+                "-F",
+                "#{session_id}|#{pane_id}|#{pane_pid}",
                 "-s",
                 name,
                 "-x",
@@ -189,6 +202,9 @@ class PrivateTerminalSpawner:
                 raise OSError(
                     f"could not open the private {self._label} terminal (tmux exit {started.returncode})"
                 )
+            pane = re.fullmatch(rb"(\$[0-9]+)\|(%[0-9]+)\|([1-9][0-9]*)\n", started.stdout)
+            if pane is None:
+                raise ValueError("could not identify the launched private terminal pane")
             while script.exists() and root.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.025)
             if script.exists():
@@ -202,4 +218,4 @@ class PrivateTerminalSpawner:
             if source is not None and socket_id(sock) == source:
                 sock.unlink(missing_ok=True)
             raise
-        return root, source
+        return OwnedTerminal(root, source, pane[1], pane[2], int(pane[3]))
