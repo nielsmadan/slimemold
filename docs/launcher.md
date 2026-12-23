@@ -95,7 +95,7 @@ handoff = prepare_antigravity(
 
 All paths are absolute. `app_home` is the canonical, private (0700) native home, separate from the
 account home. `state_home` is the shared XDG state root, not its `slimemold/clock` descendant.
-`fleet_root` is the installation's path for the `~/fleet` references in its role text.
+`fleet_root` is the installation's base for paths in its fleet role text.
 `hooklinesinker` is the absolute executable to query, after its configured ingestion hook runs.
 Pass the original caller's origin assignment; do not reconstruct it from injected variables. A
 `StartHeld` aborts before injection. The handoff is an opaque string for trusted private argv,
@@ -163,6 +163,18 @@ uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv ver
 uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv version --short).tar.gz
 ```
 
-The replay uses temporary runtimes, a synthetic policy result and injector, and fake harness
-binaries. It does not activate a wrapper, read the live policy or load real credentials. It covers
-an opt-in consumer, not the upgrade matrix for a replacement installation wrapper.
+For the installed Antigravity worker and hook:
+
+```sh
+uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv version --short)-py3-none-any.whl
+uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv version --short).tar.gz
+```
+
+The replays use temporary runtimes, a synthetic policy result and injector, and fake harness
+binaries. The [Antigravity fixture consumer](../tests/fixtures/antigravity_consumer.py) shows the
+private two-stage argv and preserves the installation's configured hook interpreter through exec.
+The Antigravity replay checks the original role, claim and receipt, then refuses replay, a
+replacement root, a bad ack and a policy hold. It does not activate a wrapper, read the live policy
+or load real credentials. For actual native CLI evidence, use a fresh, isolated installation
+fixture with the same loopback and network-isolation prerequisites as [the paired QA](origin-handoff.md#disposable-qa).
+Neither replay is the upgrade matrix for a replacement installation wrapper.
