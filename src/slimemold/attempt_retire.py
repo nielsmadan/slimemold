@@ -115,6 +115,10 @@ def guard_retired_attempt(db: sqlite3.Connection, target: Target) -> None:
     prefix = "retired" if harness == "codex" else f"{harness}_retired"
     if target.failed:
         prefix = "failed_start_retired"
+    guard_writes(db, records, prefix)
+
+
+def guard_writes(db: sqlite3.Connection, records: str, prefix: str) -> None:
     for table, schema in (
         ("attempt_finishes", attempt_finish.SCHEMA),
         ("attempt_drops", attempt_drop.SCHEMA),

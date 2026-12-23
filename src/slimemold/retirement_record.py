@@ -1,10 +1,14 @@
 import sqlite3
 
+from slimemold.dispatch import table_exists
+
 TABLES = {
     "codex": "attempt_retirements",
     "pi": "attempt_pi_retirements",
     "claude": "attempt_claude_retirements",
 }
+
+ORIGIN_TABLE = "attempt_antigravity_retirements"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -16,6 +20,10 @@ CREATE TABLE IF NOT EXISTS {table} (
     exited_at INTEGER
 ) STRICT
 """
+
+ORIGIN_SCHEMA = SCHEMA.replace(
+    "REFERENCES attempt_readiness", "REFERENCES attempt_origin_starts"
+).replace("session TEXT NOT NULL", "session TEXT")
 
 REFUSAL = "this attempt has a retirement request"
 
@@ -39,15 +47,15 @@ def source(db: sqlite3.Connection) -> str | None:
 
 
 def requested(db: sqlite3.Connection, attempt: str) -> bool:
-    if (
-        db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_failed_start_retirements'"
-        ).fetchone()
-        and db.execute(
-            "SELECT 1 FROM attempt_failed_start_retirements WHERE attempt_id=?", (attempt,)
-        ).fetchone()
-    ):
-        return True
+    for table in ("attempt_failed_start_retirements", ORIGIN_TABLE):
+        if (
+            table_exists(db, table)
+            and db.execute(
+                f"SELECT 1 FROM {table} WHERE attempt_id=?",  # noqa: S608
+                (attempt,),
+            ).fetchone()
+        ):
+            return True
     records = source(db)
     return (
         records is not None
