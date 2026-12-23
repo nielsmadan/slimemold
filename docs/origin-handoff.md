@@ -31,7 +31,22 @@ slimemold dispatch --project example --task check-input --profile native-diagnos
 slimemold spore start RECEIPT --wait
 ```
 
-`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the ac acknowledgement barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex. The prototype only supports configured startup; Antigravity finish, close and early retirement are not exposed through these commands.
+`spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the ac acknowledgement barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
+
+## Configured diagnosis and exit
+
+Run these commands from the original named dispatch lead's session after startup is ready:
+
+```sh
+slimemold spore finish --attempt "$attempt"
+slimemold spore accept "$attempt" --diagnosed "$finding_id" "$result" "$source"
+slimemold spore finish --attempt "$attempt"
+slimemold spore close "$finish_receipt"
+```
+
+Poll `finish --attempt` until it shows a staged worker report. Check its findings independently before recording acceptance. Poll again to recover the finish receipt; a staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. A merged outcome is not supported on this path. See [Observed finish](#observed-finish) for the receipt checks.
+
+Use `slimemold spore retire "$attempt"` to request exit without a finish. It does not settle the task. Repeating close or retirement verifies the saved server, supervisor and native process generations. While any generation is live or unverified, the result stays `pending` with `queued: false`. These commands never type `/quit`, signal a process, or claim that the original invocation settled. After the disposable terminal exits separately, retry the same command to verify exit. A missing socket alone is not evidence that the processes exited.
 
 ## Launcher inputs
 
@@ -95,9 +110,9 @@ The result is a snapshot, not permission to close. Any future close must establi
 
 ## Disposable lifecycle
 
-The fixture's `close` action requires the attempt's committed [origin finish receipt](#observed-finish); `retire` is for an attempt without one. Both check the dispatching lead and reuse the receipt on a retry. The fixture's lead identity is synthetic. The installed spore commands do not call this shutdown path. HooklineSinker's snapshot and lossy sink do not establish whole-terminal idle.
+The fixture's `close` action requires the attempt's committed [origin finish receipt](#observed-finish); `retire` is for an attempt without one. Both check the dispatching lead and reuse the receipt on a retry. The fixture's lead identity is synthetic. The installed commands do not use the fixture's input mechanism. HooklineSinker's snapshot and lossy sink do not establish whole-terminal idle.
 
-The legacy close/exit records require `attempt_finishes`, which requires `attempt_readiness`. Origin recovery refuses a legacy readiness reservation even when it is marked failed. A synthetic readiness row would therefore break recovery on the preceding controller. Instead, the origin finish and shutdown controllers each write an additive table. Close checks the origin finish store directly. Retirement uses the existing per-harness retirement shape and write guards, with the origin reservation in place of legacy readiness. It does not record host acceptance just because tmux delivered keys. The dispatch database version is unchanged. Before enabling installed shutdown, revisit the lead recheck: it currently runs under the dispatch writer lock, as in legacy retirement. The fixture's lead lookup is local and immediate; a slow installed lookup must not hold that lock.
+The legacy close/exit records require `attempt_finishes`, which requires `attempt_readiness`. Origin recovery refuses a legacy readiness reservation even when it is marked failed. A synthetic readiness row would therefore break recovery on the preceding controller. Instead, the origin finish and shutdown controllers each write an additive table. Close checks the origin finish store directly. Retirement uses the existing per-harness retirement shape and write guards, with the origin reservation in place of legacy readiness. It does not record host acceptance just because tmux delivered keys. The dispatch database version is unchanged. The installed request probes caller identity and process generations outside the dispatch writer, then checks the stored attempt and witness again before committing.
 
 The controller reloads the attempt's witness. It uses a single bounded control connection to the recorded private socket, with a guarded attach to the original pane. Before acting it checks the saved socket identity, server, supervisor and native process births, parent relationships, native image and topology on that connection. A tmux condition checks the server, exact session and pane, one-pane topology and that no other client is attached again in the command queue. It never reconnects to send input, signals a recorded PID, kills a pane, or falls back to a different server. This scopes the action to the original terminal, not to whichever conversation was bound when it first started. As with failed handoff cleanup, the action disables the socket-removal hook: checking an inode and then unlinking the path would race with path replacement. It explicitly enables exit on an empty server instead. A stale socket can remain for the disposable fixture owner to clean up.
 

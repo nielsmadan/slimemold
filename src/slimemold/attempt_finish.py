@@ -105,6 +105,23 @@ def origin_finish_receipt(db: sqlite3.Connection, attempt: str) -> str | None:
     return checked_id(row[0], "finish receipt") if row is not None and row[0] is not None else None
 
 
+def origin_finish_attempt(db: sqlite3.Connection, receipt: str) -> str | None:
+    checked_id(receipt, "finish receipt")
+    if not table_exists(db, "attempt_origin_finish_exchanges"):
+        return None
+    row = db.execute(
+        "SELECT attempt_id FROM attempt_origin_finish_exchanges WHERE receipt=?", (receipt,)
+    ).fetchone()
+    if row is None:
+        return None
+    if (
+        table_exists(db, "attempt_finishes")
+        and db.execute("SELECT 1 FROM attempt_finishes WHERE receipt=?", (receipt,)).fetchone()
+    ):
+        raise ValueError("finish receipt identifies more than one attempt")
+    return checked_id(row[0], "attempt ID")
+
+
 def ready_caller(directory: Path) -> tuple[Task, str, PinnedLaunch]:
     table = processes()
     chain = ancestors(os.getpid(), table)

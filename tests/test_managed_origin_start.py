@@ -7,17 +7,29 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from slimemold import agy_transcript, attempt_origin, cli, service_policy, spore_start
+from slimemold import (
+    agy_transcript,
+    attempt_finish,
+    attempt_origin,
+    attempt_origin_shutdown,
+    cli,
+    service_policy,
+    spore_start,
+)
 from slimemold.attempt_readiness import saved_exchange
 from slimemold.attempt_start import ObserveOrigin, recorded_start
+from slimemold.bindings import BINDINGS_FILE
 from slimemold.clock_io import JSON
 from slimemold.dispatch import transaction
 from slimemold.origin_observer import OriginProgram
 from slimemold.origin_terminal import Identity, Pane, TerminalWitness
+from slimemold.self_exit import Process
+from test_self_exit import NOW, binding, store
 
 
 @dataclass(frozen=True)
@@ -62,6 +74,9 @@ class Site:
         self.receipt_id = f"bh_{uuid4().hex[:12]}"
         self.sends: list[tuple[str, ...]] = []
         self.reported_root = self.session
+        self.hls_reads = 0
+        self.swap_root_after: int | None = None
+        self.caller_pid = 200
         self.policy = base / "policy/slimemold/clock.toml"
         self.policy.parent.mkdir(parents=True)
         self.policy.write_text('clock_recipients = ["lead"]\n')
@@ -81,7 +96,11 @@ class Site:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(base / "config"))
         monkeypatch.setenv("XDG_STATE_HOME", str(base / "state"))
         monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(self.runtime))
-        monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+        bindings = store(
+            base / "state" / BINDINGS_FILE, ("lead", *binding(pid=200)[1:]), schema="4"
+        )
+        bindings.chmod(0o600)
+        monkeypatch.setattr(cli, "processes", self.processes)
         monkeypatch.setattr(
             service_policy,
             "installed_policy",
@@ -89,6 +108,13 @@ class Site:
         )
         monkeypatch.setattr(spore_start, "OriginObserver", self.observer)
         monkeypatch.setattr(spore_start, "native_command", self.call)
+
+    def processes(self) -> dict[int, Process]:
+        return {
+            os.getpid(): Process(self.caller_pid, NOW, "slimemold"),
+            200: Process(1, NOW, "pi"),
+            1: Process(0, NOW, "init"),
+        }
 
     def observer(
         self,
@@ -106,6 +132,7 @@ class Site:
             Path(sys.executable),
             self.agy,
             self.app,
+            alias_in_bootstrap=True,
         )
 
         def observe(
@@ -165,6 +192,9 @@ class Site:
                     ]
                 }
             case "hooklinesinker", "sessions":
+                self.hls_reads += 1
+                if self.swap_root_after is not None and self.hls_reads > self.swap_root_after:
+                    self.reported_root = str(uuid4())
                 return {
                     "protocol": 1,
                     "problems": [],
@@ -212,10 +242,15 @@ class Site:
         }
         return envelope | ({"message": message} if args[1] == "send" else {"messages": [message]})
 
-    def append_reply(self) -> None:
+    def append_reply(self, report: JSON | None = None) -> None:
         (sent,) = self.sends
         body = sent[5]
-        reply = body[body.index("STARTUP_ANSWER ") :]
+        if report is None:
+            reply = body[body.index("STARTUP_ANSWER ") :]
+        else:
+            attempt, _, _ = self.launches[0]
+            challenge = sent[3].rsplit("-", 1)[-1]
+            reply = f"FINISH_REPORT {attempt} {challenge} " + json.dumps(report)
         rows = [
             {
                 "type": "USER_INPUT",
@@ -247,6 +282,85 @@ class Site:
         )
         receipt: str = json.loads(capsys.readouterr().out)["receipt"]
         return receipt
+
+    def start_ready(self, capsys: pytest.CaptureFixture[str]) -> str:
+        args = ["spore", "start", self.dispatch(capsys)]
+        assert cli.main(args) == 0
+        first = json.loads(capsys.readouterr().out)
+        assert first["state"] == "waiting"
+        self.append_reply()
+        assert cli.main(args) == 0
+        ready = json.loads(capsys.readouterr().out)
+        assert (ready["state"], ready["session"]) == ("ready", self.session)
+        attempt: str = ready["attempt"]
+        return attempt
+
+    def new_exchange(self) -> None:
+        self.sends.clear()
+        self.receipt_id = f"bh_{uuid4().hex[:12]}"
+
+    def check_exit(
+        self,
+        args: list[str],
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+        attempt: str,
+    ) -> None:
+        ((_, _, terminal),) = self.launches
+        births = {
+            terminal.server: terminal.server_birth_us,
+            terminal.pane.process.pid: terminal.pane.process.birth_us,
+            terminal.native.pid: terminal.native.birth_us,
+        }
+        gone: set[int] = set()
+        unverified: set[int] = set()
+        checked: list[int] = []
+
+        def process(pid: int) -> SimpleNamespace:
+            with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
+                request = db.execute(
+                    "SELECT kind FROM attempt_origin_shutdowns WHERE attempt_id=?", (attempt,)
+                ).fetchone()
+                assert request == (args[1],)
+            checked.append(pid)
+            if pid in unverified:
+                raise PermissionError(pid)
+            if pid in gone:
+                raise ProcessLookupError(pid)
+            return SimpleNamespace(started_us=births[pid])
+
+        monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
+        monkeypatch.setattr(
+            attempt_origin_shutdown, "request_quit", lambda *_: pytest.fail("sent input")
+        )
+        assert cli.main(args) == 0
+        pending = json.loads(capsys.readouterr().out)
+        assert (pending["state"], pending["queued"], pending["processes"]) == (
+            "pending",
+            False,
+            {"server": "live", "supervisor": "live", "native": "live"},
+        )
+        gone.update((terminal.server, terminal.pane.process.pid))
+        unverified.add(terminal.native.pid)
+        assert cli.main(args) == 0
+        partial = json.loads(capsys.readouterr().out)
+        assert (partial["receipt"], partial["state"], partial["processes"]) == (
+            pending["receipt"],
+            "pending",
+            {"server": "gone", "supervisor": "gone", "native": "unverified"},
+        )
+        unverified.clear()
+        gone.add(terminal.native.pid)
+        assert cli.main(args) == 0
+        exited = json.loads(capsys.readouterr().out)
+        assert (exited["receipt"], exited["state"], exited["processes"]) == (
+            pending["receipt"],
+            "exited",
+            {"server": "gone", "supervisor": "gone", "native": "gone"},
+        )
+        assert checked == list(births) * 3
+        assert cli.main(args) == 0
+        assert json.loads(capsys.readouterr().out) == exited
 
 
 def test_original_reply_only_credits_the_configured_origin(
@@ -353,3 +467,76 @@ def test_lost_witness_write_cannot_relaunch_or_rebind(
         == "no verified original native session by deadline"
     )
     assert site.launches == [(attempt, deadline, witness)]
+
+
+def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    attempt = site.start_ready(capsys)
+    site.config.unlink()
+    site.new_exchange()
+    finish = ["spore", "finish", "--attempt", attempt]
+    plain = {
+        "outcome": "diagnosed",
+        "summary": "Counted names (fixture).",
+        "evidence": {"count": "2"},
+    }
+    assert cli.main(finish) == 0
+    prompt = json.loads(capsys.readouterr().out)
+    site.append_reply(plain)
+    assert cli.main(finish) == 0
+    staged = json.loads(capsys.readouterr().out)
+    assert (staged["state"], staged["report"], staged["receipt"]) == ("waiting", plain, None)
+    assert staged["challenge"] == prompt["challenge"]
+    assert (
+        cli.main(["spore", "accept", attempt, "--diagnosed", "count", "2", "fixture source"]) == 0
+    )
+    assert json.loads(capsys.readouterr().out)["accepted_at"] > 0
+
+    site.swap_root_after = site.hls_reads + 1
+    assert cli.main(finish) == 0
+    race = json.loads(capsys.readouterr().out)
+    assert (race["state"], race["detail"]) == (
+        "waiting",
+        "current original root or report changed during observation",
+    )
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert attempt_finish.origin_finish_receipt(db, attempt) is None
+    site.swap_root_after = None
+    site.reported_root = site.session
+    assert cli.main(finish) == 0
+    complete = json.loads(capsys.readouterr().out)
+    assert (complete["state"], complete["challenge"]) == ("finished", prompt["challenge"])
+    assert len(site.sends) == 1
+    site.reported_root = str(uuid4())
+    assert cli.main(finish) == 0
+    assert json.loads(capsys.readouterr().out) == complete
+
+    site.check_exit(["spore", "close", complete["receipt"]], capsys, monkeypatch, attempt)
+
+
+def test_early_retire_does_not_send_input_or_certify_a_partial_exit(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    start = ["spore", "start", receipt]
+    assert cli.main(start) == 0
+    attempt = json.loads(capsys.readouterr().out)["attempt"]
+    retire = ["spore", "retire", attempt]
+    site.caller_pid = 1
+    assert cli.main(retire) == 1
+    assert "expected exactly one bound session" in capsys.readouterr().err
+    site.caller_pid = 200
+    site.check_exit(retire, capsys, monkeypatch, attempt)
+    assert cli.main(start) == 1
+    assert "this attempt has a retirement request" in capsys.readouterr().err
+    assert cli.main(["spore", "finish", "--attempt", attempt]) == 1
+    assert "finish requires verified original-conversation readiness" in capsys.readouterr().err

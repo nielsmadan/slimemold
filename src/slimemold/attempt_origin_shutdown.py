@@ -11,6 +11,7 @@ from slimemold import attempt_origin, retirement_record
 from slimemold.attempt_finish import origin_finish_receipt
 from slimemold.attempt_retire import guard_writes
 from slimemold.dispatch import checked_id, table_exists, transaction
+from slimemold.dispatch_observation import store_identity
 from slimemold.origin_control import request_quit
 from slimemold.origin_terminal import TerminalWitness
 from slimemold.resource_sample import read_process
@@ -161,6 +162,63 @@ def save_exit(db: sqlite3.Connection, kind: Kind, receipt: str) -> None:
         )
 
 
+def managed_request(directory: Path, action: Action, caller: Callable[[], str]) -> Result:
+    attempt, kind, finish = action.attempt, action.kind, action.finish
+    checked_id(attempt, "attempt ID")
+    if finish is not None:
+        if kind != "close":
+            raise ValueError("a retirement cannot take a finish receipt")
+        checked_id(finish, "finish receipt")
+    source = store_identity(directory)
+    lead = caller()
+
+    def target(db: sqlite3.Connection) -> attempt_origin.OriginStart:
+        if source is None or source != store_identity(directory):
+            raise ValueError("dispatch state changed while checking the original terminal")
+        if attempt_origin.managed_home(db, attempt) is None:
+            raise ValueError("shutdown requires a configured original-session reservation")
+        return authorize(db, action, lead)
+
+    with transaction(directory, initialize=False, timeout=0) as db:
+        start = target(db)
+        witness = attempt_origin.saved_terminal(db, attempt)
+        receipt = record(db, start, kind, finish)
+        (submission, exited_at) = db.execute(
+            "SELECT submission,exited_at FROM attempt_origin_shutdowns WHERE receipt=?", (receipt,)
+        ).fetchone()
+    if exited_at is not None:
+        return Result(
+            attempt,
+            receipt,
+            submission,
+            Processes("gone", "gone", "gone"),
+            True,
+            "original terminal processes exited",
+        )
+    states = observe(witness) if witness is not None else Processes()
+    if not states.exited:
+        return Result(
+            attempt,
+            receipt,
+            submission,
+            states,
+            False,
+            "terminal idle is not verified; no input sent",
+        )
+    if caller() != lead:
+        raise ValueError("the calling lead changed before recording exit")
+    with transaction(directory, initialize=False, timeout=0) as db:
+        if target(db).key != start.key or attempt_origin.saved_terminal(db, attempt) != witness:
+            raise ValueError("the original terminal witness changed before recording exit")
+        row = db.execute(
+            "SELECT receipt,kind FROM attempt_origin_shutdowns WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+        if row != (receipt, kind):
+            raise ValueError("the recorded request changed")
+        save_exit(db, kind, receipt)
+    return Result(attempt, receipt, submission, states, True, "original terminal processes exited")
+
+
 def shutdown(
     directory: Path,
     action: Action,
@@ -177,6 +235,8 @@ def shutdown(
     lead = caller()
     attempt_origin.require_private_directory(socket.parent.lstat())
     with transaction(directory, initialize=False, timeout=1) as db:
+        if attempt_origin.managed_home(db, attempt) is not None:
+            raise ValueError("configured original terminals support exit verification only")
         start = authorize(db, action, lead)
         if caller() != lead:
             raise ValueError("the calling lead changed before recording the request")

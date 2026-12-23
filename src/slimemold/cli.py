@@ -22,6 +22,9 @@ from slimemold import (
     attempt_accept,
     attempt_drop,
     attempt_finish,
+    attempt_origin,
+    attempt_origin_finish,
+    attempt_origin_shutdown,
     attempt_pulls,
     attempt_readiness,
     attempt_retire,
@@ -101,7 +104,7 @@ from slimemold.digest import (
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
-from slimemold.dispatch import Request, read_brief, record_request
+from slimemold.dispatch import Request, read_brief, record_request, transaction
 from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
@@ -270,7 +273,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         metavar=("ID", "RESULT", "SOURCE"),
         help="repeat for every checked finding",
     )
-    finish = actions.add_parser("finish", help="report completion from the joined task session")
+    finish = actions.add_parser("finish", help="report or verify completion of the task")
     outcome = finish.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--dropped", metavar="DECISION", help="lead's drop decision ID")
     outcome.add_argument(
@@ -287,8 +290,12 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         metavar=("URL", "SHA"),
         help="repeat for each accepted pull request and its full merge commit",
     )
+    outcome.add_argument("--attempt", help="advance an Antigravity finish as the dispatching lead")
     finish.add_argument(
-        "--summary", required=True, help="outcome summary including harness, provider and model"
+        "--retry", metavar="CHALLENGE", help="replace a failed Antigravity exchange"
+    )
+    finish.add_argument(
+        "--summary", help="worker outcome summary including harness, provider and model"
     )
     close = actions.add_parser("close", help="request and verify a spore's graceful exit")
     close.add_argument(
@@ -296,7 +303,7 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
     retire = actions.add_parser(
         "retire",
-        help="request graceful exit of an unfinished Codex, Pi or Claude spore",
+        help="request and verify exit of an unfinished spore",
         description=(
             "Record retirement for a pinned Codex, Pi or Claude attempt after readiness or terminal startup failure. Recording it blocks new finish, "
             "drop, acceptance and claim records. The running host or adapter must support "
@@ -1691,10 +1698,23 @@ def claim_for_attempt(url: str, said: str) -> int:
     return 0
 
 
+def managed_origin_home(directory: Path, attempt: str) -> Path | None:
+    with transaction(directory, initialize=False, read_only=True) as db:
+        return attempt_origin.managed_home(db, attempt)
+
+
 def run_spore_accept(args: argparse.Namespace) -> int:
     try:
         directory = clock_state_dir(None)
-        if args.merged is not None:
+        if managed_origin_home(directory, args.attempt) is not None:
+            if args.merged is not None:
+                raise ValueError("a configured Antigravity attempt cannot accept merged work")
+            directory = directory.resolve()
+            lead = managed_lead(directory)()
+            when = attempt_origin_finish.accept_diagnosis(
+                directory, args.attempt, args.diagnosed, lead
+            )
+        elif args.merged is not None:
             when = accept_merges.accept_merges(
                 directory, args.attempt, args.merged, calling_agent, poll_config_path()
             )
@@ -1709,7 +1729,26 @@ def run_spore_accept(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_origin_finish(args: argparse.Namespace) -> int:
+    directory = clock_state_dir(None).resolve()
+    try:
+        lead = managed_lead(directory)()
+        home = managed_origin_home(directory, args.attempt)
+        if home is None:
+            raise ValueError("finish --attempt requires a configured Antigravity attempt")
+        call = partial(spore_start.native_command, child_environment(os.environ))
+        controller = attempt_origin_finish.FinishController(directory, home, call)
+        result = controller.step(args.attempt, lead, retry=args.retry)
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore finish: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    return int(result.state == "failed")
+
+
 def run_spore_finish(args: argparse.Namespace) -> int:
+    if args.attempt is not None:
+        return run_origin_finish(args)
     directory = clock_state_dir(None)
     observe: (
         Callable[[attempt_finish.Task], attempt_finish.Completion | None]
@@ -1743,8 +1782,14 @@ def run_spore_finish(args: argparse.Namespace) -> int:
 
 
 def run_spore_close(args: argparse.Namespace) -> int:
+    directory = clock_state_dir(None)
     try:
-        state = attempt_shutdown.close_spore(clock_state_dir(None), args.receipt, calling_agent)
+        with transaction(directory, initialize=False, read_only=True) as db:
+            attempt = attempt_finish.origin_finish_attempt(db, args.receipt)
+        if attempt is not None:
+            action = attempt_origin_shutdown.Action(attempt, "close", args.receipt)
+            return run_managed_shutdown(directory.resolve(), action)
+        state = attempt_shutdown.close_spore(directory, args.receipt, calling_agent)
     except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
         print(f"slimemold spore close: {exc}", file=sys.stderr)
         return 1
@@ -1779,14 +1824,37 @@ def retirement_caller(directory: Path, bindings: Path) -> Callable[[], str]:
     return lead
 
 
+def managed_lead(directory: Path) -> Callable[[], str]:
+    return retirement_caller(directory, directory.parent.parent / BINDINGS_FILE)
+
+
+def run_managed_shutdown(directory: Path, action: attempt_origin_shutdown.Action) -> int:
+    report = attempt_origin_shutdown.managed_request(directory, action, managed_lead(directory))
+    print(
+        json.dumps(
+            {
+                "attempt": report.attempt_id,
+                "receipt": report.receipt,
+                "state": "exited" if report.exited else "pending",
+                "queued": False,
+                "processes": asdict(report.processes),
+                "detail": report.detail,
+            }
+        )
+    )
+    return 0
+
+
 def run_spore_retire(args: argparse.Namespace) -> int:
     status = 0
     try:
         root = clock_state_dir(None).parent.parent.resolve()
         directory = root / "slimemold/clock"
-        retirement = attempt_retire.retire(
-            directory, args.attempt, retirement_caller(directory, root / BINDINGS_FILE)
-        )
+        if managed_origin_home(directory, args.attempt) is not None:
+            return run_managed_shutdown(
+                directory, attempt_origin_shutdown.Action(args.attempt, "retire")
+            )
+        retirement = attempt_retire.retire(directory, args.attempt, managed_lead(directory))
     except attempt_retire.ExitUnverified as exc:
         retirement = exc.retirement
         print(f"slimemold spore retire: {exc}", file=sys.stderr)
@@ -3558,7 +3626,13 @@ def run_sync(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "spore" and args.spore_action == "finish":
+        if args.attempt is None and (args.summary is None or args.retry is not None):
+            parser.error("worker finish requires --summary; --retry requires --attempt")
+        if args.attempt is not None and args.summary is not None:
+            parser.error("finish --attempt observes the worker's report; do not pass --summary")
     if args.command == "prepare-rollback":
         return prepare_rollback(args.state_dir)
     if args.command == "exit":

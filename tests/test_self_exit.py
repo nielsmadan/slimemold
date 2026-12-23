@@ -55,8 +55,9 @@ def store(path: Path, *rows: Row, schema: str = "3") -> Path:
     return path
 
 
-def test_exactly_one_live_ancestor_with_matching_start(tmp_path: Path) -> None:
-    db = store(tmp_path / "db", binding(), binding(7, sid="other"))
+@pytest.mark.parametrize("schema", ["3", "4"])
+def test_exactly_one_live_ancestor_with_matching_start(tmp_path: Path, schema: str) -> None:
+    db = store(tmp_path / "db", binding(), binding(7, sid="other"), schema=schema)
     assert caller(db, 4, TABLE) == Owner("agent-2", "pi", "test", 2, NOW)
 
 
@@ -72,7 +73,7 @@ def test_exactly_one_live_ancestor_with_matching_start(tmp_path: Path) -> None:
 )
 def test_unsafe_binding_is_refused(tmp_path: Path, rows: list[Row], reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
-        caller(store(tmp_path / "db", *rows), 4, TABLE)
+        caller(store(tmp_path / "db", *rows, schema="4"), 4, TABLE)
 
 
 def test_unbound_nested_harness_is_not_a_tool_shell(tmp_path: Path) -> None:

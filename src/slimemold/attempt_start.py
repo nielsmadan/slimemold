@@ -14,6 +14,7 @@ from slimemold import (
     attempt_origin,
     codex_start_failure,
     failed_start,
+    retirement_record,
     service_policy,
 )
 from slimemold.attempt_drop import dropped
@@ -461,6 +462,8 @@ def prepare_origin(  # noqa: PLR0913
     if origin is not None:
         if managed != (attempt_origin.managed_home(db, attempt) is not None):
             raise ValueError("attempt has a different original-session reservation mode")
+        if managed:
+            retirement_record.require_not_retired(db, attempt)
         return StartResult(attempt, None, origin=attempt_origin.resolve(db, directory, origin))
     if dropped(db, attempt):
         raise ValueError("the lead dropped this attempt before startup")
