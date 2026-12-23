@@ -144,7 +144,11 @@ def native_step(parser: argparse.ArgumentParser, args: argparse.Namespace, home:
             result = asdict(Controller(directory, app, call).step(args.attempt))
             mode = "observed-answer"
         else:
-            result = asdict(FinishController(directory, app, call).step(args.attempt, args.lead))
+            result = asdict(
+                FinishController(directory, app, call).step(
+                    args.attempt, args.lead, retry=args.retry
+                )
+            )
             mode = "finish"
     except (OSError, sqlite3.Error, ValueError) as exc:
         parser.error(str(exc))
@@ -163,6 +167,9 @@ def main() -> None:
         step.add_argument(f"--{key}", type=Path)
     observe = commands.add_parser("observe", help="observe the original native startup exchange")
     finish = commands.add_parser("finish", help="observe an original native worker finish report")
+    finish.add_argument(
+        "--retry", action="store_true", help="replace a failed or expired unfinished exchange"
+    )
     for native in (observe, finish):
         native.add_argument("--attempt", required=True)
         native.add_argument("--app-home", type=Path, required=True)

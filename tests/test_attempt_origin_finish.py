@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,11 +10,12 @@ import pytest
 
 from origin_observer_fixture import clock
 from receipt_replay_fixture import PROCESS, SESSION
+from slimemold import agy_transcript
 from slimemold import attempt_origin_finish as finish
 from slimemold import attempt_origin_shutdown as shutdown
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_drop import record_drop
-from slimemold.attempt_finish import FinishReport, origin_finish_receipt
+from slimemold.attempt_finish import origin_finish_receipt
 from slimemold.attempt_receipt import Answer, Evidence, Exchange, replay
 from slimemold.clock_io import JSON
 from slimemold.dispatch import table_exists, transaction
@@ -27,7 +29,9 @@ ROWS = [("distinct", "2", "fixture://lead-check")]
 class FinishedOrigin(Case):
     finish_send: tuple[str, ...] | None = None
     lost_send = False
+    late_send = False
     wrong_receipt = False
+    delivery_state = "confirmed"
     status_hook: Callable[[], object] | None = None
 
     @property
@@ -40,9 +44,9 @@ class FinishedOrigin(Case):
         assert self.run().state == "ready"
         self.now = self.deadline + 1
 
-    def step(self, lead: str = LEAD) -> finish.Result:
+    def step(self, lead: str = LEAD, *, retry: bool = False) -> finish.Result:
         return finish.FinishController(self.directory, self.app, self.call, lambda: self.now).step(
-            self.attempt, lead
+            self.attempt, lead, retry=retry
         )
 
     def accept(self, rows: list[tuple[str, str, str]] | None = None) -> int:
@@ -64,9 +68,9 @@ class FinishedOrigin(Case):
             row = db.execute("SELECT length FROM attempt_origin_finish_exchanges").fetchone()
         assert row[0] > len(self.prefix)
         if cmd[1] == "send":
-            if self.finish_send is not None:
-                assert cmd == self.finish_send
             self.finish_send = cmd
+            if self.late_send:
+                self.now += finish.FINISH_SECONDS
             if self.lost_send:
                 self.lost_send = False
                 return None
@@ -77,7 +81,7 @@ class FinishedOrigin(Case):
             "id": MID,
             "sender": "slimemold",
             "key": key,
-            "state": "confirmed",
+            "state": self.delivery_state,
             "target": {
                 "kind": "session",
                 "agent": None,
@@ -177,7 +181,11 @@ def test_original_report_needs_independent_lead_acceptance_and_then_recovers_off
     origin.tail(user)
     assert origin.step().detail == "waiting for the completed original worker report"
     origin.tail(model)
-    assert origin.step().detail == "missing completion evidence for this task attempt"
+    waiting = origin.step()
+    assert waiting.detail == "missing completion evidence for this task attempt"
+    assert waiting.report is not None and waiting.report.evidence == {"distinct": "2"}
+    origin.tail(user | {"content": "Another message after the finish report."}, model)
+    origin.now += finish.FINISH_SECONDS + 1
     accepted = origin.accept()
     result = origin.step()
     assert result.state == "finished" and result.receipt == origin.receipt()
@@ -192,6 +200,14 @@ def test_original_report_needs_independent_lead_acceptance_and_then_recovers_off
         origin.retire()
     with pytest.raises(ValueError, match="already finished"):
         record_drop(origin.directory, origin.attempt, "finished before drop", lambda: LEAD)
+    with (
+        transaction(origin.directory, initialize=False) as db,
+        pytest.raises(sqlite3.IntegrityError, match="attempt has already finished"),
+    ):
+        db.execute(
+            "INSERT INTO attempt_drops VALUES (?,?,?)",
+            (origin.attempt, uuid4().hex, "older writer"),
+        )
     with transaction(origin.directory, initialize=False, read_only=True) as db:
         assert not table_exists(db, "attempt_readiness")
         report = db.execute("SELECT report FROM attempt_origin_finish_exchanges").fetchone()[0]
@@ -204,8 +220,9 @@ def test_mismatched_lead_result_does_not_finish(origin: FinishedOrigin) -> None:
     origin.step()
     origin.tail(*origin.report())
     result = origin.step()
-    assert result == finish.Result(
-        "waiting", "report does not match the task's completion evidence"
+    assert (result.state, result.detail) == (
+        "failed",
+        "report does not match the task's completion evidence",
     )
     assert origin.receipt() is None
 
@@ -237,7 +254,7 @@ def test_worker_drop_report_needs_the_records_exact_decision(
         )
     )
     result = origin.step()
-    assert result.state == ("finished" if correct_decision else "waiting")
+    assert result.state == ("finished" if correct_decision else "failed")
     assert (result.receipt is not None) == correct_decision
 
 
@@ -284,6 +301,125 @@ def test_root_change_after_looking_up_receipt_refuses_original_reply(
     assert origin.step() == finish.Result(
         "waiting", "current original root or report changed during observation"
     )
+    assert origin.receipt() is None
+
+
+def test_complete_report_cannot_stage_before_confirmed_delivery(origin: FinishedOrigin) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    origin.tail(*origin.report())
+    origin.delivery_state = "sent"
+    assert origin.step() == finish.Result(
+        "waiting", "waiting for the completed original worker report"
+    )
+    with transaction(origin.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT report,receipt FROM attempt_origin_finish_exchanges"
+        ).fetchone() == (None, None)
+    origin.delivery_state = "confirmed"
+    assert origin.step().state == "finished"
+
+
+def test_deadline_passing_at_final_observation_cannot_stage_report(
+    origin: FinishedOrigin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    origin.tail(*origin.report())
+    snapshot = agy_transcript.snapshot
+    calls = 0
+
+    def cross_deadline(path: Path) -> agy_transcript.Snapshot | None:
+        nonlocal calls
+        result = snapshot(path)
+        calls += 1
+        if calls == 3:
+            origin.now += finish.FINISH_SECONDS
+        return result
+
+    monkeypatch.setattr(agy_transcript, "snapshot", cross_deadline)
+    assert origin.step() == finish.Result("failed", "finish exchange deadline expired")
+    assert calls == 3
+    with transaction(origin.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT report,receipt FROM attempt_origin_finish_exchanges"
+        ).fetchone() == (None, None)
+
+
+@pytest.mark.parametrize("trailer", ["1", "12", "foreign text"])
+def test_only_known_bellhop_waiting_trailer_is_tolerated(
+    origin: FinishedOrigin, trailer: str
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    user, model = origin.report()
+    user["content"] = str(user["content"]).replace(
+        "\n</USER_REQUEST>",
+        f"\n(bellhop: {trailer} more waiting; run `bellhop inbox`)\n</USER_REQUEST>",
+    )
+    origin.tail(user, model)
+    assert origin.step().state == ("waiting" if trailer == "foreign text" else "finished")
+
+
+def test_late_send_pins_its_id_but_retries_only_with_a_new_challenge(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.late_send = True
+    assert origin.step().state == "failed"
+    sent = origin.finish_send
+    assert sent is not None
+    with transaction(origin.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT message_id,report,receipt FROM attempt_origin_finish_exchanges"
+        ).fetchone() == (MID, None, None)
+    assert origin.step().detail == "finish exchange deadline expired"
+    assert origin.commands.count(sent) == 1
+    origin.late_send = False
+    assert origin.step(retry=True).state == "waiting"
+    assert origin.finish_send is not None and sent[3] != origin.finish_send[3]
+    origin.accept()
+    origin.tail(*origin.report())
+    assert origin.step().state == "finished"
+    with pytest.raises(ValueError, match="unfinished existing finish exchange"):
+        origin.step(retry=True)
+
+
+def test_retry_replaces_failed_challenge_and_never_credits_its_old_reply(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    with pytest.raises(ValueError, match="failed or expired"):
+        origin.step(retry=True)
+    old = origin.report()[1]
+    origin.tail(*origin.report(evidence={"distinct": "incorrect"}))
+    assert origin.step().state == "failed"
+    origin.step(retry=True)
+    origin.tail(origin.report()[0], old)
+    assert origin.step().detail == "native reply is not a finish report for this challenge"
+    origin.step(retry=True)
+    origin.tail(*origin.report())
+    assert origin.step().state == "finished"
+
+
+def test_staged_report_cannot_finish_after_root_change_or_prefix_rewrite(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.step()
+    origin.tail(*origin.report())
+    assert origin.step().report is not None
+    origin.accept()
+    origin.others = [origin.report_row | {"session": {"id": str(uuid4())}}]
+    assert origin.step().detail == "current original root is not verified"
+    origin.others = []
+    origin.path.write_bytes(origin.path.read_bytes().replace(b"Counted", b"Checked"))
+    assert origin.step().detail == "original report prefix is not verified"
     assert origin.receipt() is None
 
 
@@ -354,6 +490,43 @@ def test_retirement_during_observation_prevents_finish(origin: FinishedOrigin) -
     assert origin.receipt() is None
 
 
+def test_retry_disowns_an_observation_of_the_previous_challenge(
+    origin: FinishedOrigin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    origin.tail(*origin.report())
+    commit = finish.FinishController._commit
+    paused, resume = Event(), Event()
+
+    def race(
+        self: finish.FinishController,
+        state: finish.State,
+        exchange: Exchange,
+        cursor: Cursor,
+        observed: finish.ObservedReport | None = None,
+    ) -> finish.Result:
+        if observed is not None and not paused.is_set():
+            paused.set()
+            assert resume.wait(4)
+        return commit(self, state, exchange, cursor, observed)
+
+    monkeypatch.setattr(finish.FinishController, "_commit", race)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        in_flight = pool.submit(origin.step)
+        try:
+            assert paused.wait(4)
+            origin.now += finish.FINISH_SECONDS
+            assert origin.step(retry=True).state == "waiting"
+        finally:
+            resume.set()
+        assert in_flight.result(timeout=4).detail == "finish challenge was replaced; retry"
+    assert origin.receipt() is None
+    origin.tail(*origin.report())
+    assert origin.step().state == "finished"
+
+
 @pytest.mark.parametrize("conflicting", [False, True])
 def test_in_flight_report_cannot_replace_the_first_receipt(
     origin: FinishedOrigin, monkeypatch: pytest.MonkeyPatch, conflicting: bool
@@ -371,12 +544,12 @@ def test_in_flight_report_cannot_replace_the_first_receipt(
         state: finish.State,
         exchange: Exchange,
         cursor: Cursor,
-        report: FinishReport | None = None,
+        observed: finish.ObservedReport | None = None,
     ) -> finish.Result:
         if not paused.is_set():
             paused.set()
             assert resume.wait(4)
-        return commit(self, state, exchange, cursor, report)
+        return commit(self, state, exchange, cursor, observed)
 
     monkeypatch.setattr(finish.FinishController, "_commit", race)
     with ThreadPoolExecutor(max_workers=1) as pool:

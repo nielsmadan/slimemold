@@ -10,6 +10,7 @@ from uuid import uuid4
 from slimemold import agy_transcript, attempt_origin
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_accept import decode_diagnosis, findings, require_diagnosis
+from slimemold.attempt_drop import SCHEMA as DROPS
 from slimemold.attempt_drop import read_drop
 from slimemold.attempt_finish import (
     Completion,
@@ -34,9 +35,11 @@ CREATE TABLE IF NOT EXISTS attempt_origin_finish_exchanges (
     pin TEXT NOT NULL CHECK (pin IN ('unknown','present','missing')),
     failure TEXT,
     path TEXT, device INTEGER, inode INTEGER, length INTEGER, digest TEXT,
-    report TEXT, receipt TEXT UNIQUE,
-    CHECK ((report IS NULL) = (receipt IS NULL)),
-    CHECK (receipt IS NULL OR (message_id IS NOT NULL AND pin='present' AND failure IS NULL))
+    report TEXT, report_length INTEGER, report_digest TEXT, rejection TEXT,
+    receipt TEXT UNIQUE,
+    CHECK ((report IS NULL) = (report_length IS NULL) AND (report IS NULL) = (report_digest IS NULL)),
+    CHECK (report IS NULL OR (message_id IS NOT NULL AND pin='present' AND failure IS NULL)),
+    CHECK (receipt IS NULL OR (report IS NOT NULL AND rejection IS NULL))
 ) STRICT
 """
 DIAGNOSES = """
@@ -45,7 +48,18 @@ CREATE TABLE IF NOT EXISTS attempt_origin_diagnoses (
     lead TEXT NOT NULL, evidence TEXT NOT NULL, accepted_at INTEGER NOT NULL
 ) STRICT
 """
+FREEZE_DROPS = """
+CREATE TRIGGER IF NOT EXISTS freeze_origin_finish_drops BEFORE INSERT ON attempt_drops
+WHEN EXISTS (
+    SELECT 1 FROM attempt_origin_finish_exchanges
+    WHERE attempt_id=NEW.attempt_id AND receipt IS NOT NULL
+)
+BEGIN
+    SELECT RAISE(ABORT, 'attempt has already finished');
+END
+"""
 FINISH_SECONDS = 60
+RECHECK_SECONDS = 8
 MAX_REPORT_BYTES = 16 * 1024
 
 
@@ -144,6 +158,8 @@ class State:
     deadline: int
     cursor: Cursor | None = None
     report: str | None = None
+    proof: Cursor | None = None
+    rejection: str | None = None
     receipt: str | None = None
 
     @property
@@ -155,7 +171,8 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
     if not table_exists(db, "attempt_origin_finish_exchanges"):
         return None
     row = db.execute(
-        "SELECT challenge,message_id,pin,failure,body,deadline,path,device,inode,length,digest,report,receipt "
+        "SELECT challenge,message_id,pin,failure,body,deadline,path,device,inode,length,digest,"
+        "report,report_length,report_digest,rejection,receipt "
         "FROM attempt_origin_finish_exchanges WHERE attempt_id=?",
         (original.task.attempt_id,),
     ).fetchone()
@@ -174,6 +191,9 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
         length,
         digest,
         report,
+        report_length,
+        report_digest,
+        rejection,
         receipt,
     ) = row
     return State(
@@ -183,11 +203,15 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
         deadline,
         Cursor(Path(path), device, inode, length, digest) if path is not None else None,
         report,
+        Cursor(Path(path), device, inode, report_length, report_digest)
+        if report is not None
+        else None,
+        rejection,
         checked_id(receipt, "finish receipt") if receipt is not None else None,
     )
 
 
-def start(db: sqlite3.Connection, original: Ready, now: float) -> State:
+def start(db: sqlite3.Connection, original: Ready, now: float, *, renew: bool = False) -> State:
     attempt = original.task.attempt_id
     challenge = uuid4().hex
     body = (
@@ -199,6 +223,8 @@ def start(db: sqlite3.Connection, original: Ready, now: float) -> State:
     )
     deadline = int(now) + FINISH_SECONDS
     db.execute(SCHEMA)
+    if renew:
+        db.execute("DELETE FROM attempt_origin_finish_exchanges WHERE attempt_id=?", (attempt,))
     db.execute(
         "INSERT INTO attempt_origin_finish_exchanges (attempt_id,challenge,body,deadline,pin) "
         "VALUES (?,?,?,?,'unknown')",
@@ -214,7 +240,11 @@ def parse_report(state: State, text: str) -> FinishReport:
         raise ValueError("native reply is not a finish report for this challenge")
     if len(text.encode("utf-8")) > MAX_REPORT_BYTES:
         raise ValueError("native finish report is too large")
-    raw = json.loads(text[len(header) :], object_pairs_hook=attempt_origin.unique_fields)
+    return decode_report(text[len(header) :])
+
+
+def decode_report(text: str) -> FinishReport:
+    raw = json.loads(text, object_pairs_hook=attempt_origin.unique_fields)
     if not isinstance(raw, dict) or raw.keys() != {"outcome", "summary", "evidence"}:
         raise ValueError("invalid native finish report fields")
     outcome, summary, evidence = raw["outcome"], raw["summary"], raw["evidence"]
@@ -234,6 +264,7 @@ class Result:
     state: Literal["waiting", "finished", "failed"]
     detail: str
     receipt: str | None = None
+    report: FinishReport | None = None
 
 
 def finished(receipt: str) -> Result:
@@ -258,19 +289,48 @@ def save_exchange(db: sqlite3.Connection, state: State, exchange: Exchange, curs
     )
 
 
-def record_report(
-    db: sqlite3.Connection, task: Task, report: FinishReport, encoded: str | None
-) -> Result:
+def reject_report(db: sqlite3.Connection, task: Task, detail: str) -> None:
+    db.execute(
+        "UPDATE attempt_origin_finish_exchanges SET rejection=? WHERE attempt_id=?",
+        (detail, task.attempt_id),
+    )
+
+
+def resolve_report(db: sqlite3.Connection, task: Task, report: FinishReport) -> Result:
     try:
-        verify_evidence(task, report, completion(db, task, report.outcome))
+        observed = completion(db, task, report.outcome)
+        if observed is None:
+            return Result(
+                "waiting", "missing completion evidence for this task attempt", report=report
+            )
+        verify_evidence(task, report, observed)
     except ValueError as exc:
-        return Result("waiting", str(exc))
+        reject_report(db, task, str(exc))
+        return Result("failed", str(exc), report=report)
     receipt = uuid4().hex
     db.execute(
-        "UPDATE attempt_origin_finish_exchanges SET report=?,receipt=? WHERE attempt_id=?",
-        (encoded, receipt, task.attempt_id),
+        "UPDATE attempt_origin_finish_exchanges SET receipt=? WHERE attempt_id=?",
+        (receipt, task.attempt_id),
     )
+    db.execute(DROPS)
+    db.execute(FREEZE_DROPS)
     return finished(receipt)
+
+
+@dataclass(frozen=True)
+class ObservedReport:
+    report: FinishReport
+    encoded: str
+    proof: Cursor
+
+
+def stage_report(db: sqlite3.Connection, task: Task, observed: ObservedReport) -> Result:
+    db.execute(
+        "UPDATE attempt_origin_finish_exchanges SET report=?,report_length=?,report_digest=? "
+        "WHERE attempt_id=?",
+        (observed.encoded, observed.proof.length, observed.proof.digest, task.attempt_id),
+    )
+    return resolve_report(db, task, observed.report)
 
 
 @dataclass(frozen=True)
@@ -290,55 +350,93 @@ class FinishController:
         return current
 
     def _commit(
-        self, before: State, exchange: Exchange, cursor: Cursor, report: FinishReport | None = None
+        self,
+        before: State,
+        exchange: Exchange,
+        cursor: Cursor,
+        observed: ObservedReport | None = None,
     ) -> Result:
-        encoded = encode_report(report) if report is not None else None
         with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
             current = self._current(db, before)
+            if current.exchange.challenge != before.exchange.challenge:
+                return Result("waiting", "finish challenge was replaced; retry")
+            if (
+                observed is not None
+                and current.report is not None
+                and current.report != observed.encoded
+            ):
+                raise ValueError("attempt already has a different finish report")
             if current.receipt is not None:
-                if encoded is not None and current.report != encoded:
-                    raise ValueError("attempt already has a different finish report")
                 return finished(current.receipt)
-            if self.clock() >= current.deadline:
-                return Result("failed", "finish exchange deadline expired")
             if current != before:
                 return Result("waiting", "finish exchange changed; retry")
+            if self.clock() >= current.deadline:
+                if before.exchange.message_id is None and exchange.message_id is not None:
+                    save_exchange(db, before, exchange, cursor)
+                return Result("failed", "finish exchange deadline expired")
             if exchange != before.exchange:
                 save_exchange(db, before, exchange, cursor)
-            if exchange.failure is not None:
-                return Result("failed", exchange.failure)
-            if report is None:
-                return Result("waiting", "waiting for the completed original worker report")
-            return record_report(db, current.ready.task, report, encoded)
+            if observed is not None:
+                return stage_report(db, current.ready.task, observed)
+            return (
+                Result("failed", exchange.failure)
+                if exchange.failure is not None
+                else Result("waiting", "waiting for the completed original worker report")
+            )
 
-    def step(self, attempt: str, lead: str) -> Result:
-        checked_id(attempt, "attempt ID")
+    def _reject(self, before: State, detail: str) -> Result:
+        with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
+            current = self._current(db, before)
+            if current != before:
+                return Result("waiting", "finish exchange changed; retry")
+            reject_report(db, current.ready.task, detail)
+            return Result("failed", detail)
+
+    def _begin(self, attempt: str, lead: str, *, retry: bool) -> State:
         with transaction(self.directory, initialize=False) as db:
             original = ready(db, attempt, lead)
             require_not_retired(db, attempt)
-            state = saved(db, original) or start(db, original, self.clock())
+            state = saved(db, original)
+            now = self.clock()
+            if not retry:
+                return state or start(db, original, now)
+            if state is None or state.receipt is not None:
+                raise ValueError("retry requires an unfinished existing finish exchange")
+            if state.exchange.failure is None and state.rejection is None and now < state.deadline:
+                raise ValueError("retry requires a failed or expired finish exchange")
+            return start(db, original, now, renew=True)
+
+    def step(self, attempt: str, lead: str, *, retry: bool = False) -> Result:
+        checked_id(attempt, "attempt ID")
+        state = self._begin(attempt, lead, retry=retry)
         if state.receipt is not None:
             return finished(state.receipt)
-        if state.exchange.failure is not None:
-            return Result("failed", state.exchange.failure)
-        if self.clock() >= state.deadline:
+        if reason := state.exchange.failure or state.rejection:
+            return Result(
+                "failed", reason, report=decode_report(state.report) if state.report else None
+            )
+        deadline = (
+            int(self.clock()) + RECHECK_SECONDS if state.proof is not None else state.deadline
+        )
+        if self.clock() >= deadline:
             return Result("failed", "finish exchange deadline expired")
-        origin = original.origin
-        session = origin.session
+        origin, session = state.ready.origin, state.ready.origin.session
         if session is None:
             raise ValueError("the original session is unavailable")
         path = agy_transcript.transcript_path(self.app_home, session)
         native = Controller(self.directory, self.app_home, self.call, self.clock)
         try:
-            if original.cursor.path != path or not native.bound(
-                origin, path, finish_deadline=state.deadline
+            if state.ready.cursor.path != path or not native.bound(
+                origin, path, finish_deadline=deadline
             ):
                 return Result("waiting", "current original root is not verified")
-            return self._observe(native, state, path, session)
+            return self._observe(native, state, path, session, deadline=deadline)
         except JoinMismatch:
             return Result("waiting", "current original root is not verified")
 
-    def _observe(self, native: Controller, state: State, path: Path, session: str) -> Result:
+    def _observe(
+        self, native: Controller, state: State, path: Path, session: str, *, deadline: int
+    ) -> Result:
         exchange, cursor = state.exchange, state.cursor
         baseline = agy_transcript.snapshot(path)
         if (
@@ -347,11 +445,35 @@ class FinishController:
             or (cursor is not None and baseline.suffix(cursor) is None)
         ):
             return Result("waiting", "original transcript boundary is not verified")
+        if state.proof is not None:
+            return self._resume(native, state, baseline, deadline)
         if exchange.message_id is None:
             return self._send(native, state, session, baseline)
         if cursor is None:
             raise ValueError("the finish message has no pre-send transcript boundary")
         return self._receive(native, state, path, cursor, exchange.message_id)
+
+    def _resume(
+        self, native: Controller, state: State, baseline: agy_transcript.Snapshot, deadline: int
+    ) -> Result:
+        if state.report is None or state.proof is None or baseline.suffix(state.proof) is None:
+            return Result("waiting", "original report prefix is not verified")
+        if (
+            not native.bound(state.ready.origin, baseline.path, finish_deadline=deadline)
+            or agy_transcript.snapshot(baseline.path) != baseline
+        ):
+            return Result("waiting", "current original root or report changed during observation")
+        report = decode_report(state.report)
+        with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
+            current = self._current(db, state)
+            if (
+                current.receipt is not None
+                and current.exchange.challenge == state.exchange.challenge
+            ):
+                return finished(current.receipt)
+            if current != state or self.clock() >= deadline:
+                return Result("waiting", "finish exchange changed or recheck expired; retry")
+            return resolve_report(db, current.ready.task, report)
 
     def _send(
         self, native: Controller, state: State, session: str, baseline: agy_transcript.Snapshot
@@ -378,8 +500,10 @@ class FinishController:
             return self._commit(state, fresh, cursor)
         current = agy_transcript.snapshot(path)
         envelope = f"[bellhop {mid} from slimemold] {state.body}"
-        text = agy_transcript.completed_reply(current.suffix(cursor) if current else None, envelope)
-        if text is None:
+        text = agy_transcript.completed_reply(
+            current.suffix(cursor) if current else None, envelope, bellhop_waiting=True
+        )
+        if current is None or text is None:
             return self._commit(state, fresh, cursor)
         if (
             not native.bound(origin, path, finish_deadline=state.deadline)
@@ -388,7 +512,7 @@ class FinishController:
             return Result("waiting", "current original root or report changed during observation")
         try:
             report = parse_report(state, text)
-            encode_report(report)
+            observed = ObservedReport(report, encode_report(report), current.cursor())
         except (ValueError, RecursionError) as exc:
-            return Result("failed", str(exc))
-        return self._commit(state, fresh, cursor, report)
+            return self._reject(state, str(exc))
+        return self._commit(state, fresh, cursor, observed)

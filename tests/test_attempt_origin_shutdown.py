@@ -98,8 +98,8 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO attempt_origin_finish_exchanges "
-            "(attempt_id,challenge,body,deadline,message_id,pin,report,receipt) "
-            "VALUES (?,?,'body',1,'bh_0123456789ab','present','{}',?)",
+            "(attempt_id,challenge,body,deadline,message_id,pin,report,report_length,report_digest,receipt) "
+            "VALUES (?,?,'body',1,'bh_0123456789ab','present','{}',1,'fixture',?)",
             (attempt, uuid4().hex, finish),
         )
 

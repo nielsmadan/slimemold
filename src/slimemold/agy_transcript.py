@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from hashlib import sha256
@@ -109,7 +110,9 @@ def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
     return completed_reply(tail, envelope) == reply
 
 
-def completed_reply(tail: bytes | None, envelope: str) -> str | None:
+def completed_reply(
+    tail: bytes | None, envelope: str, *, bellhop_waiting: bool = False
+) -> str | None:
     if tail is None or not tail.endswith(b"\n"):
         return None
     try:
@@ -120,20 +123,28 @@ def completed_reply(tail: bytes | None, envelope: str) -> str | None:
     except (TypeError, ValueError, RecursionError):
         return None
     content, reply = user.get("content"), model.get("content")
-    request = f"<USER_REQUEST>\n{envelope}\n</USER_REQUEST>"
     if (
         completed(user, "USER_INPUT", "USER_EXPLICIT")
         and isinstance(content, str)
-        and (
-            content == request
-            or (
-                content.startswith(request + "\n<ADDITIONAL_METADATA>\n")
-                and content.rstrip("\n").endswith("</ADDITIONAL_METADATA>")
-            )
-        )
+        and matching_request(content, envelope, bellhop_waiting=bellhop_waiting)
         and completed(model, "PLANNER_RESPONSE", "MODEL")
         and "tool_calls" not in model
         and isinstance(reply, str)
     ):
         return reply
     return None
+
+
+def matching_request(content: str, envelope: str, *, bellhop_waiting: bool) -> bool:
+    prefix = f"<USER_REQUEST>\n{envelope}"
+    if not content.startswith(prefix):
+        return False
+    tail = content[len(prefix) :]
+    if bellhop_waiting:
+        tail = re.sub(
+            r"^\n\(bellhop: [1-9][0-9]* more waiting; run `bellhop inbox`\)", "", tail, count=1
+        )
+    return tail == "\n</USER_REQUEST>" or (
+        tail.startswith("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n")
+        and tail.rstrip("\n").endswith("</ADDITIONAL_METADATA>")
+    )
