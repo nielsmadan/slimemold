@@ -38,6 +38,7 @@ from slimemold import (
     cycle_shutdown,
     cycle_start,
     digest_rate_limits,
+    digest_stalled,
     digest_tasks,
     dispatch_observation,
     failure_preview,
@@ -900,6 +901,16 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                     else ()
                 ),
                 standing=listed_standing(paths) if building else (),
+                stalled=(
+                    digest_stalled.listed(
+                        paths.config_home / "slimemold",
+                        paths.state_dir,
+                        paths.env,
+                        now,
+                    )
+                    if building
+                    else ()
+                ),
             ),
             now,
         )
@@ -3236,10 +3247,18 @@ def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) ->
         sample = round_.look(posting.deadline)
         if sample is None:
             return None
-        current, ready = poll_stalled.advance(queue.ledger, sample[0])
+        view, observed = sample
+        delivery = posting.delivery
+        recipients = view.recipients
+        if delivery.services.clock_recipients is not None:
+            recipients &= delivery.services.clock_recipients
+        if delivery.as_clock:
+            recipients &= service_policy.installed_policy().recipients
+        view = replace(view, recipients=recipients)
+        current, ready = poll_stalled.advance(queue.ledger, view)
         queue.keep(current)
         posting.pending = current.pending
-        return sample, ready
+        return (view, observed), ready
 
     first = refresh()
     if first is None:
