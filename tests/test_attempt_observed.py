@@ -2,7 +2,9 @@ import json
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -12,7 +14,7 @@ from slimemold import agy_transcript
 from slimemold.attempt_observed import Controller
 from slimemold.attempt_receipt import Evidence, Failure, Progress, replay
 from slimemold.clock_io import JSON
-from slimemold.dispatch import transaction
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 
 DEADLINE = 1_900_000_000
 MID = "bh_0123456789ab"
@@ -43,6 +45,8 @@ class Case:
         self.status_id = MID
         self.receipt_warning = False
         self.expire_on_recheck = False
+        self.expire_on_send = False
+        self.problems: list[str] = []
         self.checked_status = False
         self.path_on_status: str | None = None
         self.join_row = {"kind": "agent", "handle": self.handle, "route": SESSION}
@@ -72,7 +76,11 @@ class Case:
             case ("hooklinesinker", "sessions"):
                 if self.expire_on_recheck and self.checked_status:
                     self.now = self.deadline
-                return {"protocol": 1, "problems": [], "sessions": [self.report_row, *self.others]}
+                return {
+                    "protocol": 1,
+                    "problems": self.problems,
+                    "sessions": [self.report_row, *self.others],
+                }
             case ("bellhop", "send"):
                 with transaction(clock(self.home)[1], initialize=False, read_only=True) as db:
                     stored = db.execute(
@@ -89,6 +97,8 @@ class Case:
                 if self.sent is not None:
                     assert self.sent == cmd
                 self.sent = cmd
+                if self.expire_on_send:
+                    self.now = self.deadline
                 if self.lose_first_send:
                     self.lose_first_send = False
                     return None
@@ -189,6 +199,26 @@ def test_uncertain_send_recovers_same_id_and_original_boundary(case: Case) -> No
     assert [cmd[1] for cmd in case.commands if cmd[0] == "bellhop"] == ["send", "send", "status"]
 
 
+def test_original_turn_can_finish_after_cursor(case: Case) -> None:
+    user, model = case.turn(case.run().exchange.challenge)
+    case.tail(model | {"content": "The first turn finished after the cursor."}, user, model)
+    result = case.run()
+    assert (result.state, result.exchange.answered, result.exchange.message_id) == (
+        "ready",
+        True,
+        MID,
+    )
+
+
+def test_uncertain_send_does_not_retry_from_a_rewritten_prefix(case: Case) -> None:
+    case.lose_first_send = True
+    first = case.run()
+    case.path.write_bytes(PREFIX.replace(b"previous", b"replaced"))
+    retried = case.run()
+    assert retried == first
+    assert [cmd[1] for cmd in case.commands if cmd[0] == "bellhop"] == ["send"]
+
+
 def test_old_exchange_keeps_exact_legacy_text(case: Case) -> None:
     board = {"schema_version": 1, "status": "ok", "participants": [case.join_row]}
     evidence = Evidence(board=board)
@@ -226,6 +256,10 @@ def test_observed_exchange_does_not_accept_replay_input(case: Case) -> None:
         "model-before-input",
         "altered-prompt",
         "wrong-sender",
+        "wrong-user-kind",
+        "incomplete-user",
+        "mixed-tool-call",
+        "unfinished-prelude",
         "malformed",
         "duplicate-field",
     ],
@@ -248,6 +282,10 @@ def test_rejects_nonmatching_native_rows(case: Case, variant: str) -> None:
         "competing-before": (user | {"content": "different input"}, user, model),
         "competing-between": (user, user | {"content": "different input"}, model),
         "model-before-input": (model, user),
+        "wrong-user-kind": (user | {"type": "SYSTEM_MESSAGE"}, model),
+        "incomplete-user": (user | {"status": "RUNNING"}, model),
+        "mixed-tool-call": (user, model | {"tool_calls": [{"name": "read_file"}]}),
+        "unfinished-prelude": (model | {"status": "RUNNING"}, user, model),
         "altered-prompt": (user | {"content": request.replace("without", "while")}, model),
         "wrong-sender": (
             user | {"content": request.replace("from slimemold", "from another")},
@@ -325,7 +363,18 @@ def test_source_and_prefix_are_pinned(case: Case, variant: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "variant", ["root", "process", "generation", "path", "duplicate", "remote", "late-path"]
+    "variant",
+    [
+        "root",
+        "process",
+        "generation",
+        "path",
+        "duplicate",
+        "second-root",
+        "problems",
+        "remote",
+        "late-path",
+    ],
 )
 def test_original_report_is_required_at_credit(case: Case, variant: str) -> None:
     case.tail(*case.turn(case.run().exchange.challenge))
@@ -340,6 +389,10 @@ def test_original_report_is_required_at_credit(case: Case, variant: str) -> None
             case.session["transcriptPath"] = str(case.path.with_suffix(".old"))
         case "duplicate":
             case.others.append(case.report_row.copy())
+        case "second-root":
+            case.others.append(case.report_row | {"session": case.session | {"id": "another-root"}})
+        case "problems":
+            case.problems.append("incomplete inventory")
         case "remote":
             case.report_row["remoteHost"] = "remote"
         case "late-path":
@@ -460,6 +513,62 @@ print(json.dumps(report))
     )
     calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
     assert [row[1] for row in calls if row[0] == "bellhop"] == ["send", "status", "status"]
+
+
+def test_observation_leaves_dispatch_writable_and_discards_stale_results(case: Case) -> None:
+    first = case.run()
+    directory = clock(case.home)[1]
+    paused, release = Event(), Event()
+
+    def slow_status(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        if cmd[:2] == ("bellhop", "status"):
+            paused.set()
+            assert release.wait(5)
+            return None
+        return case.call(cmd, budget)
+
+    def other_attempt() -> bool:
+        receipt = record_request(
+            directory, Request("fixture", "other", "lead", "native", "Other task")
+        )
+        return begin_attempt(directory, receipt).created
+
+    controller = Controller(directory, case.app, slow_status, lambda: case.now)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        observing = pool.submit(controller.step, case.attempt)
+        try:
+            assert paused.wait(2)
+            assert pool.submit(other_attempt).result(timeout=2)
+            confirmed = case.run()
+            assert (confirmed.state, confirmed.exchange.delivered) == ("waiting", True)
+        finally:
+            release.set()
+        assert observing.result(timeout=2) == confirmed
+    case.tail(*case.turn(first.exchange.challenge))
+    assert case.run().state == "ready"
+
+
+def test_send_returning_after_deadline_retains_id_without_answering(case: Case) -> None:
+    case.expire_on_send = True
+    result = case.run()
+    assert (result.state, result.exchange.failure, result.exchange.message_id) == (
+        "failed",
+        Failure.DEADLINE,
+        MID,
+    )
+    assert (result.exchange.delivered, result.exchange.answered) == (False, False)
+    assert case.run() == result
+
+
+def test_failed_origin_cannot_start_an_exchange(case: Case) -> None:
+    with transaction(clock(case.home)[1], initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_origin_starts SET failure=?, native_session_id=NULL WHERE attempt_id=?",
+            ("fixture failure", case.attempt),
+        )
+    result = case.run()
+    assert (result.state, result.exchange.failure) == ("failed", Failure.ORIGIN)
+    assert case.commands == []
 
 
 def test_deadline_is_checked_again_after_evidence(case: Case) -> None:

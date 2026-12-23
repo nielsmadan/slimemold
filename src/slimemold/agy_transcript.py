@@ -3,13 +3,13 @@ import os
 import stat
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 from slimemold.attempt_origin import unique_fields
 from slimemold.clock_io import JSON
 
 MAX_BYTES = 8 * 1024 * 1024
-TURN_ROWS = 2
 
 
 @dataclass(frozen=True)
@@ -80,14 +80,22 @@ def fingerprint(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def records(data: bytes) -> list[JSON]:
-    result = []
-    for line in data.split(b"\n")[:-1]:
-        row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
-        if not isinstance(row, dict):
-            raise TypeError("bad native transcript row")
-        result.append(row)
-    return result
+def record(line: bytes) -> JSON:
+    row = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
+    if not isinstance(row, dict):
+        raise TypeError("bad native transcript row")
+    return row
+
+
+def finished_non_user_row(row: JSON) -> bool:
+    kind, source = row.get("type"), row.get("source")
+    return (
+        isinstance(kind, str)
+        and kind != "USER_INPUT"
+        and isinstance(source, str)
+        and source != "USER_EXPLICIT"
+        and row.get("status") == "DONE"
+    )
 
 
 def completed(row: JSON, kind: str, source: str) -> bool:
@@ -95,10 +103,13 @@ def completed(row: JSON, kind: str, source: str) -> bool:
 
 
 def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
-    if tail is None or tail.count(b"\n") != TURN_ROWS or not tail.endswith(b"\n"):
+    if tail is None or not tail.endswith(b"\n"):
         return False
     try:
-        user, model = records(tail)
+        *prelude, user_line, model_line, _ = tail.rsplit(b"\n", 3)
+        if prelude and not all(finished_non_user_row(record(line)) for line in BytesIO(prelude[0])):
+            return False
+        user, model = record(user_line), record(model_line)
     except (TypeError, ValueError, RecursionError):
         return False
     content = user.get("content")
@@ -114,5 +125,6 @@ def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
             )
         )
         and completed(model, "PLANNER_RESPONSE", "MODEL")
+        and "tool_calls" not in model
         and model.get("content") == reply
     )

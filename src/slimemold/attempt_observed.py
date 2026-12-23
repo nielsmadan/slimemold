@@ -92,6 +92,29 @@ def load_prompt(db: sqlite3.Connection, origin: OriginStart) -> tuple[Exchange, 
     return exchange, Prompt(body, reply)
 
 
+@dataclass(frozen=True)
+class State:
+    origin: OriginStart
+    exchange: Exchange
+    prompt: Prompt
+
+    def progress(self) -> Progress:
+        return progress(self.origin, self.exchange)
+
+
+def load_state(db: sqlite3.Connection, attempt: str) -> State:
+    origin = origin_for(db, attempt)
+    exchange, prompt = load_prompt(db, origin)
+    return State(origin, exchange, prompt)
+
+
+@dataclass(frozen=True)
+class Observation:
+    exchange: Exchange
+    send: tuple[str, ...] | None = None
+    cursor: Cursor | None = None
+
+
 def pin_cursor(db: sqlite3.Connection, attempt: str, cursor: Cursor) -> None:
     db.execute(
         "UPDATE attempt_answer_cursors SET path=?,device=?,inode=?,length=?,digest=? "
@@ -196,58 +219,77 @@ class Controller:
             return fresh
         return replace(fresh, answered=True)
 
-    def advance(
-        self, db: sqlite3.Connection, origin: OriginStart, exchange: Exchange, prompt: Prompt
-    ) -> tuple[Exchange, tuple[str, ...] | None]:
+    def observe(self, state: State) -> Observation:
+        origin, exchange, prompt = state.origin, state.exchange, state.prompt
         session = origin.session
-        if session is None or origin.process is None:
-            return exchange, None
+        if session is None or origin.process is None or expired(origin, self.clock()):
+            return Observation(exchange)
         path = agy_transcript.transcript_path(self.app_home, session)
-        if not self.bound(origin, path) or (
-            prompt.cursor is not None and prompt.cursor.path != path
-        ):
-            return exchange, None
-        if exchange.message_id is not None:
-            return self.inspect(origin, exchange, prompt), None
+        try:
+            if not self.bound(origin, path) or (
+                prompt.cursor is not None and prompt.cursor.path != path
+            ):
+                return Observation(exchange)
+            if exchange.message_id is not None:
+                return Observation(self.inspect(origin, exchange, prompt))
+        except JoinMismatch:
+            return Observation(replace(exchange, failure=Failure.JOIN))
         baseline = agy_transcript.snapshot(path)
-        if baseline is None:
-            return exchange, None
-        if prompt.cursor is None:
-            pin_cursor(db, origin.attempt, baseline.cursor())
-        elif baseline.suffix(prompt.cursor) is None:
-            return exchange, None
-        return exchange, prompt.send_command(origin, exchange, session)
+        if baseline is None or (
+            prompt.cursor is not None and baseline.suffix(prompt.cursor) is None
+        ):
+            return Observation(exchange)
+        cursor = baseline.cursor() if prompt.cursor is None else None
+        return Observation(exchange, prompt.send_command(origin, exchange, session), cursor)
+
+    def reconcile(
+        self, before: State, observed: Observation
+    ) -> tuple[State, tuple[str, ...] | None]:
+        attempt = before.origin.attempt
+        with transaction(self.directory, initialize=False) as db:
+            current = load_state(db, attempt)
+            if current.exchange.terminal():
+                return current, None
+            prompt = current.prompt
+            if failure := expired(current.origin, self.clock()):
+                updated = replace(current.exchange, failure=failure)
+                send = None
+            elif current != before:
+                return current, None
+            else:
+                updated, send = observed.exchange, observed.send
+                if observed.cursor is not None:
+                    pin_cursor(db, attempt, observed.cursor)
+                    prompt = replace(prompt, cursor=observed.cursor)
+            saved = save(db, attempt, current.exchange, updated)
+            return State(current.origin, saved, prompt), send
+
+    def record_send(self, before: State, receipt: JSON | None) -> Progress:
+        attempt = before.origin.attempt
+        with transaction(self.directory, initialize=False) as db:
+            current = load_state(db, attempt)
+            origin, exchange = current.origin, current.exchange
+            if (
+                origin != before.origin
+                or current.prompt != before.prompt
+                or exchange.challenge != before.exchange.challenge
+                or exchange.message_id is not None
+                or exchange.failure not in (None, Failure.DEADLINE)
+            ):
+                return current.progress()
+            updated = observed_receipt(origin, exchange, receipt)
+            if failure := expired(origin, self.clock()) or exchange.failure:
+                updated = replace(updated, failure=failure, delivered=exchange.delivered)
+            return progress(origin, save(db, attempt, exchange, updated))
 
     def step(self, attempt: str) -> Progress:
         checked_id(attempt, "attempt ID")
         with transaction(self.directory, initialize=False) as db:
-            origin = origin_for(db, attempt)
-            exchange, prompt = load_prompt(db, origin)
-            if exchange.terminal():
-                return progress(origin, exchange)
-            send = None
-            updated = exchange
-            if expired(origin, self.clock()) is None:
-                try:
-                    updated, send = self.advance(db, origin, exchange, prompt)
-                except JoinMismatch:
-                    updated = replace(exchange, failure=Failure.JOIN)
-            if failure := expired(origin, self.clock()):
-                updated, send = replace(exchange, failure=failure), None
-            exchange = save(db, attempt, exchange, updated)
+            before = load_state(db, attempt)
+        if before.exchange.terminal():
+            return before.progress()
+        current, send = self.reconcile(before, self.observe(before))
         if send is None:
-            return progress(origin, exchange)
-        # The cursor transaction must commit before the first keyed send can reach Bellhop.
-        receipt = self.request(origin, send)
-        with transaction(self.directory, initialize=False) as db:
-            origin = origin_for(db, attempt)
-            exchange, _ = load_prompt(db, origin)
-            if exchange.terminal():
-                return progress(origin, exchange)
-            if failure := expired(origin, self.clock()):
-                updated = replace(exchange, failure=failure)
-            elif exchange.message_id is None:
-                updated = observed_receipt(origin, exchange, receipt)
-            else:
-                updated = exchange
-            return progress(origin, save(db, attempt, exchange, updated))
+            return current.progress()
+        # Commit the cursor before Bellhop can receive the first keyed send.
+        return self.record_send(current, self.request(current.origin, send))
