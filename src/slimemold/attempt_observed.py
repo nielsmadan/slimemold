@@ -25,6 +25,7 @@ from slimemold.attempt_receipt import (
 )
 from slimemold.clock_io import JSON, rows
 from slimemold.dispatch import checked_id, transaction
+from slimemold.retirement_record import require_not_retired
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_answer_cursors (
@@ -107,6 +108,7 @@ class State:
 
 
 def load_state(db: sqlite3.Connection, attempt: str) -> State:
+    require_not_retired(db, attempt)
     origin = origin_for(db, attempt)
     exchange, prompt = load_prompt(db, origin)
     return State(origin, exchange, prompt)

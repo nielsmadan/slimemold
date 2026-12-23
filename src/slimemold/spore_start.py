@@ -1,18 +1,28 @@
 import hashlib
 import os
+import shutil
 import stat
+import subprocess
+import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from sys import platform as host_platform
+from typing import Never
 
+from slimemold.attempt_origin import require_private_directory
+from slimemold.attempt_readiness import rejected_push
 from slimemold.attempt_start import FleetLauncher, Profile
 from slimemold.claude_spawn import ClaudeSpawner, export_relay
 from slimemold.claude_spawn import terminal_socket_name as claude_socket_name
+from slimemold.clock_io import JSON, child_environment
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request
+from slimemold.dispatch_observation import read_report
 from slimemold.layout import HOME_KEYS, read_source, required_string
+from slimemold.origin_observer import OriginObserver, OriginProgram
 from slimemold.pi_spawn import PiSpawner, terminal_socket_name
-from slimemold.sync import load_settings, replace_file
+from slimemold.sync import Settings, load_settings, replace_file
 
 PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
@@ -40,6 +50,96 @@ def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
     return path
 
 
+def native_command(env: Mapping[str, str], args: tuple[str, ...], timeout: float) -> JSON:
+    deadline = time.monotonic() + timeout
+    return read_report(
+        args,
+        child_environment(env),
+        lambda: max(0, deadline - time.monotonic()),
+        allow_error=rejected_push if args[:2] == ("bellhop", "send") else None,
+    )
+
+
+def native_spawn(_argv: tuple[str, ...]) -> Never:
+    raise ValueError("Antigravity requires an original-session observer")
+
+
+def native_observer(
+    directory: Path, settings: Settings, env: Mapping[str, str], endpoint: Path, wrapper: Path
+) -> OriginObserver:
+    config = settings.antigravity_spore
+    if config is None:
+        raise ValueError("expected configured Antigravity spore home and executable images")
+    home = config.home.resolve(strict=True)
+    if home != config.home or home.name != "antigravity":
+        raise ValueError("expected a canonical dedicated antigravity home")
+    require_private_directory(home.lstat())
+    for program in (
+        config.bootstrap_python,
+        config.python_image,
+        config.native_entry,
+        config.native_image,
+    ):
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise ValueError("expected executable Antigravity spore programs")
+    wrapper = wrapper.parent.resolve(strict=True) / wrapper.name
+    launcher = (wrapper.parent.parent / "fleet/launch").resolve(strict=True)
+    if wrapper.resolve(strict=True) != launcher:
+        raise ValueError("fleet-antigravity must resolve to the configured ac fleet launcher")
+    path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
+    path = os.pathsep.join((str(wrapper.parent), path))
+    agy = shutil.which("agy", path=path)
+    if agy is None or Path(agy).resolve(strict=True) != config.native_entry.resolve(strict=True):
+        raise ValueError("Antigravity launch PATH does not resolve the configured agy entry")
+    return OriginObserver(
+        directory,
+        settings.default_cwd,
+        {**env, "PATH": path},
+        endpoint,
+        OriginProgram(
+            launcher,
+            (str(config.bootstrap_python), "-I", str(wrapper)),
+            config.python_image,
+            config.native_image,
+            home,
+            alias_in_bootstrap=True,
+        ),
+    )
+
+
+def configured_wrapper(settings: Settings, harness: str) -> Path:
+    wrapper = settings.wrapper_dir / f"fleet-{harness}"
+    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
+        raise ValueError(
+            f"expected an executable {wrapper.name} in the configured wrapper directory"
+        )
+    return wrapper
+
+
+def prepare_role(directory: Path, root: Path, name: str) -> Path:
+    layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
+    prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
+    # Concurrent preparations may read different revisions of the role.
+    revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    role = directory / "spores" / revision / f"{name}.md"
+    replace_file(role, prompt + "\n", durable=True)
+    return role
+
+
+def read_profile(root: Path, name: str) -> Profile:
+    entry = tomllib.loads(read_source(root / "spores/profiles.toml")).get(name)
+    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
+        raise ValueError(f"unknown or invalid dispatch profile: {name}")
+    return Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+
+
+def require_native_start(settings: Settings) -> None:
+    if settings.antigravity_spore is None:
+        raise ValueError("Antigravity spore start requires [antigravity_spore] configuration")
+    if host_platform != "darwin":
+        raise ValueError("unsupported spore start harness: antigravity (requires Darwin)")
+
+
 def launcher_for(
     directory: Path, env: Mapping[str, str], request: Request, attempt: str
 ) -> FleetLauncher:
@@ -49,14 +149,10 @@ def launcher_for(
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
-    spores = root / "spores"
-    entry = tomllib.loads(read_source(spores / "profiles.toml")).get(request.profile)
-    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
-        raise ValueError(f"unknown or invalid dispatch profile: {request.profile}")
-    profile = Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+    profile = read_profile(root, request.profile)
     harness = profile.harness
     name = f"spore-{attempt}"
-    spawner: type[CodexSpawner | PiSpawner | ClaudeSpawner]
+    spawner: type[CodexSpawner | PiSpawner | ClaudeSpawner] | None
     match harness:
         case "codex":
             spawner = CodexSpawner
@@ -67,36 +163,45 @@ def launcher_for(
         case "claude":
             spawner = ClaudeSpawner
             socket_name = claude_socket_name(name)
+        case "antigravity":
+            require_native_start(settings)
+            spawner = None
+            socket_name = f"agy-{attempt}.tmux"
         case _:
             raise ValueError(f"unsupported spore start harness: {harness}")
     home = settings.homes.get(harness)
-    if home is None or not home.is_dir():
+    if spawner is not None and (home is None or not home.is_dir()):
         raise ValueError(f"expected a configured {harness.capitalize()} home")
-    wrapper = settings.wrapper_dir / f"fleet-{harness}"
-    if not wrapper.is_file() or not os.access(wrapper, os.X_OK):
-        raise ValueError(
-            f"expected an executable {wrapper.name} in the configured wrapper directory"
-        )
+    wrapper = configured_wrapper(settings, harness)
     runtime = runtime_directory(bellhop_config, env)
     endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
         raise ValueError(
             f"the Bellhop runtime path is too long for the {harness.capitalize()} terminal socket"
         )
-    if harness in ("pi", "claude") and os.path.lexists(endpoint):
+    if harness != "codex" and os.path.lexists(endpoint):
         raise ValueError(f"dispatch {harness.capitalize()} terminal socket already exists")
     launch_env = {
-        **env,
+        **child_environment(env),
         "PATH": os.pathsep.join((str(settings.wrapper_dir), env.get("PATH", os.defpath))),
-        HOME_KEYS[harness]: str(home),
         "BELLHOP_RUNTIME_DIR": str(runtime),
     }
-    launcher = spawner(directory, settings.default_cwd, launch_env)
-    layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
-    prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
-    # Concurrent preparations may read different revisions of the role.
-    revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    role = directory / "spores" / revision / f"{name}.md"
-    replace_file(role, prompt + "\n", durable=True)
+    observer = None
+    spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
+    if spawner is None:
+        observer = native_observer(directory, settings, launch_env, endpoint, wrapper)
+        spawn = native_spawn
+    else:
+        launch_env[HOME_KEYS[harness]] = str(home)
+        spawn = spawner(directory, settings.default_cwd, launch_env)
+    role = prepare_role(directory, root, name)
     relay = export_relay(role, launch_env) if harness == "claude" else None
-    return FleetLauncher({request.profile: profile}, role, runtime, launcher, relay)
+    return FleetLauncher(
+        {request.profile: profile},
+        role,
+        runtime,
+        spawn,
+        relay,
+        observe_origin=observer,
+        origin_app_home=observer.app_home if observer is not None else None,
+    )

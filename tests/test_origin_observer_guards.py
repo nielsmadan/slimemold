@@ -43,6 +43,26 @@ def budget() -> observer.Budget:
     return observer.Budget.until(int(time.time()) + 5)
 
 
+def test_lost_pane_does_not_wait_for_a_ready_file(
+    handoff: observer.Handoff, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = observer.OriginObserver.__new__(observer.OriginObserver)
+    elapsed = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(time, "sleep", sleep)
+    clock = observer.Budget(int(time.time()) + 6, 5)
+    pane = Mock(side_effect=[PANE, replace(PANE, pane=b"%2")])
+    with handoff.directory() as directory:
+        assert app._observe(handoff, directory, (), clock, pane) is None
+    assert pane.call_count == 2
+    assert clock.remaining() > 4
+
+
 @pytest.mark.parametrize("mode", ["unique", "ambiguous", "other-image"])
 def test_stage_requires_one_candidate_with_the_expected_python_image(
     mode: str, monkeypatch: pytest.MonkeyPatch

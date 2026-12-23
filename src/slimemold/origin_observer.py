@@ -41,6 +41,7 @@ ACK_MAX = 4096
 ARGC = struct.Struct("=i")
 INJECTED_ARGC = 21
 POLL = 0.025
+PANE_RECHECK_SECONDS = 0.25
 
 if sys.platform == "darwin":
     type ProcessQueue = select.kqueue
@@ -213,6 +214,7 @@ class OriginProgram:
     python: Path
     native: Path
     app_home: Path
+    alias_in_bootstrap: bool = False
 
 
 class OriginObserver(PrivateTerminalSpawner):
@@ -244,6 +246,7 @@ class OriginObserver(PrivateTerminalSpawner):
         self.socket = socket
         self.launcher = program.launcher.resolve(strict=True)
         self.bootstrap = (self._fleet, *program.bootstrap[1:])
+        self.alias_in_bootstrap: bool = program.alias_in_bootstrap
         self.python = str(program.python.resolve(strict=True))
         self.native = str(program.native.resolve(strict=True))
         self.app_home = program.app_home
@@ -272,7 +275,7 @@ class OriginObserver(PrivateTerminalSpawner):
                     f"SLIMEMOLD_ORIGIN_DEADLINE={deadline}",
                     f"ANTIGRAVITY_HOME={self.app_home}",
                     *self.bootstrap,
-                    *argv[:4],
+                    *argv[int(self.alias_in_bootstrap) : 4],
                     ACK_FLAG,
                     *argv[4:],
                 )
@@ -427,10 +430,15 @@ class OriginObserver(PrivateTerminalSpawner):
         pane: Callable[[], Pane],
     ) -> Identity | None:
         original = pane()
+        recheck = time.monotonic() + PANE_RECHECK_SECONDS
         while budget.remaining():
             try:
                 ready = handoff.read(directory)
             except FileNotFoundError:
+                if time.monotonic() >= recheck:
+                    if pane() != original:
+                        return None
+                    recheck = time.monotonic() + PANE_RECHECK_SECONDS
                 time.sleep(min(POLL, budget.remaining()))
             else:
                 break
