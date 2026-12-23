@@ -29,6 +29,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_origin_finish_exchanges (
     attempt_id TEXT PRIMARY KEY REFERENCES attempt_origin_starts(attempt_id),
     challenge TEXT NOT NULL UNIQUE,
+    previous_challenge TEXT,
     body TEXT NOT NULL,
     deadline INTEGER NOT NULL,
     message_id TEXT UNIQUE,
@@ -161,6 +162,7 @@ class State:
     proof: Cursor | None = None
     rejection: str | None = None
     receipt: str | None = None
+    previous_challenge: str | None = None
 
     @property
     def key(self) -> str:
@@ -172,7 +174,7 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
         return None
     row = db.execute(
         "SELECT challenge,message_id,pin,failure,body,deadline,path,device,inode,length,digest,"
-        "report,report_length,report_digest,rejection,receipt "
+        "report,report_length,report_digest,rejection,receipt,previous_challenge "
         "FROM attempt_origin_finish_exchanges WHERE attempt_id=?",
         (original.task.attempt_id,),
     ).fetchone()
@@ -195,6 +197,7 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
         report_digest,
         rejection,
         receipt,
+        previous_challenge,
     ) = row
     return State(
         original,
@@ -208,10 +211,13 @@ def saved(db: sqlite3.Connection, original: Ready) -> State | None:
         else None,
         rejection,
         checked_id(receipt, "finish receipt") if receipt is not None else None,
+        previous_challenge,
     )
 
 
-def start(db: sqlite3.Connection, original: Ready, now: float, *, renew: bool = False) -> State:
+def start(
+    db: sqlite3.Connection, original: Ready, now: float, *, previous: str | None = None
+) -> State:
     attempt = original.task.attempt_id
     challenge = uuid4().hex
     body = (
@@ -223,14 +229,14 @@ def start(db: sqlite3.Connection, original: Ready, now: float, *, renew: bool = 
     )
     deadline = int(now) + FINISH_SECONDS
     db.execute(SCHEMA)
-    if renew:
+    if previous is not None:
         db.execute("DELETE FROM attempt_origin_finish_exchanges WHERE attempt_id=?", (attempt,))
     db.execute(
-        "INSERT INTO attempt_origin_finish_exchanges (attempt_id,challenge,body,deadline,pin) "
-        "VALUES (?,?,?,?,'unknown')",
-        (attempt, challenge, body, deadline),
+        "INSERT INTO attempt_origin_finish_exchanges "
+        "(attempt_id,challenge,body,deadline,pin,previous_challenge) VALUES (?,?,?,?,'unknown',?)",
+        (attempt, challenge, body, deadline, previous),
     )
-    return State(original, Exchange(challenge), body, deadline)
+    return State(original, Exchange(challenge), body, deadline, previous_challenge=previous)
 
 
 def parse_report(state: State, text: str) -> FinishReport:
@@ -265,6 +271,7 @@ class Result:
     detail: str
     receipt: str | None = None
     report: FinishReport | None = None
+    challenge: str | None = None
 
 
 def finished(receipt: str) -> Result:
@@ -392,23 +399,32 @@ class FinishController:
             reject_report(db, current.ready.task, detail)
             return Result("failed", detail)
 
-    def _begin(self, attempt: str, lead: str, *, retry: bool) -> State:
+    def _begin(self, attempt: str, lead: str, *, retry: str | None) -> State:
         with transaction(self.directory, initialize=False) as db:
             original = ready(db, attempt, lead)
             require_not_retired(db, attempt)
             state = saved(db, original)
             now = self.clock()
-            if not retry:
+            if retry is None:
                 return state or start(db, original, now)
+            if state is not None and retry == state.previous_challenge:
+                return state
             if state is None or state.receipt is not None:
                 raise ValueError("retry requires an unfinished existing finish exchange")
+            if retry != state.exchange.challenge:
+                raise ValueError("finish challenge changed; poll the current exchange")
             if state.exchange.failure is None and state.rejection is None and now < state.deadline:
                 raise ValueError("retry requires a failed or expired finish exchange")
-            return start(db, original, now, renew=True)
+            return start(db, original, now, previous=retry)
 
-    def step(self, attempt: str, lead: str, *, retry: bool = False) -> Result:
+    def step(self, attempt: str, lead: str, *, retry: str | None = None) -> Result:
         checked_id(attempt, "attempt ID")
+        if retry is not None:
+            checked_id(retry, "finish challenge")
         state = self._begin(attempt, lead, retry=retry)
+        return replace(self._advance(state), challenge=state.exchange.challenge)
+
+    def _advance(self, state: State) -> Result:
         if state.receipt is not None:
             return finished(state.receipt)
         if reason := state.exchange.failure or state.rejection:

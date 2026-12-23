@@ -2,6 +2,7 @@ import json
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -44,7 +45,7 @@ class FinishedOrigin(Case):
         assert self.run().state == "ready"
         self.now = self.deadline + 1
 
-    def step(self, lead: str = LEAD, *, retry: bool = False) -> finish.Result:
+    def step(self, lead: str = LEAD, *, retry: str | None = None) -> finish.Result:
         return finish.FinishController(self.directory, self.app, self.call, lambda: self.now).step(
             self.attempt, lead, retry=retry
         )
@@ -262,7 +263,7 @@ def test_native_merged_report_is_explicitly_blocked(origin: FinishedOrigin) -> N
     origin.enter()
     origin.step()
     origin.tail(*origin.report(outcome="merged"))
-    assert origin.step() == finish.Result(
+    assert replace(origin.step(), challenge=None) == finish.Result(
         "failed", "origin merged finish is blocked: no verified origin claim path"
     )
 
@@ -273,7 +274,9 @@ def test_wrong_receipt_target_fails_even_with_a_completed_report(origin: Finishe
     origin.step()
     origin.tail(*origin.report())
     origin.wrong_receipt = True
-    assert origin.step() == finish.Result("failed", "receipt-target-mismatch")
+    assert replace(origin.step(), challenge=None) == finish.Result(
+        "failed", "receipt-target-mismatch"
+    )
     assert origin.receipt() is None
 
 
@@ -286,7 +289,9 @@ def test_pid_sharing_with_another_live_root_refuses_finish(
     origin.step()
     origin.tail(*origin.report())
     origin.others = [origin.report_row | {"agent": "other-agent", "session": other_session}]
-    assert origin.step() == finish.Result("waiting", "current original root is not verified")
+    assert replace(origin.step(), challenge=None) == finish.Result(
+        "waiting", "current original root is not verified"
+    )
     assert origin.receipt() is None
 
 
@@ -298,7 +303,7 @@ def test_root_change_after_looking_up_receipt_refuses_original_reply(
     origin.step()
     origin.tail(*origin.report())
     origin.status_hook = lambda: origin.session.update(id=str(uuid4()))
-    assert origin.step() == finish.Result(
+    assert replace(origin.step(), challenge=None) == finish.Result(
         "waiting", "current original root or report changed during observation"
     )
     assert origin.receipt() is None
@@ -310,7 +315,7 @@ def test_complete_report_cannot_stage_before_confirmed_delivery(origin: Finished
     origin.step()
     origin.tail(*origin.report())
     origin.delivery_state = "sent"
-    assert origin.step() == finish.Result(
+    assert replace(origin.step(), challenge=None) == finish.Result(
         "waiting", "waiting for the completed original worker report"
     )
     with transaction(origin.directory, initialize=False, read_only=True) as db:
@@ -340,7 +345,9 @@ def test_deadline_passing_at_final_observation_cannot_stage_report(
         return result
 
     monkeypatch.setattr(agy_transcript, "snapshot", cross_deadline)
-    assert origin.step() == finish.Result("failed", "finish exchange deadline expired")
+    assert replace(origin.step(), challenge=None) == finish.Result(
+        "failed", "finish exchange deadline expired"
+    )
     assert calls == 3
     with transaction(origin.directory, initialize=False, read_only=True) as db:
         assert db.execute(
@@ -369,7 +376,8 @@ def test_late_send_pins_its_id_but_retries_only_with_a_new_challenge(
 ) -> None:
     origin.enter()
     origin.late_send = True
-    assert origin.step().state == "failed"
+    expired = origin.step()
+    assert expired.state == "failed" and expired.challenge is not None
     sent = origin.finish_send
     assert sent is not None
     with transaction(origin.directory, initialize=False, read_only=True) as db:
@@ -379,13 +387,17 @@ def test_late_send_pins_its_id_but_retries_only_with_a_new_challenge(
     assert origin.step().detail == "finish exchange deadline expired"
     assert origin.commands.count(sent) == 1
     origin.late_send = False
-    assert origin.step(retry=True).state == "waiting"
+    fresh = origin.step(retry=expired.challenge)
+    assert fresh.state == "waiting" and fresh.challenge != expired.challenge
+    assert origin.step(retry=expired.challenge) == fresh
     assert origin.finish_send is not None and sent[3] != origin.finish_send[3]
     origin.accept()
     origin.tail(*origin.report())
-    assert origin.step().state == "finished"
+    completed = origin.step()
+    assert completed.state == "finished"
+    assert origin.step(retry=expired.challenge) == completed
     with pytest.raises(ValueError, match="unfinished existing finish exchange"):
-        origin.step(retry=True)
+        origin.step(retry=fresh.challenge)
 
 
 def test_retry_replaces_failed_challenge_and_never_credits_its_old_reply(
@@ -393,18 +405,45 @@ def test_retry_replaces_failed_challenge_and_never_credits_its_old_reply(
 ) -> None:
     origin.enter()
     origin.accept()
-    origin.step()
+    first = origin.step()
+    assert first.challenge is not None
     with pytest.raises(ValueError, match="failed or expired"):
-        origin.step(retry=True)
+        origin.step(retry=first.challenge)
     old = origin.report()[1]
     origin.tail(*origin.report(evidence={"distinct": "incorrect"}))
     assert origin.step().state == "failed"
-    origin.step(retry=True)
+    second = origin.step(retry=first.challenge)
+    assert second.challenge is not None
     origin.tail(origin.report()[0], old)
     assert origin.step().detail == "native reply is not a finish report for this challenge"
-    origin.step(retry=True)
+    third = origin.step(retry=second.challenge)
+    assert third.challenge not in (first.challenge, second.challenge)
+    with pytest.raises(ValueError, match="challenge changed"):
+        origin.step(retry=first.challenge)
     origin.tail(*origin.report())
     assert origin.step().state == "finished"
+
+
+def test_concurrent_reissues_of_the_same_challenge_get_one_successor(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    first = origin.step()
+    assert first.challenge is not None
+    origin.now += finish.FINISH_SECONDS
+    controller = finish.FinishController(
+        origin.directory, origin.app, origin.call, lambda: origin.now
+    )
+
+    def reissue() -> finish.State:
+        return controller._begin(origin.attempt, LEAD, retry=first.challenge)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.submit(reissue), pool.submit(reissue)
+        first_successor, second_successor = a.result(timeout=4), b.result(timeout=4)
+    assert first_successor == second_successor
+    assert first_successor.previous_challenge == first.challenge
+    assert first_successor.exchange.challenge != first.challenge
 
 
 def test_staged_report_cannot_finish_after_root_change_or_prefix_rewrite(
@@ -443,8 +482,11 @@ def test_expired_exchange_cannot_be_renewed_by_retry(origin: FinishedOrigin) -> 
     origin.step()
     origin.tail(*origin.report())
     origin.now += finish.FINISH_SECONDS
-    assert origin.step() == finish.Result("failed", "finish exchange deadline expired")
-    assert origin.step() == finish.Result("failed", "finish exchange deadline expired")
+    expired = origin.step()
+    assert replace(expired, challenge=None) == finish.Result(
+        "failed", "finish exchange deadline expired"
+    )
+    assert origin.step() == expired
     assert origin.receipt() is None
 
 
@@ -495,7 +537,8 @@ def test_retry_disowns_an_observation_of_the_previous_challenge(
 ) -> None:
     origin.enter()
     origin.accept()
-    origin.step()
+    first = origin.step()
+    assert first.challenge is not None
     origin.tail(*origin.report())
     commit = finish.FinishController._commit
     paused, resume = Event(), Event()
@@ -518,7 +561,7 @@ def test_retry_disowns_an_observation_of_the_previous_challenge(
         try:
             assert paused.wait(4)
             origin.now += finish.FINISH_SECONDS
-            assert origin.step(retry=True).state == "waiting"
+            assert origin.step(retry=first.challenge).state == "waiting"
         finally:
             resume.set()
         assert in_flight.result(timeout=4).detail == "finish challenge was replaced; retry"

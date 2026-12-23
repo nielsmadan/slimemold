@@ -168,7 +168,7 @@ def main() -> None:
     observe = commands.add_parser("observe", help="observe the original native startup exchange")
     finish = commands.add_parser("finish", help="observe an original native worker finish report")
     finish.add_argument(
-        "--retry", action="store_true", help="replace a failed or expired unfinished exchange"
+        "--retry", metavar="CHALLENGE", help="replace this failed or expired unfinished exchange"
     )
     for native in (observe, finish):
         native.add_argument("--attempt", required=True)
