@@ -24,13 +24,14 @@ class DigestClock(Clock):
         self.progress = self.state / "digest.json"
         self.service(frozenset({"lead", "birch"}))
         self.reads = 0
+        self.fraction = 0.0
         self.after_read: Callable[[], None] = lambda: None
         read_tasks = work.read_tasks
 
         class Date(datetime):
             @classmethod
             def now(cls, tz: tzinfo | None = None) -> Self:
-                return cls.fromtimestamp(self.now, tz)
+                return cls.fromtimestamp(self.now + self.fraction, tz)
 
         def read(
             path: Path, env: Mapping[str, str], now: int
@@ -172,18 +173,29 @@ def test_no_task_command_without_a_due_digest_and_an_aged_mark(
     assert len(daily.alerts) == (0 if gate == "not-due" else 1)
 
 
-def test_marks_are_ordered_oldest_first_and_digest_reads_once_per_day(daily: DigestClock) -> None:
-    first = daily.item(1)
+def test_digest_orders_and_ages_tasks_by_update_not_by_mark(daily: DigestClock) -> None:
+    older = daily.item(1, age=2 * DAY)
+    newer = daily.item(2)
+    daily.tasks(newer)
     assert daily.run() == 0
     daily.now += DAY
-    daily.tasks(daily.item(2), first)
+    daily.tasks(newer, older)
     assert daily.run() == 0
     daily.now += DAY
     reads = daily.reads
     delivered = daily.nudge()
-    assert delivered.split("\n\n")[1:] == [f"{HEADING}\nP-1: lead, 2 days\nP-2: lead, 1 day"]
+    assert delivered.split("\n\n")[1:] == [f"{HEADING}\nP-1: lead, 4 days\nP-2: lead, 2 days"]
     assert daily.nudge() == delivered
     assert (daily.reads, len(daily.alerts)) == (reads + 1, 1)
+
+
+def test_displayed_age_counts_full_days_at_a_fractional_boundary(daily: DigestClock) -> None:
+    update = stamp(daily.now - 2 * HOUR).removesuffix("Z") + ".500Z"
+    daily.tasks(daily.item(1, updated=update))
+    assert daily.run() == 0
+    daily.now += 2 * DAY - 2 * HOUR
+    daily.fraction = 0.75
+    assert daily.nudge().split("\n\n")[1:] == [f"{HEADING}\nP-1: lead, 2 days"]
 
 
 @pytest.mark.parametrize("conflicting_updates", [False, True])

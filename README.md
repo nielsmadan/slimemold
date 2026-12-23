@@ -745,7 +745,7 @@ The separate `poll-stalled-tasks.json` ledger and `stalled-tasks.lock` hold abse
 
 The daily digest lists a stalled task after a full day has passed since the owner was told, the poll first found it stalled with its owner outside `clock_recipients` or the installed clock policy, or the third delivery failure. The task must still be in progress with the same owner and update time, and its key must identify only one task for that owner. The clock reads the list only for a new digest that is due and has an old enough mark. It reads the ledger without taking the poll lock or changing any marks. Session activity and worker state do not affect this part of the digest. If either the task list or ledger cannot be read, the digest says so without dropping the other sections.
 
-Tasks and pull requests share the existing 300 characters of **Open without progress**. When both report something, 165 characters cover the heading and pull requests, and 135 cover the task lines and their overflow count. A single source can use the whole part. Task lines show the key, owner and days since the mark, oldest mark first.
+Tasks and pull requests share the existing 300 characters of **Open without progress**. When both report something, 165 characters cover the heading and pull requests, and 135 cover the task lines and their overflow count. A single source can use the whole part. Task lines show the key, owner and days since the last update, oldest update first.
 
 Rolling back to a build with stalled-task polling but without this digest part (for example `b1f1e1d`) needs no cleanup. It omits stalled tasks from newly built digests and retries a saved digest unchanged.
 

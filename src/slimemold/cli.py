@@ -906,7 +906,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                         paths.config_home / "slimemold",
                         paths.state_dir,
                         paths.env,
-                        int(now.timestamp()),
+                        now,
                     )
                     if building
                     else ()
