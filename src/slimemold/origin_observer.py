@@ -18,6 +18,7 @@ from threading import Thread
 from uuid import uuid4
 
 from slimemold.antigravity_origin import ACK_FLAG, ACK_MAX, ORIGIN_DEADLINE
+from slimemold.antigravity_stages import INJECTED_HARNESS, INJECTED_MARKER
 from slimemold.attempt_origin import (
     RECORD_MODE,
     OriginStart,
@@ -107,10 +108,11 @@ def matches_injected_stage(
     if fields[15:] != suffix:
         return False
     source = os.fsencode(launcher)
+    core = (os.fsencode(INJECTED_MARKER), os.fsencode(INJECTED_HARNESS))
     match fields[1:6]:
         case (b"-I", b"-S", path, b"--fleet-injected", b"antigravity"):
             return path == source
-        case (b"-I", b"-B", path, b"--fleet-core-injected", b"antigravity"):
+        case (b"-I", b"-B", path, marker, harness) if (marker, harness) == core:
             runtime = fields[6]
             return (
                 path == source
