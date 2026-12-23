@@ -3101,10 +3101,13 @@ class StalledRound:
     def sync(self) -> Path:
         return self.paths.config_home / "slimemold/config.toml"
 
+    def rule_current(self) -> bool:
+        return poll_stalled.settings(self.switch) == self.hours
+
     def look(self, deadline: float) -> StalledSample | None:
         if time.monotonic() + stalled_probe.READ_SECONDS > deadline:
             return None
-        if poll_stalled.settings(self.switch) != self.hours:
+        if not self.rule_current():
             return None
         sync = load_settings(self.sync, account_home=self.paths.home)
         agents = load_agents(sync.agents_dir)
@@ -3118,7 +3121,7 @@ class StalledRound:
             agents, self.paths.state_dir, self.paths.env, self.hours, deadline
         )
         if (
-            poll_stalled.settings(self.switch) != self.hours
+            not self.rule_current()
             or work.settings(path) != settings
             or load_settings(self.sync, account_home=self.paths.home) != sync
             or load_agents(sync.agents_dir) != agents
@@ -3217,9 +3220,9 @@ def run_stalled_round(config: Path, delivery: PollDelivery, sink: Sink, deadline
         with alerts_lock(state / poll_stalled.LOCK):
             path = state / poll_stalled.NAME
             queue = StalledQueue(path, poll_stalled.load(path), sink)
-            look = StalledRound(switch, delivery.paths, hours).look
+            round_ = StalledRound(switch, delivery.paths, hours)
             return deliver_queue(
-                queue, partial(send_stalled, look, queue), delivery, deadline, STALLED_ERROR
+                queue, partial(send_stalled, round_, queue), delivery, deadline, STALLED_ERROR
             )
     except BlockingIOError:
         return False
@@ -3228,11 +3231,9 @@ def run_stalled_round(config: Path, delivery: PollDelivery, sink: Sink, deadline
         return True
 
 
-def send_stalled(
-    look: Callable[[float], StalledSample | None], queue: StalledQueue, posting: Posting
-) -> None:
+def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) -> None:
     def refresh() -> tuple[StalledSample, tuple[Notice, ...]] | None:
-        sample = look(posting.deadline)
+        sample = round_.look(posting.deadline)
         if sample is None:
             return None
         current, ready = poll_stalled.advance(queue.ledger, sample[0])
@@ -3266,6 +3267,8 @@ def send_stalled(
             if hold == "paused":
                 break
             continue
+        if not round_.rule_current():
+            break
         if mine and observed is not None and observed.current() and not posting.out_of_time():
             posting.post(Letter(agent, mine, poll_stalled.body(mine, waiting, view.now)))
 

@@ -447,6 +447,26 @@ def test_binding_changed_at_final_gate_holds_the_send(
     assert (clock.run(), clock.reports, clock.dms) == (0, 2, [])
 
 
+@pytest.mark.parametrize("changed_rule", [None, "quiet_hours = 2\n"])
+def test_rule_changed_at_final_gate_holds_the_send(
+    clock: Clock, monkeypatch: pytest.MonkeyPatch, changed_rule: str | None
+) -> None:
+    gate = cli.poll_send_gate
+
+    def moved(
+        delivery: cli.PollDelivery, target: str | None, allowed: frozenset[str]
+    ) -> str | None:
+        if clock.reports == 2:
+            if changed_rule is None:
+                clock.switch.unlink()
+            else:
+                clock.switch.write_text(changed_rule)
+        return gate(delivery, target, allowed)
+
+    monkeypatch.setattr(cli, "poll_send_gate", moved)
+    assert (clock.run(), clock.reports, clock.dms) == (0, 2, [])
+
+
 def test_durable_mark_survives_one_settlement_write_failure(
     clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
