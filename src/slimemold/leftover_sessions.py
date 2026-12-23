@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple
 from uuid import UUID
 
+from slimemold.bindings import require_binding_schema
 from slimemold.launch_records import Kind, check_directory, dispatch_roles, read_member, session_id
 from slimemold.layout import valid_name
 from slimemold.self_exit import Process, ancestors
@@ -267,8 +268,7 @@ def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
         db.execute("PRAGMA query_only = ON")
         db.execute("PRAGMA trusted_schema = OFF")
         db.execute("PRAGMA temp_store = MEMORY")
-        if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != ("3",):
-            raise ValueError("unsupported Bellhop binding schema")
+        require_binding_schema(db)
         rows = db.execute(
             "SELECT agent, harness, state, session_id, "
             "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at "

@@ -525,6 +525,32 @@ def test_sessions_says_unknown_when_bindings_tmux_or_processes_cannot_be_read(
     assert problems[0].startswith("bindings unavailable: ")
 
 
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ("3", ("idle", [])),
+        ("4", ("idle", [])),
+        ("5", ("unknown", ["bindings unavailable: unsupported Bellhop binding schema"])),
+    ],
+)
+def test_sessions_reads_only_supported_binding_schemas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    schema: str,
+    expected: tuple[str, list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    with closing(sqlite3.connect(tmp_path / "state/bellhop/bellhop.sqlite")) as db, db:
+        db.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (schema,))
+    run = Answers(envelope(record("claude", "s1")), main="%1 90 $4 alder\n")
+    monkeypatch.setattr(terminal, "command", run)
+    assert main(["sessions", "--config", str(config), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    (row,) = document["sessions"]
+    assert (row["state"], document["problems"]) == expected
+
+
 def test_sessions_fails_plainly_without_a_config(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

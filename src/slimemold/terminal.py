@@ -19,7 +19,7 @@ from typing import Protocol
 
 from slimemold import attach_picker, callboard_routes
 from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
-from slimemold.bindings import binding_store
+from slimemold.bindings import binding_store, require_binding_schema
 from slimemold.launch_records import Kind, clock_directory, state_home
 from slimemold.layout import Agent, load_agents, valid_name
 from slimemold.leftover_sessions import (
@@ -477,8 +477,7 @@ def live_rows(
         uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
         with closing(sqlite3.connect(uri, uri=True, timeout=wait)) as db:
             db.execute("PRAGMA query_only = ON")
-            if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != ("3",):
-                raise ValueError("unsupported Bellhop binding schema")
+            require_binding_schema(db)
             columns = {row[1] for row in db.execute("PRAGMA table_info(bindings)")}
             query = LIVE_OR_STARTING if include_starting else LIVE
             found = db.execute(
