@@ -23,6 +23,7 @@ KEYS = frozenset(
         "list_command",
         "owner_field",
         "hold_field",
+        "link_field",
         "in_progress_states",
         "blocked_states",
         "maintainer_tag",
@@ -35,6 +36,7 @@ MAX_ROWS = 5_000
 UNOWNED_SHOWN = 50
 TITLE = 140
 HOLD = 200
+LINK = 500
 DAY = 86400
 OK, UNCONFIGURED, UNREADABLE = "ok", "unconfigured", "unreadable"
 IN_PROGRESS, BLOCKED, OTHER = "in_progress", "blocked", "other"
@@ -70,6 +72,7 @@ class Settings:
     command: tuple[str, ...]
     owner_field: str | None
     hold_field: str | None
+    link_field: str | None
     in_progress: frozenset[str]
     blocked: frozenset[str]
     maintainer_tag: str | None
@@ -91,9 +94,9 @@ def settings(path: Path) -> Settings | None:
     data = tomllib.loads(raw.decode())
     if data.keys() - KEYS:
         raise ValueError("invalid work settings")
-    owner, hold, tag = (
+    owner, hold, link, tag = (
         required_string(data, key) if key in data else None
-        for key in ("owner_field", "hold_field", "maintainer_tag")
+        for key in ("owner_field", "hold_field", "link_field", "maintainer_tag")
     )
     in_progress, blocked = (
         frozenset(word_list(data, key)) for key in ("in_progress_states", "blocked_states")
@@ -109,6 +112,7 @@ def settings(path: Path) -> Settings | None:
         task_list.argv(data.get("list_command")),
         owner,
         hold,
+        link,
         in_progress,
         blocked,
         tag,
@@ -119,6 +123,12 @@ def settings(path: Path) -> Settings | None:
 
 def text(value: object, limit: int = TITLE) -> str | None:
     return (plain(value, limit) or None) if isinstance(value, str) else None
+
+
+def whole_link(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > LINK or len(value.split()) != 1:
+        return None
+    return value if plain(value) == value else None
 
 
 def updated_time(value: object) -> datetime | None:
@@ -142,6 +152,7 @@ class Task:
     state: str | None
     phase: str
     hold_reason: str | None
+    link: str | None
     updated_at: int | None
     for_maintainer: bool
     stale: bool | None
@@ -212,6 +223,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         state,
         task_phase,
         hold,
+        whole_link(fields.get(config.link_field)) if config.link_field else None,
         updated,
         config.maintainer_tag is not None and config.maintainer_tag in tags,
         None if days is None else stale(task_phase, hold, updated, days, now),

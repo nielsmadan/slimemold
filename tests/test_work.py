@@ -54,6 +54,7 @@ review = "maintainer"
 WORK = {
     "owner_field": "who",
     "hold_field": "why",
+    "link_field": "where",
     "in_progress_states": ["doing"],
     "blocked_states": ["waiting", "blocked"],
     "maintainer_tag": "for-keeper",
@@ -234,6 +235,7 @@ def shown(number: int, **fields: object) -> dict[str, object]:
         "state": None,
         "phase": "unknown",
         "hold_reason": None,
+        "link": None,
         "updated_at": None,
         "for_maintainer": False,
         "stale": None,
@@ -597,15 +599,21 @@ def test_a_tracker_that_prints_only_uid_key_and_title(
     assert document["unowned"]["count"] == 2
 
 
-def test_unnamed_fields_leave_owner_and_hold_reason_unread(
+def test_unnamed_fields_leave_owner_hold_reason_and_link_unread(
     fleet: Fleet, capsys: pytest.CaptureFixture[str]
 ) -> None:
     fleet.pulls()
-    row = task(1, fields={"who": "lead", "why": "a reason"}, tags=["for-keeper"], state="doing")
+    row = task(
+        1,
+        fields={"who": "lead", "why": "a reason", "where": "a.md"},
+        tags=["for-keeper"],
+        state="doing",
+    )
     fleet.tasks(
         row,
         owner_field=None,
         hold_field=None,
+        link_field=None,
         maintainer_tag=None,
         in_progress_states=None,
         blocked_states=None,
@@ -1277,6 +1285,37 @@ def test_shown_text_is_cleaned_and_cut(fleet: Fleet, capsys: pytest.CaptureFixtu
     assert (second["title"], second["state"], second["phase"]) == ("t" * 140, None, "unknown")
     assert lead["pulls"][0]["title"] == "p" * 139 + "…"
     assert lead["session"]["title"] == "a" * 139 + "…"
+
+
+@pytest.mark.parametrize(
+    ("written", "link"),
+    [
+        (
+            "https://example.test/o/project/pull/4?a=1#b",
+            "https://example.test/o/project/pull/4?a=1#b",
+        ),
+        ("proposals/2026-01-02-names.md", "proposals/2026-01-02-names.md"),
+        ("a" * 500, "a" * 500),
+        ("a" * 501, None),
+        ("two words", None),
+        (" padded.md", None),
+        ("a\x1b[31m.md", None),
+        ("a\u202egnp.md", None),
+        ("", None),
+        (7, None),
+        (None, None),
+    ],
+)
+def test_a_link_is_shown_exactly_as_written_or_not_at_all(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], written: object, link: str | None
+) -> None:
+    fleet.pulls()
+    fleet.tasks(task(1, fields={"where": written}))
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert document["unowned"]["tasks"] == [shown(1, link=link)]
 
 
 def test_a_state_word_matches_the_table_as_the_tracker_wrote_it(
