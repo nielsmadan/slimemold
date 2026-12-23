@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from rules_fixture import Checkout
+from rules_fixture import Checkout, install_list
 from slimemold import cli, poll_tasks, service_policy, task_list
 from slimemold.alerts import lock
 from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services
@@ -577,3 +577,24 @@ def test_a_linked_task_ledger_is_still_refused(
     assert len(tasks.dms) == 1
     assert tasks.calls.read_text().splitlines() == ["read"]
     assert f'"reason": "{poll_tasks.NAME} unreadable"' in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("listed", ["alpha", "beta"])
+def test_waiting_tasks_follow_the_installed_list_not_the_config_key(  # noqa: PLR0913, PLR0917
+    tasks: Tasks,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    service: bool,
+    listed: str,
+) -> None:
+    wrong = "beta" if listed == "alpha" else "alpha"
+    tasks.sync.write_text(SYNC.replace('"lead"', f'"{wrong}"'))
+    install_list(tasks.sync.parent, tmp_path, listed)
+    args = clock_poll(tasks, monkeypatch)[0] if service else None
+    told = ["alpha"] if listed == "alpha" else []
+    assert (cli.main(["poll", "--as-clock"]) if service else tasks.preview()) == 0
+    assert [e["to"] for e in lines(capfd) if e.get("kind") == "task-pickup"] == [[t] for t in told]
+    assert (cli.main(args) if args else tasks.run()) == 0
+    assert [to for to, _ in tasks.dms] == told

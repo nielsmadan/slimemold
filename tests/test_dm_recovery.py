@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rules_fixture import install_list
 from slimemold import codex_exit, dm_recovery, service_policy
 from slimemold.alerts import lock
 from slimemold.cli import ClockPaths, main
@@ -807,3 +808,53 @@ def test_ledger_prunes_expired_rows_and_does_not_evict_recent_rows_when_full(
     assert clock.run() == 0
     assert set(dm_recovery.load(clock.ledger)) == {FIRST}
     assert clock.wake_keys() == [key()]
+
+
+def test_recovery_wakes_who_the_installed_list_names_not_the_config_key(
+    clock: Clock, tmp_path: Path
+) -> None:
+    clock.configure('["cedar"]')
+    install_list(clock.config, tmp_path, "alder")
+    assert clock.run() == 0
+    assert clock.wake_keys() == [key()]
+
+
+@pytest.mark.parametrize(
+    ("found", "outcome"),
+    [
+        ('clock_recipients = ["cedar"]\n', (0, "")),
+        ("clock_recipients = []\n", (1, "recipients.toml: expected only clock_recipients")),
+    ],
+)
+def test_recovery_wakes_nobody_the_installed_list_leaves_out_or_cannot_say(
+    clock: Clock,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    found: str,
+    outcome: tuple[int, str],
+) -> None:
+    clock.configure('["alder"]')
+    install_list(clock.config, tmp_path, "cedar").write_text(found)
+    code, error = outcome
+    assert clock.run() == code
+    assert error in capsys.readouterr().err
+    assert clock.wake_keys() == []
+    assert not clock.ledger.exists()
+
+
+@pytest.mark.parametrize(
+    ("found", "reason"),
+    [
+        ('clock_recipients = ["cedar"]\n', "recipient-removed"),
+        ("clock_recipients = [\n", "recovery send gate unavailable"),
+    ],
+)
+def test_a_list_changed_or_damaged_during_recovery_stops_the_wake(
+    clock: Clock, tmp_path: Path, found: str, reason: str
+) -> None:
+    path = install_list(clock.config, tmp_path, "alder")
+    clock.replies["sessions"] = [{"sessions": [], "write": [str(path), found]}]
+    assert clock.run() == 0
+    assert [event.get("reason") for event in clock.events()] == [reason]
+    assert clock.wake_keys() == []
+    assert not clock.ledger.exists()

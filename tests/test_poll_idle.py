@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from poll_worker_fixture import ATTEMPT, Field, row, snap
+from rules_fixture import install_list
 from slimemold import cli, poll_idle, service_policy
 from slimemold.clock_io import ServiceError, Services
 from slimemold.poll_memory import Notice
@@ -516,3 +518,68 @@ def test_dispatch_change_during_final_authorization_holds_send(
     assert clock.run() == 0
     assert clock.dms == []
     assert [n.tries for n in clock.ledger().pending] == [0]
+
+
+@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("listed", ["lead", "other"])
+def test_idle_workers_are_reported_by_the_installed_list_not_the_config_key(  # noqa: PLR0913, PLR0917
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    service: bool,
+    listed: str,
+) -> None:
+    if service:
+        clock.service(monkeypatch)
+        policy = service_policy.ClockPolicy(frozenset({"lead", "other"}))
+        monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    wrong = "other" if listed == "lead" else "lead"
+    clock.sync.write_text(SYNC.replace('["lead"]', f'["{wrong}"]'))
+    install_list(clock.sync.parent, tmp_path, listed)
+    expected = ["lead"] if listed == "lead" else []
+    args = ["poll", "--as-clock"] if service else None
+    assert (cli.main(args) if args else clock.preview()) == 0
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["to"][0] for e in shown if e.get("kind") == "worker-idle"] == expected
+    assert (cli.main([*args, "--apply"]) if args else clock.run()) == 0
+    assert [to for to, _ in clock.dms] == expected
+
+
+@pytest.mark.parametrize("listed", ["boss", "other"])
+def test_a_service_poll_messages_a_lead_only_if_the_installed_list_names_it(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: str
+) -> None:
+    clock.service(monkeypatch)
+    clock.sync.with_name(poll_idle.CONFIG).unlink()
+    policy = service_policy.ClockPolicy(frozenset({"boss", "other"}))
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    wrong = "other" if listed == "boss" else "boss"
+    clock.sync.write_text(SYNC.replace('["lead"]', f'["{wrong}"]'))
+    install_list(clock.sync.parent, tmp_path, listed)
+    rules = clock.sync.with_name("poll.toml")
+    rules.write_text(re.sub(r"(?m)^lead = \[.*\]$", 'lead = ["boss"]', rules.read_text()))
+    for head in ("h1", "h2"):
+        clock.pulls = (pull(head=head),)
+        cli.main(["poll", "--as-clock", "--apply"])
+    assert [to for to, _ in clock.dms] == (["boss"] if listed == "boss" else [])
+
+
+@pytest.mark.parametrize("service", [False, True])
+def test_a_damaged_list_fails_a_poll_by_name_and_messages_nobody(
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    service: bool,
+) -> None:
+    if service:
+        clock.service(monkeypatch)
+        policy = service_policy.ClockPolicy(frozenset({"lead", "other"}))
+        monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    install_list(clock.sync.parent, tmp_path, "lead").write_text("clock_recipients = []\n")
+    args = ["poll", "--as-clock"] if service else None
+    assert (cli.main(args) if args else clock.preview()) == 1
+    assert "recipients.toml: expected only clock_recipients" in capsys.readouterr().err
+    assert (cli.main([*args, "--apply"]) if args else clock.run()) == 1
+    assert clock.dms == []

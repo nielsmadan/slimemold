@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from cycle_wire import answer
+from rules_fixture import install_list
 from slimemold import attach_start, cli, service_policy, terminal
 from slimemold.alerts import lock
 from slimemold.cli import main
@@ -770,3 +771,29 @@ def test_nothing_is_asked_of_bellhop_between_verifying_the_pane_and_attaching(
     wire.before = slow
     attach(desk, "alder")
     assert (desk.execs, after, desk.at) == (opened(desk, "$1"), [], 149)
+
+
+@pytest.mark.parametrize("listed", ["alder", "birch"])
+def test_a_due_start_holds_attach_by_the_installed_list_not_the_config_key(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str], listed: str
+) -> None:
+    wrong = '["birch"]' if listed == "alder" else '["alder"]'
+    allow(desk, wrong, '["alder", "birch"]')
+    install_list(desk.installed.home / ".config/slimemold", tmp_path, listed)
+    schedule(desk, f'{{"agent":"alder","action":"launch","cron":"{minute_now()}"}}')
+    held = attach(desk, "alder") == attach_start.REFUSED
+    assert held == (listed == "alder")
+    assert ("is due now; let the clock start it" in capsys.readouterr().err) == held
+    assert bool(desk.installed.wire.launches) != held
+
+
+def test_a_damaged_list_refuses_an_attach_start_and_says_how_to_repair_it(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = desk.installed.home / ".config/slimemold"
+    install_list(directory, tmp_path, "alder").write_text("clock_recipients = []\n")
+    assert attach(desk, "alder") == attach_start.REFUSED
+    err = capsys.readouterr().err
+    assert "was not started: recipients.toml: expected only clock_recipients" in err
+    assert "--overwrite-rules" in err
+    assert desk.installed.wire.launches == []

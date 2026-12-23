@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -5,10 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import rules, service_policy
+from slimemold import rule_store, service_policy
 from slimemold.cli import main
 
 ALERT = "alerts.toml"
+LIST = "recipients.toml"
+# Some fixtures replace subprocess.run for the whole process.
+RUN = subprocess.run
 
 
 @dataclass(frozen=True)
@@ -61,7 +67,7 @@ class Checkout:
 
     @property
     def current(self) -> Path:
-        return self.config.parent / rules.STORE / "current"
+        return self.config.parent / rule_store.STORE / "current"
 
     def outputs(self) -> dict[str, bytes]:
         return {
@@ -90,3 +96,21 @@ def install_policy(monkeypatch: pytest.MonkeyPatch, anchor: Path, recipients: li
         service_policy, "installed_policy", lambda: service_policy.read_policy(anchor, os.getuid())
     )
     return path
+
+
+def list_bytes(*names: str) -> bytes:
+    return f"clock_recipients = {json.dumps(names)}\n".encode()
+
+
+def install_list(config_dir: Path, scratch: Path, *names: str) -> Path:
+    repo = scratch / "list-definitions"
+    (repo / "agents").mkdir(parents=True, exist_ok=True)
+    config = sync_config(config_dir / "list-sync.toml", str(repo / "agents"), [])
+    checkout = Checkout(repo, config)
+    with pytest.MonkeyPatch.context() as patch, contextlib.redirect_stdout(io.StringIO()):
+        patch.setattr(subprocess, "run", RUN)
+        checkout.git("init", "-q")
+        checkout.source(LIST, list_bytes(*names))
+        assert checkout.pin(checkout.commit()) == 0
+    config.unlink()
+    return config_dir / LIST

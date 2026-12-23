@@ -39,6 +39,8 @@ workflow call, covered by `tests/test_release.py`.
   `schedule.py`, `journal.py` and `clock_io.py` are the clock; `nudge.py`; `store.py` is the
   append-only run history (`history.sqlite3`); `health.py` and `selfcheck.py` produce the
   contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
+  `recipient_list.py` is the only reader of who the clock may message: an installed
+  `recipients.toml`, else the sync config's key; a damaged file raises and never falls back.
   `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
   request list, the dispatch store and the session view, and only reads.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was

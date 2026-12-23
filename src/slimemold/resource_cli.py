@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from slimemold import (
+    recipient_list,
     resource_cases,
     resource_delivery,
     resource_history,
@@ -135,10 +136,11 @@ def recipients(config_home: Path, home: Path) -> frozenset[str]:
     policy = service_policy.installed_policy()
     if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
         return frozenset()
-    settings = load_settings(config_home / "slimemold/config.toml", account_home=home)
+    config = config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=home)
     if settings.bellhop_config.resolve() != (config_home / "bellhop/config.toml").resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
-    return policy.recipients & settings.clock_recipients
+    return recipient_list.permitted(config, settings, policy)
 
 
 def monitor_allowed(home: Path, agent: str) -> bool:

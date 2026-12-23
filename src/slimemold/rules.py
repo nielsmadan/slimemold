@@ -15,6 +15,7 @@ from slimemold import (
     digest,
     poll,
     poll_stalled,
+    recipient_list,
     resource_delivery,
     rule_source,
     service_policy,
@@ -23,9 +24,9 @@ from slimemold import (
     updates,
 )
 from slimemold.alerts import load_room
+from slimemold.rule_store import STORE, installed_bytes, link_target, regular_bytes
 from slimemold.sync import Settings, check_output_collisions
 
-STORE = ".slimemold-rules"
 MANIFEST = "manifest.json"
 OBJECT_ID = r"(?:[a-f0-9]{40}|[a-f0-9]{64})"
 
@@ -63,6 +64,7 @@ KINDS = {
     "alerts.toml": route_reader(load_room),
     "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
     "poll.toml": route_reader(poll.load_settings, poll_agents),
+    recipient_list.CONFIG: route_reader(recipient_list.load),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
@@ -82,17 +84,6 @@ def install_lock(config: Path) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
-
-
-def regular_bytes(path: Path) -> bytes | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"{path}: expected a regular file")
-        return stream.read()
 
 
 type Files = dict[str, dict[str, str]]
@@ -148,29 +139,15 @@ def current_manifest(store: Path) -> Manifest:
     return Manifest(commit, files)
 
 
-def link_target(name: str) -> Path:
-    return Path(STORE, "current", name)
-
-
-def installed(config: Path, name: str) -> bytes | None:
-    path = config / name
-    if path.is_symlink():
-        target = link_target(name)
-        if path.readlink() != target:
-            raise ValueError(f"{name}: refusing unrelated symlink")
-        path = config / target
-    return regular_bytes(path)
-
-
 def check_recipients(
-    agents: frozenset[str], requested: frozenset[str], allowed: frozenset[str]
+    agents: frozenset[str], requested: frozenset[str], allowed: frozenset[str], *, source: str
 ) -> None:
-    for source, recipients in (
-        ("clock_recipients", requested),
+    for where, recipients in (
+        (source, requested),
         ("administrator allowlist", allowed),
     ):
         if missing := sorted(agents - recipients):
-            raise ValueError(f"{', '.join(missing)} missing from {source}")
+            raise ValueError(f"{', '.join(missing)} missing from {where}")
 
 
 def validate(name: str, data: bytes, scratch: Path) -> frozenset[str]:
@@ -192,13 +169,15 @@ def check_routes(
     routes: dict[str, frozenset[str]],
     requested: frozenset[str],
     allowed: Callable[[], frozenset[str]],
+    *,
+    source: str,
 ) -> None:
     if not any(routes.values()):
         return
     permitted = allowed()
     for name, agents in routes.items():
         try:
-            check_recipients(agents, requested, permitted)
+            check_recipients(agents, requested, permitted, source=source)
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
 
@@ -281,7 +260,7 @@ def prepare(
         entry, data = old.files.get(name), incoming.get(name)
         if entry is None and data is None and not linked:
             continue
-        existing = installed(config, name)
+        existing = installed_bytes(config, name)
         if existing is not None:
             before[name] = existing
         if entry is not None and data is None and existing is None:
@@ -348,7 +327,10 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
     new = generation(store, plan.after, plan.manifest)
     if plan.links:
         # Keep prior contents visible while converting ordinary paths into stable links.
-        bridge = generation(store, plan.before, old)
+        # A dangling recipient list is damaged, not absent, so its first bytes go in early.
+        name = recipient_list.CONFIG
+        early = {name: plan.after[name]} if name in plan.links else {}
+        bridge = generation(store, {**early, **plan.before}, old)
         switch_link(store / "current", Path(bridge.name))
         for name in plan.links:
             switch_link(config / name, link_target(name))
@@ -395,6 +377,25 @@ def skipped_rules(settings: Settings, config: Path) -> str | None:
     return None
 
 
+def check_agents_listed(settings: Settings, config: Path, contents: dict[str, bytes]) -> None:
+    routes = routed_agents(contents)
+    name = recipient_list.CONFIG
+    raw = contents.get(name)
+    names = recipient_list.installed(config) if raw is None else recipient_list.parse(raw)
+    if names is not None and (missing := recipient_list.missing_members(names, settings)):
+        them = "it" if len(missing) == 1 else "them"
+        raise ValueError(
+            f"{name}: {', '.join(missing)} missing but in [nudge] members of the sync config; "
+            f"take {them} out of members first"
+        )
+    check_routes(
+        routes,
+        recipient_list.decided(names, settings),
+        lambda: service_policy.installed_policy().recipients,
+        source=recipient_list.KEY if names is None else f"{recipient_list.KEY} in {name}",
+    )
+
+
 def synchronize_rules(
     settings: Settings, config: Path, commit: str, *, overwrite: bool
 ) -> list[str]:
@@ -408,10 +409,6 @@ def synchronize_rules(
         check_rule_destinations(settings, config, installing=True)
         revision = Revision(commit, incoming)
         plan = prepare(directory, old, revision, overwrite=overwrite)
-        check_routes(
-            routed_agents(plan.after),
-            settings.clock_recipients,
-            lambda: service_policy.installed_policy().recipients,
-        )
+        check_agents_listed(settings, config, plan.after)
         publish(directory, old, plan)
     return plan.lines

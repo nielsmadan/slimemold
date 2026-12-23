@@ -6,10 +6,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from dispatch_fixture import Worker, ready_worker
+from rules_fixture import install_list
 from slimemold import cli, poll_stalled, service_policy, stalled_probe, terminal
 from slimemold.clock_io import JSON, ServiceError, Services
 from slimemold.schedule import Cron, Job
@@ -702,3 +704,38 @@ def test_a_late_round_keeps_budget_and_does_not_touch_the_task_source(
     monkeypatch.setattr(stalled_probe, "READ_SECONDS", 1_000)
     assert (clock.run(), clock.reports, clock.dms) == (0, 0, [])
     assert clock.memory().repos
+
+
+@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("listed", ["lead", "birch"])
+def test_stalled_tasks_follow_the_installed_list_not_the_config_key(
+    clock: Clock,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    service: bool,
+    listed: str,
+) -> None:
+    clock.recipients("birch" if listed == "lead" else "lead")
+    install_list(clock.sync.parent, tmp_path, listed)
+    if service:
+        clock.service(frozenset({"lead", "birch"}))
+    told = ["lead"] if listed == "lead" else []
+    assert (cli.main(["poll", "--as-clock"]) if service else clock.preview()) == 0
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["to"][0] for e in shown if e.get("kind") == poll_stalled.KIND] == told
+    assert (cli.main(["poll", "--as-clock", "--apply"]) if service else clock.run()) == 0
+    assert [to for to, _ in clock.dms] == told
+
+
+def test_a_list_changed_while_tasks_are_read_marks_nothing(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = install_list(clock.sync.parent, tmp_path, "lead")
+    observe = stalled_probe.observe
+
+    def change(*args: Any) -> object:
+        path.write_text('clock_recipients = ["lead", "birch"]\n')
+        return observe(*args)
+
+    monkeypatch.setattr(stalled_probe, "observe", change)
+    assert (clock.run(), clock.dms) == (0, [])

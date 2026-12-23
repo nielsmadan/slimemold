@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 
-from slimemold import service_policy
+from slimemold import recipient_list, service_policy
 from slimemold._build import Build
 from slimemold.store import SCHEMA
 from slimemold.sync import load_settings
@@ -26,9 +26,13 @@ def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
 
 
 def config_parses(config: Path, home: Path) -> str:
-    load_settings(config, account_home=home)
+    settings = load_settings(config, account_home=home)
     service_policy.installed_policy()
-    return "config and service policy loaded"
+    names = recipient_list.installed(config)
+    loaded = "config and service policy loaded"
+    if names is None or not settings.config_recipients:
+        return loaded
+    return f"{loaded}; {recipient_list.key_note(names, settings.config_recipients)}"
 
 
 def store_opens(path: Path) -> str:

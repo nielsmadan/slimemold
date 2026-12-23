@@ -9,19 +9,29 @@ from pathlib import Path
 
 import pytest
 
-from rules_fixture import ALERT, Checkout, install_policy, sync_config
+from rules_fixture import (
+    ALERT,
+    LIST,
+    Checkout,
+    install_policy,
+    list_bytes,
+    sync_config,
+)
 from slimemold import (
     accept_merges,
     alerts,
     digest,
     poll,
     poll_stalled,
+    recipient_list,
     resource_delivery,
+    rule_store,
     rules,
     stale_pulls,
     task_list,
     updates,
 )
+from slimemold.sync import load_settings
 
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
@@ -432,7 +442,7 @@ def test_rules_only_ignores_invalid_agent_definition(checkout: Checkout) -> None
     assert {p.name for p in checkout.config.parent.iterdir()} == {
         checkout.config.name,
         ALERT,
-        rules.STORE,
+        rule_store.STORE,
     }
 
 
@@ -510,7 +520,7 @@ def test_plain_and_pinned_run_independently_in_either_order(
         assert {p.name for p in checkout.config.parent.iterdir()} == {
             checkout.config.name,
             ALERT,
-            rules.STORE,
+            rule_store.STORE,
         }
     else:
         assert checkout.outputs() == baseline
@@ -549,6 +559,7 @@ SET = {
     ALERT: FIRST,
     "digest.toml": DIGEST,
     "poll.toml": POLL,
+    LIST: list_bytes("example", "other"),
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
     "stalled-tasks.toml": b"quiet_hours = 12\n",
@@ -559,6 +570,7 @@ NEXT = {
     ALERT: SECOND,
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
+    LIST: list_bytes("other", "example"),
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
     "stalled-tasks.toml": b"quiet_hours = 6\n",
@@ -570,6 +582,10 @@ INVALID = {
     "digest.toml": (
         DIGEST.replace(b'order_field = "rank"\n', b""),
         f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
+    ),
+    LIST: (
+        b"clock_recipients = []\n",
+        "expected only clock_recipients, a nonempty list of agent names",
     ),
     "poll.toml": (
         b'dev = "dev-account"\n',
@@ -594,6 +610,7 @@ READERS = {
     ALERT: alerts.load_room,
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
     "poll.toml": poll.load_settings,
+    LIST: recipient_list.installed,
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     poll_stalled.CONFIG: poll_stalled.settings,
@@ -608,6 +625,9 @@ EXCLUDED = [
     "leftover-alerts.toml",
     "leftover-coverage-alerts.toml",
 ]
+
+
+UNLISTED_SET = {name: data for name, data in SET.items() if name != LIST}
 
 
 def allow(checkout: Checkout, *names: str) -> None:
@@ -669,6 +689,7 @@ def test_one_invalid_file_refuses_the_whole_set(
     assert capsys.readouterr().err == f"slimemold sync: {name}: {message}\n"
     assert list(full.config.parent.iterdir()) == [full.config]
     assert full.pin(publish(full, SET)) == 0
+    capsys.readouterr()
     generation = full.current.readlink()
     assert full.pin(publish(full, {**NEXT, name: data}), "--overwrite-rules") == 1
     assert capsys.readouterr().err == f"slimemold sync: {name}: {message}\n"
@@ -703,7 +724,7 @@ def test_every_routed_agent_needs_both_recipient_lists(
 ) -> None:
     name, data = OUTSIDER[place]
     assert data != SET[name]
-    revision = publish(full, {**SET, name: data})
+    revision = publish(full, {**UNLISTED_SET, name: data})
     assert full.pin(revision) == 1
     assert f"{name}: outsider missing from clock_recipients" in capsys.readouterr().err
     assert list(full.config.parent.iterdir()) == [full.config]
@@ -739,7 +760,7 @@ def test_every_differing_file_is_named_in_one_refusal(
     err = capsys.readouterr().err
     assert "poll.toml: unmanaged file differs" in err
     assert "updates.toml: unmanaged file differs" in err
-    assert not full.config.with_name(rules.STORE).exists()
+    assert not full.config.with_name(rule_store.STORE).exists()
     assert full.config.with_name(ALERT).read_bytes() == FIRST
     assert full.pin(revision, "--overwrite-rules") == 0
     assert installed_set(full) == SET
@@ -881,7 +902,7 @@ def test_every_agent_field_of_the_poll_has_a_recipient_guard_case() -> None:
 def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     full: Checkout, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert full.pin(publish(full, SET)) == 0
+    assert full.pin(publish(full, UNLISTED_SET)) == 0
     generation = full.current.readlink()
     (full.repo / "rules/poll.toml").unlink()
     (full.repo / "rules/resources.toml").unlink()
@@ -933,3 +954,215 @@ def test_a_link_left_dangling_by_an_interrupted_reinstatement_is_forgotten(
     )
     manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
     assert manifest["files"].keys() == SET.keys() - {"poll.toml"}
+
+
+ROUTE = TASKS.replace(b'docs = "other"', b'docs = "outsider"')
+
+
+def test_one_commit_adds_an_agent_to_the_list_and_routes_work_to_it(
+    full: Checkout, policy: Path
+) -> None:
+    policy.write_text('clock_recipients=["example","other","outsider"]')
+    assert full.pin(publish(full, SET)) == 0
+    revision = publish(
+        full, {LIST: list_bytes("example", "other", "outsider"), "tasks.toml": ROUTE}
+    )
+    assert full.pin(revision) == 0
+    assert full.config.with_name("tasks.toml").read_bytes() == ROUTE
+    assert recipient_list.installed(full.config) == frozenset({"example", "other", "outsider"})
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_list_that_drops_a_routed_agent_is_refused_with_nothing_written(
+    full: Checkout, kept: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, SET)) == 0
+    capsys.readouterr()
+    generation = full.current.readlink()
+    if kept:
+        for name in SET:
+            if name != LIST:
+                (full.repo / "rules" / name).unlink()
+    assert full.pin(publish(full, {LIST: list_bytes("example")})) == 1
+    assert f"missing from clock_recipients in {LIST}" in capsys.readouterr().err
+    assert full.current.readlink() == generation
+    assert installed_set(full) == SET
+
+
+@pytest.mark.parametrize("installed_first", [False, True])
+def test_a_list_that_drops_a_nudge_member_is_refused(
+    full: Checkout, installed_first: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = full.config.read_text()
+    full.config.write_text(f'{text}[nudge]\nmembers = ["other", "example"]\n')
+    if installed_first:
+        assert full.pin(publish(full, {LIST: list_bytes("example", "other")})) == 0
+        capsys.readouterr()
+    before = sorted(p.name for p in full.config.parent.iterdir())
+    assert full.pin(publish(full, {LIST: list_bytes("example")})) == 1
+    assert capsys.readouterr().err == (
+        f"slimemold sync: {LIST}: other missing but in [nudge] members of the sync config; "
+        "take it out of members first\n"
+    )
+    assert sorted(p.name for p in full.config.parent.iterdir()) == before
+
+
+def test_a_nudge_member_the_config_key_omits_does_not_stop_a_sync_without_a_list_file(
+    full: Checkout,
+) -> None:
+    allow(full, "example")
+    text = full.config.read_text()
+    full.config.write_text(f'{text}[nudge]\nmembers = ["other"]\n')
+    assert full.pin(publish(full, {ALERT: FIRST})) == 0
+
+
+def test_an_uncommitted_hand_written_list_decides_the_route_check(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full.config.with_name(LIST).write_bytes(list_bytes("example"))
+    assert full.pin(publish(full, {"tasks.toml": TASKS})) == 1
+    assert f"other missing from clock_recipients in {LIST}" in capsys.readouterr().err
+    full.config.with_name(LIST).write_text("clock_recipients = []\n")
+    assert full.pin(publish(full, {"tasks.toml": TASKS})) == 1
+    assert f"{LIST}: expected only clock_recipients" in capsys.readouterr().err
+    assert not full.config.with_name("tasks.toml").exists()
+
+
+def test_an_edited_list_is_repaired_with_overwrite_rules(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    revision = publish(full, {LIST: list_bytes("example")})
+    assert full.pin(revision) == 0
+    full.config.with_name(LIST).write_text("clock_recipients = [\n")
+    assert full.pin(revision) == 1
+    assert full.pin(revision, "--overwrite-rules") == 0
+    assert recipient_list.installed(full.config) == frozenset({"example"})
+
+
+@pytest.mark.parametrize("command", ["plain", "pinned"])
+def test_sync_names_how_the_two_lists_differ_and_who_has_a_schedule_but_no_entry(
+    full: Checkout, command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    revision = publish(full, {LIST: list_bytes("other", "third")})
+    assert full.sync() == 0
+    assert full.pin(revision) == 0
+    capsys.readouterr()
+    assert (full.sync() if command == "plain" else full.pin(revision)) == 0
+    assert capsys.readouterr().err == (
+        "slimemold sync: warning: clock_recipients in the sync config differs from "
+        f"{LIST}, which decides (only in {LIST}: third; only in the sync config: example)\n"
+        "slimemold sync: warning: example has a schedule but is missing from "
+        f"{LIST}, so the clock will not start it\n"
+    )
+
+
+def test_sync_says_that_an_equal_config_key_is_unused_and_is_quiet_without_it(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    revision = publish(full, {LIST: list_bytes("example", "other")})
+    assert full.pin(revision) == 0
+    assert capsys.readouterr().err == (
+        f"slimemold sync: warning: clock_recipients in the sync config is unused: {LIST} decides\n"
+    )
+    text = full.config.read_text()
+    full.config.write_text(
+        "".join(line for line in text.splitlines(True) if not line.startswith("clock_recipients"))
+    )
+    assert full.pin(revision) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_plain_sync_warns_of_a_damaged_list(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full.config.with_name(LIST).write_text("wrong = true\n")
+    assert full.sync() == 0
+    err = capsys.readouterr().err
+    assert err.startswith(f"slimemold sync: warning: {LIST}: expected only clock_recipients")
+    assert err.endswith("Until then the clock messages nobody\n")
+
+
+@pytest.mark.parametrize("name", [ALERT, LIST])
+def test_a_first_install_stopped_before_the_last_switch(
+    full: Checkout, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    revision = publish(full, {name: SET[name]})
+    replace = os.replace
+    switches: list[Path] = []
+
+    def stop(source: Path, destination: Path) -> None:
+        if destination == full.current:
+            switches.append(destination)
+        if len(switches) == 2:
+            raise OSError("fixture stopped before the last switch")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", stop)
+        assert full.pin(revision) == 1
+    path = full.config.with_name(name)
+    assert path.is_symlink()
+    assert json.loads((full.current / rules.MANIFEST).read_bytes()) == {
+        "commit": None,
+        "files": {},
+    }
+    if name == LIST:
+        assert path.read_bytes() == SET[name]
+    else:
+        assert not path.exists()
+    assert full.pin(revision) == 0
+    assert path.read_bytes() == SET[name]
+
+
+@pytest.mark.parametrize("cut", [LIST, "final"])
+def test_an_interrupted_adoption_of_a_hand_written_list_keeps_its_bytes(
+    full: Checkout, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    path = full.config.with_name(LIST)
+    path.write_bytes(list_bytes("example", "other"))
+    revision = publish(full, {LIST: list_bytes("example", "other", "third")})
+    replace = os.replace
+
+    def stop(source: Path, destination: Path) -> None:
+        if destination.name == cut or (
+            cut == "final" and destination == full.current and full.current.is_symlink()
+        ):
+            raise OSError("fixture stopped during adoption")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", stop)
+        assert full.pin(revision, "--overwrite-rules") == 1
+    assert path.read_bytes() == list_bytes("example", "other")
+    assert full.pin(revision, "--overwrite-rules") == 0
+    assert path.read_bytes() == list_bytes("example", "other", "third")
+
+
+def test_a_list_removed_by_the_rollback_steps_leaves_the_config_key_deciding(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, {LIST: list_bytes("example")})) == 0
+    path = full.config.with_name(LIST)
+    (full.repo / "rules" / LIST).unlink()
+    revision = full.commit()
+    path.unlink()
+    capsys.readouterr()
+    assert full.pin(revision) == 0
+    assert f"{LIST}: forgotten" in capsys.readouterr().out
+    settings = load_settings(full.config)
+    assert recipient_list.listed(full.config, settings) == settings.config_recipients
+    assert settings.config_recipients
+
+
+def test_plain_sync_warns_of_a_nudge_member_the_list_leaves_out(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, {LIST: list_bytes("example", "other")})) == 0
+    text = full.config.read_text()
+    full.config.write_text(f'{text}[nudge]\nmembers = ["third"]\n')
+    capsys.readouterr()
+    assert full.sync() == 0
+    assert (
+        f"third is in [nudge] members of the sync config but missing from {LIST}, "
+        "so the nudge run fails\n"
+    ) in capsys.readouterr().err

@@ -33,7 +33,7 @@ class Settings:
     default_cwd: Path
     homes: dict[str, Path]
     schedule_file: Path | None = None
-    clock_recipients: frozenset[str] = frozenset()
+    config_recipients: frozenset[str] = frozenset()
     nudge: NudgeSettings | None = None
     antigravity_spore: AntigravitySpore | None = None
 
@@ -90,7 +90,7 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
     return Settings(
         homes=resolved_homes,
         schedule_file=schedule,
-        clock_recipients=frozenset(recipients),
+        config_recipients=frozenset(recipients),
         nudge=parse_nudge(data["nudge"]) if "nudge" in data else None,
         antigravity_spore=antigravity,
         **paths,
