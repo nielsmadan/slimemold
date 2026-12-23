@@ -239,7 +239,12 @@ class Dispatch:
                     intent, generation=self.backend.generation(slot.job.agent, view.live)
                 )
             self.journal.save(slot, intent)
-        elif intent.old and view.codex and intent.generation is None:
+        elif (
+            intent.old
+            and view.codex
+            and intent.generation is None
+            and view.cause != launch_cause(slot, intent)
+        ):
             if intent.old != view.live:
                 raise UncertainGeneration("cannot establish previous Codex launch generation")
             intent = replace(intent, generation=self.backend.generation(slot.job.agent, intent.old))

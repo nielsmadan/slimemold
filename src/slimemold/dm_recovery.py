@@ -19,6 +19,7 @@ from slimemold.clock_io import (
     message_object,
     rows,
 )
+from slimemold.codex_exit import CODEX_EXITS
 from slimemold.events import Sink, stamp
 from slimemold.journal import DAY, BusyError, message_id, tick_lock
 from slimemold.layout import valid_name
@@ -323,7 +324,7 @@ class Recovery:
                 if binding.get("session_id") is None:
                     self.note("not stopped", target=agent, reason="no confirmed exit")
                     return False
-                if matches[0]["harness"] == "codex":
+                if binding.get("detail") in CODEX_EXITS:
                     self.remaining(CODEX_SECONDS)
             payloads = {"agents": agents, "sessions": sessions}
             view = self.services.inspect(agent, observe=payloads.__getitem__)

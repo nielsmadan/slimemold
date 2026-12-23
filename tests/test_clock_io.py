@@ -81,6 +81,44 @@ def test_failed_pane_outcomes(
     assert (bool(view.blocked), view.failed_before_ready) == (blocked, retryable)
 
 
+@pytest.mark.parametrize(
+    ("configured", "detail", "gone", "blocked"),
+    [
+        ("claude", "app server exited", True, False),
+        ("claude", "app server exited", False, True),
+        ("pi", "thread no longer listed", True, False),
+        ("pi", "thread no longer listed", False, True),
+        ("codex", "process exited", False, False),
+    ],
+)
+def test_an_exit_is_judged_by_the_session_that_ended_after_a_harness_change(
+    configured: str, detail: str, gone: bool, blocked: bool
+) -> None:
+    view = snapshot(
+        "test",
+        listing({"state": "failed", "session_id": "old", "detail": detail}, configured),
+        {"sessions": []},
+        lambda _: gone,
+    )
+    assert bool(view.blocked) == blocked
+    if not blocked:
+        assert view.codex == (detail != "process exited")
+
+
+@pytest.mark.parametrize(
+    ("configured", "running", "codex"),
+    [("claude", "codex", True), ("codex", "claude", False), ("codex", "codex", True)],
+)
+def test_a_live_session_keeps_its_own_harness_after_a_change(
+    configured: str, running: str, codex: bool
+) -> None:
+    own = {"agent": "test", "session_id": "old", "reachable": True, "harness": running}
+    view = snapshot(
+        "test", listing({"state": "live", "session_id": "old"}, configured), {"sessions": [own]}
+    )
+    assert (view.live, view.codex) == ("old", codex)
+
+
 def test_codex_probe_needs_matching_server_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

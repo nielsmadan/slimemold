@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -399,6 +400,73 @@ def test_legacy_codex_record_without_teardown_evidence_defers(case: TickCase) ->
     assert case.tick() == 0
     assert json.loads(case.output[0])["status"] == "deferred"
     assert case.backend.launches == []
+
+
+class Bound(Fake):
+    def __init__(self, before: str, configured: str) -> None:
+        super().__init__()
+        self.before, self.configured = before, configured
+        self.binding: dict[str, object] = {"state": "live", "session_id": OLD, "cause": "manual"}
+        self.session: dict[str, object] | None = {"session_id": OLD, "harness": before}
+        self.outcomes: list[str] = []
+
+    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
+        row = {
+            "agent": agent,
+            "configured": True,
+            "harness": self.configured,
+            "binding": self.binding,
+        }
+        own = [self.session | {"agent": agent, "reachable": True}] if self.session else []
+        return snapshot(agent, {"agents": [row]}, {"sessions": own}, lambda _: self.exits)
+
+    def listed(self, timeout: float) -> frozenset[str]:
+        if self.exits and self.session and self.session["session_id"] == OLD:
+            detail = "app server exited" if self.before == "codex" else "process exited"
+            self.session = None
+            self.binding = {"state": "failed", "session_id": OLD, "detail": detail}
+        return frozenset({OLD} if self.session else ())
+
+    def launch(self, slot: Slot, intent: Intent) -> None:
+        cause = launch_cause(slot, intent)
+        self.launches.append(cause)
+        outcome = self.outcomes.pop(0) if self.outcomes else "ready"
+        if outcome == "pane closed":
+            detail = "start failed: the agent's tmux pane closed before it was ready"
+            self.binding = {
+                "state": "failed",
+                "session_id": None,
+                "cause": cause,
+                "detail": detail,
+            }
+            raise RuntimeError("pane closed before ready")
+        self.binding = {"state": "live", "session_id": NEW, "cause": cause}
+        self.session = {"session_id": NEW, "harness": self.configured}
+        if outcome == "reply lost":
+            raise TimeoutError("lost launch response")
+
+
+@pytest.mark.parametrize(
+    ("before", "configured"),
+    [("codex", "claude"), ("claude", "codex"), ("codex", "pi"), ("pi", "codex")],
+)
+@pytest.mark.parametrize(
+    ("outcome", "launches"), [("ready", 1), ("pane closed", 2), ("reply lost", 1)]
+)
+def test_a_restart_completes_across_a_harness_change(
+    case: TickCase, before: str, configured: str, outcome: str, launches: int
+) -> None:
+    backend = Bound(before, configured)
+    backend.outcomes = [outcome]
+    case.dispatch = replace(case.dispatch, backend=backend)
+    assert case.tick() == 0
+    assert backend.launches == [] and len(backend.notices) == 1
+    backend.exits = True
+    case.tick(1)
+    case.tick(2)
+    assert len(backend.launches) == launches
+    assert json.loads(case.journal.file("fired", case.slot).read_text())["session_id"] == NEW
+    assert case.journal.pending(case.slot) is None
 
 
 def test_teardown_can_follow_inventory_disappearance_in_same_tick(
