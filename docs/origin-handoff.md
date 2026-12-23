@@ -88,6 +88,10 @@ A pull request is recorded only when both of these hold.
 
 GitHub cannot tell two pull requests from the `dev` account in the same repository apart. Which one belongs to this attempt rests on the worker's own statement, as it does for `spore claim` from the other harnesses. The first claim of a pull request wins.
 
+A finished, dropped or retired attempt is never sent a claim prompt. A call that would send one for a finished or dropped attempt fails with `this attempt …; it cannot claim another pull request` and saves no new exchange, so after a refused `--retry` a plain `claim` still returns the earlier result. An accepted, unfinished attempt is still asked and then refused.
+
+GitHub answers a number that has no pull request with `data.repository.pullRequest` null and one error of type `NOT_FOUND` at path `["repository", "pullRequest"]`. Only that answer fails the claim with `GitHub found no pull request <owner>/<repo>#<number>`, and `--retry` works at once. Any other incomplete answer, including a null pull request without that error and `NOT_FOUND` for the repository (which can mean the token cannot see it), leaves the report staged as `GitHub returned an incomplete answer; try again`.
+
 The controller checks the whole set before it records any of it. A later exchange adds to the claims and never removes one, and a pull request already recorded stays claimed after it merges. A claim that was not made while the pull request was open cannot be made later, so the attempt can then only be dropped. The same holds for a claimed pull request that is closed without merging, because acceptance needs every claim merged.
 
 If GitHub is unreachable or `poll.toml` changed during the check, the report stays staged and the next plain `claim` checks it again without sending a message. In a repository with `owners`, the claim is stored in `dispatch.sqlite3` and then in `claims.json`. If the command stops between the two, run it again: it completes `claims.json` from the staged report, with or without the worker.

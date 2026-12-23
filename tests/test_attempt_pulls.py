@@ -50,6 +50,11 @@ REPO = "Example/Project"
 PULL = "https://github.com/example/project/pull/12"
 NEXT = "https://github.com/example/project/pull/13"
 ONE_HARNESS = pytest.mark.parametrize("worker", ["pi"], indirect=True)
+PULL_PATH = ["repository", "pullRequest"]
+NO_SUCH_PULL: dict[str, object] = {
+    "data": {"repository": {"pullRequest": None}},
+    "errors": [{"type": "NOT_FOUND", "path": PULL_PATH}],
+}
 
 
 @pytest.fixture
@@ -465,6 +470,23 @@ def test_a_config_named_on_the_command_line_cannot_widen_what_a_worker_may_claim
             "incomplete answer",
         ),
         ({"errors": [{}], "data": {"repository": {}}}, "incomplete answer"),
+        (NO_SUCH_PULL, "GitHub found no pull request example/project#12\n"),
+        ({"data": {"repository": {"pullRequest": None}}}, "incomplete answer"),
+        (
+            {
+                "data": {"repository": None},
+                "errors": [{"type": "NOT_FOUND", "path": ["repository"]}],
+            },
+            "incomplete answer",
+        ),
+        (
+            NO_SUCH_PULL | {"errors": [{"type": "FORBIDDEN", "path": PULL_PATH}]},
+            "incomplete answer",
+        ),
+        (
+            NO_SUCH_PULL | {"errors": [{"type": "NOT_FOUND", "path": PULL_PATH}, {}]},
+            "incomplete answer",
+        ),
     ],
 )
 def test_claim_refusals_leave_both_stores_untouched(

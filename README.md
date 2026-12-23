@@ -1035,7 +1035,8 @@ records the dispatching owner in `claims.json` for the poll. Before a first clai
 confirm the pull request was opened by the configured `dev` account at or after the attempt’s
 earliest recorded launcher start; if the evidence is unavailable, try again. This time comparison
 relies on the machine and GitHub clocks agreeing. It uses the same GitHub token environment
-variables as the poll. A shared-repository pull request already claimed
+variables as the poll. If GitHub reports that the repository has no pull request of that number,
+the claim is refused with `GitHub found no pull request owner/widgets#12`. A shared-repository pull request already claimed
 by any agent is refused. This check cannot distinguish a lead’s own
 pull request or another worker’s pull request opened after the attempt started, so a worker can
 still claim one by mistake.
