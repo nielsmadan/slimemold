@@ -262,6 +262,32 @@ def stopped(events: list[dict[str, object]], root: object) -> bool:
     )
 
 
+def all_turns_idle(events: list[dict[str, object]]) -> bool:
+    active: set[tuple[str, str, str]] = set()
+    for event in events:
+        session, root, binding = event.get("session"), event.get("root"), event.get("binding")
+        if (
+            not isinstance(session, str)
+            or not isinstance(root, str)
+            or not isinstance(binding, str)
+        ):
+            return False
+        key = (session, root, binding)
+        if event.get("event") == "PreInvocation":
+            active.add(key)
+        elif event.get("event") == "Stop" and event.get("idle") is True:
+            active.discard(key)
+    return not active
+
+
+def input_idle(events: list[dict[str, object]], after_event: int) -> bool:
+    return (
+        bool(events)
+        and all_turns_idle(events)
+        and stopped(events[after_event:], events[-1].get("root"))
+    )
+
+
 def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) -> object:
     directory = clock(home)[1]
     attempt = fixture_attempt(evidence)
@@ -278,7 +304,7 @@ def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) 
                 raw = stream.read(65537)
             if len(raw) > 65536:
                 return [], False
-            events = [json.loads(row) for row in raw.splitlines()][args.after_event :]
+            events = [json.loads(row) for row in raw.splitlines()]
             matches = origin.process is not None and all(
                 row.get("pid") == origin.process.pid
                 and row.get("started_at") == origin.process.started_at
@@ -290,10 +316,10 @@ def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) 
 
     def idle() -> bool:
         events, matches = activity()
-        return matches and bool(events) and stopped(events, events[-1].get("root"))
+        return matches and input_idle(events, args.after_event)
 
     events, matches = activity()
-    settled = matches and stopped(events, origin.session)
+    settled = matches and stopped(events[args.after_event :], origin.session)
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(home)}
     if not all(Path(path).is_absolute() for path in env["PATH"].split(os.pathsep)):
         raise ValueError("expected an explicit fixture PATH")

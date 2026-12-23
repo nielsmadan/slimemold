@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from origin_observer_fixture import stopped
+from origin_observer_fixture import input_idle, stopped
 from slimemold import attempt_origin, retirement_record
 from slimemold import attempt_origin_shutdown as close
 from slimemold.attempt_snapshot import inventory
@@ -193,6 +193,22 @@ def test_only_same_binding_self_root_idle_stop_after_invocation_settles() -> Non
         [pre, stop, {**stop, "session": "second", "root": "second"}],
     ):
         assert not stopped(events, "original")
+
+
+def test_event_offset_does_not_hide_another_conversations_unfinished_turn() -> None:
+    original: dict[str, object] = {
+        "event": "PreInvocation",
+        "root": "original",
+        "session": "original",
+        "binding": "A",
+        "invocation": 0,
+    }
+    other = {**original, "root": "other", "session": "other", "binding": "B"}
+    other_stop = {**other, "event": "Stop", "idle": True}
+    original_stop = {**original, "event": "Stop", "idle": True}
+    assert not input_idle([original, other, other_stop], 1)
+    assert not input_idle([original, {**original_stop, "binding": "X"}, other, other_stop], 2)
+    assert input_idle([original, original_stop, other, other_stop], 2)
 
 
 @pytest.mark.parametrize(
