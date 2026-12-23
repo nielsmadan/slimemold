@@ -40,7 +40,8 @@ class Case:
         return replay(
             self.directory,
             self.attempt,
-            Evidence(self.deadline - 1, self.board(), receipt, answer),
+            Evidence(self.board(), receipt, answer),
+            clock=lambda: self.deadline - 1,
         )
 
     def target(self) -> JSON:
@@ -143,7 +144,9 @@ def test_legacy_post_push_row_cannot_gain_credit(case: Case, mode: str) -> None:
     )
     still_waiting = case.tick(OK | {"messages": [sent | {"state": "confirmed"}]})
     assert still_waiting == legacy
-    expired = replay(case.directory, case.attempt, Evidence(case.deadline, case.board()))
+    expired = replay(
+        case.directory, case.attempt, Evidence(case.board()), clock=lambda: case.deadline
+    )
     assert (expired.state, expired.exchange.failure, expired.exchange.message_id) == (
         "failed",
         Failure.DEADLINE,
@@ -230,6 +233,7 @@ def test_exact_generation(
         ({"target": {"session_id": OTHER}}, Failure.TARGET),
         ({"target": {"harness": "pi"}}, Failure.TARGET),
         ({"target": {"kind": "agent"}}, Failure.TARGET),
+        ({"target": {"agent": "named-agent"}}, Failure.TARGET),
         (
             {
                 "target": {
@@ -316,12 +320,8 @@ def test_join_is_independent_of_receipt(case: Case, mode: str) -> None:
     failed = replay(
         case.directory,
         case.attempt,
-        Evidence(
-            case.deadline - 1,
-            board,
-            OK | {"message": case.msg(first.command, "confirmed")},
-            case.answer(first),
-        ),
+        Evidence(board, OK | {"message": case.msg(first.command, "confirmed")}, case.answer(first)),
+        clock=lambda: case.deadline - 1,
     )
     assert (failed.state, failed.exchange.failure, failed.session, failed.process) == (
         "failed",
@@ -331,9 +331,26 @@ def test_join_is_independent_of_receipt(case: Case, mode: str) -> None:
     )
 
 
+def test_valid_receipt_and_answer_cannot_settle_at_deadline(case: Case) -> None:
+    first = case.tick()
+    valid = Evidence(
+        case.board(), OK | {"message": case.msg(first.command, "confirmed")}, case.answer(first)
+    )
+    final = replay(case.directory, case.attempt, valid, clock=lambda: case.deadline)
+    assert (final.state, final.exchange.failure, final.exchange.message_id, final.command) == (
+        "failed",
+        Failure.DEADLINE,
+        None,
+        None,
+    )
+    assert case.tick(valid.receipt, valid.answer) == final
+
+
 def test_origin_alone_is_not_join(case: Case) -> None:
     for board in (None, {}, case.board(None), OK | {"participants": []}):
-        progress = replay(case.directory, case.attempt, Evidence(case.deadline - 1, board))
+        progress = replay(
+            case.directory, case.attempt, Evidence(board), clock=lambda: case.deadline - 1
+        )
         assert (progress.state, progress.session, progress.command) == ("waiting", SESSION, None)
 
 

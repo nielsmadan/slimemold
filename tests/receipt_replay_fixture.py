@@ -109,7 +109,6 @@ def main() -> None:
             clock(home)[1],
             args.attempt,
             Evidence(
-                time.time(),
                 board=read_input(home, args.board),
                 receipt=read_input(home, args.receipt),
                 answer=read_answer(home, args.answer),

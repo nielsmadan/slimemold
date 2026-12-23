@@ -1,5 +1,7 @@
 import re
 import sqlite3
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -72,7 +74,6 @@ class Answer:
 
 @dataclass(frozen=True)
 class Evidence:
-    now: float
     board: JSON | None = None
     receipt: JSON | None = None
     answer: Answer | None = None
@@ -188,7 +189,8 @@ def accept_receipt(
         (target, "session_id", origin.session),
         (target, "harness", origin.key[1]),
     )
-    if failure := mismatch(exchange, mid, fields):
+    failure = mismatch(exchange, mid, (*fields, (target, "agent", None)))
+    if failure is not None:
         return replace(exchange, failure=failure)
     if any(field not in obj for obj, field, _ in fields):
         return exchange
@@ -248,6 +250,8 @@ def replay(
     directory: Path,
     attempt: str,
     evidence: Evidence,
+    *,
+    clock: Callable[[], float] = time.time,
 ) -> Progress:
     checked_id(attempt, "attempt ID")
     with transaction(directory, initialize=False) as db:
@@ -257,7 +261,7 @@ def replay(
         exchange = load(db, attempt)
         command = None
         if not exchange.terminal():
-            updated, command = advance(origin, exchange, evidence)
+            updated, command = advance(origin, exchange, evidence, now=clock())
             if (
                 updated.message_id != exchange.message_id
                 and db.execute(
@@ -290,10 +294,12 @@ def advance(
     origin: OriginStart,
     exchange: Exchange,
     evidence: Evidence,
+    *,
+    now: float,
 ) -> tuple[Exchange, tuple[str, ...] | None]:
     if origin.failure is not None:
         return replace(exchange, failure=Failure.ORIGIN), None
-    if evidence.now >= origin.deadline:
+    if now >= origin.deadline:
         return replace(exchange, failure=Failure.DEADLINE), None
     try:
         has_join = joined(origin, evidence.board)
