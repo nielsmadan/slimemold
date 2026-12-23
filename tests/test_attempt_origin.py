@@ -4,6 +4,7 @@ import os
 import select
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,7 @@ from slimemold.attempt_start import (
 )
 from slimemold.dispatch import Request, begin_attempt, record_request, table_exists, transaction
 from slimemold.leftover_sessions import Generation
+from slimemold.origin_terminal import Identity, Pane, TerminalWitness
 from slimemold.private_terminal import PrivateTerminalSpawner, socket_id, stop_bootstrap
 from slimemold.self_exit import Process, processes
 from slimemold.sync import replace_file
@@ -733,6 +735,33 @@ def test_first_native_observation_survives_conflict(attempt: AttemptFixture) -> 
         "original native session recorded",
         process,
         str(record["native_session_id"]),
+    )
+
+
+def test_incomplete_terminal_write_does_not_save_a_native_observation(
+    attempt: AttemptFixture,
+) -> None:
+    f = attempt
+    terminal = TerminalWitness(
+        f.cwd / "origin.sock",
+        (1, 2),
+        100_000_001,
+        Pane(b"$1", b"%1", Identity(41, 40, 100_000_002), f"spore-{f.attempt}"),
+        Identity(42, 41, 100_000_003),
+        "/fixture/native",
+    )
+    with transaction(f.state, initialize=False) as db:
+        db.execute(attempt_origin.SCHEMA)
+        db.execute(attempt_origin.TERMINAL_SCHEMA)
+        db.execute(
+            "CREATE TRIGGER reject_terminal BEFORE INSERT ON attempt_origin_terminals "
+            "BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="fixture write failure"):
+        f.start(lambda *_: terminal)
+    publish(f.record, original(f, terminal.native.generation()))
+    assert f.retry().origin == attempt_origin.OriginProgress(
+        "waiting", "no observed native generation", None
     )
 
 

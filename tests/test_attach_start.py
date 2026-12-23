@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -415,13 +416,60 @@ def test_a_start_from_inside_an_agents_session_is_refused(
     assert desk.installed.wire.calls == []
 
 
-def test_an_agent_the_clock_may_not_message_is_not_started(
+def allow(desk: Desk, configured: str, installed: str) -> None:
+    desk.installed.config(configured)
+    policy = desk.installed.home.parent / "etc/slimemold/clock.toml"
+    _, marker = policy.read_text().split("\n", 1)
+    policy.write_text(f"clock_recipients = {installed}\n{marker}")
+
+
+UNLISTED = [
+    ('["birch"]', '["alder", "birch"]'),
+    ('["alder", "birch"]', '["birch"]'),
+    ('["alder"]', '["birch"]'),
+    ("[]", '["birch"]'),
+]
+
+
+@pytest.mark.parametrize(("configured", "installed"), UNLISTED)
+def test_an_agent_the_clock_may_not_message_is_started_as_the_clock(
+    desk: Desk, configured: str, installed: str
+) -> None:
+    allow(desk, configured, installed)
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert [asked["agent"] for asked in desk.installed.wire.launches] == ["alder"]
+    (launch,) = [call for call in desk.installed.wire.calls if call[:2] == ["bellhop", "launch"]]
+    assert launch[launch.index("--from") + 1] == "slimemold-clock"
+    assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+
+
+def test_an_agent_only_another_config_names_is_not_started(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.installed.config('["alder", "birch", "cedar"]')
+    config = desk.installed.home / ".config/slimemold/config.toml"
+    other = tmp_path / "other"
+    shutil.copytree(config.parent / "agents/alder", other / "agents/cedar")
+    shutil.copy(config, other)
+    assert main(["attach", "cedar", "--config", str(other / "config.toml")]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: cedar was not started: it is not an agent of the clock's own sync "
+        f"config, {config}\n"
+    )
+    assert desk.installed.wire.calls == []
+    assert not (desk.installed.state / HISTORY).exists()
+
+
+def test_a_sync_config_for_another_bellhop_starts_nothing(
     desk: Desk, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    desk.installed.config('["birch"]')
+    config = desk.installed.home / ".config/slimemold/config.toml"
+    config.write_text(config.read_text().replace("../bellhop/", "../other-bellhop/"))
     assert attach(desk, "alder") == attach_start.REFUSED
     assert capsys.readouterr().err == (
-        "slimemold attach: alder was not started: alder is not in clock_recipients\n"
+        "slimemold attach: alder was not started: bellhop_config does not match the current "
+        "bellhop instance\n"
     )
     assert desk.installed.wire.calls == []
 
@@ -487,6 +535,17 @@ def test_a_start_the_clock_has_due_now_holds_the_start(
     assert attach(desk, "alder") == attach_start.REFUSED
     assert f"the clock's scheduled {action} alder__" in capsys.readouterr().err
     assert desk.installed.wire.launches == []
+
+
+@pytest.mark.parametrize(("configured", "installed"), UNLISTED)
+def test_a_due_start_the_clock_may_not_make_does_not_hold_the_start(
+    desk: Desk, configured: str, installed: str
+) -> None:
+    allow(desk, configured, installed)
+    schedule(desk, f'{{"agent":"alder","action":"launch","cron":"{minute_now()}"}}')
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert noted(desk) == [("alder", "requested"), ("alder", "running")]
 
 
 GENERATION = CodexGeneration(server=11, pane="%9", pane_pid=12, terminal=13)

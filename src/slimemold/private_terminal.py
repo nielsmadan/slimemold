@@ -6,7 +6,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +40,29 @@ def socket_id(path: Path) -> tuple[int, int] | None:
     except FileNotFoundError:
         return None
     return (info.st_dev, info.st_ino) if stat.S_ISSOCK(info.st_mode) else None
+
+
+type TerminalClient = Callable[[Path, tuple[str, ...], float], subprocess.CompletedProcess[bytes]]
+
+
+def tmux_client(executable: str, cwd: Path, env: Mapping[str, str]) -> TerminalClient:
+    def run(
+        sock: Path, command: tuple[str, ...], deadline: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private terminal query timed out")
+        return subprocess.run(
+            (executable, "-S", str(sock), "-N", *command),
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=left,
+            check=False,
+        )
+
+    return run
 
 
 def stop_bootstrap(root: subprocess.Popen[bytes]) -> None:
@@ -111,20 +134,9 @@ class PrivateTerminalSpawner:
     def _client(
         self, sock: Path, command: tuple[str, ...], deadline: float
     ) -> subprocess.CompletedProcess[bytes]:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError(f"private {self._label} terminal startup timed out")
         try:
-            return subprocess.run(
-                (self._tmux, "-S", str(sock), "-N", *command),
-                cwd=self._cwd,
-                env=self._env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=left,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
+            return tmux_client(self._tmux, self._cwd, self._env)(sock, command, deadline)
+        except (TimeoutError, subprocess.TimeoutExpired):
             raise TimeoutError(f"private {self._label} terminal startup timed out") from None
 
     def _wait_for_server(

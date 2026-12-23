@@ -16,14 +16,17 @@ from uuid import uuid4
 import pytest
 
 from slimemold import origin_observer as observer
+from slimemold import origin_terminal
 from slimemold.attempt_origin import OriginStart
 from slimemold.private_terminal import PrivateTerminalSpawner
 from slimemold.resource_sample import ProcessReading
 from slimemold.self_exit import Process
 from test_origin_observer import contents, ready_file
 
-PANE = observer.Pane(b"$1", b"%1", observer.Identity(711, 710, 1_800_000_000_000_000))
-STAGE = observer.Identity(712, PANE.process.pid, 1_800_000_001_000_000)
+PANE = origin_terminal.Pane(
+    b"$1", b"%1", origin_terminal.Identity(711, 710, 1_800_000_000_000_000), "fixture"
+)
+STAGE = origin_terminal.Identity(712, PANE.process.pid, 1_800_000_001_000_000)
 
 
 @pytest.fixture
@@ -123,13 +126,13 @@ def test_observer_withholds_ack_without_current_matching_evidence(
     final_pass = False
     checked_stage = False
 
-    def current_pane() -> observer.Pane:
+    def current_pane() -> origin_terminal.Pane:
         changed = fault == ("pane-after-stage" if checked_stage else "pane-before-stage")
         return replacement if final_pass and changed else PANE
 
     with subprocess.Popen(["/bin/sleep", "10"], env={"PATH": os.defpath}) as child:
         try:
-            stage = observer.identity(child.pid)
+            stage = origin_terminal.identity(child.pid)
             seen = stage.generation()
             record = contents(handoff) | {"process": asdict(seen)}
             if fault == "wrong-deadline":
@@ -140,7 +143,7 @@ def test_observer_withholds_ack_without_current_matching_evidence(
                 record["process"] = asdict(replace(seen, started_at=seen.started_at + 1))
             path = ready_file(handoff, json.dumps(record).encode())
 
-            def probe(*_args: object) -> observer.Identity:
+            def probe(*_args: object) -> origin_terminal.Identity:
                 nonlocal checked_stage
                 checked_stage = True
                 return stage
@@ -162,12 +165,12 @@ def test_observer_withholds_ack_without_current_matching_evidence(
 
             monkeypatch.setattr(app, "_stage", probe)
             monkeypatch.setattr(app, "_acknowledge", publish)
-            monkeypatch.setattr(app, "_exec", Mock(return_value=seen))
+            monkeypatch.setattr(app, "_exec", Mock(return_value=stage))
             with handoff.directory() as directory:
                 outcome = app._observe(handoff, directory, (), budget(), current_pane)
             ack = handoff.path.with_name(handoff.ack_name)
             if fault is None:
-                assert outcome == seen and ack.read_bytes() == path.read_bytes()
+                assert outcome == stage and ack.read_bytes() == path.read_bytes()
             else:
                 assert (outcome, ack.exists()) == (None, False)
         finally:
@@ -200,7 +203,7 @@ def test_exec_returns_no_generation_when_the_kernel_witness_is_lost(
     )
     monkeypatch.setattr(observer, "executable_image", Mock(return_value=app.native))
     result = app._exec(queue, STAGE, budget(), lambda: True)
-    assert result == (STAGE.generation() if fault is None else None)
+    assert result == (STAGE if fault is None else None)
 
 
 @pytest.mark.parametrize("fault", ["foreign-server", "foreign-parent"])
@@ -213,13 +216,13 @@ def test_tmux_pane_must_belong_to_the_owned_server(
     server = PANE.process.parent
     listed_server = 999 if fault == "foreign-server" else server
     parent = 999 if fault == "foreign-parent" else server
-    output = f"{listed_server}|$1|%1|{PANE.process.pid}|0\n".encode()
-    monkeypatch.setattr(observer, "socket_id", Mock(return_value=source))
+    output = f"{listed_server}|$1|%1|{PANE.process.pid}|0|1|1|1|fixture\n".encode()
+    monkeypatch.setattr(origin_terminal, "socket_id", Mock(return_value=source))
     monkeypatch.setattr(
         app, "_client", Mock(return_value=subprocess.CompletedProcess((), 0, output))
     )
     monkeypatch.setattr(
-        observer, "identity", Mock(return_value=replace(PANE.process, parent=parent))
+        origin_terminal, "identity", Mock(return_value=replace(PANE.process, parent=parent))
     )
     with pytest.raises(ValueError, match=r"owned pane|child of the private terminal server"):
         app._pane(server, source, budget())
@@ -229,9 +232,9 @@ def test_process_of_another_uid_is_not_a_witness(monkeypatch: pytest.MonkeyPatch
     reading = ProcessReading(
         STAGE.pid, STAGE.parent, STAGE.birth_us, 0, 0, "foreign", os.getuid() + 1
     )
-    monkeypatch.setattr(observer, "read_process", Mock(return_value=reading))
+    monkeypatch.setattr(origin_terminal, "read_process", Mock(return_value=reading))
     with pytest.raises(ValueError, match="not owned by the observer account"):
-        observer.identity(STAGE.pid)
+        origin_terminal.identity(STAGE.pid)
 
 
 def test_ready_record_must_be_private(handoff: observer.Handoff) -> None:

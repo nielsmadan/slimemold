@@ -25,6 +25,7 @@ from slimemold.attempt_origin import (
 )
 from slimemold.codex_transport import executable_image
 from slimemold.leftover_sessions import Generation
+from slimemold.origin_terminal import Identity, Pane, TerminalWitness, identity, read_pane
 from slimemold.private_terminal import (
     CHILD_EXIT_SECONDS,
     START_SECONDS,
@@ -58,30 +59,6 @@ class Budget:
 
     def remaining(self) -> float:
         return max(0, min(self.unix - time.time(), self.monotonic - time.monotonic()))
-
-
-@dataclass(frozen=True)
-class Identity:
-    pid: int
-    parent: int
-    birth_us: int
-
-    def generation(self) -> Generation:
-        return Generation(self.pid, self.birth_us // 1_000_000)
-
-
-def identity(pid: int) -> Identity:
-    sample = read_process(pid)
-    if sample.uid != os.getuid():
-        raise ValueError("process is not owned by the observer account")
-    return Identity(pid, sample.parent, sample.started_us)
-
-
-@dataclass(frozen=True)
-class Pane:
-    session: bytes
-    pane: bytes
-    process: Identity
 
 
 def injected_arguments(block: bytes) -> tuple[bytes, ...]:
@@ -273,7 +250,7 @@ class OriginObserver(PrivateTerminalSpawner):
 
     def __call__(
         self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int
-    ) -> Generation | None:
+    ) -> TerminalWitness | None:
         budget = Budget.until(deadline)
         start = self._assignment(argv, environment, deadline)
         if not budget.remaining():
@@ -307,24 +284,32 @@ class OriginObserver(PrivateTerminalSpawner):
                 )
                 root = terminal.root
                 observed = original = None
+                server_birth = None
 
                 def pane() -> Pane:
-                    nonlocal original
+                    nonlocal original, server_birth
                     if root.poll() is not None:
                         raise ValueError("private terminal server exited")
                     current = self._pane(root.pid, terminal.source, budget)
-                    if (current.session, current.pane, current.process.pid) != (
+                    if (current.session, current.pane, current.process.pid, current.name) != (
                         terminal.session,
                         terminal.pane,
                         terminal.pane_pid,
+                        start.key[0],
                     ):
                         raise ValueError("private terminal launch pane changed")
                     if original is None:
                         original = current
+                        server_birth = identity(root.pid).birth_us
                     return current
 
                 try:
-                    observed = self._observe(handoff, directory, argv, budget, pane)
+                    native = self._observe(handoff, directory, argv, budget, pane)
+                    if native is None or original is None or server_birth is None:
+                        return None
+                    observed = TerminalWitness(
+                        self.socket, terminal.source, server_birth, original, native, self.native
+                    )
                     return observed
                 finally:
                     try:
@@ -408,27 +393,9 @@ class OriginObserver(PrivateTerminalSpawner):
         return start
 
     def _pane(self, server: int, source: tuple[int, int], budget: Budget) -> Pane:
-        if socket_id(self.socket) != source:
-            raise ValueError("private terminal socket changed")
-        result = self._client(
-            self.socket,
-            ("list-panes", "-a", "-F", "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}"),
-            time.monotonic() + min(1, budget.remaining()),
+        return read_pane(
+            self.socket, source, server, self._client, time.monotonic() + min(1, budget.remaining())
         )
-        row = re.fullmatch(
-            rb"([1-9][0-9]*)\|(\$[0-9]+)\|(%[0-9]+)\|([1-9][0-9]*)\|0\n", result.stdout
-        )
-        if (
-            result.returncode
-            or row is None
-            or int(row[1]) != server
-            or socket_id(self.socket) != source
-        ):
-            raise ValueError("private terminal does not contain one live owned pane")
-        pane = identity(int(row[4]))
-        if pane.parent != server:
-            raise ValueError("pane is not a child of the private terminal server")
-        return Pane(row[2], row[3], pane)
 
     def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
         if not (remaining := budget.remaining()):
@@ -458,7 +425,7 @@ class OriginObserver(PrivateTerminalSpawner):
         argv: tuple[str, ...],
         budget: Budget,
         pane: Callable[[], Pane],
-    ) -> Generation | None:
+    ) -> Identity | None:
         original = pane()
         while budget.remaining():
             try:
@@ -513,7 +480,7 @@ class OriginObserver(PrivateTerminalSpawner):
 
     def _exec(
         self, queue: ProcessQueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]
-    ) -> Generation | None:
+    ) -> Identity | None:
         if sys.platform != "darwin":
             return None
         saw_exec = False
@@ -537,5 +504,5 @@ class OriginObserver(PrivateTerminalSpawner):
                 if any(event.fflags & select.KQ_NOTE_EXIT for event in pending):
                     break
                 if not pending and budget.remaining():
-                    return stage.generation()
+                    return stage
         return None
