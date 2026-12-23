@@ -76,7 +76,7 @@ Deploy a build supporting a new rule **before** deploying the definitions change
 
 In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi and Claude Code sessions, run `slimemold exit` as a standalone Bash tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
 
-The caller must descend directly from a single live Bellhop schema-3 binding, optionally through system shells. The process start time must match. Inherited session IDs are ignored; the adapter socket is a discovery hint, not proof of ownership. Slime Mold checks its kernel-reported peer PID and matches the current native session ID. Missing adapters, stale or ambiguous bindings, and unknown schemas are refusals.
+The caller must descend directly from a single live Bellhop binding (schema 3 or 4), optionally through system shells. The process start time must match. Inherited session IDs are ignored; the adapter socket is a discovery hint, not proof of ownership. Slime Mold checks its kernel-reported peer PID and matches the current native session ID. Missing adapters, stale or ambiguous bindings, and unknown schemas are refusals.
 
 Adapters are opt-in at harness launch, not installed by `sync`:
 
