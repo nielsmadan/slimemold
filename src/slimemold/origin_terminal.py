@@ -2,6 +2,7 @@ import os
 import re
 import subprocess
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -123,6 +124,9 @@ def probe(witness: TerminalWitness, client: TerminalClient, deadline: float) -> 
             raise Mismatch("private terminal socket changed")
         return result if time.monotonic() < deadline else "unverified"
     except (Mismatch, ProcessLookupError):
+        with suppress(OSError, ValueError):
+            if time.monotonic() < deadline and native_status() == "native-exited":
+                return "native-exited" if time.monotonic() < deadline else "unverified"
         return "mismatch"
     except (OSError, ValueError, subprocess.SubprocessError):
         return "unverified"

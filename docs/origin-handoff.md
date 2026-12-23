@@ -56,9 +56,9 @@ The fixture's `ownership` action uses a read-only database transaction and read-
 | Result | Meaning |
 | --- | --- |
 | `owned` | The reservation, socket, server generation, one-session/one-pane topology, original supervisor and native generation, parent and image matched during this probe. |
-| `mismatch` | A checked identity or topology no longer matches. |
-| `native-exited` | A direct process lookup confirmed the pinned native PID is gone. This says nothing about the server, supervisor or other descendants. |
-| `unverified` | The evidence was missing, incomplete, unreadable, or the check did not finish in budget. Missing socket evidence and failed process reads do not prove native exit. |
+| `mismatch` | A checked identity or topology no longer matches, for example if the native process is still running but the socket is gone. |
+| `native-exited` | A direct process lookup confirmed the pinned native PID is gone, including if it exited during the topology probe. This says nothing about the server, supervisor or other descendants. |
+| `unverified` | The evidence was missing, incomplete, unreadable, or the check did not finish in budget. Failed process reads do not prove native exit. |
 
 The result is a snapshot, not permission to close. Any future close must establish the caller and action authorization separately, reload the attempt witness, and revalidate the socket, exact process births, parent relationships, image and topology at the point of action. The close must be guarded against races at the target, not sent on the strength of a previous `owned` result. Verify the pinned process generations independently after any such operation; a vanished socket is not proof of process exit.
 

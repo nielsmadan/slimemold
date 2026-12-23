@@ -30,14 +30,25 @@ def main(argv, env, home):
 
 if __name__ == '__main__':
 """
-FAILED_READ = """import runpy, sys
+PROBE_FAULT = """import runpy, sys
 from slimemold import origin_terminal
 
 def unavailable(pid):
     raise PermissionError('synthetic process read failure')
 
-origin_terminal.read_process = unavailable
-sys.argv = sys.argv[1:]
+def exited(pid):
+    raise ProcessLookupError('synthetic process exit')
+
+def socket_gone(path):
+    origin_terminal.read_process = exited
+    return None
+
+if sys.argv[1] == 'failed-read':
+    origin_terminal.read_process = unavailable
+else:
+    assert sys.argv[1] == 'exit-during-probe'
+    origin_terminal.socket_id = socket_gone
+sys.argv = sys.argv[2:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
 
@@ -81,8 +92,8 @@ def exercise_fixture(home: Path, tmux: str) -> None:
     directory = home / "state/slimemold/clock"
     deadline = str(int(time.time()) + 8)
 
-    def invoke(phase: str, *args: str, unavailable: bool = False) -> dict[str, object]:
-        prefix = ("-c", FAILED_READ) if unavailable else ()
+    def invoke(phase: str, *args: str, fault: str | None = None) -> dict[str, object]:
+        prefix = ("-c", PROBE_FAULT, fault) if fault is not None else ()
         result = subprocess.run(
             (sys.executable, *prefix, str(FIXTURE), phase, "--home", str(home), *args),
             env=env,
@@ -134,16 +145,20 @@ def exercise_fixture(home: Path, tmux: str) -> None:
         assert isinstance(bound, dict) and bound["state"] == "bound"
         assert bound["native_session_id"] == native_id
 
-        def check(state: str, *, unavailable: bool = False) -> None:
+        def check(state: str, *, fault: str | None = None) -> None:
             before = {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()}
-            assert invoke("ownership", unavailable=unavailable) == {
+            assert invoke("ownership", fault=fault) == {
                 "attempt_id": first["attempt_id"],
                 "ownership": state,
             }
             assert {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()} == before
 
-        check("owned")
-        check("unverified", unavailable=True)
+        for state, fault in (
+            ("owned", None),
+            ("unverified", "failed-read"),
+            ("native-exited", "exit-during-probe"),
+        ):
+            check(state, fault=fault)
         check_faults(directory, origin_socket, check, owned_tmux)
         check("owned")
 
@@ -151,7 +166,7 @@ def exercise_fixture(home: Path, tmux: str) -> None:
         owned_tmux("send-keys", "-t", pane, "C-c")
         wait_for_exit(pid)
         check("native-exited")
-        check("unverified", unavailable=True)
+        check("unverified", fault="failed-read")
 
         with transaction(directory, initialize=False) as db:
             db.execute("DROP TABLE attempt_origin_terminals")
@@ -209,6 +224,7 @@ def check_faults(
             "mismatch",
         ),
         ("UPDATE attempt_origin_terminals SET pane=x'2539393939'", "pane", "mismatch"),
+        ("UPDATE attempt_origin_terminals SET image='/bin/false'", "image", "mismatch"),
         (
             (
                 "UPDATE attempt_origin_terminals SET native_birth_us=native_birth_us "
