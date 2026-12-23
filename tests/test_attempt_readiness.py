@@ -404,24 +404,75 @@ def test_only_a_local_running_report_can_start_the_exchange(
 
 
 @pytest.mark.parametrize(
-    ("command", "bad_field", "bad_value"),
+    ("command", "bad_field", "bad_value", "reason"),
     [
-        ("hooklinesinker", "problems", ["inventory incomplete"]),
-        ("callboard", "warnings", ["participant lookup incomplete"]),
+        (
+            "hooklinesinker",
+            "problems",
+            [{"observedAt": "2026-12-22T10:04:41Z", "message": "hook input too large"}],
+            r"hooklinesinker sessions answered with problems, .* First: hook input too large$",
+        ),
+        (
+            "callboard",
+            "warnings",
+            ["lookup\x1b[2J" + "x" * 300, "another"],
+            r"callboard who answered with warnings, .* First: lookup\?\[2Jx{190}$",
+        ),
+        ("hooklinesinker", "problems", None, "incomplete native session report"),
+        ("hooklinesinker", "protocol", 2, "incomplete native session report"),
+        ("callboard", "warnings", "unreadable", "incomplete callboard who response"),
+        ("callboard", "status", "error", "incomplete callboard who response"),
     ],
 )
 def test_partial_inventory_is_retryable(
-    worker: Worker, command: str, bad_field: str, bad_value: list[str]
+    worker: Worker, command: str, bad_field: str, bad_value: object, reason: str
 ) -> None:
     def partial(args: tuple[str, ...]) -> JSON:
         data = worker.call(args)
         return {**data, bad_field: bad_value} if args[0] == command else data
 
-    with pytest.raises(ValueError, match="incomplete"):
+    with pytest.raises(ValueError, match=reason):
         check_readiness(worker.directory, worker.attempt, worker.deadline, partial)
     assert worker.keys == []
     assert worker.check().state == "waiting"
     assert worker.answer().state == "ready"
+
+
+def test_a_caller_lookup_with_warnings_names_the_check_to_retry(worker: Worker) -> None:
+    assert worker.check().state == "waiting"
+
+    def warned(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        return {**data, "warnings": ["a hook event was dropped"]} if "whoami" in args else data
+
+    reason = r"bellhop whoami answered with warnings, .* First: a hook event was dropped$"
+    with pytest.raises(ValueError, match=reason):
+        answer_startup(worker.directory, worker.attempt, worker.challenge, warned)
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+
+
+def test_a_send_with_warnings_is_retried_under_the_same_key(worker: Worker) -> None:
+    def warned(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        return {**data, "warnings": ["the drainer is slow"]} if args[1] == "send" else data
+
+    with pytest.raises(ValueError, match=r"bellhop send answered with warnings"):
+        check_readiness(worker.directory, worker.attempt, worker.deadline, warned)
+    assert worker.check().state == "waiting"
+    assert len(worker.keys) == 2
+    assert len(set(worker.keys)) == 1
+    assert worker.answer().state == "ready"
+
+
+def test_null_warnings_count_as_none(worker: Worker) -> None:
+    def unset(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        return {**data, "warnings": None} if args == ("callboard", "who", "--json") else data
+
+    assert check_readiness(worker.directory, worker.attempt, worker.deadline, unset) == Readiness(
+        "waiting", "waiting for startup reply", worker.sid
+    )
 
 
 def test_unsupported_report_row_cannot_verify_a_generation(worker: Worker) -> None:
