@@ -33,6 +33,7 @@ from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import Generation, LaunchKey, member, member_files
+from slimemold.origin_terminal import TerminalWitness
 from slimemold.self_exit import ancestors, processes
 
 STARTS = """
@@ -66,7 +67,9 @@ class LaunchPlan:
     terminal_role: Kind
 
 
-type ObserveOrigin = Callable[[tuple[str, ...], Mapping[str, str], int], Generation | None]
+type ObserveOrigin = Callable[
+    [tuple[str, ...], Mapping[str, str], int], Generation | TerminalWitness | None
+]
 
 
 @dataclass(frozen=True)

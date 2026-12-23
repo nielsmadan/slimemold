@@ -1,17 +1,23 @@
 import errno
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from slimemold.dispatch import table_exists, transaction
+from slimemold.attempt_members import require_attempt
+from slimemold.clock_io import child_environment
+from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.launch_records import MAX_RECORD
 from slimemold.leftover_sessions import Generation, LaunchKey, positive_int
+from slimemold.origin_terminal import Identity, Ownership, Pane, TerminalWitness, probe
+from slimemold.private_terminal import binary, tmux_client
 
 TABLE = "attempt_origin_starts"
 DIRECTORY_MODE = 0o700
@@ -26,6 +32,18 @@ CREATE TABLE IF NOT EXISTS attempt_origin_starts (
     CHECK ((pid IS NULL AND started_at IS NULL) OR
            (pid IS NOT NULL AND started_at IS NOT NULL AND pid > 0 AND started_at > 0)),
     CHECK (native_session_id IS NULL OR (pid IS NOT NULL AND failure IS NULL))
+) STRICT
+"""
+
+TERMINALS = "attempt_origin_terminals"
+TERMINAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_origin_terminals (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempt_origin_starts(attempt_id),
+    socket TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+    server_pid INTEGER NOT NULL, server_birth_us INTEGER NOT NULL,
+    session BLOB NOT NULL, pane BLOB NOT NULL, pane_pid INTEGER NOT NULL, pane_birth_us INTEGER NOT NULL,
+    native_pid INTEGER NOT NULL, native_parent INTEGER NOT NULL, native_birth_us INTEGER NOT NULL,
+    image TEXT NOT NULL
 ) STRICT
 """
 
@@ -204,7 +222,66 @@ def resolve(db: sqlite3.Connection, directory: Path, start: OriginStart) -> Orig
     return OriginProgress("waiting", detail, start.process)
 
 
-def remember(directory: Path, attempt: str, process: Generation | None) -> OriginProgress:
+def validate_terminal(start: OriginStart, terminal: TerminalWitness, process: Generation) -> None:
+    pane, native = terminal.pane, terminal.native
+    for value in (
+        terminal.source[1],
+        terminal.server,
+        terminal.server_birth_us,
+        pane.process.pid,
+        pane.process.birth_us,
+        native.pid,
+        native.parent,
+        native.birth_us,
+    ):
+        positive_int(value)
+    if (
+        start.key != (f"spore-{start.attempt}", "antigravity", start.attempt)
+        or pane.name != start.key[0]
+        or not terminal.socket.is_absolute()
+        or terminal.source[0] < 0
+        or re.fullmatch(rb"\$[0-9]+", pane.session) is None
+        or re.fullmatch(rb"%[0-9]+", pane.pane) is None
+        or terminal.server in {pane.process.pid, native.pid}
+        or (
+            native != pane.process
+            if native.pid == pane.process.pid
+            else native.parent != pane.process.pid
+        )
+        or not Path(terminal.image).is_absolute()
+        or native.generation() != process
+    ):
+        raise ValueError("private terminal witness does not match the origin reservation")
+
+
+def insert_terminal(db: sqlite3.Connection, attempt: str, terminal: TerminalWitness) -> None:
+    pane, native = terminal.pane, terminal.native
+    db.execute(TERMINAL_SCHEMA)
+    db.execute(
+        "INSERT INTO attempt_origin_terminals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            attempt,
+            str(terminal.socket),
+            *terminal.source,
+            terminal.server,
+            terminal.server_birth_us,
+            pane.session,
+            pane.pane,
+            pane.process.pid,
+            pane.process.birth_us,
+            native.pid,
+            native.parent,
+            native.birth_us,
+            terminal.image,
+        ),
+    )
+
+
+def remember(
+    directory: Path, attempt: str, observed: Generation | TerminalWitness | None
+) -> OriginProgress:
+    terminal = observed if isinstance(observed, TerminalWitness) else None
+    process = observed.native.generation() if isinstance(observed, TerminalWitness) else observed
     with transaction(directory, initialize=False) as db:
         start = stored(db, attempt)
         if start is None:
@@ -221,5 +298,74 @@ def remember(directory: Path, attempt: str, process: Generation | None) -> Origi
                 "UPDATE attempt_origin_starts SET pid=?,started_at=? WHERE attempt_id=?",
                 (positive_int(process.pid), positive_int(process.started_at), attempt),
             )
+            if terminal is not None:
+                validate_terminal(start, terminal, process)
+                insert_terminal(db, attempt, terminal)
             start = OriginStart(attempt, start.key, start.deadline, process)
         return resolve(db, directory, start)
+
+
+def saved_terminal(db: sqlite3.Connection, attempt: str) -> TerminalWitness | None:
+    start = stored(db, attempt)
+    if start is None or start.process is None or not table_exists(db, TERMINALS):
+        return None
+    require_attempt(db, attempt)
+    row = db.execute(
+        "SELECT socket,device,inode,server_pid,server_birth_us,session,pane,pane_pid,pane_birth_us,"
+        "native_pid,native_parent,native_birth_us,image FROM attempt_origin_terminals WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    if row is None:
+        return None
+    (
+        socket,
+        device,
+        inode,
+        server,
+        birth,
+        session,
+        pane,
+        supervisor,
+        supervisor_birth,
+        pid,
+        parent,
+        native_birth,
+        image,
+    ) = row
+    terminal = TerminalWitness(
+        Path(socket),
+        (device, inode),
+        birth,
+        Pane(session, pane, Identity(supervisor, server, supervisor_birth), start.key[0]),
+        Identity(pid, parent, native_birth),
+        image,
+    )
+    validate_terminal(start, terminal, start.process)
+    return terminal
+
+
+def ownership(directory: Path, attempt: str, socket: Path, env: Mapping[str, str]) -> Ownership:
+    deadline = time.monotonic() + 2
+
+    def load_terminal() -> TerminalWitness | None:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private terminal verification timed out")
+        with transaction(directory, initialize=False, read_only=True, timeout=left) as db:
+            return saved_terminal(db, attempt)
+
+    try:
+        checked_id(attempt, "attempt ID")
+        terminal = load_terminal()
+        if terminal is None:
+            return "unverified"
+        if terminal.socket != socket:
+            return "mismatch"
+        require_private_directory(socket.parent.lstat())
+        client = tmux_client(binary("tmux", env), socket.parent, child_environment(env))
+        result = probe(terminal, client, deadline)
+        if result in ("owned", "native-exited") and terminal != load_terminal():
+            return "unverified"
+        return result if time.monotonic() < deadline else "unverified"
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return "unverified"
