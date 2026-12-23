@@ -160,6 +160,7 @@ from slimemold.store import (
     recording,
     window,
 )
+from slimemold.sync import Settings as SyncSettings
 from slimemold.sync import load_settings, replace_file, synchronize
 from slimemold.tick import Dispatch, TickExpired, tick
 
@@ -1172,17 +1173,35 @@ def cycle_clock(*, needs_pause: bool) -> CycleClock:
 
 
 def cycle_services(paths: ClockPaths, policy: service_policy.ClockPolicy) -> CycleClock:
-    store = binding_store(paths.env)
     settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
     recipients = policy.recipients & settings.clock_recipients
     if not recipients:
         raise Refused("no configured clock_recipients are allowed by the installed policy")
+    return clock_for(paths, policy, settings, recipients)
+
+
+def attach_services(
+    paths: ClockPaths, policy: service_policy.ClockPolicy, agent: str
+) -> CycleClock:
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    if all(known.name != agent for known in load_agents(settings.agents_dir)):
+        raise Refused(f"it is not an agent of the clock's own sync config, {config}")
+    return clock_for(paths, policy, settings, frozenset({agent}))
+
+
+def clock_for(
+    paths: ClockPaths,
+    policy: service_policy.ClockPolicy,
+    settings: SyncSettings,
+    agents: frozenset[str],
+) -> CycleClock:
     if (paths.config_home / "bellhop/config.toml").resolve() != settings.bellhop_config.resolve():
         raise Refused("bellhop_config does not match the current bellhop instance")
     return CycleClock(
         paths,
-        store,
-        Services(paths.env, recipients),
+        binding_store(paths.env),
+        Services(paths.env, agents),
         policy.pause_marker,
         settings.default_cwd,
         settings.agents_dir,
@@ -1461,9 +1480,10 @@ def attach_edges(store: Path) -> attach_start.Edges:
     )
 
 
-def attach_jobs(paths: ClockPaths) -> list[Job]:
+def attach_jobs(paths: ClockPaths, policy: service_policy.ClockPolicy, agent: str) -> list[Job]:
     settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
-    if settings.schedule_file is None:
+    clock_starts = agent in policy.recipients & settings.clock_recipients
+    if settings.schedule_file is None or not clock_starts:
         return []
     return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
 
@@ -1485,16 +1505,12 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
             f"this shell reads Bellhop's sessions from {yours}, but the clock starts agents "
             f"through {clocks}; run attach without a different HOME or XDG_STATE_HOME"
         )
-    clock = cycle_services(paths, policy)
-    try:
-        clock.services.check_recipient(agent)
-    except ValueError as exc:
-        raise Refused(str(exc)) from None
+    clock = attach_services(paths, policy, agent)
     with cycle_lock(paths):
         if cycle_request_start.pending(paths.state_dir):
             raise Refused("the clock is starting the fleet after a shutdown on request")
         try:
-            jobs = attach_jobs(paths)
+            jobs = attach_jobs(paths, policy, agent)
         except (OSError, ValueError) as exc:
             raise Refused(f"the clock's schedule could not be read ({printable(exc)})") from None
         records = attach_start.Records(clock.services, jobs, Journal(paths.state_dir))
