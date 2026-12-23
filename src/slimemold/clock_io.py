@@ -239,12 +239,19 @@ class Services:
         if self.clock_recipients is not None and agent not in self.clock_recipients:
             raise ValueError(f"{agent} is not in clock_recipients")
 
-    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
+    def inspect(
+        self,
+        agent: str,
+        prior: Intent | None = None,
+        *,
+        observe: Callable[[str], JSON] | None = None,
+    ) -> Snapshot:
         self.check_recipient(agent)
+        lookup = observe or (lambda kind: self.call("bellhop", kind))
         return snapshot(
             agent,
-            self.call("bellhop", "agents"),
-            self.call("bellhop", "sessions"),
+            lookup("agents"),
+            lookup("sessions"),
             lambda sid: (
                 self.gone(prior.generation)
                 if prior and prior.old == sid and prior.generation

@@ -3,7 +3,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
@@ -125,7 +125,13 @@ class Journal:
         path = self.file("pending", slot)
         return Intent.load(path) if path.exists() else None
 
-    def pending_restarts(self, agent: str, apart_from: Slot | None = None) -> Iterator[Intent]:
+    def pending_restarts(
+        self,
+        agent: str,
+        apart_from: Slot | None = None,
+        *,
+        read_text: Callable[[Path], str] | None = None,
+    ) -> Iterator[Intent]:
         directory = self.root / "pending"
         try:
             paths = list(directory.iterdir())
@@ -139,7 +145,9 @@ class Journal:
                 and (apart_from is None or path != self.file("pending", apart_from))
                 and not (self.root / "fired" / path.name).is_file()
             ):
-                intent = Intent.load(path)
+                intent = (
+                    Intent.load(path) if read_text is None else Intent.decode(read_text(path), path)
+                )
                 if intent.action == "restart" and intent.old is not None:
                     yield intent
 

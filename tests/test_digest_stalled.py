@@ -9,7 +9,7 @@ import pytest
 
 from slimemold import cli, poll_stalled, stalled_probe, work
 from slimemold.alerts import lock as alerts_lock
-from slimemold.clock_io import ServiceError
+from slimemold.clock_io import BOARD_SECONDS, JSON, ServiceError, Services
 from slimemold.digest_stalled import DAY, Overdue
 from test_digest_standing import CROWD, HEADING, full, text
 from test_poll_stalled import HOUR, Clock
@@ -41,6 +41,25 @@ class DigestClock(Clock):
             self.after_read()
             return result
 
+        def empty_recovery(_: Services, *args: str, timeout: float = BOARD_SECONDS) -> JSON:
+            assert args[:5] == (
+                "callboard",
+                "--as",
+                "slimemold-clock",
+                "admin",
+                "recovery-candidates",
+            )
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "candidates": [],
+                "next_cursor": None,
+                "incomplete": False,
+                "skipped": [],
+            }
+
+        patch.setattr(Services, "call", empty_recovery)
         patch.setattr(cli, "datetime", Date)
         patch.setattr(work, "read_tasks", read)
 

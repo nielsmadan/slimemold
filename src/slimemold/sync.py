@@ -38,7 +38,11 @@ class Settings:
 
 
 def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return parse_settings(path, path.read_text(encoding="utf-8"), account_home=account_home)
+
+
+def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -> Settings:
+    data = tomllib.loads(text)
     fields = ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
     optional = {"homes", "schedule_file", "clock_recipients", "nudge", "antigravity_spore"}
     if unknown := data.keys() - {*fields, *optional}:
