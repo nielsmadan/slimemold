@@ -31,6 +31,7 @@ def main(argv, env, home):
 if __name__ == '__main__':
 """
 PROBE_FAULT = """import runpy, sys
+from types import SimpleNamespace
 from slimemold import origin_terminal
 
 def unavailable(pid):
@@ -43,11 +44,22 @@ def socket_gone(path):
     origin_terminal.read_process = exited
     return None
 
-if sys.argv[1] == 'failed-read':
-    origin_terminal.read_process = unavailable
-else:
-    assert sys.argv[1] == 'exit-during-probe'
-    origin_terminal.socket_id = socket_gone
+read_pane = origin_terminal.read_pane
+
+def late_pane(socket, source, server, client, deadline):
+    pane = read_pane(socket, source, server, client, deadline)
+    origin_terminal.time = SimpleNamespace(monotonic=lambda: deadline)
+    return pane
+
+match sys.argv[1]:
+    case 'failed-read':
+        origin_terminal.read_process = unavailable
+    case 'exit-during-probe':
+        origin_terminal.socket_id = socket_gone
+    case 'expired-probe':
+        origin_terminal.read_pane = late_pane
+    case other:
+        raise AssertionError(other)
 sys.argv = sys.argv[2:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
@@ -157,6 +169,7 @@ def exercise_fixture(home: Path, tmux: str) -> None:
             ("owned", None),
             ("unverified", "failed-read"),
             ("native-exited", "exit-during-probe"),
+            ("unverified", "expired-probe"),
         ):
             check(state, fault=fault)
         check_faults(directory, origin_socket, check, owned_tmux)
