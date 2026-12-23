@@ -209,7 +209,10 @@ def held_by(row: JSON, notice: Notice) -> Route:
     if row.get("lead") != notice.to:
         return Route(LEAD, "its holder was dispatched by another lead")
     key = row.get("launch_key")
-    if isinstance(key, list) and key[1:2] and key[1] in UNADDRESSED:
+    # Only an original-session attempt holds a claim without ordinary readiness.
+    if row.get("readiness") == "unobserved" or (
+        isinstance(key, list) and key[1:2] and key[1] in UNADDRESSED
+    ):
         return Route(LEAD, "its holder's harness cannot be written to by session")
     if row.get("state") != "live":
         return Route(DEFER, "its holder is not verified ready")

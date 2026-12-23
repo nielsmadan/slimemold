@@ -186,6 +186,10 @@ def observe_merged_acceptance(db: sqlite3.Connection, task: Task) -> Completion 
     encoded = _accepted_evidence(db, task, "merged")
     if encoded is None:
         return None
+    return merged_completion(db, task, encoded)
+
+
+def merged_completion(db: sqlite3.Connection, task: Task, encoded: str) -> Completion:
     try:
         evidence = json.loads(encoded, object_pairs_hook=_unique_evidence)
     except (ValueError, RecursionError):

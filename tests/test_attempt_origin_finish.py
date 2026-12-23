@@ -17,6 +17,7 @@ from slimemold import attempt_origin_shutdown as shutdown
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_drop import record_drop
 from slimemold.attempt_finish import origin_finish_receipt
+from slimemold.attempt_origin_exchange import ObservedReport, State
 from slimemold.attempt_receipt import Answer, Evidence, Exchange, replay
 from slimemold.clock_io import JSON
 from slimemold.dispatch import table_exists, transaction
@@ -259,13 +260,30 @@ def test_worker_drop_report_needs_the_records_exact_decision(
     assert (result.receipt is not None) == correct_decision
 
 
-def test_native_merged_report_is_explicitly_blocked(origin: FinishedOrigin) -> None:
+def test_merged_report_waits_for_the_leads_verified_acceptance(origin: FinishedOrigin) -> None:
     origin.enter()
     origin.step()
-    origin.tail(*origin.report(outcome="merged"))
-    assert replace(origin.step(), challenge=None) == finish.Result(
-        "failed", "origin merged finish is blocked: no verified origin claim path"
+    evidence = {"https://github.com/Example/Repo/pull/1/": "a" * 40}
+    origin.tail(*origin.report(outcome="merged", evidence=evidence))
+    result = origin.step()
+    assert (result.state, result.detail) == (
+        "waiting",
+        "missing completion evidence for this task attempt",
     )
+    assert result.report is not None
+    assert result.report.evidence == {"https://github.com/example/repo/pull/1": "a" * 40}
+    assert origin.receipt() is None
+
+
+@pytest.mark.parametrize("evidence", [{}, {"distinct": "2"}, {"not-a-url": "a" * 40}])
+def test_merged_report_needs_pull_requests_with_merge_commits(
+    origin: FinishedOrigin, evidence: dict[str, str]
+) -> None:
+    origin.enter()
+    origin.step()
+    origin.tail(*origin.report(outcome="merged", evidence=evidence))
+    assert origin.step().state == "failed"
+    assert origin.receipt() is None
 
 
 def test_wrong_receipt_target_fails_even_with_a_completed_report(origin: FinishedOrigin) -> None:
@@ -435,7 +453,7 @@ def test_concurrent_reissues_of_the_same_challenge_get_one_successor(
         origin.directory, origin.app, origin.call, lambda: origin.now
     )
 
-    def reissue() -> finish.State:
+    def reissue() -> State:
         return controller._begin(origin.attempt, LEAD, retry=first.challenge)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -545,10 +563,10 @@ def test_retry_disowns_an_observation_of_the_previous_challenge(
 
     def race(
         self: finish.FinishController,
-        state: finish.State,
+        state: State,
         exchange: Exchange,
         cursor: Cursor,
-        observed: finish.ObservedReport | None = None,
+        observed: ObservedReport | None = None,
     ) -> finish.Result:
         if observed is not None and not paused.is_set():
             paused.set()
@@ -584,10 +602,10 @@ def test_in_flight_report_cannot_replace_the_first_receipt(
 
     def race(
         self: finish.FinishController,
-        state: finish.State,
+        state: State,
         exchange: Exchange,
         cursor: Cursor,
-        observed: finish.ObservedReport | None = None,
+        observed: ObservedReport | None = None,
     ) -> finish.Result:
         if not paused.is_set():
             paused.set()
