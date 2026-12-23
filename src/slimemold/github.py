@@ -4,6 +4,7 @@ import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -142,6 +143,8 @@ def post(body: bytes, token: str) -> bytes:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
             return bytes(response.read())
     except urllib.error.HTTPError as exc:
+        with suppress(Exception):
+            exc.close()
         if exc.code in (401, 403, 404):
             raise ValueError(f"GitHub refused the query with HTTP {exc.code}") from None
         raise Answered(f"GitHub answered HTTP {exc.code}") from None

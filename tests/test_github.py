@@ -2,6 +2,7 @@ import copy
 import http.client
 import io
 import json
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -548,14 +549,74 @@ def test_a_value_that_cannot_be_a_token_is_refused_by_name_only(token: str) -> N
 
 
 def failing(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
-    def fail(request: object, timeout: float) -> None:
-        try:
-            raise failure
-        finally:
-            if isinstance(failure, urllib.error.HTTPError):
-                failure.close()
+    def fail(*_: object, **__: object) -> None:
+        raise failure
 
     monkeypatch.setattr(urllib.request, "urlopen", fail)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected", "message"),
+    [
+        (401, ValueError, "GitHub refused the query with HTTP 401"),
+        (403, ValueError, "GitHub refused the query with HTTP 403"),
+        (404, ValueError, "GitHub refused the query with HTTP 404"),
+        (502, github.Answered, "GitHub answered HTTP 502"),
+    ],
+)
+def test_post_closes_http_error_without_reading_body(
+    monkeypatch: pytest.MonkeyPatch, code: int, expected: type[Exception], message: str
+) -> None:
+    class Body(io.BytesIO):
+        reads = 0
+        closes = 0
+
+        def read(self, *_: object) -> bytes:
+            self.reads += 1
+            return super().read()
+
+        def close(self) -> None:
+            self.closes += 1
+            super().close()
+
+    body = Body(b"private body")
+    failure = urllib.error.HTTPError("u", code, "private reason", Message(), body)
+    failing(monkeypatch, failure)
+    with pytest.raises(expected) as raised:
+        github.post(b"{}", "secret")
+    assert type(raised.value) is expected
+    assert str(raised.value) == message
+    assert body.closed
+    assert body.reads == 0
+    assert body.closes == 1
+
+
+def test_post_suppresses_http_error_cleanup_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Body:
+        reads = 0
+        closes = 0
+
+        def read(self, *_: object) -> bytes:
+            self.reads += 1
+            return b"private body"
+
+        def close(self) -> None:
+            self.closes += 1
+            raise RuntimeError("private cleanup canary")
+
+    body = Body()
+    failure = urllib.error.HTTPError("u", 401, "private reason", Message(), body)  # type: ignore[arg-type]
+    failing(monkeypatch, failure)
+    with pytest.raises(ValueError) as raised:
+        github.post(b"{}", "secret")
+    assert type(raised.value) is ValueError
+    assert str(raised.value) == "GitHub refused the query with HTTP 401"
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert "private cleanup canary" not in rendered
+    assert "private reason" not in rendered
+    assert "private body" not in rendered
+    assert body.reads == 0
+    assert body.closes == 1
 
 
 @pytest.mark.parametrize(
