@@ -126,6 +126,20 @@ def prepare_role(directory: Path, root: Path, name: str) -> Path:
     return role
 
 
+def read_profile(root: Path, name: str) -> Profile:
+    entry = tomllib.loads(read_source(root / "spores/profiles.toml")).get(name)
+    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
+        raise ValueError(f"unknown or invalid dispatch profile: {name}")
+    return Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+
+
+def require_native_start(settings: Settings) -> None:
+    if settings.antigravity_spore is None:
+        raise ValueError("Antigravity spore start requires [antigravity_spore] configuration")
+    if host_platform != "darwin":
+        raise ValueError("unsupported spore start harness: antigravity (requires Darwin)")
+
+
 def launcher_for(
     directory: Path, env: Mapping[str, str], request: Request, attempt: str
 ) -> FleetLauncher:
@@ -135,11 +149,7 @@ def launcher_for(
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
-    spores = root / "spores"
-    entry = tomllib.loads(read_source(spores / "profiles.toml")).get(request.profile)
-    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
-        raise ValueError(f"unknown or invalid dispatch profile: {request.profile}")
-    profile = Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+    profile = read_profile(root, request.profile)
     harness = profile.harness
     name = f"spore-{attempt}"
     spawner: type[CodexSpawner | PiSpawner | ClaudeSpawner] | None
@@ -153,7 +163,8 @@ def launcher_for(
         case "claude":
             spawner = ClaudeSpawner
             socket_name = claude_socket_name(name)
-        case "antigravity" if host_platform == "darwin" and settings.antigravity_spore is not None:
+        case "antigravity":
+            require_native_start(settings)
             spawner = None
             socket_name = f"agy-{attempt}.tmux"
         case _:

@@ -33,6 +33,10 @@ slimemold spore start RECEIPT --wait
 
 `spore start` reserves exactly one launch after start policy admits it. This uses the private terminal observer and the ac acknowledgement barrier below. Retrying with the same receipt uses the original deadline and reservation, even when launcher configuration went away. A lost native witness cannot be recovered from a later receipt alone. Once the root is bound, the controller sends a keyed check and verifies the warning-free Bellhop receipt and the exact native reply in the original root's transcript. The worker replies in plain text as instructed; `spore answer` remains the startup path for Pi, Claude and Codex.
 
+If `spore start --wait` reports a native observation timeout, retry with the same dispatch receipt. The retry checks the existing attempt; it does not relaunch the worker, extend its original deadline, or resend a startup check whose Bellhop message ID was saved.
+
+Before rolling back to a build that predates configured Antigravity startup, remove `[antigravity_spore]` from `slimemold/config.toml`. Older builds reject the section and cannot resume a configured Antigravity attempt.
+
 ## Configured diagnosis and exit
 
 Run these commands from the original named dispatch lead's session after startup is ready:

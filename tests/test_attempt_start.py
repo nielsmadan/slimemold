@@ -287,13 +287,17 @@ def test_antigravity_profile_refused_before_invoking_wrapper(tmp_path: Path) -> 
     )
     shim(f.path / "bin/fleet-antigravity", "touch launched")
     request = dispatch(f, "candidate")
-    error = f.controller("spore", "start", request, ok=False)
-    assert "unsupported spore start harness: antigravity" in error["error"]
-    assert f.controller("spore", "start", request, ok=False) == error
+    with tempfile.TemporaryDirectory(prefix="task-", dir="/tmp") as runtime:
+        f.env["BELLHOP_RUNTIME_DIR"] = runtime
+        error = f.controller("spore", "start", request, ok=False)
+        assert "requires [antigravity_spore] configuration" in error["error"]
+        assert f.controller("spore", "start", request, ok=False) == error
     with transaction(f.state, initialize=False, read_only=True) as db:
         assert (
-            db.execute("SELECT name FROM sqlite_schema WHERE name='attempt_starts'").fetchone()
-            is None
+            db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN ('attempt_starts', 'attempt_origin_starts')"
+            ).fetchall()
+            == []
         )
     assert not (f.path / "launched").exists()
 

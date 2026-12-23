@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from slimemold import (
+    accept_merges,
     agy_transcript,
     attempt_finish,
     attempt_origin,
@@ -22,10 +23,10 @@ from slimemold import (
     spore_start,
 )
 from slimemold.attempt_readiness import saved_exchange
-from slimemold.attempt_start import ObserveOrigin, recorded_start
+from slimemold.attempt_start import ObserveOrigin, recorded_start, start_for_readiness
 from slimemold.bindings import BINDINGS_FILE
 from slimemold.clock_io import JSON
-from slimemold.dispatch import transaction
+from slimemold.dispatch import begin_attempt, transaction
 from slimemold.origin_observer import OriginProgram
 from slimemold.origin_terminal import Identity, Pane, TerminalWitness
 from slimemold.self_exit import Process
@@ -414,7 +415,7 @@ def test_original_reply_only_credits_the_configured_origin(
     ("scenario", "error"),
     [
         ("unsupported", "unsupported spore start harness: antigravity"),
-        ("unconfigured", "unsupported spore start harness: antigravity"),
+        ("unconfigured", "requires [antigravity_spore] configuration"),
         ("configured", "the Bellhop runtime path is too long for the Antigravity terminal socket"),
     ],
 )
@@ -443,6 +444,52 @@ def test_origin_only_validates_socket_when_supported_and_configured(
             ).fetchall()
             == []
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("public-home", "original-session directory is not private"),
+        ("linked-home", "expected a canonical dedicated antigravity home"),
+        ("other-wrapper", "fleet-antigravity must resolve to the configured ac fleet launcher"),
+        ("other-agy", "Antigravity launch PATH does not resolve the configured agy entry"),
+    ],
+)
+def test_cli_refuses_untrusted_origin_launch_configuration(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[str, str],
+) -> None:
+    fault, error = case
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    match fault:
+        case "public-home":
+            site.app.chmod(0o755)
+        case "linked-home":
+            backing = site.app.parent / "real"
+            backing.mkdir()
+            moved = site.app.rename(backing / "antigravity")
+            site.app.symlink_to(moved, target_is_directory=True)
+        case "other-wrapper":
+            site.wrapper.unlink()
+            site.wrapper.symlink_to("/usr/bin/false")
+        case "other-agy":
+            site.agy.unlink()
+            site.agy.symlink_to("/usr/bin/false")
+            config = site.config.read_text().replace(
+                f"native_entry={json.dumps(str(site.agy))}",
+                f"native_entry={json.dumps(sys.executable)}",
+            )
+            site.config.write_text(config)
+    monkeypatch.setattr(spore_start, "OriginObserver", lambda *_: pytest.fail("created observer"))
+    receipt = site.dispatch(capsys)
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert error in capsys.readouterr().err
+    attempt = begin_attempt(site.directory, receipt).id
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert attempt_origin.stored(db, attempt) is None
 
 
 def test_policy_denies_before_an_origin_can_launch(
@@ -505,6 +552,74 @@ def test_lost_witness_write_cannot_relaunch_or_rebind(
     assert site.launches == [(attempt, deadline, witness)]
 
 
+def test_configured_start_does_not_adopt_fixture_reservation(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    attempt = begin_attempt(site.directory, receipt).id
+    original = attempt_origin.OriginStart(
+        attempt, (f"spore-{attempt}", "antigravity", attempt), int(time.time()) + 60
+    )
+    with transaction(site.directory, initialize=False) as db:
+        attempt_origin.reserve(db, site.directory, original)
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert "different original-session reservation mode" in capsys.readouterr().err
+    assert site.launches == []
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert attempt_origin.stored(db, attempt) == original
+        assert attempt_origin.managed_home(db, attempt) is None
+
+
+def test_fixture_start_does_not_adopt_configured_reservation(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    assert cli.main(["spore", "start", receipt]) == 0
+    ((attempt, deadline, witness),) = site.launches
+    with pytest.raises(ValueError, match="different original-session reservation mode"):
+        start_for_readiness(
+            site.directory,
+            receipt,
+            lambda *_: pytest.fail("prepared fixture launch"),
+            deadline=deadline + 30,
+            origin_only=True,
+        )
+    assert site.launches == [(attempt, deadline, witness)]
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert attempt_origin.managed_home(db, attempt) == site.app
+        assert attempt_origin.saved_terminal(db, attempt) == witness
+
+
+def test_retire_rechecks_lead_after_observing_original_processes_gone(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    attempt = site.start_ready(capsys)
+
+    def gone(_pid: int) -> None:
+        site.caller_pid = 1
+        raise ProcessLookupError
+
+    monkeypatch.setattr(attempt_origin_shutdown, "read_process", gone)
+    assert cli.main(["spore", "retire", attempt]) == 1
+    assert "expected exactly one bound session" in capsys.readouterr().err
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert db.execute(
+            "SELECT kind, exited_at FROM attempt_origin_shutdowns WHERE attempt_id=?", (attempt,)
+        ).fetchone() == ("retire", None)
+
+
 def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
     tmp_path: Path,
     runtime: Path,
@@ -514,6 +629,20 @@ def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
     attempt = site.start_ready(capsys)
     site.config.unlink()
+    monkeypatch.setattr(accept_merges, "accept_merges", lambda *_: pytest.fail("checked merge"))
+    assert (
+        cli.main(
+            [
+                "spore",
+                "accept",
+                attempt,
+                "--merged",
+                "https://github.com/example/repo/pull/1",
+            ]
+        )
+        == 1
+    )
+    assert "cannot accept merged work" in capsys.readouterr().err
     site.new_exchange()
     finish = ["spore", "finish", "--attempt", attempt]
     plain = {
@@ -571,6 +700,17 @@ def test_early_retire_does_not_send_input_or_certify_a_partial_exit(
     assert cli.main(retire) == 1
     assert "expected exactly one bound session" in capsys.readouterr().err
     site.caller_pid = 200
+    with pytest.raises(
+        ValueError, match="configured original terminals support exit verification only"
+    ):
+        attempt_origin_shutdown.shutdown(
+            site.directory,
+            attempt_origin_shutdown.Action(attempt, "retire"),
+            lambda: "lead",
+            attempt_origin_shutdown.Input(
+                runtime / "owned.tmux", {}, lambda: pytest.fail("probed idle for terminal input")
+            ),
+        )
     site.check_exit(retire, capsys, monkeypatch, attempt)
     assert cli.main(start) == 1
     assert "this attempt has a retirement request" in capsys.readouterr().err
