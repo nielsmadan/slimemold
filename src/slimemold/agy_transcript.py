@@ -106,18 +106,22 @@ def completed(row: JSON, kind: str, source: str) -> bool:
 
 
 def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
+    return completed_reply(tail, envelope) == reply
+
+
+def completed_reply(tail: bytes | None, envelope: str) -> str | None:
     if tail is None or not tail.endswith(b"\n"):
-        return False
+        return None
     try:
         *prelude, user_line, model_line, _ = tail.rsplit(b"\n", 3)
         if prelude and not all(finished_non_user_row(record(line)) for line in BytesIO(prelude[0])):
-            return False
+            return None
         user, model = record(user_line), record(model_line)
     except (TypeError, ValueError, RecursionError):
-        return False
-    content = user.get("content")
+        return None
+    content, reply = user.get("content"), model.get("content")
     request = f"<USER_REQUEST>\n{envelope}\n</USER_REQUEST>"
-    return (
+    if (
         completed(user, "USER_INPUT", "USER_EXPLICIT")
         and isinstance(content, str)
         and (
@@ -129,5 +133,7 @@ def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
         )
         and completed(model, "PLANNER_RESPONSE", "MODEL")
         and "tool_calls" not in model
-        and model.get("content") == reply
-    )
+        and isinstance(reply, str)
+    ):
+        return reply
+    return None

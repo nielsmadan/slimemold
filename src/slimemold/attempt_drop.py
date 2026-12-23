@@ -5,7 +5,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from slimemold.attempt_finish import Completion, Dropped, Task
+from slimemold.attempt_finish import Completion, Dropped, Task, origin_finish_receipt
 from slimemold.dispatch import checked_id, transaction
 from slimemold.retirement_record import require_not_retired
 
@@ -72,7 +72,7 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
             if prior[1] != reason:
                 raise ValueError("attempt already has a different drop decision")
             return checked_id(prior[0], "drop decision")
-        if (
+        if origin_finish_receipt(db, attempt) is not None or (
             "attempt_finishes" in tables
             and db.execute(
                 "SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)
@@ -100,16 +100,20 @@ def dropped(db: sqlite3.Connection, attempt: str) -> bool:
 
 def observe_drop(directory: Path, task: Task) -> Completion | None:
     with transaction(directory, initialize=False, read_only=True) as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_drops'"
-        ).fetchone():
-            return None
-        row = db.execute(
-            "SELECT d.decision FROM attempt_drops d JOIN attempts a USING(attempt_id) "
-            "JOIN requests q USING(receipt) "
-            "WHERE d.attempt_id=? AND q.project=? AND q.task=? AND q.lead=?",
-            (task.attempt_id, task.project, task.task, task.lead),
-        ).fetchone()
+        return read_drop(db, task)
+
+
+def read_drop(db: sqlite3.Connection, task: Task) -> Completion | None:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_drops'"
+    ).fetchone():
+        return None
+    row = db.execute(
+        "SELECT d.decision FROM attempt_drops d JOIN attempts a USING(attempt_id) "
+        "JOIN requests q USING(receipt) "
+        "WHERE d.attempt_id=? AND q.project=? AND q.task=? AND q.lead=?",
+        (task.attempt_id, task.project, task.task, task.lead),
+    ).fetchone()
     if row is None:
         return None
     decision = checked_id(row[0], "drop decision")
