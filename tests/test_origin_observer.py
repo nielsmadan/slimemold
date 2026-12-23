@@ -77,6 +77,8 @@ def test_exact_ready_is_echoed_without_replacing_an_ack(handoff: observer.Handof
         {"deadline": 1_900_000_001},
         {"phase_nonce": "incomplete"},
         {"process": {"pid": 712.0, "started_at": 1_800_000_000}},
+        {"process": {"pid": 713, "started_at": 1_800_000_000}},
+        {"process": {"pid": 712, "started_at": 1_800_000_001}},
         {"extra": 1},
     ],
 )
