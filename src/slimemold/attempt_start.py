@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import overload
 from uuid import UUID
 
-from slimemold import codex_start_failure, failed_start, service_policy
+from slimemold import attempt_origin, codex_start_failure, failed_start, service_policy
 from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
@@ -66,6 +66,9 @@ class LaunchPlan:
     terminal_role: Kind
 
 
+type ObserveOrigin = Callable[[tuple[str, ...], Mapping[str, str], int], Generation | None]
+
+
 @dataclass(frozen=True)
 class FleetLauncher:
     profiles: Mapping[str, Profile]
@@ -73,6 +76,7 @@ class FleetLauncher:
     runtime: Path
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     claude_mcp_config: Path | None = None
+    observe_origin: ObserveOrigin | None = None
 
 
 type LauncherSource = FleetLauncher | Callable[[Request, str], FleetLauncher]
@@ -83,6 +87,35 @@ class StartResult:
     attempt_id: str
     launch: PinnedLaunch | None
     held: service_policy.StartDecision | None = None
+    origin: attempt_origin.OriginProgress | None = None
+
+
+@dataclass(frozen=True)
+class PreparedOrigin:
+    start: attempt_origin.OriginStart
+    argv: tuple[str, ...]
+    observe: ObserveOrigin
+
+
+def wrapper_args(request: Request, profile: Profile, role: Path) -> tuple[tuple[str, ...], str]:
+    if (
+        not role.is_absolute()
+        or not valid_name(role.stem)
+        or not role.is_file()
+        or role.is_symlink()
+    ):
+        raise ValueError("expected an absolute task role file named for the worker")
+    if not all(
+        value.strip() and value.isprintable() and not value.startswith("-")
+        for value in (profile.model, profile.effort)
+    ):
+        raise ValueError("invalid dispatch launcher profile")
+    args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
+    message = (
+        f"Your assigned Callboard handle is {role.stem}.\n"
+        f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
+    )
+    return args, message
 
 
 def plan(  # noqa: PLR0913
@@ -94,23 +127,9 @@ def plan(  # noqa: PLR0913
     *,
     claude_mcp_config: Path | None = None,
 ) -> LaunchPlan:
-    if (
-        not role.is_absolute()
-        or not valid_name(role.stem)
-        or not role.is_file()
-        or role.is_symlink()
-    ):
-        raise ValueError("expected an absolute task role file named for the worker")
-    if profile.harness not in ("codex", "pi", "claude") or not all(
-        value.strip() and value.isprintable() and not value.startswith("-")
-        for value in (profile.model, profile.effort)
-    ):
+    if profile.harness not in ("codex", "pi", "claude"):
         raise ValueError("invalid dispatch launcher profile")
-    args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
-    message = (
-        f"Your assigned Callboard handle is {role.stem}.\n"
-        f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
-    )
+    args, message = wrapper_args(request, profile, role)
     if profile.harness == "claude":
         if (
             claude_mcp_config is None
@@ -240,17 +259,20 @@ def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> Sta
     return _start_waiting(directory, receipt, launcher, deadline=None)
 
 
-def start_for_readiness(
+def start_for_readiness(  # noqa: PLR0913
     directory: Path,
     receipt: str,
     launcher: LauncherSource,
     *,
     deadline: int,
     lead: str | None = None,
+    origin_only: bool = False,
 ) -> StartResult:
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected a positive readiness deadline")
-    return _start_waiting(directory, receipt, launcher, deadline=deadline, lead=lead)
+    return _start_waiting(
+        directory, receipt, launcher, deadline=deadline, lead=lead, origin_only=origin_only
+    )
 
 
 @dataclass(frozen=True)
@@ -294,23 +316,36 @@ def readiness_deadline(
     return exchange.deadline
 
 
-def _start_waiting(
+def _start_waiting(  # noqa: PLR0913
     directory: Path,
     receipt: str,
     source: LauncherSource,
     *,
     deadline: int | None,
     lead: str | None = None,
+    origin_only: bool = False,
 ) -> StartResult:
     attempt_id = begin_attempt(directory, receipt, lead=lead).id
     if isinstance(source, FleetLauncher):
         launcher = source
     else:
-        pending = _try_start(directory, receipt, attempt_id, None, deadline)
+        pending = _try_start(
+            directory, receipt, attempt_id, None, deadline, origin_only=origin_only
+        )
         if isinstance(pending, StartResult):
             return pending
         launcher = source(pending, attempt_id)
-    return _try_start(directory, receipt, attempt_id, launcher, deadline)
+    prepared = _try_start(
+        directory, receipt, attempt_id, launcher, deadline, origin_only=origin_only
+    )
+    if isinstance(prepared, StartResult):
+        return prepared
+    start = prepared.start
+    observed = None
+    if time.time() < start.deadline:
+        observed = prepared.observe(prepared.argv, start.environment(directory), start.deadline)
+    progress = attempt_origin.remember(directory, attempt_id, observed)
+    return StartResult(attempt_id, None, origin=progress)
 
 
 def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] | None:
@@ -352,35 +387,114 @@ def record_refusal(
                 )
 
 
-@overload
-def _try_start(
-    directory: Path, receipt: str, attempt_id: str, launcher: FleetLauncher, deadline: int | None
-) -> StartResult: ...
+def request_for(db: sqlite3.Connection, receipt: str) -> Request:
+    row = db.execute(
+        "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
+    ).fetchone()
+    return Request(*row)
+
+
+def prepare_origin(  # noqa: PLR0913
+    db: sqlite3.Connection,
+    directory: Path,
+    attempt: str,
+    receipt: str,
+    launcher: FleetLauncher | None,
+    *,
+    deadline: int | None,
+    marked: bool,
+    origin_only: bool,
+) -> StartResult | PreparedOrigin | Request | None:
+    origin = attempt_origin.stored(db, attempt)
+    if not origin_only:
+        if origin is not None or (launcher is not None and launcher.observe_origin is not None):
+            raise ValueError("original-session handoff does not support readiness")
+        return None
+    if marked:
+        raise ValueError("attempt already has a legacy startup reservation")
+    if origin is not None:
+        return StartResult(attempt, None, origin=attempt_origin.resolve(db, directory, origin))
+    if dropped(db, attempt):
+        raise ValueError("the lead dropped this attempt before startup")
+    request = request_for(db, receipt)
+    if launcher is None:
+        db.rollback()
+        return request
+    profile = launcher.profiles.get(request.profile)
+    if (
+        profile is None
+        or profile.harness != "antigravity"
+        or launcher.observe_origin is None
+        or launcher.role.stem != f"spore-{attempt}"
+        or deadline is None
+    ):
+        raise ValueError("invalid managed original-session launcher")
+    args, message = wrapper_args(request, profile, launcher.role)
+    decision = service_policy.installed_start_decision()
+    if decision.decision != "allowed":
+        return StartResult(attempt, None, decision)
+    start = attempt_origin.OriginStart(
+        attempt, (launcher.role.stem, profile.harness, attempt), deadline
+    )
+    attempt_origin.reserve(db, directory, start)
+    return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
 
 
 @overload
 def _try_start(
-    directory: Path, receipt: str, attempt_id: str, launcher: None, deadline: int | None
+    directory: Path,
+    receipt: str,
+    attempt_id: str,
+    launcher: FleetLauncher,
+    deadline: int | None,
+    *,
+    origin_only: bool,
+) -> StartResult | PreparedOrigin: ...
+
+
+@overload
+def _try_start(
+    directory: Path,
+    receipt: str,
+    attempt_id: str,
+    launcher: None,
+    deadline: int | None,
+    *,
+    origin_only: bool,
 ) -> StartResult | Request: ...
 
 
-def _try_start(
+def _try_start(  # noqa: PLR0913
     directory: Path,
     receipt: str,
     attempt_id: str,
     launcher: FleetLauncher | None,
     deadline: int | None,
-) -> StartResult | Request:
+    *,
+    origin_only: bool,
+) -> StartResult | PreparedOrigin | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
     saved_deadline = None
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
-        if existing:
+        if existing and not origin_only:
             if deadline is not None:
                 load_exchange(db, attempt_id, None)
             return StartResult(attempt_id, existing)
         row = recorded_start(db, attempt_id)
+        origin = prepare_origin(
+            db,
+            directory,
+            attempt_id,
+            receipt,
+            launcher,
+            deadline=deadline,
+            marked=row is not None or existing is not None,
+            origin_only=origin_only,
+        )
+        if origin is not None:
+            return origin
         if row is None and dropped(db, attempt_id):
             raise ValueError("the lead dropped this attempt before startup")
         if deadline is not None:
@@ -389,10 +503,7 @@ def _try_start(
                 return readiness
             saved_deadline = readiness
         if row is None:
-            data = db.execute(
-                "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
-            ).fetchone()
-            request = Request(*data)
+            request = request_for(db, receipt)
             if launcher is None:
                 # Bind the deadline and start marker together after preparation.
                 db.rollback()
