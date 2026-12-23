@@ -2,12 +2,14 @@ import argparse
 import json
 import os
 import pwd
+import subprocess
 import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 
 from origin_observer_fixture import clock, inside
+from slimemold.attempt_observed import Call, Controller
 from slimemold.attempt_origin import (
     OriginStart,
     read_record,
@@ -15,6 +17,7 @@ from slimemold.attempt_origin import (
     require_private_directory,
     reserve,
 )
+from slimemold.attempt_readiness import rejected_push
 from slimemold.attempt_receipt import Answer, Evidence, replay
 from slimemold.clock_io import JSON
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
@@ -80,6 +83,52 @@ def read_answer(home: Path, path: Path | None) -> Answer | None:
     )
 
 
+def live_commands(home: Path, app: Path, transport_state: Path) -> Call:
+    env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "TMPDIR": str(home),
+        "TZ": "UTC",
+        "XDG_STATE_HOME": str(clock(home)[0]),
+        "XDG_CONFIG_HOME": str(home / "config"),
+        "XDG_DATA_HOME": str(home / "data"),
+        "XDG_CACHE_HOME": str(home / "cache"),
+        "BELLHOP_RUNTIME_DIR": str(home / "bellhop"),
+    }
+    if not all(Path(path).is_absolute() for path in env["PATH"].split(os.pathsep)):
+        raise ValueError("expected an explicit fixture PATH")
+    for key, path in env.items():
+        if key.startswith("XDG_") or key == "BELLHOP_RUNTIME_DIR":
+            env[key] = str(inside(home, Path(path)))
+
+    def run(argv: tuple[str, ...], timeout: float) -> JSON | None:
+        service_env = env
+        if argv[0] == "hooklinesinker":
+            service_env = env | {"HOME": str(app)}
+        elif argv[0] == "bellhop":
+            service_env = env | {"XDG_STATE_HOME": str(transport_state)}
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=home,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            data = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        if isinstance(data, dict) and (
+            result.returncode == 0 or (argv[:2] == ("bellhop", "send") and rejected_push(data))
+        ):
+            return data
+        return None
+
+    return run
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Isolated, file-backed startup receipt replay")
     parser.add_argument("--home", type=Path, required=True)
@@ -90,6 +139,10 @@ def main() -> None:
     step.add_argument("--attempt", required=True)
     for key in ("board", "receipt", "answer"):
         step.add_argument(f"--{key}", type=Path)
+    observe = commands.add_parser("observe", help="observe the original native startup exchange")
+    observe.add_argument("--attempt", required=True)
+    observe.add_argument("--app-home", type=Path, required=True)
+    observe.add_argument("--bellhop-state", type=Path, required=True)
     args = parser.parse_args()
     require_private_directory(args.home.lstat())
     home = args.home.resolve(strict=True)
@@ -104,6 +157,17 @@ def main() -> None:
             parser.error("seed needs a positive lifetime")
         attempt = seed(home, int(time.time()) + args.seconds)
         payload = {"attempt": attempt, "origin": "synthetic", "session": SESSION}
+    elif args.command == "observe":
+        app = inside(home, args.app_home)
+        transport = inside(home, args.bellhop_state)
+        if app == home or not app.is_dir() or not transport.is_dir():
+            parser.error("observe requires a private app home and Bellhop state within the fixture")
+        controller = Controller(clock(home)[1], app, live_commands(home, app, transport))
+        payload = {
+            "attempt": args.attempt,
+            "mode": "observed-answer",
+            **asdict(controller.step(args.attempt)),
+        }
     else:
         progress = replay(
             clock(home)[1],
