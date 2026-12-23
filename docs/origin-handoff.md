@@ -1,6 +1,6 @@
 # Original native session handoff (fixture only)
 
-The Antigravity startup handoff binds the first native root to a dispatch attempt and an independently observed CLI process. It does not prove that the process is still alive or that the conversation joined Callboard. Installed `slimemold spore start` does not admit Antigravity. The handoff does not deliver messages, answer a startup challenge, settle a calling root, or close the terminal. A Bellhop logical message ID, its delivery receipt and a keyed startup answer remain separate evidence. The [receipt replay fixture](#receipt-replay) exercises delivery and answer against the saved handoff without admitting a dispatcher profile.
+The Antigravity startup handoff binds the first native root to a dispatch attempt and an independently observed CLI process. It does not prove that the process is still alive or that the conversation joined Callboard. Installed `slimemold spore start` does not admit Antigravity. The handoff does not deliver messages, answer a startup challenge, settle a calling root, or close the terminal. A Bellhop logical message ID, its delivery receipt and a keyed startup answer remain separate evidence. The [receipt replay](#receipt-replay) and [observed answer](#observed-answer) fixtures exercise delivery and answer against the saved handoff without admitting a dispatcher profile.
 
 ## Launcher inputs
 
@@ -163,3 +163,31 @@ lifecycle retire --after-event "$before"
 ```
 
 Retry the same action and check that the receipt is unchanged. For the changed-root case, send `/new` in the fixture, run a second loopback invocation, and check its self-root `Stop(true)` uses a different UUID and binding on the same native PID/birth. Verify terminal exit without crediting its stop to the original root. For negative cases, hold the loopback response, type without pressing Enter, or move the original socket out of the way. Each must leave the witnessed processes live and the request pending. The fixture driver can release the response, remove its own draft or restore its socket, then retry. To exercise interruption, stop the fixture controller after it saves `submitting` but before the key write and verify a fresh controller does not resend. After the fixture owner exits that terminal separately, retry verifies its processes gone without changing the submission result. To test action-time refusal, enter copy mode after the controller checks the pane but before its guarded tmux command; all three processes should remain live. A lost tmux reply can instead leave all three gone and submission still unverified. Run the prior controller's `recover` command against the same state and compare the bound UUID and generation.
+
+## Observed answer
+
+The isolated `receipt_replay_fixture.py observe` controller doesn't take board, receipt or answer files. It queries Callboard and Hooklinesinker, requiring the exact handle and the unique local running root at the saved native UUID and independently observed PID/start second. It opens only that root's canonical `transcript_full.jsonl` under the fixture app home, which must be the path Hooklinesinker reports. It does not infer a root from the latest event or a process from the Bellhop receipt.
+
+Bellhop's public send/status JSON does not expose its transcript cursor. Before sending, the controller commits its own cursor: canonical path, device/inode, length and SHA-256 of the entire newline-terminated prefix. It only accepts a stable regular file of at most 8 MiB. It commits the exact prompt and expected reply with the challenge; neither is regenerated on recovery. Old `step` exchanges keep their original wording and cannot acquire a cursor retroactively. Observed exchanges refuse supplied replay evidence.
+
+The controller asks for one plain-text line (`STARTUP_ANSWER <handle> <challenge>`). The original turn can finish after the cursor: completed non-user rows can precede the startup input. The suffix must end with the only explicit user input, with the controller's Bellhop ID, sender and exact prompt, immediately followed by one completed model planner response whose entire content is that line. Tool calls, including native `tool_calls` on a planner response, echoes, partial rows and competing turns do not count.
+
+A warning-free, confirmed status for the exact saved ID and target generation is required in the same step as the answer. The controller rechecks the live binding and transcript outside the dispatch write transaction. A short transaction then compares the saved origin, exchange and cursor and checks the original clock before recording readiness. If another controller changed the state, the observer returns that state instead of writing stale evidence. A confirmed receipt on its own remains waiting. Ready is a historical startup proof, not continued evidence of liveness.
+
+Run the independent synthetic matrix (including a subprocess fixture with separate controllers):
+
+```sh
+timeout 90 uv run --locked pytest -q tests/test_attempt_observed.py tests/test_attempt_receipt.py
+```
+
+For paired native QA, use the same disposable origin home as above with agy 1.6.2 and a loopback-only model. Use isolated Callboard and Hooklinesinker state and the Bellhop build with the generation pin (`537563e53af05decd12e7ddd727073b5d8698315` was used for scratch QA; this is not a production pairing). Put the matching fixture commands on an absolute `fixture_path`. Keep the same environment, app home, and private Bellhop state on every call. If the paired fixture uses a separate Bellhop state, let it read the disposable Hooklinesinker registry there as well. After the native origin binds and Callboard joins, run repeatedly from the checkout:
+
+```sh
+timeout 15 env -i HOME="$case_home" PATH="$fixture_path" XDG_STATE_HOME="$case_home/state" \
+  .venv/bin/python tests/receipt_replay_fixture.py --home "$case_home" observe \
+  --attempt "$attempt" --app-home "$app_home" --bellhop-state "$bellhop_state"
+```
+
+Hold the loopback model's first task reply until the cursor is durable and verify that it lands after the cursor. Hold the startup answer separately until a call reports `delivered: true` and `state: waiting`. Then release the exact line and use a new controller process; it should report `ready` for the same ID and deadline. In a separate fresh home, return the wrong challenge and confirm that the completed reply leaves the controller waiting. Do not copy data from a live session. Capture before/after progress and the loopback model/effort with synthetic data only.
+
+If a controller dies before saving the send result, the next call uses the original cursor, exact message text and same Bellhop key to recover the stored receipt without a second push. Once the ID is durable, the controller only calls status for it. This relies on reusing the same Bellhop store and its idempotency contract. A valid ID returned just after the deadline is retained for diagnosis without crediting its delivery or answer. A missing or replaced transcript or changed prefix cannot establish an answer; the controller never moves the boundary forward. This is intentionally specific to the tested native transcript format and a private fixture home. It is not authentication against a local writer who can forge the harness transcript or edit controller state. The fixture establishes neither settlement nor finish, exit, or production admission.
