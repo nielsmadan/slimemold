@@ -36,7 +36,11 @@ def store_identity(directory: Path) -> tuple[int, int] | None:
 
 
 def read_report(
-    args: tuple[str, ...], env: Mapping[str, str], remaining: Callable[[], float]
+    args: tuple[str, ...],
+    env: Mapping[str, str],
+    remaining: Callable[[], float],
+    *,
+    allow_error: Callable[[JSON], bool] | None = None,
 ) -> JSON:
     data = bytearray()
     with subprocess.Popen(
@@ -54,7 +58,8 @@ def read_report(
                     raise ValueError("native session report is too large")
             else:
                 raise TimeoutError("native session report timed out")
-            if command.wait(timeout=remaining()):
+            code = command.wait(timeout=remaining())
+            if code and (code != 1 or allow_error is None):
                 raise ValueError("native session report failed")
         finally:
             if command.poll() is None:
@@ -62,6 +67,8 @@ def read_report(
     reply = json.loads(data)
     if not isinstance(reply, dict):
         raise TypeError("invalid native session report")
+    if code and allow_error is not None and not allow_error(reply):
+        raise ValueError("native session report failed")
     return reply
 
 

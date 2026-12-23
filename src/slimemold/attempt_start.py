@@ -6,10 +6,16 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import overload
+from typing import Literal, overload
 from uuid import UUID
 
-from slimemold import attempt_origin, codex_start_failure, failed_start, service_policy
+from slimemold import (
+    attempt_observed,
+    attempt_origin,
+    codex_start_failure,
+    failed_start,
+    service_policy,
+)
 from slimemold.attempt_drop import dropped
 from slimemold.attempt_members import (
     PinnedLaunch,
@@ -80,9 +86,11 @@ class FleetLauncher:
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     claude_mcp_config: Path | None = None
     observe_origin: ObserveOrigin | None = None
+    origin_app_home: Path | None = None
 
 
 type LauncherSource = FleetLauncher | Callable[[Request, str], FleetLauncher]
+type StartMode = Literal["ordinary", "fixture-origin", "configured"]
 
 
 @dataclass(frozen=True)
@@ -274,7 +282,12 @@ def start_for_readiness(  # noqa: PLR0913
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected a positive readiness deadline")
     return _start_waiting(
-        directory, receipt, launcher, deadline=deadline, lead=lead, origin_only=origin_only
+        directory,
+        receipt,
+        launcher,
+        deadline=deadline,
+        lead=lead,
+        mode="fixture-origin" if origin_only else "ordinary",
     )
 
 
@@ -292,12 +305,44 @@ def advance_startup(  # noqa: PLR0913
     *,
     deadline: int,
     lead: str | None = None,
+    origin_call: attempt_observed.Call | None = None,
 ) -> StartupProgress:
-    start = start_for_readiness(directory, receipt, launcher, deadline=deadline, lead=lead)
+    if type(deadline) is not int or deadline <= 0:
+        raise ValueError("expected a positive readiness deadline")
+    start = _start_waiting(
+        directory,
+        receipt,
+        launcher,
+        deadline=deadline,
+        lead=lead,
+        mode="ordinary" if origin_call is None else "configured",
+    )
     if start.held is not None:
         return StartupProgress(start.attempt_id, start.held)
-    status = check_readiness(directory, start.attempt_id, deadline, call)
+    if start.origin is not None and origin_call is not None:
+        status = observed_readiness(directory, start.attempt_id, start.origin, origin_call)
+    else:
+        status = check_readiness(directory, start.attempt_id, deadline, call)
     return StartupProgress(start.attempt_id, status)
+
+
+def observed_readiness(
+    directory: Path,
+    attempt: str,
+    origin: attempt_origin.OriginProgress,
+    call: attempt_observed.Call,
+) -> Readiness:
+    if origin.state != "bound":
+        return Readiness(origin.state, origin.detail, None)
+    with transaction(directory, initialize=False, read_only=True) as db:
+        app_home = attempt_origin.managed_home(db, attempt)
+    if app_home is None or not app_home.is_absolute():
+        raise ValueError("missing configured original-session home")
+    progress = attempt_observed.Controller(directory, app_home, call).step(attempt)
+    if progress.state == "ready":
+        return Readiness("ready", "original session answered the startup check", progress.session)
+    detail = progress.exchange.failure or "waiting for verified startup delivery and reply"
+    return Readiness(progress.state, detail, None)
 
 
 def readiness_deadline(
@@ -326,27 +371,25 @@ def _start_waiting(  # noqa: PLR0913
     *,
     deadline: int | None,
     lead: str | None = None,
-    origin_only: bool = False,
+    mode: StartMode = "ordinary",
 ) -> StartResult:
     attempt_id = begin_attempt(directory, receipt, lead=lead).id
     if isinstance(source, FleetLauncher):
         launcher = source
     else:
-        pending = _try_start(
-            directory, receipt, attempt_id, None, deadline, origin_only=origin_only
-        )
+        pending = _try_start(directory, receipt, attempt_id, None, deadline, mode=mode)
         if isinstance(pending, StartResult):
             return pending
         launcher = source(pending, attempt_id)
-    prepared = _try_start(
-        directory, receipt, attempt_id, launcher, deadline, origin_only=origin_only
-    )
+    prepared = _try_start(directory, receipt, attempt_id, launcher, deadline, mode=mode)
     if isinstance(prepared, StartResult):
         return prepared
     start = prepared.start
     observed = None
     if time.time() < start.deadline:
         observed = prepared.observe(prepared.argv, start.environment(directory), start.deadline)
+    if mode == "configured" and not isinstance(observed, TerminalWitness):
+        observed = None
     progress = attempt_origin.remember(directory, attempt_id, observed)
     return StartResult(attempt_id, None, origin=progress)
 
@@ -410,11 +453,14 @@ def prepare_origin(  # noqa: PLR0913
     *,
     deadline: int | None,
     marked: bool,
+    managed: bool,
 ) -> StartResult | PreparedOrigin | Request:
     if marked or saved_exchange(db, attempt) is not None:
         raise ValueError("attempt already has a legacy startup reservation")
     origin = attempt_origin.stored(db, attempt)
     if origin is not None:
+        if managed != (attempt_origin.managed_home(db, attempt) is not None):
+            raise ValueError("attempt has a different original-session reservation mode")
         return StartResult(attempt, None, origin=attempt_origin.resolve(db, directory, origin))
     if dropped(db, attempt):
         raise ValueError("the lead dropped this attempt before startup")
@@ -428,6 +474,7 @@ def prepare_origin(  # noqa: PLR0913
         or profile.harness != "antigravity"
         or launcher.observe_origin is None
         or launcher.role.stem != f"spore-{attempt}"
+        or managed != (launcher.origin_app_home is not None)
         or deadline is None
     ):
         raise ValueError("invalid managed original-session launcher")
@@ -438,7 +485,7 @@ def prepare_origin(  # noqa: PLR0913
     start = attempt_origin.OriginStart(
         attempt, (launcher.role.stem, profile.harness, attempt), deadline
     )
-    attempt_origin.reserve(db, directory, start)
+    attempt_origin.reserve(db, directory, start, app_home=launcher.origin_app_home)
     return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
 
 
@@ -458,7 +505,7 @@ def _try_start(
     launcher: FleetLauncher,
     deadline: int | None,
     *,
-    origin_only: bool,
+    mode: StartMode,
 ) -> StartResult | PreparedOrigin: ...
 
 
@@ -470,7 +517,7 @@ def _try_start(
     launcher: None,
     deadline: int | None,
     *,
-    origin_only: bool,
+    mode: StartMode,
 ) -> StartResult | Request: ...
 
 
@@ -481,14 +528,21 @@ def _try_start(  # noqa: PLR0913
     launcher: FleetLauncher | None,
     deadline: int | None,
     *,
-    origin_only: bool,
+    mode: StartMode,
 ) -> StartResult | PreparedOrigin | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
     saved_deadline = None
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
-        if origin_only:
+        origin = mode == "fixture-origin" or (
+            mode == "configured"
+            and (
+                attempt_origin.stored(db, attempt_id) is not None
+                or (launcher is not None and launcher.observe_origin is not None)
+            )
+        )
+        if origin:
             marked = recorded_start(db, attempt_id, initialize=False) is not None
             return prepare_origin(
                 db,
@@ -498,6 +552,7 @@ def _try_start(  # noqa: PLR0913
                 launcher,
                 deadline=deadline,
                 marked=marked or existing is not None,
+                managed=mode == "configured",
             )
         require_readiness_launcher(db, attempt_id, launcher)
         if existing:

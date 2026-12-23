@@ -797,6 +797,8 @@ Claude uses the configured `fleet-claude` wrapper and the same private tmux requ
 
 The lower-level fixture API `start_waiting(directory, receipt, launcher)` remains available for exercising the launcher on its own. A controller refuses an earlier start that has no saved readiness exchange.
 
+An explicitly configured [Antigravity diagnosis profile](docs/origin-handoff.md#configured-startup) on Darwin uses the same `dispatch` and `spore start` commands. It requires the ack-capable fleet launcher and a dedicated, provisioned Antigravity home. It verifies the first native session and its plain-text reply; do not run `spore answer` for this harness. This path does not yet support Antigravity finish, close or retirement.
+
 After a fixture pins the launch, call `slimemold.attempt_readiness.check_readiness(directory, attempt_id, deadline, call)`. The check uses the saved deadline, or initializes it on the first check of a lower-level fixture. Supply a fixture command runner that returns the JSON responses for Callboard, Hooklinesinker and Bellhop from isolated state. Once the task handle joins Callboard, the check matches its full native session ID to the live Pi process, Claude child or Codex app-server child. It sends the keyed startup challenge with Bellhop’s `--session-only` option, which requires the full native session ID.
 
 From the joined task session, answer the startup check with the attempt ID and challenge in the message:

@@ -35,6 +35,14 @@ CREATE TABLE IF NOT EXISTS attempt_origin_starts (
 ) STRICT
 """
 
+MANAGED = "attempt_managed_origins"
+MANAGED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_managed_origins (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempt_origin_starts(attempt_id),
+    app_home TEXT NOT NULL
+) STRICT
+"""
+
 TERMINALS = "attempt_origin_terminals"
 TERMINAL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_origin_terminals (
@@ -87,7 +95,9 @@ def require_private_directory(info: os.stat_result) -> None:
         raise ValueError("original-session directory is not private")
 
 
-def reserve(db: sqlite3.Connection, directory: Path, start: OriginStart) -> None:
+def reserve(
+    db: sqlite3.Connection, directory: Path, start: OriginStart, *, app_home: Path | None = None
+) -> None:
     target = start.path(directory)
     target.parent.mkdir(mode=DIRECTORY_MODE, exist_ok=True)
     require_private_directory(target.parent.lstat())
@@ -99,6 +109,20 @@ def reserve(db: sqlite3.Connection, directory: Path, start: OriginStart) -> None
         "VALUES (?,?,?,?,?)",
         (start.attempt, *start.key, start.deadline),
     )
+    if app_home is not None:
+        db.execute(MANAGED_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_managed_origins VALUES (?,?)", (start.attempt, str(app_home))
+        )
+
+
+def managed_home(db: sqlite3.Connection, attempt: str) -> Path | None:
+    if not table_exists(db, MANAGED):
+        return None
+    row = db.execute(
+        "SELECT app_home FROM attempt_managed_origins WHERE attempt_id=?", (attempt,)
+    ).fetchone()
+    return Path(row[0]) if row is not None else None
 
 
 def stored(db: sqlite3.Connection, attempt: str) -> OriginStart | None:

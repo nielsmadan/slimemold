@@ -1575,14 +1575,16 @@ def run_spore_start(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
         deadline = int(time.time()) + 300
+        env = child_environment(os.environ)
         while True:
             progress = attempt_start.advance_startup(
                 directory,
                 args.receipt,
-                partial(spore_start.launcher_for, directory, os.environ),
+                partial(spore_start.launcher_for, directory, env),
                 attempt_readiness.session_command,
                 deadline=deadline,
                 lead=lead,
+                origin_call=partial(spore_start.native_command, env),
             )
             if not args.wait or not isinstance(progress.status, attempt_readiness.Readiness):
                 break
