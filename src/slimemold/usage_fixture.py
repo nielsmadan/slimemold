@@ -180,7 +180,12 @@ def _valid_report(report: Any, scope: Scope, today: str) -> bool:
                 and len(warnings) == len(set(warnings))
                 and all(w in ("coverage_partial", "snapshot_stale") for w in warnings)
                 and all(
-                    isinstance(c, dict) and c.get("reason") in (None, "partial", "unsupported")
+                    isinstance(c, dict)
+                    and c.get("reason") in (None, "partial", "unsupported")
+                    and (
+                        c.get("harness") in NATIVE
+                        or (c.get("complete") is False and c.get("reason") == "unsupported")
+                    )
                     for c in coverage
                 )
             )
@@ -305,7 +310,16 @@ def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) ->
         or type(doc.get("version")) is not int
         or doc.get("version") != 1
         or doc.get("kind") != "usage_daily"
-        or doc.get("day") != day
+    ):
+        raise ValueError
+    source_coverage = doc.get("coverage")
+    if doc.get("excluded_ids") or (
+        isinstance(source_coverage, list)
+        and any(isinstance(c, dict) and c.get("admission") != "exclusive" for c in source_coverage)
+    ):
+        raise BatchRefused
+    if (
+        doc.get("day") != day
         or doc.get("zone") != str(ZONE)
         or doc.get("filter", "invalid") is not None
     ):
@@ -313,11 +327,6 @@ def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) ->
     for field in ("coverage", "increments", "observations", "unallocated", "excluded_ids"):
         if not isinstance(doc.get(field), list):
             raise TypeError
-    if doc["excluded_ids"] or any(
-        isinstance(c, dict) and c.get("admission") in ("excluded", "mixed_or_unknown")
-        for c in doc["coverage"]
-    ):
-        raise BatchRefused
     coverage = _source_coverage(doc, scope)
     events = _events(doc, day, coverage)
     rows = _rows(events, day, scope, bindings, coverage)
@@ -575,5 +584,5 @@ def refresh(
     try:
         _save(path, scope, report)
     except (OSError, ValueError, TypeError, RecursionError):
-        return _restore(path, scope, now, previous)
+        return _empty(day, scope, "unreadable")
     return report

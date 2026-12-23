@@ -203,13 +203,16 @@ def test_failure_preserves_history_checkpoint_and_gap(tmp_path: Path) -> None:
     path = tmp_path / "s"
     initial = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
     assert initial["rows"]
+    seen: list[dict[str, Any]] = []
 
     def failure(day: str, budget: int, deadline: float) -> bytes:
-        assert read(path, scope, NOW + timedelta(days=1))["warnings"] == ["snapshot_unreadable"]
-        assert read(path, scope, NOW + timedelta(days=1))["rows"] == []
+        seen.append(read(path, scope, NOW + timedelta(days=1)))
         raise TimeoutError(CANARY)
 
     after_failure = refresh(path, scope, NOW + timedelta(days=1), failure, bindings)
+    assert len(seen) == 1
+    assert seen[0]["warnings"] == ["snapshot_unreadable"]
+    assert seen[0]["rows"] == []
     assert after_failure["days"] == initial["days"]
     assert after_failure["rows"] == initial["rows"]
     assert after_failure["warnings"] == ["snapshot_stale"]
@@ -283,12 +286,20 @@ def test_corrupt_saved_report_never_serves_rows(tmp_path: Path, mutation: str) -
     assert CANARY not in json.dumps(result)
 
 
-def test_recursion_error_in_saved_json_can_be_repaired(tmp_path: Path) -> None:
+def test_recursion_error_in_saved_json_can_be_repaired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     case = FIXTURES["unavailable_source"]
     scope, bindings = inputs(case)
     path = tmp_path / "s"
-    path.write_text("[" * 2000 + "]" * 2000)
-    assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
+    path.write_text("{}")
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RecursionError(CANARY)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", fail)
+        assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
     report = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
     assert read(path, scope, NOW) == report
 
@@ -395,13 +406,14 @@ def test_checkpoint_failure_never_calls_reader_and_keeps_snapshot(
     assert read(path, scope, NOW) == previous
 
 
-def test_serialization_error_restores_eligible_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [ValueError, OSError])
+def test_final_save_error_leaves_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
     case = FIXTURES["closed_day_and_exact_keys"]
     scope, bindings = inputs(case)
     path = tmp_path / "s"
-    old = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    assert refresh(path, scope, NOW, reader_for(case["document"], []), bindings)["rows"]
     save = usage_fixture._save
     count = 0
 
@@ -409,13 +421,14 @@ def test_serialization_error_restores_eligible_history(
         nonlocal count
         count += 1
         if count == 2:
-            raise ValueError(CANARY)
+            raise error(CANARY)
         save(path, scope, report)
 
     monkeypatch.setattr(usage_fixture, "_save", fail_second)
     result = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
-    assert result["rows"] == old["rows"]
-    assert result["warnings"] == ["snapshot_stale"]
+    assert count == 2
+    assert result["rows"] == []
+    assert result["warnings"] == ["snapshot_unreadable"]
     assert CANARY not in json.dumps(result)
     assert read(path, scope, NOW) == result
 
@@ -439,14 +452,14 @@ def test_large_valid_counts_fail_serialization_safely(tmp_path: Path) -> None:
     case = FIXTURES["closed_day_and_exact_keys"]
     scope, bindings = inputs(case)
     path = tmp_path / "s"
-    initial = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    assert refresh(path, scope, NOW, reader_for(case["document"], []), bindings)["rows"]
     doc = json.loads(json.dumps(case["document"]))
     template = doc["increments"][0]
     template["tokens"]["input_tokens"] = 10**4299
     doc["increments"] = [dict(template, native_event_id=f"large-{n}") for n in range(10)]
     result = refresh(path, scope, NOW, reader_for(doc, []), bindings)
-    assert result["warnings"] == ["snapshot_stale"]
-    assert result["rows"] == initial["rows"]
+    assert result["warnings"] == ["snapshot_unreadable"]
+    assert result["rows"] == []
     assert read(path, scope, NOW) == result
 
 
@@ -474,3 +487,96 @@ def test_failed_refusal_write_leaves_checkpoint(
     assert result["warnings"] == ["snapshot_unreadable"]
     assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
     assert read(path, scope, NOW)["rows"] == []
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "excluded_wrong_day",
+        "excluded_filtered",
+        "excluded_bad_facts",
+        "admission_missing",
+        "admission_null",
+        "admission_other",
+        "admission_excluded_bad_facts",
+    ],
+)
+def test_admission_refusal_precedes_other_invalid_fields(tmp_path: Path, variant: str) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    assert refresh(path, scope, NOW, reader_for(case["document"], []), bindings)["rows"]
+    doc = json.loads(json.dumps(case["document"]))
+    if variant.startswith("excluded_"):
+        doc["excluded_ids"] = ["synthetic-private"]
+        if variant == "excluded_wrong_day":
+            doc["day"] = "2026-03-28"
+        elif variant == "excluded_filtered":
+            doc["filter"] = {"synthetic": True}
+        else:
+            doc["increments"] = None
+    elif variant == "admission_missing":
+        del doc["coverage"][0]["admission"]
+    elif variant == "admission_null":
+        doc["coverage"][0]["admission"] = None
+    elif variant == "admission_excluded_bad_facts":
+        doc["coverage"][0]["admission"] = "excluded"
+        doc["increments"] = None
+    else:
+        doc["coverage"][0]["admission"] = "unknown"
+        doc["increments"] = None
+    result = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert result["warnings"] == ["snapshot_refused"]
+    assert result["rows"] == []
+    assert read(path, scope, NOW) == result
+
+
+@pytest.mark.parametrize("variant", ["unrecognizable", "malformed_without_refusal"])
+def test_malformed_without_admission_evidence_keeps_stale_history(
+    tmp_path: Path, variant: str
+) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    previous = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    doc = json.loads(json.dumps(case["document"]))
+    if variant == "unrecognizable":
+        doc["version"] = 2
+        doc["excluded_ids"] = ["synthetic"]
+    else:
+        doc["increments"] = None
+    result = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert result["warnings"] == ["snapshot_stale"]
+    assert result["rows"] == previous["rows"]
+    assert read(path, scope, NOW) == result
+
+
+def test_saved_complete_unsupported_day_is_unreadable(tmp_path: Path) -> None:
+    case = FIXTURES["ambiguous_counters"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    doc = json.loads(json.dumps(case["document"]))
+    doc["increments"] = []
+    doc["observations"] = []
+    report = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert read(path, scope, NOW) == report
+    envelope = json.loads(path.read_text())
+    codex = envelope["report"]["coverage"][1]
+    assert codex["reason"] == "unsupported"
+    codex.update(complete=True, reason=None)
+    path.write_text(json.dumps(envelope))
+    result = read(path, scope, NOW)
+    assert result["warnings"] == ["snapshot_unreadable"]
+    assert result["rows"] == []
+
+
+def test_projection_filters_unapproved_binding_labels(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    unapproved = (Binding("claude", "shared-id", "private-agent", "private-project"), bindings[1])
+    report = refresh(path, scope, NOW, reader_for(case["document"], []), unapproved)
+    assert report["rows"][0]["agent"] is None
+    assert report["rows"][0]["project"] is None
+    assert "private-agent" not in path.read_text() + json.dumps(report)
+    assert "private-project" not in path.read_text() + json.dumps(report)
