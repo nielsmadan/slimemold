@@ -920,21 +920,21 @@ def test_attach_does_not_choose_between_handles_with_the_same_route(
     "report",
     [
         envelope(native(remoteHost="elsewhere")),
-        envelope(native(running=False)),
         envelope(native(tmux={"pane": "%7", "sessionName": "local-project"})),
         envelope(native(process={"pid": 200, "startedAt": "2027-01-15T07:00:01Z"})),
         envelope(native(), {**native(), "agent": "claude"}),
         envelope(native(), {**native(), "protocol": 2}),
         envelope(native(), problems=["one ledger entry was unreadable"]),
+        envelope(problems=["one ledger entry was unreadable"]),
     ],
     ids=[
         "remote",
-        "ended",
         "no-socket",
         "reused-pid",
         "duplicate",
         "partial-row",
         "partial-report",
+        "partial-report-without-it",
     ],
 )
 def test_attach_refuses_unverified_native_evidence_for_a_handle(
@@ -949,6 +949,29 @@ def test_attach_refuses_unverified_native_evidence_for_a_handle(
     monkeypatch.setattr(terminal, "command", Answers(report, other="%7 190 $8 local-project\n"))
     assert main(["attach", "desk", "--config", str(config)]) == 1
     assert "cannot verify" in capsys.readouterr().err
+    assert attached == []
+
+
+@pytest.mark.parametrize(
+    "report",
+    [envelope(native("another-session")), envelope(native(running=False))],
+    ids=["never-reported", "ended"],
+)
+def test_attach_says_no_session_has_the_name_of_a_leftover_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+    report: str,
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard_store(tmp_path, DESK)
+    monkeypatch.setattr(terminal, "command", Answers(report, other="%7 190 $8 local-project\n"))
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: no session is named 'desk': "
+        "nothing running is reported for its Callboard handle\n"
+    )
     assert attached == []
 
 
@@ -1403,6 +1426,26 @@ def test_the_menu_refuses_if_the_picked_process_reports_another_conversation(
 
     def typed(_: str) -> str:
         answers.states = envelope(native(), native("competing"))
+        return "2"
+
+    monkeypatch.setattr("builtins.input", typed)
+    assert main(["attach", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: cannot verify a tmux session for 'local-project'\n"
+    )
+    assert attached == []
+
+
+def test_the_menu_does_not_mention_a_handle_for_a_picked_session_that_ended(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config, answers = unmanaged_menu(tmp_path, monkeypatch, joined=False)
+
+    def typed(_: str) -> str:
+        answers.states = envelope()
         return "2"
 
     monkeypatch.setattr("builtins.input", typed)

@@ -1009,7 +1009,9 @@ def unmanaged_row(
     return Unmanaged(row, binding, session, handle, unique)
 
 
-def reported_binding(name: str, route: str, run: Run) -> Binding | None:
+def reported_binding(
+    name: str, route: str, run: Run, *, rechecking: bool = False
+) -> Binding | None:
     reported, problems = reported_sessions(run, strict=True)
     if problems:
         problem = shown(problems[0][:DIAGNOSTIC_CHARS])
@@ -1023,6 +1025,10 @@ def reported_binding(name: str, route: str, run: Run) -> Binding | None:
         for record in items
         if record.get("running") is not False
     ]
+    if not matches and not rechecking:
+        raise ValueError(
+            f"no session is named {name!r}: nothing running is reported for its Callboard handle"
+        )
     if len(matches) != 1:
         return None
     harness, record = matches[0]
@@ -1061,12 +1067,12 @@ def verified_unmanaged_target(
     *,
     expected: Unmanaged | None = None,
 ) -> tuple[str, str]:
-    binding = reported_binding(name, route, run)
+    binding = reported_binding(name, route, run, rechecking=expected is not None)
     if binding is None or (chosen := native_place(name, binding, run)) is None:
         raise ValueError(f"cannot verify a tmux session for {name!r}")
     if expected is not None and (binding, chosen[1]) != (expected.binding, expected.tmux_id):
         raise ValueError(f"{name!r} {CHANGED}; run it again")
-    if reported_binding(name, route, run) != binding:
+    if reported_binding(name, route, run, rechecking=True) != binding:
         raise ValueError(f"the session for {name!r} changed while checking; run it again")
     store = binding_store(env)
     try:
