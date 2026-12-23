@@ -23,6 +23,7 @@ from slimemold import (
     attempt_drop,
     attempt_finish,
     attempt_origin,
+    attempt_origin_claim,
     attempt_origin_finish,
     attempt_origin_shutdown,
     attempt_pulls,
@@ -260,7 +261,12 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     claim = actions.add_parser(
         "claim", help="record a pull request of this task as the calling attempt's"
     )
-    claim.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    claimed = claim.add_mutually_exclusive_group(required=True)
+    claimed.add_argument("url", nargs="?", help="https://github.com/<owner>/<repo>/pull/<number>")
+    claimed.add_argument("--attempt", help="ask an Antigravity worker, as the dispatching lead")
+    claim.add_argument(
+        "--retry", metavar="CHALLENGE", help="replace a settled or expired Antigravity exchange"
+    )
     accept = actions.add_parser("accept", help="record the dispatching lead's checked result")
     accept.add_argument("attempt", help="exact dispatch attempt ID")
     accepted = accept.add_mutually_exclusive_group(required=True)
@@ -1724,21 +1730,51 @@ def poll_config_path() -> Path:
 
 
 def run_spore_claim(args: argparse.Namespace) -> int:
+    if args.attempt is not None:
+        return run_origin_claim(args)
     return claim_for_attempt(args.url, "slimemold spore claim")
+
+
+def claim_settings() -> tuple[PollSettings, Callable[[], bool]]:
+    config = poll_config_path()
+    settings, revision = accept_merges.scoped_settings(config)
+
+    def config_current() -> bool:
+        try:
+            return accept_merges.revision(config.stat()) == revision
+        except FileNotFoundError:
+            return False
+
+    return settings, config_current
+
+
+def run_origin_claim(args: argparse.Namespace) -> int:
+    directory = clock_state_dir(None).resolve()
+    try:
+        lead = managed_lead(directory)()
+        home = managed_origin_home(directory, args.attempt)
+        if home is None:
+            raise ValueError("claim --attempt requires a configured Antigravity attempt")
+        settings, config_current = claim_settings()
+        controller = attempt_origin_claim.ClaimController(
+            directory,
+            home,
+            partial(spore_start.native_command, child_environment(os.environ)),
+            settings=settings,
+            config_current=config_current,
+        )
+        result = controller.step(args.attempt, lead, retry=args.retry)
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
+        print(f"slimemold spore claim: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"attempt": args.attempt, **asdict(result)}))
+    return int(result.state == "failed")
 
 
 def claim_for_attempt(url: str, said: str) -> int:
     try:
         slug, number = pull_claims.parse(url)
-        config = poll_config_path()
-        settings, revision = accept_merges.scoped_settings(config)
-
-        def config_current() -> bool:
-            try:
-                return accept_merges.revision(config.stat()) == revision
-            except FileNotFoundError:
-                return False
-
+        settings, config_current = claim_settings()
         task, new = attempt_pulls.claim_pull(
             clock_state_dir(None),
             (slug, number),
@@ -1767,13 +1803,21 @@ def run_spore_accept(args: argparse.Namespace) -> int:
     try:
         directory = clock_state_dir(None)
         if managed_origin_home(directory, args.attempt) is not None:
-            if args.merged is not None:
-                raise ValueError("a configured Antigravity attempt cannot accept merged work")
             directory = directory.resolve()
-            lead = managed_lead(directory)()
-            when = attempt_origin_finish.accept_diagnosis(
-                directory, args.attempt, args.diagnosed, lead
-            )
+            caller = managed_lead(directory)
+            if args.merged is not None:
+                when = accept_merges.accept_merges(
+                    directory,
+                    args.attempt,
+                    args.merged,
+                    caller,
+                    poll_config_path(),
+                    store=attempt_origin_finish.MERGES,
+                )
+            else:
+                when = attempt_origin_finish.accept_diagnosis(
+                    directory, args.attempt, args.diagnosed, caller()
+                )
         elif args.merged is not None:
             when = accept_merges.accept_merges(
                 directory, args.attempt, args.merged, calling_agent, poll_config_path()
@@ -3694,6 +3738,9 @@ def run_sync(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    claim = args.command == "spore" and args.spore_action == "claim"
+    if claim and args.retry is not None and args.attempt is None:
+        parser.error("claim --retry requires --attempt")
     if args.command == "spore" and args.spore_action == "finish":
         if args.attempt is None and (args.summary is None or args.retry is not None):
             parser.error("worker finish requires --summary; --retry requires --attempt")

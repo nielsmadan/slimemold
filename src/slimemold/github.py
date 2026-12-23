@@ -573,14 +573,28 @@ query($owner: String!, $name: String!, $number: Int!) {
 """
 
 
-def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
-    def read(found: Mapping[str, object]) -> tuple[str, str]:
-        pull = found["pullRequest"]
-        if not isinstance(pull, dict) or not isinstance(pull.get("author"), dict):
-            raise TypeError("missing pull request")
-        author, created = pull["author"].get("login"), pull.get("createdAt")
-        if not isinstance(author, str) or not author or not isinstance(created, str):
-            raise TypeError("missing pull request evidence")
-        return author, created
+def _claimed(found: Mapping[str, object]) -> tuple[str, str]:
+    pull = found["pullRequest"]
+    if not isinstance(pull, dict) or not isinstance(pull.get("author"), dict):
+        raise TypeError("missing pull request")
+    author, created = pull["author"].get("login"), pull.get("createdAt")
+    if not isinstance(author, str) or not author or not isinstance(created, str):
+        raise TypeError("missing pull request evidence")
+    return author, created
 
-    return repository(asking(slug, token, post)(CLAIM_QUERY, {"number": number}), read)
+
+def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
+    return repository(asking(slug, token, post)(CLAIM_QUERY, {"number": number}), _claimed)
+
+
+def open_claim_evidence(slug: str, number: int, token: str) -> tuple[str, str, str]:
+    def read(found: Mapping[str, object]) -> tuple[str, str, str]:
+        author, created = _claimed(found)
+        pull = found["pullRequest"]
+        state = pull.get("state") if isinstance(pull, dict) else None
+        if state not in ("OPEN", "CLOSED", "MERGED"):
+            raise TypeError("missing pull request state")
+        return author, created, state
+
+    query = CLAIM_QUERY.replace("createdAt", "createdAt state")
+    return repository(asking(slug, token, post)(query, {"number": number}), read)

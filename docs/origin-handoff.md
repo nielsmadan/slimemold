@@ -49,7 +49,52 @@ slimemold spore finish --attempt "$attempt"
 slimemold spore close "$finish_receipt"
 ```
 
-Poll `finish --attempt` until it shows a staged worker report. Check its findings independently before recording acceptance. Poll again to recover the finish receipt; a staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. A merged outcome is not supported on this path. See [Observed finish](#observed-finish) for the receipt checks.
+Poll `finish --attempt` until it shows a staged worker report. Check its findings independently before recording acceptance. Poll again to recover the finish receipt; a staged report does not expire while the lead checks it. An expired unanswered exchange can be replaced explicitly using `--retry OLD_CHALLENGE`. See [Observed finish](#observed-finish) for the receipt checks.
+
+## Configured code task
+
+A worker on this path does not run `slimemold spore claim` or `spore finish` itself. The dispatching lead runs each command from its own bound session, and the worker answers the controller's prompt in plain text. The prompt says what to reply, so the worker needs no extra role text. `slimemold spore start` comes first, as above.
+
+1. The worker builds the change, opens its pull request and tells the lead.
+2. Before the merge, the lead records the claim. The command takes no URL.
+
+   ```sh
+   slimemold spore claim --attempt "$attempt"
+   ```
+
+   Repeat it until `state` is `claimed`. `waiting` means the reply or GitHub is not available yet. `failed` names the refusal; correct the cause and run `slimemold spore claim --attempt "$attempt" --retry CHALLENGE` with that result's `challenge`.
+3. The lead and the independent reviewer accept the exact head, as for any code task. The worker merges that head with `gh pr merge --match-head-commit`. Slime Mold does not record the reviewed head.
+4. After the merge, the lead accepts every claimed pull request. This reads each merge commit with the lead's `gh` login.
+
+   ```sh
+   slimemold spore accept "$attempt" --merged "$pull_url"
+   ```
+
+5. The lead asks for the worker's report, repeating until `state` is `finished`, then closes with the receipt.
+
+   ```sh
+   slimemold spore finish --attempt "$attempt"
+   slimemold spore close "$finish_receipt"
+   ```
+
+Each exchange lasts 60 seconds, so ask when the worker is idle. An expired exchange is replaced with `--retry`.
+
+### Claim evidence
+
+A pull request is recorded only when both of these hold.
+
+- **The original conversation named it.** The controller sends a keyed challenge to the saved session and reads the next completed, tool-free reply after that exact input in the original root's transcript, one line of `CLAIM_REPORT <attempt> <challenge> {"pulls": [URL, ...]}` with up to 8 distinct URLs. It needs the confirmed receipt for that session and process generation and a fresh Callboard and HooklineSinker binding. Another running root on the PID, a changed session, a URL in user or tool text, a URL without the challenge and a URL from the lead all record nothing.
+- **GitHub agrees.** The controller asks GitHub with the lead's poll token. Each pull request not yet recorded must be in the task's own repository under the dispatching lead, opened by the configured `dev` account no earlier than the observed native process birth, and open. It must not belong to another attempt or agent, and the attempt must not be finished, dropped, retired or accepted.
+
+GitHub cannot tell two pull requests from the `dev` account in the same repository apart. Which one belongs to this attempt rests on the worker's own statement, as it does for `spore claim` from the other harnesses. The first claim of a pull request wins.
+
+The controller checks the whole set before it records any of it. A later exchange adds to the claims and never removes one, and a pull request already recorded stays claimed after it merges. A claim that was not made while the pull request was open cannot be made later, so the attempt can then only be dropped. The same holds for a claimed pull request that is closed without merging, because acceptance needs every claim merged.
+
+If GitHub is unreachable or `poll.toml` changed during the check, the report stays staged and the next plain `claim` checks it again without sending a message. In a repository with `owners`, the claim is stored in `dispatch.sqlite3` and then in `claims.json`. If the command stops between the two, run it again: it completes `claims.json` from the staged report, with or without the worker.
+
+### Transcript size
+
+Claim and finish both read the original transcript and stop at 8 MiB. A long code task can pass that limit, after which neither exchange can complete and `--retry` does not help; the lead can only drop or retire the attempt. Keep these tasks small until the limit is raised.
 
 Use `slimemold spore retire "$attempt"` to request exit without a finish. It does not settle the task. Repeating close or retirement verifies the saved server, supervisor and native process generations. While any generation is live or unverified, the result stays `pending` with `queued: false`. These commands never type `/quit`, signal a process, or claim that the original invocation settled. After the disposable terminal exits separately, retry the same command to verify exit. A missing socket alone is not evidence that the processes exited.
 
@@ -247,7 +292,7 @@ If a controller dies before saving the send result, the next call uses the origi
 
 `receipt_replay_fixture.py finish` requires the observed startup exchange, not a supplied-evidence replay or legacy readiness. The dispatching lead starts a separate 60-second exchange. The controller pins another transcript boundary before sending one keyed Bellhop message to the saved session. The prompt asks the worker for `FINISH_REPORT <attempt> <challenge> <json>` on one line. It gives the format, not a finding, result, summary or decision. There is no input for a caller-supplied report. The controller reads the completed, tool-free reply after the exact Bellhop input in the original root's transcript, checks a warning-free confirmed receipt, and rechecks the binding and transcript outside the dispatch writer. The Bellhop build named above can append ``(bellhop: N more waiting; run `bellhop inbox`)`` on its own line when held mail is waiting. The controller accepts that exact positive-count trailer, not arbitrary extra text. A second running root on that PID, a changed session, or a replaced transcript does not authorize a finish. The fixture must remain the sole terminal input writer; the live observations and database commit are not an atomic native operation.
 
-The controller saves the first verified report and the transcript prefix through that reply, even if lead evidence has not arrived. It returns the staged report for the lead to inspect. The lead separately checks each diagnosis result and its source. `accept-diagnosis` records those findings for the same task and attempt; a dropped report instead requires the existing lead drop decision. Finalizing later requires a fresh original-root observation and an intact report prefix. Later transcript appends do not invalidate a staged report. In a short transaction, the controller rechecks the saved exchange and retirement and applies the same report/evidence comparison used for ordinary finishes. Diagnosis cannot stand in for dropped or claimed work. Merged reports are blocked for origins: the ordinary claim command cannot establish which current conversation made a claim, so code-task completion remains outstanding. The other harnesses keep their existing finish behavior.
+The controller saves the first verified report and the transcript prefix through that reply, even if lead evidence has not arrived. It returns the staged report for the lead to inspect. The lead separately checks each diagnosis result and its source. `accept-diagnosis` records those findings for the same task and attempt; a dropped report instead requires the existing lead drop decision. Finalizing later requires a fresh original-root observation and an intact report prefix. Later transcript appends do not invalidate a staged report. In a short transaction, the controller rechecks the saved exchange and retirement and applies the same report/evidence comparison used for ordinary finishes. Diagnosis cannot stand in for dropped or claimed work. A merged report maps each pull request URL to its full merge commit and must equal the lead's verified acceptance and the recorded claims ([Configured code task](#configured-code-task)). One attempt takes a diagnosis acceptance or a merged acceptance, not both. The claim, merge acceptance and finish exchange are stored in additive tables; an origin attempt never gains legacy readiness. The other harnesses keep their existing claim and finish behavior.
 
 A missing or mismatched acceptance cannot issue a receipt. Another plain `finish` call keeps the challenge and cursor, and can recover a lost send via the same Bellhop key. A late send ID is kept for diagnosis, without counting its report. If the exchange failed or expired, the lead can explicitly run `finish --retry CHALLENGE` with the last result's `challenge` to replace that unfinished exchange with a fresh challenge and cursor. Repeating the same reissue picks up the same successor; a token from an older exchange cannot replace the current one. The old report and challenge no longer count. A valid report already staged before expiry can instead finish later with matching lead evidence. Ambiguous turns never move the cursor or silently start a replacement. The controller issues one receipt against the stored worker report; an identical concurrent finish returns that receipt and a conflict cannot replace it. A fresh lead controller can recover that receipt with no live transport. The receipt is for close only; a retirement recorded first prevents finish, and a committed finish prevents later drops even from older drop writers. Neither operation creates legacy readiness.
 

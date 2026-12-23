@@ -645,7 +645,7 @@ In a watched repository, a finding the dispatching lead or owner would get as th
 
 The worker is written to only when all of this holds in the same run:
 
-- **A harness that can be written to by session:** Pi and Codex. A Claude worker's findings go to its lead at once: Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked.
+- **A harness that can be written to by session:** Pi and Codex. A Claude worker's findings go to its lead at once: Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked. An Antigravity worker's findings also go to its lead at once.
 - **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the dispatching agent is the configured `lead` or the claiming member of `owners`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
 - **Still the same processes:** every process pinned at its launch runs with the same start time, and each child still has its pinned parent.
 - **One route:** the worker's Callboard handle routes to its verified native session and no other handle does; `hooklinesinker sessions` reports that session under the pinned harness process; `bellhop agents --read-only` has no agent named like the handle or the session; and `bellhop sessions --read-only --session <id>` lists the session once, reachable, unbound and on its harness's own transport.
@@ -665,7 +665,7 @@ What the answer decides:
 | a usage error, as from a Bellhop without `--session-only` | goes to the lead |
 | another error with nothing stored, or no answer | counts as a doubt |
 
-The lead is told at once, logged once as `worker-to-lead` with the `reason`, when the holder was dispatched by another lead, runs on Claude, was dropped, has finished, or has a pinned process that exited; when that is so, or the claim is gone or another attempt holds the pull request, while Bellhop still holds the message; when a pinned process has exited right after the push; and when Bellhop no longer knows a message it held. Every other doubt, including a dispatch store that cannot be read and a check that fails, makes the finding wait for the next run, logged as `worker-deferred` with `reason` and `runs`, and with `worker` when one is known. The third doubt sends it to the lead instead, as `worker-to-lead` with that reason. The count starts again when Bellhop takes the message and when another attempt takes over. Once the lead has it, the worker is not offered it again.
+The lead is told at once, logged once as `worker-to-lead` with the `reason`, when the holder was dispatched by another lead, runs on Claude or Antigravity, was dropped, has finished, or has a pinned process that exited; when that is so, or the claim is gone or another attempt holds the pull request, while Bellhop still holds the message; when a pinned process has exited right after the push; and when Bellhop no longer knows a message it held. Every other doubt, including a dispatch store that cannot be read and a check that fails, makes the finding wait for the next run, logged as `worker-deferred` with `reason` and `runs`, and with `worker` when one is known. The third doubt sends it to the lead instead, as `worker-to-lead` with that reason. The count starts again when Bellhop takes the message and when another attempt takes over. Once the lead has it, the worker is not offered it again.
 
 Limits:
 
@@ -806,7 +806,7 @@ Claude uses the configured `fleet-claude` wrapper and the same private tmux requ
 
 The lower-level fixture API `start_waiting(directory, receipt, launcher)` remains available for exercising the launcher on its own. A controller refuses an earlier start that has no saved readiness exchange.
 
-An explicitly configured [Antigravity diagnosis profile](docs/origin-handoff.md#configured-startup) on Darwin uses the same `dispatch` and `spore start` commands. It requires the ack-capable fleet launcher and a dedicated, provisioned Antigravity home. It verifies the first native session and its plain-text reply; do not run `spore answer` for this harness. The dispatching lead can observe and independently accept a diagnosis, recover a finish receipt, and request close or early retirement. These exit requests verify the original process generations but do not send terminal input. See the [operator commands](docs/origin-handoff.md#configured-diagnosis-and-exit).
+An explicitly configured [Antigravity diagnosis profile](docs/origin-handoff.md#configured-startup) on Darwin uses the same `dispatch` and `spore start` commands. It requires the ack-capable fleet launcher and a dedicated, provisioned Antigravity home. It verifies the first native session and its plain-text reply; do not run `spore answer` for this harness. The dispatching lead can observe and independently accept a diagnosis, record a code task's pull requests from the worker's own reply with `spore claim --attempt`, accept the verified merges, recover a finish receipt, and request close or early retirement. These exit requests verify the original process generations but do not send terminal input. See the [operator commands](docs/origin-handoff.md#configured-diagnosis-and-exit).
 
 After a fixture pins the launch, call `slimemold.attempt_readiness.check_readiness(directory, attempt_id, deadline, call)`. The check uses the saved deadline, or initializes it on the first check of a lower-level fixture. Supply a fixture command runner that returns the JSON responses for Callboard, Hooklinesinker and Bellhop from isolated state. Once the task handle joins Callboard, the check matches its full native session ID to the live Pi process, Claude child or Codex app-server child. It sends the keyed startup challenge with Bellhop’s `--session-only` option, which requires the full native session ID.
 
@@ -1048,6 +1048,8 @@ dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claime
 the set again inside its own write, because a claim can arrive while it looks up evidence.
 The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
 no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
+
+An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and requires each new pull request to be open; see the [configured code task](docs/origin-handoff.md#configured-code-task).
 
 `slimemold pr claim <url>` does the same for a repository that has a `lead`, so a worker and an
 agent use one command for "this pull request is mine". There its `--config` only decides that

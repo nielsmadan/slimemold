@@ -3,6 +3,7 @@ import os
 import sqlite3
 import tomllib
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.attempt_accept import prior_acceptance, ready_task, save_acceptance
@@ -20,11 +21,21 @@ def canonical_pull(url: str) -> str:
     return f"https://github.com/{slug.lower()}/pull/{number}"
 
 
+@dataclass(frozen=True)
+class Store:
+    ready: Callable[[sqlite3.Connection, str, str], Task]
+    prior: Callable[[sqlite3.Connection, Task], tuple[str, str, int] | None]
+    save: Callable[[sqlite3.Connection, Task, str, str], int]
+
+
+ORDINARY = Store(ready_task, prior_acceptance, save_acceptance)
+
+
 def candidate(
-    db: sqlite3.Connection, attempt: str, lead: str, required: frozenset[str]
+    db: sqlite3.Connection, attempt: str, lead: str, required: frozenset[str], store: Store
 ) -> Task | int:
-    task = ready_task(db, attempt, lead)
-    prior = prior_acceptance(db, task)
+    task = store.ready(db, attempt, lead)
+    prior = store.prior(db, task)
     if prior is not None:
         outcome, encoded, when = prior
         if outcome != "merged":
@@ -53,8 +64,14 @@ def scoped_settings(path: Path) -> tuple[Settings, tuple[int, int, int]]:
         raise ValueError("the poll is off, so no repository is known") from None
 
 
-def accept_merges(
-    directory: Path, attempt: str, urls: Sequence[str], caller: Callable[[], str], config: Path
+def accept_merges(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    urls: Sequence[str],
+    caller: Callable[[], str],
+    config: Path,
+    *,
+    store: Store = ORDINARY,
 ) -> int:
     checked_id(attempt, "attempt ID")
     required = frozenset(canonical_pull(url) for url in urls)
@@ -62,7 +79,7 @@ def accept_merges(
         raise ValueError("supply a nonempty set of distinct pull requests")
     lead = caller()
     with transaction(directory, initialize=False, read_only=True) as db:
-        initial = candidate(db, attempt, lead, required)
+        initial = candidate(db, attempt, lead, required, store)
     if caller() != lead:
         raise ValueError("the calling lead changed while reading the attempt")
     if isinstance(initial, int):
@@ -74,7 +91,7 @@ def accept_merges(
     with lead_writer(directory, caller) as (db, current_lead):
         if current_lead != lead:
             raise ValueError("the calling lead changed during merge observation")
-        current = candidate(db, attempt, current_lead, required)
+        current = candidate(db, attempt, current_lead, required, store)
         if isinstance(current, int):
             return current
         if current != initial:
@@ -87,4 +104,4 @@ def accept_merges(
             raise ValueError(
                 "the poll configuration changed during merge observation; retry acceptance"
             )
-        return save_acceptance(db, current, "merged", evidence)
+        return store.save(db, current, "merged", evidence)

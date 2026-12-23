@@ -13,7 +13,6 @@ from uuid import uuid4
 import pytest
 
 from slimemold import (
-    accept_merges,
     agy_transcript,
     attempt_finish,
     attempt_origin,
@@ -637,20 +636,6 @@ def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
     attempt = site.start_ready(capsys)
     site.config.unlink()
-    monkeypatch.setattr(accept_merges, "accept_merges", lambda *_: pytest.fail("checked merge"))
-    assert (
-        cli.main(
-            [
-                "spore",
-                "accept",
-                attempt,
-                "--merged",
-                "https://github.com/example/repo/pull/1",
-            ]
-        )
-        == 1
-    )
-    assert "cannot accept merged work" in capsys.readouterr().err
     site.new_exchange()
     finish = ["spore", "finish", "--attempt", attempt]
     plain = {
