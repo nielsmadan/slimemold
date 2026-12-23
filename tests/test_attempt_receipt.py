@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import subprocess
 import sys
 import time
@@ -111,7 +112,11 @@ def test_send_answer_and_status(case: Case) -> None:
 def test_only_correct_caller_completes(case: Case, caller: str) -> None:
     first = case.tick()
     confirmed = case.tick(OK | {"message": case.msg(first.command, "confirmed")})
-    assert (confirmed.state, confirmed.exchange.delivered) == ("waiting", True)
+    assert (confirmed.state, confirmed.exchange.delivered, confirmed.command) == (
+        "waiting",
+        True,
+        None,
+    )
     valid = case.answer(first)
     wrong = {
         "key": replace(valid, challenge="wrong-key"),
@@ -288,6 +293,22 @@ def test_warning_and_wrong_envelopes_do_not_prove_delivery(case: Case) -> None:
     )
 
 
+@pytest.mark.parametrize("field", ["key", "harness"])
+@pytest.mark.parametrize("phase", ["send", "status"])
+def test_receipt_requires_complete_target(case: Case, field: str, phase: str) -> None:
+    first = case.tick()
+    sent = case.msg(first.command, "sent")
+    confirmed = case.msg(first.command, "confirmed")
+    del (confirmed if field == "key" else confirmed["target"])[field]
+    if phase == "status":
+        expected = case.tick(OK | {"message": sent}, case.answer(first))
+        wire = OK | {"messages": [confirmed]}
+    else:
+        expected = case.tick(answer=case.answer(first))
+        wire = OK | {"message": confirmed}
+    assert case.tick(wire) == expected
+
+
 def test_typed_push_rejection(case: Case) -> None:
     first = case.tick()
     failed = case.tick(
@@ -328,6 +349,20 @@ def test_join_is_independent_of_receipt(case: Case, mode: str) -> None:
         Failure.JOIN,
         SESSION,
         PROCESS,
+    )
+
+
+def test_deadline_is_sampled_under_the_dispatch_lock(case: Case) -> None:
+    def now() -> float:
+        with (
+            pytest.raises(sqlite3.OperationalError, match="locked"),
+            transaction(case.directory, initialize=False, timeout=0),
+        ):
+            pass
+        return case.deadline - 1
+
+    assert (
+        replay(case.directory, case.attempt, Evidence(case.board()), clock=now).state == "waiting"
     )
 
 
