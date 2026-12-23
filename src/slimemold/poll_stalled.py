@@ -81,6 +81,7 @@ def tasks(found: work.Tasks) -> dict[str, Task]:
 class Session:
     phase: str
     since: int | None = None
+    present: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,7 +115,7 @@ def absence(
         if session.phase == terminal.NOT_RUNNING:
             if name not in kept or kept[name] > now:
                 kept[name] = now
-        elif session.phase != terminal.UNKNOWN:
+        elif session.present:
             kept.pop(name, None)
     return kept
 

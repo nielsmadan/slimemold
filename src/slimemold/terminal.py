@@ -933,10 +933,17 @@ def native_binding(harness: str, route: str, record: Record, hostname: str) -> B
     process = part(record, "process")
     if record.get("running") is not True or not local_report(record, process, hostname):
         return None
+    pin = reported_process(process)
+    if pin is None:
+        return None
+    return Binding(harness, route, native_target(part(record, "tmux")), *pin)
+
+
+def reported_process(process: Record) -> tuple[int, str] | None:
     pid, started = process.get("pid"), text(process, "startedAt")
     if type(pid) is not int or pid <= 0 or started is None:
         return None
-    return Binding(harness, route, native_target(part(record, "tmux")), pid, started)
+    return pid, started
 
 
 def same_pane(place: Target | None, sock: str | None, pane: str | None) -> bool:

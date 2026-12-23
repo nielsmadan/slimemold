@@ -4,6 +4,7 @@ import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -16,6 +17,23 @@ from slimemold.self_exit import processes
 
 REPORT_SECONDS = 5
 READ_SECONDS = task_list.SECONDS + REPORT_SECONDS + terminal.PROCESS_TIMEOUT + 1
+Generation = tuple[str, tuple[int, datetime]]
+
+
+def generation_rows(reported: terminal.Reported) -> dict[Generation, list[terminal.Record]]:
+    grouped: dict[Generation, list[terminal.Record]] = {}
+    for (harness, _), rows in reported.items():
+        for row in rows:
+            pin = terminal.reported_process(terminal.part(row, "process"))
+            if row.get("running") is False or pin is None:
+                continue
+            pid, started = pin
+            try:
+                identity = pid, datetime.fromisoformat(started)
+            except ValueError:
+                continue
+            grouped.setdefault((harness, identity), []).append(row)
+    return grouped
 
 
 @dataclass(frozen=True)
@@ -25,6 +43,25 @@ class Evidence:
     reporter: terminal.Reported
     hostname: str
     now: int
+    generations: Mapping[Generation, Sequence[terminal.Record]]
+
+    def idle_since(self, binding: terminal.Binding) -> int | None:
+        identity = terminal.process_identity(binding)
+        rows = () if identity is None else self.generations.get((binding.harness, identity), ())
+        since = 0
+        for row in rows:
+            if (
+                row.get("running") is not True
+                or row.get("phase") != "idle"
+                or not no_subagents(row)
+                or not terminal.local_report(row, terminal.part(row, "process"), self.hostname)
+            ):
+                return None
+            observed_at = work.timestamp(row.get("observedAt"))
+            if observed_at is None or observed_at < 0:
+                return None
+            since = max(since, observed_at)
+        return since if rows else None
 
     def managed(self, agent: Agent) -> poll_stalled.Session:
         binding = self.bound.get(agent.name)
@@ -40,12 +77,9 @@ class Evidence:
             binding
         ):
             return poll_stalled.Session(terminal.UNKNOWN)
-        state = terminal.text(row, "phase")
-        if state not in ("idle", "working", "compacting", "permission"):
-            return poll_stalled.Session(terminal.UNKNOWN)
-        since = work.timestamp(row.get("observedAt"))
+        since = self.idle_since(native)
         return poll_stalled.Session(
-            state, None if state == "idle" and not no_subagents(row) else since
+            "idle" if since is not None else terminal.UNKNOWN, since, present=True
         )
 
     def busy_owners(self, snapshot: Snapshot, hours: int) -> frozenset[str]:
@@ -79,9 +113,7 @@ class Evidence:
                 native is not None
                 and native.owner == label[0].pid
                 and terminal.process_matches(native, self.table)
-                and row.get("phase") == "idle"
-                and no_subagents(row)
-                and poll_stalled.quiet(work.timestamp(row.get("observedAt")), self.now, hours)
+                and poll_stalled.quiet(self.idle_since(native), self.now, hours)
             ):
                 busy.add(lead)
         return frozenset(busy)
@@ -125,7 +157,15 @@ def observe(
         )
         if not usable or problems or deadline - time.monotonic() < terminal.PROCESS_TIMEOUT:
             return None
-        evidence = Evidence(bound, processes(), reported, socket.gethostname(), int(time.time()))
+        hostname = socket.gethostname()
+        evidence = Evidence(
+            bound,
+            processes(),
+            reported,
+            hostname,
+            int(time.time()),
+            generation_rows(reported),
+        )
         activity = poll_stalled.Activity(
             {agent.name: evidence.managed(agent) for agent in agents},
             evidence.busy_owners(snapshot, hours),

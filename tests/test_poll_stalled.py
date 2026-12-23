@@ -239,14 +239,16 @@ def test_an_unresolved_start_preserves_absence_but_holds_the_send(clock: Clock) 
     assert len(clock.dms) == 1
 
 
-def test_an_observed_session_clears_the_absence_clock(clock: Clock) -> None:
+@pytest.mark.parametrize("phase", ["working", "unknown"])
+def test_an_observed_session_clears_the_absence_clock(clock: Clock, phase: str) -> None:
     clock.gone("lead")
     assert clock.run() == 0
     clock.now += HOUR
     clock.return_lead()
-    clock.session("lead", "working")
-    assert (clock.run(), clock.ledger().absent) == (0, {})
+    clock.session("lead", phase, age=0)
+    assert (clock.run(), clock.dms, clock.ledger().absent) == (0, [], {})
     clock.gone("lead")
+    clock.now += 1
     assert (clock.run(), clock.dms, clock.ledger().absent) == (0, [], {"lead": clock.now})
 
 
@@ -258,6 +260,42 @@ def test_a_worker_keeps_its_owner_out_unless_it_is_proven_long_idle(
     clock.worker(2, phase)
     assert clock.run() == 0
     assert len(clock.dms) == count
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["owner", "worker"])
+@pytest.mark.parametrize(
+    ("activity", "count"),
+    [
+        ({"phase": "working"}, 0),
+        ({"phase": "unknown"}, 0),
+        ({"running": None}, 0),
+        ({"remoteHost": "agent@old-host"}, 0),
+        ({"observedAt": stamp(NOW - HOUR + 1)}, 0),
+        ({"phase": "idle"}, 1),
+        ({"running": False, "phase": "working"}, 1),
+        ({"process": {"pid": 9999, "startedAt": STARTED}, "phase": "working"}, 1),
+    ],
+    ids=[
+        "working",
+        "unknown-phase",
+        "unknown-running",
+        "unverified-host",
+        "recently-idle",
+        "old-idle",
+        "stopped",
+        "other-process",
+    ],
+)
+def test_second_conversation_of_same_process_must_also_be_quiet(
+    clock: Clock, worker: bool, activity: JSON, count: int
+) -> None:
+    native = clock.native["lead"]
+    if worker:
+        clock.worker(1, "idle")
+        native = next(row for row in clock.native.values() if row["agent"] == "pi")
+    clock.native["other"] = {**native, "session": {"id": "other"}, **activity}
+    assert clock.run() == 0
+    assert [target for target, _ in clock.dms] == ["lead"] * count
 
 
 def test_a_recently_idle_worker_holds_its_owner_until_quiet_time(clock: Clock) -> None:
