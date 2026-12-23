@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from slimemold import usage_fixture
 from slimemold.usage_fixture import BUDGET, Binding, Scope, read, refresh
 
 FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "usage_daily.json").read_text())
@@ -91,17 +92,17 @@ def test_denial_and_changed_scope(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("refusal", ["excluded", "admission"])
+@pytest.mark.parametrize("refusal", ["excluded_ids", "excluded", "mixed_or_unknown"])
 def test_explicit_refusal_invalidates_previous(tmp_path: Path, refusal: str) -> None:
     case = FIXTURES["closed_day_and_exact_keys"]
     scope, bindings = inputs(case)
     path = tmp_path / "s"
     refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
     doc = json.loads(json.dumps(case["document"]))
-    if refusal == "excluded":
+    if refusal == "excluded_ids":
         doc["excluded_ids"] = [CANARY]
     else:
-        doc["coverage"][0]["admission"] = "refused"
+        doc["coverage"][0]["admission"] = refusal
     assert refresh(path, scope, NOW, reader_for(doc, []), bindings)["warnings"] == [
         "snapshot_refused"
     ]
@@ -160,10 +161,6 @@ def test_retention_and_no_gap_filling(tmp_path: Path) -> None:
 
 
 def test_consumer_states(tmp_path: Path) -> None:
-    examples = json.loads((Path(__file__).parent / "fixtures" / "usage_report.json").read_text())
-    assert examples["complete"]["coverage"][1]["complete"] is True
-    assert examples["partial"]["coverage"][0]["reason"] == "missing"
-    assert examples["partial"]["rows"][0]["input"] is None
     case = FIXTURES["unattributed_partial"]
     scope, bindings = inputs(case)
     path = tmp_path / "s"
@@ -198,3 +195,282 @@ def test_unrecognized_codex_event_is_not_counted(tmp_path: Path) -> None:
     report = refresh(tmp_path / "s", scope, NOW, reader_for(doc, []), bindings)
     assert report["rows"] == []
     assert all(not c["complete"] for c in report["coverage"])
+
+
+def test_failure_preserves_history_checkpoint_and_gap(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    initial = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    assert initial["rows"]
+
+    def failure(day: str, budget: int, deadline: float) -> bytes:
+        assert read(path, scope, NOW + timedelta(days=1))["warnings"] == ["snapshot_unreadable"]
+        assert read(path, scope, NOW + timedelta(days=1))["rows"] == []
+        raise TimeoutError(CANARY)
+
+    after_failure = refresh(path, scope, NOW + timedelta(days=1), failure, bindings)
+    assert after_failure["days"] == initial["days"]
+    assert after_failure["rows"] == initial["rows"]
+    assert after_failure["warnings"] == ["snapshot_stale"]
+    assert read(path, scope, NOW + timedelta(days=1)) == after_failure
+    day = "2026-03-31"
+    doc = {**case["document"], "day": day, "increments": []}
+    after_success = refresh(path, scope, NOW + timedelta(days=2), reader_for(doc, []), bindings)
+    assert after_success["days"] == ["2026-03-29", day]
+    assert after_success["rows"] == initial["rows"]
+    assert after_success["warnings"] == []
+
+
+def test_missing_coverage_rejects_batch(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    doc = json.loads(json.dumps(case["document"]))
+    doc["coverage"].pop()
+    report = refresh(tmp_path / "s", scope, NOW, reader_for(doc, []), bindings)
+    assert report["warnings"] == ["snapshot_unreadable"]
+    assert report["rows"] == []
+
+
+def test_unallocated_duplicate_and_cross_session_are_excluded(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    doc = json.loads(json.dumps(case["document"]))
+    fact = dict(doc["increments"][0], timestamp_ms=None)
+    doc["unallocated"].append(fact)
+    report = refresh(tmp_path / "a", scope, NOW, reader_for(doc, []), bindings)
+    assert report["rows"][0]["input"] == 10
+    assert report["coverage"][0]["reason"] == "partial"
+    doc["unallocated"] = []
+    doc["increments"].append(dict(doc["increments"][0], session_id="other"))
+    report = refresh(tmp_path / "b", scope, NOW, reader_for(doc, []), bindings)
+    assert report["rows"][0]["input"] == 10
+    assert report["coverage"][0]["reason"] == "partial"
+
+
+def test_empty_unsupported_harness_is_not_zero(tmp_path: Path) -> None:
+    case = FIXTURES["ambiguous_counters"]
+    scope, bindings = inputs(case)
+    doc = json.loads(json.dumps(case["document"]))
+    doc["increments"] = []
+    doc["observations"] = []
+    report = refresh(tmp_path / "s", scope, NOW, reader_for(doc, []), bindings)
+    assert report["rows"] == []
+    assert report["coverage"] == [
+        {"day": "2026-03-29", "harness": "claude", "complete": True, "reason": None},
+        {"day": "2026-03-29", "harness": "codex", "complete": False, "reason": "unsupported"},
+    ]
+
+
+@pytest.mark.parametrize("mutation", ["refused", "duplicate", "label"])
+def test_corrupt_saved_report_never_serves_rows(tmp_path: Path, mutation: str) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    envelope = json.loads(path.read_text())
+    report = envelope["report"]
+    if mutation == "refused":
+        report["coverage"][0].update(complete=False, reason="refused")
+    elif mutation == "duplicate":
+        report["rows"].append(report["rows"][0])
+    else:
+        report["rows"][0]["agent"] = CANARY
+    path.write_text(json.dumps(envelope))
+    result = read(path, scope, NOW)
+    assert result["warnings"] == ["snapshot_unreadable"]
+    assert result["rows"] == []
+    assert CANARY not in json.dumps(result)
+
+
+def test_recursion_error_in_saved_json_can_be_repaired(tmp_path: Path) -> None:
+    case = FIXTURES["unavailable_source"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    path.write_text("[" * 2000 + "]" * 2000)
+    assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
+    report = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    assert read(path, scope, NOW) == report
+
+
+def test_reader_permission_error_is_not_a_refusal(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    initial = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+
+    def fail(day: str, budget: int, deadline: float) -> bytes:
+        raise PermissionError(CANARY)
+
+    result = refresh(path, scope, NOW, fail, bindings)
+    assert result["rows"] == initial["rows"]
+    assert result["warnings"] == ["snapshot_stale"]
+    assert read(path, scope, NOW) == result
+
+
+def test_valid_json_larger_than_budget_is_rejected(tmp_path: Path) -> None:
+    case = FIXTURES["unavailable_source"]
+    scope, bindings = inputs(case)
+    payload = json.dumps({**case["document"], "extra": "x" * BUDGET}).encode()
+    assert len(payload) > BUDGET
+    assert json.loads(payload)["day"] == "2026-03-29"
+    result = refresh(tmp_path / "s", scope, NOW, lambda d, b, t: payload, bindings)
+    assert result["warnings"] == ["snapshot_unreadable"]
+
+
+def test_read_trim_recomputes_coverage_warning(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    doc = json.loads(json.dumps(case["document"]))
+    doc["coverage"][0]["complete"] = False
+    partial = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert partial["warnings"] == ["coverage_partial"]
+    later = NOW + timedelta(days=29)
+    empty = {**case["document"], "day": "2026-04-27", "increments": []}
+    result = refresh(path, scope, later, reader_for(empty, []), bindings)
+    assert result["warnings"] == ["coverage_partial"]
+    trimmed = read(path, scope, later + timedelta(days=1))
+    assert trimmed["days"] == ["2026-04-27"]
+    assert trimmed["warnings"] == ["snapshot_stale"]
+
+
+@pytest.mark.parametrize("field,value", [("timestamp_ms", None), ("timestamp_ms", 1)])
+def test_invalid_or_outside_event_does_not_count(tmp_path: Path, field: str, value: object) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    doc = json.loads(json.dumps(case["document"]))
+    doc["increments"][0][field] = value
+    doc["increments"][1][field] = value
+    report = refresh(tmp_path / "s", scope, NOW, reader_for(doc, []), bindings)
+    assert report["rows"][0]["input"] == 10
+    assert report["coverage"][0]["reason"] == "partial"
+
+
+def test_failure_and_refusal_states_match_consumer_contract(tmp_path: Path) -> None:
+    examples = json.loads((Path(__file__).parent / "fixtures" / "usage_report.json").read_text())
+    scope = Scope(1, "eligible", frozenset({"codex", "pi"}), frozenset(), frozenset(), frozenset())
+    path = tmp_path / "s"
+    assert read(path, scope, NOW) == examples["missing"]
+    assert read(path, replace(scope, state="paused"), NOW) == examples["paused"]
+    assert read(path, replace(scope, state="refused"), NOW) == examples["refused"]
+
+
+@pytest.mark.parametrize("cause", ["header", "diagnostics", "unallocated", "null"])
+def test_individual_partial_evidence(tmp_path: Path, cause: str) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    doc = json.loads(json.dumps(case["document"]))
+    if cause == "header":
+        doc["coverage"][0]["complete"] = False
+    elif cause == "diagnostics":
+        doc["coverage"][0]["diagnostics"] = [{"message": CANARY}]
+    elif cause == "unallocated":
+        doc["unallocated"] = [{"harness": "claude"}]
+    else:
+        for event in doc["increments"]:
+            if event["harness"] == "claude":
+                event["tokens"]["output_tokens"] = None
+    result = refresh(tmp_path / "s", scope, NOW, reader_for(doc, []), bindings)
+    assert result["coverage"][0]["reason"] == "partial"
+    assert CANARY not in json.dumps(result)
+
+
+def test_checkpoint_failure_never_calls_reader_and_keeps_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    previous = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+
+    def fail(*args: object) -> None:
+        raise OSError(CANARY)
+
+    monkeypatch.setattr(usage_fixture, "_save", fail)
+    calls: list[tuple[str, int, float]] = []
+    result = refresh(path, scope, NOW, reader_for(case["document"], calls), bindings)
+    assert result["warnings"] == ["snapshot_unreadable"]
+    assert calls == []
+    assert read(path, scope, NOW) == previous
+
+
+def test_serialization_error_restores_eligible_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    old = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    save = usage_fixture._save
+    count = 0
+
+    def fail_second(path: Path, scope: Scope, report: dict[str, Any]) -> None:
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise ValueError(CANARY)
+        save(path, scope, report)
+
+    monkeypatch.setattr(usage_fixture, "_save", fail_second)
+    result = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    assert result["rows"] == old["rows"]
+    assert result["warnings"] == ["snapshot_stale"]
+    assert CANARY not in json.dumps(result)
+    assert read(path, scope, NOW) == result
+
+
+def test_interruption_leaves_checkpoint_without_old_rows(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    assert refresh(path, scope, NOW, reader_for(case["document"], []), bindings)["rows"]
+
+    def interrupted(day: str, budget: int, deadline: float) -> bytes:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        refresh(path, scope, NOW, interrupted, bindings)
+    assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
+    assert read(path, scope, NOW)["rows"] == []
+
+
+def test_large_valid_counts_fail_serialization_safely(tmp_path: Path) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    initial = refresh(path, scope, NOW, reader_for(case["document"], []), bindings)
+    doc = json.loads(json.dumps(case["document"]))
+    template = doc["increments"][0]
+    template["tokens"]["input_tokens"] = 10**4299
+    doc["increments"] = [dict(template, native_event_id=f"large-{n}") for n in range(10)]
+    result = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert result["warnings"] == ["snapshot_stale"]
+    assert result["rows"] == initial["rows"]
+    assert read(path, scope, NOW) == result
+
+
+def test_failed_refusal_write_leaves_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = FIXTURES["closed_day_and_exact_keys"]
+    scope, bindings = inputs(case)
+    path = tmp_path / "s"
+    assert refresh(path, scope, NOW, reader_for(case["document"], []), bindings)["rows"]
+    doc = json.loads(json.dumps(case["document"]))
+    doc["excluded_ids"] = ["synthetic"]
+    save = usage_fixture._save
+    count = 0
+
+    def fail_second(path: Path, scope: Scope, report: dict[str, Any]) -> None:
+        nonlocal count
+        count += 1
+        if count == 2:
+            raise OSError(CANARY)
+        save(path, scope, report)
+
+    monkeypatch.setattr(usage_fixture, "_save", fail_second)
+    result = refresh(path, scope, NOW, reader_for(doc, []), bindings)
+    assert result["warnings"] == ["snapshot_unreadable"]
+    assert read(path, scope, NOW)["warnings"] == ["snapshot_unreadable"]
+    assert read(path, scope, NOW)["rows"] == []

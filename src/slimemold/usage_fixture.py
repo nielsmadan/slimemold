@@ -26,6 +26,10 @@ State = Literal["eligible", "paused", "refused"]
 Reader = Callable[[str, int, float], bytes]
 
 
+class BatchRefused(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Scope:
     identity: int
@@ -110,7 +114,7 @@ def _load(path: Path, scope: Scope, day: str) -> dict[str, Any]:
         return report  # type: ignore[no-any-return]
     except FileNotFoundError:
         return _empty(day, scope, "missing")
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, UnicodeDecodeError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, UnicodeDecodeError):
         return _empty(day, scope, "unreadable")
 
 
@@ -129,7 +133,8 @@ def _valid_report(report: Any, scope: Scope, today: str) -> bool:
         report[k] for k in ("generated_at", "days", "rows", "coverage", "warnings")
     )
     if (
-        report["schema_version"] != 1
+        type(report["schema_version"]) is not int
+        or report["schema_version"] != 1
         or report["zone"] != str(ZONE)
         or (stamp is not None and (type(stamp) is not int or stamp < 0))
     ):
@@ -170,11 +175,25 @@ def _valid_report(report: Any, scope: Scope, today: str) -> bool:
     return (
         valid_dates
         and (
-            (stamp is not None and all(w == "coverage_partial" for w in warnings))
+            (
+                stamp is not None
+                and len(warnings) == len(set(warnings))
+                and all(w in ("coverage_partial", "snapshot_stale") for w in warnings)
+                and all(
+                    isinstance(c, dict) and c.get("reason") in (None, "partial", "unsupported")
+                    for c in coverage
+                )
+            )
             or (
                 stamp is None
                 and not rows
                 and warnings in (["snapshot_refused"], ["snapshot_unreadable"])
+                and all(
+                    c.get("complete") is False
+                    and c.get("reason") == warnings[0].removeprefix("snapshot_")
+                    for c in coverage
+                    if isinstance(c, dict)
+                )
             )
         )
         and _valid_items(rows, coverage, scope, days)
@@ -212,7 +231,20 @@ def _valid_items(rows: list[Any], coverage: list[Any], scope: Scope, days: list[
         if key in seen:
             return False
         seen.add(key)
-    return seen == {(d, h) for d in days for h in scope.harnesses}
+    by_day = {(item["day"], item["harness"]): item for item in coverage}
+    row_keys = [(r["day"], r["harness"], r["agent"], r["project"], r["model"]) for r in rows]
+    return (
+        seen == {(d, h) for d in days for h in scope.harnesses}
+        and len(row_keys) == len(set(row_keys))
+        and all(
+            by_day[(r["day"], r["harness"])]["reason"] in (None, "partial")
+            and (
+                not by_day[(r["day"], r["harness"])]["complete"]
+                or all(r[f] is not None for f in FIELDS)
+            )
+            for r in rows
+        )
+    )
 
 
 def _valid_row(row: Any, scope: Scope, days: list[str]) -> bool:
@@ -248,21 +280,29 @@ def read(path: Path, scope: Scope, now: datetime) -> dict[str, Any]:
         return _empty(day, scope, "refused")
     if scope.state == "paused":
         return _empty(day, scope, "paused")
-    report = _load(path, scope, day)
+    return _trim(_load(path, scope, day), scope, now)
+
+
+def _trim(report: dict[str, Any], scope: Scope, now: datetime) -> dict[str, Any]:
+    day = _day(now)
     cutoff = (now.astimezone(ZONE).date() - timedelta(days=RETENTION)).isoformat()
     report["days"] = [d for d in report["days"] if d >= cutoff]
     report["rows"] = [r for r in report["rows"] if r["day"] in report["days"]]
     report["coverage"] = [c for c in report["coverage"] if c["day"] in report["days"]]
     if not report["days"]:
         return _empty(day, scope, "missing")
-    if report["generated_at"] is not None and day not in report["days"]:
-        report["warnings"] = [*report["warnings"], "snapshot_stale"]
+    if report["generated_at"] is not None:
+        stale = "snapshot_stale" in report["warnings"] or day not in report["days"]
+        report["warnings"] = (
+            ["coverage_partial"] if any(not c["complete"] for c in report["coverage"]) else []
+        ) + (["snapshot_stale"] if stale else [])
     return report
 
 
 def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) -> dict[str, Any]:
     if (
         not isinstance(doc, dict)
+        or type(doc.get("version")) is not int
         or doc.get("version") != 1
         or doc.get("kind") != "usage_daily"
         or doc.get("day") != day
@@ -274,9 +314,35 @@ def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) ->
         if not isinstance(doc.get(field), list):
             raise TypeError
     if doc["excluded_ids"] or any(
-        isinstance(c, dict) and c.get("admission") == "refused" for c in doc["coverage"]
+        isinstance(c, dict) and c.get("admission") in ("excluded", "mixed_or_unknown")
+        for c in doc["coverage"]
     ):
-        raise PermissionError
+        raise BatchRefused
+    coverage = _source_coverage(doc, scope)
+    events = _events(doc, day, coverage)
+    rows = _rows(events, day, scope, bindings, coverage)
+    return {
+        "schema_version": 1,
+        "zone": str(ZONE),
+        "generated_at": None,
+        "days": [day],
+        "rows": rows,
+        "coverage": [
+            {
+                "day": day,
+                "harness": h,
+                "complete": coverage[h],
+                "reason": None
+                if coverage[h]
+                else ("unsupported" if h not in NATIVE else "partial"),
+            }
+            for h in sorted(coverage)
+        ],
+        "warnings": [] if all(coverage.values()) else ["coverage_partial"],
+    }
+
+
+def _source_coverage(doc: Any, scope: Scope) -> dict[str, bool]:
     coverage = dict.fromkeys(scope.harnesses, False)
     seen_harnesses: set[str] = set()
     for c in doc["coverage"]:
@@ -294,7 +360,9 @@ def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) ->
         diagnostics = c.get("diagnostics")
         if not isinstance(diagnostics, list):
             raise TypeError
-        coverage[h] = c["complete"] and not diagnostics
+        coverage[h] = c["complete"] and not diagnostics and h in NATIVE
+    if seen_harnesses != scope.harnesses:
+        raise ValueError
     if (
         type(doc.get("complete")) is not bool
         or type(doc.get("unknown_folder_facts")) is not int
@@ -307,25 +375,26 @@ def _project(doc: Any, day: str, scope: Scope, bindings: tuple[Binding, ...]) ->
         if not isinstance(fact, dict) or fact.get("harness") not in coverage:
             raise ValueError
         coverage[fact["harness"]] = False
-    events = _events(doc, day, coverage)
-    rows = _rows(events, day, scope, bindings, coverage)
-    return {
-        "schema_version": 1,
-        "zone": str(ZONE),
-        "generated_at": None,
-        "days": [day],
-        "rows": rows,
-        "coverage": [
-            {
-                "day": day,
-                "harness": h,
-                "complete": coverage[h],
-                "reason": None if coverage[h] else "partial",
-            }
-            for h in sorted(coverage)
-        ],
-        "warnings": [] if all(coverage.values()) else ["coverage_partial"],
-    }
+    return coverage
+
+
+def _identities(doc: Any) -> tuple[dict[tuple[str, str], set[str]], set[tuple[str, str]]]:
+    owners: dict[tuple[str, str], set[str]] = {}
+    unallocated: set[tuple[str, str]] = set()
+    for event in doc["increments"] + doc["unallocated"]:
+        if not isinstance(event, dict):
+            raise TypeError
+        h, session, event_id = (
+            event.get("harness"),
+            event.get("session_id"),
+            event.get("native_event_id"),
+        )
+        if h in NATIVE and isinstance(session, str) and isinstance(event_id, str) and event_id:
+            owners.setdefault((h, event_id), set()).add(session)
+    for fact in doc["unallocated"]:
+        if fact.get("harness") in NATIVE and isinstance(fact.get("native_event_id"), str):
+            unallocated.add((fact["harness"], fact["native_event_id"]))
+    return owners, unallocated
 
 
 def _events(
@@ -333,6 +402,7 @@ def _events(
 ) -> dict[tuple[str, str, str], list[dict[str, Any]]]:
     events: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     invalid: set[tuple[str, str, str]] = set()
+    owners, unallocated = _identities(doc)
     for event in doc["increments"]:
         if not isinstance(event, dict) or event.get("harness") not in coverage:
             raise ValueError
@@ -345,6 +415,11 @@ def _events(
             coverage[h] = False
             continue
         key = (h, event["session_id"], event["native_event_id"])
+        identity = (h, event["native_event_id"])
+        if identity in unallocated or len(owners.get(identity, set())) > 1:
+            coverage[h] = False
+            invalid.add(key)
+            continue
         if (
             h not in NATIVE
             or event.get("kind") != "incremental"
@@ -438,9 +513,35 @@ def _refuse(path: Path, scope: Scope, day: str) -> dict[str, Any]:
     report = _empty(day, scope, "refused")
     try:
         _save(path, scope, report)
-    except OSError:
+    except (OSError, ValueError, TypeError, RecursionError):
         return _empty(day, scope, "unreadable")
     return report
+
+
+def _restore(path: Path, scope: Scope, now: datetime, previous: dict[str, Any]) -> dict[str, Any]:
+    day = _day(now)
+    if previous["generated_at"] is None:
+        return _empty(day, scope, "unreadable")
+    report = _trim(previous, scope, now)
+    if report["generated_at"] is None:
+        return _empty(day, scope, "unreadable")
+    if "snapshot_stale" not in report["warnings"]:
+        report["warnings"].append("snapshot_stale")
+    try:
+        _save(path, scope, report)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return _empty(day, scope, "unreadable")
+    return report
+
+
+def _read_fixture(reader: Reader, day: str) -> Any:
+    try:
+        data = reader(day, BUDGET, DEADLINE_SECONDS)
+        if not isinstance(data, bytes) or len(data) > BUDGET:
+            raise ValueError
+        return json.loads(data)
+    except Exception:  # noqa: BLE001
+        raise ValueError from None
 
 
 def refresh(
@@ -452,17 +553,14 @@ def refresh(
     previous = _load(path, scope, day)
     try:
         _save(path, scope, _empty(day, scope, "unreadable"))
-    except OSError:
+    except (OSError, ValueError, TypeError, RecursionError):
         return _empty(day, scope, "unreadable")
     try:
-        data = reader(day, BUDGET, DEADLINE_SECONDS)
-        if not isinstance(data, bytes) or len(data) > BUDGET:
-            raise ValueError
-        report = _project(json.loads(data), day, scope, bindings)
-    except PermissionError:
+        report = _project(_read_fixture(reader, day), day, scope, bindings)
+    except BatchRefused:
         return _refuse(path, scope, day)
     except Exception:  # noqa: BLE001
-        return _empty(day, scope, "unreadable")
+        return _restore(path, scope, now, previous)
     report["generated_at"] = int(now.timestamp())
     if previous["generated_at"] is not None:
         cutoff = (now.astimezone(ZONE).date() - timedelta(days=RETENTION)).isoformat()
@@ -476,6 +574,6 @@ def refresh(
             report["warnings"] = ["coverage_partial"]
     try:
         _save(path, scope, report)
-    except OSError:
-        return _empty(day, scope, "unreadable")
+    except (OSError, ValueError, TypeError, RecursionError):
+        return _restore(path, scope, now, previous)
     return report
