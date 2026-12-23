@@ -261,6 +261,7 @@ def test_invalid_injected_stage_is_refused_before_the_child_environment(
         params = params[:10]
     else:
         params[index] = value
+    monkeypatch.setattr(stages, "exec_antigravity", Mock(side_effect=Executed))
     with pytest.raises(ValueError, match=message):
         site.run(params)
     site.child_env.assert_not_called()
