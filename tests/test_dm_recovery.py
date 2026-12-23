@@ -13,7 +13,7 @@ from slimemold import codex_exit, dm_recovery, service_policy
 from slimemold.alerts import lock
 from slimemold.cli import ClockPaths, main
 from slimemold.clock_io import JSON, Services
-from slimemold.journal import Intent
+from slimemold.journal import Intent, tick_lock
 from slimemold.store import NAME, named_since, record_observation
 
 NUDGE = ["nudge", "--as-clock", "--apply"]
@@ -521,6 +521,24 @@ def test_a_concurrent_recovery_leaves_the_attempt_to_the_lock_holder(clock: Cloc
     assert clock.wake_keys() == [key()]
 
 
+def test_recovery_leaves_an_eligible_wake_for_after_the_tick_lock_is_released(clock: Clock) -> None:
+    with tick_lock(clock.state):
+        assert clock.run() == 0
+        assert clock.wake_keys() == []
+        assert not clock.ledger.exists()
+        assert len(clock.steps("candidates:first")) == 1
+    assert clock.run() == 0
+    assert clock.wake_keys() == [key()]
+
+
+def test_service_preview_does_not_read_candidates_or_wake(clock: Clock) -> None:
+    clock.state.mkdir(parents=True)
+    assert clock.run(["nudge", "--as-clock"]) == 0
+    assert clock.wake_keys() == []
+    assert clock.steps("candidates:first") == []
+    assert not clock.ledger.exists()
+
+
 def test_paused_clock_and_interactive_preview_do_not_read_candidates(clock: Clock) -> None:
     (clock.home.parent / "paused").touch()
     assert (
@@ -659,6 +677,19 @@ def test_crash_after_durable_record_before_send_does_not_retry(
     assert clock.wake_keys() == []
 
 
+def sent_reply(detail: str, *warnings: str) -> JSON:
+    return {
+        "warnings": list(warnings),
+        "message": {
+            "key": key(),
+            "state": "sent",
+            "route": "launch",
+            "target": {"kind": "agent", "agent": "alder"},
+            "detail": detail,
+        },
+    }
+
+
 @pytest.mark.parametrize(
     ("reply", "outcome"),
     [
@@ -674,8 +705,23 @@ def test_crash_after_durable_record_before_send_does_not_retry(
             },
             "outcome unknown",
         ),
+        (sent_reply("outcome unknown; push timed out"), "outcome unknown"),
+        (
+            sent_reply(
+                "started with this prompt",
+                f"key '{key()}' is already stored for bh_000000000001 with another target or text",
+            ),
+            "outcome unknown",
+        ),
     ],
-    ids=["lost-reply", "explicit-failure", "queued-with-warning", "ambiguous-tmux"],
+    ids=[
+        "lost-reply",
+        "explicit-failure",
+        "queued-with-warning",
+        "ambiguous-tmux",
+        "sent-unknown",
+        "key-conflict",
+    ],
 )
 def test_failed_or_unknown_wake_logged_in_history_and_digest_and_not_retried(
     clock: Clock, capsys: pytest.CaptureFixture[str], reply: JSON, outcome: str
