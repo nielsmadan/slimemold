@@ -30,7 +30,7 @@ sys.path.insert(0, source)
 from slimemold import launcher
 
 prompt = Path(target)
-with patch.object(launcher, '_runtime_python', return_value=Path(sys.executable)), patch.object(launcher, '_check_start'):
+with patch.object(launcher, 'runtime_python', return_value=Path(sys.executable)), patch.object(launcher, 'check_start'):
     try:
         launcher.prepare_launch('pi', ('provider/model', 'max', target, '--session-id', session), home=prompt.parent)
     except ValueError as error:

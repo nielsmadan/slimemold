@@ -21,6 +21,7 @@ class AntigravitySpore:
     python_image: Path
     native_entry: Path
     native_image: Path
+    launcher_source: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,7 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
     if "antigravity_spore" in data:
         entry = data["antigravity_spore"]
         required = {"home", "bootstrap_python", "native_entry"}
-        allowed = required | {"python_image", "native_image"}
+        allowed = required | {"python_image", "native_image", "launcher_source"}
         if not isinstance(entry, dict) or not required <= entry.keys() <= allowed:
             raise ValueError("antigravity_spore: expected home, bootstrap_python and native_entry")
         bootstrap = resolve(required_string(entry, "bootstrap_python"))
@@ -78,6 +79,9 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
             else bootstrap,
             native,
             resolve(required_string(entry, "native_image")) if "native_image" in entry else native,
+            resolve(required_string(entry, "launcher_source"))
+            if "launcher_source" in entry
+            else None,
         )
     return Settings(
         homes=resolved_homes,

@@ -365,13 +365,21 @@ class Site:
         assert json.loads(capsys.readouterr().out) == exited
 
 
+@pytest.mark.parametrize("explicit_launcher", [False, True])
 def test_original_reply_only_credits_the_configured_origin(
     tmp_path: Path,
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    explicit_launcher: bool,
 ) -> None:
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    if explicit_launcher:
+        site.launcher = site.launcher.rename(tmp_path.resolve() / "configured-consumer")
+        site.wrapper.unlink()
+        site.wrapper.symlink_to(site.launcher)
+        with site.config.open("a") as config:
+            config.write(f"launcher_source = {json.dumps(str(site.launcher))}\n")
     args = ["spore", "start", site.dispatch(capsys)]
     assert cli.main(args) == 0
     attempt, deadline, witness = site.launches[0]
@@ -451,7 +459,7 @@ def test_origin_only_validates_socket_when_supported_and_configured(
     [
         ("public-home", "original-session directory is not private"),
         ("linked-home", "expected a canonical dedicated antigravity home"),
-        ("other-wrapper", "fleet-antigravity must resolve to the configured ac fleet launcher"),
+        ("other-wrapper", "fleet-antigravity must resolve to the configured launcher source"),
         ("other-agy", "Antigravity launch PATH does not resolve the configured agy entry"),
     ],
 )

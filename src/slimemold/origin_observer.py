@@ -17,6 +17,7 @@ from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
+from slimemold.antigravity_origin import ACK_FLAG, ACK_MAX, ORIGIN_DEADLINE
 from slimemold.attempt_origin import (
     RECORD_MODE,
     OriginStart,
@@ -36,8 +37,6 @@ from slimemold.private_terminal import (
 from slimemold.resource_sample import read_process
 from slimemold.self_exit import processes
 
-ACK_FLAG = "--require-origin-ack"
-ACK_MAX = 4096
 ARGC = struct.Struct("=i")
 INJECTED_ARGC = 21
 POLL = 0.025
@@ -98,9 +97,28 @@ def injected_stage(pid: int, launcher: Path, launch: tuple[str, ...]) -> bool:
     if sysctl(mib, len(mib), raw, ctypes.byref(size), None, 0) != 0 or size.value > len(raw):
         return False
     fields = injected_arguments(raw.raw[: size.value])
-    prefix = tuple(map(os.fsencode, ("-I", "-S", str(launcher), "--fleet-injected", "antigravity")))
+    return matches_injected_stage(fields, launcher, launch)
+
+
+def matches_injected_stage(
+    fields: tuple[bytes, ...], launcher: Path, launch: tuple[str, ...]
+) -> bool:
     suffix = tuple(map(os.fsencode, (*launch[1:4], ACK_FLAG, "--")))
-    return fields[1:6] == prefix and fields[15:] == suffix
+    if fields[15:] != suffix:
+        return False
+    source = os.fsencode(launcher)
+    match fields[1:6]:
+        case (b"-I", b"-S", path, b"--fleet-injected", b"antigravity"):
+            return path == source
+        case (b"-I", b"-B", path, b"--fleet-core-injected", b"antigravity"):
+            runtime = fields[6]
+            return (
+                path == source
+                and os.path.isabs(runtime)
+                and fields[0] == os.path.join(runtime, b"bin/python")
+            )
+        case _:
+            return False
 
 
 @dataclass(frozen=True)
@@ -272,7 +290,7 @@ class OriginObserver(PrivateTerminalSpawner):
                 command = (
                     "/usr/bin/env",
                     *assignments,
-                    f"SLIMEMOLD_ORIGIN_DEADLINE={deadline}",
+                    f"{ORIGIN_DEADLINE}={deadline}",
                     f"ANTIGRAVITY_HOME={self.app_home}",
                     *self.bootstrap,
                     *argv[int(self.alias_in_bootstrap) : 4],
