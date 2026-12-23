@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from rules_fixture import Checkout, sync_config
 from slimemold import cli, digest_tasks, task_list
 
 
@@ -407,3 +408,122 @@ def test_saved_message_can_retry_with_a_damaged_day_record(daily: Daily) -> None
     assert daily.run(2) == pending
     assert json.loads(daily.memory.read_bytes())["seen"] == [uid(1)]
     assert fence.read_bytes() == b"damaged"
+
+
+class Definitions:
+    def __init__(self, daily: Daily):
+        self.daily = daily
+        self.checkout = Checkout(daily.home / "definitions", daily.config / "config.toml")
+        (self.checkout.repo / "agents").mkdir(parents=True)
+        self.checkout.git("init", "-q")
+        sync_config(self.checkout.config, "../../definitions/agents", [])
+
+    def both_as_one(self) -> bytes:
+        return (
+            (self.daily.config / "digest.toml").read_bytes()
+            + b"[tasks]\n"
+            + (self.daily.config / digest_tasks.CONFIG).read_bytes()
+        )
+
+    def install(self, data: bytes, *args: str) -> None:
+        self.checkout.source("digest.toml", data)
+        assert self.checkout.pin(self.checkout.commit(), *args) == 0
+        assert (self.daily.config / "digest.toml").is_symlink()
+
+
+def closed(text: str) -> list[str]:
+    return [line.split()[1] for line in text.splitlines() if line.startswith("- P-")]
+
+
+def test_switching_to_the_installed_file_repeats_and_loses_no_task(
+    daily: Daily, capsys: pytest.CaptureFixture[str]
+) -> None:
+    definitions = Definitions(daily)
+    daily.run(1)
+    rows = [task(i, "x" * 140) for i in range(16)]
+    daily.finished.write_text(document(rows))
+    printed = closed(daily.run(2))
+    assert 0 < len(printed) < 16
+    memory = daily.memory.read_bytes()
+    reserved = (daily.state / digest_tasks.DAY).read_bytes()
+    definitions.install(definitions.both_as_one(), "--overwrite-rules")
+    assert daily.memory.read_bytes() == memory
+    assert daily.run(2) == ""
+    assert (daily.state / digest_tasks.DAY).read_bytes() == reserved
+    daily.finished.write_text(document([*rows, task(16)]))
+    printed += closed(daily.run(3))
+    (daily.config / digest_tasks.CONFIG).unlink()
+    capsys.readouterr()
+    for day in range(4, 8):
+        printed += closed(daily.run(day))
+    assert capsys.readouterr().err == ""
+    assert sorted(printed, key=lambda key: int(key[2:])) == [f"P-{i}" for i in range(17)]
+
+
+def test_a_digest_saved_before_the_switch_goes_out_unchanged(daily: Daily) -> None:
+    definitions = Definitions(daily)
+    daily.run(1)
+    daily.finished.write_text(document([task(1)]))
+    fail = daily.home / "fail"
+    fail.touch()
+    saved = daily.run(2)
+    key = (daily.home / "args").read_bytes()
+    definitions.install(definitions.both_as_one(), "--overwrite-rules")
+    fail.unlink()
+    assert daily.run(2) == saved
+    assert (daily.home / "args").read_bytes() == key
+    assert daily.run(3).split("\n\n")[1] == "No task was closed since the last digest."
+
+
+@pytest.mark.parametrize("left", ["different", "damaged", "a dangling link"])
+def test_the_installed_task_lists_win_over_a_left_over_file(
+    daily: Daily, left: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    definitions = Definitions(daily)
+    daily.run(1)
+    definitions.install(definitions.both_as_one(), "--overwrite-rules")
+    old = daily.config / digest_tasks.CONFIG
+    match left:
+        case "different":
+            daily.switch(["sh", "-c", 'touch "$HOME/unexpected-read"'])
+        case "damaged":
+            old.write_text("not toml [")
+        case "a dangling link":
+            old.unlink()
+            old.symlink_to("absent")
+        case _:
+            raise AssertionError(left)
+    daily.finished.write_text(document([task(1)]))
+    capsys.readouterr()
+    assert daily.run(2, hour=7) == ""
+    assert capsys.readouterr().err == ""
+    assert closed(daily.run(2)) == ["P-1"]
+    assert not (daily.home / "unexpected-read").exists()
+    logged = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [(line["event"], line["status"], line["file"]) for line in logged] == [
+        ("digest", "old-task-file-ignored", "digest-tasks.toml")
+    ]
+
+
+def test_the_installed_file_sets_the_plan_its_owners_and_its_order(daily: Daily) -> None:
+    definitions = Definitions(daily)
+    daily.run(1)
+    data = definitions.both_as_one()
+    (daily.config / digest_tasks.CONFIG).unlink()
+    definitions.install(data, "--overwrite-rules")
+    daily.plan.write_text(document([task(5), task(11, rank=2), task(2, assignee="ann", rank=1)]))
+    assert daily.run(2).split("\n\n")[2] == (
+        "The plan, in order:\nP-2 A task (ann)\nP-11 A task\nP-5 A task"
+    )
+
+
+def test_an_installed_file_without_task_lists_keeps_reading_the_old_file(
+    daily: Daily, capsys: pytest.CaptureFixture[str]
+) -> None:
+    definitions = Definitions(daily)
+    daily.run(1)
+    definitions.install((daily.config / "digest.toml").read_bytes())
+    daily.finished.write_text(document([task(1)]))
+    capsys.readouterr()
+    assert closed(daily.run(2)) == ["P-1"]
+    assert capsys.readouterr().err == ""

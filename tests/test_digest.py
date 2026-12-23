@@ -11,6 +11,7 @@ from slimemold.digest import (
     Pending,
     Progress,
     Sources,
+    TaskSettings,
     added,
     backlog_of,
     draft,
@@ -360,6 +361,47 @@ def test_malformed_settings_are_refused(text: str, tmp_path: Path) -> None:
     path = tmp_path / "digest.toml"
     path.write_text(text)
     with pytest.raises(ValueError, match="expected room"):
+        load_settings(path, tmp_path)
+
+
+LISTS = (
+    '[tasks]\nfinished_command = ["list", "done"]\nplan_command = ["list", "planned"]\n'
+    'owner_field = "assignee"\norder_field = "rank"\n'
+)
+
+
+def test_settings_carry_the_task_lists(tmp_path: Path) -> None:
+    path = tmp_path / "digest.toml"
+    path.write_text('room = "digest"\nat = "08:00"\n' + LISTS)
+    settings = load_settings(path, tmp_path)
+    assert settings is not None
+    assert settings.tasks == TaskSettings(("list", "done"), ("list", "planned"), "assignee", "rank")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tasks = 1\n",
+        "[tasks]\n",
+        LISTS.replace('order_field = "rank"\n', ""),
+        LISTS + 'extra = "x"\n',
+        LISTS.replace('["list", "done"]', "[]"),
+        LISTS.replace('["list", "planned"]', '"list planned"'),
+        LISTS.replace('"assignee"', '""'),
+        LISTS.replace('"rank"', '""'),
+    ],
+)
+def test_incomplete_or_malformed_task_lists_are_refused(text: str, tmp_path: Path) -> None:
+    path = tmp_path / "digest.toml"
+    path.write_text('room = "digest"\nat = "08:00"\n' + text)
+    with pytest.raises(ValueError, match=r"digest\.toml: tasks: "):
+        load_settings(path, tmp_path)
+
+
+def test_a_key_written_after_the_task_table_is_named(tmp_path: Path) -> None:
+    path = tmp_path / "digest.toml"
+    path.write_text('room = "digest"\nat = "08:00"\n' + LISTS + 'backlog = "/b"\n')
+    with pytest.raises(ValueError, match=r"unexpected \['backlog'\], missing \[\]"):
         load_settings(path, tmp_path)
 
 

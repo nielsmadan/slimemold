@@ -8,8 +8,7 @@ from datetime import date
 from pathlib import Path
 
 from slimemold import task_list
-from slimemold.digest import TaskBoard, cut, done_part
-from slimemold.layout import required_string
+from slimemold.digest import TaskBoard, TaskSettings, cut, done_part, task_settings
 from slimemold.leftover_alerts import read_file
 from slimemold.sync import replace_file
 
@@ -22,27 +21,9 @@ TITLE = 140
 MEMORY_BYTES = 64 * 1024 * 1024
 
 
-@dataclass(frozen=True)
-class Settings:
-    finished: tuple[str, ...]
-    plan: tuple[str, ...]
-    owner: str
-    order: str
-
-
-def settings(path: Path) -> Settings | None:
+def settings(path: Path) -> TaskSettings | None:
     raw = read_file(path, 48 * 1024)
-    if raw is None:
-        return None
-    data = tomllib.loads(raw.decode())
-    if data.keys() != {"finished_command", "plan_command", "owner_field", "order_field"}:
-        raise ValueError("invalid digest task settings")
-    return Settings(
-        task_list.argv(data["finished_command"]),
-        task_list.argv(data["plan_command"]),
-        required_string(data, "owner_field"),
-        required_string(data, "order_field"),
-    )
+    return None if raw is None else task_settings(tomllib.loads(raw.decode()))
 
 
 def title(value: str) -> str:
@@ -61,7 +42,7 @@ class Task:
     number: int | float
 
 
-def tasks(rows: list[object], config: Settings) -> dict[str, Task]:
+def tasks(rows: list[object], config: TaskSettings) -> dict[str, Task]:
     if len(rows) > MAX_ROWS:
         raise ValueError("too many tasks")
     result: dict[str, Task] = {}
@@ -142,10 +123,15 @@ def reserved_day(path: Path) -> str | None:
 
 
 def prepare(
-    switch: Path, path: Path, env: Mapping[str, str], day: str | None, *, initialized: bool
+    source: Path | TaskSettings,
+    path: Path,
+    env: Mapping[str, str],
+    day: str | None,
+    *,
+    initialized: bool,
 ) -> TaskBoard | None:
     try:
-        config = settings(switch)
+        config = settings(source) if isinstance(source, Path) else source
         if config is None:
             return None
         if day is None:

@@ -6,11 +6,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from pathlib import Path
 
-from slimemold import reviewed_merges, stale_pulls
+from slimemold import reviewed_merges, stale_pulls, task_list
 from slimemold.alerts import counted
 from slimemold.digest_stalled import Overdue
 from slimemold.dm_recovery import DIGEST_SEEN
-from slimemold.layout import valid_name
+from slimemold.layout import required_string, valid_name
 from slimemold.updates import Entry, Leftover
 
 RATE_LIMIT_SESSIONS = 50
@@ -46,9 +46,35 @@ WHY = {
 HEADING = re.compile(r" {0,3}(#{1,2}) +(.*?)\s*$")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
 STALE_UNREAD = "Pull requests open without progress could not be read."
+TASKS_EXPECTED = (
+    "expected a table with only finished_command and plan_command as lists of text, "
+    "and owner_field and order_field as text"
+)
 STALLED_UNREAD = "Stalled tasks could not be read."
 UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
 OPEN_ITEM = re.compile(r"(\d+)\. \*\*(.+?)\*\*(?: (\([^)]*\)))?")
+
+
+@dataclass(frozen=True)
+class TaskSettings:
+    finished: tuple[str, ...]
+    plan: tuple[str, ...]
+    owner: str
+    order: str
+
+
+def task_settings(data: object) -> TaskSettings:
+    keys = {"finished_command", "plan_command", "owner_field", "order_field"}
+    table = data if isinstance(data, dict) else {}
+    if table.keys() != keys:
+        extra, missing = sorted(table.keys() - keys), sorted(keys - table.keys())
+        raise ValueError(f"{TASKS_EXPECTED}; unexpected {extra}, missing {missing}")
+    return TaskSettings(
+        task_list.argv(table["finished_command"], TASKS_EXPECTED),
+        task_list.argv(table["plan_command"], TASKS_EXPECTED),
+        required_string(table, "owner_field"),
+        required_string(table, "order_field"),
+    )
 
 
 @dataclass(frozen=True)
@@ -59,6 +85,7 @@ class DigestSettings:
     backlog: Path | None = None
     next: tuple[tuple[str, Path], ...] = ()
     rate_limit_sessions: tuple[str, ...] = ()
+    tasks: TaskSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -119,12 +146,13 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     room, at, watch = data.get("room"), data.get("at"), data.get("watch", [])
     backlog, following = data.get("backlog"), data.get("next", {})
     rate_limit_sessions = data.get("rate_limit_sessions", [])
+    lists = data.get("tasks")
     try:
         when = datetime.strptime(at, "%H:%M").time() if isinstance(at, str) else None
     except ValueError:
         when = None
     if (
-        data.keys() - {"room", "at", "watch", "backlog", "next", "rate_limit_sessions"}
+        data.keys() - {"room", "at", "watch", "backlog", "next", "rate_limit_sessions", "tasks"}
         or not isinstance(room, str)
         or not valid_name(room)
         or when is None
@@ -140,8 +168,13 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     ):
         raise ValueError(
             f"{path}: expected room, at as HH:MM, watch as a list of directories, "
-            "backlog as a file, next as a table of files, and rate_limit_sessions as a list of up to 50 distinct names"
+            "backlog as a file, next as a table of files, rate_limit_sessions as a list of up to 50 "
+            "distinct names, and tasks as a table"
         )
+    try:
+        tasks = None if lists is None else task_settings(lists)
+    except ValueError as exc:
+        raise ValueError(f"{path}: tasks: {exc}") from exc
 
     def place(value: str) -> Path:
         return home / value[2:] if value.startswith("~/") else Path(value)
@@ -153,6 +186,7 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
         None if backlog is None else place(backlog),
         tuple((name, place(file)) for name, file in following.items()),
         tuple(rate_limit_sessions),
+        tasks,
     )
 
 

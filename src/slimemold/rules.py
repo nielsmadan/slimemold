@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from slimemold import (
+    digest,
     poll,
     poll_stalled,
     resource_delivery,
@@ -60,6 +61,7 @@ def monitor_agents(monitor: str | None) -> frozenset[str]:
 
 KINDS = {
     "alerts.toml": route_reader(load_room),
+    "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
     "poll.toml": route_reader(poll.load_settings, poll_agents),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
