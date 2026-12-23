@@ -13,6 +13,7 @@ from rules_fixture import ALERT, Checkout, install_policy, sync_config
 from slimemold import (
     accept_merges,
     alerts,
+    digest,
     poll,
     poll_stalled,
     resource_delivery,
@@ -24,6 +25,13 @@ from slimemold import (
 
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
+DIGEST = (
+    b'room = "digest"\nat = "08:00"\nrate_limit_sessions = ["unrouted"]\n'
+    b'[next]\nunrouted = "~/notes.md"\n'
+    b'[tasks]\nfinished_command = ["/opt/example/list", "completed"]\n'
+    b'plan_command = ["/opt/example/list", "planned"]\n'
+    b'owner_field = "assignee"\norder_field = "rank"\n'
+)
 TASKS = (
     b'list_command = ["/opt/example/list-waiting"]\narea_field = "area"\n'
     b'triage_recipient = "example"\nallowed_tags = []\n[recipients]\ndocs = "other"\n'
@@ -539,6 +547,7 @@ review = "author"
 """
 SET = {
     ALERT: FIRST,
+    "digest.toml": DIGEST,
     "poll.toml": POLL,
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
@@ -548,6 +557,7 @@ SET = {
 }
 NEXT = {
     ALERT: SECOND,
+    "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
@@ -557,6 +567,10 @@ NEXT = {
 }
 INVALID = {
     ALERT: (b"wrong = true\n", "expected only room, the name of the room alerts go to"),
+    "digest.toml": (
+        DIGEST.replace(b'order_field = "rank"\n', b""),
+        f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
+    ),
     "poll.toml": (
         b'dev = "dev-account"\n',
         "alerts_room: expected the name of the room that reaches the maintainer",
@@ -578,6 +592,7 @@ INVALID = {
 }
 READERS = {
     ALERT: alerts.load_room,
+    "digest.toml": lambda path: digest.load_settings(path, path.parent),
     "poll.toml": poll.load_settings,
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
@@ -586,7 +601,6 @@ READERS = {
     updates.NAME: updates.load_settings,
 }
 EXCLUDED = [
-    "digest.toml",
     "config.toml",
     "digest-tasks.toml",
     "work.toml",
@@ -881,7 +895,8 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     allow(full, "example", "other")
     assert full.pin(dropped) == 0
     assert capsys.readouterr().out == lines(
-        {ALERT: "unchanged", "poll.toml": "kept (absent from commit)"}
+        {ALERT: "unchanged", "digest.toml": "unchanged"}
+        | {"poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
         | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
         | {"updates.toml": "unchanged"}

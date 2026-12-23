@@ -938,8 +938,12 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         if reserved and reserved >= today and (progress is None or progress.sent != today):
             return
         building = due(settings, progress or Progress(None, {}), now)
+        old = paths.config_home / "slimemold" / digest_tasks.CONFIG
+        if building and settings.tasks and old.exists(follow_symlinks=False):
+            ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
+            to_stderr(render(ignored, time.time()))
         tasks = digest_tasks.prepare(
-            paths.config_home / "slimemold" / digest_tasks.CONFIG,
+            settings.tasks or old,
             memory,
             paths.env,
             today if building else None,
