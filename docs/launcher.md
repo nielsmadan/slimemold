@@ -173,8 +173,8 @@ uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv 
 The replays use temporary runtimes, a synthetic policy result and injector, and fake harness
 binaries. The [Antigravity fixture consumer](../tests/fixtures/antigravity_consumer.py) shows the
 private two-stage argv and preserves the installation's configured hook interpreter through exec.
-The Antigravity replay checks the original role, claim and receipt, then refuses replay, a
-replacement root, a bad ack and a policy hold. It does not activate a wrapper, read the live policy
+The Antigravity replay checks the original role, exact claim and receipt, and fails closed on
+replay, a replacement root, a non-isolated hook, a bad ack and a policy hold. It does not activate a wrapper, read the live policy
 or load real credentials. For actual native CLI evidence, use a fresh, isolated installation
 fixture with the same loopback and network-isolation prerequisites as [the paired QA](origin-handoff.md#disposable-qa).
 Neither replay is the upgrade matrix for a replacement installation wrapper.

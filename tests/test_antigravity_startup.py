@@ -196,12 +196,23 @@ def test_unverified_first_root_consumes_assignment(case: Case, fault: str) -> No
     assert list(case.target.path.parent.iterdir()) == []
 
 
-@pytest.mark.parametrize("fault", ["route", "displaced", "status", "schema_version"])
+def test_slot_outside_native_home_is_not_consumed(case: Case) -> None:
+    initial, slot = case.begin()
+    elsewhere = slot.rename(case.home.parent / slot.name)
+    report = Mock()
+    assert case.hook(case.event(initial), elsewhere, report) == startup.HOLD
+    assert elsewhere.is_file()
+    report.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["handle", "route", "displaced", "status", "schema_version"])
 def test_claim_refusal_keeps_original_receipt(case: Case, fault: str) -> None:
     initial, slot = case.begin()
     event = case.event(initial)
     answer = joined()
     match fault:
+        case "handle":
+            answer["participant"]["handle"] = "different-handle"
         case "route":
             answer["participant"]["route"] = LATER
         case "displaced":
@@ -342,3 +353,20 @@ def test_origin_assignment_uses_existing_clock_store(case: Case) -> None:
             case.role,
             case.state,
         )
+
+
+def test_receipt_appearing_with_ack_refuses_exec(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = case.target.path
+
+    def respond(_seconds: float) -> None:
+        write_ack(path, b"pre-existing original")
+        write_ack(path.with_suffix(".ack.json"), path.with_suffix(".ready.json").read_bytes())
+
+    monkeypatch.setattr(time, "sleep", respond)
+    deadline = origin.OriginDeadline.until(str(int(time.time()) + 6))
+    with pytest.raises(ValueError, match="handoff file already exists"):
+        case.begin(deadline=deadline)
+    assert list(case.home.iterdir()) == []
+    assert path.read_bytes() == b"pre-existing original"

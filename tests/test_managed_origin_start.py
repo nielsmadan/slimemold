@@ -365,13 +365,21 @@ class Site:
         assert json.loads(capsys.readouterr().out) == exited
 
 
+@pytest.mark.parametrize("explicit_launcher", [False, True])
 def test_original_reply_only_credits_the_configured_origin(
     tmp_path: Path,
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    explicit_launcher: bool,
 ) -> None:
     site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    if explicit_launcher:
+        site.launcher = site.launcher.rename(tmp_path.resolve() / "configured-consumer")
+        site.wrapper.unlink()
+        site.wrapper.symlink_to(site.launcher)
+        with site.config.open("a") as config:
+            config.write(f"launcher_source = {json.dumps(str(site.launcher))}\n")
     args = ["spore", "start", site.dispatch(capsys)]
     assert cli.main(args) == 0
     attempt, deadline, witness = site.launches[0]

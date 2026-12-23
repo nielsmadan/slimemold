@@ -11,6 +11,7 @@ import test_antigravity_startup as fixtures
 from slimemold import antigravity_hook as hook
 from slimemold.antigravity_startup import HOLD, STARTUP_FILE
 from slimemold.clock_io import JSON
+from slimemold.launcher import StartHeld
 from test_antigravity_startup import Case, joined, snapshot
 
 case = fixtures.case
@@ -64,5 +65,30 @@ def test_malformed_hook_input_consumes_assignment(
     _, slot = case.begin()
     env = {"HOME": str(case.home)}
     monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(b"{")))
+    monkeypatch.setattr(hook, "runtime_python", Mock(return_value=Path("/fixture/bin/python")))
     assert hook.run(slot, env) == HOLD
     assert list(case.home.iterdir()) == []
+
+
+def test_failed_hook_runtime_does_not_spend_child_slot_but_consumes_root(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial, slot = case.begin()
+    root = case.event(initial)
+    child = {**root, "conversationId": fixtures.LATER}
+    env = {"HOME": str(case.home)}
+    check = Mock(side_effect=StartHeld("unavailable", "not isolated"))
+    report = Mock()
+    monkeypatch.setattr(hook, "runtime_python", check)
+    monkeypatch.setattr(hook, "read_report", report)
+    monkeypatch.setattr(hook, "read_event", lambda: child)
+    assert hook.run(slot, env) is None
+    check.assert_not_called()
+    assert slot.is_file()
+    monkeypatch.setattr(hook, "read_event", lambda: root)
+    assert hook.run(slot, env) == HOLD
+    check.assert_called_once()
+    assert list(case.home.iterdir()) == []
+    check.side_effect = None
+    assert hook.run(slot, env) == HOLD
+    report.assert_not_called()

@@ -297,22 +297,28 @@ def claim(report: Report, handle: str, conversation: str) -> bool:
     )
 
 
-def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> str | None:
-    if event.get("hookEventName") != "SessionStart":
-        return None
+def root_startup_event(event: JSON) -> bool:
     root, conversation = event.get("rootConversationId"), event.get("conversationId")
-    if (
+    return event.get("hookEventName") == "SessionStart" and not (
         isinstance(conversation, str)
         and conversation
         and isinstance(root, str)
         and root
         and root != conversation
-    ):
+    )
+
+
+def consume_slot(home: Path, slot: Path) -> Startup:
+    if slot.parent != home or not slot.name.startswith(STARTUP_PREFIX):
+        raise ValueError("invalid Antigravity startup slot")
+    return consume_startup(slot)
+
+
+def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> str | None:
+    if not root_startup_event(event):
         return None
     try:
-        if slot.parent != home or not slot.name.startswith(STARTUP_PREFIX):
-            raise ValueError("invalid Antigravity startup slot")
-        startup = consume_startup(slot)
+        startup = consume_slot(home, slot)
         conversation, transcript = original_input(event, startup, home)
         snapshot = report((str(startup.hooklinesinker), "sessions", "--json"), {})
         verify_root(snapshot, startup, conversation, transcript)

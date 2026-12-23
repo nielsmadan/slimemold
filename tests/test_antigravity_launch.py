@@ -9,7 +9,7 @@ import pytest
 
 from slimemold import antigravity_launch as launcher
 from slimemold import antigravity_startup as startup
-from slimemold.antigravity_origin import ACK_FLAG, ORIGIN_DEADLINE, ORIGIN_KEYS
+from slimemold.antigravity_origin import ACK_FLAG, NS_PER_SECOND, ORIGIN_DEADLINE, ORIGIN_KEYS
 from slimemold.launcher import StartHeld
 
 ATTEMPT = "a" * 32
@@ -66,6 +66,7 @@ def test_prepare_and_exec_isolate_original_inputs(
         "XDG_CONFIG_HOME": "/private/config",
         "AC_ANTIGRAVITY_HOOK_PYTHON": str(site.python),
         ORIGIN_DEADLINE: "1",
+        "ANTIGRAVITY_CONVERSATION_ID": "stale-conversation",
         **dict.fromkeys(ORIGIN_KEYS, "injected"),
         startup.STARTUP_FILE: "/wrong-slot",
     }
@@ -148,3 +149,42 @@ def test_launch_rejects_non_dispatch_tail(
         ValueError, match=r"dispatched Antigravity role|requires its assigned origin"
     ):
         site.prepare((*site.arguments[:3], *tail), {})
+
+
+def test_original_monotonic_cap_includes_injection_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    wall, monotonic = 100, 100
+    monkeypatch.setattr("time.time_ns", lambda: wall * NS_PER_SECOND)
+    monkeypatch.setattr("time.monotonic_ns", lambda: monotonic * NS_PER_SECOND)
+    args = (*site.arguments[:3], ACK_FLAG, *site.arguments[3:])
+    handoff = site.prepare(args, {**site.assignment, ORIGIN_DEADLINE: "105"})
+    wall, monotonic = 90, 106
+    monkeypatch.setattr(
+        launcher, "prepare_startup", Mock(side_effect=AssertionError("deadline extended"))
+    )
+    with pytest.raises(ValueError, match="deadline expired"):
+        launcher.exec_antigravity(handoff, args, env={})
+    assert list(site.app.iterdir()) == []
+
+
+def test_ack_deadline_cannot_be_supplied_without_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    with pytest.raises(
+        ValueError, match="acknowledgement requires its assigned origin and deadline"
+    ):
+        site.prepare(site.arguments, {**site.assignment, ORIGIN_DEADLINE: "2000000000"})
+    assert list(site.app.iterdir()) == []
+
+
+def test_account_home_cannot_be_the_native_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    site.base.chmod(0o700)
+    site.app = site.base
+    with pytest.raises(ValueError, match="separate from the account home"):
+        site.prepare(site.arguments, site.assignment)

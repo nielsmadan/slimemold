@@ -78,10 +78,16 @@ transcript = str(home / '.gemini/antigravity-cli/brain' / SID / '.system_generat
 event = {'hookEventName': 'SessionStart', 'conversationId': SID, 'rootConversationId': SID,
          'lastUserInput': initial, 'transcriptPath': transcript}
 shim = str(ROOT / 'bin/session-start')
-def call(payload):
-    output = subprocess.run([shim], input=json.dumps(payload), text=True, capture_output=True, check=True, timeout=8)
-    return json.loads(output.stdout)['injectSteps'][0]['systemMessage']['systemMessage']
-first = call({**event, 'lastUserInput': 'replacement'} if MODE == 'replacement' else event)
+def call(payload, isolated=True):
+    argv = [shim] if isolated else [sys.executable, '-m', 'slimemold.antigravity_hook']
+    output = subprocess.run(argv, input=json.dumps(payload), text=True, capture_output=True, check=True, timeout=8)
+    return json.loads(output.stdout)['injectSteps'][0]['systemMessage']['systemMessage'] if output.stdout else None
+if MODE == 'wrong-runtime':
+    assert call({**event, 'conversationId': 'child-session'}, isolated=False) is None
+    assert slot.is_file()
+    first = call(event, isolated=False)
+else:
+    first = call({**event, 'lastUserInput': 'replacement'} if MODE == 'replacement' else event)
 second = call(event)
 (ROOT / 'hook.json').write_text(json.dumps([first, second]))
 """
@@ -225,10 +231,11 @@ def run(root: Path, python: Path, mode: str) -> None:
         "hold": [],
         "invalid-ack": ["injected"],
         "replacement": ["injected", "native"],
+        "wrong-runtime": ["injected", "native"],
         "original": ["injected", "native", "claimed"],
     }
     assert (root / "events").read_text().splitlines() == expected[mode]
-    if mode in ("original", "replacement"):
+    if mode in ("original", "replacement", "wrong-runtime"):
         first, replay = json.loads((root / "hook.json").read_bytes())
         assert "could not verify" in replay
         if mode == "original":
@@ -275,7 +282,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="agy-installed-") as temporary:
         root = Path(temporary).resolve()
         python = install(root, archive)
-        for mode in ("hold", "invalid-ack", "replacement", "original"):
+        for mode in ("hold", "invalid-ack", "replacement", "wrong-runtime", "original"):
             run(root, python, mode)
             for path in (root / "state/slimemold/clock/attempt-origins").iterdir():
                 path.unlink()
