@@ -210,6 +210,31 @@ def test_original_turn_can_finish_after_cursor(case: Case) -> None:
     )
 
 
+def test_failed_initial_tool_before_exact_exchange(case: Case) -> None:
+    sent = case.run()
+    user, model = case.turn(sent.exchange.challenge)
+    case.tail(
+        model | {"content": "calling tool", "tool_calls": [{"name": "read_file"}]},
+        {"type": "GENERIC", "source": "MODEL", "status": "ERROR"},
+        model | {"content": "initial turn finished"},
+        user,
+        model,
+    )
+    result = case.run()
+    assert (result.state, result.exchange.delivered, result.exchange.answered) == (
+        "ready",
+        True,
+        True,
+    )
+    assert (result.deadline, result.session, result.process, result.exchange.message_id) == (
+        DEADLINE,
+        SESSION,
+        PROCESS,
+        MID,
+    )
+    assert [cmd[1] for cmd in case.commands if cmd[0] == "bellhop"] == ["send", "status"]
+
+
 def test_uncertain_send_does_not_retry_from_a_rewritten_prefix(case: Case) -> None:
     case.lose_first_send = True
     first = case.run()
@@ -260,6 +285,10 @@ def test_observed_exchange_does_not_accept_replay_input(case: Case) -> None:
         "incomplete-user",
         "mixed-tool-call",
         "unfinished-prelude",
+        "canceled-prelude",
+        "other-error-prelude",
+        "error-between",
+        "error-answer",
         "malformed",
         "duplicate-field",
     ],
@@ -286,6 +315,18 @@ def test_rejects_nonmatching_native_rows(case: Case, variant: str) -> None:
         "incomplete-user": (user | {"status": "RUNNING"}, model),
         "mixed-tool-call": (user, model | {"tool_calls": [{"name": "read_file"}]}),
         "unfinished-prelude": (model | {"status": "RUNNING"}, user, model),
+        "canceled-prelude": (
+            {"type": "GENERIC", "source": "MODEL", "status": "CANCELED"},
+            user,
+            model,
+        ),
+        "other-error-prelude": (
+            {"type": "OTHER", "source": "MODEL", "status": "ERROR"},
+            user,
+            model,
+        ),
+        "error-between": (user, {"type": "GENERIC", "source": "MODEL", "status": "ERROR"}, model),
+        "error-answer": (user, model | {"status": "ERROR"}),
         "altered-prompt": (user | {"content": request.replace("without", "while")}, model),
         "wrong-sender": (
             user | {"content": request.replace("from slimemold", "from another")},

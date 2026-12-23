@@ -94,7 +94,10 @@ def finished_non_user_row(row: JSON) -> bool:
         and kind != "USER_INPUT"
         and isinstance(source, str)
         and source != "USER_EXPLICIT"
-        and row.get("status") == "DONE"
+        and (
+            row.get("status") == "DONE"
+            or (kind, source, row.get("status")) == ("GENERIC", "MODEL", "ERROR")
+        )
     )
 
 
