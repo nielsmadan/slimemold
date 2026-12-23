@@ -338,18 +338,20 @@ class OriginObserver(PrivateTerminalSpawner):
 
     def _close_failed_terminal(self, terminal: OwnedTerminal, original: Pane | None) -> None:
         root = terminal.root
+        witnessed = original.process if original is not None else None
         end = time.monotonic() + CHILD_EXIT_SECONDS
         try:
             if root.poll() is None:
                 with suppress(OSError, ValueError):
-                    if (
-                        original is not None
-                        and identity(original.process.pid) == original.process
-                        and socket_id(self.socket) == terminal.source
-                    ):
-                        self._close_owned_pane(terminal, min(end, time.monotonic() + 1))
+                    if socket_id(self.socket) == terminal.source:
+                        current = identity(terminal.pane_pid)
+                        if current.parent == root.pid and (
+                            witnessed is None or witnessed == current
+                        ):
+                            witnessed = current
+                            self._close_owned_pane(terminal, min(end, time.monotonic() + 1))
                 root.wait(timeout=max(0, end - time.monotonic()))
-            if original is not None and self._pane_process_exited(original.process):
+            if witnessed is not None and self._pane_process_exited(witnessed):
                 return
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
