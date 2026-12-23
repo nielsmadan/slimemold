@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Thread
@@ -25,7 +25,13 @@ from slimemold.attempt_origin import (
 )
 from slimemold.codex_transport import executable_image
 from slimemold.leftover_sessions import Generation
-from slimemold.private_terminal import START_SECONDS, PrivateTerminalSpawner, socket_id
+from slimemold.private_terminal import (
+    CHILD_EXIT_SECONDS,
+    START_SECONDS,
+    OwnedTerminal,
+    PrivateTerminalSpawner,
+    socket_id,
+)
 from slimemold.resource_sample import read_process
 from slimemold.self_exit import processes
 
@@ -293,22 +299,92 @@ class OriginObserver(PrivateTerminalSpawner):
                     ACK_FLAG,
                     *argv[4:],
                 )
-                root, source = self._owned_terminal(
+                terminal = self._owned_terminal(
                     command,
                     self.socket,
                     start.key[0],
                     time.monotonic() + min(START_SECONDS, budget.remaining()),
                 )
-                Thread(target=root.wait, daemon=True).start()
+                root = terminal.root
+                observed = original = None
 
                 def pane() -> Pane:
+                    nonlocal original
                     if root.poll() is not None:
                         raise ValueError("private terminal server exited")
-                    return self._pane(root.pid, source, budget)
+                    current = self._pane(root.pid, terminal.source, budget)
+                    if (current.session, current.pane, current.process.pid) != (
+                        terminal.session,
+                        terminal.pane,
+                        terminal.pane_pid,
+                    ):
+                        raise ValueError("private terminal launch pane changed")
+                    if original is None:
+                        original = current
+                    return current
 
-                return self._observe(handoff, directory, argv, budget, pane)
+                try:
+                    observed = self._observe(handoff, directory, argv, budget, pane)
+                    return observed
+                finally:
+                    try:
+                        if observed is None:
+                            self._close_failed_terminal(terminal, original)
+                    finally:
+                        if root.returncode is None:
+                            Thread(target=root.wait, daemon=True).start()
         except (OSError, ValueError, RecursionError):
             return None
+
+    def _close_failed_terminal(self, terminal: OwnedTerminal, original: Pane | None) -> None:
+        root = terminal.root
+        end = time.monotonic() + CHILD_EXIT_SECONDS
+        try:
+            if root.poll() is None:
+                with suppress(OSError, ValueError):
+                    if (
+                        original is not None
+                        and identity(original.process.pid) == original.process
+                        and socket_id(self.socket) == terminal.source
+                    ):
+                        self._close_owned_pane(terminal, min(end, time.monotonic() + 1))
+                root.wait(timeout=max(0, end - time.monotonic()))
+            if original is not None and self._pane_process_exited(original.process):
+                return
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        with suppress(OSError, ValueError):
+            print("slimemold: origin terminal cleanup unverified", file=sys.stderr)
+
+    def _close_owned_pane(self, terminal: OwnedTerminal, deadline: float) -> None:
+        pane = terminal.pane.decode("ascii")
+        session = terminal.session.decode("ascii")
+        condition = "1"
+        for field, value in (
+            ("pid", terminal.root.pid),
+            ("server_sessions", 1),
+            ("session_id", session),
+            ("session_windows", 1),
+            ("window_panes", 1),
+            ("pane_id", pane),
+            ("pane_pid", terminal.pane_pid),
+            ("pane_dead", 0),
+        ):
+            condition = f"#{{&&:{condition},#{{==:#{{{field}}},{value}}}}}"
+        close = f"set-hook -gu session-closed ; set-option -s exit-empty on ; kill-pane -t {pane}"
+        # Check topology in tmux's command queue; the controller still owns the unreaped PID.
+        self._client(self.socket, ("if-shell", "-F", "-t", pane, condition, close), deadline)
+
+    def _pane_process_exited(self, process: Identity) -> bool:
+        end = time.monotonic() + CHILD_EXIT_SECONDS
+        while time.monotonic() < end:
+            try:
+                if read_process(process.pid).started_us != process.birth_us:
+                    return True
+            except ProcessLookupError:
+                return True
+            time.sleep(min(POLL, max(0, end - time.monotonic())))
+        return False
 
     def _assignment(
         self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int

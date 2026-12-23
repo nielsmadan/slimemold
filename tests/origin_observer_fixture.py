@@ -2,7 +2,6 @@ import argparse
 import json
 import os
 import pwd
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import asdict
@@ -13,7 +12,9 @@ from slimemold import service_policy
 from slimemold.attempt_origin import require_private_directory
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
 from slimemold.dispatch import Request, begin_attempt, record_request
-from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Ready
+from slimemold.leftover_sessions import Generation
+from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Pane, Ready
+from slimemold.private_terminal import OwnedTerminal
 
 BOOTSTRAP = (
     "import os,runpy,sys; from pathlib import Path; "
@@ -33,19 +34,38 @@ def write(path: Path, payload: object) -> None:
 
 
 class FixtureObserver(OriginObserver):
+    terminal: OwnedTerminal | None = None
+
     def configure(self, evidence: Path, mode: str) -> None:
         self.evidence = evidence
         self.mode = mode
 
     def _owned_terminal(
         self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
-    ) -> tuple[subprocess.Popen[bytes], tuple[int, int]]:
-        root, source = super()._owned_terminal(argv, sock, name, deadline)
+    ) -> OwnedTerminal:
+        self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        return self.terminal
+
+    def _observe(
+        self,
+        handoff: Handoff,
+        directory: int,
+        argv: tuple[str, ...],
+        budget: Budget,
+        pane: Callable[[], Pane],
+    ) -> Generation | None:
+        terminal = self.terminal
+        assert terminal is not None
+        pane()
         write(
             self.evidence / "terminal.json",
-            {"server": root.pid, "socket_id": source, "socket": str(sock)},
+            {
+                "server": terminal.root.pid,
+                "socket_id": terminal.source,
+                "socket": str(self.socket),
+            },
         )
-        return root, source
+        return super()._observe(handoff, directory, argv, budget, pane)
 
     def _acknowledge(
         self,

@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing
+from collections.abc import Callable
+from contextlib import closing, suppress
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -19,6 +20,7 @@ from slimemold import origin_observer as observer
 from slimemold.attempt_origin import OriginStart
 from slimemold.leftover_sessions import Generation
 from slimemold.private_terminal import socket_id
+from slimemold.resource_sample import read_process
 
 GENERATION = Generation(712, 1_800_000_000)
 
@@ -225,6 +227,24 @@ sys.exit(13)
 """
 
 
+class BarrierObserver(FixtureObserver):
+    def _acknowledge(
+        self,
+        handoff: observer.Handoff,
+        directory: int,
+        ready: observer.Ready,
+        waiting: Callable[[], bool],
+        budget: observer.Budget,
+    ) -> bool:
+        result = super()._acknowledge(handoff, directory, ready, waiting, budget)
+        if self.mode == "invalid-ack":
+            marker = self.evidence / "rejected-ack"
+            while not marker.is_file() and budget.remaining():
+                time.sleep(min(0.01, budget.remaining()))
+            assert marker.is_file()
+        return result
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
 @pytest.mark.parametrize("mode", ["ordinary", "invalid-ack"])
 def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
@@ -235,20 +255,16 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
         launch = home / "launch"
         launch.write_text(PRODUCER, encoding="utf-8")
         directory = home / "state/slimemold/clock"
-        deadline = int(time.time()) + 6
         attempt = uuid4().hex
         name = f"spore-{attempt}"
         role = home / f"{name}.md"
-        start = OriginStart(attempt, (name, "antigravity", attempt), deadline)
-        origin = start.path(directory)
-        origin.parent.mkdir(parents=True, mode=0o700)
         socket = home / "o.sock"
         env = {
             "HOME": str(home),
             "XDG_STATE_HOME": str(home / "state"),
             "PATH": os.pathsep.join((str(Path(tmux).parent), os.defpath)),
         }
-        app = FixtureObserver(
+        app = BarrierObserver(
             directory,
             home,
             env,
@@ -262,6 +278,10 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
             ),
         )
         app.configure(home, mode)
+        deadline = int(time.time()) + 6
+        start = OriginStart(attempt, (name, "antigravity", attempt), deadline)
+        origin = start.path(directory)
+        origin.parent.mkdir(parents=True, mode=0o700)
         try:
             result = app(
                 ("fleet-antigravity", "test", "medium", str(role), "--", "brief"),
@@ -269,31 +289,31 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
                 deadline,
             )
             ack = json.loads(origin.with_suffix(".ack.json").read_bytes())
+            terminal = app.terminal
+            assert terminal is not None
             if mode == "ordinary":
                 assert ack == json.loads(origin.with_suffix(".ready.json").read_bytes())
                 assert result == Generation(**ack["process"])
+                assert result is not None
+                assert read_process(result.pid).started_us // 1_000_000 == result.started_at
+                pane = app._pane(
+                    terminal.root.pid, terminal.source, observer.Budget.until(int(time.time()) + 2)
+                )
+                assert pane.process.generation() == result
             else:
-                rejected = home / "rejected-ack"
-                until = time.monotonic() + 2
-                while not rejected.exists() and time.monotonic() < until:
-                    time.sleep(0.01)
-                assert (result, ack, rejected.is_file()) == (None, {}, True)
+                assert (result, ack) == (None, {})
+                assert terminal.root.poll() is not None
+                with pytest.raises(ProcessLookupError):
+                    read_process(terminal.pane_pid)
         finally:
-            if (owner := home / "terminal.json").is_file():
-                terminal = json.loads(owner.read_bytes())
-                if socket_id(socket) == tuple(terminal["socket_id"]):
-                    prefix = (tmux, "-S", str(socket), "-N")
-                    found = subprocess.run(
-                        (*prefix, "display-message", "-p", "#{pid}"),
-                        env=env,
-                        capture_output=True,
-                        timeout=1,
-                        check=False,
-                    )
-                    if found.stdout.strip() == str(terminal["server"]).encode() and socket_id(
-                        socket
-                    ) == tuple(terminal["socket_id"]):
-                        subprocess.run((*prefix, "kill-server"), env=env, timeout=1, check=False)
+            if (terminal := app.terminal) is not None and terminal.root.poll() is None:
+                with suppress(OSError):
+                    if socket_id(socket) == terminal.source:
+                        end = time.monotonic() + 1
+                        found = app._client(socket, ("display-message", "-p", "#{pid}"), end)
+                        if found.stdout.strip() == str(terminal.root.pid).encode():
+                            app._client(socket, ("kill-server",), end)
+                terminal.root.wait(timeout=10)
 
 
 @pytest.mark.parametrize("pane_still_owned", [True, False])
