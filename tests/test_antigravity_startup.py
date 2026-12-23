@@ -152,7 +152,7 @@ def test_original_role_after_exact_claim(case: Case, managed: bool) -> None:
         is None
     )
     assert case.hook(event, slot, report) == (
-        f"{ROLE}\n\nResolve fleet-relative paths in the role under {case.fleet}. "
+        f"{ROLE}\n\nIn the fleet role, resolve ~/{case.fleet.name} as {case.fleet}. "
         f"Callboard handle {HANDLE} joined. Wait for the dispatcher's startup check before planning."
     )
     assert case.hook(event, slot, report) == startup.HOLD

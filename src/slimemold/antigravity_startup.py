@@ -339,6 +339,6 @@ def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> s
         return CLAIM_HOLD
     return (
         f"{role}\n\n"
-        f"Resolve fleet-relative paths in the role under {startup.fleet_root}. "
+        f"In the fleet role, resolve ~/{startup.fleet_root.name} as {startup.fleet_root}. "
         f"Callboard handle {startup.handle} joined. Wait for the dispatcher's startup check before planning."
     )

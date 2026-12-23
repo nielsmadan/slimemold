@@ -95,7 +95,8 @@ handoff = prepare_antigravity(
 
 All paths are absolute. `app_home` is the canonical, private (0700) native home, separate from the
 account home. `state_home` is the shared XDG state root, not its `slimemold/clock` descendant.
-`fleet_root` is the installation's base for paths in its fleet role text.
+`fleet_root` is the installation's base for `~/<name>` paths in the fleet role text. Its last
+folder name must match `<name>` so the hook can tell the worker which absolute path to use.
 `hooklinesinker` is the absolute executable to query, after its configured ingestion hook runs.
 Pass the original caller's origin assignment; do not reconstruct it from injected variables. A
 `StartHeld` aborts before injection. The handoff is an opaque string for trusted private argv,
