@@ -1,0 +1,92 @@
+# Use the launcher core from an installation wrapper
+
+Slime Mold ships an opt-in Python API alongside the existing launch adapters. Installing it does
+not change which wrappers Bellhop calls. A wrapper still receives `MODEL EFFORT PROMPT_FILE` and
+the harness-specific tail from Bellhop. This API is for those managed starts, not interactive
+launches or Ringleader's separate resume and fork commands.
+
+## Prepare before injecting credentials
+
+Select the Slime Mold virtual environment using the installation's configuration. Resolve the
+**environment directory** once, then start the wrapper's Python code with that directory's
+`bin/python -I`. Do not resolve the Python executable itself: its symlink can point outside the
+environment. Use a regular installed package, with each runtime version in its own directory.
+The core refuses a non-isolated interpreter or a package outside the resolved runtime.
+
+Call `slimemold.launcher.prepare_launch(harness, args, *, home, runtime_dir=None)` once per wrapper
+invocation, including once for each Codex leg. Pass `claude`, `codex` or `pi`, the untouched
+argument list, and the absolute account home, not a harness config home. Capture the configured
+Bellhop runtime directory before injecting anything. Pass it as an absolute `Path`, or pass
+`None` if it is not configured. Without it, the core still checks the Unix URI syntax but cannot
+check directory containment. Supply the directory if the wrapper relies on that check.
+
+The core runs the pinned runtime's `slimemold policy start-check --json` first, with closed stdin,
+a minimal environment and a five-second deadline. It only proceeds on a matching allowed reply.
+`StartHeld` carries `decision`, `reason`, and `exit_code` (`75` paused, `69` unavailable). Report
+the hold and return that status without injecting credentials or launching a harness. Do not retry
+via an older launcher after a hold. Invalid launch arguments raise `ValueError`; failures reading
+files can raise `OSError`. A rejected invocation has no plan to execute.
+
+## Execute the returned plan
+
+The API returns a `LaunchPlan` with these fields:
+
+| Field | What the wrapper uses it for |
+| --- | --- |
+| `role` | Select the child environment: `claude`, `codex-server`, `codex-ui`, or `pi`. |
+| `argv` | Execute this exact command. It selects the checked runtime's Python host or installed Pi extension. |
+| `identity_env` | Add only this launch's `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, if present, by copying the read-only mapping into the child environment. An empty mapping means the core could not derive an identity; the invocation can still be valid. Omit inherited launch identity in either case. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
+| `prompt_file` | The validated prompt path, retained for the wrapper's private handoff. |
+| `native_session_id` | The parsed Claude or Pi UUID, or `None`. The original UUID argument stays unchanged in `argv`. |
+| `dispatch_handle` | For Pi or Codex server, the `spore-<32 lowercase hex digits>` prompt stem when its grandparent directory is named `spores`; otherwise `None`. Reserve that naming/layout combination for dispatch role files. This is a startup hint, not proof of dispatch ownership. Wrappers with a custom role layout need their own trusted dispatch context. |
+| `runtime_dir` | Set `BELLHOP_RUNTIME_DIR` to this resolved directory, or leave it unset if `None`. This is the directory the core used to validate the Codex endpoint. Do not let the injector replace it. |
+
+The wrapper owns harness homes, the executable search path, caller terminal metadata, Git identity,
+credential selection and injection, and any hold log. Build an explicit environment for the child.
+Preserve the account `HOME` and configured `XDG_STATE_HOME` used by the same Bellhop and clock
+instance through injection; bindings and launch records depend on them. The remote Codex UI gets
+neither provider nor Git credentials, even when the injector provides both. Don't forward an injected `SLIMEMOLD_PYTHON` override to Pi: the installed extension can
+find its own pinned interpreter. Use `exec` where possible so the harness inherits the terminal
+and returns its own exit result.
+
+The Codex UI argv retains the managed wrapper's `--dangerously-bypass-hook-trust` flag. The
+paired server can run enabled hooks without the usual persisted trust check. Vet the hooks in
+the managed Codex home before opting in; see [Codex restart isolation](codex-restart.md).
+The installation must keep the private endpoint directory and any aliases in the socket URI
+stable through launch. The core compares the resolved endpoint parent with the captured runtime
+directory but preserves the literal URI. Pinning the Slime Mold runtime or the child environment
+does not pin filesystem aliases. A wrapper can recheck the resolved endpoint parent before exec;
+that comparison only describes the path at the instant of the check.
+
+Prompt validation is point-in-time. Claude and Pi reopen the prompt path at startup; only the
+Codex server receives the already-read text in argv. Use trusted prompt paths and Bellhop-generated
+Claude relay files, and keep their paths and contents protected through harness use. The relay
+check validates the argument shape, not the file's contents or provenance.
+
+If injection requires a second process, carry the prepared argv, role and metadata through the
+wrapper's private handoff. The handoff isn't a Bellhop argument or an entry point for callers.
+Don't resolve the runtime pointer again, rerun the policy check, or accept replacements for the
+captured metadata from the injector. Codex server argv contains the developer prompt; do not log
+that argv or write the plan to a persistent file. The core rejects a Codex server vector that
+already exceeds the platform argument budget; leave room for the wrapper's own handoff, the
+adapter's arguments and the final child environment.
+
+## Upgrade and rollback
+
+Install the runtime with the core first; leave the existing wrappers selected. Switching wrappers
+is a separate change. A replacement wrapper should be able to use the retained legacy wrapper
+when a selected older runtime lacks the API, before any check or injection by the new path. It
+must not fall back on a failed check, an invalid invocation or an arbitrary import error. For a
+planned rollback, restore the wrappers first, then move the runtime pointer. Keep a runtime
+version on disk while any session or in-flight launch still uses it.
+
+For an isolated consumer replay on macOS, run `just check-dist` and then:
+
+```sh
+uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv version --short)-py3-none-any.whl
+uv run --locked python tests/fixtures/replay_launcher.py dist/slimemold-$(uv version --short).tar.gz
+```
+
+The replay uses temporary runtimes, a synthetic policy result and injector, and fake harness
+binaries. It does not activate a wrapper, read the live policy or load real credentials. It covers
+an opt-in consumer, not the upgrade matrix for a replacement installation wrapper.
