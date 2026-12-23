@@ -1,0 +1,44 @@
+# Original native session handoff (fixture only)
+
+The Antigravity startup handoff binds the first native root to a dispatch attempt and an independently observed CLI process. It does not prove that the process is still alive or that the conversation joined Callboard. Installed `slimemold spore start` does not admit Antigravity. There is no delivery, answer, settlement or exit support in this handoff. A Bellhop logical message ID, its delivery receipt and a keyed startup answer remain separate evidence.
+
+## Launcher inputs
+
+Before launching, the dispatcher reserves the attempt and chooses these four per-invocation values:
+
+| Variable | Value |
+| --- | --- |
+| `SLIMEMOLD_ATTEMPT_ID` | The 32 lowercase hex digits of the dispatch attempt ID. |
+| `SLIMEMOLD_LAUNCH_ID` | The dispatcher-assigned launch ID, currently the full attempt token. |
+| `SLIMEMOLD_LAUNCH_AGENT` | The assigned handle, matching the role file stem (`spore-<attempt_id>`). |
+| `SLIMEMOLD_ORIGIN_FILE` | The exact absolute path `<dispatch state>/attempt-origins/<attempt_id>.json`. Its directory is private (0700). |
+
+The installing launcher calls `fleet-antigravity MODEL EFFORT ROLE -- INITIAL_MESSAGE` with those four values. The wrapper must fail closed on partial or incoherent metadata, and carry the complete tuple into its private startup record before exec. A standalone wrapper invocation with none of the fields does not publish to dispatch state. The wrapper must not discover its attempt by searching a profile home. No change to how the wrapper injects its credentials is part of this interface.
+
+## Producer receipt
+
+After the wrapper validates the first self-root `SessionStart` against its initial marker and a committed local Hooklinesinker row, it publishes this UTF-8 JSON object at `SLIMEMOLD_ORIGIN_FILE`, **before** trying to claim the handle:
+
+```json
+{
+  "schema_version": 1,
+  "attempt_id": "6045fe13028a488e85859302e88e175a",
+  "handle": "spore-6045fe13028a488e85859302e88e175a",
+  "harness": "antigravity",
+  "launch_id": "6045fe13028a488e85859302e88e175a",
+  "process": {"pid": 845, "started_at": 1800000000},
+  "native_session_id": "37eb86ad-5d06-423f-9ffa-33fc26925d64"
+}
+```
+
+The process fields are positive integers (start time is Unix seconds); the native session is a canonical lowercase UUID. Write and `fsync` a 0600 temporary file in the same directory, call `os.link(temp_name, origin_path)` to publish the complete file without replacing an earlier one, then unlink the temporary name. Treat an existing destination as a refusal to publish again. Do not remove the receipt if Callboard refuses the claim. A first root without corroboration does not authorize either publication or a later claim for a different root. The fixture models that one-shot behavior; it does not implement a real Hooklinesinker or Callboard call.
+
+## Dispatcher recovery
+
+The fixture injects `FleetLauncher.observe_origin(argv, environment, deadline)` into the existing `start_for_readiness(..., origin_only=True)` controller. Ordinary startup and direct readiness checks refuse an origin reservation before creating an exchange, launching, or consulting messaging services. An origin-only call refuses an attempt assigned to ordinary startup by a start marker, process pin, or saved readiness exchange, even when that exchange expired without a launch. The launch callback has one chance to return an independently observed `Generation`, or `None` if it cannot prove one. It cannot take a PID, start time or root UUID from the receipt, Hooklinesinker, a join, or a later process listing as its launch witness. The tmux tests use the real private terminal launcher but stand in for the keyed wrapper: a synthetic foreground supervisor waits for a shell/inner launcher which execs the fake CLI. A test-controlled pre-exec pause lets the observer anchor the inner process in the owned pane and establish an OS lifetime witness across exec. A separate direct-exec test covers the case where the pane itself becomes native. **Neither proves that a real ac/SOPS launch supplies the necessary independent continuity evidence.** The installed launcher has no such callback or admission path.
+
+The unpaused supervisor test can bind the origin only when the observer catches the same inner process before and after exec. The missed-before-attach test waits until the fake CLI is the sole native descendant; even with a valid receipt, it cannot bind an origin.
+
+A retry uses the same dispatch receipt and database. The launch key, original deadline and observed PID/start seconds survive restart; the live attachment and pane witness do not. After a durable native observation, a valid file at the assigned path can bind the original UUID exactly once. A missing file or clearly transient read error, such as interruption or descriptor exhaustion, waits for the next controller call within the original deadline. An invalid, conflicting, or unsafe file is refused. Other read errors finalize with an unreadable-record diagnostic, not a claim about the contents; losing the original launch witness before it is durable leaves the origin unknown even if a later record appears to match PID and seconds. A finalized failure rejects late evidence and a committed original survives expiry, process or conversation replacement, and an unsuccessful claim. No retry relaunches. This historical evidence is in an additive table: it is not a legacy process pin or a readiness exchange, and older snapshot readers still read the database.
+
+To exercise the exact consumer and the disposable producer, run `uv run --locked pytest -q tests/test_attempt_origin.py`. The terminal cases use private tmux sockets with a synthetic home and a Darwin kqueue or Linux pidfd lifetime witness. They need no installed native CLI, sign-in or live hooks.
