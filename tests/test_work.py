@@ -763,7 +763,7 @@ def test_the_state_directory_can_be_named(fleet: Fleet, capsys: pytest.CaptureFi
     fleet.state = fleet.root / "elsewhere"
     fleet.state.mkdir()
     fleet.pulls(*PULLS)
-    begun(fleet, "early")
+    begun(fleet.state, "early")
 
     lead = owners(fleet.run(capsys, "--state-dir", str(fleet.state)))["lead"]
 
@@ -1043,7 +1043,7 @@ def test_what_the_record_says_about_a_live_worker(
 
 
 def begun(  # noqa: PLR0913
-    fleet: Fleet,
+    directory: Path,
     name: str,
     *,
     profile: str = "profile",
@@ -1052,10 +1052,10 @@ def begun(  # noqa: PLR0913
     readiness: str = "pending",
     deadline: int = NOW + 60,
 ) -> None:
-    receipt = record_request(fleet.state, Request("project", name, "lead", profile, "Fix"))
-    attempt = begin_attempt(fleet.state, receipt).id
+    receipt = record_request(directory, Request("project", name, "lead", profile, "Fix"))
+    attempt = begin_attempt(directory, receipt).id
     failure = "no answer" if readiness == "failed" else None
-    with transaction(fleet.state, initialize=False) as db:
+    with transaction(directory, initialize=False) as db:
         for table in (STARTS, ROOTS):
             db.execute(table.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS"))
         db.execute(SCHEMA)
@@ -1093,7 +1093,7 @@ def test_a_start_that_has_not_pinned_its_processes_yet(  # noqa: PLR0913, PLR091
 ) -> None:
     full(fleet)
     roots = [("claude", 100, SPAWNED)] if root else []
-    begun(fleet, "early", roots=roots, readiness=readiness, deadline=deadline)
+    begun(fleet.state, "early", roots=roots, readiness=readiness, deadline=deadline)
     if not alive:
         fleet.table.pop(100)
 
@@ -1117,9 +1117,9 @@ def test_each_worker_has_its_own_profile_and_the_start_of_its_first_process(
     later = SPAWNED + 60
     fleet.table[600] = Process(1, datetime.fromtimestamp(later, UTC), "fixture")
     fleet.table[601] = Process(1, BEGAN, "fixture")
-    begun(fleet, "one", profile="small")
+    begun(fleet.state, "one", profile="small")
     roots = [(Kind.CODEX_SERVER, 600, later), (Kind.CODEX_TERMINAL, 601, SPAWNED)]
-    begun(fleet, "two", profile="large", harness="codex", roots=roots)
+    begun(fleet.state, "two", profile="large", harness="codex", roots=roots)
 
     workers = owners(fleet.run(capsys))["lead"]["workers"]
 

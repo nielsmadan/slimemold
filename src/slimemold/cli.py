@@ -47,6 +47,7 @@ from slimemold import (
     poll_idle,
     poll_memory,
     poll_stale,
+    poll_stalled,
     poll_tasks,
     poll_updates,
     poll_worker,
@@ -59,6 +60,7 @@ from slimemold import (
     service_policy,
     spore_start,
     stale_pulls,
+    stalled_probe,
     task_list,
     terminal,
     trace_links,
@@ -131,6 +133,7 @@ from slimemold.poll_delivery import (
     unknown,
     wake,
 )
+from slimemold.poll_delivery import batch as notice_batch
 from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.rules import skipped_rules, synchronize_rules
@@ -2026,7 +2029,8 @@ def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None)
     idle_failed = preview_idle(config, paths, recipients, deadline)
     task_preview(config, settings, paths, recipients, deadline + POLL_SEND_SECONDS)
     stale_failed = preview_stale(config, settings, paths, recipients)
-    return int(failed or idle_failed or stale_failed)
+    stalled_failed = preview_stalled(config, paths, recipients, deadline + POLL_SEND_SECONDS)
+    return int(failed or idle_failed or stale_failed or stalled_failed)
 
 
 @dataclass(frozen=True)
@@ -2068,7 +2072,8 @@ def run_poll_job(
     stale_failed = run_stale_round(
         config, delivery, sink, deadline + POLL_SEND_SECONDS, listed=listed
     )
-    return int(bool(result) or idle_failed or stale_failed)
+    stalled_failed = run_stalled_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
+    return int(bool(result) or idle_failed or stale_failed or stalled_failed)
 
 
 def ordinary_round(
@@ -2487,6 +2492,8 @@ class Posting:
                     **(
                         {"task": notice.repo, "attempt": poll_idle.attempt(notice)}
                         if notice.kind == poll_idle.KIND
+                        else {"task": notice.repo}
+                        if notice.kind == poll_stalled.KIND
                         else {"repo": notice.repo, "number": notice.number}
                     ),
                     "target": target,
@@ -2496,9 +2503,15 @@ class Posting:
                 self.sink.write(stamp(row, self.now), notice.trigger_id)
         elif given_up:
             self.failed = True
-            named = [n for n in given_up if n.kind == poll_stale.KIND]
-            pulls = f" ({poll_stale.refs(named)})" if named else ""
-            reason = f"{len(given_up)} poll notices for {target} were not delivered: {error}{pulls}"
+            stale = [n for n in given_up if n.kind == poll_stale.KIND]
+            refs = [
+                *([poll_stale.refs(stale)] if stale else []),
+                *(n.repo for n in given_up if n.kind == poll_stalled.KIND),
+            ]
+            subjects = f" ({', '.join(refs)})" if refs else ""
+            reason = (
+                f"{len(given_up)} poll notices for {target} were not delivered: {error}{subjects}"
+            )
             self.note("gave-up", target=target, error=reason)
         else:
             self.note("send-failed", target=target, message=message, reason=error)
@@ -2857,7 +2870,7 @@ class StaleQueue:
 
 
 def deliver_queue(
-    queue: IdleQueue | StaleQueue,
+    queue: "IdleQueue | StaleQueue | StalledQueue",
     send: Callable[[Posting], None],
     delivery: PollDelivery,
     deadline: float,
@@ -2992,7 +3005,7 @@ def preview_stale(
         to_stderr(json.dumps(error_event("poll", exc)))
         return True
     for agent in dict.fromkeys(n.to or "" for n in ready):
-        mine, waiting = poll_stale.batch(ready, agent)
+        mine, waiting = notice_batch(ready, agent)
         shown = (
             {"status": "preview", "to": [agent], "text": poll_stale.body(seen, mine, waiting)}
             if agent in recipients
@@ -3068,12 +3081,196 @@ def send_stale(look: Callable[[], StaleView | None], queue: StaleQueue, posting:
         if current is None:
             break
         seen, ready = current
-        mine, waiting = poll_stale.batch(ready, agent or "")
+        mine, waiting = notice_batch(ready, agent or "")
         if mine and not posting.out_of_time():
             posting.post(Letter(agent, mine, poll_stale.body(seen, mine, waiting)))
 
 
 TASK_ERRORS = (ValueError, OSError, TypeError, KeyError, RecursionError, OverflowError)
+STALLED_ERROR = "stalled-task-error"
+StalledSample = tuple[poll_stalled.View, stalled_probe.Observation | None]
+
+
+@dataclass(frozen=True)
+class StalledRound:
+    switch: Path
+    paths: ClockPaths
+    hours: int
+
+    @property
+    def sync(self) -> Path:
+        return self.paths.config_home / "slimemold/config.toml"
+
+    def rule_current(self) -> bool:
+        return poll_stalled.settings(self.switch) == self.hours
+
+    def look(self, deadline: float) -> StalledSample | None:
+        if time.monotonic() + stalled_probe.READ_SECONDS > deadline:
+            return None
+        if not self.rule_current():
+            return None
+        sync = load_settings(self.sync, account_home=self.paths.home)
+        agents = load_agents(sync.agents_dir)
+        if deadline - time.monotonic() < stalled_probe.READ_SECONDS:
+            return None
+        path = self.sync.with_name(work.CONFIG)
+        listed, settings = work.read_tasks(path, self.paths.env, int(time.time()))
+        if listed.value is None:
+            raise ValueError(f"{work.CONFIG}: the task list could not be read")
+        observed = stalled_probe.observe(
+            agents, self.paths.state_dir, self.paths.env, self.hours, deadline
+        )
+        if (
+            not self.rule_current()
+            or work.settings(path) != settings
+            or load_settings(self.sync, account_home=self.paths.home) != sync
+            or load_agents(sync.agents_dir) != agents
+        ):
+            return None
+        if observed is not None and not observed.current():
+            observed = None
+        return (
+            poll_stalled.View(
+                poll_stalled.tasks(listed.value),
+                frozenset(a.name for a in agents),
+                sync.clock_recipients,
+                None if observed is None else observed.activity,
+                int(time.time()) if observed is None else observed.observation_time,
+                self.hours,
+            ),
+            observed,
+        )
+
+
+def preview_stalled(
+    config: Path, paths: ClockPaths, allowed: frozenset[str] | None, deadline: float
+) -> bool:
+    switch = config.with_name(poll_stalled.CONFIG)
+    try:
+        hours = poll_stalled.settings(switch)
+        if hours is None or (sample := StalledRound(switch, paths, hours).look(deadline)) is None:
+            return False
+        view, _ = sample
+        ledger = poll_stalled.load(paths.state_dir / poll_stalled.NAME)
+        _, ready = poll_stalled.advance(ledger, view)
+        for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
+            if allowed is not None and agent not in allowed:
+                continue
+            mine, waiting = notice_batch(ready, agent)
+            line = {
+                "event": "poll",
+                "status": "preview",
+                "kind": poll_stalled.KIND,
+                "to": [agent],
+                "text": poll_stalled.body(mine, waiting, view.now),
+                "triggers": [n.trigger_id for n in mine],
+            }
+            STDOUT.write(stamp(line, time.time()))
+    except TASK_ERRORS as exc:
+        update_error(STDOUT, STALLED_ERROR, exc)
+        return True
+    return False
+
+
+@dataclass
+class StalledQueue:
+    path: Path
+    ledger: poll_stalled.Ledger
+    sink: Sink
+
+    def keep(self, current: poll_stalled.Ledger) -> None:
+        if current == self.ledger:
+            return
+        live = {n.trigger_id for n in current.pending}
+        gone = [n for n in self.ledger.pending if n.trigger_id not in live]
+        poll_stalled.save(self.path, current)
+        self.ledger = current
+        for n in gone:
+            self.sink.write(
+                stamp(
+                    {
+                        "event": "poll",
+                        "status": "withdrawn",
+                        "kind": n.kind,
+                        "task": n.repo,
+                        "trigger": n.trigger_id,
+                    },
+                    time.time(),
+                ),
+                n.trigger_id,
+            )
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        self.ledger = poll_stalled.settled(self.ledger, pending, finished, int(time.time()))
+        try:
+            poll_stalled.save(self.path, self.ledger)
+        except OSError:
+            poll_stalled.save(self.path, self.ledger)
+
+
+def run_stalled_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
+    switch = config.with_name(poll_stalled.CONFIG)
+    state = delivery.paths.state_dir
+    try:
+        if time.monotonic() >= deadline - BOARD_SECONDS:
+            return False
+        hours = poll_stalled.settings(switch)
+        if hours is None:
+            return False
+        with alerts_lock(state / poll_stalled.LOCK):
+            path = state / poll_stalled.NAME
+            queue = StalledQueue(path, poll_stalled.load(path), sink)
+            round_ = StalledRound(switch, delivery.paths, hours)
+            return deliver_queue(
+                queue, partial(send_stalled, round_, queue), delivery, deadline, STALLED_ERROR
+            )
+    except BlockingIOError:
+        return False
+    except TASK_ERRORS as exc:
+        update_error(sink, STALLED_ERROR, exc)
+        return True
+
+
+def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) -> None:
+    def refresh() -> tuple[StalledSample, tuple[Notice, ...]] | None:
+        sample = round_.look(posting.deadline)
+        if sample is None:
+            return None
+        current, ready = poll_stalled.advance(queue.ledger, sample[0])
+        queue.keep(current)
+        posting.pending = current.pending
+        return sample, ready
+
+    first = refresh()
+    if first is None:
+        return
+    delivery = posting.delivery
+    agents = dict.fromkeys(n.to for n in first[1] if n.to is not None)
+    original = {n.trigger_id for n in first[1]}
+    for agent in posting.available(agents, lambda agent: agent):
+        allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+        hold = poll_send_gate(delivery, agent, allowed)
+        if hold is not None:
+            posting.note(hold, target=agent)
+            if hold == "paused":
+                break
+            continue
+        fresh = refresh()
+        if fresh is None:
+            break
+        (view, observed), ready = fresh
+        mine, waiting = notice_batch([n for n in ready if n.trigger_id in original], agent)
+        allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+        hold = poll_send_gate(delivery, agent, allowed)
+        if hold is not None:
+            posting.note(hold, target=agent)
+            if hold == "paused":
+                break
+            continue
+        if not round_.rule_current():
+            break
+        if mine and observed is not None and observed.current() and not posting.out_of_time():
+            posting.post(Letter(agent, mine, poll_stalled.body(mine, waiting, view.now)))
 
 
 def task_error(sink: Sink, error: Exception) -> None:
