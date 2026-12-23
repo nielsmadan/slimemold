@@ -86,6 +86,8 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 
 When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
+Installation wrappers can opt in to the [packaged launcher core](docs/launcher.md) for the start check, harness arguments and launch identity. Installing the core does not select or replace a wrapper.
+
 ## Scheduler
 
 To publish the schedule, add `schedule_file = "jobs.schedule"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.
@@ -1224,7 +1226,7 @@ Agents that run only while they have work are usually not running when you want 
 slimemold attach: lead-a is not running; starting it and attaching once it is ready (up to 150 seconds)
 ```
 
-The start goes the way the clock starts an agent for a scheduled `launch`: the same `bellhop launch` call as the clock (`--from slimemold-clock`, waiting for the session to be ready), so the fleet launcher behind Bellhop runs its start check and writes its launch records as for any clock launch, and only an agent in `clock_recipients` that the installed policy allows can be started. Bellhop records the cause `attach` followed by eight hexadecimal digits of the run; nothing else marks the session, which is an ordinary session to `sessions`, the restart logic and the leftover-session checks. The session's first prompt is:
+The start goes the way the clock starts an agent for a scheduled `launch`: the same `bellhop launch` call as the clock (`--from slimemold-clock`, waiting for the session to be ready), so the fleet launcher behind Bellhop runs its start check and writes its launch records as for any clock launch. It can start any agent of the clock's own sync config (`~/.config/slimemold/config.toml`), in `clock_recipients` or not: that list limits whom the clock contacts and starts by itself, and here a person asks. Bellhop records the cause `attach` followed by eight hexadecimal digits of the run; nothing else marks the session, which is an ordinary session to `sessions`, the restart logic and the leftover-session checks. The session's first prompt is:
 
 ```text
 Operator attaching. The operator is attaching to this session from a terminal to talk to you. Carry on with what you are doing; if you have nothing in flight, wait for the operator's message and do not end your session in the meantime. Consult your standing instructions. No task is assigned by this notification.
@@ -1236,14 +1238,14 @@ After the request it looks every second for the agent's session in Bellhop's sto
 
 - standard input is not a terminal, or `attach` runs inside an agent's session (through any wrapper), or who is calling cannot be established: the same checks as [`cycle start`](#starting-the-fleet-again). They catch an agent's mistake; they are no barrier against a process on the same account, which can give itself a terminal or detach from its parents, and they give it nothing it could not do with Bellhop directly;
 - starts are paused, or the pause cannot be checked;
-- the agent is not in `clock_recipients` or not allowed by the installed policy, or the sync config names another Bellhop;
+- the agent is not in the clock's own sync config (`attach --config` can name one that is not), or that config names another Bellhop;
 - the shell reads Bellhop's sessions from another place than the one the clock starts agents through (a different `HOME` or `XDG_STATE_HOME`), since attach would then start the agent in one and wait for it in the other;
 - a `cycle` command or another `attach` start is running (they share one lock, held for the whole start and wait), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
-- the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run;
+- the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run. This does not hold for an agent the clock may not start, one missing from either `clock_recipients` list;
 - an earlier restart of the agent is still on record and its old session is not confirmed gone, the same test by which the clock holds its own start; a record whose old session has gone does not hold the start;
 - Bellhop's binding for the agent is unclear (still `starting`, `failed` in a way that may have left something behind, live but not reachable) or Bellhop cannot be asked: check it as [an agent that stays unclear](#starting-the-fleet-again) describes. A binding whose earlier start failed before the session was ready, or whose session has plainly exited, is started.
 
-An agent the clock may not message is also offered in the menu, and refused after you confirm it.
+**An agent only you start.** Give its manifest no `restart`, `keepalive` or `wake`, and leave its name out of `clock_recipients`, the nudge `members` and the routing files. The clock then neither starts nor contacts it, and `cycle start` leaves it out. `cycle shutdown` does not ask its session to exit either, and `--force` leaves it alone: it is named as not ended until you close it. This does not stop others: a Callboard direct message or `bellhop send --wake` still starts any agent in Bellhop's config that is not running.
 
 When Bellhop gives no clear reply to the request (it timed out, or printed something that is not its answer), a line says so and the wait goes on.
 
