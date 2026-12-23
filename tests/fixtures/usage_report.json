@@ -1,0 +1,250 @@
+{
+  "complete": {
+    "schema_version": 1,
+    "generated_at": 1774822500,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [],
+    "rows": [
+      {
+        "day": "2026-03-29",
+        "agent": "sample-lead",
+        "project": "sample-project",
+        "harness": "codex",
+        "model": "sample-model",
+        "input": 800,
+        "output": 110,
+        "cache_read": 200,
+        "cache_write": 0,
+        "cost": null,
+        "cost_partial": false
+      }
+    ],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": true,
+        "reason": null
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": true,
+        "reason": null
+      }
+    ]
+  },
+  "partial": {
+    "schema_version": 1,
+    "generated_at": 1774822500,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-28",
+      "2026-03-29"
+    ],
+    "warnings": [
+      "coverage_partial"
+    ],
+    "rows": [
+      {
+        "day": "2026-03-29",
+        "agent": "sample-lead",
+        "project": null,
+        "harness": "codex",
+        "model": "sample-model",
+        "input": null,
+        "output": 110,
+        "cache_read": 200,
+        "cache_write": null,
+        "cost": null,
+        "cost_partial": false
+      },
+      {
+        "day": "2026-03-29",
+        "agent": null,
+        "project": null,
+        "harness": "pi",
+        "model": null,
+        "input": 45,
+        "output": 12,
+        "cache_read": null,
+        "cache_write": null,
+        "cost": null,
+        "cost_partial": false
+      }
+    ],
+    "coverage": [
+      {
+        "day": "2026-03-28",
+        "harness": "codex",
+        "complete": false,
+        "reason": "missing"
+      },
+      {
+        "day": "2026-03-28",
+        "harness": "pi",
+        "complete": false,
+        "reason": "missing"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": false,
+        "reason": "partial"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": false,
+        "reason": "partial"
+      }
+    ]
+  },
+  "missing": {
+    "schema_version": 1,
+    "generated_at": null,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [
+      "snapshot_missing"
+    ],
+    "rows": [],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": false,
+        "reason": "missing"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": false,
+        "reason": "missing"
+      }
+    ]
+  },
+  "paused": {
+    "schema_version": 1,
+    "generated_at": null,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [
+      "snapshot_paused"
+    ],
+    "rows": [],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": false,
+        "reason": "paused"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": false,
+        "reason": "paused"
+      }
+    ]
+  },
+  "refused": {
+    "schema_version": 1,
+    "generated_at": null,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [
+      "snapshot_refused"
+    ],
+    "rows": [],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": false,
+        "reason": "refused"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": false,
+        "reason": "refused"
+      }
+    ]
+  },
+  "unreadable": {
+    "schema_version": 1,
+    "generated_at": null,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [
+      "snapshot_unreadable"
+    ],
+    "rows": [],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": false,
+        "reason": "unreadable"
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": false,
+        "reason": "unreadable"
+      }
+    ]
+  },
+  "stale": {
+    "schema_version": 1,
+    "generated_at": 1774822500,
+    "zone": "Europe/Berlin",
+    "days": [
+      "2026-03-29"
+    ],
+    "warnings": [
+      "snapshot_stale"
+    ],
+    "rows": [
+      {
+        "day": "2026-03-29",
+        "agent": "sample-lead",
+        "project": "sample-project",
+        "harness": "codex",
+        "model": "sample-model",
+        "input": 800,
+        "output": 110,
+        "cache_read": 200,
+        "cache_write": 0,
+        "cost": null,
+        "cost_partial": false
+      }
+    ],
+    "coverage": [
+      {
+        "day": "2026-03-29",
+        "harness": "codex",
+        "complete": true,
+        "reason": null
+      },
+      {
+        "day": "2026-03-29",
+        "harness": "pi",
+        "complete": true,
+        "reason": null
+      }
+    ]
+  }
+}
