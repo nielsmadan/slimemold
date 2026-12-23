@@ -1,6 +1,6 @@
 # Original native session handoff (fixture only)
 
-The Antigravity startup handoff binds the first native root to a dispatch attempt and an independently observed CLI process. It does not prove that the process is still alive or that the conversation joined Callboard. Installed `slimemold spore start` does not admit Antigravity. There is no delivery, answer, settlement or exit support in this handoff. A Bellhop logical message ID, its delivery receipt and a keyed startup answer remain separate evidence.
+The Antigravity startup handoff binds the first native root to a dispatch attempt and an independently observed CLI process. It does not prove that the process is still alive or that the conversation joined Callboard. Installed `slimemold spore start` does not admit Antigravity. The handoff itself does not support delivery, answer, settlement or exit. The [receipt replay fixture](#receipt-replay) exercises delivery and answer against the saved handoff without admitting a dispatcher profile.
 
 ## Launcher inputs
 
@@ -77,3 +77,35 @@ Use a new fixture home for each fault case. Check `origin-evidence/` and the ass
 | `loss-after-ack` | Controller exits 42 after valid ack; the native CLI can publish a receipt, but no independently observed generation was saved. |
 
 All four must end without a bound UUID, even with a later requested deadline and, after ack, a valid producer receipt. Recovery must not create another terminal. Only the fixture owner starts or cleans up its own disposable processes. Never point this entry at a personal home, installed fleet wrapper, or live worker.
+
+## Receipt replay
+
+Run `timeout 90 uv run --locked pytest -q tests/test_attempt_receipt.py` for the synthetic replay, including separate Python processes for send, recovery and answer. No tool transport runs. The fixture stores a challenge and the first valid Bellhop ID in the additive `attempt_receipt_exchanges` table. It reads the original UUID, harness, independent PID/start seconds and deadline from the existing origin reservation. It cannot extend the deadline, allocate another attempt, launch a process or call a provider. The original origin-only mode and dispatch readers still use the same schema version and interfaces.
+
+For paired replay, use a **new disposable fixture home** for each case. Reuse the `HOME` and `XDG_STATE_HOME` of the pinned ac origin fixture above, and take `attempt` from `origin-evidence/request.json` after binding the origin. Do not copy records from a live fleet session. For an entirely synthetic origin instead, call `receipt_replay_fixture.py --home "$case_home" seed` in an empty private home with the same clean environment as below. The seed produces JSON with the attempt, session and `origin: synthetic`.
+
+```sh
+step() {
+  timeout 5 env -i HOME="$case_home" PATH="$fixture_path" \
+    .venv/bin/python tests/receipt_replay_fixture.py --home "$case_home" \
+    step --attempt "$attempt" --board "$case_home/board.json" "$@"
+}
+step
+# Record the pinned Bellhop build's exact send response in send.json.
+step --receipt "$case_home/send.json"
+# Fresh consumer process, same original deadline and `bellhop status <id> --json`.
+step
+# Record the pinned build's status response for that ID in status.json.
+step --receipt "$case_home/status.json"
+step --answer "$case_home/answer.json"
+```
+
+If the origin fixture set a non-default `XDG_STATE_HOME`, set it to the same in-home directory in `env -i` above. Each input must be a private `0600` regular file under a private `0700` directory inside `case_home`. Use `umask 077` when creating files. Inputs:
+
+- `board.json`: a complete v1 Callboard `who --json` envelope with one agent participant for the assigned handle and exactly one participant on the original UUID. For stubs use `{"schema_version":1,"status":"ok","warnings":[],"participants":[{"handle":"spore-<attempt>","kind":"agent","route":"<original UUID>"}]}`. A missing route waits; an explicit different or ambiguous route fails. The board is separate from the Bellhop response.
+- `send.json` and `status.json`: the full producer envelopes, not extracted message objects. The fixture prints the exact **argv** in `command` but does not execute it. Use only a pinned Bellhop scratch-path build and isolated endpoint/stub for paired capture, never the installed command against fleet state. Before the first accepted send the same argv/key is offered on retry; after it, only status for the saved ID is offered. Neither replay nor recovery re-pushes an uncertain submission. To see the status leg, capture a non-confirmed initial send and a subsequent status. A warning-free exact confirmed send can itself establish delivery.
+- `answer.json`: separately supplied caller evidence: `{"challenge":"<saved challenge>","handle":"spore-<attempt>","harness":"antigravity","session":"<original UUID>","process":{"pid":845,"started_at":1800000000}}`. Use the caller observation's PID and Unix seconds; do not infer them from the Bellhop receipt. To try answer first, submit it before the confirmed receipt. Neither evidence alone makes the fixture ready.
+
+The fixture labels steps `fixture-replay` and identifies which input was supplied. Supplied board and caller data are assertions for this replay, not live join or live caller verification. Synthetic envelopes exercise the consumer only; captured producer envelopes exercise wire compatibility, not installed or native end-to-end confirmation. Keep those results distinct.
+
+In either envelope, receipt target kind, native UUID, harness and key must match the attempt. The first accepted send fixes the logical message ID even if the generation is absent. A confirmed receipt counts only with a matching generation from `message.target.process_generation`: positive integer PID, UTC RFC3339 start time, and exact match to the saved UTC second. All-zero fractional seconds match; any nonzero fraction differs, even beyond six digits. Explicit mismatches fail; warnings do not supply evidence. An explicitly null, known never-submitted `pending` row can later report its first pre-push pin for the same ID. This relies on the producer persisting that pin with the transcript boundary before transport. Missing pin in `sending` or a later state, omitted legacy pin, or loss of a previously captured pin cannot gain credit from a later receipt. A known-unwritten retry back to `pending` must retain the pin. Missing evidence cannot authorize readiness after the original deadline.
