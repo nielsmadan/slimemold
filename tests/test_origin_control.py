@@ -11,12 +11,18 @@ from pathlib import Path
 
 import pytest
 
+from origin_observer_fixture import input_idle
+from slimemold import attempt_origin_shutdown, origin_terminal
+from slimemold.attempt_origin_shutdown import Processes, observe
 from slimemold.codex_transport import executable_image
 from slimemold.origin_control import request_quit
 from slimemold.origin_terminal import TerminalWitness, identity, read_pane
 from slimemold.private_terminal import PrivateTerminalSpawner, stop_bootstrap
+from slimemold.resource_sample import ProcessReading
 
-pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="Darwin process identity")
+pytestmark = pytest.mark.skipif(
+    sys.platform not in ("darwin", "linux"), reason="requires Darwin or Linux process observation"
+)
 
 NATIVE_STUB = """
 import sys, time
@@ -30,6 +36,29 @@ Path('received').write_text(sys.stdin.readline())
 while not Path('exit-stub').is_file():
     time.sleep(0.01)
 """
+
+
+def proc_reading(pid: int) -> ProcessReading:
+    directory = Path("/proc") / str(pid)
+    try:
+        fields = (directory / "stat").read_text().rpartition(") ")[2].split()
+        return ProcessReading(
+            pid, int(fields[1]), int(fields[19]), 0, 0, "stub", directory.stat().st_uid
+        )
+    except FileNotFoundError as exc:
+        raise ProcessLookupError(pid) from exc
+
+
+def proc_image(pid: int) -> str:
+    return os.readlink(f"/proc/{pid}/exe")
+
+
+@pytest.fixture(autouse=True)
+def process_observation(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform == "linux":
+        monkeypatch.setattr(origin_terminal, "read_process", proc_reading)
+        monkeypatch.setattr(attempt_origin_shutdown, "read_process", proc_reading)
+        monkeypatch.setattr(origin_terminal, "executable_image", proc_image)
 
 
 def wait_for(check: Callable[[], bool]) -> None:
@@ -64,6 +93,10 @@ class Fixture:
     def quit(self, idle: bool, before_send: Callable[[], None]) -> str:
         return request_quit(self.witness, self.env, time.monotonic() + 3, lambda: idle, before_send)
 
+    def assert_no_quit(self) -> None:
+        assert not (self.home / "received").exists()
+        assert observe(self.witness) == Processes("live", "live", "live")
+
 
 @contextmanager
 def private_terminal(draft: str = "") -> Iterator[Fixture]:
@@ -90,7 +123,11 @@ def private_terminal(draft: str = "") -> Iterator[Fixture]:
             pane = read_pane(
                 socket, terminal.source, root.pid, launcher._client, time.monotonic() + 1
             )
-            image = executable_image(pane.process.pid)
+            image = (
+                proc_image(pane.process.pid)
+                if sys.platform == "linux"
+                else executable_image(pane.process.pid)
+            )
             assert image is not None
             witness = TerminalWitness(
                 socket, terminal.source, identity(root.pid).birth_us, pane, pane.process, image
@@ -111,14 +148,34 @@ def test_owned_control_connection_submits_quit() -> None:
         assert (terminal.home / "received").read_text() == "/quit\n"
 
 
+def unexpected_claim() -> None:
+    pytest.fail("unsafe native input reached the submission claim")
+
+
 @pytest.mark.parametrize(("idle", "draft"), [(False, ""), (True, " draft input")])
 def test_busy_or_nonempty_prompt_stops_before_claim(idle: bool, draft: str) -> None:
-    def unexpected() -> None:
-        pytest.fail("unsafe native input reached the submission claim")
-
     with private_terminal(draft) as terminal:
-        assert terminal.quit(idle, unexpected) == "native input is not verified idle and empty"
-        assert not (terminal.home / "received").exists()
+        assert (
+            terminal.quit(idle, unexpected_claim) == "native input is not verified idle and empty"
+        )
+        terminal.assert_no_quit()
+
+
+def test_unfinished_other_conversation_keeps_owned_terminal_live() -> None:
+    first: dict[str, object] = {
+        "event": "PreInvocation",
+        "root": "first",
+        "session": "first",
+        "binding": "A",
+        "invocation": 0,
+    }
+    later = {**first, "root": "later", "session": "later", "binding": "B"}
+    events = [first, later, {**later, "event": "Stop", "idle": True}]
+    with private_terminal() as terminal:
+        assert terminal.quit(input_idle(events, 1), unexpected_claim) == (
+            "native input is not verified idle and empty"
+        )
+        terminal.assert_no_quit()
 
 
 @pytest.mark.parametrize("change", ["mode", "cursor", "client"])
@@ -158,4 +215,4 @@ def test_owned_control_connection_rechecks_pane_at_action(change: str) -> None:
                 wait_for(lambda: terminal.fmt("#{session_attached}") == b"2")
 
         assert terminal.quit(True, change_target) == "terminal identity changed at action"
-        assert not (terminal.home / "received").exists()
+        terminal.assert_no_quit()
