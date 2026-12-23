@@ -285,9 +285,11 @@ def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) 
         except (OSError, ValueError, AttributeError):
             return [], False
 
-    def idle() -> bool:
+    def busy(_origin: attempt_origin.OriginStart) -> str | None:
         events, matches = activity()
-        return matches and input_idle(events, args.after_event)
+        return (
+            None if matches and input_idle(events, args.after_event) else "fixture turn is active"
+        )
 
     events, matches = activity()
     settled = matches and stopped(events[args.after_event :], origin.session)
@@ -298,7 +300,7 @@ def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) 
         directory,
         Action(attempt, kind, getattr(args, "finish_receipt", None)),
         lambda: args.lead,
-        Input(home / "origin.sock", env, idle),
+        Input(env, busy, home / "origin.sock"),
     )
     return {**asdict(result), "original_settlement": "settled" if settled else "unverified"}
 

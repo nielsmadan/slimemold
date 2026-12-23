@@ -1,5 +1,6 @@
 import errno
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,7 +43,7 @@ def terminal(tmp_path: Path) -> tuple[str, TerminalWitness]:
 
 
 def native_input(witness: TerminalWitness) -> close.Input:
-    return close.Input(witness.socket, {}, lambda: True)
+    return close.Input({}, lambda _: None, witness.socket)
 
 
 def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
@@ -52,14 +53,13 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
     action = close.Action(attempt, "retire")
     sent: list[str] = []
 
-    def lose_reply(*args: object) -> str:
-        before_send = args[-1]
-        assert callable(before_send)
-        before_send()
+    def lose_reply(*_: object, claim: Callable[[], str | None], **_checks: object) -> str:
+        assert claim() is None
         sent.append("attempted")
         raise TimeoutError
 
     monkeypatch.setattr(close, "request_quit", lose_reply)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
     first = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
     assert (first.submission, first.exited) == ("submitting", False)
@@ -88,13 +88,9 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
         assert (row["attempt"], row["state"]) == (attempt, "unknown")
 
 
-def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
-    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    attempt, witness = terminal
+def save_finish(directory: Path, attempt: str) -> str:
     finish = uuid4().hex
-
-    with transaction(tmp_path, initialize=False) as db:
+    with transaction(directory, initialize=False) as db:
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO attempt_origin_finish_exchanges "
@@ -102,7 +98,14 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
             "VALUES (?,?,'body',1,'bh_0123456789ab','present','{}',1,'fixture',?)",
             (attempt, uuid4().hex, finish),
         )
+    return finish
 
+
+def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
+    tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempt, witness = terminal
+    finish = save_finish(tmp_path, attempt)
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
     for actor, action, message in (
         ("other", close.Action(attempt, "close", finish), "only the dispatching lead"),
@@ -166,6 +169,7 @@ def test_durable_request_not_a_send_when_witness_is_lost(
         close.Processes(),
         False,
     )
+    assert "no original terminal is saved" in result.detail
 
 
 def test_only_same_binding_self_root_idle_stop_after_invocation_settles() -> None:
@@ -205,11 +209,23 @@ def test_event_offset_does_not_hide_another_conversations_unfinished_turn() -> N
     assert input_idle([original, original_stop, other, other_stop], 2)
 
 
+FOOTERS = ("? for shortcuts   Gemini 3.6 Flash · medium", "AG | example-model medium | 3%", "")
+
+
+@pytest.mark.parametrize("footer", FOOTERS)
 @pytest.mark.parametrize(
     ("cursor", "input_row", "expected"),
     [(b"2|1\n", ">", 1), (b"3|1\n", ">", None), (b"2|1\n", "> draft", None), (b"2|0\n", ">", None)],
 )
-def test_only_recognized_empty_prompt(cursor: bytes, input_row: str, expected: int | None) -> None:
+def test_empty_prompt_is_recognized_with_any_footer(
+    cursor: bytes, input_row: str, expected: int | None, footer: str
+) -> None:
     rule = "─" * 30
-    screen = f"{rule}\n{input_row}\n{rule}\n? for shortcuts   Gemini 3.6 Flash · medium\n\n"
+    screen = f"{rule}\n{input_row}\n{rule}\n{footer}\n\n"
     assert prompt_row(screen.encode(), cursor) == expected
+
+
+@pytest.mark.parametrize("below", ["continued draft", ""])
+def test_prompt_needs_its_closing_rule(below: str) -> None:
+    screen = f"{'─' * 30}\n>\n{below}\n"
+    assert prompt_row(screen.encode(), b"2|1\n") is None

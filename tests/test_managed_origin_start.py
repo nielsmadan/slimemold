@@ -4,8 +4,9 @@ import sqlite3
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -75,6 +76,7 @@ class Site:
         self.sends: list[tuple[str, ...]] = []
         self.reported_root = self.session
         self.hls_reads = 0
+        self.activity: JSON = {"event": "PreInvocation", "phase": "working"}
         self.swap_root_after: int | None = None
         self.caller_pid = 200
         self.policy = base / "policy/slimemold/clock.toml"
@@ -200,7 +202,8 @@ class Site:
                     "protocol": 1,
                     "problems": [],
                     "sessions": [
-                        {
+                        self.activity
+                        | {
                             "agent": "antigravity",
                             "running": True,
                             "remoteHost": None,
@@ -332,7 +335,7 @@ class Site:
 
         monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
         monkeypatch.setattr(
-            attempt_origin_shutdown, "request_quit", lambda *_: pytest.fail("sent input")
+            attempt_origin_shutdown, "request_quit", lambda *_, **__: pytest.fail("sent input")
         )
         assert cli.main(args) == 0
         pending = json.loads(capsys.readouterr().out)
@@ -341,6 +344,8 @@ class Site:
             False,
             {"server": "live", "supervisor": "live", "native": "live"},
         )
+        assert pending["submission"] == "pending"
+        assert "working after PreInvocation" in pending["detail"]
         gone.update((terminal.server, terminal.pane.process.pid))
         unverified.add(terminal.native.pid)
         assert cli.main(args) == 0
@@ -359,7 +364,8 @@ class Site:
             "exited",
             {"server": "gone", "supervisor": "gone", "native": "gone"},
         )
-        assert checked == list(births) * 3
+        assert (exited["queued"], exited["submission"]) == (False, "pending")
+        assert set(checked) == set(births)
         assert cli.main(args) == 0
         assert json.loads(capsys.readouterr().out) == exited
 
@@ -674,6 +680,7 @@ def test_lead_can_finish_only_after_rechecking_the_staged_original_report(
     assert cli.main(finish) == 0
     assert json.loads(capsys.readouterr().out) == complete
 
+    site.reported_root = site.session
     site.check_exit(["spore", "close", complete["receipt"]], capsys, monkeypatch, attempt)
 
 
@@ -693,15 +700,13 @@ def test_early_retire_does_not_send_input_or_certify_a_partial_exit(
     assert cli.main(retire) == 1
     assert "expected exactly one bound session" in capsys.readouterr().err
     site.caller_pid = 200
-    with pytest.raises(
-        ValueError, match="configured original terminals support exit verification only"
-    ):
+    with pytest.raises(ValueError, match="a configured attempt cannot use fixture evidence"):
         attempt_origin_shutdown.shutdown(
             site.directory,
             attempt_origin_shutdown.Action(attempt, "retire"),
             lambda: "lead",
             attempt_origin_shutdown.Input(
-                runtime / "owned.tmux", {}, lambda: pytest.fail("probed idle for terminal input")
+                {}, lambda _: pytest.fail("used fixture evidence"), runtime / "owned.tmux"
             ),
         )
     site.check_exit(retire, capsys, monkeypatch, attempt)
@@ -709,3 +714,56 @@ def test_early_retire_does_not_send_input_or_certify_a_partial_exit(
     assert "this attempt has a retirement request" in capsys.readouterr().err
     assert cli.main(["spore", "finish", "--attempt", attempt]) == 1
     assert "finish requires verified original-conversation readiness" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("outcome", ["exited", "submitted", "submitting"])
+def test_retire_reports_the_sent_quit_and_whether_the_worker_exited(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    attempt = site.start_ready(capsys)
+    ((_, _, witness),) = site.launches
+    site.activity = {
+        "event": "Stop",
+        "phase": "idle",
+        "observedAt": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    births = {
+        witness.server: witness.server_birth_us,
+        witness.pane.process.pid: witness.pane.process.birth_us,
+        witness.native.pid: witness.native.birth_us,
+    }
+
+    def process(pid: int) -> SimpleNamespace:
+        if pid not in births:
+            raise ProcessLookupError(pid)
+        return SimpleNamespace(started_us=births[pid])
+
+    def send(
+        target: TerminalWitness,
+        _env: Mapping[str, str],
+        _deadline: float,
+        busy: Callable[[], str | None],
+        claim: Callable[[], str | None],
+    ) -> None:
+        assert target == witness
+        assert busy() is None and claim() is None
+        if outcome == "exited":
+            births.clear()
+        if outcome == "submitting":
+            raise TimeoutError("reply lost")
+
+    monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
+    monkeypatch.setattr(attempt_origin_shutdown, "request_quit", send)
+    monkeypatch.setattr(attempt_origin_shutdown, "EXIT_SECONDS", 0)
+    assert cli.main(["spore", "retire", attempt]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["state"], result["queued"], result["submission"]) == {
+        "exited": ("exited", True, "submitted"),
+        "submitted": ("pending", True, "submitted"),
+        "submitting": ("pending", False, "submitting"),
+    }[outcome]

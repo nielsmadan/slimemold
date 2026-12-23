@@ -102,7 +102,52 @@ If GitHub is unreachable or `poll.toml` changed during the check, the report sta
 
 Claim and finish both read the original transcript and stop at 8 MiB. A long code task can pass that limit, after which neither exchange can complete and `--retry` does not help; the lead can only drop or retire the attempt. Keep these tasks small until the limit is raised.
 
-Use `slimemold spore retire "$attempt"` to request exit without a finish. It does not settle the task. Repeating close or retirement verifies the saved server, supervisor and native process generations. While any generation is live or unverified, the result stays `pending` with `queued: false`. These commands never type `/quit`, signal a process, or claim that the original invocation settled. After the disposable terminal exits separately, retry the same command to verify exit. A missing socket alone is not evidence that the processes exited.
+## Ending a configured worker
+
+`slimemold spore close "$finish_receipt"` ends a finished worker. `slimemold spore retire "$attempt"` ends one without a finish and does not settle the task. Both type `/quit` once into an idle worker's own terminal, then verify that the saved server, supervisor and native process generations are gone. Neither signals a process. Run the same command again to retry or to recover the result.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `exited` once all three saved generations were seen gone, otherwise `pending`. |
+| `submission` | `pending`: nothing was sent. `submitting`: a send was started and its result is unknown. `submitted`: tmux accepted the keys. |
+| `queued` | `true` when `submission` is `submitted`. It stays `false` when a person typed `/quit`. |
+| `processes` | `live`, `gone` or `unverified` for each of the three generations. |
+| `detail` | Why the request is still pending and what to do about it. |
+
+A refusal before the send leaves `submission` at `pending`, so the same command sends later. The one exception is a refusal between the claim and the keys that cannot be saved because another process holds the store for more than five seconds: `submission` then stays `submitting`, and `detail` gives the refusal and says that nothing was sent. After `submitting` or `submitted` the command never sends again: if the worker stays open, type `/quit` in its terminal and run the command to verify the exit. A person can type `/quit` at any time, whatever the state.
+
+The worker's terminal is on its own tmux socket, `agy-<attempt>.tmux` in the Bellhop runtime directory (`BELLHOP_RUNTIME_DIR`, or `runtime_dir` in Bellhop's config, by default `/tmp/bellhop-<uid>`). To type into it, run `tmux -S <runtime directory>/agy-<attempt>.tmux attach`. Detach before running the command again, because an attached client blocks the send.
+
+### When it sends
+
+Both commands use the same evidence.
+
+- **The worker is idle.** HooklineSinker lists the original conversation as the only running one on the saved PID and start time, with the transcript path of that conversation, and its last event is `Stop` with phase `idle` (Antigravity's `fullyIdle: true`). The transcript file has not been written since that `Stop`, and the `Stop` time is not in the future. The command checks this before it opens the terminal and again after reading the input line and confirming the calling lead, immediately before it claims the send.
+- **The input line is empty.** The screen shows a rule, a bare `>` and another rule, with the cursor directly behind the `>`. The footer and model name are not read, because a configured status line replaces them. A busy worker shows the same empty line, so this protects a draft and says nothing about idleness.
+- **The terminal is the original one.** The socket, server, session, pane, process births and native image match the saved witness. No client is attached and the pane is not in copy mode. tmux checks the session, pane, client, mode and cursor again in the same command that types the keys.
+
+The transcript check compares the file's modification time with `observedAt`, which has whole seconds, and does not read the file, so the 8 MiB limit does not apply. On agy 1.6.2 the last write came 33 to 189 ms before the `Stop` hook in 93 native turns (30 plain replies, 30 with a tool call and 33 failed model calls), so there is no extra margin.
+
+### When it stays pending
+
+| `detail` mentions | What helps |
+| --- | --- |
+| `HooklineSinker reports the worker as working` | Retry after the turn. A turn interrupted with Esc, a model that is unavailable or out of allowance, or a child conversation that reported early can leave it this way although nothing runs. Another completed turn settles it, or type `/quit`. |
+| `report cannot be relied on` | HooklineSinker recorded a problem on this machine in the last ten minutes, possibly from another agent, or its report has another format. `hooklinesinker sessions --json` lists the problems. Retry after ten minutes. A damaged session record or another report format does not clear by itself; type `/quit` then. |
+| `the transcript check` | Retry after the turn. If it stays this way, type `/quit`. |
+| `the only one in the worker's process` | Another conversation was opened in the same terminal, or HooklineSinker lost the original. Retry; if it stays this way, type `/quit`. |
+| `never identified` | Startup failed before the conversation was bound. Type `/quit`. |
+| `holds a draft or is not recognized` | Clear the input line or leave the open dialog. The command never clears it. |
+| `a client is attached`, `copy mode` | Detach, or leave copy mode. |
+| `another pane, window or session` | Close the extra pane, window or session. |
+| `was replaced` | The saved terminal is gone or is another one. Nothing is sent to it. Retry; if it stays this way, type `/quit` in the worker's own terminal. |
+| `process exited but its terminal has not` | Retry. If the terminal stays open, close it by hand; `/quit` has nothing left to end. |
+| `no original terminal is saved` | The start never recorded a terminal, so the command cannot verify an exit. Look for a leftover worker by hand. |
+| `could not be read`, `could not be prepared`, `could not be verified`, `did not answer in time` | A check failed before anything was sent. Retry. |
+
+The evidence cannot show a turn that starts between the last check and the keys, a turn that starts in the same second as the `Stop` when its own hook was also lost, or a descendant process that was not saved. The send turns off the hook that deletes the terminal's socket, so a dead `agy-<attempt>.tmux` file stays in the Bellhop runtime directory. Its name is never used again.
+
+The preceding build `b7e117a` reads the same records and verifies the exit, but sends nothing.
 
 ## Launcher inputs
 
@@ -162,17 +207,17 @@ The fixture's `ownership` action uses a read-only database transaction and read-
 | `native-exited` | A direct process lookup confirmed the pinned native PID is gone, including if it exited during the topology probe. This says nothing about the server, supervisor or other descendants. |
 | `unverified` | The evidence was missing, incomplete, unreadable, or the check did not finish in budget. Failed process reads do not prove native exit. |
 
-The result is a snapshot, not permission to close. Any future close must establish the caller and action authorization separately, reload the attempt witness, and revalidate the socket, exact process births, parent relationships, image and topology at the point of action. The close must be guarded against races at the target, not sent on the strength of a previous `owned` result. Verify the pinned process generations independently after any such operation; a vanished socket is not proof of process exit.
+The result is a snapshot, not permission to close. Close and retire establish the caller and action authorization separately, reload the attempt witness, and check the socket, exact process births, parent relationships, image and topology again at the point of action. They then verify the pinned process generations independently; a vanished socket is not proof of process exit.
 
 ## Disposable lifecycle
 
-The fixture's `close` action requires the attempt's committed [origin finish receipt](#observed-finish); `retire` is for an attempt without one. Both check the dispatching lead and reuse the receipt on a retry. The fixture's lead identity is synthetic. The installed commands do not use the fixture's input mechanism. HooklineSinker's snapshot and lossy sink do not establish whole-terminal idle.
+The fixture's `close` action requires the attempt's committed [origin finish receipt](#observed-finish); `retire` is for an attempt without one. Both check the dispatching lead and reuse the receipt on a retry. The fixture's lead identity is synthetic. The installed commands run the same controller with the evidence in [Ending a configured worker](#ending-a-configured-worker); the fixture supplies its own activity log instead.
 
-The legacy close/exit records require `attempt_finishes`, which requires `attempt_readiness`. Origin recovery refuses a legacy readiness reservation even when it is marked failed. A synthetic readiness row would therefore break recovery on the preceding controller. Instead, the origin finish and shutdown controllers each write an additive table. Close checks the origin finish store directly. Retirement uses the existing per-harness retirement shape and write guards, with the origin reservation in place of legacy readiness. It does not record host acceptance just because tmux delivered keys. The dispatch database version is unchanged. The installed request probes caller identity and process generations outside the dispatch writer, then checks the stored attempt and witness again before committing.
+The legacy close/exit records require `attempt_finishes`, which requires `attempt_readiness`. Origin recovery refuses a legacy readiness reservation even when it is marked failed. A synthetic readiness row would therefore break recovery on the preceding controller. Instead, the origin finish and shutdown controllers each write an additive table. Close checks the origin finish store directly. Retirement uses the existing per-harness retirement shape and write guards, with the origin reservation in place of legacy readiness. It does not record host acceptance just because tmux delivered keys. The dispatch database version is unchanged. The controller probes caller identity and process generations outside the dispatch writer, then checks the stored attempt and witness again before committing.
 
 The controller reloads the attempt's witness. It uses a single bounded control connection to the recorded private socket, with a guarded attach to the original pane. Before acting it checks the saved socket identity, server, supervisor and native process births, parent relationships, native image and topology on that connection. A tmux condition checks the server, exact session and pane, one-pane topology and that no other client is attached again in the command queue. It never reconnects to send input, signals a recorded PID, kills a pane, or falls back to a different server. This scopes the action to the original terminal, not to whichever conversation was bound when it first started. As with failed handoff cleanup, the action disables the socket-removal hook: checking an inode and then unlinking the path would race with path replacement. It explicitly enables exit on an empty server instead. A stale socket can remain for the disposable fixture owner to clean up.
 
-The only supported input in this fixture is the observed Antigravity 1.6.2 empty Gemini 3.6 Flash (Medium) prompt. `/quit` is ordinary terminal input, not a native close RPC. The fixture has no concurrent input writer and must see a current self-root `Stop` with `fullyIdle: true` after that root's `PreInvocation`, on the same binding and observed generation. It also checks the whole activity log for any unfinished turn on that terminal, regardless of the event offset used to check the latest settlement. The controller checks the empty prompt and cursor; the server checks the cursor again before sending. With an active turn, a visible draft, an unrecognized prompt or missing activity evidence, it leaves the request pending. It does not clear a draft, send Escape, or try a different keystroke. A screen read and hooks do not atomically establish native editor state in a general interactive session; this fixture contract does not authorize installed use.
+`/quit` is ordinary terminal input, not a native close RPC. The fixture has no concurrent input writer and must see a current self-root `Stop` with `fullyIdle: true` after that root's `PreInvocation`, on the same binding and observed generation. It also checks the whole activity log for any unfinished turn on that terminal, regardless of the event offset used to check the latest settlement. The controller checks the empty prompt and cursor; the server checks the cursor again before sending. With an active turn, a visible draft, an unrecognized prompt or missing activity evidence, it leaves the request pending. It does not clear a draft, send Escape, or try a different keystroke. A screen read and hooks do not atomically establish native editor state.
 
 A fresh controller reports submission and exit independently:
 
@@ -186,7 +231,7 @@ A fresh controller reports submission and exit independently:
 
 ## Disposable QA
 
-Run `timeout 90 uv run --locked pytest -q tests/test_attempt_origin.py tests/test_attempt_origin_shutdown.py tests/test_origin_control.py tests/test_origin_observer*.py tests/test_origin_terminal.py` for the consumer, barrier, lifecycle, restart ownership and failed-observation cleanup tests. No installed native CLI, sign-in or live hooks are needed. Exec continuity, native terminal ownership and handoff cleanup cases need Darwin; the unsupported-platform refusal has a separate test. The guarded-input regressions use a private tmux and a scripted prompt in both macOS and Linux tests. On Linux only the tests substitute procfs process reads; this does not add Linux native support.
+Run `timeout 90 uv run --locked pytest -q tests/test_attempt_origin.py tests/test_attempt_origin_shutdown.py tests/test_managed_origin_exit.py tests/test_origin_control.py tests/test_origin_observer*.py tests/test_origin_terminal.py` for the consumer, barrier, lifecycle, restart ownership and failed-observation cleanup tests. No installed native CLI, sign-in or live hooks are needed. Exec continuity, native terminal ownership and handoff cleanup cases need Darwin; the unsupported-platform refusal has a separate test. The guarded-input regressions use a private tmux and a scripted prompt in both macOS and Linux tests. On Linux only the tests substitute procfs process reads; this does not add Linux native support.
 
 For paired native QA, the fixture owner supplies a private 0700 synthetic home (short enough for a tmux socket), fake SOPS and provisioning, a local loopback model, the native CLI and its independently resolved image. Create the home under a trusted parent and use a `fixture_path` of trusted tool directories, with tmux 3.2 or newer. A synthetic home limits fixture state; it is not an OS sandbox. Use the ack-enabled ac source at `d14437a8746b600f2ba9061b327129c1fd841a77`; the dispatcher base is `dfff2a419f6ca76e99cd4785b0822297814e7e66`. From the observer checkout with `uv sync --locked` already run and a `timeout` utility on the caller's PATH:
 

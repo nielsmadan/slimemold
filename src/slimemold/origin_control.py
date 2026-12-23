@@ -9,11 +9,32 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from slimemold.clock_io import child_environment
-from slimemold.origin_terminal import TerminalWitness, identity, probe
+from slimemold.origin_terminal import Mismatch, Ownership, TerminalWitness, identity, probe
 from slimemold.private_terminal import binary, socket_id
 
 MAX_REPLY = 65_536
 MAX_COMMAND = 4096
+
+
+REFUSAL_FORMAT = (
+    "refused|#{session_attached}|#{pane_in_mode}|"
+    "#{server_sessions}|#{session_windows}|#{window_panes}"
+)
+OWNERSHIP_REASONS: Mapping[Ownership, str] = {
+    "mismatch": (
+        "the worker's terminal, socket or process was replaced; no input sent; retry, "
+        "and if it stays this way, type /quit in the worker's own terminal"
+    ),
+    "native-exited": (
+        "the worker's process exited but its terminal has not; retry, and if it stays open, "
+        "close that terminal by hand"
+    ),
+    "unverified": "the worker's terminal could not be verified; retry",
+}
+
+
+class Refused(Exception):
+    pass
 
 
 class Control:
@@ -60,8 +81,9 @@ class Control:
         raw = command.encode("ascii") + b"\n"
         if b"\n" in raw[:-1] or len(raw) > MAX_COMMAND:
             raise ValueError("invalid private terminal control command")
-        if not select.select([], [self.input], [], self.remaining())[1]:
-            raise TimeoutError("private terminal control write timed out")
+        left = self.deadline - time.monotonic()
+        if left <= 0 or not select.select([], [self.input], [], left)[1]:
+            raise Refused("the worker's terminal did not answer in time; no input sent; retry")
         if os.write(self.input, raw) != len(raw):
             raise OSError("partial private terminal control write")
 
@@ -77,11 +99,15 @@ class Control:
 
 @contextmanager
 def connect(witness: TerminalWitness, env: Mapping[str, str], deadline: float) -> Iterator[Control]:
-    if (
-        socket_id(witness.socket) != witness.source
-        or identity(witness.server).birth_us != witness.server_birth_us
-    ):
-        raise OSError("private terminal identity changed")
+    try:
+        original = (
+            socket_id(witness.socket) == witness.source
+            and identity(witness.server).birth_us == witness.server_birth_us
+        )
+    except (Mismatch, ProcessLookupError):
+        original = False
+    if not original:
+        raise Refused(OWNERSHIP_REASONS["mismatch"])
     pane = witness.pane
     with subprocess.Popen(
         (
@@ -96,7 +122,7 @@ def connect(witness: TerminalWitness, env: Mapping[str, str], deadline: float) -
             pane.pane.decode("ascii"),
             guard(witness, attached=0),
             f"attach-session -E -f ignore-size -t '{pane.session.decode('ascii')}'",
-            "display-message -p refused",
+            f"display-message -p -t {pane.pane.decode('ascii')} '{REFUSAL_FORMAT}'",
         ),
         cwd=witness.socket.parent,
         env=child_environment(env),
@@ -106,25 +132,40 @@ def connect(witness: TerminalWitness, env: Mapping[str, str], deadline: float) -
     ) as process:
         try:
             control = Control(process, deadline)
-            if not control.reply()[0] or control.reply() != (True, b""):
-                raise OSError("private terminal control attach refused")
+            if not control.reply()[0]:
+                raise Refused(OWNERSHIP_REASONS["mismatch"])
+            attached, output = control.reply()
+            if reason := refusal(output, attached=0):
+                raise Refused(reason)
+            if not attached or output:
+                raise OSError("private terminal control attach failed")
             yield control
         finally:
             if process.poll() is None:
                 process.kill()
-            process.wait(timeout=1)
+
+
+def refusal(output: bytes, *, attached: int) -> str | None:
+    report = re.fullmatch(rb"refused((?:\|[0-9]+){5})\n", output)
+    if report is None:
+        return None
+    clients, mode, *topology = (int(value) for value in report[1].split(b"|")[1:])
+    if clients > attached:
+        return "a client is attached to the worker's terminal; detach it and retry"
+    if mode:
+        return "the worker's terminal is in copy mode; leave it and retry"
+    if topology != [1, 1, 1]:
+        return "the worker's terminal has another pane, window or session; close it and retry"
+    return "the worker's terminal or input line changed during the check; retry"
 
 
 def prompt_row(screen: bytes, cursor: bytes) -> int | None:
-    if report := re.fullmatch(rb"2\|([0-9]{1,3})\n", cursor):
-        row = int(report[1])
-        lines = screen.decode("utf-8", errors="replace").splitlines()
-        if row > 0 and re.fullmatch(
-            r"─{20,}\n>\n─{20,}\n\? for shortcuts +Gemini 3\.6 Flash · medium\s*",
-            "\n".join(lines[row - 1 :]),
-        ):
-            return row
-    return None
+    report = re.fullmatch(rb"2\|([0-9]{1,3})\n", cursor)
+    if report is None or (row := int(report[1])) == 0:
+        return None
+    lines = screen.decode("utf-8", errors="replace").split("\n")
+    box = "\n".join(lines[row - 1 : row + 2])
+    return row if re.fullmatch(r"─{20,}\n>\n─{20,}", box) else None
 
 
 def guard(witness: TerminalWitness, *, attached: int, row: int | None = None) -> str:
@@ -150,40 +191,69 @@ def guard(witness: TerminalWitness, *, attached: int, row: int | None = None) ->
     return condition
 
 
+def require_owned(witness: TerminalWitness, control: Control, deadline: float) -> None:
+    try:
+        state = probe(witness, control.query, deadline)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        state = "unverified"
+    if state != "owned":
+        raise Refused(OWNERSHIP_REASONS.get(state, OWNERSHIP_REASONS["unverified"]))
+
+
+def send_quit(
+    witness: TerminalWitness,
+    control: Control,
+    deadline: float,
+    *,
+    busy: Callable[[], str | None],
+    claim: Callable[[], str | None],
+) -> None:
+    pane = witness.pane.pane.decode("ascii")
+    require_owned(witness, control, deadline)
+    screen = control.query(witness.socket, ("capture-pane", "-p", "-t", pane), deadline)
+    cursor = control.query(
+        witness.socket,
+        ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}"),
+        deadline,
+    )
+    if screen.returncode or cursor.returncode:
+        raise Refused(OWNERSHIP_REASONS["unverified"])
+    if (row := prompt_row(screen.stdout, cursor.stdout)) is None:
+        raise Refused(
+            "the worker's input line holds a draft or is not recognized; clear it or close the "
+            "open dialog, and retry"
+        )
+    for check in (busy, claim):
+        if (reason := check()) is not None:
+            raise Refused(reason)
+    require_owned(witness, control, deadline)
+    control.send(
+        f"if-shell -F -t {pane} '{guard(witness, attached=1, row=row)}' "
+        "{ set-hook -gu session-closed ; set-option -s exit-empty on ; "
+        f"send-keys -t {pane} / q u i t Enter ; "
+        f"display-message -p requested }} {{ display-message -p -t {pane} '{REFUSAL_FORMAT}' }}"
+    )
+    while True:
+        ok, output = control.reply()
+        if not ok:
+            raise OSError("private terminal control request failed")
+        if output == b"requested\n":
+            return
+        if reason := refusal(output, attached=1):
+            raise Refused(reason)
+
+
 def request_quit(
     witness: TerminalWitness,
     env: Mapping[str, str],
     deadline: float,
-    idle: Callable[[], bool],
-    before_send: Callable[[], None],
-) -> str:
-    pane = witness.pane.pane.decode("ascii")
-    with connect(witness, env, deadline) as control:
-        if probe(witness, control.query, deadline) != "owned":
-            return "terminal identity not verified"
-        screen = control.query(witness.socket, ("capture-pane", "-p", "-t", pane), deadline)
-        cursor = control.query(
-            witness.socket,
-            ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}"),
-            deadline,
-        )
-        row = prompt_row(screen.stdout, cursor.stdout)
-        if screen.returncode or cursor.returncode or row is None or not idle():
-            return "native input is not verified idle and empty"
-        before_send()
-        if probe(witness, control.query, deadline) != "owned":
-            return "terminal identity changed at action"
-        control.send(
-            f"if-shell -F -t {pane} '{guard(witness, attached=1, row=row)}' "
-            "{ set-hook -gu session-closed ; set-option -s exit-empty on ; "
-            f"send-keys -t {pane} / q u i t Enter ; "
-            "display-message -p requested } { display-message -p refused }"
-        )
-        while True:
-            ok, output = control.reply()
-            if not ok:
-                raise OSError("private terminal control request failed")
-            if output == b"requested\n":
-                return "submitted"
-            if output == b"refused\n":
-                return "terminal identity changed at action"
+    *,
+    busy: Callable[[], str | None],
+    claim: Callable[[], str | None],
+) -> str | None:
+    try:
+        with connect(witness, env, deadline) as control:
+            send_quit(witness, control, deadline, busy=busy, claim=claim)
+    except Refused as exc:
+        return str(exc)
+    return None

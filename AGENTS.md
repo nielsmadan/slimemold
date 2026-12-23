@@ -63,8 +63,11 @@ workflow call, covered by `tests/test_release.py`.
   `terminal.py` keeps its numbered menu off a terminal). `attach_start.py` starts one configured
   agent for `slimemold attach` (wired in `cli.py`) under the same caller gate and the cycle lock,
   which it holds for the start and its wait. `cycle_force.py` is the only code that ends another
-  session (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
+  session by force (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
   which `alerts.py` turns into a message.
+- Antigravity workers: `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured
+  attempt, `attempt_origin_idle.py` decides whether the worker is idle, and `origin_control.py` is the
+  only code that types into a worker's private terminal ([docs](docs/origin-handoff.md)).
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist

@@ -129,22 +129,27 @@ def pin_cursor(db: sqlite3.Connection, attempt: str, cursor: Cursor) -> None:
     )
 
 
-def original_report(
+def report_problem(report: JSON | None) -> str | None:
+    if report is None:
+        return "no report"
+    if type(report.get("protocol")) is not int or report["protocol"] != 1:
+        return "unsupported protocol"
+    problems = report.get("problems")
+    if not isinstance(problems, list):
+        return "no problem list"
+    return f"{len(problems)} recent problem(s) on this machine" if problems else None
+
+
+def original_row(
     origin: OriginStart, report: JSON, path: Path, *, unique_pid: bool = False
-) -> bool:
+) -> JSON | None:
     process = origin.process
-    if (
-        process is None
-        or origin.session is None
-        or type(report.get("protocol")) is not int
-        or report["protocol"] != 1
-        or report.get("problems") != []
-    ):
-        return False
+    if process is None or origin.session is None or report_problem(report) is not None:
+        return None
     try:
         sessions = rows(report, "sessions")
     except ValueError:
-        return False
+        return None
     matches = []
     for row in sessions:
         session, observed = row.get("session"), row.get("process")
@@ -155,17 +160,17 @@ def original_report(
         )
         if not isinstance(session, dict):
             if unique_pid and same_pid:
-                return False
+                return None
             continue
         if session.get("id") == origin.session or (
             same_pid and (unique_pid or row.get("agent") == origin.key[1])
         ):
             matches.append(row)
     if len(matches) != 1:
-        return False
+        return None
     row = matches[0]
     session, observed = row["session"], row.get("process")
-    return (
+    matched = (
         row.get("agent") == origin.key[1]
         and row.get("running") is True
         and "remoteHost" in row
@@ -178,6 +183,7 @@ def original_report(
         )
         is True
     )
+    return row if matched else None
 
 
 def expired(origin: OriginStart, now: float) -> Failure | None:
@@ -214,8 +220,10 @@ class Controller:
         if not joined(origin, board):
             return False
         report = self.request(deadline, ("hooklinesinker", "sessions", "--json"))
-        return report is not None and original_report(
-            origin, report, path, unique_pid=finish_deadline is not None
+        return (
+            report is not None
+            and original_row(origin, report, path, unique_pid=finish_deadline is not None)
+            is not None
         )
 
     def inspect(self, origin: OriginStart, exchange: Exchange, prompt: Prompt) -> Exchange:

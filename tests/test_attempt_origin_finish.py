@@ -125,7 +125,7 @@ class FinishedOrigin(Case):
             self.directory,
             shutdown.Action(self.attempt, "retire"),
             lambda: LEAD,
-            shutdown.Input(self.home / "unused.sock", {}, lambda: False),
+            shutdown.Input({}, lambda _: "busy", self.home / "unused.sock"),
         )
 
     def receipt(self) -> str | None:
