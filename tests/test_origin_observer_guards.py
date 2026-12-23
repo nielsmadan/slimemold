@@ -17,6 +17,7 @@ import pytest
 
 from slimemold import origin_observer as observer
 from slimemold import origin_terminal
+from slimemold.antigravity_origin import ACK_FLAG
 from slimemold.attempt_origin import OriginStart
 from slimemold.private_terminal import PrivateTerminalSpawner
 from slimemold.resource_sample import ProcessReading
@@ -84,9 +85,12 @@ def test_stage_requires_one_candidate_with_the_expected_python_image(
     assert seen == (STAGE if mode == "unique" else None)
 
 
-@pytest.mark.parametrize("field", [None, "model", "effort", "role", "ack-flag"])
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize(
+    "field", [None, "model", "effort", "role", "ack-flag", "python", "stage-marker", "source"]
+)
 def test_injected_stage_requires_the_complete_launch_suffix(
-    field: str | None, monkeypatch: pytest.MonkeyPatch
+    field: str | None, installed: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     launcher = Path("/fixture/fleet/launch")
     launch = (
@@ -101,18 +105,20 @@ def test_injected_stage_requires_the_complete_launch_suffix(
         "model": launch[1],
         "effort": launch[2],
         "role": launch[3],
-        "ack-flag": observer.ACK_FLAG,
+        "ack-flag": ACK_FLAG,
     }
-    if field is not None:
+    if field in suffix:
+        assert field is not None
         suffix[field] = "different"
     fields = (
-        "/trusted/python",
+        "/trusted/bin/python" if field != "python" else "/untrusted/bin/python",
         "-I",
-        "-S",
-        str(launcher),
-        "--fleet-injected",
+        "-B" if installed else "-S",
+        str(launcher) if field != "source" else "/unexpected/launcher",
+        "--fleet-core-injected" if installed != (field == "stage-marker") else "--fleet-injected",
         "antigravity",
-        *("",) * 9,
+        "/trusted",
+        *("",) * 8,
         *suffix.values(),
         "--",
     )
@@ -122,7 +128,9 @@ def test_injected_stage_requires_the_complete_launch_suffix(
     monkeypatch.setattr(
         observer, "injected_arguments", Mock(return_value=tuple(map(os.fsencode, fields)))
     )
-    assert observer.injected_stage(712, launcher, launch) is (field is None)
+    assert observer.injected_stage(712, launcher, launch) is (
+        field is None or (not installed and field == "python")
+    )
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")

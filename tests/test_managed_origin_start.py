@@ -451,7 +451,7 @@ def test_origin_only_validates_socket_when_supported_and_configured(
     [
         ("public-home", "original-session directory is not private"),
         ("linked-home", "expected a canonical dedicated antigravity home"),
-        ("other-wrapper", "fleet-antigravity must resolve to the configured ac fleet launcher"),
+        ("other-wrapper", "fleet-antigravity must resolve to the configured launcher source"),
         ("other-agy", "Antigravity launch PATH does not resolve the configured agy entry"),
     ],
 )
