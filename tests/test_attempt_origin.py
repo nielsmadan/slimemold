@@ -18,7 +18,8 @@ from uuid import uuid4
 import pytest
 
 from slimemold import attempt_origin, service_policy
-from slimemold.attempt_members import recover_launch
+from slimemold.attempt_drop import record_drop
+from slimemold.attempt_members import LAUNCHES, PROCESSES, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import (
     FleetLauncher,
@@ -173,7 +174,17 @@ class Terminal:
         self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int
     ) -> Generation | None:
         f = self.fixture
-        assert argv[:5] == ("fleet-antigravity", "fixture", "medium", str(f.launcher.role), "--")
+        assert argv == (
+            "fleet-antigravity",
+            "fixture",
+            "medium",
+            str(f.launcher.role),
+            "--",
+            (
+                f"Your assigned Callboard handle is {f.launcher.role.stem}.\n"
+                "Task sample/origin from lead:\nSample startup instructions."
+            ),
+        )
         assert environment == {
             "SLIMEMOLD_ATTEMPT_ID": f.attempt,
             "SLIMEMOLD_LAUNCH_ID": f.attempt,
@@ -297,6 +308,7 @@ class Terminal:
         return Generation(native_pid, int(after.start.timestamp()))
 
     def stop(self) -> None:
+        (self.fixture.cwd / "discard-native").touch()
         (self.fixture.cwd / "stop").touch()
         if self.root is not None:
             try:
@@ -344,7 +356,9 @@ def event(f: AttemptFixture, sid: str, marker: str, *, corroborated: bool = True
     )
 
 
-@pytest.mark.parametrize("mode", ["supervisor", "direct", "uncorroborated", "lost-child"])
+@pytest.mark.parametrize(
+    "mode", ["supervisor", "direct", "uncorroborated", "wrong-marker", "lost-child"]
+)
 def test_private_terminal_origin(attempt: AttemptFixture, mode: str) -> None:
     tmux = shutil.which("tmux")
     if not tmux:
@@ -372,17 +386,24 @@ def test_private_terminal_origin(attempt: AttemptFixture, mode: str) -> None:
             assert restart(f) == asdict(waiting)
             sid = str(uuid4())
             marker = json.loads((f.cwd / "initial.json").read_text())["initial_marker"]
-            event(f, sid, marker, corroborated=mode != "uncorroborated")
-            if mode == "uncorroborated":
+            refused_root = mode in ("uncorroborated", "wrong-marker")
+            event(
+                f,
+                sid,
+                "another marker" if mode == "wrong-marker" else marker,
+                corroborated=mode != "uncorroborated",
+            )
+            if refused_root:
                 until((f.cwd / "event-refused").exists)
             else:
                 until((f.cwd / "claim-refused").exists)
                 assert f.record.is_file()
-            replacement = sid if mode == "uncorroborated" else str(uuid4())
+            replacement = str(uuid4())
             event(f, replacement, marker)
             (f.cwd / "second-event").touch()
             until((f.cwd / "already-consumed").exists)
-            if mode == "uncorroborated":
+            if refused_root:
+                assert not (f.cwd / "claim-refused").exists()
                 assert restart(f) == asdict(waiting)
                 return
             first_recovery = restart(f)
@@ -507,7 +528,7 @@ def test_deadline_and_lost_witness(
         publish(f.record, original(f, process))
         assert f.retry() == pending
     monkeypatch.setattr(attempt_origin, "time", SimpleNamespace(time=lambda: f.deadline))
-    failed = f.retry()
+    failed = replace(f, deadline=f.deadline + 60).retry()
     assert failed.origin == attempt_origin.OriginProgress(
         "failed", "no verified original native session by deadline", expected
     )
@@ -574,7 +595,9 @@ def test_original_is_not_readiness(attempt: AttemptFixture, reserved: bool) -> N
         process = Generation(42, 100)
         f.start(lambda *_: process)
         publish(f.record, original(f, process))
-    bad_launcher = replace(f.launcher, observe_origin=refuse_observation)
+    bad_launcher = (
+        f.launcher if reserved else replace(f.launcher, observe_origin=refuse_observation)
+    )
     with pytest.raises(ValueError, match="does not support readiness"):
         advance_startup(f.state, f.receipt, bad_launcher, refuse_observation, deadline=f.deadline)
     with transaction(f.state, initialize=False, read_only=True) as db:
@@ -688,3 +711,172 @@ def test_malformed_record(attempt: AttemptFixture, kind: str) -> None:
         "refused invalid or conflicting original-session record",
         process,
     )
+
+
+def require_unreserved(f: AttemptFixture) -> None:
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert attempt_origin.stored(db, f.attempt) is None
+
+
+def test_first_native_observation_survives_conflict(attempt: AttemptFixture) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    f.start(lambda *_: process)
+    with pytest.raises(ValueError, match="original native process already recorded"):
+        attempt_origin.remember(f.state, f.attempt, Generation(43, 101))
+    record = original(f, process)
+    publish(f.record, record)
+    assert f.retry().origin == attempt_origin.OriginProgress(
+        "bound",
+        "original native session recorded",
+        process,
+        str(record["native_session_id"]),
+    )
+
+
+def test_existing_receipt_prevents_origin_reservation(attempt: AttemptFixture) -> None:
+    f = attempt
+    f.record.parent.mkdir(mode=0o700)
+    record = original(f, Generation(42, 100))
+    publish(f.record, record)
+    with pytest.raises(ValueError, match="original-session file already exists before launch"):
+        f.start(refuse_observation)
+    assert json.loads(f.record.read_text()) == record
+    require_unreserved(f)
+
+
+@pytest.mark.parametrize("legacy", ["start", "pin"])
+def test_legacy_evidence_prevents_origin_start(attempt: AttemptFixture, legacy: str) -> None:
+    f = attempt
+    with transaction(f.state, initialize=False) as db:
+        if legacy == "start":
+            recorded_start(db, f.attempt)
+            db.execute(
+                "INSERT INTO attempt_starts VALUES (?,?,?,?)", (f.attempt, "old", "pi", f.attempt)
+            )
+        else:
+            db.execute(LAUNCHES)
+            db.execute(PROCESSES)
+            db.execute(
+                "INSERT INTO attempt_launches VALUES (?,?,?,?)", (f.attempt, "old", "pi", f.attempt)
+            )
+            db.execute(
+                "INSERT INTO attempt_processes VALUES (?,?,?,?,?,?)",
+                (f.attempt, "pi", "owner", uuid4().hex, 42, 100),
+            )
+    with pytest.raises(ValueError, match="attempt already has a legacy startup reservation"):
+        f.start(refuse_observation)
+    require_unreserved(f)
+    if legacy == "pin":
+        key = recover_launch(f.state, f.attempt)
+        assert key is not None and key.key == ("old", "pi", f.attempt)
+    else:
+        with transaction(f.state, initialize=False) as db:
+            assert recorded_start(db, f.attempt) == ("old", "pi")
+
+
+def test_origin_start_respects_pause(
+    attempt: AttemptFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = attempt
+    decision = service_policy.StartDecision("paused", "synthetic pause")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
+    assert f.start(refuse_observation) == StartResult(f.attempt, None, decision)
+    require_unreserved(f)
+
+
+def test_drop_prevents_origin_start(attempt: AttemptFixture) -> None:
+    f = attempt
+    record_drop(f.state, f.attempt, "fixture dropped", lambda: REQUEST.lead)
+    with pytest.raises(ValueError, match="the lead dropped this attempt before startup"):
+        f.start(refuse_observation)
+    require_unreserved(f)
+
+
+def test_origin_start_refuses_wrong_harness(attempt: AttemptFixture) -> None:
+    f = attempt
+    other = replace(
+        f.launcher, profiles={REQUEST.profile: Profile("pi", "provider/model", "medium")}
+    )
+    with pytest.raises(ValueError, match="invalid managed original-session launcher"):
+        replace(f, launcher=other).start(refuse_observation)
+    require_unreserved(f)
+
+
+def test_origin_start_requires_the_assigned_role_stem(attempt: AttemptFixture) -> None:
+    f = attempt
+    role = f.cwd / "other-worker.md"
+    role.write_text("Synthetic role for another worker")
+    with pytest.raises(ValueError, match="invalid managed original-session launcher"):
+        replace(f, launcher=replace(f.launcher, role=role)).start(refuse_observation)
+    require_unreserved(f)
+
+
+def test_observation_arriving_at_deadline_is_not_recorded(
+    attempt: AttemptFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = attempt
+    process = Generation(42, 100)
+
+    def observe_late(*_args: object) -> Generation:
+        publish(f.record, original(f, process))
+        monkeypatch.setattr(attempt_origin, "time", SimpleNamespace(time=lambda: f.deadline))
+        return process
+
+    assert f.start(observe_late).origin == attempt_origin.OriginProgress(
+        "failed",
+        "no verified original native session by deadline",
+        None,
+    )
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        start = attempt_origin.stored(db, f.attempt)
+        assert start is not None and start.process is None
+
+
+def test_directory_privacy_rechecked_on_read(attempt: AttemptFixture) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    f.start(lambda *_: process)
+    record = original(f, process)
+    publish(f.record, record)
+    f.record.parent.chmod(0o750)
+    assert f.retry().origin == attempt_origin.OriginProgress(
+        "failed",
+        "refused invalid or conflicting original-session record",
+        process,
+    )
+    assert json.loads(f.record.read_text()) == record
+
+
+def test_fixture_producer_refuses_to_replace_receipt(attempt: AttemptFixture) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    f.start(lambda *_: process)
+    original_record = original(f, process)
+    publish(f.record, original_record)
+    marker = "fixture initial marker"
+    replace_file(
+        f.cwd / "initial.json",
+        json.dumps(
+            {
+                "attempt_id": f.attempt,
+                "handle": f.launcher.role.stem,
+                "launch_id": f.attempt,
+                "origin": str(f.record),
+                "process": asdict(process),
+                "initial_marker": marker,
+            }
+        ),
+    )
+    event(f, str(uuid4()), marker)
+    result = subprocess.run(
+        (sys.executable, "-I", str(WRAPPER), "event"),
+        cwd=f.cwd,
+        env={},
+        capture_output=True,
+        timeout=3,
+        check=False,
+    )
+    assert result.returncode == 1 and b"FileExistsError" in result.stderr
+    assert json.loads(f.record.read_text()) == original_record
+    assert not (f.cwd / "claim-refused").exists()
