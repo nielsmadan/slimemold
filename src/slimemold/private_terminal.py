@@ -41,7 +41,15 @@ def stop_bootstrap(root: subprocess.Popen[bytes]) -> None:
 
 
 class PrivateTerminalSpawner:
-    def __init__(self, directory: Path, cwd: Path, env: Mapping[str, str], harness: str) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: Mapping[str, str],
+        harness: str,
+        *,
+        executable: str | None = None,
+    ) -> None:
         self._label = harness.capitalize()
         state = state_home(env)
         if (
@@ -56,9 +64,9 @@ class PrivateTerminalSpawner:
             raise ValueError(f"expected an absolute {self._label} working directory")
         self._cwd = cwd.resolve()
         self._env = {**child_environment(env), "XDG_STATE_HOME": str(state)}
-        if (home_key := HOME_KEYS[harness]) in env:
+        if (home_key := HOME_KEYS.get(harness)) is not None and home_key in env:
             self._env[home_key] = env[home_key]
-        self._fleet = binary(f"fleet-{harness}", self._env)
+        self._fleet = binary(f"fleet-{harness}" if executable is None else executable, self._env)
         self._tmux = binary("tmux", self._env)
         try:
             probe = subprocess.run(
@@ -124,10 +132,19 @@ class PrivateTerminalSpawner:
         raise OSError(f"private {self._label} terminal server did not start")
 
     def _terminal(self, argv: tuple[str, ...], sock: Path, name: str) -> subprocess.Popen[bytes]:
+        root, _ = self._owned_terminal(argv, sock, name)
+        return root
+
+    def _owned_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> tuple[subprocess.Popen[bytes], tuple[int, int]]:
         if os.path.lexists(sock):
             raise FileExistsError("private terminal socket already exists")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("private terminal deadline expired before launch")
         root = self._detached((self._tmux, "-S", str(sock), "-f", os.devnull, "-D"))
-        deadline = time.monotonic() + START_SECONDS
+        if deadline is None:
+            deadline = time.monotonic() + START_SECONDS
         source = script = None
         try:
             source = self._wait_for_server(root, sock, deadline)
@@ -185,4 +202,4 @@ class PrivateTerminalSpawner:
             if source is not None and socket_id(sock) == source:
                 sock.unlink(missing_ok=True)
             raise
-        return root
+        return root, source

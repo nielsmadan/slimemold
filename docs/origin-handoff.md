@@ -35,10 +35,43 @@ The process fields are positive integers (start time is Unix seconds); the nativ
 
 ## Dispatcher recovery
 
-The fixture injects `FleetLauncher.observe_origin(argv, environment, deadline)` into the existing `start_for_readiness(..., origin_only=True)` controller. Ordinary startup and direct readiness checks refuse an origin reservation before creating an exchange, launching, or consulting messaging services. An origin-only call refuses an attempt assigned to ordinary startup by a start marker, process pin, or saved readiness exchange, even when that exchange expired without a launch. The launch callback has one chance to return an independently observed `Generation`, or `None` if it cannot prove one. It cannot take a PID, start time or root UUID from the receipt, Hooklinesinker, a join, or a later process listing as its launch witness. The tmux tests use the real private terminal launcher but stand in for the keyed wrapper: a synthetic foreground supervisor waits for a shell/inner launcher which execs the fake CLI. A test-controlled pre-exec pause lets the observer anchor the inner process in the owned pane and establish an OS lifetime witness across exec. A separate direct-exec test covers the case where the pane itself becomes native. **Neither proves that a real ac/SOPS launch supplies the necessary independent continuity evidence.** The installed launcher has no such callback or admission path.
+The fixture calls `start_for_readiness(..., origin_only=True)` with `OriginObserver` as `FleetLauncher.observe_origin(argv, environment, deadline)`. Ordinary startup and direct readiness checks refuse an origin reservation before creating an exchange, launching, or consulting messaging services. Origin-only startup refuses attempts reserved for ordinary startup. The installed dispatcher neither constructs the observer nor admits Antigravity.
 
-The unpaused supervisor test can bind the origin only when the observer catches the same inner process before and after exec. The missed-before-attach test waits until the fake CLI is the sole native descendant; even with a valid receipt, it cannot bind an origin.
+### Ready/ack barrier
+
+The fixture passes `--require-origin-ack` between the role and `--`, and `SLIMEMOLD_ORIGIN_DEADLINE` as the original positive Unix deadline in decimal. The ack-enabled launcher publishes `<attempt>.ready.json` alongside the assigned receipt, then waits for `<attempt>.ack.json` before native exec. Both files are private 0600 regular files with the same v1 object: `schema_version`, `attempt_id`, `handle`, `harness`, `launch_id`, `deadline` (integer), `process` (`pid` and `started_at` integers), and `phase_nonce` (32 lowercase hex digits). Neither file is the native receipt or a source of process identity.
+
+The observer finds the injected Python stage from the owned tmux pane and checks its executable, launcher, model, effort and role without matching the task text. It attaches a Darwin kqueue exec/exit watch and checks the ready process against that independently observed birth generation before echoing the record atomically without replacement. The watcher stays open through exec, including any in-place intermediate images, and requires the same birth generation, the owned pane and the independently supplied native executable before returning a process. It does not reattach after losing this evidence. Linux and other platforms are refused before spawning; the earlier synthetic pidfd tests do not establish support for this observer.
 
 A retry uses the same dispatch receipt and database. The launch key, original deadline and observed PID/start seconds survive restart; the live attachment and pane witness do not. After a durable native observation, a valid file at the assigned path can bind the original UUID exactly once. A missing file or clearly transient read error, such as interruption or descriptor exhaustion, waits for the next controller call within the original deadline. An invalid, conflicting, or unsafe file is refused. Other read errors finalize with an unreadable-record diagnostic, not a claim about the contents; losing the original launch witness before it is durable leaves the origin unknown even if a later record appears to match PID and seconds. A finalized failure rejects late evidence and a committed original survives expiry, process or conversation replacement, and an unsuccessful claim. No retry relaunches. This historical evidence is in an additive table: it is not a legacy process pin or a readiness exchange, and older snapshot readers still read the database.
 
-To exercise the exact consumer and the disposable producer, run `uv run --locked pytest -q tests/test_attempt_origin.py`. The terminal cases use private tmux sockets with a synthetic home and a Darwin kqueue or Linux pidfd lifetime witness. They need no installed native CLI, sign-in or live hooks.
+## Disposable QA
+
+Run `uv run --locked pytest -q tests/test_attempt_origin.py tests/test_origin_observer.py` for the consumer, barrier and process-witness regression tests. No installed native CLI, sign-in or live hooks are needed. The exec continuity case needs Darwin; the unsupported-platform refusal has a separate test.
+
+For paired native QA, the fixture owner supplies a private 0700 synthetic home (short enough for a tmux socket), fake SOPS and provisioning, a local loopback model, the native CLI and its independently resolved image. Create the home under a trusted parent and use a `fixture_path` of trusted tool directories, with tmux 3.2 or newer. A synthetic home limits fixture state; it is not an OS sandbox. Use the ack-enabled ac source at `d14437a8746b600f2ba9061b327129c1fd841a77`; the dispatcher base is `dfff2a419f6ca76e99cd4785b0822297814e7e66`. From the observer checkout with `uv sync --locked` already run and a `timeout` utility on the caller's PATH:
+
+```sh
+deadline=$(($(date +%s) + 35))
+timeout 45 env -i HOME="$case_home" PATH="$fixture_path" \
+  .venv/bin/python tests/origin_observer_fixture.py start --home "$case_home" \
+  --app-home "$app_home" --launcher "$pinned_ac/fleet/launch" --python "$outer_python" \
+  --native "$expected_image" --role "$role_template" --brief-file "$brief_file" \
+  --model "$model" --effort "$effort" --deadline "$deadline"
+timeout 5 env -i HOME="$case_home" PATH="$fixture_path" \
+  .venv/bin/python tests/origin_observer_fixture.py recover --home "$case_home" \
+  --deadline "$((deadline + 60))"
+```
+
+The role template, brief, app home, and optional XDG/runtime directories must be inside the synthetic home. If the launcher interpreter re-execs into a different Python image, pass its independently resolved image as `--python-image`. Keep the same `XDG_STATE_HOME` (default: `state` in the fixture home) across calls. `start` can return while the native receipt is pending; call `recover` after the native hook records the first root and before the original deadline. Compare the observed PID/start seconds and recovered UUID with the producer receipt and native SessionStart evidence. An early tool-free provider request is not evidence that the CLI received the role-bearing task. Claim and delivery shims do not prove a real join or delivery.
+
+Use a new fixture home for each fault case. Check `origin-evidence/` and the assigned records:
+
+| `start --mode` | Expected before recovery |
+| --- | --- |
+| `missing-ack` | Ready, no ack or native exec; the saved deadline expires. |
+| `invalid-ack` | Ready, deliberately invalid ack, no native exec. |
+| `loss-before-ack` | Controller exits 41; ready, no ack or native exec. |
+| `loss-after-ack` | Controller exits 42 after valid ack; the native CLI can publish a receipt, but no independently observed generation was saved. |
+
+All four must end without a bound UUID, even with a later requested deadline and, after ack, a valid producer receipt. Recovery must not create another terminal. Only the fixture owner starts or cleans up its own disposable processes. Never point this entry at a personal home, installed fleet wrapper, or live worker.

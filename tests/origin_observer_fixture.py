@@ -1,0 +1,207 @@
+import argparse
+import json
+import os
+import pwd
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+from typing import Never
+
+from slimemold import service_policy
+from slimemold.attempt_origin import require_private_directory
+from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
+from slimemold.dispatch import Request, begin_attempt, record_request
+from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Ready
+
+BOOTSTRAP = (
+    "import os,runpy,sys; from pathlib import Path; "
+    'runpy.run_path(sys.argv[1])["main"](sys.argv[2:],os.environ,Path(os.environ["HOME"]))'
+)
+MODES = ("ordinary", "missing-ack", "invalid-ack", "loss-before-ack", "loss-after-ack")
+
+
+def reject(*_args: object) -> Never:
+    raise AssertionError("the fixture must not use legacy spawn or prepare a recovery launcher")
+
+
+def write(path: Path, payload: object) -> None:
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, indent=2)
+        stream.write("\n")
+
+
+class FixtureObserver(OriginObserver):
+    def configure(self, evidence: Path, mode: str) -> None:
+        self.evidence = evidence
+        self.mode = mode
+
+    def _owned_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> tuple[subprocess.Popen[bytes], tuple[int, int]]:
+        root, source = super()._owned_terminal(argv, sock, name, deadline)
+        write(
+            self.evidence / "terminal.json",
+            {"server": root.pid, "socket_id": source, "socket": str(sock)},
+        )
+        return root, source
+
+    def _acknowledge(
+        self,
+        handoff: Handoff,
+        directory: int,
+        ready: Ready,
+        waiting: Callable[[], bool],
+        budget: Budget,
+    ) -> bool:
+        (self.evidence / "before-ack").touch()
+        match self.mode:
+            case "loss-before-ack":
+                os._exit(41)
+            case "missing-ack":
+                while budget.remaining():
+                    time.sleep(min(0.025, budget.remaining()))
+                return False
+            case "invalid-ack":
+                if not handoff.publish(directory, b"{}\n", waiting):
+                    raise AssertionError("invalid-ack test did not publish its fault")
+                return False
+        acked = super()._acknowledge(handoff, directory, ready, waiting, budget)
+        if acked:
+            (self.evidence / "after-ack").touch()
+            if self.mode == "loss-after-ack":
+                os._exit(42)
+        return acked
+
+
+def inside(home: Path, path: Path) -> Path:
+    resolved = path.resolve()
+    if not path.is_absolute() or not resolved.is_relative_to(home):
+        raise ValueError("expected a path in the private fixture home")
+    return resolved
+
+
+def clock(home: Path) -> tuple[Path, Path]:
+    state = inside(home, Path(os.environ.get("XDG_STATE_HOME", str(home / "state"))))
+    return state, inside(home, state / "slimemold/clock")
+
+
+def start(args: argparse.Namespace, home: Path, evidence: Path) -> object:
+    state_home, directory = clock(home)
+    app = inside(home, args.app_home)
+    env = {
+        "HOME": str(home),
+        "XDG_STATE_HOME": str(state_home),
+        "PATH": os.environ["PATH"],
+        "TMPDIR": str(home),
+        "TERM": "xterm-256color",
+    }
+    if not all(Path(path).is_absolute() for path in env["PATH"].split(os.pathsep)):
+        raise ValueError("expected an explicit fixture PATH")
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "BELLHOP_RUNTIME_DIR"):
+        if key in os.environ:
+            env[key] = str(inside(home, Path(os.environ[key])))
+    launcher = args.launcher.resolve(strict=True)
+    observer = FixtureObserver(
+        directory,
+        home,
+        env,
+        inside(home, home / "origin.sock"),
+        OriginProgram(
+            launcher,
+            (str(args.python), "-I", "-S", "-c", BOOTSTRAP, str(launcher)),
+            args.python_image or args.python,
+            args.native,
+            app,
+        ),
+    )
+    observer.configure(evidence, args.mode)
+    receipt = record_request(
+        directory,
+        Request(
+            "fixture",
+            "native-origin",
+            "fixture-lead",
+            "native",
+            inside(home, args.brief_file).read_text(encoding="utf-8"),
+        ),
+    )
+    attempt = begin_attempt(directory, receipt).id
+    role = inside(home, home / "spores" / "fixture" / f"spore-{attempt}.md")
+    role.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    role.write_bytes(inside(home, args.role).read_bytes())
+    destination = directory / "attempt-origins" / f"{attempt}.json"
+    write(
+        evidence / "request.json",
+        {
+            "receipt": receipt,
+            "attempt": attempt,
+            "destination": str(destination),
+            "deadline": args.deadline,
+        },
+    )
+    service_policy.installed_start_decision = lambda: service_policy.StartDecision(
+        "allowed", "synthetic start policy"
+    )
+    source = FleetLauncher(
+        {"native": Profile("antigravity", args.model, args.effort)},
+        role,
+        home,
+        reject,
+        observe_origin=observer,
+    )
+    result = start_for_readiness(
+        directory, receipt, source, deadline=args.deadline, origin_only=True
+    )
+    payload = asdict(result)
+    write(evidence / "start.json", payload)
+    return payload
+
+
+def recover(args: argparse.Namespace, home: Path, evidence: Path) -> object:
+    request = json.loads((evidence / "request.json").read_bytes())
+    return asdict(
+        start_for_readiness(
+            clock(home)[1],
+            request["receipt"],
+            reject,
+            deadline=args.deadline,
+            origin_only=True,
+        )
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Disposable origin-only controller fixture")
+    commands = parser.add_subparsers(dest="command", required=True)
+    launch = commands.add_parser("start")
+    commands.add_parser("recover")
+    for command in commands.choices.values():
+        command.add_argument("--home", type=Path, required=True)
+        command.add_argument("--deadline", type=int, required=True)
+    for option in ("app-home", "launcher", "python", "native", "role", "brief-file"):
+        launch.add_argument(f"--{option}", type=Path, required=True)
+    launch.add_argument("--python-image", type=Path)
+    launch.add_argument("--model", required=True)
+    launch.add_argument("--effort", required=True)
+    launch.add_argument("--mode", choices=MODES, default=MODES[0])
+    args = parser.parse_args()
+    require_private_directory(args.home.lstat())
+    home = args.home.resolve(strict=True)
+    if (
+        home != Path(os.environ["HOME"]).resolve()
+        or home == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    ):
+        parser.error("set HOME to an isolated, private fixture directory")
+    evidence = inside(home, home / "origin-evidence")
+    if args.command == "start":
+        evidence.mkdir(mode=0o700)
+        payload = start(args, home, evidence)
+    else:
+        payload = recover(args, home, evidence)
+    print(json.dumps(payload))
+
+
+if __name__ == "__main__":
+    main()
