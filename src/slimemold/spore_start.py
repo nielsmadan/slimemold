@@ -7,6 +7,7 @@ import time
 import tomllib
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from sys import platform as host_platform
 from typing import Never
 
 from slimemold.attempt_origin import require_private_directory
@@ -152,7 +153,7 @@ def launcher_for(
         case "claude":
             spawner = ClaudeSpawner
             socket_name = claude_socket_name(name)
-        case "antigravity":
+        case "antigravity" if host_platform == "darwin" and settings.antigravity_spore is not None:
             spawner = None
             socket_name = f"agy-{attempt}.tmux"
         case _:

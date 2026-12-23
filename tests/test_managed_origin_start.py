@@ -106,6 +106,7 @@ class Site:
             "installed_policy",
             lambda: service_policy.read_policy(self.policy.parent.parent, os.getuid()),
         )
+        monkeypatch.setattr(spore_start, "host_platform", "darwin")
         monkeypatch.setattr(spore_start, "OriginObserver", self.observer)
         monkeypatch.setattr(spore_start, "native_command", self.call)
 
@@ -407,6 +408,41 @@ def test_original_reply_only_credits_the_configured_origin(
         assert attempt_origin.saved_terminal(db, attempt) == witness
         assert saved_exchange(db, attempt) is None
         assert recorded_start(db, attempt, initialize=False) is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("unsupported", "unsupported spore start harness: antigravity"),
+        ("unconfigured", "unsupported spore start harness: antigravity"),
+        ("configured", "the Bellhop runtime path is too long for the Antigravity terminal socket"),
+    ],
+)
+def test_origin_only_validates_socket_when_supported_and_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    scenario: str,
+    error: str,
+) -> None:
+    base = tmp_path.resolve()
+    runtime = base / ("r" * 104)
+    runtime.mkdir(mode=0o700)
+    site = Site(base, runtime, monkeypatch)
+    if scenario == "unsupported":
+        monkeypatch.setattr(spore_start, "host_platform", "linux")
+    elif scenario == "unconfigured":
+        site.config.write_text(site.config.read_text().split("[antigravity_spore]", 1)[0])
+    assert cli.main(["spore", "start", site.dispatch(capsys)]) == 1
+    assert error in capsys.readouterr().err
+    assert site.launches == []
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN ('attempt_starts', 'attempt_origin_starts')"
+            ).fetchall()
+            == []
+        )
 
 
 def test_policy_denies_before_an_origin_can_launch(
