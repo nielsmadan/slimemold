@@ -12,7 +12,7 @@ from uuid import uuid4
 from slimemold.attempt_origin import OriginStart, stored
 from slimemold.attempt_readiness import envelope, rejected_push
 from slimemold.clock_io import JSON, rows
-from slimemold.dispatch import checked_id, transaction
+from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.leftover_sessions import Generation
 
 SCHEMA = """
@@ -42,6 +42,10 @@ class Failure(StrEnum):
     GENERATION = "receipt-generation-mismatch"
     ID = "message-id-mismatch"
     DELIVERY = "delivery-failed"
+
+
+class JoinMismatch(ValueError):
+    pass
 
 
 class Pin(StrEnum):
@@ -89,7 +93,7 @@ class Progress:
     command: tuple[str, ...] | None = None
 
 
-def load(db: sqlite3.Connection, attempt: str) -> Exchange:
+def find_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
     db.execute(SCHEMA)
     row = db.execute(
         "SELECT challenge,message_id,pin,delivered,answered,failure "
@@ -97,12 +101,7 @@ def load(db: sqlite3.Connection, attempt: str) -> Exchange:
         (attempt,),
     ).fetchone()
     if row is None:
-        exchange = Exchange(uuid4().hex)
-        db.execute(
-            "INSERT INTO attempt_receipt_exchanges VALUES (?,?,NULL,'unknown',0,0,NULL)",
-            (attempt, exchange.challenge),
-        )
-        return exchange
+        return None
     challenge, message_id, pin, delivered, answered, failure = row
     return Exchange(
         challenge,
@@ -112,6 +111,18 @@ def load(db: sqlite3.Connection, attempt: str) -> Exchange:
         bool(answered),
         Failure(failure) if failure is not None else None,
     )
+
+
+def load(db: sqlite3.Connection, attempt: str) -> Exchange:
+    existing = find_exchange(db, attempt)
+    if existing is not None:
+        return existing
+    exchange = Exchange(uuid4().hex)
+    db.execute(
+        "INSERT INTO attempt_receipt_exchanges VALUES (?,?,NULL,'unknown',0,0,NULL)",
+        (attempt, exchange.challenge),
+    )
+    return exchange
 
 
 def joined(origin: OriginStart, board: JSON | None) -> bool:
@@ -126,7 +137,7 @@ def joined(origin: OriginStart, board: JSON | None) -> bool:
     if not handles or (len(handles) == 1 and handles[0].get("route") is None):
         return False
     if len(handles) != 1 or handles != routes or handles[0].get("kind") != "agent":
-        raise ValueError(Failure.JOIN)
+        raise JoinMismatch(Failure.JOIN)
     return True
 
 
@@ -246,6 +257,46 @@ def next_command(origin: OriginStart, session: str, exchange: Exchange) -> tuple
     )
 
 
+def origin_for(db: sqlite3.Connection, attempt: str) -> OriginStart:
+    origin = stored(db, attempt)
+    if origin is None or origin.key[1] != "antigravity":
+        raise ValueError("receipt replay requires an Antigravity origin reservation")
+    return origin
+
+
+def save(db: sqlite3.Connection, attempt: str, previous: Exchange, exchange: Exchange) -> Exchange:
+    if (
+        exchange.message_id != previous.message_id
+        and db.execute(
+            "SELECT 1 FROM attempt_receipt_exchanges WHERE message_id=?", (exchange.message_id,)
+        ).fetchone()
+        is not None
+    ):
+        exchange = replace(previous, failure=Failure.ID)
+    db.execute(
+        "UPDATE attempt_receipt_exchanges SET message_id=?, pin=?, delivered=?, "
+        "answered=?, failure=? WHERE attempt_id=?",
+        (
+            exchange.message_id,
+            exchange.pin,
+            exchange.delivered,
+            exchange.answered,
+            exchange.failure,
+            attempt,
+        ),
+    )
+    return exchange
+
+
+def progress(
+    origin: OriginStart, exchange: Exchange, command: tuple[str, ...] | None = None
+) -> Progress:
+    state: Literal["waiting", "ready", "failed"] = (
+        "failed" if exchange.failure else "ready" if exchange.terminal() else "waiting"
+    )
+    return Progress(state, origin.deadline, origin.session, origin.process, exchange, command)
+
+
 def replay(
     directory: Path,
     attempt: str,
@@ -255,39 +306,20 @@ def replay(
 ) -> Progress:
     checked_id(attempt, "attempt ID")
     with transaction(directory, initialize=False) as db:
-        origin = stored(db, attempt)
-        if origin is None or origin.key[1] != "antigravity":
-            raise ValueError("receipt replay requires an Antigravity origin reservation")
+        origin = origin_for(db, attempt)
+        if (
+            table_exists(db, "attempt_answer_cursors")
+            and db.execute(
+                "SELECT 1 FROM attempt_answer_cursors WHERE attempt_id=?", (attempt,)
+            ).fetchone()
+        ):
+            raise ValueError("observed exchange does not accept supplied evidence")
         exchange = load(db, attempt)
         command = None
         if not exchange.terminal():
             updated, command = advance(origin, exchange, evidence, now=clock())
-            if (
-                updated.message_id != exchange.message_id
-                and db.execute(
-                    "SELECT 1 FROM attempt_receipt_exchanges WHERE message_id=?",
-                    (updated.message_id,),
-                ).fetchone()
-                is not None
-            ):
-                updated, command = replace(exchange, failure=Failure.ID), None
-            exchange = updated
-            db.execute(
-                "UPDATE attempt_receipt_exchanges SET message_id=?, pin=?, delivered=?, "
-                "answered=?, failure=? WHERE attempt_id=?",
-                (
-                    exchange.message_id,
-                    exchange.pin,
-                    exchange.delivered,
-                    exchange.answered,
-                    exchange.failure,
-                    attempt,
-                ),
-            )
-    state: Literal["waiting", "ready", "failed"] = (
-        "failed" if exchange.failure else "ready" if exchange.terminal() else "waiting"
-    )
-    return Progress(state, origin.deadline, origin.session, origin.process, exchange, command)
+            exchange = save(db, attempt, exchange, updated)
+        return progress(origin, exchange, None if exchange.failure else command)
 
 
 def advance(
@@ -303,7 +335,7 @@ def advance(
         return replace(exchange, failure=Failure.DEADLINE), None
     try:
         has_join = joined(origin, evidence.board)
-    except ValueError:
+    except JoinMismatch:
         return replace(exchange, failure=Failure.JOIN), None
     if not has_join or origin.process is None or origin.session is None:
         return exchange, None
