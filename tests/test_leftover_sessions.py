@@ -656,10 +656,19 @@ def test_binding_snapshot_refuses_a_store_owned_by_another_user(
         leftover_sessions.snapshot_bindings(fleet.database)
 
 
+def test_a_binding_in_a_schema_4_store_covers_its_launch(fleet: Fleet) -> None:
+    fleet.member(PI, Kind.PI, 20, session="native-pi")
+    with closing(sqlite3.connect(fleet.database)) as db, db:
+        db.execute("UPDATE meta SET value = '4'")
+    assert fleet.inspect()["findings"] != []
+    fleet.bind("pi", "live", 20, "native-pi")
+    assert fleet.inspect() == {"status": "ok", "issues": [], "findings": []}
+
+
 @pytest.mark.parametrize(
     ("sql", "replacement"),
     [
-        pytest.param("UPDATE meta SET value = ?", "4", id="unknown-schema"),
+        pytest.param("UPDATE meta SET value = ?", "5", id="unknown-schema"),
         pytest.param("UPDATE bindings SET harness = ?", "future-harness", id="unknown-harness"),
         pytest.param("UPDATE bindings SET state = ?", "unknown-state", id="unknown-state"),
         pytest.param(

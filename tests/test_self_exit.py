@@ -73,7 +73,13 @@ def test_exactly_one_live_ancestor_with_matching_start(tmp_path: Path, schema: s
 )
 def test_unsafe_binding_is_refused(tmp_path: Path, rows: list[Row], reason: str) -> None:
     with pytest.raises(ValueError, match=reason):
-        caller(store(tmp_path / "db", *rows, schema="4"), 4, TABLE)
+        caller(store(tmp_path / "db", *rows), 4, TABLE)
+
+
+@pytest.mark.parametrize("schema", ["2", "5"])
+def test_caller_is_refused_on_an_unsupported_binding_schema(tmp_path: Path, schema: str) -> None:
+    with pytest.raises(ValueError, match="unsupported Bellhop binding schema"):
+        caller(store(tmp_path / "db", binding(), schema=schema), 4, TABLE)
 
 
 def test_unbound_nested_harness_is_not_a_tool_shell(tmp_path: Path) -> None:
