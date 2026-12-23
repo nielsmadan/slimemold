@@ -12,7 +12,7 @@ from uuid import uuid4
 from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_readiness import Call, verify_caller_session, verify_process_caller
 from slimemold.claims import parse
-from slimemold.dispatch import checked_id, transaction
+from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.retirement_record import require_not_retired
 from slimemold.self_exit import ancestors, processes
 
@@ -84,6 +84,25 @@ def verify_evidence(task: Task, report: FinishReport, observed: Completion | Non
         raise ValueError("incomplete observations for the task's required evidence")
     if not expected or report.outcome != outcome or report.evidence != expected:
         raise ValueError("report does not match the task's completion evidence")
+
+
+def encode_report(report: FinishReport) -> str:
+    fields = (report.summary, *report.evidence.keys(), *report.evidence.values())
+    if not all(isinstance(s, str) and s.strip() and "\0" not in s for s in fields):
+        raise ValueError("finish report requires text and nonempty evidence fields")
+    return json.dumps(
+        {"outcome": report.outcome, "summary": report.summary, "evidence": report.evidence},
+        sort_keys=True,
+    )
+
+
+def origin_finish_receipt(db: sqlite3.Connection, attempt: str) -> str | None:
+    if not table_exists(db, "attempt_origin_finish_exchanges"):
+        return None
+    row = db.execute(
+        "SELECT receipt FROM attempt_origin_finish_exchanges WHERE attempt_id=?", (attempt,)
+    ).fetchone()
+    return checked_id(row[0], "finish receipt") if row is not None and row[0] is not None else None
 
 
 def ready_caller(directory: Path) -> tuple[Task, str, PinnedLaunch]:
@@ -186,13 +205,7 @@ def finish_attempt(
 ) -> str:
     task, session, launch = ready_caller(directory)
     report = FinishReport(report.outcome, report.summary, dict(report.evidence))
-    fields = (report.summary, *report.evidence.keys(), *report.evidence.values())
-    if not all(isinstance(s, str) and s.strip() and "\0" not in s for s in fields):
-        raise ValueError("finish report requires text and nonempty evidence fields")
-    encoded = json.dumps(
-        {"outcome": report.outcome, "summary": report.summary, "evidence": report.evidence},
-        sort_keys=True,
-    )
+    encoded = encode_report(report)
     with finish_writer(directory, task, session, launch, call) as db:
         if receipt := prior_receipt(db, task.attempt_id, encoded):
             return receipt

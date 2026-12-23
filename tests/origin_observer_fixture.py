@@ -8,13 +8,12 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Never
-from uuid import uuid4
 
-from slimemold import attempt_origin, retirement_record, service_policy
+from slimemold import attempt_origin, service_policy
 from slimemold.attempt_origin import ownership, require_private_directory
 from slimemold.attempt_origin_shutdown import Action, Input, Kind, shutdown
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
-from slimemold.dispatch import Request, begin_attempt, record_request, table_exists, transaction
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Ready
 from slimemold.origin_terminal import Identity, Pane
 from slimemold.private_terminal import OwnedTerminal
@@ -211,34 +210,6 @@ def fixture_attempt(evidence: Path) -> str:
     return attempt
 
 
-def seed_finish(home: Path, evidence: Path) -> object:
-    attempt = fixture_attempt(evidence)
-    with transaction(clock(home)[1], initialize=False) as db:
-        origin = attempt_origin.stored(db, attempt)
-        if origin is None or origin.session is None:
-            raise ValueError("synthetic finish needs a bound origin")
-        retirement_record.require_not_retired(db, attempt)
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS fixture_accepted_finishes ("
-            "attempt_id TEXT PRIMARY KEY REFERENCES attempt_origin_starts(attempt_id),"
-            "receipt TEXT NOT NULL UNIQUE) STRICT"
-        )
-        db.execute(
-            "INSERT INTO fixture_accepted_finishes VALUES (?,?) ON CONFLICT(attempt_id) DO NOTHING",
-            (attempt, uuid4().hex),
-        )
-        return {"finish_receipt": accepted_finish(db, attempt)}
-
-
-def accepted_finish(db: sqlite3.Connection, attempt: str) -> str | None:
-    if not table_exists(db, "fixture_accepted_finishes"):
-        return None
-    row = db.execute(
-        "SELECT receipt FROM fixture_accepted_finishes WHERE attempt_id=?", (attempt,)
-    ).fetchone()
-    return str(row[0]) if row is not None else None
-
-
 def stopped(events: list[dict[str, object]], root: object) -> bool:
     if not events or not isinstance(root, str):
         return False
@@ -328,7 +299,6 @@ def lifecycle(args: argparse.Namespace, home: Path, evidence: Path, kind: Kind) 
         Action(attempt, kind, getattr(args, "finish_receipt", None)),
         lambda: args.lead,
         Input(home / "origin.sock", env, idle),
-        accepted_finish,
     )
     return {**asdict(result), "original_settlement": "settled" if settled else "unverified"}
 
@@ -339,7 +309,6 @@ def main() -> None:
     launch = commands.add_parser("start")
     recovery = commands.add_parser("recover")
     commands.add_parser("ownership")
-    commands.add_parser("seed-finish")
     close = commands.add_parser("close")
     close.add_argument("--finish-receipt", required=True)
     for command in (close, commands.add_parser("retire")):
@@ -369,8 +338,6 @@ def main() -> None:
         payload = start(args, home, evidence)
     elif args.command == "recover":
         payload = recover(args, home, evidence)
-    elif args.command == "seed-finish":
-        payload = seed_finish(home, evidence)
     elif args.command in ("close", "retire"):
         try:
             payload = lifecycle(args, home, evidence, args.command)

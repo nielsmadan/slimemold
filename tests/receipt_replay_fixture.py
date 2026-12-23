@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import pwd
+import sqlite3
 import subprocess
 import time
 from dataclasses import asdict
@@ -17,6 +18,7 @@ from slimemold.attempt_origin import (
     require_private_directory,
     reserve,
 )
+from slimemold.attempt_origin_finish import FinishController, accept_diagnosis
 from slimemold.attempt_readiness import rejected_push
 from slimemold.attempt_receipt import Answer, Evidence, replay
 from slimemold.clock_io import JSON
@@ -129,6 +131,30 @@ def live_commands(home: Path, app: Path, transport_state: Path) -> Call:
     return run
 
 
+def native_step(parser: argparse.ArgumentParser, args: argparse.Namespace, home: Path) -> JSON:
+    app = inside(home, args.app_home)
+    transport = inside(home, args.bellhop_state)
+    if app == home or not app.is_dir() or not transport.is_dir():
+        parser.error(
+            "native observation requires a private app home and Bellhop state within the fixture"
+        )
+    directory, call = clock(home)[1], live_commands(home, app, transport)
+    try:
+        if args.command == "observe":
+            result = asdict(Controller(directory, app, call).step(args.attempt))
+            mode = "observed-answer"
+        else:
+            result = asdict(
+                FinishController(directory, app, call).step(
+                    args.attempt, args.lead, retry=args.retry
+                )
+            )
+            mode = "finish"
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        parser.error(str(exc))
+    return {"attempt": args.attempt, "mode": mode, **result}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Isolated, file-backed startup receipt replay")
     parser.add_argument("--home", type=Path, required=True)
@@ -140,9 +166,23 @@ def main() -> None:
     for key in ("board", "receipt", "answer"):
         step.add_argument(f"--{key}", type=Path)
     observe = commands.add_parser("observe", help="observe the original native startup exchange")
-    observe.add_argument("--attempt", required=True)
-    observe.add_argument("--app-home", type=Path, required=True)
-    observe.add_argument("--bellhop-state", type=Path, required=True)
+    finish = commands.add_parser("finish", help="observe an original native worker finish report")
+    finish.add_argument(
+        "--retry", metavar="CHALLENGE", help="replace this failed or expired unfinished exchange"
+    )
+    for native in (observe, finish):
+        native.add_argument("--attempt", required=True)
+        native.add_argument("--app-home", type=Path, required=True)
+        native.add_argument("--bellhop-state", type=Path, required=True)
+    accept = commands.add_parser(
+        "accept-diagnosis", help="record independently checked fixture evidence"
+    )
+    accept.add_argument("--attempt", required=True)
+    accept.add_argument(
+        "--finding", nargs=3, action="append", required=True, metavar=("ID", "RESULT", "SOURCE")
+    )
+    for lead_only in (finish, accept):
+        lead_only.add_argument("--lead", default="fixture-lead")
     args = parser.parse_args()
     require_private_directory(args.home.lstat())
     home = args.home.resolve(strict=True)
@@ -157,17 +197,14 @@ def main() -> None:
             parser.error("seed needs a positive lifetime")
         attempt = seed(home, int(time.time()) + args.seconds)
         payload = {"attempt": attempt, "origin": "synthetic", "session": SESSION}
-    elif args.command == "observe":
-        app = inside(home, args.app_home)
-        transport = inside(home, args.bellhop_state)
-        if app == home or not app.is_dir() or not transport.is_dir():
-            parser.error("observe requires a private app home and Bellhop state within the fixture")
-        controller = Controller(clock(home)[1], app, live_commands(home, app, transport))
-        payload = {
-            "attempt": args.attempt,
-            "mode": "observed-answer",
-            **asdict(controller.step(args.attempt)),
-        }
+    elif args.command in ("observe", "finish"):
+        payload = native_step(parser, args, home)
+    elif args.command == "accept-diagnosis":
+        try:
+            when = accept_diagnosis(clock(home)[1], args.attempt, args.finding, args.lead)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            parser.error(str(exc))
+        payload = {"attempt": args.attempt, "accepted_at": when}
     else:
         progress = replay(
             clock(home)[1],

@@ -8,6 +8,7 @@ from typing import Literal
 from uuid import uuid4
 
 from slimemold import attempt_origin, retirement_record
+from slimemold.attempt_finish import origin_finish_receipt
 from slimemold.attempt_retire import guard_writes
 from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.origin_control import request_quit
@@ -26,7 +27,6 @@ CREATE TABLE IF NOT EXISTS attempt_origin_shutdowns (
 
 type Kind = Literal["close", "retire"]
 type ProcessState = Literal["live", "gone", "unverified"]
-type FinishEvidence = Callable[[sqlite3.Connection, str], str | None]
 
 
 @dataclass(frozen=True)
@@ -91,9 +91,7 @@ def wait_for_exit(witness: TerminalWitness, timeout: float) -> Processes:
     return states
 
 
-def authorize(
-    db: sqlite3.Connection, action: Action, lead: str, accepted_finish: FinishEvidence
-) -> attempt_origin.OriginStart:
+def authorize(db: sqlite3.Connection, action: Action, lead: str) -> attempt_origin.OriginStart:
     attempt, kind, finish = action.attempt, action.kind, action.finish
     row = db.execute(
         "SELECT lead FROM requests JOIN attempts USING(receipt) WHERE attempt_id=?", (attempt,)
@@ -110,7 +108,7 @@ def authorize(
     )
     if legacy_finish:
         raise ValueError("a legacy finish cannot be used with an origin-only attempt")
-    finished = accepted_finish(db, attempt)
+    finished = origin_finish_receipt(db, attempt)
     if kind == "close":
         if not finish or finished != finish:
             raise ValueError("close requires the accepted finish receipt of this attempt")
@@ -168,7 +166,6 @@ def shutdown(
     action: Action,
     caller: Callable[[], str],
     native_input: Input,
-    accepted_finish: FinishEvidence,
 ) -> Result:
     attempt, kind, finish = action.attempt, action.kind, action.finish
     socket = native_input.socket
@@ -180,7 +177,7 @@ def shutdown(
     lead = caller()
     attempt_origin.require_private_directory(socket.parent.lstat())
     with transaction(directory, initialize=False, timeout=1) as db:
-        start = authorize(db, action, lead, accepted_finish)
+        start = authorize(db, action, lead)
         if caller() != lead:
             raise ValueError("the calling lead changed before recording the request")
         witness = attempt_origin.saved_terminal(db, attempt)
@@ -189,7 +186,7 @@ def shutdown(
     def current(db: sqlite3.Connection) -> str:
         if (
             caller() != lead
-            or authorize(db, action, lead, accepted_finish).key != start.key
+            or authorize(db, action, lead).key != start.key
             or attempt_origin.saved_terminal(db, attempt) != witness
         ):
             raise ValueError("the calling lead or original terminal witness changed")

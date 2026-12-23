@@ -51,18 +51,22 @@ class Prompt:
     def send_command(
         self, origin: OriginStart, exchange: Exchange, session: str
     ) -> tuple[str, ...]:
-        return (
-            "bellhop",
-            "send",
-            "--key",
-            key_for(origin, exchange),
-            session,
-            self.body,
-            "--from",
-            SENDER,
-            "--session-only",
-            "--json",
-        )
+        return send_command(key_for(origin, exchange), session, self.body)
+
+
+def send_command(key: str, session: str, body: str) -> tuple[str, ...]:
+    return (
+        "bellhop",
+        "send",
+        "--key",
+        key,
+        session,
+        body,
+        "--from",
+        SENDER,
+        "--session-only",
+        "--json",
+    )
 
 
 def load_prompt(db: sqlite3.Connection, origin: OriginStart) -> tuple[Exchange, Prompt]:
@@ -123,7 +127,9 @@ def pin_cursor(db: sqlite3.Connection, attempt: str, cursor: Cursor) -> None:
     )
 
 
-def original_report(origin: OriginStart, report: JSON, path: Path) -> bool:
+def original_report(
+    origin: OriginStart, report: JSON, path: Path, *, unique_pid: bool = False
+) -> bool:
     process = origin.process
     if (
         process is None
@@ -140,13 +146,17 @@ def original_report(origin: OriginStart, report: JSON, path: Path) -> bool:
     matches = []
     for row in sessions:
         session, observed = row.get("session"), row.get("process")
-        if not isinstance(session, dict):
-            continue
-        if session.get("id") == origin.session or (
-            row.get("agent") == origin.key[1]
-            and row.get("running") is True
+        same_pid = (
+            row.get("running") is True
             and isinstance(observed, dict)
             and observed.get("pid") == process.pid
+        )
+        if not isinstance(session, dict):
+            if unique_pid and same_pid:
+                return False
+            continue
+        if session.get("id") == origin.session or (
+            same_pid and (unique_pid or row.get("agent") == origin.key[1])
         ):
             matches.append(row)
     if len(matches) != 1:
@@ -174,13 +184,15 @@ def expired(origin: OriginStart, now: float) -> Failure | None:
     return Failure.DEADLINE if now >= origin.deadline else None
 
 
-def observed_receipt(origin: OriginStart, exchange: Exchange, receipt: JSON | None) -> Exchange:
+def observed_receipt(
+    origin: OriginStart, exchange: Exchange, receipt: JSON | None, *, key: str | None = None
+) -> Exchange:
     if receipt is None or origin.process is None:
         return exchange
     msg = message(receipt, sends=exchange.message_id is None)
     if msg is None or msg.get("sender") != SENDER:
         return exchange
-    return accept_receipt(origin, origin.process, exchange, receipt)
+    return accept_receipt(origin, origin.process, exchange, receipt, key=key)
 
 
 @dataclass(frozen=True)
@@ -190,22 +202,25 @@ class Controller:
     call: Call
     clock: Callable[[], float] = time.time
 
-    def request(self, origin: OriginStart, args: tuple[str, ...]) -> JSON | None:
-        remaining = origin.deadline - self.clock()
+    def request(self, deadline: int, args: tuple[str, ...]) -> JSON | None:
+        remaining = deadline - self.clock()
         return self.call(args, min(4, remaining)) if remaining > 0 else None
 
-    def bound(self, origin: OriginStart, path: Path) -> bool:
-        board = self.request(origin, ("callboard", "who", "--json"))
+    def bound(self, origin: OriginStart, path: Path, *, finish_deadline: int | None = None) -> bool:
+        deadline = origin.deadline if finish_deadline is None else finish_deadline
+        board = self.request(deadline, ("callboard", "who", "--json"))
         if not joined(origin, board):
             return False
-        report = self.request(origin, ("hooklinesinker", "sessions", "--json"))
-        return report is not None and original_report(origin, report, path)
+        report = self.request(deadline, ("hooklinesinker", "sessions", "--json"))
+        return report is not None and original_report(
+            origin, report, path, unique_pid=finish_deadline is not None
+        )
 
     def inspect(self, origin: OriginStart, exchange: Exchange, prompt: Prompt) -> Exchange:
         mid, cursor = exchange.message_id, prompt.cursor
         if mid is None or cursor is None:
             return exchange
-        receipt = self.request(origin, ("bellhop", "status", mid, "--json"))
+        receipt = self.request(origin.deadline, ("bellhop", "status", mid, "--json"))
         fresh = observed_receipt(origin, replace(exchange, delivered=False), receipt)
         if not fresh.delivered:
             return fresh
@@ -292,4 +307,4 @@ class Controller:
         if send is None:
             return current.progress()
         # Commit the cursor before Bellhop can receive the first keyed send.
-        return self.record_send(current, self.request(current.origin, send))
+        return self.record_send(current, self.request(current.origin.deadline, send))

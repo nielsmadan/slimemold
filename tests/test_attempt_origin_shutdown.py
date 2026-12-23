@@ -1,5 +1,4 @@
 import errno
-import sqlite3
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -9,6 +8,7 @@ import pytest
 from origin_observer_fixture import input_idle, stopped
 from slimemold import attempt_origin, retirement_record
 from slimemold import attempt_origin_shutdown as close
+from slimemold.attempt_origin_finish import SCHEMA
 from slimemold.attempt_snapshot import inventory
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.origin_control import prompt_row
@@ -41,10 +41,6 @@ def terminal(tmp_path: Path) -> tuple[str, TerminalWitness]:
     return attempt, witness
 
 
-def verify_no_finish(db: sqlite3.Connection, attempt: str) -> None:
-    return None
-
-
 def native_input(witness: TerminalWitness) -> close.Input:
     return close.Input(witness.socket, {}, lambda: True)
 
@@ -65,13 +61,9 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
 
     monkeypatch.setattr(close, "request_quit", lose_reply)
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
-    first = close.shutdown(
-        tmp_path, action, lambda: "lead", native_input(witness), verify_no_finish
-    )
+    first = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
     assert (first.submission, first.exited) == ("submitting", False)
-    second = close.shutdown(
-        tmp_path, action, lambda: "lead", native_input(witness), verify_no_finish
-    )
+    second = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
     assert (second.receipt, second.submission, second.exited) == (
         first.receipt,
         "submitting",
@@ -79,15 +71,13 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
     )
     assert sent == ["attempted"]
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "unverified", "gone"))
-    partial = close.shutdown(
-        tmp_path, action, lambda: "lead", native_input(witness), verify_no_finish
-    )
+    partial = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
     assert (partial.exited, partial.processes) == (
         False,
         close.Processes("gone", "unverified", "gone"),
     )
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
-    last = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness), verify_no_finish)
+    last = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
     assert (last.receipt, last.submission, last.exited) == (first.receipt, "submitting", True)
     assert sent == ["attempted"]
     with transaction(tmp_path, initialize=False, read_only=True) as db:
@@ -104,8 +94,14 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
     attempt, witness = terminal
     finish = uuid4().hex
 
-    def accepted(db: sqlite3.Connection, key: str) -> str | None:
-        return finish if key == attempt else None
+    with transaction(tmp_path, initialize=False) as db:
+        db.execute(SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_origin_finish_exchanges "
+            "(attempt_id,challenge,body,deadline,message_id,pin,report,report_length,report_digest,receipt) "
+            "VALUES (?,?,'body',1,'bh_0123456789ab','present','{}',1,'fixture',?)",
+            (attempt, uuid4().hex, finish),
+        )
 
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
     for actor, action, message in (
@@ -114,13 +110,12 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
         ("lead", close.Action(attempt, "retire"), "already finished"),
     ):
         with pytest.raises(ValueError, match=message):
-            close.shutdown(tmp_path, action, lambda: actor, native_input(witness), accepted)  # noqa: B023
+            close.shutdown(tmp_path, action, lambda: actor, native_input(witness))  # noqa: B023
     result = close.shutdown(
         tmp_path,
         close.Action(attempt, "close", finish),
         lambda: "lead",
         native_input(witness),
-        accepted,
     )
     assert (result.receipt, result.submission, result.exited) == (finish, "pending", True)
     with transaction(tmp_path, initialize=False, read_only=True) as db:
@@ -165,7 +160,6 @@ def test_durable_request_not_a_send_when_witness_is_lost(
         close.Action(attempt, "retire"),
         lambda: "lead",
         native_input(witness),
-        verify_no_finish,
     )
     assert (result.submission, result.processes, result.exited) == (
         "pending",

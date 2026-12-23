@@ -181,7 +181,12 @@ def key_for(origin: OriginStart, exchange: Exchange) -> str:
 
 
 def accept_receipt(
-    origin: OriginStart, process: Generation, exchange: Exchange, reply: JSON
+    origin: OriginStart,
+    process: Generation,
+    exchange: Exchange,
+    reply: JSON,
+    *,
+    key: str | None = None,
 ) -> Exchange:
     msg = message(reply, sends=exchange.message_id is None)
     if msg is None:
@@ -195,7 +200,7 @@ def accept_receipt(
     ):
         return exchange
     fields = (
-        (msg, "key", key_for(origin, exchange)),
+        (msg, "key", key if key is not None else key_for(origin, exchange)),
         (target, "kind", "session"),
         (target, "session_id", origin.session),
         (target, "harness", origin.key[1]),
