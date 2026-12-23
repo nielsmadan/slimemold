@@ -1,9 +1,11 @@
 import json
 import os
 import select
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import closing
 from dataclasses import asdict
@@ -12,9 +14,11 @@ from uuid import uuid4
 
 import pytest
 
+from origin_observer_fixture import FixtureObserver, clock
 from slimemold import origin_observer as observer
 from slimemold.attempt_origin import OriginStart
 from slimemold.leftover_sessions import Generation
+from slimemold.private_terminal import socket_id
 
 GENERATION = Generation(712, 1_800_000_000)
 
@@ -96,6 +100,45 @@ def test_replaced_ready_file_does_not_authorize_an_ack(handoff: observer.Handoff
     assert not handoff.path.with_name(handoff.ack_name).exists()
 
 
+def test_ack_requires_a_directory_that_is_still_private(handoff: observer.Handoff) -> None:
+    raw = json.dumps(contents(handoff)).encode()
+    ready_file(handoff, raw)
+    with handoff.directory() as directory:
+        ready = handoff.read(directory)
+        handoff.path.parent.chmod(0o755)
+        with pytest.raises(ValueError, match="not private"):
+            handoff.publish(directory, raw, lambda: handoff.unchanged(directory, ready))
+    assert not handoff.path.with_name(handoff.ack_name).exists()
+
+
+def test_failing_stage_probe_returns_no_witness_or_ack(
+    handoff: observer.Handoff, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*, timeout: float) -> None:
+        raise subprocess.TimeoutExpired("ps", timeout)
+
+    monkeypatch.setattr(observer, "processes", interrupted)
+    raw = json.dumps(contents(handoff)).encode()
+    ready_file(handoff, raw)
+    app = observer.OriginObserver.__new__(observer.OriginObserver)
+    pane = observer.Pane(b"$1", b"%1", observer.Identity(711, 710, 1_800_000_000_000_000))
+    with handoff.directory() as directory:
+        budget = observer.Budget.until(int(time.time()) + 5)
+        assert app._observe(handoff, directory, (), budget, lambda: pane) is None
+    assert not handoff.path.with_name(handoff.ack_name).exists()
+
+
+def test_fixture_refuses_clock_state_outside_the_synthetic_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    home = tmp_path / "home"
+    (home / "state").mkdir(parents=True)
+    (home / "state/slimemold").symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="private fixture home"):
+        clock(home)
+
+
 def test_ready_record_never_follows_a_symlink(handoff: observer.Handoff) -> None:
     target = handoff.path.with_suffix(".target")
     target.touch(mode=0o600)
@@ -148,8 +191,108 @@ def test_unsupported_platform_refuses_before_terminal_probe(
         observer.OriginObserver(tmp_path, tmp_path, {}, tmp_path / "socket", program)
 
 
+PRODUCER = """import datetime, json, os, subprocess, sys, time
+from pathlib import Path
+if sys.argv[1] == 'fleet-antigravity':
+    launch = [sys.executable, '-I', '-S', __file__, '--fleet-injected', 'antigravity',
+              *[''] * 9, *sys.argv[2:]]
+    os.execv(sys.executable, launch)
+path = Path(os.environ['SLIMEMOLD_ORIGIN_FILE'])
+stamp = subprocess.check_output(['/bin/ps', '-o', 'lstart=', '-p', str(os.getpid())],
+                                env={'LC_ALL':'C','TZ':'UTC0'}, text=True).strip()
+birth = datetime.datetime.strptime(stamp, '%a %b %d %H:%M:%S %Y').replace(tzinfo=datetime.timezone.utc)
+record = dict(schema_version=1, attempt_id=os.environ['SLIMEMOLD_ATTEMPT_ID'], harness='antigravity',
+              handle=os.environ['SLIMEMOLD_LAUNCH_AGENT'], launch_id=os.environ['SLIMEMOLD_LAUNCH_ID'],
+              deadline=int(os.environ['SLIMEMOLD_ORIGIN_DEADLINE']),
+              process=dict(pid=os.getpid(), started_at=int(birth.timestamp())), phase_nonce='1' * 32)
+ready = path.with_suffix('.ready.json')
+tmp = path.with_suffix('.ready.tmp')
+with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+    json.dump(record, stream)
+os.link(tmp, ready)
+tmp.unlink()
+ack = path.with_suffix('.ack.json')
+while time.time() < record['deadline']:
+    if ack.is_file():
+        if ack.read_bytes() != ready.read_bytes():
+            sys.exit(12)
+        os.execv('/bin/sleep', ['sleep', '8'])
+    time.sleep(0.01)
+sys.exit(13)
+"""
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
-def test_continuous_exec_waits_through_an_intermediate_image(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["ordinary", "invalid-ack"])
+def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
+    if (tmux := shutil.which("tmux")) is None:
+        pytest.skip("private tmux unavailable")
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        home = Path(temp).resolve()
+        launch = home / "launch"
+        launch.write_text(PRODUCER, encoding="utf-8")
+        directory = home / "state/slimemold/clock"
+        deadline = int(time.time()) + 6
+        attempt = uuid4().hex
+        name = f"spore-{attempt}"
+        role = home / f"{name}.md"
+        start = OriginStart(attempt, (name, "antigravity", attempt), deadline)
+        origin = start.path(directory)
+        origin.parent.mkdir(parents=True, mode=0o700)
+        socket = home / "o.sock"
+        env = {
+            "HOME": str(home),
+            "XDG_STATE_HOME": str(home / "state"),
+            "PATH": os.pathsep.join((str(Path(tmux).parent), os.defpath)),
+        }
+        app = FixtureObserver(
+            directory,
+            home,
+            env,
+            socket,
+            observer.OriginProgram(
+                launch,
+                (sys.executable, "-I", "-S", str(launch)),
+                Path(sys.executable),
+                Path("/bin/sleep"),
+                home,
+            ),
+        )
+        app.configure(home, mode)
+        try:
+            result = app(
+                ("fleet-antigravity", "test", "medium", str(role), "--", "brief"),
+                start.environment(directory),
+                deadline,
+            )
+            ack = json.loads(origin.with_suffix(".ack.json").read_bytes())
+            if mode == "ordinary":
+                assert ack == json.loads(origin.with_suffix(".ready.json").read_bytes())
+                assert result == Generation(**ack["process"])
+            else:
+                assert (result, ack) == (None, {})
+        finally:
+            if (owner := home / "terminal.json").is_file():
+                terminal = json.loads(owner.read_bytes())
+                if socket_id(socket) == tuple(terminal["socket_id"]):
+                    prefix = (tmux, "-S", str(socket), "-N")
+                    found = subprocess.run(
+                        (*prefix, "display-message", "-p", "#{pid}"),
+                        env=env,
+                        capture_output=True,
+                        timeout=1,
+                        check=False,
+                    )
+                    if found.stdout.strip() == str(terminal["server"]).encode() and socket_id(
+                        socket
+                    ) == tuple(terminal["socket_id"]):
+                        subprocess.run((*prefix, "kill-server"), env=env, timeout=1, check=False)
+
+
+@pytest.mark.parametrize("pane_still_owned", [True, False])
+def test_exec_requires_the_final_image_and_pane(tmp_path: Path, pane_still_owned: bool) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("Darwin kqueue process observation")
     native = Path("/bin/sleep").resolve(strict=True)
     app = observer.OriginObserver.__new__(observer.OriginObserver)
     app.native = str(native)
@@ -184,10 +327,10 @@ def test_continuous_exec_waits_through_an_intermediate_image(tmp_path: Path) -> 
             assert child.stdin is not None
             child.stdin.write(b"\n")
             child.stdin.flush()
-            assert (
-                app._exec(queue, stage, observer.Budget.until(int(time.time()) + 5), lambda: True)
-                == stage.generation()
+            seen = app._exec(
+                queue, stage, observer.Budget.until(int(time.time()) + 5), lambda: pane_still_owned
             )
+            assert seen == (stage.generation() if pane_still_owned else None)
         finally:
             child.terminate()
             child.wait(timeout=2)

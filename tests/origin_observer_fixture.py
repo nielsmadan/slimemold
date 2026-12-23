@@ -76,18 +76,19 @@ class FixtureObserver(OriginObserver):
 
 
 def inside(home: Path, path: Path) -> Path:
-    if not path.is_absolute() or not path.resolve().is_relative_to(home):
+    resolved = path.resolve()
+    if not path.is_absolute() or not resolved.is_relative_to(home):
         raise ValueError("expected a path in the private fixture home")
-    return path.resolve()
+    return resolved
 
 
-def state(home: Path) -> Path:
-    return inside(home, Path(os.environ.get("XDG_STATE_HOME", str(home / "state"))))
+def clock(home: Path) -> tuple[Path, Path]:
+    state = inside(home, Path(os.environ.get("XDG_STATE_HOME", str(home / "state"))))
+    return state, inside(home, state / "slimemold/clock")
 
 
 def start(args: argparse.Namespace, home: Path, evidence: Path) -> object:
-    state_home = state(home)
-    directory = state_home / "slimemold/clock"
+    state_home, directory = clock(home)
     app = inside(home, args.app_home)
     env = {
         "HOME": str(home),
@@ -110,7 +111,7 @@ def start(args: argparse.Namespace, home: Path, evidence: Path) -> object:
         OriginProgram(
             launcher,
             (str(args.python), "-I", "-S", "-c", BOOTSTRAP, str(launcher)),
-            args.python,
+            args.python_image or args.python,
             args.native,
             app,
         ),
@@ -162,7 +163,7 @@ def recover(args: argparse.Namespace, home: Path, evidence: Path) -> object:
     request = json.loads((evidence / "request.json").read_bytes())
     return asdict(
         start_for_readiness(
-            state(home) / "slimemold/clock",
+            clock(home)[1],
             request["receipt"],
             reject,
             deadline=args.deadline,
@@ -181,6 +182,7 @@ def main() -> None:
         command.add_argument("--deadline", type=int, required=True)
     for option in ("app-home", "launcher", "python", "native", "role", "brief-file"):
         launch.add_argument(f"--{option}", type=Path, required=True)
+    launch.add_argument("--python-image", type=Path)
     launch.add_argument("--model", required=True)
     launch.add_argument("--effort", required=True)
     launch.add_argument("--mode", choices=MODES, default=MODES[0])
@@ -192,7 +194,7 @@ def main() -> None:
         or home == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     ):
         parser.error("set HOME to an isolated, private fixture directory")
-    evidence = home / "origin-evidence"
+    evidence = inside(home, home / "origin-evidence")
     if args.command == "start":
         evidence.mkdir(mode=0o700)
         payload = start(args, home, evidence)

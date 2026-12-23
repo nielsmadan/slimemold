@@ -49,7 +49,7 @@ A retry uses the same dispatch receipt and database. The launch key, original de
 
 Run `uv run --locked pytest -q tests/test_attempt_origin.py tests/test_origin_observer.py` for the consumer, barrier and process-witness regression tests. No installed native CLI, sign-in or live hooks are needed. The exec continuity case needs Darwin; the unsupported-platform refusal has a separate test.
 
-For paired native QA, the fixture owner supplies a private 0700 synthetic home (short enough for a tmux socket), fake SOPS and provisioning, a local loopback model, the native CLI and its independently resolved image. Use the ack-enabled ac source at `d14437a8746b600f2ba9061b327129c1fd841a77`; the dispatcher base is `dfff2a419f6ca76e99cd4785b0822297814e7e66`. From the observer checkout with `uv sync --locked` already run:
+For paired native QA, the fixture owner supplies a private 0700 synthetic home (short enough for a tmux socket), fake SOPS and provisioning, a local loopback model, the native CLI and its independently resolved image. Create the home under a trusted parent and use a `fixture_path` of trusted tool directories, with tmux 3.2 or newer. A synthetic home limits fixture state; it is not an OS sandbox. Use the ack-enabled ac source at `d14437a8746b600f2ba9061b327129c1fd841a77`; the dispatcher base is `dfff2a419f6ca76e99cd4785b0822297814e7e66`. From the observer checkout with `uv sync --locked` already run and a `timeout` utility on the caller's PATH:
 
 ```sh
 deadline=$(($(date +%s) + 35))
@@ -63,6 +63,15 @@ timeout 5 env -i HOME="$case_home" PATH="$fixture_path" \
   --deadline "$((deadline + 60))"
 ```
 
-The role template, brief, app home, and optional XDG/runtime directories must be inside the synthetic home. Keep the same `XDG_STATE_HOME` (default: `state` in the fixture home) across calls. `start` can return while the native receipt is pending; call `recover` after the native hook records the first root and before the original deadline. Compare the observed PID/start seconds and recovered UUID with the producer receipt and native SessionStart evidence. An early tool-free provider request is not evidence that the CLI received the role-bearing task. Claim and delivery shims do not prove a real join or delivery.
+The role template, brief, app home, and optional XDG/runtime directories must be inside the synthetic home. If the launcher interpreter re-execs into a different Python image, pass its independently resolved image as `--python-image`. Keep the same `XDG_STATE_HOME` (default: `state` in the fixture home) across calls. `start` can return while the native receipt is pending; call `recover` after the native hook records the first root and before the original deadline. Compare the observed PID/start seconds and recovered UUID with the producer receipt and native SessionStart evidence. An early tool-free provider request is not evidence that the CLI received the role-bearing task. Claim and delivery shims do not prove a real join or delivery.
 
-Use a new fixture home for each `start --mode missing-ack`, `invalid-ack`, `loss-before-ack`, or `loss-after-ack` case. The loss cases exit the disposable controller with status 41 or 42. Check `origin-evidence/` and the assigned records; recovery must never create a second terminal or replace the saved deadline. Only the fixture owner starts or cleans up its own disposable processes. Never point this entry at a personal home, installed fleet wrapper, or live worker.
+Use a new fixture home for each fault case. Check `origin-evidence/` and the assigned records:
+
+| `start --mode` | Expected before recovery |
+| --- | --- |
+| `missing-ack` | Ready, no ack or native exec; the saved deadline expires. |
+| `invalid-ack` | Ready, deliberately invalid ack, no native exec. |
+| `loss-before-ack` | Controller exits 41; ready, no ack or native exec. |
+| `loss-after-ack` | Controller exits 42 after valid ack; the native CLI can publish a receipt, but no independently observed generation was saved. |
+
+All four must end without a bound UUID, even with a later requested deadline and, after ack, a valid producer receipt. Recovery must not create another terminal. Only the fixture owner starts or cleans up its own disposable processes. Never point this entry at a personal home, installed fleet wrapper, or live worker.

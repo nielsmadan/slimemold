@@ -7,6 +7,7 @@ import re
 import select
 import stat
 import struct
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -33,6 +34,11 @@ ACK_MAX = 4096
 ARGC = struct.Struct("=i")
 INJECTED_ARGC = 21
 POLL = 0.025
+
+if sys.platform == "darwin":
+    type ProcessQueue = select.kqueue
+else:
+    type ProcessQueue = object
 
 
 @dataclass(frozen=True)
@@ -162,7 +168,16 @@ class Handoff:
         if not isinstance(record, dict):
             return False
         nonce = record.get("phase_nonce")
-        if not isinstance(nonce, str) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+        process = record.get("process")
+        if (
+            not isinstance(nonce, str)
+            or re.fullmatch(r"[0-9a-f]{32}", nonce) is None
+            or type(record.get("schema_version")) is not int
+            or type(record.get("deadline")) is not int
+            or not isinstance(process, dict)
+            or type(process.get("pid")) is not int
+            or type(process.get("started_at")) is not int
+        ):
             return False
         expected = {
             "schema_version": 1,
@@ -174,12 +189,14 @@ class Handoff:
             "process": {"pid": observed.pid, "started_at": observed.started_at},
             "phase_nonce": nonce,
         }
-        return json.dumps(record, sort_keys=True) == json.dumps(expected, sort_keys=True)
+        return record == expected
 
     def unchanged(self, directory: int, ready: Ready) -> bool:
+        info = os.fstat(directory)
+        require_private_directory(info)
         current = self.read(directory)
         return (
-            os.path.samestat(os.fstat(directory), self.path.parent.lstat())
+            os.path.samestat(info, self.path.parent.lstat())
             and os.path.samestat(ready.info, current.info)
             and ready.raw == current.raw
         )
@@ -216,6 +233,14 @@ class OriginProgram:
 
 
 class OriginObserver(PrivateTerminalSpawner):
+    directory: Path
+    socket: Path
+    launcher: Path
+    bootstrap: tuple[str, ...]
+    python: str
+    native: str
+    app_home: Path
+
     def __init__(
         self,
         directory: Path,
@@ -328,7 +353,12 @@ class OriginObserver(PrivateTerminalSpawner):
         return Pane(row[2], row[3], pane)
 
     def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
-        table = processes(timeout=min(1, budget.remaining()))
+        if not (remaining := budget.remaining()):
+            return None
+        try:
+            table = processes(timeout=min(1, remaining))
+        except subprocess.SubprocessError:
+            return None
         candidates = [
             identity(pid)
             for pid, row in table.items()
@@ -356,8 +386,6 @@ class OriginObserver(PrivateTerminalSpawner):
             try:
                 ready = handoff.read(directory)
             except FileNotFoundError:
-                if pane() != original:
-                    return None
                 time.sleep(min(POLL, budget.remaining()))
             else:
                 break
@@ -365,6 +393,8 @@ class OriginObserver(PrivateTerminalSpawner):
             return None
         stage = self._stage(original, argv, budget)
         if stage is None or not handoff.matches(ready, stage.generation()):
+            return None
+        if sys.platform != "darwin":
             return None
         with closing(select.kqueue()) as queue:
             queue.control(
@@ -404,24 +434,30 @@ class OriginObserver(PrivateTerminalSpawner):
         return handoff.publish(directory, ready.raw, waiting)
 
     def _exec(
-        self, queue: select.kqueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]
+        self, queue: ProcessQueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]
     ) -> Generation | None:
+        if sys.platform != "darwin":
+            return None
         saw_exec = False
         while budget.remaining():
             events = queue.control(None, 1, min(POLL, budget.remaining()))
-            if any(event.fflags & select.KQ_NOTE_EXIT for event in events) or not same_pane():
-                return None
-            if identity(stage.pid) != stage:
-                return None
+            if any(event.fflags & select.KQ_NOTE_EXIT for event in events):
+                break
             saw_exec = saw_exec or any(event.fflags & select.KQ_NOTE_EXEC for event in events)
-            if (
-                saw_exec
-                and executable_image(stage.pid) == self.native
-                and identity(stage.pid) == stage
-            ):
+            if not saw_exec:
+                continue
+            if identity(stage.pid) != stage:
+                break
+            if executable_image(stage.pid) == self.native:
+                if (
+                    not same_pane()
+                    or identity(stage.pid) != stage
+                    or executable_image(stage.pid) != self.native
+                ):
+                    break
                 pending = queue.control(None, 1, 0)
                 if any(event.fflags & select.KQ_NOTE_EXIT for event in pending):
-                    return None
+                    break
                 if not pending and budget.remaining():
                     return stage.generation()
         return None
