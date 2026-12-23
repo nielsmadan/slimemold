@@ -215,6 +215,7 @@ ack = path.with_suffix('.ack.json')
 while time.time() < record['deadline']:
     if ack.is_file():
         if ack.read_bytes() != ready.read_bytes():
+            (Path.cwd() / 'rejected-ack').touch()
             sys.exit(12)
         os.execv('/bin/sleep', ['sleep', '8'])
     time.sleep(0.01)
@@ -270,7 +271,11 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
                 assert ack == json.loads(origin.with_suffix(".ready.json").read_bytes())
                 assert result == Generation(**ack["process"])
             else:
-                assert (result, ack) == (None, {})
+                rejected = home / "rejected-ack"
+                until = time.monotonic() + 2
+                while not rejected.exists() and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert (result, ack, rejected.is_file()) == (None, {}, True)
         finally:
             if (owner := home / "terminal.json").is_file():
                 terminal = json.loads(owner.read_bytes())
