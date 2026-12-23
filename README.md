@@ -809,7 +809,7 @@ The daily digest lists a stalled task after a full day has passed since the owne
 
 Tasks and pull requests share the existing 300 characters of **Open without progress**. When both report something, 165 characters cover the heading and pull requests, and 135 cover the task lines and their overflow count. A single source can use the whole part. Task lines show the key, owner and days since the last update, oldest update first.
 
-Rolling back to a build with stalled-task polling but without this digest part (for example `b1f1e1d`) needs no cleanup, except for [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml) or [`digest.toml`](#rolling-back-past-an-installed-digesttoml). It omits stalled tasks from newly built digests and retries a saved digest unchanged.
+Rolling back to a build with stalled-task polling but without this digest part (for example `b1f1e1d`) needs no cleanup, except for [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml) or [`digest.toml`](#rolling-back-past-an-installed-digesttoml), or [a `link_field` in `work.toml`](#task-source). It omits stalled tasks from newly built digests and retries a saved digest unchanged.
 
 #### Poll rollback
 
@@ -1173,7 +1173,7 @@ slimemold work --json
    "session": {"state": "idle", "since": 1766390000, "title": "Fix the list"},
    "counts": {"in_progress": 0, "blocked": 1, "for_maintainer": 0, "pulls": 1, "workers": 1, "stale": 0},
    "tasks": [{"key": "P-12", "title": "Document retries", "state": "blocked", "phase": "blocked",
-     "hold_reason": "waits for P-9", "updated_at": 1766300000, "for_maintainer": false, "stale": false}],
+     "hold_reason": "waits for P-9", "link": "https://example.com/retries", "updated_at": 1766300000, "for_maintainer": false, "stale": false}],
    "pulls": [{"repo": "owner/project", "number": 12, "url": "https://github.com/owner/project/pull/12",
      "title": "Add the list", "state": "open", "agent": "lead-a", "head": "<sha>", "checks": "passing",
      "conflict": false, "created_at": 1766300000, "updated_at": 1766390000, "closed_at": null,
@@ -1186,10 +1186,10 @@ slimemold work --json
  "unowned": {"count": 1,
    "counts": {"in_progress": 0, "blocked": 0, "for_maintainer": 1, "pulls": null, "workers": null, "stale": 0},
    "tasks": [{"key": "P-15", "title": "Choose a name", "state": "ready", "phase": "other",
-     "hold_reason": null, "updated_at": 1766399000, "for_maintainer": true, "stale": false}]}}
+     "hold_reason": null, "link": null, "updated_at": 1766399000, "for_maintainer": true, "stale": false}]}}
 ```
 
-Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200.
+Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
 
 ### Sources
 
@@ -1224,6 +1224,7 @@ The command names no task tracker. It runs a command you configure in `work.toml
 list_command = ["/usr/local/bin/team-list", "open"]
 owner_field = "assignee"
 hold_field = "hold_reason"
+link_field = "link"
 in_progress_states = ["doing"]
 blocked_states = ["blocked", "waiting"]
 maintainer_tag = "for-maintainer"
@@ -1231,7 +1232,7 @@ stale_after_days = 5
 extra_owners = ["liaison"]
 ```
 
-Only `list_command` is required. `owner_field` and `hold_field` name members of a task's `fields`. Without one, every task is unowned or has no hold reason. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. A key this list does not name, or a word in both state lists, makes the file unreadable.
+Only `list_command` is required. `owner_field`, `hold_field` and `link_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason or has no link. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field` therefore cannot read a file that has it: add the key after deploying this build, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
@@ -1239,7 +1240,7 @@ The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, fiv
 {"schema_version": 1, "tasks": [
   {"uid": "9f1c", "key": "P-12", "title": "Document retries", "state": "blocked",
    "updated": "2026-12-20T09:30:00+01:00",
-   "fields": {"assignee": "lead-a", "hold_reason": "waits for P-9"}, "tags": ["for-maintainer"]}]}
+   "fields": {"assignee": "lead-a", "hold_reason": "waits for P-9", "link": "https://example.com/retries"}, "tags": ["for-maintainer"]}]}
 ```
 
 Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `state` (a string), `updated` (an RFC 3339 time with an offset), `fields` (an object) and `tags` (an array) are optional, `null` in any of them is the same as leaving it out, and other members are ignored. A missing `updated` means the age is unknown; one that cannot be read is also counted in one warning. One malformed row, or two different rows with one `uid`, makes the whole list unreadable. Any tracker that prints this shape works, including one that prints only `uid`, `key` and `title`: what it lacks shows as `null` or `unknown`.
