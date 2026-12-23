@@ -246,7 +246,7 @@ class OriginObserver(PrivateTerminalSpawner):
         self.socket = socket
         self.launcher = program.launcher.resolve(strict=True)
         self.bootstrap = (self._fleet, *program.bootstrap[1:])
-        self.alias_in_bootstrap = program.alias_in_bootstrap
+        self.alias_in_bootstrap: bool = program.alias_in_bootstrap
         self.python = str(program.python.resolve(strict=True))
         self.native = str(program.native.resolve(strict=True))
         self.app_home = program.app_home
