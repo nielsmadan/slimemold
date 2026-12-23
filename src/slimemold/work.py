@@ -3,8 +3,8 @@ import sqlite3
 import subprocess
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, fields
-from datetime import datetime
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,7 @@ from slimemold.attempt_snapshot import inventory, snapshot_query
 from slimemold.clock_io import JSON
 from slimemold.layout import Agent, required_string, valid_name
 from slimemold.leftover_alerts import read_file
-from slimemold.leftover_sessions import dispatch_attempt
+from slimemold.leftover_sessions import DispatchAttempt, dispatch_attempt
 from slimemold.pull_list import plain
 from slimemold.self_exit import Process, processes
 
@@ -121,13 +121,18 @@ def text(value: object, limit: int = TITLE) -> str | None:
     return (plain(value, limit) or None) if isinstance(value, str) else None
 
 
-def timestamp(value: object) -> int | None:
+def updated_time(value: object) -> datetime | None:
     if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
         return None
     try:
-        return int(datetime.fromisoformat(value.upper()).timestamp())
+        return datetime.fromisoformat(value.upper()).astimezone(UTC)
     except (ValueError, OverflowError):
         return None
+
+
+def timestamp(value: object) -> int | None:
+    date = updated_time(value)
+    return None if date is None else int(date.timestamp())
 
 
 @dataclass(frozen=True)
@@ -147,12 +152,15 @@ class Parsed:
     owner: str | None
     task: Task
     bad_update: bool
+    safe_key: str | None = field(compare=False)
+    updated_us: int | None = field(compare=False)
 
 
 @dataclass(frozen=True)
 class Tasks:
     owned: tuple[tuple[str | None, Task], ...]
     bad_updates: int
+    identified: Mapping[str, Parsed]
 
 
 def phase(word: object, state: str | None, config: Settings) -> str:
@@ -189,7 +197,12 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         and isinstance(word, str | None)
     ):
         raise ValueError("invalid task")
-    state, updated, days = text(word), timestamp(stamp), config.stale_after_days
+    date = updated_time(stamp)
+    state, updated, days = (
+        text(word),
+        None if date is None else int(date.timestamp()),
+        config.stale_after_days,
+    )
     task_phase = phase(word, state, config)
     hold = text(fields.get(config.hold_field), HOLD) if config.hold_field else None
     owner = fields.get(config.owner_field) if config.owner_field else None
@@ -204,7 +217,13 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         None if days is None else stale(task_phase, hold, updated, days, now),
     )
     bad_update = stamp is not None and updated is None
-    return uid, Parsed(owner if isinstance(owner, str) else None, task, bad_update)
+    return uid, Parsed(
+        owner if isinstance(owner, str) else None,
+        task,
+        bad_update,
+        key if task_list.KEY.fullmatch(key) else None,
+        None if date is None else (date - datetime(1970, 1, 1, tzinfo=UTC)) // datetime.resolution,
+    )
 
 
 def tasks(rows: Sequence[object], config: Settings, now: int) -> Tasks:
@@ -213,11 +232,15 @@ def tasks(rows: Sequence[object], config: Settings, now: int) -> Tasks:
     found: dict[str, Parsed] = {}
     for row in rows:
         uid, item = parsed(row, config, now)
-        if found.setdefault(uid, item) != item:
+        before = found.setdefault(uid, item)
+        if before != item:
             raise ValueError("conflicting tasks")
+        if (before.safe_key, before.updated_us) != (item.safe_key, item.updated_us):
+            found[uid] = replace(before, safe_key=None, updated_us=None)
     return Tasks(
         tuple((item.owner, item.task) for item in found.values()),
         sum(item.bad_update for item in found.values()),
+        found,
     )
 
 
@@ -273,8 +296,9 @@ class Worker:
     since: int | None
 
 
-def worker(row: JSON, profile: str, table: Mapping[int, Process], now: int) -> Worker | None:
-    attempt = dispatch_attempt(row)
+def worker_state(
+    row: JSON, attempt: DispatchAttempt, table: Mapping[int, Process], now: int
+) -> tuple[str, int | None] | None:
     retiring = [
         found
         for key in ("retirement", "failed_start_retirement")
@@ -295,9 +319,15 @@ def worker(row: JSON, profile: str, table: Mapping[int, Process], now: int) -> W
         state = "closing"
     else:
         state = "running" if attempt.state == "live" else "starting"
+    return state, min((pin.started_at for pin in pins), default=None)
+
+
+def worker(row: JSON, profile: str, table: Mapping[int, Process], now: int) -> Worker | None:
+    lifecycle = worker_state(row, dispatch_attempt(row), table, now)
+    if lifecycle is None:
+        return None
     project, _, name = str(row["task"]).partition("/")
-    since = min((pin.started_at for pin in pins), default=None)
-    return Worker(project, name, plain(profile, TITLE), state, since)
+    return Worker(project, name, plain(profile, TITLE), *lifecycle)
 
 
 def dispatched(directory: Path) -> list[tuple[JSON, str]]:

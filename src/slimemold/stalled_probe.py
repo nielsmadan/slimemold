@@ -1,0 +1,144 @@
+import socket
+import sqlite3
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+
+from slimemold import poll_stalled, task_list, terminal, work
+from slimemold.attempt_snapshot import Snapshot, Version, read_snapshot, read_version
+from slimemold.bindings import binding_store
+from slimemold.layout import Agent
+from slimemold.leftover_sessions import StoreVersion, dispatch_attempt
+from slimemold.self_exit import processes
+
+REPORT_SECONDS = 5
+READ_SECONDS = task_list.SECONDS + REPORT_SECONDS + terminal.PROCESS_TIMEOUT + 1
+
+
+@dataclass(frozen=True)
+class Evidence:
+    bound: Mapping[str, terminal.Binding]
+    table: terminal.Table
+    reporter: terminal.Reported
+    hostname: str
+    now: int
+
+    def managed(self, agent: Agent) -> poll_stalled.Session:
+        binding = self.bound.get(agent.name)
+        if binding is None:
+            return poll_stalled.Session(terminal.NOT_RUNNING)
+        if binding.harness != agent.harness or not terminal.process_matches(binding, self.table):
+            return poll_stalled.Session(terminal.UNKNOWN)
+        row = terminal.its_record(binding, self.reporter)
+        if row is None or binding.session_id is None:
+            return poll_stalled.Session(terminal.UNKNOWN)
+        native = terminal.native_binding(binding.harness, binding.session_id, row, self.hostname)
+        if native is None or terminal.process_identity(native) != terminal.process_identity(
+            binding
+        ):
+            return poll_stalled.Session(terminal.UNKNOWN)
+        state = terminal.text(row, "phase")
+        if state not in ("idle", "working", "compacting", "permission"):
+            return poll_stalled.Session(terminal.UNKNOWN)
+        since = work.timestamp(row.get("observedAt"))
+        return poll_stalled.Session(
+            state, None if state == "idle" and not no_subagents(row) else since
+        )
+
+    def busy_owners(self, snapshot: Snapshot, hours: int) -> frozenset[str]:
+        labels = terminal.dispatch_labels(snapshot, self.table)
+        busy: set[str] = set()
+        for raw in snapshot["attempts"]:
+            attempt = dispatch_attempt(raw)
+            lead = str(raw["lead"])
+            if (worker := work.worker_state(raw, attempt, self.table, self.now)) is None:
+                if (
+                    attempt.start
+                    and not (attempt.start.roots or attempt.generations)
+                    and not (
+                        attempt.state == "verified_exit"
+                        or "exited" in (raw.get("retirement"), raw.get("failed_start_retirement"))
+                    )
+                ):
+                    busy.add(lead)
+                continue
+            if worker[0] == "starting" or attempt.key is None or attempt.session is None:
+                busy.add(lead)
+                continue
+            key = (attempt.key[1], attempt.session)
+            label, rows = labels.get(key), self.reporter.get(key, ())
+            if label is None or len(rows) != 1:
+                busy.add(lead)
+                continue
+            row = rows[0]
+            native = terminal.native_binding(*key, row, self.hostname)
+            if not (
+                native is not None
+                and native.owner == label[0].pid
+                and terminal.process_matches(native, self.table)
+                and row.get("phase") == "idle"
+                and no_subagents(row)
+                and poll_stalled.quiet(work.timestamp(row.get("observedAt")), self.now, hours)
+            ):
+                busy.add(lead)
+        return frozenset(busy)
+
+
+def no_subagents(row: terminal.Record) -> bool:
+    count = terminal.part(row, "activity").get("subagents")
+    return type(count) is int and count == 0
+
+
+@dataclass(frozen=True)
+class Observation:
+    observation_time: int
+    activity: poll_stalled.Activity
+    store: Path
+    bindings: StoreVersion
+    state: Path
+    dispatch: Version
+
+    def current(self) -> bool:
+        return (
+            terminal.bindings_unchanged(self.store, self.bindings)
+            and read_version(self.state) == self.dispatch
+        )
+
+
+def observe(
+    agents: Sequence[Agent], state: Path, env: Mapping[str, str], hours: int, deadline: float
+) -> Observation | None:
+    try:
+        store = binding_store(env)
+        version, bound = terminal.binding_snapshot(store, include_starting=True)
+        snapshot = read_snapshot(state)
+        if (
+            snapshot is None
+            or deadline - time.monotonic() < REPORT_SECONDS + terminal.PROCESS_TIMEOUT
+        ):
+            return None
+        reported, problems, usable = terminal.reporter_answer(
+            partial(terminal.command, timeout=REPORT_SECONDS, env=env), strict=True
+        )
+        if not usable or problems or deadline - time.monotonic() < terminal.PROCESS_TIMEOUT:
+            return None
+        evidence = Evidence(bound, processes(), reported, socket.gethostname(), int(time.time()))
+        activity = poll_stalled.Activity(
+            {agent.name: evidence.managed(agent) for agent in agents},
+            evidence.busy_owners(snapshot, hours),
+        )
+        answer = Observation(evidence.now, activity, store, version, state, snapshot["version"])
+        return answer if answer.current() else None
+    except (
+        OSError,
+        sqlite3.Error,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+        subprocess.SubprocessError,
+    ):
+        return None

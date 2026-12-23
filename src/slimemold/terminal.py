@@ -463,12 +463,15 @@ LIVE_WITH_CAUSE = (
     "CASE WHEN harness='codex' THEN app_server_pid ELSE pid END, process_started_at, cause "
     "FROM bindings WHERE state='live'"
 )
+LIVE_OR_STARTING = LIVE.replace(
+    "session_id,", "CASE WHEN state='live' THEN session_id END,"
+).replace("WHERE state='live'", "WHERE state IN ('live','starting')")
 LiveRow = tuple[object, ...]
 CAUSE_COLUMN = 6
 
 
 def live_rows(
-    store: Path, wait: float = 1, *, cause: bool = False
+    store: Path, wait: float = 1, *, cause: bool = False, include_starting: bool = False
 ) -> tuple[StoreVersion, list[LiveRow]]:
     with readable_store(store) as (source, readable, immutable):
         uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
@@ -477,7 +480,10 @@ def live_rows(
             if db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() != ("3",):
                 raise ValueError("unsupported Bellhop binding schema")
             columns = {row[1] for row in db.execute("PRAGMA table_info(bindings)")}
-            found = db.execute(LIVE_WITH_CAUSE if cause and "cause" in columns else LIVE).fetchall()
+            query = LIVE_OR_STARTING if include_starting else LIVE
+            found = db.execute(
+                LIVE_WITH_CAUSE if cause and "cause" in columns else query
+            ).fetchall()
         if store_version(store) != source:
             raise ValueError("Bellhop database changed while it was read")
     names = [line[0] for line in found]
@@ -498,8 +504,10 @@ def binding_of(line: LiveRow) -> Binding:
     )
 
 
-def binding_snapshot(store: Path) -> tuple[StoreVersion, dict[str, Binding]]:
-    source, found = live_rows(store)
+def binding_snapshot(
+    store: Path, *, include_starting: bool = False
+) -> tuple[StoreVersion, dict[str, Binding]]:
+    source, found = live_rows(store, include_starting=include_starting)
     return source, {str(line[0]): binding_of(line) for line in found}
 
 

@@ -10,7 +10,16 @@ from pathlib import Path
 import pytest
 
 from rules_fixture import ALERT, Checkout, install_policy, sync_config
-from slimemold import accept_merges, alerts, poll, resource_delivery, rules, stale_pulls, updates
+from slimemold import (
+    accept_merges,
+    alerts,
+    poll,
+    poll_stalled,
+    resource_delivery,
+    rules,
+    stale_pulls,
+    updates,
+)
 
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
@@ -528,6 +537,7 @@ SET = {
     "poll.toml": POLL,
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
+    "stalled-tasks.toml": b"quiet_hours = 12\n",
     "updates.toml": b'bots = ["dependabot"]\n',
 }
 NEXT = {
@@ -535,6 +545,7 @@ NEXT = {
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
+    "stalled-tasks.toml": b"quiet_hours = 6\n",
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
 }
 INVALID = {
@@ -551,6 +562,10 @@ INVALID = {
         b"quiet_days = 0\n",
         "expected only quiet_days, a whole number of at least 1",
     ),
+    "stalled-tasks.toml": (
+        b'quiet_hours = 12\ncommand = ["not-allowed"]\n',
+        "expected only quiet_hours, a whole number of at least 1",
+    ),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
 }
 READERS = {
@@ -558,6 +573,7 @@ READERS = {
     "poll.toml": poll.load_settings,
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
+    poll_stalled.CONFIG: poll_stalled.settings,
     updates.NAME: updates.load_settings,
 }
 EXCLUDED = [
@@ -854,7 +870,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     assert capsys.readouterr().out == lines(
         {ALERT: "unchanged", "poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
-        | {"updates.toml": "unchanged"}
+        | {"stalled-tasks.toml": "unchanged", "updates.toml": "unchanged"}
     )
 
 

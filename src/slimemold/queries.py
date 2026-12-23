@@ -95,6 +95,7 @@ def outcome_class(raw: str) -> str:
         "worker-ledger-unwritten",
         "worker-idle-error",
         "stale-nudge-error",
+        "stalled-task-error",
         "timed-out",
     )
     if raw in (*FAILURES, *errors):

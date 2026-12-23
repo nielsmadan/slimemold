@@ -39,6 +39,11 @@ class Letter:
     key: str | None = None
 
 
+def batch(ready: Sequence[Notice], agent: str) -> tuple[tuple[Notice, ...], int]:
+    mine = tuple(n for n in ready if n.to == agent)
+    return mine[:LINES], len(mine[LINES:])
+
+
 def line(notice: Notice, texts: dict[str, str]) -> str:
     ref = f"{notice.repo}#{notice.number}"
     url = f"https://github.com/{notice.repo}/pull/{notice.number}"
@@ -113,12 +118,11 @@ def wake(receipts: object, agent: str) -> str:
 
 
 def stored(pending: Sequence[Notice]) -> dict[tuple[str, str], tuple[Notice, ...]]:
-    keys = dict.fromkeys((n.to, n.message) for n in pending if n.to and n.message)
-    return {
-        (agent, message): tuple(n for n in pending if (n.to, n.message) == (agent, message))
-        for agent, message in keys
-        if agent is not None and message is not None
-    }
+    groups: dict[tuple[str, str], list[Notice]] = {}
+    for notice in pending:
+        if notice.to and notice.message:
+            groups.setdefault((notice.to, notice.message), []).append(notice)
+    return {key: tuple(notices) for key, notices in groups.items()}
 
 
 def settled(

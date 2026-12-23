@@ -42,7 +42,7 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 ### Installing clock rules
 
-To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `poll.toml`, `resources.toml`, `stale-pulls.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [GitHub poll](#github-poll), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes the files that carry a command or a machine path along with routing (`tasks.toml`, `digest.toml`, `digest-tasks.toml`, `work.toml`, `config.toml`), which stay hand-written.
+To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `poll.toml`, `resources.toml`, `stale-pulls.toml`, `stalled-tasks.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [GitHub poll](#github-poll), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests), [Stalled tasks](#stalled-tasks) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes the files that carry a command or a machine path along with routing (`tasks.toml`, `digest.toml`, `digest-tasks.toml`, `work.toml`, `config.toml`), which stay hand-written.
 
 An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `leftover_alerts.read_file`, which opens with `O_NOFOLLOW` and refuses a link. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
 
@@ -62,7 +62,7 @@ Sync prints one line per managed file:
 | `<file>: kept (absent from commit)` | the commit no longer holds the file; its installed bytes stay |
 | `<file>: forgotten (removed by hand, absent from commit)` | the file is gone, or its link no longer resolves, and the commit no longer holds it; it leaves the manifest |
 
-Each accepted file switches its feature on by existing: failed-run alerts, the poll, bot updates and stale pull requests (which both also need `poll.toml`) and the resource monitor’s wake. A file reported `installed, new` has switched its feature on. Removing a file from the repository never switches a feature off, because sync deletes nothing. To switch one off, remove the file from the repository and delete it beside the sync config by hand (for example `rm ~/.config/slimemold/poll.toml`), in either order. The next pinned sync at a commit without the file reports it `forgotten`. While the commit still holds it, a pinned sync refuses with `<file>: managed file was removed by hand`; remove it from the repository too, or pass `--overwrite-rules` to reinstate it, which switches the feature back on.
+Each accepted file switches its feature on by existing: failed-run alerts, the poll, bot updates, stale pull requests, stalled tasks and the resource monitor’s wake. Bot updates, stale pull requests and stalled tasks also need `poll.toml`. A file reported `installed, new` has switched its feature on. Removing a file from the repository never switches a feature off, because sync deletes nothing. To switch one off, remove the file from the repository and delete it beside the sync config by hand (for example `rm ~/.config/slimemold/poll.toml`), in either order. The next pinned sync at a commit without the file reports it `forgotten`. While the commit still holds it, a pinned sync refuses with `<file>: managed file was removed by hand`; remove it from the repository too, or pass `--overwrite-rules` to reinstate it, which switches the feature back on.
 
 The installed files live beside the selected sync config. For a service deployment, select the service account’s normal config. An alternate `--config` installs into that alternate directory. Each managed name becomes a stable relative link through `.slimemold-rules/current`. For example, read `alerts.toml` to see the active room and `.slimemold-rules/current/manifest.json` to see the selected commit and each file’s source commit and SHA-256. An edit through the link changes the active bytes and is detected on the next pinned sync.
 
@@ -715,6 +715,33 @@ The poll queues the complete successful result before sending. Each run can send
 The separate `poll-tasks.json` ledger keeps UID digests and recipients, safe pending keys and tags, retry counts and receipt IDs. Titles, bodies, area values and raw command output are never stored or quoted. The ledger is capped at 16 MiB. A damaged ledger or read-attempt file is reported by name and left for repair. A successful read forgets settled and exhausted pairs whose UID has left the list, so its return can notify again. Changing an area's recipient replaces its unsent entry on the next successful read. A DM already stored for the old recipient finishes receipt checking. Removing `tasks.toml` turns off the round and leaves its files alone. Preview uses the pending projection between reads and invokes the configured list command when a read is due, without writing poll state or sending a DM. It prints one row per eligible batch and omits tasks already told.
 
 Rolling back to `50bec28` or `d791736` requires no file removal. Both builds ignore the option, ledger, read-attempt timestamp and lock. Pending task deliveries remain available after re-upgrade.
+
+### Stalled tasks
+
+To ask owners about stalled work, put `stalled-tasks.toml` beside `poll.toml`. This rule can be installed from `rules/`. It accepts one setting, a whole number of hours of at least one:
+
+```toml
+quiet_hours = 12
+```
+
+The poll uses the same [task source](#task-source) as `slimemold work`, reading `work.toml` beside the account's sync config even if `poll --config` selects another poll and rule file. The task must be in a configured in-progress state, have a [valid task key](#waiting-tasks) that identifies only one task for its owner, and belong to an agent of the sync config. Its last update and the owner's idle time must both be at least `quiet_hours` old. The clock uses the `observedAt` of the bound native session's idle report. For an owner with no running session, the clock counts from its first observation of that absence. A verified running session clears that absence; a session that is still starting holds the notice. An unknown or unreadable observation sends nothing and keeps the remembered absence; an unreadable `work.toml` or task list reports one error for the round.
+
+A live dispatched worker holds its owner's message unless its own pinned native session is reported idle for the same quiet time. A starting worker or a worker whose activity cannot be verified also holds it. The clock uses the same HooklineSinker report for the owner and workers.
+
+`slimemold poll` previews the messages without saving anything or sending them. Each owner in `clock_recipients` can get one Callboard DM per run. It lists up to 15 task keys, oldest update first, in whole hours, and counts any others for a later run:
+
+```text
+From the clock: these tasks are in progress and have not been updated recently.
+- P-12: last updated 26 hours ago
+- P-19: last updated 14 hours ago
+For each task, continue it, mark it blocked with the reason, or close it.
+```
+
+The round runs last, using the remaining poll budget. It reads the list once to identify candidates and again with fresh session and worker evidence before each send, if there is time. A task or session that no longer qualifies withdraws the notice. Service sends also check the installed clock policy and are held while paused or near the recipient's restart. The clock logs a trigger per delivered task. It settles a stored message by receipt; failed deliveries are retried up to three failures in total. A delivered or exhausted notice does not repeat for the same task revision. Only a new task update or a different owner re-arms it, even if the message wakes the owner and the owner goes idle again. The clock changes no tasks.
+
+The separate `poll-stalled-tasks.json` ledger and `stalled-tasks.lock` hold absence times, hashed task IDs, owner and update revisions, delivery marks and pending receipts, with no titles. A successful list read forgets marks for tasks that left the list, left the in-progress phase or changed owner or update time. An unreadable list forgets nothing. A stored message is followed to its receipt even if its task changed. The ledger is capped at 8 MiB. If it cannot be read or written the round reports an error and does not send new messages from that state. A crash after posting but before saving settlement can repeat one batch. Removing the rule turns the whole round off without touching its ledger or lock.
+
+Rolling back to `1c95295` needs no file removal for the clock to keep working. It ignores `stalled-tasks.toml`, `poll-stalled-tasks.json` and `stalled-tasks.lock` and does not send their pending messages. Its rules installer refuses a commit holding `stalled-tasks.toml` (`refused rules entry`) or a manifest listing it (`unknown managed files in manifest`) without changing anything. To keep rules installable on that build, remove the file from the repository and beside the sync config, then sync once on the newer build until it reports the rule as `forgotten` before rolling back.
 
 ## Spore task requests
 

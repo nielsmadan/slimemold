@@ -9,7 +9,7 @@ from slimemold.journal import message_id
 from slimemold.layout import valid_name
 from slimemold.leftover_alerts import read_file
 from slimemold.poll import Repo, Settings
-from slimemold.poll_delivery import LINES, MORE, TRIES
+from slimemold.poll_delivery import MORE, TRIES
 from slimemold.poll_memory import Notice, pending_notice
 from slimemold.pull_list import Entry, Item, url
 from slimemold.stale_pulls import SLUG, days_quiet, decode_rows, encode_rows
@@ -155,11 +155,6 @@ def settled(
         if n.trigger_id in unwritten or settles:
             kept.setdefault(slug, {})[number] = row
     return Ledger(kept, pending)
-
-
-def batch(ready: Sequence[Notice], agent: str) -> tuple[tuple[Notice, ...], int]:
-    mine = tuple(n for n in ready if n.to == agent)
-    return mine[:LINES], len(mine[LINES:])
 
 
 def waits(item: Item) -> str:
