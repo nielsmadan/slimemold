@@ -19,6 +19,7 @@ from origin_observer_fixture import FixtureObserver, clock
 from slimemold import origin_observer as observer
 from slimemold.attempt_origin import OriginStart
 from slimemold.leftover_sessions import Generation
+from slimemold.origin_terminal import Identity, Pane, identity
 from slimemold.private_terminal import socket_id
 from slimemold.resource_sample import read_process
 
@@ -125,7 +126,7 @@ def test_failing_stage_probe_returns_no_witness_or_ack(
     raw = json.dumps(contents(handoff)).encode()
     ready_file(handoff, raw)
     app = observer.OriginObserver.__new__(observer.OriginObserver)
-    pane = observer.Pane(b"$1", b"%1", observer.Identity(711, 710, 1_800_000_000_000_000))
+    pane = Pane(b"$1", b"%1", Identity(711, 710, 1_800_000_000_000_000), "$fixture")
     with handoff.directory() as directory:
         budget = observer.Budget.until(int(time.time()) + 5)
         assert app._observe(handoff, directory, (), budget, lambda: pane) is None
@@ -293,13 +294,14 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
             assert terminal is not None
             if mode == "ordinary":
                 assert ack == json.loads(origin.with_suffix(".ready.json").read_bytes())
-                assert result == Generation(**ack["process"])
                 assert result is not None
-                assert read_process(result.pid).started_us // 1_000_000 == result.started_at
+                assert result.native.generation() == Generation(**ack["process"])
+                assert read_process(result.native.pid).started_us == result.native.birth_us
                 pane = app._pane(
                     terminal.root.pid, terminal.source, observer.Budget.until(int(time.time()) + 2)
                 )
-                assert pane.process.generation() == result
+                assert pane == result.pane
+                assert pane.process == result.native
             else:
                 assert (result, ack) == (None, {})
                 assert terminal.root.poll() is not None
@@ -339,7 +341,7 @@ def test_exec_requires_the_final_image_and_pane(tmp_path: Path, pane_still_owned
         closing(select.kqueue()) as queue,
     ):
         try:
-            stage = observer.identity(child.pid)
+            stage = identity(child.pid)
             queue.control(
                 [
                     select.kevent(
@@ -357,7 +359,7 @@ def test_exec_requires_the_final_image_and_pane(tmp_path: Path, pane_still_owned
             seen = app._exec(
                 queue, stage, observer.Budget.until(int(time.time()) + 5), lambda: pane_still_owned
             )
-            assert seen == (stage.generation() if pane_still_owned else None)
+            assert seen == (stage if pane_still_owned else None)
         finally:
             child.terminate()
             child.wait(timeout=2)

@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Never
 
 from slimemold import service_policy
-from slimemold.attempt_origin import require_private_directory
+from slimemold.attempt_origin import ownership, require_private_directory
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
 from slimemold.dispatch import Request, begin_attempt, record_request
-from slimemold.leftover_sessions import Generation
-from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Pane, Ready
+from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Ready
+from slimemold.origin_terminal import Identity, Pane
 from slimemold.private_terminal import OwnedTerminal
 
 BOOTSTRAP = (
@@ -53,7 +53,7 @@ class FixtureObserver(OriginObserver):
         argv: tuple[str, ...],
         budget: Budget,
         pane: Callable[[], Pane],
-    ) -> Generation | None:
+    ) -> Identity | None:
         terminal = self.terminal
         assert terminal is not None
         pane()
@@ -127,7 +127,7 @@ def start(args: argparse.Namespace, home: Path, evidence: Path) -> object:
         directory,
         home,
         env,
-        inside(home, home / "origin.sock"),
+        home / "origin.sock",
         OriginProgram(
             launcher,
             (str(args.python), "-I", "-S", "-c", BOOTSTRAP, str(launcher)),
@@ -192,13 +192,26 @@ def recover(args: argparse.Namespace, home: Path, evidence: Path) -> object:
     )
 
 
+def check_ownership(home: Path, evidence: Path) -> object:
+    attempt = json.loads((evidence / "request.json").read_bytes())["attempt"]
+    env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(home)}
+    if not all(Path(path).is_absolute() for path in env["PATH"].split(os.pathsep)):
+        raise ValueError("expected an explicit fixture PATH")
+    return {
+        "attempt_id": attempt,
+        "ownership": ownership(clock(home)[1], attempt, home / "origin.sock", env),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Disposable origin-only controller fixture")
     commands = parser.add_subparsers(dest="command", required=True)
     launch = commands.add_parser("start")
-    commands.add_parser("recover")
+    recovery = commands.add_parser("recover")
+    commands.add_parser("ownership")
     for command in commands.choices.values():
         command.add_argument("--home", type=Path, required=True)
+    for command in (launch, recovery):
         command.add_argument("--deadline", type=int, required=True)
     for option in ("app-home", "launcher", "python", "native", "role", "brief-file"):
         launch.add_argument(f"--{option}", type=Path, required=True)
@@ -218,8 +231,10 @@ def main() -> None:
     if args.command == "start":
         evidence.mkdir(mode=0o700)
         payload = start(args, home, evidence)
-    else:
+    elif args.command == "recover":
         payload = recover(args, home, evidence)
+    else:
+        payload = check_ownership(home, evidence)
     print(json.dumps(payload))
 
 

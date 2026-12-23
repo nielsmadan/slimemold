@@ -12,8 +12,8 @@ from uuid import uuid4
 import pytest
 
 from slimemold.attempt_origin import OriginStart
-from slimemold.leftover_sessions import Generation
-from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram, Pane
+from slimemold.origin_observer import Budget, Handoff, OriginObserver, OriginProgram
+from slimemold.origin_terminal import Identity, Pane
 from slimemold.private_terminal import OwnedTerminal, socket_id
 from slimemold.resource_sample import read_process
 
@@ -88,7 +88,7 @@ class DisposedObserver(OriginObserver):
         argv: tuple[str, ...],
         budget: Budget,
         pane: Callable[[], Pane],
-    ) -> Generation | None:
+    ) -> Identity | None:
         assert self.root is not None
         command_pid = self.socket.parent / "command.pid"
         assert until(lambda: command_pid.is_file() and bool(command_pid.read_bytes()))
