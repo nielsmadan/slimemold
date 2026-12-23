@@ -14,6 +14,7 @@ from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch, 
 from slimemold.attempt_origin import require_ordinary
 from slimemold.clock_io import JSON, inventory, message_object, rows
 from slimemold.dispatch import checked_id, table_exists, transaction
+from slimemold.events import printable
 from slimemold.launch_records import Kind
 from slimemold.self_exit import Process, ancestors, processes
 
@@ -135,18 +136,33 @@ TRANSPORTS = {
 }
 
 
+NOTE_CHARS = 200
+
+
 class RouteMismatch(ValueError):
     pass
 
 
+def require_clean(command: str, field: str, notes: list[object]) -> None:
+    if notes:
+        first = notes[0].get("message") if isinstance(notes[0], dict) else notes[0]
+        raise ValueError(
+            f"{command} answered with {field}, so this check cannot rely on it; "
+            f"try again once the {field} clear. First: {printable(first)[:NOTE_CHARS]}"
+        )
+
+
 def envelope(data: JSON, args: tuple[str, ...]) -> JSON:
+    command = f"{args[0]} {args[1]}"
+    warnings = [] if args[:2] == ("bellhop", "sessions") else data.get("warnings") or []
     if (
         type(data.get("schema_version")) is not int
         or data["schema_version"] != 1
         or data.get("status") != "ok"
-        or (args[:2] != ("bellhop", "sessions") and data.get("warnings", []))
+        or not isinstance(warnings, list)
     ):
-        raise ValueError(f"incomplete {args[0]} {args[1]} response")
+        raise ValueError(f"incomplete {command} response")
+    require_clean(command, "warnings", warnings)
     return data
 
 
@@ -202,12 +218,14 @@ def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process
 
 
 def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSON | None:
+    problems = report.get("problems")
     if (
         type(report.get("protocol")) is not int
         or report["protocol"] != 1
-        or report.get("problems") != []
+        or not isinstance(problems, list)
     ):
         raise ValueError("incomplete native session report")
+    require_clean("hooklinesinker sessions", "problems", problems)
     candidates = []
     matches = []
     for row in rows(report, "sessions"):
