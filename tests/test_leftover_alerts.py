@@ -1,3 +1,4 @@
+import errno
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -12,6 +13,18 @@ def test_a_clock_leftover_opt_in_accepts_no_routing_override(tmp_path: Path) -> 
     path.write_text('enabled = true\nroom = "different-room"\n')
     with pytest.raises(ValueError, match="expected only enabled"):
         leftover_alerts.enabled(path)
+
+
+def test_a_link_is_read_only_when_the_caller_asks_to_follow_it(tmp_path: Path) -> None:
+    (tmp_path / "target").write_bytes(b"data")
+    link = tmp_path / "link"
+    link.symlink_to("target")
+    with pytest.raises(OSError) as refused:
+        leftover_alerts.read_file(link, 16)
+    assert refused.value.errno == errno.ELOOP
+    assert leftover_alerts.read_file(link, 16, follow=True) == b"data"
+    with pytest.raises(ValueError, match="exceeds its size limit"):
+        leftover_alerts.read_file(link, 3, follow=True)
 
 
 def test_timing_out_the_worker_removes_its_private_snapshot(

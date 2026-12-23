@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from rules_fixture import Checkout
 from slimemold import cli, poll_tasks, service_policy, task_list
 from slimemold.alerts import lock
 from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services
@@ -524,3 +525,55 @@ def test_receipt_budget_after_settings_read(tasks: Tasks, monkeypatch: pytest.Mo
     assert tasks.run() == 0
     assert tasks.asked == ["cb_0123456789ab"]
     assert [e.status for e in tasks.entries()] == ["told"]
+
+
+def test_an_installed_task_rule_keeps_what_was_told_until_a_route_changes(
+    tasks: Tasks, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    args, marker, _ = clock_poll(tasks, monkeypatch)
+    everyone = service_policy.ClockPolicy(frozenset({"alpha", "beta", "triage"}), marker)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: everyone)
+    definitions = Checkout(tmp_path / "definitions", tasks.sync)
+    (definitions.repo / "agents").mkdir(parents=True)
+    definitions.git("init", "-q")
+    tasks.sync.write_text(
+        tasks.sync.read_text().replace(
+            'agents_dir = "."', f"agents_dir = {json.dumps(str(definitions.repo / 'agents'))}"
+        )
+    )
+    tasks.write(task(1), task(2, "infra"))
+    assert cli.main(args) == 0
+    told = [
+        ("alpha", "Tasks waiting to be taken:\n- P-1 [gpu]"),
+        ("triage", "Tasks waiting to be taken:\n- P-2 [gpu]"),
+    ]
+    assert tasks.dms == told
+    hand_written = tasks.switch.read_bytes()
+    definitions.source(task_list.CONFIG, hand_written)
+    assert definitions.pin(definitions.commit()) == 0
+    assert tasks.switch.is_symlink()
+    tasks.now += 600
+    assert cli.main(args) == 0
+    assert tasks.calls.read_text().splitlines() == ["read", "read"]
+    assert tasks.dms == told
+    definitions.source(task_list.CONFIG, hand_written + b'infra = "beta"\n')
+    assert definitions.pin(definitions.commit()) == 0
+    tasks.now += 600
+    assert cli.main(args) == 0
+    assert tasks.dms == [*told, ("beta", "Tasks waiting to be taken:\n- P-2 [gpu]")]
+
+
+def test_a_linked_task_ledger_is_still_refused(
+    tasks: Tasks, capfd: pytest.CaptureFixture[str]
+) -> None:
+    assert tasks.run() == 0
+    ledger = tasks.state / poll_tasks.NAME
+    moved = ledger.rename(tasks.state / "moved")
+    ledger.symlink_to(moved)
+    tasks.write(task(1), task(2))
+    tasks.now += 600
+    capfd.readouterr()
+    assert tasks.run() == 0
+    assert len(tasks.dms) == 1
+    assert tasks.calls.read_text().splitlines() == ["read"]
+    assert f'"reason": "{poll_tasks.NAME} unreadable"' in capfd.readouterr().out

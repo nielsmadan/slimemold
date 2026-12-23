@@ -31,9 +31,11 @@ REASONS = {
 }
 
 
-def read_file(path: Path, limit: int, *, private: bool = False) -> bytes | None:
+def read_file(
+    path: Path, limit: int, *, private: bool = False, follow: bool = False
+) -> bytes | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "rb") as stream:
