@@ -18,11 +18,16 @@ from slimemold import (
     resource_delivery,
     rules,
     stale_pulls,
+    task_list,
     updates,
 )
 
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
+TASKS = (
+    b'list_command = ["/opt/example/list-waiting"]\narea_field = "area"\n'
+    b'triage_recipient = "example"\nallowed_tags = []\n[recipients]\ndocs = "other"\n'
+)
 SUCCESS = "Synced 1 agents: example\n"
 
 
@@ -538,6 +543,7 @@ SET = {
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
     "stalled-tasks.toml": b"quiet_hours = 12\n",
+    "tasks.toml": TASKS,
     "updates.toml": b'bots = ["dependabot"]\n',
 }
 NEXT = {
@@ -546,6 +552,7 @@ NEXT = {
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
     "stalled-tasks.toml": b"quiet_hours = 6\n",
+    "tasks.toml": TASKS.replace(b"allowed_tags = []", b'allowed_tags = ["gpu"]'),
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
 }
 INVALID = {
@@ -566,6 +573,7 @@ INVALID = {
         b'quiet_hours = 12\ncommand = ["not-allowed"]\n',
         "expected only quiet_hours, a whole number of at least 1",
     ),
+    "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
 }
 READERS = {
@@ -574,10 +582,10 @@ READERS = {
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     poll_stalled.CONFIG: poll_stalled.settings,
+    task_list.CONFIG: task_list.settings,
     updates.NAME: updates.load_settings,
 }
 EXCLUDED = [
-    "tasks.toml",
     "digest.toml",
     "config.toml",
     "digest-tasks.toml",
@@ -667,6 +675,11 @@ OUTSIDER = {
     "owners": ("poll.toml", POLL.replace(b'["example", "other"]', b'["example", "outsider"]')),
     "merged": ("poll.toml", POLL.replace(b'merged = ["other"]', b'merged = ["outsider"]')),
     "monitor": ("resources.toml", b'monitor = "outsider"\n'),
+    "task recipient": ("tasks.toml", TASKS.replace(b'docs = "other"', b'docs = "outsider"')),
+    "triage recipient": (
+        "tasks.toml",
+        TASKS.replace(b'triage_recipient = "example"', b'triage_recipient = "outsider"'),
+    ),
 }
 
 
@@ -793,7 +806,7 @@ def test_kill_on_either_side_of_the_switch_leaves_one_complete_set(
 
 
 @pytest.mark.parametrize("name", EXCLUDED)
-def test_routing_mixed_with_commands_or_paths_and_link_refusing_switches_are_refused(
+def test_hand_written_configs_and_link_refusing_switches_are_refused(
     full: Checkout, name: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert full.pin(publish(full, {**SET, name: b"enabled = true\n"})) == 1
@@ -848,7 +861,7 @@ def test_every_agent_field_of_the_poll_has_a_recipient_guard_case() -> None:
         if kind == "agents"
     ]
     cases = set().union(*(GUARD_CASES.get(name, {name}) for name in fields))
-    assert cases == OUTSIDER.keys() - {"monitor"}
+    assert cases == {place for place, (name, _) in OUTSIDER.items() if name == "poll.toml"}
 
 
 def test_a_kept_file_is_checked_against_the_recipient_lists_again(
@@ -870,7 +883,8 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     assert capsys.readouterr().out == lines(
         {ALERT: "unchanged", "poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
-        | {"stalled-tasks.toml": "unchanged", "updates.toml": "unchanged"}
+        | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
+        | {"updates.toml": "unchanged"}
     )
 
 

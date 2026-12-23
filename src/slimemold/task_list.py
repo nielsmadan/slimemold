@@ -34,19 +34,25 @@ class Settings:
     fingerprint: str
 
 
-def argv(value: object) -> tuple[str, ...]:
+EXPECTED = (
+    "expected only list_command as a list of text, area_field as text, recipients as a table "
+    "of agent names, triage_recipient as an agent name and allowed_tags as a list of tags"
+)
+
+
+def argv(value: object, problem: str = "invalid task settings") -> tuple[str, ...]:
     if (
         not isinstance(value, list)
         or not value
         or not all(isinstance(s, str) and "\x00" not in s for s in value)
         or not value[0]
     ):
-        raise ValueError("invalid task settings")
+        raise ValueError(problem)
     return tuple(value)
 
 
 def settings(path: Path) -> Settings | None:
-    raw = read_file(path, 48 * 1024)
+    raw = read_file(path, 48 * 1024, follow=True)
     if raw is None:
         return None
     data = tomllib.loads(raw.decode())
@@ -63,9 +69,14 @@ def settings(path: Path) -> Settings | None:
         or not isinstance(tags, list)
         or not all(isinstance(t, str) and TAG.fullmatch(t) for t in tags)
     ):
-        raise ValueError("invalid task settings")
+        raise ValueError(EXPECTED)
     return Settings(
-        argv(command), field, routes, triage, frozenset(tags), hashlib.sha256(raw).hexdigest()
+        argv(command, EXPECTED),
+        field,
+        routes,
+        triage,
+        frozenset(tags),
+        hashlib.sha256(raw).hexdigest(),
     )
 
 

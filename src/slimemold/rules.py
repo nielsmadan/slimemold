@@ -18,6 +18,7 @@ from slimemold import (
     rule_source,
     service_policy,
     stale_pulls,
+    task_list,
     updates,
 )
 from slimemold.alerts import load_room
@@ -47,6 +48,12 @@ def poll_agents(settings: poll.Settings | None) -> frozenset[str]:
     return frozenset(settings.reviewers) | reviewers | repos
 
 
+def task_agents(settings: task_list.Settings | None) -> frozenset[str]:
+    if settings is None:
+        return frozenset()
+    return frozenset(settings.recipients.values()) | {settings.triage}
+
+
 def monitor_agents(monitor: str | None) -> frozenset[str]:
     return frozenset([monitor] if monitor else [])
 
@@ -57,6 +64,7 @@ KINDS = {
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
+    task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),
 }
 
