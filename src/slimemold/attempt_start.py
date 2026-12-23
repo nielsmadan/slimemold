@@ -348,7 +348,9 @@ def _start_waiting(  # noqa: PLR0913
     return StartResult(attempt_id, None, origin=progress)
 
 
-def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] | None:
+def recorded_start(
+    db: sqlite3.Connection, attempt_id: str, *, initialize: bool = True
+) -> tuple[str, str] | None:
     table_count = db.execute(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND "
         "name IN ('attempt_starts','attempt_roots')"
@@ -356,6 +358,8 @@ def recorded_start(db: sqlite3.Connection, attempt_id: str) -> tuple[str, str] |
     if table_count == 1:
         raise ValueError("incomplete dispatch start schema")
     if table_count == 0:
+        if not initialize:
+            return None
         db.execute(STARTS)
         db.execute(ROOTS)
     row = db.execute(
@@ -403,15 +407,10 @@ def prepare_origin(  # noqa: PLR0913
     *,
     deadline: int | None,
     marked: bool,
-    origin_only: bool,
-) -> StartResult | PreparedOrigin | Request | None:
-    origin = attempt_origin.stored(db, attempt)
-    if not origin_only:
-        if origin is not None or (launcher is not None and launcher.observe_origin is not None):
-            raise ValueError("original-session handoff does not support readiness")
-        return None
-    if marked:
+) -> StartResult | PreparedOrigin | Request:
+    if marked or saved_exchange(db, attempt) is not None:
         raise ValueError("attempt already has a legacy startup reservation")
+    origin = attempt_origin.stored(db, attempt)
     if origin is not None:
         return StartResult(attempt, None, origin=attempt_origin.resolve(db, directory, origin))
     if dropped(db, attempt):
@@ -438,6 +437,14 @@ def prepare_origin(  # noqa: PLR0913
     )
     attempt_origin.reserve(db, directory, start)
     return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
+
+
+def require_readiness_launcher(
+    db: sqlite3.Connection, attempt: str, launcher: FleetLauncher | None
+) -> None:
+    if launcher is not None and launcher.observe_origin is not None:
+        raise ValueError("original-session handoff does not support readiness")
+    attempt_origin.require_ordinary(db, attempt)
 
 
 @overload
@@ -478,23 +485,23 @@ def _try_start(  # noqa: PLR0913
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
-        if existing and not origin_only:
+        if origin_only:
+            marked = recorded_start(db, attempt_id, initialize=False) is not None
+            return prepare_origin(
+                db,
+                directory,
+                attempt_id,
+                receipt,
+                launcher,
+                deadline=deadline,
+                marked=marked or existing is not None,
+            )
+        require_readiness_launcher(db, attempt_id, launcher)
+        if existing:
             if deadline is not None:
                 load_exchange(db, attempt_id, None)
             return StartResult(attempt_id, existing)
         row = recorded_start(db, attempt_id)
-        origin = prepare_origin(
-            db,
-            directory,
-            attempt_id,
-            receipt,
-            launcher,
-            deadline=deadline,
-            marked=row is not None or existing is not None,
-            origin_only=origin_only,
-        )
-        if origin is not None:
-            return origin
         if row is None and dropped(db, attempt_id):
             raise ValueError("the lead dropped this attempt before startup")
         if deadline is not None:

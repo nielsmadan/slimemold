@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import sqlite3
@@ -8,8 +9,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from slimemold.attempt_pulls import exists
-from slimemold.dispatch import transaction
+from slimemold.dispatch import table_exists, transaction
 from slimemold.launch_records import MAX_RECORD
 from slimemold.leftover_sessions import Generation, LaunchKey, positive_int
 
@@ -84,7 +84,7 @@ def reserve(db: sqlite3.Connection, directory: Path, start: OriginStart) -> None
 
 
 def stored(db: sqlite3.Connection, attempt: str) -> OriginStart | None:
-    if not exists(db, TABLE):
+    if not table_exists(db, TABLE):
         return None
     row = db.execute(
         "SELECT agent,harness,launch_id,deadline,pid,started_at,native_session_id,failure "
@@ -96,6 +96,11 @@ def stored(db: sqlite3.Connection, attempt: str) -> OriginStart | None:
     agent, harness, launch_id, deadline, pid, started_at, session, failure = row
     process = Generation(positive_int(pid), positive_int(started_at)) if pid is not None else None
     return OriginStart(attempt, (agent, harness, launch_id), deadline, process, session, failure)
+
+
+def require_ordinary(db: sqlite3.Connection, attempt: str) -> None:
+    if stored(db, attempt) is not None:
+        raise ValueError("original-session handoff does not support readiness")
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -172,8 +177,13 @@ def resolve(db: sqlite3.Connection, directory: Path, start: OriginStart) -> Orig
             session = session_for(start, read_record(start.path(directory)))
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             failure = "refused invalid or conflicting original-session record"
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.ELOOP, errno.ENOTDIR, errno.EPERM}:
+                failure = "refused invalid or conflicting original-session record"
+            elif exc.errno not in {errno.EAGAIN, errno.EINTR, errno.EMFILE, errno.ENFILE}:
+                failure = "original-session record could not be read"
         if time.time() >= start.deadline:
             failure = "no verified original native session by deadline"
     if failure is not None:

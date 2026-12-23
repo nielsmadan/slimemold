@@ -9,8 +9,10 @@ from pathlib import Path
 from slimemold import claims, github, retirement_record
 from slimemold.attempt_finish import Task, finish_writer, ready_caller
 from slimemold.attempt_readiness import Call
-from slimemold.dispatch import transaction
+from slimemold.dispatch import table_exists, transaction
 from slimemold.poll import Repo, Settings, watched
+
+exists = table_exists
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_pulls (
@@ -20,11 +22,6 @@ CREATE TABLE IF NOT EXISTS attempt_pulls (
     PRIMARY KEY (repo, number)
 ) STRICT
 """
-
-
-def exists(db: sqlite3.Connection, table: str) -> bool:
-    found = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,))
-    return found.fetchone() is not None
 
 
 def claimed_pulls(db: sqlite3.Connection, task: Task) -> frozenset[str]:

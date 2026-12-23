@@ -11,8 +11,9 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch, require_attempt
+from slimemold.attempt_origin import require_ordinary
 from slimemold.clock_io import JSON, inventory, message_object, rows
-from slimemold.dispatch import checked_id, transaction
+from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.launch_records import Kind
 from slimemold.self_exit import Process, ancestors, processes
 
@@ -57,7 +58,8 @@ class Exchange:
 
 
 def saved_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
-    db.execute(SCHEMA)
+    if not table_exists(db, "attempt_readiness"):
+        return None
     row = db.execute(
         "SELECT deadline, challenge, session, delivered, answered, failure "
         "FROM attempt_readiness WHERE attempt_id=?",
@@ -70,6 +72,7 @@ def create_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) 
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected an initialized startup check and a positive deadline")
     exchange = Exchange(deadline, uuid4().hex, None, False, False, None)
+    db.execute(SCHEMA)
     db.execute(
         "INSERT INTO attempt_readiness VALUES (?,?,?,NULL,0,0,NULL)",
         (attempt, deadline, exchange.challenge),
@@ -78,6 +81,7 @@ def create_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) 
 
 
 def load_exchange(db: sqlite3.Connection, attempt: str, deadline: int | None) -> Exchange:
+    require_ordinary(db, attempt)
     return saved_exchange(db, attempt) or create_exchange(db, attempt, deadline)
 
 

@@ -57,6 +57,11 @@ def read_brief(path: Path) -> str:
     return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def table_exists(db: sqlite3.Connection, table: str) -> bool:
+    found = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (table,))
+    return found.fetchone() is not None
+
+
 @contextmanager
 def transaction(
     directory: Path,

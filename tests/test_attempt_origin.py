@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import select
@@ -20,6 +21,7 @@ import pytest
 from slimemold import attempt_origin, service_policy
 from slimemold.attempt_drop import record_drop
 from slimemold.attempt_members import LAUNCHES, PROCESSES, recover_launch
+from slimemold.attempt_readiness import Readiness, check_readiness, load_exchange, saved_exchange
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import (
     FleetLauncher,
@@ -30,7 +32,7 @@ from slimemold.attempt_start import (
     recorded_start,
     start_for_readiness,
 )
-from slimemold.dispatch import Request, begin_attempt, record_request, transaction
+from slimemold.dispatch import Request, begin_attempt, record_request, table_exists, transaction
 from slimemold.leftover_sessions import Generation
 from slimemold.private_terminal import PrivateTerminalSpawner, socket_id, stop_bootstrap
 from slimemold.self_exit import Process, processes
@@ -880,3 +882,146 @@ def test_fixture_producer_refuses_to_replace_receipt(attempt: AttemptFixture) ->
     assert result.returncode == 1 and b"FileExistsError" in result.stderr
     assert json.loads(f.record.read_text()) == original_record
     assert not (f.cwd / "claim-refused").exists()
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_ordinary_exchange_prevents_origin_start(attempt: AttemptFixture, terminal: bool) -> None:
+    f = attempt
+    if terminal:
+        result = advance_startup(
+            f.state,
+            f.receipt,
+            refuse_observation,
+            refuse_observation,
+            deadline=int(time.time()) - 1,
+        )
+        assert result.status == Readiness("failed", "no verified join by deadline", None)
+    else:
+        assert check_readiness(f.state, f.attempt, f.deadline, refuse_observation) == Readiness(
+            "waiting", "waiting for joined session", None
+        )
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        exchange = saved_exchange(db, f.attempt)
+        assert exchange is not None
+        assert recorded_start(db, f.attempt, initialize=False) is None
+    assert recover_launch(f.state, f.attempt) is None
+    with pytest.raises(ValueError, match="attempt already has a legacy startup reservation"):
+        f.start(refuse_observation)
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert saved_exchange(db, f.attempt) == exchange
+        assert attempt_origin.stored(db, f.attempt) is None
+
+
+def test_pinned_legacy_attempt_refuses_origin_launcher_but_recovers_normally(
+    attempt: AttemptFixture,
+) -> None:
+    f = attempt
+    with transaction(f.state, initialize=False) as db:
+        db.execute(LAUNCHES)
+        db.execute(PROCESSES)
+        db.execute(
+            "INSERT INTO attempt_launches VALUES (?,?,?,?)", (f.attempt, "old", "pi", f.attempt)
+        )
+        db.execute(
+            "INSERT INTO attempt_processes VALUES (?,?,?,?,?,?)",
+            (f.attempt, "pi", "owner", uuid4().hex, 42, 100),
+        )
+        exchange = load_exchange(db, f.attempt, f.deadline)
+    observer = replace(f.launcher, observe_origin=refuse_observation)
+    with pytest.raises(ValueError, match="does not support readiness"):
+        advance_startup(f.state, f.receipt, observer, refuse_observation, deadline=f.deadline)
+    launch = recover_launch(f.state, f.attempt)
+    assert launch is not None
+    assert start_for_readiness(
+        f.state, f.receipt, refuse_observation, deadline=f.deadline + 60
+    ) == StartResult(f.attempt, launch)
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert saved_exchange(db, f.attempt) == exchange
+        assert attempt_origin.stored(db, f.attempt) is None
+
+
+def test_direct_readiness_refuses_a_bound_origin(attempt: AttemptFixture) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    f.start(lambda *_: process)
+    publish(f.record, original(f, process))
+    bound = f.retry()
+    assert bound.origin is not None and bound.origin.state == "bound"
+    with pytest.raises(ValueError, match="does not support readiness"):
+        check_readiness(f.state, f.attempt, f.deadline, refuse_observation)
+    with transaction(f.state, initialize=False, read_only=True) as db:
+        assert not table_exists(db, "attempt_readiness")
+        assert not table_exists(db, "attempt_starts")
+        assert not table_exists(db, "attempt_roots")
+    assert f.retry() == bound
+
+
+@pytest.mark.parametrize("error", [errno.EINTR, errno.EMFILE, errno.ENFILE])
+def test_transient_receipt_fault_can_recover(
+    attempt: AttemptFixture, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    pending = f.start(lambda *_: process)
+    record = original(f, process)
+    publish(f.record, record)
+    read = attempt_origin.read_record
+    calls = []
+
+    def read_once_faulty(path: Path) -> object:
+        calls.append(path)
+        if len(calls) == 1:
+            raise OSError(error, "synthetic transient read fault", path)
+        return read(path)
+
+    monkeypatch.setattr(attempt_origin, "read_record", read_once_faulty)
+    assert f.retry() == pending
+    assert calls == [f.record]
+    assert f.retry().origin == attempt_origin.OriginProgress(
+        "bound", "original native session recorded", process, str(record["native_session_id"])
+    )
+    assert calls == [f.record, f.record]
+
+
+def test_transient_receipt_fault_does_not_extend_deadline(
+    attempt: AttemptFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    pending = f.start(lambda *_: process)
+    publish(f.record, original(f, process))
+    calls = []
+
+    def unreadable(path: Path) -> Never:
+        calls.append(path)
+        raise OSError(errno.ENFILE, "synthetic transient read fault", path)
+
+    monkeypatch.setattr(attempt_origin, "read_record", unreadable)
+    monkeypatch.setattr(attempt_origin, "time", SimpleNamespace(time=lambda: f.deadline - 1))
+    assert f.retry() == pending
+    assert calls == [f.record]
+    monkeypatch.setattr(attempt_origin, "time", SimpleNamespace(time=lambda: f.deadline))
+    assert replace(f, deadline=f.deadline + 60).retry().origin == attempt_origin.OriginProgress(
+        "failed", "no verified original native session by deadline", process
+    )
+    assert calls == [f.record]
+
+
+def test_terminal_io_fault_is_not_invalid_content(
+    attempt: AttemptFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = attempt
+    process = Generation(42, 100)
+    f.start(lambda *_: process)
+    publish(f.record, original(f, process))
+
+    def unreadable(path: Path) -> Never:
+        raise OSError(errno.EIO, "synthetic terminal read fault", path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attempt_origin, "read_record", unreadable)
+        refused = f.retry()
+    assert refused.origin == attempt_origin.OriginProgress(
+        "failed", "original-session record could not be read", process
+    )
+    assert f.retry() == refused
