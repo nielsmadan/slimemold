@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import select
+import stat
+import struct
+import sys
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from threading import Thread
+from uuid import uuid4
+
+from slimemold.attempt_origin import (
+    RECORD_MODE,
+    OriginStart,
+    require_private_directory,
+    unique_fields,
+)
+from slimemold.codex_transport import executable_image
+from slimemold.leftover_sessions import Generation
+from slimemold.private_terminal import START_SECONDS, PrivateTerminalSpawner, socket_id
+from slimemold.resource_sample import read_process
+from slimemold.self_exit import processes
+
+ACK_FLAG = "--require-origin-ack"
+ACK_MAX = 4096
+ARGC = struct.Struct("=i")
+INJECTED_ARGC = 21
+POLL = 0.025
+
+
+@dataclass(frozen=True)
+class Budget:
+    unix: int
+    monotonic: float
+
+    @classmethod
+    def until(cls, unix: int) -> Budget:
+        return cls(unix, time.monotonic() + (unix - time.time()))
+
+    def remaining(self) -> float:
+        return max(0, min(self.unix - time.time(), self.monotonic - time.monotonic()))
+
+
+@dataclass(frozen=True)
+class Identity:
+    pid: int
+    parent: int
+    birth_us: int
+
+    def generation(self) -> Generation:
+        return Generation(self.pid, self.birth_us // 1_000_000)
+
+
+def identity(pid: int) -> Identity:
+    sample = read_process(pid)
+    if sample.uid != os.getuid():
+        raise ValueError("process is not owned by the observer account")
+    return Identity(pid, sample.parent, sample.started_us)
+
+
+@dataclass(frozen=True)
+class Pane:
+    session: bytes
+    pane: bytes
+    process: Identity
+
+
+def injected_arguments(block: bytes) -> tuple[bytes, ...]:
+    if len(block) < ARGC.size or ARGC.unpack_from(block)[0] != INJECTED_ARGC:
+        return ()
+    separator = block.find(b"\0", ARGC.size)
+    if separator < 0:
+        return ()
+    start = separator + 1
+    while start < len(block) and block[start] == 0:
+        start += 1
+    fields = []
+    for _ in range(INJECTED_ARGC - 1):
+        end = block.find(b"\0", start)
+        if end < 0:
+            return ()
+        fields.append(block[start:end])
+        start = end + 1
+    return tuple(fields) if fields[-1] == b"--" else ()
+
+
+def injected_stage(pid: int, launcher: Path, launch: tuple[str, ...]) -> bool:
+    sysctl = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).sysctl
+    sysctl.argtypes = (
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    )
+    sysctl.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    raw = ctypes.create_string_buffer(1024 * 1024)
+    size = ctypes.c_size_t(len(raw))
+    if sysctl(mib, len(mib), raw, ctypes.byref(size), None, 0) != 0 or size.value > len(raw):
+        return False
+    fields = injected_arguments(raw.raw[: size.value])
+    prefix = tuple(map(os.fsencode, ("-I", "-S", str(launcher), "--fleet-injected", "antigravity")))
+    suffix = tuple(map(os.fsencode, (*launch[1:4], ACK_FLAG, "--")))
+    return fields[1:6] == prefix and fields[15:] == suffix
+
+
+@dataclass(frozen=True)
+class Ready:
+    raw: bytes
+    info: os.stat_result
+
+
+@dataclass(frozen=True)
+class Handoff:
+    path: Path
+    start: OriginStart
+
+    @property
+    def ready_name(self) -> str:
+        return self.path.with_suffix(".ready.json").name
+
+    @property
+    def ack_name(self) -> str:
+        return self.path.with_suffix(".ack.json").name
+
+    @contextmanager
+    def directory(self) -> Iterator[int]:
+        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            require_private_directory(os.fstat(fd))
+            yield fd
+        finally:
+            os.close(fd)
+
+    def read(self, directory: int) -> Ready:
+        fd = os.open(self.ready_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != RECORD_MODE
+            ):
+                raise ValueError("origin ready record is not private")
+            raw = stream.read(ACK_MAX + 1)
+        if len(raw) > ACK_MAX:
+            raise ValueError("origin ready record is too large")
+        return Ready(raw, info)
+
+    def matches(self, ready: Ready, observed: Generation) -> bool:
+        agent, harness, launch_id = self.start.key
+        record = json.loads(ready.raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        if not isinstance(record, dict):
+            return False
+        nonce = record.get("phase_nonce")
+        if not isinstance(nonce, str) or re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
+            return False
+        expected = {
+            "schema_version": 1,
+            "attempt_id": self.start.attempt,
+            "handle": agent,
+            "harness": harness,
+            "launch_id": launch_id,
+            "deadline": self.start.deadline,
+            "process": {"pid": observed.pid, "started_at": observed.started_at},
+            "phase_nonce": nonce,
+        }
+        return json.dumps(record, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+    def unchanged(self, directory: int, ready: Ready) -> bool:
+        current = self.read(directory)
+        return (
+            os.path.samestat(os.fstat(directory), self.path.parent.lstat())
+            and os.path.samestat(ready.info, current.info)
+            and ready.raw == current.raw
+        )
+
+    def publish(self, directory: int, raw: bytes, verify: Callable[[], bool]) -> bool:
+        name = f".ack-{uuid4().hex}"
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, RECORD_MODE, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if not verify():
+                return False
+            os.link(
+                name,
+                self.ack_name,
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+                follow_symlinks=False,
+            )
+            return True
+        finally:
+            os.unlink(name, dir_fd=directory)
+
+
+@dataclass(frozen=True)
+class OriginProgram:
+    launcher: Path
+    bootstrap: tuple[str, ...]
+    python: Path
+    native: Path
+    app_home: Path
+
+
+class OriginObserver(PrivateTerminalSpawner):
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: Mapping[str, str],
+        socket: Path,
+        program: OriginProgram,
+    ) -> None:
+        if sys.platform != "darwin":
+            raise OSError("native origin observation requires Darwin process events")
+        for path in (socket, program.launcher, program.python, program.native, program.app_home):
+            if not path.is_absolute():
+                raise ValueError("origin observer paths must be absolute")
+        if not program.bootstrap or not Path(program.bootstrap[0]).is_absolute():
+            raise ValueError("expected an explicit origin launcher command")
+        super().__init__(directory, cwd, env, "antigravity", executable=program.bootstrap[0])
+        self.directory = directory
+        self.socket = socket
+        self.launcher = program.launcher.resolve(strict=True)
+        self.bootstrap = (self._fleet, *program.bootstrap[1:])
+        self.python = str(program.python.resolve(strict=True))
+        self.native = str(program.native.resolve(strict=True))
+        self.app_home = program.app_home
+
+    def __call__(
+        self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int
+    ) -> Generation | None:
+        budget = Budget.until(deadline)
+        start = self._assignment(argv, environment, deadline)
+        if not budget.remaining():
+            return None
+        handoff = Handoff(start.path(self.directory), start)
+        try:
+            require_private_directory(self.socket.parent.lstat())
+            with handoff.directory() as directory:
+                for name in (handoff.path.name, handoff.ready_name, handoff.ack_name):
+                    try:
+                        os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError("origin handoff already exists")
+                assignments = tuple(f"{key}={value}" for key, value in environment.items())
+                command = (
+                    "/usr/bin/env",
+                    *assignments,
+                    f"SLIMEMOLD_ORIGIN_DEADLINE={deadline}",
+                    f"ANTIGRAVITY_HOME={self.app_home}",
+                    *self.bootstrap,
+                    *argv[:4],
+                    ACK_FLAG,
+                    *argv[4:],
+                )
+                root, source = self._owned_terminal(
+                    command,
+                    self.socket,
+                    start.key[0],
+                    time.monotonic() + min(START_SECONDS, budget.remaining()),
+                )
+                Thread(target=root.wait, daemon=True).start()
+
+                def pane() -> Pane:
+                    if root.poll() is not None:
+                        raise ValueError("private terminal server exited")
+                    return self._pane(root.pid, source, budget)
+
+                return self._observe(handoff, directory, argv, budget, pane)
+        except (OSError, ValueError, RecursionError):
+            return None
+
+    def _assignment(
+        self, argv: tuple[str, ...], environment: Mapping[str, str], deadline: int
+    ) -> OriginStart:
+        match argv:
+            case ("fleet-antigravity", _, _, role, "--", _):
+                pass
+            case _:
+                raise ValueError("expected an origin-only Antigravity launch")
+        attempt = environment.get("SLIMEMOLD_ATTEMPT_ID", "")
+        name = f"spore-{attempt}"
+        start = OriginStart(attempt, (name, "antigravity", attempt), deadline)
+        if (
+            re.fullmatch(r"[0-9a-f]{32}", attempt) is None
+            or Path(role).stem != name
+            or environment != start.environment(self.directory)
+        ):
+            raise ValueError("origin inputs do not match the reserved attempt")
+        return start
+
+    def _pane(self, server: int, source: tuple[int, int], budget: Budget) -> Pane:
+        if socket_id(self.socket) != source:
+            raise ValueError("private terminal socket changed")
+        result = self._client(
+            self.socket,
+            ("list-panes", "-a", "-F", "#{pid}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}"),
+            time.monotonic() + min(1, budget.remaining()),
+        )
+        row = re.fullmatch(
+            rb"([1-9][0-9]*)\|(\$[0-9]+)\|(%[0-9]+)\|([1-9][0-9]*)\|0\n", result.stdout
+        )
+        if (
+            result.returncode
+            or row is None
+            or int(row[1]) != server
+            or socket_id(self.socket) != source
+        ):
+            raise ValueError("private terminal does not contain one live owned pane")
+        pane = identity(int(row[4]))
+        if pane.parent != server:
+            raise ValueError("pane is not a child of the private terminal server")
+        return Pane(row[2], row[3], pane)
+
+    def _stage(self, pane: Pane, argv: tuple[str, ...], budget: Budget) -> Identity | None:
+        table = processes(timeout=min(1, budget.remaining()))
+        candidates = [
+            identity(pid)
+            for pid, row in table.items()
+            if pane.process.pid in (pid, row.parent)
+            and executable_image(pid) == self.python
+            and injected_stage(pid, self.launcher, argv)
+        ]
+        if len(candidates) != 1:
+            return None
+        stage = candidates[0]
+        if stage == pane.process or stage.parent == pane.process.pid:
+            return stage
+        return None
+
+    def _observe(
+        self,
+        handoff: Handoff,
+        directory: int,
+        argv: tuple[str, ...],
+        budget: Budget,
+        pane: Callable[[], Pane],
+    ) -> Generation | None:
+        original = pane()
+        while budget.remaining():
+            try:
+                ready = handoff.read(directory)
+            except FileNotFoundError:
+                if pane() != original:
+                    return None
+                time.sleep(min(POLL, budget.remaining()))
+            else:
+                break
+        else:
+            return None
+        stage = self._stage(original, argv, budget)
+        if stage is None or not handoff.matches(ready, stage.generation()):
+            return None
+        with closing(select.kqueue()) as queue:
+            queue.control(
+                [
+                    select.kevent(
+                        stage.pid,
+                        filter=select.KQ_FILTER_PROC,
+                        flags=select.KQ_EV_ADD,
+                        fflags=select.KQ_NOTE_EXEC | select.KQ_NOTE_EXIT,
+                    )
+                ],
+                0,
+            )
+
+            def waiting() -> bool:
+                return (
+                    pane() == original
+                    and self._stage(original, argv, budget) == stage
+                    and pane() == original
+                    and handoff.unchanged(directory, ready)
+                    and not queue.control(None, 1, 0)
+                    and bool(budget.remaining())
+                )
+
+            if not waiting() or not self._acknowledge(handoff, directory, ready, waiting, budget):
+                return None
+            return self._exec(queue, stage, budget, lambda: pane() == original)
+
+    def _acknowledge(
+        self,
+        handoff: Handoff,
+        directory: int,
+        ready: Ready,
+        waiting: Callable[[], bool],
+        budget: Budget,
+    ) -> bool:
+        return handoff.publish(directory, ready.raw, waiting)
+
+    def _exec(
+        self, queue: select.kqueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]
+    ) -> Generation | None:
+        saw_exec = False
+        while budget.remaining():
+            events = queue.control(None, 1, min(POLL, budget.remaining()))
+            if any(event.fflags & select.KQ_NOTE_EXIT for event in events) or not same_pane():
+                return None
+            if identity(stage.pid) != stage:
+                return None
+            saw_exec = saw_exec or any(event.fflags & select.KQ_NOTE_EXEC for event in events)
+            if (
+                saw_exec
+                and executable_image(stage.pid) == self.native
+                and identity(stage.pid) == stage
+            ):
+                pending = queue.control(None, 1, 0)
+                if any(event.fflags & select.KQ_NOTE_EXIT for event in pending):
+                    return None
+                if not pending and budget.remaining():
+                    return stage.generation()
+        return None
