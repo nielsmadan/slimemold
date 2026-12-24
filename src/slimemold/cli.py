@@ -129,7 +129,7 @@ from slimemold.nudge import (
 )
 from slimemold.poll import Repo as PollRepo
 from slimemold.poll import Settings as PollSettings
-from slimemold.poll import Snapshot, describe, survey, watched
+from slimemold.poll import Snapshot, describe, status_unread_line, survey, watched
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
@@ -2198,10 +2198,16 @@ def run_pr(args: argparse.Namespace) -> int:
     return commands[args.pr_command](args)
 
 
+def judging(repo: PollRepo, read: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
+    ignored = repo.ignored_status
+    return partial(read, ignored=ignored) if ignored else read
+
+
 def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot:
+    read = judging(repo, fetch_with_updates)
     if bots.notify:
-        return fetch_with_updates(repo.slug, token, notify=True)
-    return fetch_with_updates(repo.slug, token)
+        return read(repo.slug, token, notify=True)
+    return read(repo.slug, token)
 
 
 def poll_claim_inputs(
@@ -2243,7 +2249,9 @@ def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None)
 
     def reading(repo: PollRepo) -> Snapshot:
         token = token_for(repo.slug, os.environ)
-        read[repo.slug] = read_updates(repo, token, bots) if bots else fetch(repo.slug, token)
+        read[repo.slug] = (
+            read_updates(repo, token, bots) if bots else judging(repo, fetch)(repo.slug, token)
+        )
         return read[repo.slug]
 
     lines, failed = survey(
@@ -2401,8 +2409,10 @@ def refresh_updates(
         updates.save(path, {**still, repo.slug: found}, bots)
     except OSError as exc:
         update_error(sink, "updates-unread", exc)
-    if line is not None:
-        sink.write(stamp(line, now))
+    unread = None if snapshot is None else status_unread_line(repo, snapshot)
+    for said in (line, unread):
+        if said is not None:
+            sink.write(stamp(said, now))
     return repo.slug, snapshot
 
 
@@ -2484,7 +2494,9 @@ def poll_once(
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
         started = int(time.time())
-        found = fetch(repo.slug, token, since=since, expired=expired, label=label, listing=True)
+        found = judging(repo, fetch)(
+            repo.slug, token, since=since, expired=expired, label=label, listing=True
+        )
         read_at[repo.slug] = started
         return found
 

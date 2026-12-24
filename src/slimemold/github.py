@@ -12,8 +12,11 @@ from functools import partial
 
 from slimemold import reviewed_merges
 from slimemold.poll import (
+    FAILED,
     WITHHELD,
+    Checks,
     Closed,
+    CommitStatus,
     Listed,
     Merge,
     Pull,
@@ -22,6 +25,7 @@ from slimemold.poll import (
     Snapshot,
     branch_name,
     commit_id,
+    judged_without,
 )
 
 URL = "https://api.github.com/graphql"
@@ -107,6 +111,16 @@ orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
     }}
 """
 
+CHECKS_PAGE = """
+fragment Checks on Commit {
+  oid
+  status { contexts { context description state } }
+  statusCheckRollup { contexts {
+    checkRunCount statusContextCount checkRunCountsByState { state count }
+  } }
+}
+"""
+SUITES_PAGE = 20
 CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
 OWN_EVENTS = ("push", "pull_request")
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
@@ -195,6 +209,110 @@ def rollup(commit: Mapping[str, object]) -> str | None:
     if state is UNREADABLE:
         return WITHHELD
     return None if state is None else str(state["state"])  # type: ignore[index]
+
+
+@dataclass(frozen=True)
+class Red:
+    state: str
+    suite_running: bool
+    suites_cut: bool
+
+
+def red_commits(found: Mapping[str, object]) -> dict[str, Red]:
+    """The commits whose overall state is a failure that a commit status could explain."""
+    target = found["defaultBranchRef"]["target"]  # type: ignore[index]
+    heads = (node["commits"]["nodes"][0]["commit"] for node in found["open"]["nodes"])  # type: ignore[index]
+    red = {}
+    for commit in (target, *heads):
+        rolled = commit["statusCheckRollup"]
+        if rolled is None or rolled is UNREADABLE or rolled["state"] not in FAILED:
+            continue
+        if unstartable(commit):
+            continue
+        connection = commit["checkSuites"]
+        nodes = (None if connection is None else connection["nodes"]) or ()
+        red[str(commit["oid"])] = Red(
+            rolled["state"],
+            any(
+                suite is not None
+                and suite["status"] != "COMPLETED"
+                and own_workflow(suite["workflowRun"])
+                for suite in nodes
+            ),
+            len(nodes) >= SUITES_PAGE,
+        )
+    return red
+
+
+def checks_query(count: int) -> str:
+    variables = "".join(f", $c{i}: GitObjectID!" for i in range(count))
+    commits = "\n".join(f"    c{i}: object(oid: $c{i}) {{ ...Checks }}" for i in range(count))
+    return f"""
+query($owner: String!, $name: String!{variables}) {{
+  repository(owner: $owner, name: $name) {{
+{commits}
+  }}
+}}{CHECKS_PAGE}"""
+
+
+def commit_checks(commit: Mapping[str, object], oid: str, red: Red) -> Checks:
+    if commit["oid"] != oid:
+        raise Unexpected("statuses are for another commit")
+    status = commit["status"]
+    statuses = tuple(
+        (CommitStatus(str(c["context"]), c["description"] or ""), str(c["state"]))
+        for c in (() if status is None else status["contexts"])  # type: ignore[index]
+    )
+    counted = commit["statusCheckRollup"]["contexts"]  # type: ignore[index]
+    runs = {str(n["state"]): n["count"] for n in counted["checkRunCountsByState"]}
+    if (
+        red.suites_cut
+        or len(statuses) != counted["statusContextCount"]
+        or sum(runs.values()) != counted["checkRunCount"]
+    ):
+        raise Unexpected("the list of checks is cut off")
+    return Checks(statuses, runs, red.suite_running)
+
+
+def leave_out(
+    found: Snapshot,
+    ignored: CommitStatus,
+    red: Mapping[str, Red],
+    ask: "Ask",
+    expired: Callable[[], bool] = lambda: False,
+) -> Snapshot:
+    """Judge the red commits again without the `ignored` status; unread ones stay red."""
+    if not red:
+        return found
+
+    def kept(reason: str) -> Snapshot:
+        return replace(found, status_unread=(reason,) * len(red))
+
+    if expired():
+        return kept("out of time")
+    try:
+        answer = repository(
+            ask(checks_query(len(red)), {f"c{i}": oid for i, oid in enumerate(red)}),
+            lambda data: data,
+        )
+    except (ValueError, Unreachable) as exc:
+        return kept(str(exc))
+    judged: dict[str, str | None] = {}
+    unread = []
+    for i, (oid, commit) in enumerate(red.items()):
+        try:
+            checks = commit_checks(answer[f"c{i}"], oid, commit)  # type: ignore[arg-type]
+            judged[oid] = judged_without(ignored, commit.state, checks)
+        except Unexpected as exc:
+            unread.append(f"unexpected answer from GitHub: {exc}")
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            unread.append(f"unexpected answer from GitHub: {type(exc).__name__}")
+    return replace(
+        found,
+        main_checks=judged.get(found.main, found.main_checks),
+        pulls=tuple(replace(p, checks=judged.get(p.head, p.checks)) for p in found.pulls),
+        status_unread=tuple(unread),
+    )
 
 
 def chosen(value: object, known: tuple[str, ...]) -> str:
@@ -503,6 +621,7 @@ def fetch(  # noqa: PLR0913
     *,
     label: str | None = None,
     listing: bool = False,
+    ignored: CommitStatus | None = None,
 ) -> Snapshot:
     ask = asking(slug, token, send)
     levels = (
@@ -537,7 +656,13 @@ def fetch(  # noqa: PLR0913
                 at = len(levels) - 1 if outage else at + 1
         return repository(ask(query, variables), partial(parse, levels[at]))
 
-    found, oldest, cursor = page(QUERY, {}, lambda level, data: first_page(data, level=level))
+    (found, oldest, cursor), red = page(
+        QUERY,
+        {},
+        lambda level, data: (first_page(data, level=level), red_commits(data) if ignored else {}),
+    )
+    if ignored:
+        found = leave_out(found, ignored, red, ask, expired)
     merges = found.merges
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
@@ -562,10 +687,22 @@ def fetch(  # noqa: PLR0913
 
 
 def fetch_with_updates(
-    slug: str, token: str, send: Post = post, *, notify: bool = False
+    slug: str,
+    token: str,
+    send: Post = post,
+    *,
+    notify: bool = False,
+    ignored: CommitStatus | None = None,
 ) -> Snapshot:
-    reply = asking(slug, token, send)(NOTIFY_QUERY if notify else UPDATES_QUERY, {})
-    return repository(reply, lambda found: first_page(found, updates=True, notify=notify))[0]
+    ask = asking(slug, token, send)
+    found, red = repository(
+        ask(NOTIFY_QUERY if notify else UPDATES_QUERY, {}),
+        lambda data: (
+            first_page(data, updates=True, notify=notify)[0],
+            red_commits(data) if ignored else {},
+        ),
+    )
+    return leave_out(found, ignored, red, ask) if ignored else found
 
 
 CLAIM_QUERY = """

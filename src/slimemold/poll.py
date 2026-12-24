@@ -9,13 +9,43 @@ from slimemold.layout import valid_name
 
 FAILED = ("FAILURE", "ERROR")
 WITHHELD = "WITHHELD"
+PASSED = ("SUCCESS", "NEUTRAL", "SKIPPED")
+UNFINISHED = ("PENDING", "EXPECTED", "IN_PROGRESS", "QUEUED", "WAITING")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
 DECIDED = (APPROVED, CHANGES)
 STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
 TOP = {"dev", "review", "maintainer", "alerts_room", "reviewers", "repo"}
-REPO = {"lead", "owners", "review", "requested", "merged"}
+REPO = {"lead", "owners", "review", "requested", "merged", "ignored_status"}
+
+
+@dataclass(frozen=True)
+class CommitStatus:
+    context: str
+    description: str
+
+
+@dataclass(frozen=True)
+class Checks:
+    statuses: tuple[tuple[CommitStatus, str], ...]
+    runs: Mapping[str, int]
+    suite_running: bool = False
+
+
+def judged_without(ignored: CommitStatus, failed: str, checks: Checks) -> str | None:
+    """What a commit whose overall state is `failed` would show without the `ignored` status."""
+    if not any(status == ignored and state in FAILED for status, state in checks.statuses):
+        return failed
+    rest = [
+        *(state for status, state in checks.statuses if status != ignored),
+        *(state for state, count in checks.runs.items() if count),
+    ]
+    if any(state not in (*PASSED, *UNFINISHED) for state in rest):
+        return failed
+    if checks.suite_running or any(state in UNFINISHED for state in rest):
+        return "PENDING"
+    return "SUCCESS" if rest else None
 
 
 @dataclass(frozen=True)
@@ -26,6 +56,7 @@ class Repo:
     review: str
     merged: tuple[str, ...]
     requested: str = AFTER
+    ignored_status: CommitStatus | None = None
 
     def owned_by(self, agent: str | None) -> bool:
         return agent is not None and (agent == self.lead or agent in self.owners)
@@ -72,10 +103,22 @@ def slug(value: str) -> str:
     return value
 
 
+def commit_status(value: object, key: str) -> CommitStatus:
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"context", "description"}
+        or not all(isinstance(text, str) and text for text in value.values())
+    ):
+        raise ValueError(f"{key}: expected a context and a description, both non-empty text")
+    return CommitStatus(value["context"], value["description"])
+
+
 def parse_repo(name: str, value: object) -> Repo:
     key = f"repo.{slug(name)!r}"
     if not isinstance(value, dict) or value.keys() - REPO:
-        raise ValueError(f"{key}: expected lead or owners, review, requested, merged")
+        raise ValueError(
+            f"{key}: expected lead or owners, review, requested, merged, ignored_status"
+        )
     lead, review = value.get("lead"), value.get("review", STEWARD)
     requested = value.get("requested", AFTER)
     owners = names(value.get("owners", []), f"{key}.owners")
@@ -90,7 +133,10 @@ def parse_repo(name: str, value: object) -> Repo:
     if review != STEWARD and "requested" in value:
         raise ValueError(f"{key}.requested: only where a steward reviews; remove it")
     merged = names(value.get("merged", []), f"{key}.merged")
-    return Repo(name, lead, owners, review, merged, requested)
+    ignored = value.get("ignored_status")
+    if ignored is not None:
+        ignored = commit_status(ignored, f"{key}.ignored_status")
+    return Repo(name, lead, owners, review, merged, requested, ignored)
 
 
 def parse_settings(data: Mapping[str, object]) -> Settings:
@@ -232,6 +278,7 @@ class Snapshot:
     closed: tuple[Closed, ...] = ()
     closed_cut_at: str | None = None
     merged_cut_at: str | None = None
+    status_unread: tuple[str, ...] = ()
 
     @property
     def withheld_commits(self) -> int:
@@ -597,6 +644,18 @@ def withheld_line(repo: Repo, snapshot: Snapshot) -> dict[str, object] | None:
     }
 
 
+def status_unread_line(repo: Repo, snapshot: Snapshot) -> dict[str, object] | None:
+    if not snapshot.status_unread:
+        return None
+    return {
+        "event": "poll",
+        "status": "status-unread",
+        "repo": repo.slug,
+        "commits": len(snapshot.status_unread),
+        "error": "; ".join(sorted(set(snapshot.status_unread))),
+    }
+
+
 def describe(event: Event) -> dict[str, object]:
     return {
         "event": "poll",
@@ -664,6 +723,8 @@ def survey(
         if (withheld := withheld_line(repo, snapshot)) is not None:
             failed = True
             lines.append(withheld)
+        if (unread := status_unread_line(repo, snapshot)) is not None:
+            lines.append(unread)
         if outcome.unread or snapshot.truncated:
             lines.append(
                 {
