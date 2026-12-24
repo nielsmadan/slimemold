@@ -214,7 +214,7 @@ def test_failed_hook_ownership_requires_fresh_stop(
         child, worker.directory / "unused", claude_host.Gate(), "/fixture", adapter
     )
     with HTTPServer(("127.0.0.1", 0), handler) as server:
-        thread = threading.Thread(target=server.handle_request)
+        thread = threading.Thread(target=server.handle_request, daemon=True)
         thread.start()
         with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
             http.request(
@@ -283,7 +283,7 @@ def test_malformed_hook_withholds_close_only_on_owned_route(
         child, worker.directory / "unused", claude_host.Gate(), "/fixture", adapter
     )
     with HTTPServer(("127.0.0.1", 0), handler) as server:
-        thread = threading.Thread(target=server.handle_request)
+        thread = threading.Thread(target=server.handle_request, daemon=True)
         thread.start()
         with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
             http.request("POST", route, b"{malformed")

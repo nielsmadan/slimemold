@@ -179,7 +179,7 @@ def test_only_authenticated_claude_stop_for_same_binding_can_signal(
     with HTTPServer(("127.0.0.1", 0), hook_handler(child, db, gate, "/test")) as server:
 
         def post(kind: str, **extra: object) -> int:
-            worker = threading.Thread(target=server.handle_request)
+            worker = threading.Thread(target=server.handle_request, daemon=True)
             worker.start()
             with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
                 http.request(
@@ -237,7 +237,7 @@ def listener(path: Path, response: dict[str, str]) -> Iterator[None]:
                 if line and json.loads(line) == {"event": "request"}:
                     sock.sendall(json.dumps(response).encode() + b"\n")
 
-        thread = threading.Thread(target=respond)
+        thread = threading.Thread(target=respond, daemon=True)
         thread.start()
         try:
             yield

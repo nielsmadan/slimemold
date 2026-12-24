@@ -100,7 +100,7 @@ def test_lost_codex_ack_is_unknown_not_refusal(
                 conn.settimeout(2)
                 received.append(json.loads(stream.readline(256)))
 
-        worker = Thread(target=drop)
+        worker = Thread(target=drop, daemon=True)
         worker.start()
         try:
             reply = codex_tool.respond(
