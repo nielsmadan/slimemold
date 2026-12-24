@@ -108,3 +108,26 @@ def test_a_schedule_that_cannot_be_checked_is_said(
     found = replace(settings(tmp_path), schedule_file=path)
     notes = recipient_list.notes(tmp_path / "config.toml", found)
     assert [note[: len(start)] for note, start in zip(notes, expected, strict=True)] == expected
+
+
+def test_without_an_admin_list_the_installed_list_alone_is_permitted(tmp_path: Path) -> None:
+    (tmp_path / LIST).write_bytes(list_bytes("example"))
+    config = tmp_path / "config.toml"
+    found = settings(tmp_path, "fallback")
+    assert recipient_list.permitted(config, found, ClockPolicy(None)) == {"example"}
+
+
+def test_without_an_admin_list_a_missing_list_is_an_error_and_never_the_config_key(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config.toml"
+    with pytest.raises(recipient_list.Damaged, match=rf"^{LIST}: missing, .*no list"):
+        recipient_list.permitted(config, settings(tmp_path, "fallback"), ClockPolicy(None))
+
+
+def test_without_an_admin_list_an_empty_list_is_damaged(tmp_path: Path) -> None:
+    (tmp_path / LIST).write_text("clock_recipients = []\n")
+    with pytest.raises(recipient_list.Damaged, match="nonempty list"):
+        recipient_list.permitted(
+            tmp_path / "config.toml", settings(tmp_path, "fallback"), ClockPolicy(None)
+        )

@@ -2,9 +2,8 @@ import tomllib
 from pathlib import Path
 
 from slimemold import rule_store
-from slimemold.layout import valid_name
 from slimemold.schedule import parse_schedule
-from slimemold.service_policy import ClockPolicy
+from slimemold.service_policy import ClockPolicy, name_list
 from slimemold.sync import Settings
 
 CONFIG = "recipients.toml"
@@ -21,15 +20,10 @@ class Damaged(ValueError):
 
 def parse(raw: bytes) -> frozenset[str]:
     data = tomllib.loads(raw.decode())
-    names = data.get(KEY)
-    if (
-        data.keys() != {KEY}
-        or not isinstance(names, list)
-        or not names
-        or not all(isinstance(s, str) and valid_name(s) for s in names)
-    ):
+    names = name_list(data.get(KEY))
+    if data.keys() != {KEY} or names is None:
         raise ValueError(f"expected only {KEY}, a nonempty list of agent names")
-    return frozenset(names)
+    return names
 
 
 def load(path: Path) -> frozenset[str]:
@@ -60,8 +54,26 @@ def listed(config: Path, settings: Settings) -> frozenset[str]:
     return decided(installed(config), settings)
 
 
+def bound(names: frozenset[str] | None, policy: ClockPolicy) -> frozenset[str]:
+    # The most a service run may contact: the administrator's list, else the installed one.
+    if policy.administrator_list is not None:
+        return policy.administrator_list
+    if names is None:
+        raise Damaged(
+            f"{CONFIG}: missing, and the administrator's policy has no list; "
+            "add rules/recipients.toml to the definitions and run sync --rules-commit ID, "
+            "with --overwrite-rules if the installed file was deleted by hand"
+        )
+    return names
+
+
+def ceiling(config: Path, policy: ClockPolicy) -> frozenset[str]:
+    return bound(installed(config) if policy.administrator_list is None else None, policy)
+
+
 def permitted(config: Path, settings: Settings, policy: ClockPolicy) -> frozenset[str]:
-    return listed(config, settings) & policy.recipients
+    names = installed(config)
+    return decided(names, settings) & bound(names, policy)
 
 
 def differences(names: frozenset[str], configured: frozenset[str]) -> str:

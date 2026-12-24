@@ -41,6 +41,9 @@ workflow call, covered by `tests/test_release.py`.
   contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
   `recipient_list.py` is the only reader of who the clock may message: an installed
   `recipients.toml`, else the sync config's key; a damaged file raises and never falls back.
+  A service run is bounded by `ceiling()`: the administrator's list, or without one the installed
+  file, which must then exist. A policy without a list leaves `administrator_list` `None`,
+  which never means "no limit".
   `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
   request list, the dispatch store and the session view, and only reads.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was

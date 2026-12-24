@@ -2099,3 +2099,50 @@ def test_a_damaged_list_fails_the_service_run_by_name(
     install_list(config, tmp_path, "sample").write_text("clock_recipients = []\n")
     assert main([command, "--as-clock"]) == 1
     assert "recipients.toml: expected only clock_recipients" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("found", "error"),
+    [
+        (None, "recipients.toml: missing"),
+        ("clock_recipients = []\n", "recipients.toml: expected only clock_recipients"),
+        ('clock_recipients = ["other"]\n', "sample is not in clock_recipients"),
+        ('clock_recipients = ["sample"]\n', ""),
+    ],
+)
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("command", ["tick", "nudge"])
+def test_without_an_admin_list_a_service_run_follows_the_installed_list_alone(  # noqa: PLR0913, PLR0917
+    command: str,
+    apply: bool,
+    found: str | None,
+    error: str,
+    clock_home: Path,
+    policy: Path,
+    marker_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    policy.write_text(f"pause_marker = {json.dumps(str(marker_dir / 'paused'))}\n")
+    config = tmp_path / "home/.config/slimemold"
+    (config / "schedule.jsonl").write_text(
+        '{"agent":"sample","action":"launch","cron":"* * * * *"}\n'
+    )
+    if found is not None:
+        install_list(config, tmp_path, "sample").write_text(found)
+    calls: list[tuple[str, ...]] = []
+
+    def called(services: Services, *args: str, **kwargs: object) -> dict[str, object]:
+        calls.append(args)
+        return {"sessions": []}
+
+    monkeypatch.setattr(Services, "call", called)
+    code = main([command, "--as-clock", *(["--apply"] if apply else [])])
+    printed = capsys.readouterr()
+    if error:
+        assert code == 1
+        assert error in printed.out + printed.err
+        assert [call for call in calls if {"dm", "send", "start"} & set(call)] == []
+    elif command == "tick" and not apply:
+        assert '"status": "preview"' in printed.out

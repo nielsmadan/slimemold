@@ -139,7 +139,7 @@ class Clock(World):
     def ledger(self) -> poll_stalled.Ledger:
         return poll_stalled.load(self.ledger_path)
 
-    def service(self, recipients: frozenset[str], pause: Path | None = None) -> None:
+    def service(self, recipients: frozenset[str] | None, pause: Path | None = None) -> None:
         args = cli.ClockPaths(
             self.sync.parent,
             self.sync.parent.parent,
@@ -706,19 +706,20 @@ def test_a_late_round_keeps_budget_and_does_not_touch_the_task_source(
     assert clock.memory().repos
 
 
-@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("run", ["person", "limited", "no-admin-list"])
 @pytest.mark.parametrize("listed", ["lead", "birch"])
 def test_stalled_tasks_follow_the_installed_list_not_the_config_key(
     clock: Clock,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    service: bool,
+    run: str,
     listed: str,
 ) -> None:
+    service = run != "person"
     clock.recipients("birch" if listed == "lead" else "lead")
     install_list(clock.sync.parent, tmp_path, listed)
     if service:
-        clock.service(frozenset({"lead", "birch"}))
+        clock.service(None if run == "no-admin-list" else frozenset({"lead", "birch"}))
     told = ["lead"] if listed == "lead" else []
     assert (cli.main(["poll", "--as-clock"]) if service else clock.preview()) == 0
     shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -739,3 +740,21 @@ def test_a_list_changed_while_tasks_are_read_marks_nothing(
 
     monkeypatch.setattr(stalled_probe, "observe", change)
     assert (clock.run(), clock.dms) == (0, [])
+
+
+def test_without_an_admin_list_a_list_removed_while_tasks_are_read_marks_nothing(
+    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.recipients("lead")
+    path = install_list(clock.sync.parent, tmp_path, "lead")
+    clock.service(None)
+    observe = stalled_probe.observe
+
+    def remove(*args: Any) -> object:
+        path.unlink(missing_ok=True)
+        return observe(*args)
+
+    monkeypatch.setattr(stalled_probe, "observe", remove)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 1
+    assert clock.dms == []
+    assert not clock.ledger_path.exists()

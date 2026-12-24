@@ -168,16 +168,13 @@ def routed_agents(contents: dict[str, bytes]) -> dict[str, frozenset[str]]:
 def check_routes(
     routes: dict[str, frozenset[str]],
     requested: frozenset[str],
-    allowed: Callable[[], frozenset[str]],
+    allowed: frozenset[str],
     *,
     source: str,
 ) -> None:
-    if not any(routes.values()):
-        return
-    permitted = allowed()
     for name, agents in routes.items():
         try:
-            check_recipients(agents, requested, permitted, source=source)
+            check_recipients(agents, requested, allowed, source=source)
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
 
@@ -388,12 +385,11 @@ def check_agents_listed(settings: Settings, config: Path, contents: dict[str, by
             f"{name}: {', '.join(missing)} missing but in [nudge] members of the sync config; "
             f"take {them} out of members first"
         )
-    check_routes(
-        routes,
-        recipient_list.decided(names, settings),
-        lambda: service_policy.installed_policy().recipients,
-        source=recipient_list.KEY if names is None else f"{recipient_list.KEY} in {name}",
-    )
+    if not any(routes.values()):
+        return
+    allowed = recipient_list.bound(names, service_policy.installed_policy())
+    source = recipient_list.KEY if names is None else f"{recipient_list.KEY} in {name}"
+    check_routes(routes, recipient_list.decided(names, settings), allowed, source=source)
 
 
 def synchronize_rules(

@@ -27,8 +27,9 @@ def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
 
 def config_parses(config: Path, home: Path) -> str:
     settings = load_settings(config, account_home=home)
-    service_policy.installed_policy()
+    policy = service_policy.installed_policy()
     names = recipient_list.installed(config)
+    recipient_list.bound(names, policy)
     loaded = "config and service policy loaded"
     if names is None or not settings.config_recipients:
         return loaded

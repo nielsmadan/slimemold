@@ -1438,16 +1438,25 @@ def test_a_start_by_hand_goes_on_when_the_note_is_a_directory(
     assert start_events(events) == []
 
 
+def without_admin_list(installed: Installed) -> None:
+    path = installed.home.parent / "etc/slimemold/clock.toml"
+    path.write_text(f"pause_marker = {json.dumps(str(installed.marker))}\n")
+
+
+@pytest.mark.parametrize("limited", [True, False])
 def test_a_shutdown_asks_who_the_installed_list_names_not_the_config_key(
-    installed: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    installed: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str], limited: bool
 ) -> None:
+    if not limited:
+        without_admin_list(installed)
     installed.config('["alder", "dusk"]')
     install_list(installed.home / ".config/slimemold", tmp_path, "birch")
     assert main(["cycle", "shutdown", "--wait", "0"]) == 3
     assert capsys.readouterr().out.splitlines()[0] == (
         "alder (0a0a0a0a): not asked: alder is not in clock_recipients"
     )
-    assert [call[4] for call in installed.wire.calls if call[3] == "dm"] == ["birch"]
+    dms = [call for call in installed.wire.calls if call[3] == "dm"]
+    assert [(call[2], call[4]) for call in dms] == [(CLOCK, "birch")]
 
 
 @pytest.mark.parametrize("command", [["cycle", "shutdown"], ["cycle", "start"]])
@@ -1486,3 +1495,64 @@ def test_a_damaged_list_gives_up_a_requested_start_by_name(
     (start,) = start_events(events)
     assert "recipients.toml: expected only clock_recipients" in str(start)
     assert requested.wire.launched() == []
+
+
+@pytest.mark.parametrize("command", [["cycle", "shutdown"], ["cycle", "start"]])
+def test_without_an_admin_list_a_missing_list_stops_a_cycle_command_by_name(
+    installed: Installed, capsys: pytest.CaptureFixture[str], command: list[str]
+) -> None:
+    without_admin_list(installed)
+    if command[-1] == "start":
+        installed.marker.unlink()
+    assert main(command) != 0
+    assert "recipients.toml: missing" in capsys.readouterr().err
+    assert installed.wire.calls == []
+
+
+def test_without_an_admin_list_a_missing_list_refuses_a_served_shutdown_request(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    without_admin_list(installed)
+    ask(installed)
+    assert "recipients.toml: missing" in str(failed(capsys, installed))
+    assert installed.wire.calls == []
+
+
+def test_without_an_admin_list_a_missing_list_gives_up_a_requested_start(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    without_admin_list(requested)
+    events, _ = ticked(capsys)
+    (start,) = start_events(events)
+    assert "recipients.toml: missing" in str(start)
+    assert requested.wire.launched() == []
+
+
+@pytest.mark.parametrize("by_hand", [True, False])
+def test_without_an_admin_list_a_start_leaves_out_an_agent_off_the_installed_list(
+    stopped: Installed,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    by_hand: bool,
+) -> None:
+    without_admin_list(stopped)
+    install_list(stopped.home / ".config/slimemold", tmp_path, "birch")
+    if by_hand:
+        main(["cycle", "start", "--wait", "5"])
+    else:
+        cycle_request_start.arm(stopped.state / NOTE, ID)
+        monkeypatch.setattr(cli, "run_tick", lambda *args: 0)
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+        ticked(capsys)
+    assert stopped.wire.launched() == ["birch"]
+
+
+def test_without_an_admin_list_a_served_request_asks_only_who_the_installed_list_names(
+    installed: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    without_admin_list(installed)
+    install_list(installed.home / ".config/slimemold", tmp_path, "birch")
+    ask(installed)
+    ticked(capsys)
+    assert [call[4] for call in stored(installed)] == ["birch"]

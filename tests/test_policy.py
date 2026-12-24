@@ -35,13 +35,15 @@ def test_installed_policy_checks_file_and_directory_before_accepting_recipients(
         read_policy(tmp_path, os.getuid())
 
 
-@pytest.mark.parametrize("setting", ['"relative"', '"/"', '"/absolute/.."', "true", '"\\u0000"'])
-def test_invalid_marker_paths_are_refused(tmp_path: Path, setting: str) -> None:
+def policy_file(tmp_path: Path, text: str) -> None:
     directory = tmp_path / "slimemold"
     directory.mkdir(mode=0o700)
-    (directory / "clock.toml").write_text(
-        f'clock_recipients = ["example"]\npause_marker = {setting}'
-    )
+    (directory / "clock.toml").write_text(text)
+
+
+@pytest.mark.parametrize("setting", ['"relative"', '"/"', '"/absolute/.."', "true", '"\\u0000"'])
+def test_invalid_marker_paths_are_refused(tmp_path: Path, setting: str) -> None:
+    policy_file(tmp_path, f'clock_recipients = ["example"]\npause_marker = {setting}')
     with pytest.raises(ValueError, match="absolute file path"):
         read_policy(tmp_path, os.getuid())
 
@@ -229,3 +231,23 @@ def test_the_open_directory_is_rechecked_before_the_marker_is_read(
     monkeypatch.setattr(service_policy, "fstat", changed_permissions)
     with pytest.raises(ValueError, match="is not protected from writes"):
         service_policy.marker_file(marker, 8)
+
+
+def test_a_policy_may_hold_only_the_pause_marker(tmp_path: Path) -> None:
+    policy_file(tmp_path, 'pause_marker = "/var/example/paused"')
+    assert read_policy(tmp_path, os.getuid()) == ClockPolicy(None, Path("/var/example/paused"))
+
+
+@pytest.mark.parametrize("listed", ["[]", '"example"', '["invalid name"]', "[1]"])
+def test_a_list_that_is_there_but_unusable_is_refused_beside_a_marker(
+    tmp_path: Path, listed: str
+) -> None:
+    policy_file(tmp_path, f'clock_recipients = {listed}\npause_marker = "/var/example/paused"')
+    with pytest.raises(ValueError, match="nonempty clock_recipients"):
+        read_policy(tmp_path, os.getuid())
+
+
+def test_an_empty_policy_is_refused(tmp_path: Path) -> None:
+    policy_file(tmp_path, "")
+    with pytest.raises(ValueError, match="clock_recipients or pause_marker"):
+        read_policy(tmp_path, os.getuid())
