@@ -1,10 +1,11 @@
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+APPROVAL = Path("APPROVAL.md")
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,12 @@ def read_source(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def with_approval(root: Path, paths: Sequence[Path]) -> list[Path]:
+    first, *rest = paths
+    present = (root / APPROVAL).exists(follow_symlinks=False)
+    return [first, *([APPROVAL] if present else []), *rest]
+
+
 def raise_walk_error(error: OSError) -> None:
     raise error
 
@@ -97,7 +104,9 @@ def load_agents(root: Path) -> list[Agent]:
         rel = folder.relative_to(root)
         paths = [parent / "AGENTS.md" for parent in [*reversed(rel.parents), rel]]
         layers = [
-            (p, read_source(root / p)) for p in paths if (root / p).exists(follow_symlinks=False)
+            (p, read_source(root / p))
+            for p in with_approval(root, paths)
+            if (root / p).exists(follow_symlinks=False)
         ]
         try:
             agent = parse_agent(folder.name, read_source(manifest), layers)
