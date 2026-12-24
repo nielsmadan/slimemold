@@ -159,12 +159,43 @@ def refusal(output: bytes, *, attached: int) -> str | None:
     return "the worker's terminal or input line changed during the check; retry"
 
 
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+WIDE_COLOUR = re.compile(r"[345]8;(?:5;\d+|2;\d+;\d+;\d+)")
+
+
+def grey_after(sgr: str, grey: bool) -> bool:
+    for code in WIDE_COLOUR.sub("38", sgr).split(";"):
+        if code == "90":
+            grey = True
+        elif code in ("", "0") or re.fullmatch(r"3\d|9[1-7]", code):
+            grey = False
+    return grey
+
+
+def without_hint(above: str, line: str) -> str:
+    """The line as plain text, without what is drawn in grey; colours carry over from above."""
+    grey = False
+    for sgr in SGR.findall(above):
+        grey = grey_after(sgr, grey)
+    kept = []
+    for index, part in enumerate(SGR.split(line)):
+        if index % 2:
+            grey = grey_after(part, grey)
+        elif not grey:
+            kept.append(part)
+    return "".join(kept)
+
+
 def prompt_row(screen: bytes, cursor: bytes) -> int | None:
     report = re.fullmatch(rb"2\|([0-9]{1,3})\n", cursor)
     if report is None or (row := int(report[1])) == 0:
         return None
     lines = screen.decode("utf-8", errors="replace").split("\n")
-    box = "\n".join(lines[row - 1 : row + 2])
+    if len(lines) <= row + 1:
+        return None
+    top, bottom = (SGR.sub("", lines[at]) for at in (row - 1, row + 1))
+    typed = without_hint("\n".join(lines[:row]), lines[row])
+    box = f"{top}\n{typed.rstrip(' ')}\n{bottom}"
     return row if re.fullmatch(r"─{20,}\n>\n─{20,}", box) else None
 
 
@@ -210,7 +241,7 @@ def send_quit(
 ) -> None:
     pane = witness.pane.pane.decode("ascii")
     require_owned(witness, control, deadline)
-    screen = control.query(witness.socket, ("capture-pane", "-p", "-t", pane), deadline)
+    screen = control.query(witness.socket, ("capture-pane", "-p", "-e", "-t", pane), deadline)
     cursor = control.query(
         witness.socket,
         ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}"),

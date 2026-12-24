@@ -229,3 +229,37 @@ def test_empty_prompt_is_recognized_with_any_footer(
 def test_prompt_needs_its_closing_rule(below: str) -> None:
     screen = f"{'─' * 30}\n>\n{below}\n"
     assert prompt_row(screen.encode(), b"2|1\n") is None
+
+
+HINT = "\x1b[90mAuto mode: safe commands approved (shift+tab to cycle)\x1b[39m"
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (HINT, 1),
+        ("", 1),
+        ("\x1b[38;5;90mdraft\x1b[39m", None),
+        ("\x1b[58;5;90mdraft\x1b[59m", None),
+        ("\x1b[90m\x1b[39mdraft", None),
+        ("dra\x1b[90mft from history\x1b[39m", None),
+        ("Auto mode: safe commands approved (shift+tab to cycle)", None),
+    ],
+)
+def test_grey_hint_is_no_draft(typed: str, expected: int | None) -> None:
+    rule = f"\x1b[90m{'─' * 30}"
+    screen = f"{rule}\n\x1b[94m>\x1b[39m {typed}\n{rule}\n\x1b[39mAG | example-model\n"
+    assert prompt_row(screen.encode(), b"2|1\n") == expected
+
+
+@pytest.mark.parametrize("edge", ["above", "below"])
+def test_a_grey_title_beside_the_input_is_a_dialog(edge: str) -> None:
+    rule, titled = "─" * 30, f"──── Select a model {'─' * 30}"
+    above, below = (titled, rule) if edge == "above" else (rule, titled)
+    screen = f"\x1b[90m{above}\n\x1b[94m>\x1b[39m \x1b[90mSearch models\n{below}\x1b[39m\n"
+    assert prompt_row(screen.encode(), b"2|1\n") is None
+
+
+def test_a_line_that_starts_grey_from_the_line_above_is_no_input() -> None:
+    rule = "─" * 30
+    assert prompt_row(f"\x1b[90m{rule}\n>\n{rule}\n".encode(), b"2|1\n") is None
