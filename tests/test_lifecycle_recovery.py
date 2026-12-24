@@ -26,7 +26,14 @@ def test_pi_event_contract() -> None:
     if tuple(map(int, version.split(".")[:2])) < (22, 18):
         pytest.skip("Pi adapter tests require Node 22.18+")
     subprocess.run(
-        [node, "--test", str(Path(__file__).with_name("pi-adapter.test.mjs"))],
+        [
+            node,
+            "--test",
+            *(
+                str(Path(__file__).with_name(name))
+                for name in ("pi-adapter.test.mjs", "pi-join.test.mjs")
+            ),
+        ],
         check=True,
         timeout=12,
     )
