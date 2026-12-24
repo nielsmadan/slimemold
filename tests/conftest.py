@@ -1,6 +1,8 @@
 import os
+import shlex
 from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -9,9 +11,55 @@ from pty_driver import Driver
 from slimemold import service_policy
 from slimemold.launch_records import AGENT, LAUNCH
 
+REAL_TOOLS = (
+    "agy",
+    "bellhop",
+    "cadet",
+    "callboard",
+    "claude",
+    "codex",
+    "gh",
+    "hooklinesinker",
+    "pi",
+    "stagedoor",
+)
+
+
+def assert_uncalled(calls: Path) -> None:
+    assert calls.read_text() == "", "the test called a tool installed on this machine"
+
+
+@pytest.fixture(scope="session")
+def refusing_tools(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tools = tmp_path_factory.mktemp("refusing-tools")
+    calls = tools / "calls.log"
+    for name in REAL_TOOLS:
+        script = tools / name
+        script.write_text(f'#!/bin/sh\necho {name} "$1" >> {shlex.quote(str(calls))}\nexit 97\n')
+        script.chmod(0o755)
+    return calls
+
+
+# Must start before monkeypatch does, so that it ends after a test's patches are undone.
+@pytest.fixture(autouse=True)
+def no_real_tools(refusing_tools: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    refusing_tools.write_text("")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PATH", f"{refusing_tools.parent}{os.pathsep}{os.environ['PATH']}")
+        patch.setenv("HOME", str(tmp_path_factory.getbasetemp() / f"home-{uuid4().hex}"))
+        for name in (
+            "SLIMEMOLD_ALERT_COMMAND",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ):
+            patch.delenv(name, raising=False)
+        yield
+    assert_uncalled(refusing_tools)
+
 
 @pytest.fixture(autouse=True)
-def clear_launch_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(AGENT, raising=False)
     monkeypatch.delenv(LAUNCH, raising=False)
 
