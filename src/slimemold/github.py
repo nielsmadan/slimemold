@@ -563,10 +563,6 @@ def first_page(
     return snapshot, oldest, cursor
 
 
-def snapshot(reply: Mapping[str, object]) -> Snapshot:
-    return repository(reply, first_page)[0]
-
-
 Ask = Callable[[str, Mapping[str, str | int]], object]
 
 
