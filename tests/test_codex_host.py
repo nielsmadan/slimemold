@@ -244,7 +244,7 @@ def test_pair_checks_owner_and_preserves_coalesced_drain(
                 if received[-1]:
                     conn.sendall(b"paired\ndrained\n")
 
-        worker = Thread(target=answer)
+        worker = Thread(target=answer, daemon=True)
         worker.start()
         try:
             if same_owner:
@@ -448,7 +448,7 @@ def test_native_tool_checks_owner_before_sending_thread(
                 if request and json.loads(request) == {"op": "exit", "thread": "root"}:
                     conn.sendall(b'{"status":"requested"}\n')
 
-        worker = Thread(target=answer)
+        worker = Thread(target=answer, daemon=True)
         worker.start()
         try:
             if same_owner:
