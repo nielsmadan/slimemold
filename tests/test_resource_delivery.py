@@ -113,15 +113,10 @@ class Scenario:
         path: Path,
         now: int,
         *,
-        limit: int = 32,
-        include: Callable[[resource_cases.CaseCheck], bool] | None = None,
+        include: Callable[[resource_cases.CaseCheck], bool],
     ) -> tuple[resource_cases.CaseCheck, ...]:
         assert path == self.readings
-        return tuple(
-            check
-            for check in self.checks
-            if check.due_at <= now and (include is None or include(check))
-        )[:limit]
+        return tuple(check for check in self.checks if check.due_at <= now and include(check))
 
 
 @pytest.fixture

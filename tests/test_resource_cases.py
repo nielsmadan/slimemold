@@ -198,6 +198,9 @@ class Studio:
         rows = cast(list[dict[str, object]], resource_history.report(self.path)["findings"])
         return str(next(row["id"] for row in rows if row["kind"] == "process_cpu"))
 
+    def due(self, delay: int = 0) -> tuple[resource_cases.CaseCheck, ...]:
+        return resource_cases.due_cases(self.path, self.epoch + delay, include=lambda _: True)
+
     def follow(
         self, ident: str, disposition: str | None = None, *, allowed: bool = True
     ) -> dict[str, object]:
@@ -208,7 +211,6 @@ class Studio:
             bindings=self.bindings,
             disposition=disposition,
             evidence=REF if disposition is not None else None,
-            signal_allowed=True,
             authorize=lambda: allowed,
         )
 
@@ -262,7 +264,7 @@ def test_silent_live_owner_is_contacted_and_preserved(studio: Studio) -> None:
     result = studio.follow(ident, "exclusive")
     assert result["status"] == "owner_live"
     assert result["owner"] == {"agent": AGENT, "session": SESSION, "launch": LAUNCH}
-    assert resource_cases.due_cases(studio.path, studio.epoch + 900) == (
+    assert studio.due(900) == (
         resource_cases.CaseCheck(ident, studio.epoch + 900, owner_wait=True),
     )
     assert studio.calls == []
@@ -279,9 +281,7 @@ def test_verified_orphan_keeps_grace_across_calls_and_records_exit(studio: Studi
     assert withheld["reason"] == "action_authorization_unavailable"
     result = studio.follow(ident, "exclusive")
     assert result["phase"] == "term_sent"
-    assert resource_cases.due_cases(studio.path, studio.epoch + 30) == (
-        resource_cases.CaseCheck(ident, studio.epoch + 30),
-    )
+    assert studio.due(30) == (resource_cases.CaseCheck(ident, studio.epoch + 30),)
     studio.passes(1)
     studio.target = False
     result = studio.follow(ident)
@@ -371,9 +371,7 @@ def test_crash_leaves_intent_and_reobserves_original_before_retry(studio: Studio
     studio.interrupt = True
     with pytest.raises(OSError, match="fixture stopped after signal"):
         studio.follow(ident, "exclusive")
-    assert resource_cases.due_cases(studio.path, studio.epoch + 60) == (
-        resource_cases.CaseCheck(ident, studio.epoch + 60),
-    )
+    assert studio.due(60) == (resource_cases.CaseCheck(ident, studio.epoch + 60),)
     studio.interrupt = False
     studio.target = False
     assert studio.follow(ident)["reason"] == "exit_after_uncertain_delivery"
@@ -439,7 +437,6 @@ def test_recheck_at_dispatch_can_veto_committed_intent(studio: Studio) -> None:
         bindings=studio.bindings,
         disposition="exclusive",
         evidence=REF,
-        signal_allowed=True,
         authorize=lambda: next(decisions),
     )
     assert result["reason"] == "action_preflight_changed"
@@ -525,7 +522,6 @@ def test_untrusted_or_unrelated_workload_reference_withholds_both_signals(studio
             bindings=studio.bindings,
             disposition="exclusive",
             evidence=forged,
-            signal_allowed=True,
             authorize=lambda: True,
         )
         assert result["reason"] == "exclusive_workload_evidence_unverified"
@@ -567,7 +563,6 @@ def test_exit_during_force_preflight_is_audited_as_after_term(studio: Studio) ->
         bindings=studio.bindings,
         disposition="exclusive",
         evidence=REF,
-        signal_allowed=True,
         authorize=authorize,
     )
     assert result["reason"] == "exit_after_term_before_force_request"
@@ -757,7 +752,6 @@ def test_independent_recorded_run_can_stop_without_inventing_a_native_owner(
         bindings=studio.bindings,
         disposition="exclusive",
         evidence=record.id,
-        signal_allowed=True,
         authorize=lambda: True,
     )
     assert result["phase"] == "term_sent"
@@ -804,9 +798,7 @@ def test_elapsed_and_awake_grace_survive_a_closed_finding(studio: Studio, clock_
 def test_busy_history_rearms_an_already_due_case(studio: Studio) -> None:
     ident = orphan_after_load(studio)
     studio.step(600)
-    assert resource_cases.due_cases(studio.path, studio.epoch) == (
-        resource_cases.CaseCheck(ident, studio.epoch),
-    )
+    assert studio.due() == (resource_cases.CaseCheck(ident, studio.epoch),)
     with closing(sqlite3.connect(studio.path)) as writer:
         writer.execute("BEGIN EXCLUSIVE")
         result = studio.follow(ident)
@@ -815,10 +807,8 @@ def test_busy_history_rearms_an_already_due_case(studio: Studio) -> None:
         1,
         studio.epoch + 60,
     )
-    assert resource_cases.due_cases(studio.path, studio.epoch) == ()
-    assert resource_cases.due_cases(studio.path, studio.epoch + 60) == (
-        resource_cases.CaseCheck(ident, studio.epoch + 60),
-    )
+    assert studio.due() == ()
+    assert studio.due(60) == (resource_cases.CaseCheck(ident, studio.epoch + 60),)
     assert studio.calls == []
 
 
@@ -842,9 +832,7 @@ def test_native_probe_exception_rearms_due_term_with_bounded_retries(
             "case_observation_unavailable",
             count,
         )
-        assert resource_cases.due_cases(studio.path, studio.epoch + delay) == (
-            resource_cases.CaseCheck(ident, studio.epoch + delay),
-        )
+        assert studio.due(delay) == (resource_cases.CaseCheck(ident, studio.epoch + delay),)
         studio.step(delay)
     terminal = studio.follow(ident, "exclusive")
     assert (terminal["phase"], terminal["next_check_at"]) == ("term_sent", None)
@@ -917,7 +905,6 @@ def test_dispatch_rechecks_authorization_inventory_and_workload_after_last_write
             bindings=studio.bindings,
             disposition="exclusive",
             evidence=REF,
-            signal_allowed=True,
             authorize=authorize,
         )["phase"]
         == "term_sent"

@@ -267,6 +267,7 @@ def test_registered_child_follows_its_dispatch_from_readiness_to_verified_exit(
             finding["id"],
             launch_dir=fleet.launcher.directory,
             bindings=fleet.bindings,
+            authorize=lambda: False,
         )
 
     fleet.procs[TARGET] = replace(fleet.procs[TARGET], parent=1)
@@ -336,7 +337,6 @@ def test_registered_child_flows_through_history_action_and_archived_case(
             bindings=fleet.bindings,
             disposition="exclusive",
             evidence=run.id,
-            signal_allowed=True,
             authorize=lambda: True,
         )
 
