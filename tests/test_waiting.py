@@ -1,0 +1,749 @@
+import json
+import os
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from slimemold import cli, github, pull_list, waiting
+from slimemold.cli import main
+from slimemold.clock_io import Services
+from slimemold.digest import (
+    MESSAGE_LIMIT,
+    Backlog,
+    Progress,
+    Sources,
+    draft,
+    load_settings,
+    waiting_part,
+)
+from slimemold.events import STDOUT
+from slimemold.github import Requested, Requests, Unreachable
+from slimemold.poll import Snapshot
+from slimemold.poll import load_settings as load_poll
+from slimemold.updates import Entry, Leftover
+from test_work import NOW, Fleet, pull
+from test_work import fleet as fleet  # noqa: PLC0414
+from test_work import task as row
+
+HOUR = 3600
+DAY = 24 * HOUR
+
+
+def utc(epoch: float) -> str:
+    return f"{datetime.fromtimestamp(epoch, UTC):%Y-%m-%dT%H:%M:%SZ}"
+
+
+def requested(number: int, ago: int | None = DAY, repo: str = "o/project") -> Requested:
+    url = f"https://github.com/{repo}/pull/{number}"
+    at = None if ago is None else utc(NOW - ago)
+    return Requested(repo, number, f"Change {number}", url, at)
+
+
+def task(
+    number: int, *, state: str | None = None, tags: tuple[str, ...] = (), **fields: str
+) -> dict[str, object]:
+    return row(number, state=state, tags=list(tags), fields=fields)
+
+
+class Waits:
+    def __init__(self, fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.fleet, self.patch = fleet, monkeypatch
+        self.answer: Requests | Exception = Requests(())
+        self.asked: list[tuple[str, str]] = []
+        self.clock = NOW
+        monkeypatch.setenv("GH_TOKEN_O", "secret")
+        monkeypatch.delenv("GH_TOKEN", raising=False)
+        monkeypatch.setattr(cli, "review_requests", self.search)
+        monkeypatch.setattr(cli, "fetch", self.fetch)
+        monkeypatch.setattr(cli, "store_pull_list", lambda *_: True)
+        monkeypatch.setattr(time, "time", lambda: float(self.clock))
+        self.names('maintainer_names = ["Ada", "the keeper"]\n')
+        fleet.tasks()
+        fleet.pulls()
+
+    def names(self, text: str) -> None:
+        (self.fleet.root / waiting.CONFIG).write_text(text)
+
+    def search(self, reviewer: str, token: str) -> Requests:
+        self.asked.append((reviewer, token))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def fetch(self, *_: object, **__: object) -> Snapshot:
+        return Snapshot("m", "SUCCESS", None, (), ())
+
+    def poll(self, at: int = NOW, *, code: int = 0) -> None:
+        self.clock = at
+        config = str(self.fleet.root / "poll.toml")
+        assert main(["poll", "--apply", "--config", config]) == code
+
+    def shown(self, capsys: pytest.CaptureFixture[str], at: int | None = None) -> dict[str, Any]:
+        capsys.readouterr()
+        now = self.clock if at is None else at
+        self.patch.setattr(time, "time", lambda: float(now))
+        assert main(["work", "--json", "--config", str(self.fleet.config)]) == 0
+        self.patch.setattr(time, "time", lambda: float(self.clock))
+        found: dict[str, Any] = json.loads(capsys.readouterr().out)["waiting_for_maintainer"]
+        return found
+
+
+@pytest.fixture
+def waits(fleet: Fleet, monkeypatch: pytest.MonkeyPatch) -> Waits:
+    return Waits(fleet, monkeypatch)
+
+
+def keys(found: dict[str, Any]) -> list[str]:
+    return [item["key"] for item in found["items"]]
+
+
+def digest_of(waits: Waits, sources: Sources | None = None) -> str:
+    config = waits.fleet.root / "digest.toml"
+    config.write_text('room = "digest"\nat = "00:00"\n')
+    settings = load_settings(config, waits.fleet.root)
+    assert settings is not None
+    now = datetime.fromtimestamp(waits.clock)
+    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
+    progress = draft(settings, None, sources or Sources({}, None, {}, waiting=listed), now)
+    assert progress.pending is not None
+    return progress.pending.text
+
+
+def test_each_kind_of_item_is_listed_oldest_first(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper",), where="https://example.com/one"),
+        task(2, state="blocked", why="waits for ada's answer", where="notes/two.md"),
+        task(3, state="blocked", why="waits for Adam"),
+        task(4, state="doing", why="Ada will see it"),
+    )
+    waits.answer = Requests((requested(30, ago=2 * DAY), requested(31, ago=None)))
+
+    waits.poll()
+
+    assert waits.shown(capsys) == {
+        "complete": True,
+        "problems": [],
+        "items": [
+            {
+                "kind": "pull",
+                "key": "o/project#30",
+                "title": "Change 30",
+                "url": "https://github.com/o/project/pull/30",
+                "owner": "lead",
+                "since": utc(NOW - 2 * DAY),
+                "reason": None,
+            },
+            {
+                "kind": "task",
+                "key": "P-1",
+                "title": "Task 1",
+                "url": "https://example.com/one",
+                "owner": "lead",
+                "since": utc(NOW),
+                "reason": None,
+            },
+            {
+                "kind": "wait",
+                "key": "P-2",
+                "title": "Task 2",
+                "url": None,
+                "owner": None,
+                "since": utc(NOW),
+                "reason": "waits for ada's answer",
+            },
+            {
+                "kind": "pull",
+                "key": "o/project#31",
+                "title": "Change 31",
+                "url": "https://github.com/o/project/pull/31",
+                "owner": "lead",
+                "since": None,
+                "reason": None,
+            },
+        ],
+    }
+    assert waits.asked == [("keeper", "secret")]
+
+
+def test_a_search_hit_and_a_waiting_pull_request_are_one_entry(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(
+        pull(30, "Both", waiting_for=for_keeper, agent="birch"),
+        pull(32, "Only listed", waiting_for=for_keeper),
+        pull(33, "Waits for a reviewer"),
+    )
+    waits.answer = Requests((requested(30), requested(8, repo="elsewhere/tool")))
+
+    waits.poll()
+
+    assert [(i["key"], i["owner"], i["since"]) for i in waits.shown(capsys)["items"]] == [
+        ("elsewhere/tool#8", None, utc(NOW - DAY)),
+        ("o/project#30", "birch", utc(NOW - DAY)),
+        ("o/project#32", "lead", None),
+    ]
+
+
+def test_a_task_that_points_at_a_listed_pull_request_is_left_out(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    link = "https://github.com/O/Project/pull/30/files"
+    waits.fleet.tasks(task(1, tags=("for-keeper",), where=link))
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    assert keys(waits.shown(capsys)) == ["o/project#30"]
+
+    waits.answer = Requests(())
+    waits.poll(NOW + HOUR)
+
+    found = waits.shown(capsys)["items"]
+    assert [(i["key"], i["since"]) for i in found] == [("P-1", utc(NOW))]
+
+
+def test_first_seen_outlasts_a_restart_and_ends_with_the_item(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waiting_task = task(1, tags=("for-keeper",))
+    waits.fleet.tasks(waiting_task)
+    waits.poll()
+    waits.poll(NOW + HOUR)
+    assert [i["since"] for i in waits.shown(capsys)["items"]] == [utc(NOW)]
+
+    waits.fleet.tasks()
+    waits.poll(NOW + 2 * HOUR)
+    assert waits.shown(capsys)["items"] == []
+
+    waits.fleet.tasks(waiting_task)
+    waits.poll(NOW + 3 * HOUR)
+    assert [i["since"] for i in waits.shown(capsys)["items"]] == [utc(NOW + 3 * HOUR)]
+
+
+def test_an_unread_task_list_keeps_what_was_there(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(task(1, tags=("for-keeper",)))
+    waits.poll()
+
+    waits.fleet.tasks(command=["false"])
+    waits.poll(NOW + 300)
+
+    found = waits.shown(capsys)
+    assert (found["complete"], found["problems"]) == (False, [waiting.TASKS_UNREAD])
+    assert [(i["key"], i["since"]) for i in found["items"]] == [("P-1", utc(NOW))]
+
+
+def test_unreadable_names_keep_the_earlier_waits(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(task(2, state="blocked", why="waits for Ada"))
+    waits.poll()
+
+    waits.names("names = 1\n")
+    waits.poll(NOW + 300)
+
+    found = waits.shown(capsys)
+    assert found["problems"] == [waiting.NAMES_UNREAD]
+    assert [(i["kind"], i["since"]) for i in found["items"]] == [("wait", utc(NOW))]
+
+
+def test_without_names_nothing_waits_on_a_hold_reason(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (waits.fleet.root / waiting.CONFIG).unlink()
+    waits.fleet.tasks(task(2, state="blocked", why="waits for Ada"))
+
+    waits.poll()
+
+    assert waits.shown(capsys) == {"complete": True, "problems": [], "items": []}
+
+
+def test_a_name_past_the_shown_part_of_a_hold_reason_counts(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(task(2, state="blocked", why=f"{'after the rest ' * 20}ask Ada"))
+
+    waits.poll()
+
+    assert keys(waits.shown(capsys)) == ["P-2"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"), [(Unreachable("down"), 0), (ValueError("refused"), 1)]
+)
+def test_a_failed_search_is_not_an_empty_list(
+    waits: Waits, capsys: pytest.CaptureFixture[str], failure: Exception, code: int
+) -> None:
+    waits.answer = failure
+
+    waits.poll(code=code)
+
+    assert waits.shown(capsys) == {
+        "complete": False,
+        "problems": [waiting.SEARCH_FAILED],
+        "items": [],
+    }
+    text = digest_of(waits)
+    assert f"Waiting for you:\nThis may not be the whole list: {waiting.SEARCH_FAILED}" in text
+
+
+def test_a_failed_search_keeps_what_the_last_one_found(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+
+    waits.answer = Unreachable("down")
+    waits.poll(NOW + 300)
+
+    found = waits.shown(capsys)
+    assert (found["complete"], keys(found)) == (False, ["o/project#30"])
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        (Requests((requested(30),), cut=True), waiting.SEARCH_CUT),
+        (Requests((requested(30),), partial=True), waiting.SEARCH_PARTIAL),
+    ],
+)
+def test_a_cut_or_partial_search_says_so(
+    waits: Waits, capsys: pytest.CaptureFixture[str], answer: Requests, problem: str
+) -> None:
+    waits.answer = answer
+
+    waits.poll()
+
+    found = waits.shown(capsys)
+    assert (found["complete"], found["problems"]) == (False, [problem])
+    assert keys(found) == ["o/project#30"]
+
+
+def test_a_list_older_than_a_few_rounds_is_incomplete(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.poll()
+    assert waits.shown(capsys, at=NOW + waiting.STALE_AFTER - 300)["complete"] is True
+
+    found = waits.shown(capsys, at=NOW + 2 * HOUR)
+
+    assert found["problems"] == [
+        "Review requests were last read 2 hours ago.",
+        "Tasks were last read 2 hours ago.",
+    ]
+    assert found["complete"] is False
+
+
+def test_the_age_of_the_pull_request_list_is_judged_when_it_is_shown(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.poll()
+
+    found = waits.shown(capsys, at=NOW + waiting.STALE_AFTER)
+
+    assert found["problems"] == ["Pull requests were last read 25 minutes ago."]
+
+
+@pytest.mark.parametrize(("seconds", "collected"), [(12, False), (60, True)])
+def test_a_collection_starts_only_with_time_for_the_search_and_the_tasks(
+    waits: Waits, seconds: int, collected: bool
+) -> None:
+    root, state = waits.fleet.root, waits.fleet.state
+    settings = load_poll(root / "poll.toml")
+    assert settings is not None
+    env = {"HOME": str(root), "PATH": os.defpath}
+    paths = cli.ClockPaths(root, root, state, env, None)
+    delivery = cli.PollDelivery(settings, Services(env), (), paths, as_clock=False)
+
+    cli.waiting_round(root / "poll.toml", delivery, STDOUT, time.monotonic() + seconds)
+
+    assert (state / waiting.NAME).exists() is collected
+
+
+def test_each_distinct_token_is_searched_once(
+    waits: Waits, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "general")
+
+    waits.poll()
+
+    assert waits.asked == [("keeper", "general"), ("keeper", "secret")]
+
+
+def test_an_empty_list_is_one_line_in_the_digest(waits: Waits) -> None:
+    waits.poll()
+
+    assert digest_of(waits).split("\n\n")[1:] == ["Nothing is waiting for you."]
+
+
+def test_the_digest_opens_with_the_list_work_shows(waits: Waits) -> None:
+    waits.fleet.tasks(task(1, tags=("for-keeper",)))
+    waits.answer = Requests((requested(30, ago=3 * DAY + HOUR),))
+    waits.poll(NOW - 5 * HOUR)
+    waits.clock = NOW
+    waits.poll()
+
+    assert digest_of(waits).split("\n\n")[1] == (
+        "Waiting for you:\n"
+        "- 3 days: o/project#30 Change 30 https://github.com/o/project/pull/30\n"
+        "- 5 hours: P-1 Task 1"
+    )
+
+
+@pytest.mark.parametrize(
+    ("since", "age"),
+    [
+        (None, "age unknown"),
+        (utc(NOW - 59 * 60), "under 1 hour"),
+        (utc(NOW - HOUR), "1 hour"),
+        (utc(NOW - DAY), "1 day"),
+        (utc(NOW + DAY), "under 1 hour"),
+    ],
+)
+def test_the_age_of_a_line(since: str | None, age: str) -> None:
+    item = waiting.Item("task", "P-1", "Task 1", since=since)
+    listed = waiting.listing(True, [], [item])
+
+    lines = waiting_part(listed, datetime.fromtimestamp(NOW), 500)
+
+    assert lines == ["Waiting for you:", f"- {age}: P-1 Task 1"]
+
+
+def test_a_list_too_long_for_the_message_is_cut_and_counted(waits: Waits) -> None:
+    waits.answer = Requests(tuple(requested(n, ago=DAY + 100 - n) for n in range(1, 61)))
+    waits.poll()
+    backlog = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
+    updates = {"o/project": Entry(NOW, (Leftover("o/project", 99, "major"),))}
+    crowded = Sources(
+        {f"/watched/{n}": ["new.md"] for n in range(9)},
+        None,
+        {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(9)},
+        updates=updates,
+        waiting=backlog,
+    )
+
+    text = digest_of(waits, crowded)
+
+    assert len(text) <= MESSAGE_LIMIT
+    part = text.split("\n\n")[1].splitlines()
+    shown = len(part) - 2
+    assert part[1].startswith("- 1 day: o/project#1 Change 1 ")
+    assert part[-1] == f"and {60 - shown} more waiting"
+    assert shown >= 15
+    assert "\nNext:\n" in text
+    assert "Dependency updates waiting for you:\nand 1 more repositories" in text
+
+
+def test_a_short_list_leaves_the_other_parts_whole(waits: Waits) -> None:
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    notes = {"sample": "## Next\n" + "work " * 80}
+    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
+
+    with_list = digest_of(waits, Sources({}, None, notes, waiting=listed))
+    without = digest_of(waits, Sources({}, None, notes))
+
+    assert with_list.split("\n\n")[2] == without.split("\n\n")[1]
+
+
+def test_finished_tasks_the_list_pushes_out_are_held_for_the_next_digest(waits: Waits) -> None:
+    waits.answer = Requests(tuple(requested(n) for n in range(1, 31)))
+    waits.poll()
+    root = waits.fleet.root
+    source = str(root / "backlog.md")
+    (root / "digest.toml").write_text(f'room = "digest"\nat = "00:00"\nbacklog = "{source}"\n')
+    settings = load_settings(root / "digest.toml", root)
+    assert settings is not None
+    done = tuple(f"Finished {n:02} {'x' * 90}" for n in range(30))
+    listed = waiting.current(root / "poll.toml", waits.fleet.state, waits.clock)
+    sources = Sources({}, Backlog(done, ()), {}, waiting=listed)
+    progress = Progress(None, {source: []})
+
+    pending = draft(settings, progress, sources, datetime.fromtimestamp(waits.clock)).pending
+
+    assert pending is not None
+    shown = [title for title in done if title in pending.text]
+    assert 0 < len(shown) < len(done)
+    assert pending.seen[source] == shown
+
+
+def test_a_list_collected_for_another_maintainer_is_not_shown(waits: Waits) -> None:
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    poll_config = waits.fleet.root / "poll.toml"
+    text = poll_config.read_text()
+    poll_config.write_text(text.replace('maintainer = "keeper"', 'maintainer = "successor"'))
+
+    listed = waiting.current(poll_config, waits.fleet.state, waits.clock)
+
+    assert listed == waiting.incomplete(waiting.NOT_COLLECTED)
+
+
+def test_an_update_in_the_list_is_not_repeated_under_updates(waits: Waits) -> None:
+    waits.answer = Requests((requested(99),))
+    waits.poll()
+    listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
+    updates = {
+        "o/project": Entry(
+            NOW, (Leftover("o/project", 99, "major"), Leftover("o/project", 98, "major"))
+        )
+    }
+
+    text = digest_of(waits, Sources({}, None, {}, updates=updates, waiting=listed))
+
+    assert "Dependency updates waiting for you:\nproject: #98 (major version)" in text
+
+
+def test_without_a_poll_the_digest_has_no_such_part(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (waits.fleet.root / "poll.toml").unlink()
+
+    assert waits.shown(capsys) == waiting.incomplete(waiting.NOT_CONFIGURED)
+    assert "waiting" not in digest_of(waits).lower()
+
+
+BAD_SINCE = json.dumps(
+    {
+        "version": 1,
+        "maintainer": "keeper",
+        **{name: {"items": [], "read_at": None, "problems": []} for name in ("search", "listed")},
+        "tasks": {
+            "items": [
+                {
+                    "kind": "task",
+                    "key": "P-1",
+                    "title": "",
+                    "url": None,
+                    "owner": None,
+                    "since": "yesterday",
+                    "reason": None,
+                }
+            ],
+            "read_at": 1,
+            "problems": [],
+        },
+    }
+)
+
+
+SMALL_SINCE = json.dumps(
+    {
+        "version": 1,
+        "maintainer": "keeper",
+        **{name: {"items": [], "read_at": None, "problems": []} for name in ("search", "listed")},
+        "tasks": {
+            "items": [
+                {
+                    "kind": "task",
+                    "key": "P-1",
+                    "title": "",
+                    "url": None,
+                    "owner": None,
+                    "since": "2026-12-22t22:43:47z",
+                    "reason": None,
+                }
+            ],
+            "read_at": 1,
+            "problems": [],
+        },
+    }
+)
+
+
+@pytest.mark.parametrize("text", ["{", '{"version": 2}', "[" * 100_000, BAD_SINCE, SMALL_SINCE])
+def test_a_damaged_store_is_said_and_then_replaced(
+    waits: Waits, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    waits.poll()
+    (waits.fleet.state / waiting.NAME).write_text(text)
+    assert waits.shown(capsys) == waiting.incomplete(waiting.UNREADABLE)
+
+    waits.poll(NOW + 300)
+
+    assert waits.shown(capsys)["complete"] is True
+
+
+def test_the_digest_the_clock_sends_carries_the_list(waits: Waits, tmp_path: Path) -> None:
+    config = tmp_path / "sent/slimemold"
+    config.mkdir(parents=True)
+    (config / "poll.toml").write_text((waits.fleet.root / "poll.toml").read_text())
+    (config / "digest.toml").write_text('room = "digest"\nat = "00:00"\n')
+    sender = tmp_path / "sender"
+    sender.write_text('#!/bin/sh\ncat > "$HOME/attempt"\necho \'{"ok": true}\'\n')
+    sender.chmod(0o700)
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    env = {"HOME": str(tmp_path), "PATH": os.defpath}
+    paths = cli.ClockPaths(tmp_path, config.parent, waits.fleet.state, env, str(sender))
+
+    cli.send_digest(paths, datetime.fromtimestamp(NOW))
+
+    assert "- 1 day: o/project#30 Change 30" in (tmp_path / "attempt").read_text()
+
+
+def test_a_broken_collection_does_not_stop_the_poll(
+    waits: Waits, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken(*_: object, **__: object) -> None:
+        raise KeyError("shape")
+
+    monkeypatch.setattr(waiting, "read_tasks", broken)
+
+    waits.poll(code=1)
+
+    assert '"status": "waiting-error"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("count", [0, 8, 10, 16, 26, 39, 60])
+def test_wake_problems_stay_whole_beside_any_list(waits: Waits, count: int) -> None:
+    items = [
+        waiting.Item("pull", f"o/project#{n}", "Change " * 9, since=utc(NOW)) for n in range(count)
+    ]
+    notices = tuple(f"Wake of agent-{n} failed. {'x' * 85}" for n in range(2))
+    backlog = Backlog(tuple(f"Done {n}" for n in range(30)), tuple(["1. Open task"] * 40))
+    sources = Sources(
+        {},
+        backlog,
+        {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(6)},
+        recovery_notices=notices,
+        waiting=waiting.listing(True, [], items),
+    )
+
+    text = digest_of(waits, sources)
+
+    assert len(text) <= MESSAGE_LIMIT
+    assert text.endswith("\n\n" + "\n".join(notices))
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        pull_list.Entry(None, False, ()),
+        pull_list.Entry(NOW - 300, False, ()),
+        pull_list.Entry(NOW - 5 * DAY, True, ()),
+    ],
+)
+def test_a_repository_not_read_in_full_makes_the_list_incomplete(
+    waits: Waits, capsys: pytest.CaptureFixture[str], entry: pull_list.Entry | None
+) -> None:
+    stored = {"o/project": pull_list.Entry(NOW - 300, True, ())}
+    if entry is not None:
+        stored["o/other"] = entry
+    pull_list.save(waits.fleet.state / pull_list.NAME, stored, "dev", None)
+
+    waits.poll()
+
+    found = waits.shown(capsys)
+    assert (found["complete"], found["problems"]) == (False, [waiting.PULLS_PARTIAL])
+
+
+def test_one_token_that_fails_does_not_keep_reviewed_pull_requests(
+    waits: Waits, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", "general")
+
+    def one_fails(reviewer: str, token: str) -> Requests:
+        if token == "general":  # noqa: S105
+            raise Unreachable("down")
+        return waits.search(reviewer, token)
+
+    monkeypatch.setattr(cli, "review_requests", one_fails)
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    assert keys(waits.shown(capsys)) == ["o/project#30"]
+
+    waits.answer = Requests(())
+    waits.poll(NOW + 300)
+
+    found = waits.shown(capsys)
+    assert (found["items"], found["problems"]) == ([], [waiting.SEARCH_FAILED])
+
+
+def test_backticks_stay_out_of_the_message_only() -> None:
+    item = waiting.Item("task", "P-1", "Fix `run`")
+
+    lines = waiting_part(waiting.listing(True, [], [item]), datetime.fromtimestamp(NOW), 500)
+
+    assert lines[1] == "- age unknown: P-1 Fix run"
+
+
+def node(number: int, *events: tuple[str | None, str]) -> dict[str, object]:
+    return {
+        "number": number,
+        "title": f"Change {number}",
+        "url": f"https://github.com/o/n/pull/{number}",
+        "repository": {"nameWithOwner": "o/n"},
+        "timelineItems": {
+            "nodes": [
+                {"createdAt": at, "requestedReviewer": {"login": who} if who else {}}
+                for who, at in events
+            ]
+        },
+    }
+
+
+def replying(reply: object) -> tuple[list[dict[str, Any]], github.Post]:
+    sent: list[dict[str, Any]] = []
+
+    def send(body: bytes, token: str) -> bytes:
+        sent.append(json.loads(body))
+        return json.dumps(reply).encode()
+
+    return sent, send
+
+
+def found(nodes: list[object], *, more: bool = False) -> dict[str, object]:
+    return {"data": {"search": {"pageInfo": {"hasNextPage": more}, "nodes": nodes}}}
+
+
+def test_the_search_takes_the_latest_request_for_the_reviewer() -> None:
+    events = (
+        ("Keeper", "2026-12-01T00:00:00Z"),
+        ("keeper", "2026-12-03T00:00:00Z"),
+        ("other", "2026-12-04T00:00:00Z"),
+    )
+    sent, send = replying(found([node(1, *events), node(2, (None, "2026-12-02T00:00:00Z"))]))
+
+    answer = github.review_requests("keeper", "secret", send)
+
+    assert [(r.number, r.requested_at) for r in answer.found] == [
+        (1, "2026-12-03T00:00:00Z"),
+        (2, None),
+    ]
+    assert (answer.cut, answer.partial) == (False, False)
+    assert sent[0]["variables"]["q"] == (
+        "is:pr is:open archived:false review-requested:keeper sort:created-asc"
+    )
+
+
+def test_the_search_says_when_it_was_cut_or_answered_in_part() -> None:
+    _, more = replying(found([node(1)], more=True))
+    reply = {**found([node(1), None]), "errors": [{"type": "FORBIDDEN"}]}
+    _, partly = replying(reply)
+
+    assert github.review_requests("keeper", "secret", more).cut is True
+    answer = github.review_requests("keeper", "secret", partly)
+    assert (answer.partial, len(answer.found)) == (True, 1)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"data": None, "errors": [{}]}, found([{"number": 1}]), [], {"data": {"search": None}}],
+)
+def test_an_unexpected_search_answer_is_refused(reply: object) -> None:
+    _, send = replying(reply)
+
+    with pytest.raises(ValueError, match="unexpected answer from GitHub"):
+        github.review_requests("keeper", "secret", send)
+
+
+def test_a_search_answer_that_is_not_json_is_unreachable() -> None:
+    with pytest.raises(Unreachable, match="not JSON"):
+        github.review_requests("keeper", "secret", lambda body, token: b"<html>")

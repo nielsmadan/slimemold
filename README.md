@@ -395,12 +395,13 @@ sample = "~/team/notes/sample.md"
 
 `room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to ten parts:
 
+- **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem.
 - **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. By default, the entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
 - **The plan.** By default, the items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
-- **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), while `updates.toml` exists: the first two updates with their number and why they wait, a count of the rest, and a note when the repository could not be read, has more open pull requests than were read, or was last read more than 26 hours ago. A line stays within 80 characters by naming fewer updates, down to the bare count, never by dropping the count or a note; so at least two repositories are named, and further ones are counted. The part is left out when nothing waits, and repeats each day until the updates are merged or closed.
+- **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), while `updates.toml` exists: the first two updates with their number and why they wait, a count of the rest, and a note when the repository could not be read, has more open pull requests than were read, or was last read more than 26 hours ago. A line stays within 80 characters by naming fewer updates, down to the bare count, never by dropping the count or a note; so at least two repositories are named, and further ones are counted. A pull request already named under what waits for you is not repeated here. The part is left out when nothing is left to name, and repeats each day until the updates are merged or closed.
 - **Open without progress.** [Stale and parked pull requests](#in-the-digest) and [overdue stalled tasks](#stalled-tasks-in-the-digest), when their respective rules are enabled.
 - **Merged without review by the maintainer after an independent review.** With [reviewed merge summaries](#reviewed-merge-summaries) enabled, the heading uses the configured maintainer label. A line such as `project: #129, #131` lists the merges whose opening summary says the maintainer was not needed, unless its **Look closer** line says `No`. A separate line such as `project: no readable summary on #140` accounts for a missing or malformed summary. Only numbers printed in a delivered digest count as reported. The section has 450 characters, including its heading and overflow count. Numbers that do not fit wait for the next digest, as do the numbers in an undeliverable digest. An empty section is omitted.
 - **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
@@ -431,7 +432,7 @@ Keys must match `[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}`. Titles drop backticks and non
 
 A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
 
-Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The shares of a day with every part add up to 3,496. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
+Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The one exception is what waits for you: it comes first and takes the room it needs. The other parts keep their shares while the message fits and shrink, down to under a third, when it does not; the reviewed merges, the direct-message wake problems and finished tasks read from task lists keep theirs. Items of the waiting list that still do not fit are counted. The shares of a day with every other part add up to 3,496. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
 
 To include last-turn rate limits, set `rate_limit_sessions = ["sample"]` (up to 50 distinct names) in `digest.toml` before any table headings. For each named configured Bellhop Claude agent whose current live binding and reporter agree, the digest says “Last Claude turn was rate-limited” when that marker is present. The observation can be unavailable, and does not establish an active quota, reset time or recovery. A saved retry keeps its original text. The notice uses up to 250 characters of space left after the other sections and counts omitted names when space permits. The clock must find `hooklinesinker` on its service PATH. Observation failures are reported on stderr.
 
@@ -1229,7 +1230,7 @@ After collecting health evidence, compare `read_version(clock_dir)` with the ori
 
 ## Open work
 
-`slimemold work --json` prints one JSON document that says, for every permanent agent of the installation, what it has open: its tasks from a task source, its open pull requests from the [pull request list](#pull-request-list), the workers it dispatched that are running, and whether its session is alive. It is meant for a view that reads nothing else. It writes no state, takes no lock and sends nothing. Every source is read when the command runs.
+`slimemold work --json` prints one JSON document that says, for every permanent agent of the installation, what it has open: its tasks from a task source, its open pull requests from the [pull request list](#pull-request-list), the workers it dispatched that are running, and whether its session is alive. It is meant for a view that reads nothing else. It writes no state, takes no lock and sends nothing. Every source is read when the command runs. The one exception is [what waits for the maintainer](#what-waits-for-the-maintainer), which the poll collected beforehand.
 
 ```sh
 slimemold work --json
@@ -1320,6 +1321,41 @@ The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, fiv
 ```
 
 Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `state` (a string), `updated` (an RFC 3339 time with an offset), `fields` (an object) and `tags` (an array) are optional, `null` in any of them is the same as leaving it out, and other members are ignored. A missing `updated` means the age is unknown; one that cannot be read is also counted in one warning. One malformed row, or two different rows with one `uid`, makes the whole list unreadable. Any tracker that prints this shape works, including one that prints only `uid`, `key` and `title`: what it lacks shows as `null` or `unknown`.
+
+### What waits for the maintainer
+
+`work --json` has one more top-level member, `waiting_for_maintainer`: one list of everything that waits for the `maintainer` of [`poll.toml`](#github-poll). The [daily digest](#daily-digest) opens with the same list.
+
+```json
+"waiting_for_maintainer": {"complete": true, "problems": [], "items": [
+  {"kind": "pull", "key": "owner/project#12", "title": "Add the list",
+   "url": "https://github.com/owner/project/pull/12", "owner": "lead-a",
+   "since": "2026-12-20T08:30:00Z", "reason": null},
+  {"kind": "wait", "key": "P-12", "title": "Document retries", "url": null, "owner": "lead-b",
+   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose"}]}
+```
+
+Items are ordered oldest first, and one without a time comes last. `key` is unique in the list. `since` is an ISO 8601 time in UTC.
+
+| `kind` | What it is | `since` |
+|---|---|---|
+| `pull` | An open pull request that requests the maintainer's review, whoever opened it, in any repository the poll's token can see, and every row of [`slimemold pulls`](#pull-request-list) that waits for the maintainer. One in both is one item. Archived repositories are left out. | when the review was last requested from that login; `null` for a request to a team only, or a row no review was requested for |
+| `task` | A task with `maintainer_tag` in the [task source](#task-source), in any state its command lists | when the clock first saw it waiting |
+| `wait` | A task in one of `blocked_states`, without that tag, whose hold reason contains one of the maintainer's names | when the clock first saw it waiting |
+
+`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, and `null` for a pull request. A task whose link is a pull request already in the list is left out.
+
+The names are optional. Put them in `waiting.toml` beside `poll.toml`, a file written by hand that [rules installation](#installing-clock-rules) refuses. Without it there are no `wait` items. A name matches as a whole word, in any case:
+
+```toml
+maintainer_names = ["Ada", "the maintainer"]
+```
+
+Only `slimemold poll --apply` collects the list, because only the poll holds a GitHub token. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list at the next round after the maintainer has reviewed it or it was closed, and a task after it is done or lost the tag. The first-seen time goes with the item.
+
+`complete` is `false`, with the reason in `problems`, when the list may lack something: the search failed, was answered in part or found more than its 100 oldest; the task list, the names or the pull request list could not be read; a repository of `poll.toml` is missing from the pull request list, or was not read in full within 20 minutes; the last successful read is more than 20 minutes old; nothing has been collected yet; or the poll is off. A failed read keeps what the last one found; where one of several tokens fails, the list holds what the others returned. An empty list with `complete` `false` does not mean that nothing waits.
+
+To go back to an older build there is nothing to remove or change: it opens neither `waiting.toml` nor `waiting.json`. A digest saved before the change is sent with the text it has.
 
 ## At the terminal
 

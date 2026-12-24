@@ -27,6 +27,11 @@ MERGED_LISTING = {
 }
 
 
+@pytest.fixture(autouse=True)
+def without_the_waiting_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "listed_waiting", lambda paths, now: None)
+
+
 def block(first: str = "No", last: str = "Yes", note: str = "details") -> str:
     return "\r\n".join(
         [

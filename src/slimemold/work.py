@@ -165,6 +165,7 @@ class Parsed:
     bad_update: bool
     safe_key: str | None = field(compare=False)
     updated_us: int | None = field(compare=False)
+    full_hold: str | None = field(compare=False)
 
 
 @dataclass(frozen=True)
@@ -215,7 +216,8 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         config.stale_after_days,
     )
     task_phase = phase(word, state, config)
-    hold = text(fields.get(config.hold_field), HOLD) if config.hold_field else None
+    held = fields.get(config.hold_field) if config.hold_field else None
+    hold = text(held, HOLD)
     owner = fields.get(config.owner_field) if config.owner_field else None
     task = Task(
         plain(key, TITLE),
@@ -235,6 +237,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         bad_update,
         key if task_list.KEY.fullmatch(key) else None,
         None if date is None else (date - datetime(1970, 1, 1, tzinfo=UTC)) // datetime.resolution,
+        held if isinstance(held, str) else None,
     )
 
 
@@ -557,6 +560,7 @@ def report(  # noqa: PLR0913
     task_env: Mapping[str, str],
     run: terminal.Run,
     listing: Callable[[], Mapping[str, Any]],
+    waiting: Callable[[], Mapping[str, object]],
     now: int,
 ) -> dict[str, object]:
     found_tasks, config = read_tasks(config_dir / CONFIG, task_env, now)
@@ -574,4 +578,5 @@ def report(  # noqa: PLR0913
         read_sessions(agents, extras, env, run, now),
     )
     skipped = [name for name in configured if name in agent_names]
-    return document(owners, sources, skipped, config.stale_after_days if config else None, now)
+    days = config.stale_after_days if config else None
+    return {**document(owners, sources, skipped, days, now), "waiting_for_maintainer": waiting()}

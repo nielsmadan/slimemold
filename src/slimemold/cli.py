@@ -75,6 +75,7 @@ from slimemold import (
     trace_links,
     triggers,
     updates,
+    waiting,
     work,
 )
 from slimemold import claims as pull_claims
@@ -112,7 +113,14 @@ from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request, transaction
 from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
-from slimemold.github import Unreachable, fetch, fetch_with_updates, token_for
+from slimemold.github import (
+    Requests,
+    Unreachable,
+    fetch,
+    fetch_with_updates,
+    review_requests,
+    token_for,
+)
 from slimemold.health import DAY, JOBS, Launchd, Observations, document, launchd_state, unreadable
 from slimemold.journal import BusyError, Journal, message_id, tick_lock
 from slimemold.layout import load_agents, valid_name
@@ -939,6 +947,11 @@ def listed_standing(paths: ClockPaths) -> tuple[stale_pulls.Standing, ...] | Non
     return stale_pulls.standing(found.settings, found.stored, found.parked, found.quiet_days)
 
 
+def listed_waiting(paths: ClockPaths, now: datetime) -> dict[str, object] | None:
+    config = paths.config_home / "slimemold/poll.toml"
+    return waiting.current(config, paths.state_dir, int(now.timestamp()))
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
@@ -1000,6 +1013,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                     else ()
                 ),
                 standing=listed_standing(paths) if building else (),
+                waiting=listed_waiting(paths, now) if building else None,
                 recovery_notices=recovery_notices,
                 recovery_seen=recovery_seen,
                 stalled=(
@@ -2324,13 +2338,60 @@ def run_poll_job(
     if polled is None:
         return 0
     result, listed = polled
+    waiting_failed = waiting_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     idle_failed = run_idle_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     task_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
     stale_failed = run_stale_round(
         config, delivery, sink, deadline + POLL_SEND_SECONDS, listed=listed
     )
     stalled_failed = run_stalled_round(config, delivery, sink, deadline + POLL_SEND_SECONDS)
-    return int(bool(result) or idle_failed or stale_failed or stalled_failed)
+    return int(bool(result) or waiting_failed or idle_failed or stale_failed or stalled_failed)
+
+
+def waiting_round(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
+    state = delivery.paths.state_dir
+    if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
+        sink.write(stamp({"event": "poll", "status": "waiting-skipped"}, time.time()))
+        return False
+    try:
+        with alerts_lock(state / waiting.LOCK):
+            return collect_waiting(config, delivery, sink, deadline)
+    except BlockingIOError:
+        return False
+    except Exception as exc:  # noqa: BLE001
+        update_error(sink, "waiting-error", ValueError(printable(f"{type(exc).__name__}: {exc}")))
+        return True
+
+
+def collect_waiting(config: Path, delivery: PollDelivery, sink: Sink, deadline: float) -> bool:
+    settings, paths = delivery.settings, delivery.paths
+    path = paths.state_dir / waiting.NAME
+    try:
+        before = waiting.load(path)
+    except ValueError as exc:
+        update_error(sink, "waiting-unread", exc)
+        before = None
+    if before is None or before.maintainer != settings.maintainer:
+        before = waiting.Stored(settings.maintainer)
+    now = int(time.time())
+    tokens, missing = waiting.search_tokens(settings, os.environ)
+    answers: list[Requests] = []
+    bad, unanswered = False, bool(missing)
+    for token in tokens:
+        if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
+            unanswered = True
+            break
+        try:
+            answers.append(review_requests(settings.maintainer, token))
+        except (Unreachable, ValueError) as exc:
+            update_error(sink, "waiting-search-failed", exc)
+            unanswered, bad = True, bad or isinstance(exc, ValueError)
+    listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
+    search = waiting.search_part(answers, failed=unanswered, before=before.search, now=now)
+    search = replace(search, items=waiting.owned(search.items, settings, pulls))
+    tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
+    waiting.save(path, waiting.Stored(settings.maintainer, search, listed, tasks))
+    return bad
 
 
 def ordinary_round(
@@ -2606,6 +2667,11 @@ def run_pulls(args: argparse.Namespace) -> int:
     return 0
 
 
+def work_waiting(poll_config: Path, state_dir: Path) -> dict[str, object]:
+    found = waiting.current(poll_config, state_dir, int(time.time()))
+    return waiting.incomplete(waiting.NOT_CONFIGURED) if found is None else found
+
+
 def run_work(args: argparse.Namespace) -> int:
     try:
         paths = clock_paths(args)
@@ -2625,6 +2691,7 @@ def run_work(args: argparse.Namespace) -> int:
         task_env=paths.env,
         run=partial(terminal.command, env=paths.env) if args.as_clock else terminal.command,
         listing=partial(listed_pulls, config.with_name("poll.toml"), paths.state_dir),
+        waiting=partial(work_waiting, config.with_name("poll.toml"), paths.state_dir),
         now=int(time.time()),
     )
     print(json.dumps(document))
