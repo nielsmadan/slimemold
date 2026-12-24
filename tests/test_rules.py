@@ -1166,3 +1166,24 @@ def test_plain_sync_warns_of_a_nudge_member_the_list_leaves_out(
         f"third is in [nudge] members of the sync config but missing from {LIST}, "
         "so the nudge run fails\n"
     ) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("listed", [("example", "other"), ("example",), None])
+def test_without_an_admin_list_routes_are_checked_against_the_installed_list(
+    full: Checkout,
+    policy: Path,
+    capsys: pytest.CaptureFixture[str],
+    listed: tuple[str, ...] | None,
+) -> None:
+    policy.write_text('pause_marker = "/var/example/paused"')
+    files = {"tasks.toml": TASKS}
+    if listed is not None:
+        files[LIST] = list_bytes(*listed)
+    accepted = listed == ("example", "other")
+    assert full.pin(publish(full, files)) == (0 if accepted else 1)
+    refusals: dict[tuple[str, ...] | None, str] = {
+        ("example",): f"missing from clock_recipients in {LIST}",
+        None: f"{LIST}: missing, and the administrator's policy has no list",
+    }
+    assert refusals.get(listed, "") in capsys.readouterr().err
+    assert full.config.with_name("tasks.toml").exists() == accepted

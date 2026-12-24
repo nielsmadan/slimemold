@@ -24,7 +24,7 @@ _DARWIN_CHOWN_OK = 1 << 21
 
 @dataclass(frozen=True)
 class ClockPolicy:
-    recipients: frozenset[str]
+    administrator_list: frozenset[str] | None
     pause_marker: Path | None = None
 
 
@@ -95,15 +95,28 @@ def read_policy(anchor: Path, owner: int) -> ClockPolicy:
     unknown = data.keys() - {"clock_recipients", "pause_marker"}
     if unknown:
         raise ValueError(f"unknown clock policy keys: {', '.join(sorted(unknown))}")
-    recipients = data.get("clock_recipients")
-    if (
-        not isinstance(recipients, list)
-        or not recipients
-        or not all(isinstance(s, str) and valid_name(s) for s in recipients)
-    ):
-        raise ValueError("clock policy requires a nonempty clock_recipients list")
+    if not data:
+        raise ValueError("clock policy requires clock_recipients or pause_marker")
+    listed = recipient_names(data["clock_recipients"]) if "clock_recipients" in data else None
     marker = marker_path(data["pause_marker"]) if "pause_marker" in data else None
-    return ClockPolicy(frozenset(recipients), marker)
+    return ClockPolicy(listed, marker)
+
+
+def name_list(value: object) -> frozenset[str] | None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(s, str) and valid_name(s) for s in value)
+    ):
+        return None
+    return frozenset(value)
+
+
+def recipient_names(value: object) -> frozenset[str]:
+    names = name_list(value)
+    if names is None:
+        raise ValueError("clock policy requires a nonempty clock_recipients list")
+    return names
 
 
 def marker_path(value: object) -> Path:

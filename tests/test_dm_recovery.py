@@ -858,3 +858,25 @@ def test_a_list_changed_or_damaged_during_recovery_stops_the_wake(
     assert [event.get("reason") for event in clock.events()] == [reason]
     assert clock.wake_keys() == []
     assert not clock.ledger.exists()
+
+
+@pytest.mark.parametrize(
+    ("listed", "code", "woken"), [("alder", 0, True), ("cedar", 0, False), (None, 1, False)]
+)
+def test_without_an_admin_list_recovery_wakes_only_who_the_installed_list_names(  # noqa: PLR0913, PLR0917
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    listed: str | None,
+    code: int,
+    woken: bool,
+) -> None:
+    policy = service_policy.ClockPolicy(None, tmp_path / "paused")
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    if listed is not None:
+        install_list(clock.config, tmp_path, listed)
+    assert clock.run() == code
+    assert clock.wake_keys() == ([key()] if woken else [])
+    if woken:
+        (argv,) = clock.steps("send")
+        assert argv[argv.index("--from") + 1] == "slimemold-clock"

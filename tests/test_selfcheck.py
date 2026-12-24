@@ -325,3 +325,22 @@ def test_selfcheck_fails_on_a_damaged_list_without_a_config_key(
     passed, message = checks["config_parses"]
     assert (code, passed) == (1, False)
     assert message.startswith("Damaged: recipients.toml: ")
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_selfcheck_without_an_admin_list_requires_the_installed_one(
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    listed: bool,
+) -> None:
+    monkeypatch.setattr("slimemold.service_policy.installed_policy", lambda: ClockPolicy(None))
+    if listed:
+        install_list(machine.config.parent, tmp_path, "sample")
+    code, checks = machine.check(capsys)
+    passed, message = checks["config_parses"]
+    assert (code, passed) == ((0, True) if listed else (1, False))
+    assert message.startswith(
+        "config and service policy loaded" if listed else "Damaged: recipients.toml: missing"
+    )

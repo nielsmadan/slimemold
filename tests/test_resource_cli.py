@@ -199,8 +199,9 @@ def test_register_uses_installed_state_and_exact_selected_child(
     assert api.call_args.kwargs["launch_dir"] == clock / "launches"
 
 
+@pytest.mark.parametrize("limit", [frozenset({"observer", "other"}), None])
 def test_the_resource_monitor_follows_the_installed_list_not_the_config_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: frozenset[str] | None
 ) -> None:
     config = tmp_path / ".config"
     directory = config / "slimemold"
@@ -211,7 +212,7 @@ def test_the_resource_monitor_follows_the_installed_list_not_the_config_key(
         'bellhop_config="../bellhop/config.toml"\ndefault_cwd="work"\n'
         'clock_recipients=["observer"]\n[homes]\n'
     )
-    policy = service_policy.ClockPolicy(frozenset({"observer", "other"}))
+    policy = service_policy.ClockPolicy(limit)
     monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
     path = install_list(directory, tmp_path, "other")
     assert resource_cli.recipients(config, tmp_path) == {"other"}
@@ -220,4 +221,21 @@ def test_the_resource_monitor_follows_the_installed_list_not_the_config_key(
     with pytest.raises(recipient_list.Damaged, match=r"^recipients\.toml: "):
         resource_cli.recipients(config, tmp_path)
     with pytest.raises(recipient_list.Damaged, match=r"^recipients\.toml: "):
+        resource_cli.monitor_allowed(tmp_path, "observer")
+
+
+def test_without_an_admin_list_a_missing_list_stops_the_resource_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / ".config/slimemold"
+    directory.mkdir(parents=True)
+    (directory / "resources.toml").write_text('monitor = "observer"')
+    (directory / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nwrapper_dir="wrappers"\n'
+        'bellhop_config="../bellhop/config.toml"\ndefault_cwd="work"\n'
+        'clock_recipients=["observer"]\n[homes]\n'
+    )
+    policy = service_policy.ClockPolicy(None)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    with pytest.raises(recipient_list.Damaged, match=r"^recipients\.toml: missing"):
         resource_cli.monitor_allowed(tmp_path, "observer")

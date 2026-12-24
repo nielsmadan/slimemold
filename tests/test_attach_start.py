@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -797,3 +798,26 @@ def test_a_damaged_list_refuses_an_attach_start_and_says_how_to_repair_it(
     assert "was not started: recipients.toml: expected only clock_recipients" in err
     assert "--overwrite-rules" in err
     assert desk.installed.wire.launches == []
+
+
+@pytest.mark.parametrize(
+    ("listed", "error"),
+    [("alder", "is due now"), ("birch", ""), (None, "was not started: recipients.toml: missing")],
+)
+def test_without_an_admin_list_attach_follows_the_installed_list_alone(
+    desk: Desk,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    listed: str | None,
+    error: str,
+) -> None:
+    allow(desk, '["alder", "birch"]', '["alder"]')
+    policy = desk.installed.home.parent / "etc/slimemold/clock.toml"
+    policy.write_text(f"pause_marker = {json.dumps(str(desk.installed.marker))}\n")
+    if listed is not None:
+        install_list(desk.installed.home / ".config/slimemold", tmp_path, listed)
+    schedule(desk, f'{{"agent":"alder","action":"launch","cron":"{minute_now()}"}}')
+    held = attach(desk, "alder") == attach_start.REFUSED
+    assert held == bool(error)
+    assert error in capsys.readouterr().err
+    assert bool(desk.installed.wire.launches) != held

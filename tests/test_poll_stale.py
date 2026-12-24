@@ -45,10 +45,14 @@ class Nudged(Board):
     def nudges(self) -> list[tuple[str, str]]:
         return [(to, text) for to, text in self.dms if text.startswith("From the clock: th")]
 
-    def service(self, patch: pytest.MonkeyPatch) -> None:
+    def service(
+        self,
+        patch: pytest.MonkeyPatch,
+        administrator_list: frozenset[str] | None = frozenset({"lead-r"}),
+    ) -> None:
         home = self.config.parent.parent
         paths = cli.ClockPaths(home.parent, home, self.state, {})
-        policy = service_policy.ClockPolicy(frozenset({"lead-r"}))
+        policy = service_policy.ClockPolicy(administrator_list)
         patch.setattr(cli, "clock_paths", lambda args: paths)
         patch.setattr(cli, "service_paths", lambda p: p)
         patch.setattr(service_policy, "installed_policy", lambda: policy)
@@ -870,24 +874,27 @@ def test_a_damaged_record_is_reported_without_a_usable_rule_too(
     assert [s["status"] for s in nudge_lines(capsys)] == ["stale-nudge-error"]
 
 
-@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("run", ["person", "limited", "no-admin-list"])
 @pytest.mark.parametrize("listed", ["lead-r", "alder"])
 def test_stale_messages_follow_the_installed_list_not_the_config_key(  # noqa: PLR0913, PLR0917
     board: Nudged,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: Capture,
-    service: bool,
+    run: str,
     listed: str,
 ) -> None:
+    service = run != "person"
     board.rule.unlink()
     assert board.run() == 0
     board.rule.write_text("quiet_days = 3\n")
     capsys.readouterr()
     board.recipients("alder" if listed == "lead-r" else "lead-r")
     install_list(board.sync.parent, tmp_path, listed)
-    if service:
+    if run == "limited":
         board.service(monkeypatch)
+    if run == "no-admin-list":
+        board.service(monkeypatch, None)
     told = ["lead-r"] if listed == "lead-r" else []
     assert (cli.main(["poll", "--as-clock"]) if service else board.preview()) == 0
     shown = [line["to"] for line in nudge_lines(capsys) if line["status"] == "preview"]

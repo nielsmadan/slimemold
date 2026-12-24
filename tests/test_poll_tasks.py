@@ -266,13 +266,15 @@ def test_stored_receipt_settles_without_reposting(tasks: Tasks) -> None:
 
 
 def clock_poll(
-    tasks: Tasks, patch: pytest.MonkeyPatch
+    tasks: Tasks,
+    patch: pytest.MonkeyPatch,
+    administrator_list: frozenset[str] | None = frozenset({"alpha", "beta"}),
 ) -> tuple[list[str], Path, service_policy.ClockPolicy]:
     paths = cli.ClockPaths(tasks.sync.parents[2], tasks.sync.parents[1], tasks.state, {})
     tasks.config = tasks.config.rename(tasks.sync.with_name("poll.toml"))
     tasks.switch = tasks.switch.rename(tasks.sync.with_name(task_list.CONFIG))
     marker = tasks.source.with_name("paused")
-    policy = service_policy.ClockPolicy(frozenset({"alpha", "beta"}), marker)
+    policy = service_policy.ClockPolicy(administrator_list, marker)
     patch.setattr(cli, "clock_paths", lambda args: paths)
     patch.setattr(cli, "service_paths", lambda p: p)
     patch.setattr(service_policy, "installed_policy", lambda: policy)
@@ -579,20 +581,25 @@ def test_a_linked_task_ledger_is_still_refused(
     assert f'"reason": "{poll_tasks.NAME} unreadable"' in capfd.readouterr().out
 
 
-@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("run", ["person", "limited", "no-admin-list"])
 @pytest.mark.parametrize("listed", ["alpha", "beta"])
 def test_waiting_tasks_follow_the_installed_list_not_the_config_key(  # noqa: PLR0913, PLR0917
     tasks: Tasks,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capfd: pytest.CaptureFixture[str],
-    service: bool,
+    run: str,
     listed: str,
 ) -> None:
+    service = run != "person"
     wrong = "beta" if listed == "alpha" else "alpha"
     tasks.sync.write_text(SYNC.replace('"lead"', f'"{wrong}"'))
     install_list(tasks.sync.parent, tmp_path, listed)
-    args = clock_poll(tasks, monkeypatch)[0] if service else None
+    args = None
+    if run == "limited":
+        args = clock_poll(tasks, monkeypatch)[0]
+    if run == "no-admin-list":
+        args = clock_poll(tasks, monkeypatch, None)[0]
     told = ["alpha"] if listed == "alpha" else []
     assert (cli.main(["poll", "--as-clock"]) if service else tasks.preview()) == 0
     assert [e["to"] for e in lines(capfd) if e.get("kind") == "task-pickup"] == [[t] for t in told]

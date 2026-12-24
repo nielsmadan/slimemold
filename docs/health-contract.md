@@ -162,7 +162,7 @@ The checks in version 1:
 | Name | Passes when |
 |---|---|
 | `binary_starts` | The command started; it is always present and passes in any document that is printed at all |
-| `config_parses` | Slime Mold's config, the installed `recipients.toml` if there is one, and the service policy in `/etc/slimemold/clock.toml` load without error |
+| `config_parses` | Slime Mold's config, the installed `recipients.toml` if there is one, and the service policy in `/etc/slimemold/clock.toml` load without error; a policy without a list needs the installed `recipients.toml` |
 | `store_opens` | The job-run store in the state directory opens for reading and writing |
 | `jobs_loaded` | launchd has loaded every LaunchAgent that should be loaded |
 

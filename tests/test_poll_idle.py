@@ -3,6 +3,7 @@ import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -546,13 +547,18 @@ def test_idle_workers_are_reported_by_the_installed_list_not_the_config_key(  # 
     assert [to for to, _ in clock.dms] == expected
 
 
+@pytest.mark.parametrize("limit", [frozenset({"boss", "other"}), None])
 @pytest.mark.parametrize("listed", ["boss", "other"])
 def test_a_service_poll_messages_a_lead_only_if_the_installed_list_names_it(
-    clock: Clock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listed: str
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    listed: str,
+    limit: frozenset[str] | None,
 ) -> None:
     clock.service(monkeypatch)
     clock.sync.with_name(poll_idle.CONFIG).unlink()
-    policy = service_policy.ClockPolicy(frozenset({"boss", "other"}))
+    policy = service_policy.ClockPolicy(limit)
     monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
     wrong = "other" if listed == "boss" else "boss"
     clock.sync.write_text(SYNC.replace('["lead"]', f'["{wrong}"]'))
@@ -582,4 +588,59 @@ def test_a_damaged_list_fails_a_poll_by_name_and_messages_nobody(
     assert (cli.main(args) if args else clock.preview()) == 1
     assert "recipients.toml: expected only clock_recipients" in capsys.readouterr().err
     assert (cli.main([*args, "--apply"]) if args else clock.run()) == 1
+    assert clock.dms == []
+
+
+def without_admin_list(clock: Clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock.service(monkeypatch)
+    policy = service_policy.ClockPolicy(None)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+
+
+@pytest.mark.parametrize("listed", ["lead", "other", None])
+def test_without_an_admin_list_a_service_poll_follows_the_installed_list_alone(
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    listed: str | None,
+) -> None:
+    without_admin_list(clock, monkeypatch)
+    if listed is not None:
+        install_list(clock.sync.parent, tmp_path, listed)
+    code = 1 if listed is None else 0
+    expected = ["lead"] if listed == "lead" else []
+    senders: list[frozenset[str] | None] = []
+    board = clock.board
+
+    def recorded(services: Services, *args: str) -> object:
+        senders.append(services.clock_recipients)
+        return board(*args)
+
+    monkeypatch.setattr(Services, "board", recorded)
+    assert cli.main(["poll", "--as-clock"]) == code
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["to"][0] for e in shown if e.get("kind") == "worker-idle"] == expected
+    assert cli.main(["poll", "--as-clock", "--apply"]) == code
+    assert [to for to, _ in clock.dms] == expected
+    assert set(senders) == ({frozenset({"lead"})} if expected else set())
+
+
+def test_without_an_admin_list_a_list_removed_during_a_round_messages_nobody(
+    clock: Clock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    without_admin_list(clock, monkeypatch)
+    path = install_list(clock.sync.parent, tmp_path, "lead")
+    observe = poll_idle.Watch.observe
+
+    def remove(*args: Any, **kwargs: Any) -> object:
+        path.unlink(missing_ok=True)
+        return observe(*args, **kwargs)
+
+    monkeypatch.setattr(poll_idle.Watch, "observe", remove)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 1
+    assert "recipients.toml: missing" in capsys.readouterr().out
     assert clock.dms == []

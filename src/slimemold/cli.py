@@ -868,6 +868,7 @@ def recover_direct_messages(
     def gate(agent: str) -> str | None:
         sync = settings()
         reason = clock_send_gate(
+            config,
             agent,
             recipient_list.listed(config, sync),
             scheduled(sync.schedule_file, dm_recovery.read_regular),
@@ -2302,14 +2303,15 @@ def run_poll_job(
     sink: Sink,
 ) -> int:
     config = args.config or paths.config_home / "slimemold/poll.toml"
+    sync = paths.config_home / "slimemold/config.toml"
     if not args.apply:
-        return run_poll(config, paths, None if policy is None else policy.recipients)
+        recipients = None if policy is None else recipient_list.ceiling(sync, policy)
+        return run_poll(config, paths, recipients)
     settings = load_poll(config)
     if settings is None:
         sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
         return 0
     jobs: Sequence[Job] = ()
-    sync = paths.config_home / "slimemold/config.toml"
     recipients = None
     if policy is not None or sync.exists():
         loaded = load_settings(sync, account_home=paths.home)
@@ -3149,17 +3151,23 @@ def deliver_queue(
 def poll_send_gate(
     delivery: PollDelivery, target: str | None, allowed: frozenset[str]
 ) -> str | None:
-    return clock_send_gate(target, allowed, delivery.jobs, as_clock=delivery.as_clock)
+    sync = delivery.paths.config_home / "slimemold/config.toml"
+    return clock_send_gate(sync, target, allowed, delivery.jobs, as_clock=delivery.as_clock)
 
 
 def clock_send_gate(
-    target: str | None, allowed: frozenset[str], jobs: Sequence[Job], *, as_clock: bool
+    sync: Path,
+    target: str | None,
+    allowed: frozenset[str],
+    jobs: Sequence[Job],
+    *,
+    as_clock: bool,
 ) -> str | None:
     if as_clock:
         policy = service_policy.installed_policy()
         if service_policy.pause_decision(policy.pause_marker).decision != "allowed":
             return "paused"
-        allowed = allowed & policy.recipients
+        allowed = allowed & recipient_list.ceiling(sync, policy)
     if target is None or target not in allowed:
         return "recipient-removed"
     return "restart-window" if restart_near(jobs, [target], time.time()) else None
@@ -3505,7 +3513,7 @@ def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) ->
         if delivery.services.clock_recipients is not None:
             recipients &= delivery.services.clock_recipients
         if delivery.as_clock:
-            recipients &= service_policy.installed_policy().recipients
+            recipients &= recipient_list.ceiling(round_.sync, service_policy.installed_policy())
         view = replace(view, recipients=recipients)
         current, ready = poll_stalled.advance(queue.ledger, view)
         queue.keep(current)
