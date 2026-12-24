@@ -25,6 +25,7 @@ from slimemold import (
     attempt_origin,
     attempt_origin_claim,
     attempt_origin_finish,
+    attempt_origin_idle,
     attempt_origin_shutdown,
     attempt_pulls,
     attempt_readiness,
@@ -304,7 +305,15 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     finish.add_argument(
         "--summary", help="worker outcome summary including harness, provider and model"
     )
-    close = actions.add_parser("close", help="request and verify a spore's graceful exit")
+    close = actions.add_parser(
+        "close",
+        help="request and verify a spore's graceful exit",
+        description=(
+            "Request exit of a finished spore and verify it. For a configured Antigravity "
+            "attempt the command itself types /quit once into the idle worker's terminal. "
+            "Retry with the same receipt to check progress."
+        ),
+    )
     close.add_argument(
         "receipt", metavar="FINISH_RECEIPT", help="receipt returned by slimemold spore finish"
     )
@@ -312,13 +321,17 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         "retire",
         help="request and verify exit of an unfinished spore",
         description=(
-            "Record retirement for a pinned Codex, Pi or Claude attempt after readiness or terminal startup failure. Recording it blocks new finish, "
+            "Record retirement for a pinned Codex, Pi or Claude attempt, or a configured Antigravity attempt, after readiness or terminal startup failure. Recording it blocks new finish, "
             "drop, acceptance and claim records. The running host or adapter must support "
-            "retirement to queue the close. Retry with the same attempt ID to check progress."
+            "retirement to queue the close. For a configured Antigravity attempt the command "
+            "itself types /quit once into the idle worker's terminal. Retry with the same attempt "
+            "ID to check progress."
         ),
     )
     retire.add_argument(
-        "attempt", metavar="ATTEMPT_ID", help="pinned Codex, Pi or Claude dispatch attempt ID"
+        "attempt",
+        metavar="ATTEMPT_ID",
+        help="pinned Codex, Pi or Claude, or configured Antigravity, dispatch attempt ID",
     )
 
 
@@ -1895,8 +1908,11 @@ def run_spore_close(args: argparse.Namespace) -> int:
         with transaction(directory, initialize=False, read_only=True) as db:
             attempt = attempt_finish.origin_finish_attempt(db, args.receipt)
         if attempt is not None:
+            home = managed_origin_home(directory, attempt)
+            if home is None:
+                raise ValueError("close requires a configured Antigravity attempt")
             action = attempt_origin_shutdown.Action(attempt, "close", args.receipt)
-            return run_managed_shutdown(directory.resolve(), action)
+            return run_managed_shutdown(directory.resolve(), home, action)
         state = attempt_shutdown.close_spore(directory, args.receipt, calling_agent)
     except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
         print(f"slimemold spore close: {exc}", file=sys.stderr)
@@ -1936,15 +1952,23 @@ def managed_lead(directory: Path) -> Callable[[], str]:
     return retirement_caller(directory, directory.parent.parent / BINDINGS_FILE)
 
 
-def run_managed_shutdown(directory: Path, action: attempt_origin_shutdown.Action) -> int:
-    report = attempt_origin_shutdown.managed_request(directory, action, managed_lead(directory))
+def run_managed_shutdown(
+    directory: Path, home: Path, action: attempt_origin_shutdown.Action
+) -> int:
+    env = child_environment(os.environ)
+    call = partial(spore_start.native_command, env)
+    native = attempt_origin_shutdown.Input(
+        env, partial(attempt_origin_idle.busy_reason, app_home=home, call=call)
+    )
+    report = attempt_origin_shutdown.shutdown(directory, action, managed_lead(directory), native)
     print(
         json.dumps(
             {
                 "attempt": report.attempt_id,
                 "receipt": report.receipt,
                 "state": "exited" if report.exited else "pending",
-                "queued": False,
+                "queued": report.submission == "submitted",
+                "submission": report.submission,
                 "processes": asdict(report.processes),
                 "detail": report.detail,
             }
@@ -1958,9 +1982,9 @@ def run_spore_retire(args: argparse.Namespace) -> int:
     try:
         root = clock_state_dir(None).parent.parent.resolve()
         directory = root / "slimemold/clock"
-        if managed_origin_home(directory, args.attempt) is not None:
+        if (home := managed_origin_home(directory, args.attempt)) is not None:
             return run_managed_shutdown(
-                directory, attempt_origin_shutdown.Action(args.attempt, "retire")
+                directory, home, attempt_origin_shutdown.Action(args.attempt, "retire")
             )
         retirement = attempt_retire.retire(directory, args.attempt, managed_lead(directory))
     except attempt_retire.ExitUnverified as exc:

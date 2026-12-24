@@ -12,7 +12,7 @@ from slimemold.attempt_finish import origin_finish_receipt
 from slimemold.attempt_retire import guard_writes
 from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.dispatch_observation import store_identity
-from slimemold.origin_control import request_quit
+from slimemold.origin_control import OWNERSHIP_REASONS, request_quit
 from slimemold.origin_terminal import TerminalWitness
 from slimemold.resource_sample import read_process
 
@@ -25,6 +25,26 @@ CREATE TABLE IF NOT EXISTS attempt_origin_shutdowns (
     exited_at INTEGER
 ) STRICT
 """
+
+EXIT_SECONDS = 2.0
+SEND_SECONDS = 5.0
+CLAIM_SECONDS = 0.2
+RELEASE_SECONDS = 5.0
+EXITED = "original terminal processes exited"
+BY_HAND = (
+    "it will not be sent again; if the worker stays open, type /quit in its terminal and retry"
+)
+type Submission = Literal["pending", "submitting", "submitted"]
+
+NO_TERMINAL = (
+    "no original terminal is saved for this attempt; no input sent. If its start has ended, look "
+    "for a leftover worker by hand: this command cannot verify its exit"
+)
+ATTEMPTED: Mapping[Submission, str] = {
+    "pending": "no input sent; retry",
+    "submitting": f"a quit may already have been sent; {BY_HAND}",
+    "submitted": f"the quit was sent; {BY_HAND}",
+}
 
 type Kind = Literal["close", "retire"]
 type ProcessState = Literal["live", "gone", "unverified"]
@@ -50,16 +70,16 @@ class Action:
 
 @dataclass(frozen=True)
 class Input:
-    socket: Path
     environment: Mapping[str, str]
-    idle: Callable[[], bool]
+    busy: Callable[[attempt_origin.OriginStart], str | None]
+    fixture_socket: Path | None = None
 
 
 @dataclass(frozen=True)
 class Result:
     attempt_id: str
     receipt: str
-    submission: str
+    submission: Submission
     processes: Processes
     exited: bool
     detail: str
@@ -162,7 +182,106 @@ def save_exit(db: sqlite3.Connection, kind: Kind, receipt: str) -> None:
         )
 
 
-def managed_request(directory: Path, action: Action, caller: Callable[[], str]) -> Result:
+@dataclass(frozen=True)
+class Authority:
+    directory: Path
+    source: tuple[int, int]
+    action: Action
+    lead: str
+    fixture_socket: Path | None
+
+    def origin(self, db: sqlite3.Connection) -> attempt_origin.OriginStart:
+        if self.source != store_identity(self.directory):
+            raise ValueError("dispatch state changed while checking the original terminal")
+        managed = attempt_origin.managed_home(db, self.action.attempt) is not None
+        if managed and self.fixture_socket is not None:
+            raise ValueError("a configured attempt cannot use fixture evidence")
+        if not managed and self.fixture_socket is None:
+            raise ValueError(f"{self.action.kind} requires a configured Antigravity attempt")
+        return authorize(db, self.action, self.lead)
+
+
+@dataclass(frozen=True)
+class Request:
+    authority: Authority
+    start: attempt_origin.OriginStart
+    witness: TerminalWitness
+    receipt: str
+
+    def current(self, db: sqlite3.Connection) -> Submission:
+        action = self.authority.action
+        saved = (self.authority.origin(db), attempt_origin.saved_terminal(db, action.attempt))
+        if saved != (self.start, self.witness):
+            raise ValueError("the original terminal witness changed during the request")
+        row = db.execute(
+            "SELECT submission FROM attempt_origin_shutdowns "
+            "WHERE attempt_id=? AND receipt=? AND kind=?",
+            (action.attempt, self.receipt, action.kind),
+        ).fetchone()
+        if row is None:
+            raise ValueError("the recorded request changed")
+        submission: Submission = row[0]
+        return submission
+
+    def advance(self, before: Submission, after: Submission, timeout: float) -> bool:
+        with transaction(self.authority.directory, initialize=False, timeout=timeout) as db:
+            if self.current(db) != before:
+                return False
+            db.execute(
+                "UPDATE attempt_origin_shutdowns SET submission=? WHERE receipt=?",
+                (after, self.receipt),
+            )
+        return True
+
+
+def send(
+    request: Request,
+    environment: Mapping[str, str],
+    same_lead: Callable[[], bool],
+    busy: Callable[[], str | None],
+) -> str | None:
+    witness, claimed = request.witness, False
+
+    def ready() -> str | None:
+        if not same_lead():
+            return "the calling lead changed before the quit was sent; retry"
+        return busy()
+
+    def claim() -> str | None:
+        nonlocal claimed
+        claimed = request.advance("pending", "submitting", CLAIM_SECONDS)
+        return None if claimed else "another controller is already sending the quit; retry"
+
+    try:
+        attempt_origin.require_private_directory(witness.socket.parent.lstat())
+        refused = busy()
+        if refused is None:
+            deadline = time.monotonic() + SEND_SECONDS
+            refused = request_quit(witness, environment, deadline, busy=ready, claim=claim)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        return None if claimed else f"the quit could not be prepared ({exc}); no input sent; retry"
+    if claimed:
+        try:
+            request.advance(
+                "submitting", "submitted" if refused is None else "pending", RELEASE_SECONDS
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if refused is not None:
+                return (
+                    f"{refused}. No input was sent, but that could not be saved ({exc}); {BY_HAND}"
+                )
+    return refused
+
+
+def describe(states: Processes, submission: Submission, refused: str | None) -> str:
+    if states.exited:
+        return EXITED
+    if states.native == "gone":
+        return OWNERSHIP_REASONS["native-exited"]
+    return refused or ATTEMPTED[submission]
+
+
+def shutdown(directory: Path, action: Action, caller: Callable[[], str], native: Input) -> Result:
     attempt, kind, finish = action.attempt, action.kind, action.finish
     checked_id(attempt, "attempt ID")
     if finish is not None:
@@ -170,143 +289,37 @@ def managed_request(directory: Path, action: Action, caller: Callable[[], str]) 
             raise ValueError("a retirement cannot take a finish receipt")
         checked_id(finish, "finish receipt")
     source = store_identity(directory)
+    if source is None:
+        raise ValueError("dispatch state is missing")
     lead = caller()
-
-    def target(db: sqlite3.Connection) -> attempt_origin.OriginStart:
-        if source is None or source != store_identity(directory):
-            raise ValueError("dispatch state changed while checking the original terminal")
-        if attempt_origin.managed_home(db, attempt) is None:
-            raise ValueError("shutdown requires a configured original-session reservation")
-        return authorize(db, action, lead)
-
-    with transaction(directory, initialize=False, timeout=0) as db:
-        start = target(db)
+    authority = Authority(directory, source, action, lead, native.fixture_socket)
+    with transaction(directory, initialize=False, timeout=1) as db:
+        start = authority.origin(db)
         witness = attempt_origin.saved_terminal(db, attempt)
         receipt = record(db, start, kind, finish)
-        (submission, exited_at) = db.execute(
+        submission, exited_at = db.execute(
             "SELECT submission,exited_at FROM attempt_origin_shutdowns WHERE receipt=?", (receipt,)
         ).fetchone()
     if exited_at is not None:
-        return Result(
-            attempt,
-            receipt,
-            submission,
-            Processes("gone", "gone", "gone"),
-            True,
-            "original terminal processes exited",
+        gone = Processes("gone", "gone", "gone")
+        return Result(attempt, receipt, submission, gone, True, EXITED)
+    if witness is None or native.fixture_socket not in (None, witness.socket):
+        return Result(attempt, receipt, submission, Processes(), False, NO_TERMINAL)
+    request = Request(authority, start, witness, receipt)
+    states, refused = observe(witness), None
+    exiting = states.native == "gone"
+    if submission == "pending" and not exiting:
+        refused = send(
+            request, native.environment, lambda: caller() == lead, lambda: native.busy(start)
         )
-    states = observe(witness) if witness is not None else Processes()
+        exiting = refused is None
     if not states.exited:
-        return Result(
-            attempt,
-            receipt,
-            submission,
-            states,
-            False,
-            "terminal idle is not verified; no input sent",
-        )
-    if caller() != lead:
+        states = wait_for_exit(witness, EXIT_SECONDS if exiting else 0)
+    if states.exited and caller() != lead:
         raise ValueError("the calling lead changed before recording exit")
-    with transaction(directory, initialize=False, timeout=0) as db:
-        if target(db).key != start.key or attempt_origin.saved_terminal(db, attempt) != witness:
-            raise ValueError("the original terminal witness changed before recording exit")
-        row = db.execute(
-            "SELECT receipt,kind FROM attempt_origin_shutdowns WHERE attempt_id=?", (attempt,)
-        ).fetchone()
-        if row != (receipt, kind):
-            raise ValueError("the recorded request changed")
-        save_exit(db, kind, receipt)
-    return Result(attempt, receipt, submission, states, True, "original terminal processes exited")
-
-
-def shutdown(
-    directory: Path,
-    action: Action,
-    caller: Callable[[], str],
-    native_input: Input,
-) -> Result:
-    attempt, kind, finish = action.attempt, action.kind, action.finish
-    socket = native_input.socket
-    checked_id(attempt, "attempt ID")
-    if finish is not None:
-        if kind != "close":
-            raise ValueError("a retirement cannot take a finish receipt")
-        checked_id(finish, "finish receipt")
-    lead = caller()
-    attempt_origin.require_private_directory(socket.parent.lstat())
-    with transaction(directory, initialize=False, timeout=1) as db:
-        if attempt_origin.managed_home(db, attempt) is not None:
-            raise ValueError("configured original terminals support exit verification only")
-        start = authorize(db, action, lead)
-        if caller() != lead:
-            raise ValueError("the calling lead changed before recording the request")
-        witness = attempt_origin.saved_terminal(db, attempt)
-        receipt = record(db, start, kind, finish)
-
-    def current(db: sqlite3.Connection) -> str:
-        if (
-            caller() != lead
-            or authorize(db, action, lead).key != start.key
-            or attempt_origin.saved_terminal(db, attempt) != witness
-        ):
-            raise ValueError("the calling lead or original terminal witness changed")
-        row = db.execute(
-            "SELECT submission FROM attempt_origin_shutdowns WHERE attempt_id=? AND receipt=? AND kind=?",
-            (attempt, receipt, kind),
-        ).fetchone()
-        if row is None:
-            raise ValueError("the recorded request changed")
-        return str(row[0])
-
-    def update(db: sqlite3.Connection, submission: str) -> None:
-        db.execute(
-            "UPDATE attempt_origin_shutdowns SET submission=? WHERE receipt=?",
-            (submission, receipt),
-        )
-
-    def before_send() -> None:
-        with transaction(directory, initialize=False, timeout=0) as db:
-            if current(db) != "pending":
-                raise ValueError("a controller already attempted submission")
-            update(db, "submitting")
-
-    with transaction(directory, initialize=False, read_only=True, timeout=1) as db:
-        submission = current(db)
-    if witness is None or witness.socket != socket:
-        return Result(
-            attempt,
-            receipt,
-            submission,
-            Processes(),
-            False,
-            "original terminal witness unavailable",
-        )
-    states = observe(witness)
-    detail = (
-        "graceful request already submitted"
-        if submission == "submitted"
-        else "submission unverified"
-    )
-    if not states.exited and submission == "pending":
-        try:
-            detail = request_quit(
-                witness,
-                native_input.environment,
-                time.monotonic() + 2,
-                native_input.idle,
-                before_send,
-            )
-            if detail in ("submitted", "terminal identity changed at action"):
-                with transaction(directory, initialize=False, timeout=1) as db:
-                    if current(db) == "submitting":
-                        update(db, "submitted" if detail == "submitted" else "pending")
-        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
-            detail = "graceful request could not be verified"
-        states = wait_for_exit(
-            witness, 2 if detail in ("submitted", "graceful request could not be verified") else 0
-        )
     with transaction(directory, initialize=False, read_only=not states.exited, timeout=1) as db:
-        submission = current(db)
+        submission = request.current(db)
         if states.exited:
             save_exit(db, kind, receipt)
+    detail = describe(states, submission, refused)
     return Result(attempt, receipt, submission, states, states.exited, detail)

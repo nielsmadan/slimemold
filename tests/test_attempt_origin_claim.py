@@ -239,6 +239,7 @@ def test_claim_before_merge_then_verified_acceptance_and_one_repeatable_receipt(
         assert json.loads(report)["evidence"] == merged
         assert not table_exists(db, "attempt_readiness")
         assert not table_exists(db, "attempt_acceptances")
+    task.site.reported_root = task.site.session
     task.site.check_exit(
         ["spore", "close", done["receipt"]], task.capsys, monkeypatch, task.attempt
     )

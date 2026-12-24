@@ -857,7 +857,7 @@ Claude uses the configured `fleet-claude` wrapper and the same private tmux requ
 
 The lower-level fixture API `start_waiting(directory, receipt, launcher)` remains available for exercising the launcher on its own. A controller refuses an earlier start that has no saved readiness exchange.
 
-An explicitly configured [Antigravity diagnosis profile](docs/origin-handoff.md#configured-startup) on Darwin uses the same `dispatch` and `spore start` commands. It requires the ack-capable fleet launcher and a dedicated, provisioned Antigravity home. It verifies the first native session and its plain-text reply; do not run `spore answer` for this harness. The dispatching lead can observe and independently accept a diagnosis, record a code task's pull requests from the worker's own reply with `spore claim --attempt`, accept the verified merges, recover a finish receipt, and request close or early retirement. These exit requests verify the original process generations but do not send terminal input. See the [operator commands](docs/origin-handoff.md#configured-diagnosis-and-exit).
+An explicitly configured [Antigravity diagnosis profile](docs/origin-handoff.md#configured-startup) on Darwin uses the same `dispatch` and `spore start` commands. It requires the ack-capable fleet launcher and a dedicated, provisioned Antigravity home. It verifies the first native session and its plain-text reply; do not run `spore answer` for this harness. The dispatching lead can observe and independently accept a diagnosis, record a code task's pull requests from the worker's own reply with `spore claim --attempt`, accept the verified merges, recover a finish receipt, and end the worker with `spore close` or `spore retire`. Both type `/quit` once into the worker's own terminal when it is idle with an empty input line, and verify that the original processes are gone. See the [operator commands](docs/origin-handoff.md#configured-diagnosis-and-exit) and [when they send](docs/origin-handoff.md#ending-a-configured-worker).
 
 After a fixture pins the launch, call `slimemold.attempt_readiness.check_readiness(directory, attempt_id, deadline, call)`. The check uses the saved deadline, or initializes it on the first check of a lower-level fixture. Supply a fixture command runner that returns the JSON responses for Callboard, Hooklinesinker and Bellhop from isolated state. Once the task handle joins Callboard, the check matches its full native session ID to the live Pi process, Claude child or Codex app-server child. It sends the keyed startup challenge with Bellhop’s `--session-only` option, which requires the full native session ID.
 
@@ -980,7 +980,9 @@ before the acknowledgment is saved.
 
 The Claude host observes authenticated native hook events. A completed `Stop` must affirm that background tasks and scheduled wakeups are empty. The host then waits for the original session's subsequent `idle_prompt` notification, which Claude normally emits after about 60 seconds of inactivity. Intervening activity, including `SessionEnd`, invalidates the earlier evidence. This delay allows sibling Stop hooks to continue the turn. The host then checks the pending finish receipt, both pinned process generations, the idle session with zero subagents reported by HooklineSinker and its own child within a bounded observation deadline. If the task registry is unavailable, the Stop evidence is missing, or no idle notification arrives, the close stays requested. A queued native hook, missing evidence or a different session withholds closure. The host requests shutdown of its own native child using the same termination mechanism as the existing Claude exit adapter, and acknowledges the receipt separately from exit verification. If the acknowledgment write fails, it retries the write without requesting another shutdown.
 
-Close supports Codex, Pi and Claude and uses the same clock and Bellhop stores under `XDG_STATE_HOME`
+A configured Antigravity worker has no adapter: the command itself ends the idle worker and prints `pending` or `exited` with a reason; see [Ending a configured worker](docs/origin-handoff.md#ending-a-configured-worker).
+
+Close supports Codex, Pi, Claude and configured Antigravity workers and uses the same clock and Bellhop stores under `XDG_STATE_HOME`
 as `spore drop`. Only the dispatching lead can close a known finish receipt.
 Use a clock state directory where only the launcher user and trusted administrators can modify the store, including through filesystem ACLs.
 
@@ -991,6 +993,10 @@ From the dispatching lead's bound session, pass the **attempt ID** from `spore s
 ```sh
 slimemold spore retire ATTEMPT_ID
 ```
+
+For a configured Antigravity worker the command ends the idle worker itself; see
+[Ending a configured worker](docs/origin-handoff.md#ending-a-configured-worker). The rest of this
+section covers the other harnesses.
 
 This records a retirement request for one ready, pinned Codex, Pi or Claude launch. It does not send a
 message, wake the worker, or ask it for another turn. The registered Codex host checks the

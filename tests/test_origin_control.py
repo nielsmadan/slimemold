@@ -6,12 +6,11 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 
-from origin_observer_fixture import input_idle
 from slimemold import attempt_origin_shutdown, origin_terminal
 from slimemold.attempt_origin_shutdown import Processes, observe
 from slimemold.codex_transport import executable_image
@@ -28,7 +27,7 @@ NATIVE_STUB = """
 import sys, time
 from pathlib import Path
 rule = '─' * 40
-print(rule, '>' + sys.argv[1], rule, '? for shortcuts   Gemini 3.6 Flash · medium', sep='\\n')
+print(rule, '>' + sys.argv[1], rule, 'AG | example-model medium | 3%', sep='\\n')
 sys.stdout.write('\\x1b[2;3H')
 sys.stdout.flush()
 Path('ready').touch()
@@ -42,8 +41,10 @@ def proc_reading(pid: int) -> ProcessReading:
     directory = Path("/proc") / str(pid)
     try:
         fields = (directory / "stat").read_text().rpartition(") ")[2].split()
+        if fields[0] == "Z":
+            raise ProcessLookupError(pid)
         return ProcessReading(
-            pid, int(fields[1]), int(fields[19]), 0, 0, "stub", directory.stat().st_uid
+            pid, int(fields[1]), int(fields[19]) * 10_000, 0, 0, "stub", directory.stat().st_uid
         )
     except FileNotFoundError as exc:
         raise ProcessLookupError(pid) from exc
@@ -90,8 +91,37 @@ class Fixture:
     def fmt(self, expression: str) -> bytes:
         return self.command("display-message", "-t", self.pane, "-p", expression)
 
-    def quit(self, idle: bool, before_send: Callable[[], None]) -> str:
-        return request_quit(self.witness, self.env, time.monotonic() + 3, lambda: idle, before_send)
+    def quit(self, busy: str | None, claim: Callable[[], str | None]) -> str | None:
+        return request_quit(
+            self.witness, self.env, time.monotonic() + 3, busy=lambda: busy, claim=claim
+        )
+
+    @contextmanager
+    def attached(self, clients: bytes) -> Iterator[None]:
+        with subprocess.Popen(
+            (
+                self.tmux,
+                "-S",
+                str(self.witness.socket),
+                "-N",
+                "-C",
+                "attach-session",
+                "-E",
+                "-f",
+                "ignore-size",
+                "-t",
+                self.witness.pane.name,
+            ),
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as client:
+            try:
+                wait_for(lambda: self.fmt("#{session_attached}") == clients)
+                yield
+            finally:
+                stop_bootstrap(client)
 
     def assert_no_quit(self) -> None:
         assert not (self.home / "received").exists()
@@ -99,7 +129,7 @@ class Fixture:
 
 
 @contextmanager
-def private_terminal(draft: str = "") -> Iterator[Fixture]:
+def private_terminal(draft: str = "", name: str = "fixture") -> Iterator[Fixture]:
     if (tmux := shutil.which("tmux")) is None:
         pytest.skip("private tmux unavailable")
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
@@ -115,7 +145,7 @@ def private_terminal(draft: str = "") -> Iterator[Fixture]:
         )
         socket = home / "origin.sock"
         terminal = launcher._owned_terminal(
-            (sys.executable, "-I", "-c", NATIVE_STUB, draft), socket, "fixture"
+            (sys.executable, "-I", "-c", NATIVE_STUB, draft), socket, name
         )
         root = terminal.root
         try:
@@ -142,7 +172,7 @@ def private_terminal(draft: str = "") -> Iterator[Fixture]:
 
 def test_owned_control_connection_submits_quit() -> None:
     with private_terminal() as terminal:
-        assert terminal.quit(True, lambda: None) == "submitted"
+        assert terminal.quit(None, lambda: None) is None
         (terminal.home / "exit-stub").touch()
         assert terminal.root.wait(timeout=2) == 0
         assert (terminal.home / "received").read_text() == "/quit\n"
@@ -152,34 +182,52 @@ def unexpected_claim() -> None:
     pytest.fail("unsafe native input reached the submission claim")
 
 
-@pytest.mark.parametrize(("idle", "draft"), [(False, ""), (True, " draft input")])
-def test_busy_or_nonempty_prompt_stops_before_claim(idle: bool, draft: str) -> None:
+@pytest.mark.parametrize(
+    ("busy", "draft", "reason"),
+    [("mid-turn", "", "mid-turn"), (None, " draft input", "holds a draft")],
+)
+def test_busy_or_nonempty_prompt_stops_before_claim(
+    busy: str | None, draft: str, reason: str
+) -> None:
     with private_terminal(draft) as terminal:
-        assert (
-            terminal.quit(idle, unexpected_claim) == "native input is not verified idle and empty"
-        )
+        assert reason in (terminal.quit(busy, unexpected_claim) or "")
         terminal.assert_no_quit()
 
 
-def test_unfinished_other_conversation_keeps_owned_terminal_live() -> None:
-    first: dict[str, object] = {
-        "event": "PreInvocation",
-        "root": "first",
-        "session": "first",
-        "binding": "A",
-        "invocation": 0,
-    }
-    later = {**first, "root": "later", "session": "later", "binding": "B"}
-    events = [first, later, {**later, "event": "Stop", "idle": True}]
+def test_refused_claim_sends_nothing() -> None:
     with private_terminal() as terminal:
-        assert terminal.quit(input_idle(events, 1), unexpected_claim) == (
-            "native input is not verified idle and empty"
-        )
+        assert terminal.quit(None, lambda: "claimed elsewhere") == "claimed elsewhere"
         terminal.assert_no_quit()
 
 
-@pytest.mark.parametrize("change", ["mode", "cursor", "client"])
-def test_owned_control_connection_rechecks_pane_at_action(change: str) -> None:
+def replaced(witness: TerminalWitness, part: str) -> TerminalWitness:
+    pane, native = witness.pane, witness.native
+    match part:
+        case "server":
+            return replace(witness, server_birth_us=witness.server_birth_us + 1)
+        case "supervisor":
+            process = replace(pane.process, birth_us=pane.process.birth_us + 1)
+            return replace(witness, pane=replace(pane, process=process))
+        case "native":
+            return replace(witness, native=replace(native, birth_us=native.birth_us + 1))
+        case "image":
+            return replace(witness, image="/bin/other")
+    return replace(witness, source=(witness.source[0], witness.source[1] + 1))
+
+
+@pytest.mark.parametrize("part", ["server", "supervisor", "native", "image", "socket"])
+def test_replaced_target_gets_no_input(part: str) -> None:
+    with private_terminal() as terminal:
+        other = replace(terminal, witness=replaced(terminal.witness, part))
+        assert "was replaced" in (other.quit(None, unexpected_claim) or "")
+        terminal.assert_no_quit()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [("mode", "copy mode"), ("cursor", "input line changed"), ("client", "client is attached")],
+)
+def test_owned_control_connection_rechecks_pane_at_action(change: str, reason: str) -> None:
     with private_terminal() as terminal, ExitStack() as cleanup:
         pane = terminal.pane
 
@@ -190,29 +238,7 @@ def test_owned_control_connection_rechecks_pane_at_action(change: str) -> None:
                 terminal.command("send-keys", "-t", pane, "-l", " ")
                 wait_for(lambda: terminal.fmt("#{cursor_x}") == b"3")
             else:
-                client = cleanup.enter_context(
-                    subprocess.Popen(
-                        (
-                            terminal.tmux,
-                            "-S",
-                            str(terminal.witness.socket),
-                            "-N",
-                            "-C",
-                            "attach-session",
-                            "-E",
-                            "-f",
-                            "ignore-size",
-                            "-t",
-                            "fixture",
-                        ),
-                        env=terminal.env,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                )
-                cleanup.callback(stop_bootstrap, client)
-                wait_for(lambda: terminal.fmt("#{session_attached}") == b"2")
+                cleanup.enter_context(terminal.attached(b"2"))
 
-        assert terminal.quit(True, change_target) == "terminal identity changed at action"
+        assert reason in (terminal.quit(None, change_target) or "")
         terminal.assert_no_quit()
