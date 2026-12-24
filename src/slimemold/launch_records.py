@@ -6,15 +6,15 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
-from slimemold.layout import valid_name
+from slimemold.layout import HOME_KEYS, valid_name
 from slimemold.self_exit import Process, processes
 from slimemold.sync import replace_file
 
@@ -22,6 +22,7 @@ AGENT = "SLIMEMOLD_LAUNCH_AGENT"
 LAUNCH = "SLIMEMOLD_LAUNCH_ID"
 METADATA = frozenset({AGENT, LAUNCH})
 MAX_RECORD = 4096
+MAX_HOME = 1024
 REOPENS = 3
 
 
@@ -58,6 +59,7 @@ class Launch:
     agent: str
     id: str
     directory: Path
+    home: str | None = None
 
     def file(self, member: Member) -> Path:
         return self.directory / f"{self.agent}.{self.id}.{member.kind}.{member.id}.json"
@@ -85,7 +87,17 @@ def identity(env: Mapping[str, str], kind: Kind) -> Launch | None:
     if not valid_name(agent) or not re.fullmatch(rf"[0-9a-f]{{{width}}}", launch):
         return None
     state = state_home(env)
-    return Launch(agent, launch, clock_directory(state) / "launches") if state is not None else None
+    if state is None:
+        return None
+    home = harness_home(env.get(HOME_KEYS[kind.harness]))
+    return Launch(agent, launch, clock_directory(state) / "launches", home)
+
+
+def harness_home(value: str | None) -> str | None:
+    if value is None or not value.isprintable() or len(json.dumps(value)) > MAX_HOME:
+        return None
+    path = Path(value)
+    return value if path.is_absolute() and ".." not in path.parts else None
 
 
 def harness_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -124,6 +136,7 @@ def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> di
         "owner": process(member.owner, table),
         "child": process(member.child, table) if member.child != member.owner else None,
         "session_id": session_id(member.session),
+        "home": launch.home,
         "ended_at": None,
     }
 
@@ -186,7 +199,9 @@ def ended(launch: Launch, member: Member, at: int) -> None:
         and all(record.get(key) == value for key, value in member_identity(launch, member).items())
         and record.get("ended_at") is None
     ):
-        replace_file(path, json.dumps({**record, "ended_at": at}) + "\n")
+        session = record.get("session_id") or session_id(member.session)
+        closed = {**record, "session_id": session, "ended_at": at}
+        replace_file(path, json.dumps(closed) + "\n")
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
@@ -199,7 +214,8 @@ def reap(worker: subprocess.Popen[bytes]) -> None:
 
 
 def notify(action: str, member: Member, env: Mapping[str, str]) -> None:
-    scoped = {name: env[name] for name in (*METADATA, "HOME", "XDG_STATE_HOME") if name in env}
+    kept = (*METADATA, "HOME", "XDG_STATE_HOME", HOME_KEYS[member.kind.harness])
+    scoped = {name: env[name] for name in kept if name in env}
     argv = [
         sys.executable,
         "-I",
@@ -227,7 +243,12 @@ def notify(action: str, member: Member, env: Mapping[str, str]) -> None:
 
 @contextmanager
 def watch_child(
-    kind: Kind, child: subprocess.Popen[bytes], env: Mapping[str, str], session: str | None = None
+    kind: Kind,
+    child: subprocess.Popen[bytes],
+    env: Mapping[str, str],
+    session: str | None = None,
+    *,
+    session_at_end: Callable[[], str | None] = lambda: None,
 ) -> Iterator[None]:
     member = None
     with suppress(OSError, RuntimeError):
@@ -238,7 +259,7 @@ def watch_child(
         yield
     finally:
         if member is not None and child.returncode is not None:
-            notify("end", member, env)
+            notify("end", replace(member, session=session or session_at_end()), env)
 
 
 def main(argv: list[str] | None = None) -> None:

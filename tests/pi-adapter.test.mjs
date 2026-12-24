@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import loadAdapter, { observeLaunch, register, registerSporeClose } from '../src/slimemold/adapters/pi.ts';
 
@@ -104,6 +107,31 @@ test('a Pi spore waits for idle before requesting its own shutdown', { timeout: 
   } finally {
     handlers.session_shutdown({ reason: 'quit' });
     clearInterval(keepAlive);
+  }
+});
+
+test('a managed Pi start hands its home to the launch record', {timeout: 5000}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'slimemold-pi-home-'));
+  const python = join(root, 'python'), seen = join(root, 'seen');
+  writeFileSync(python, `#!/bin/sh\nprintf '%s' "$PI_CODING_AGENT_DIR $5" > '${seen}.part'\nmv '${seen}.part' '${seen}'\n`, {mode: 0o700});
+  const before = {...process.env}, exits = process.listeners('exit');
+  Object.assign(process.env, {
+    SLIMEMOLD_PYTHON: python, PI_CODING_AGENT_DIR: '/homes/pi',
+    SLIMEMOLD_LAUNCH_ID: '1'.repeat(32), SLIMEMOLD_LAUNCH_AGENT: 'alder',
+  });
+  try {
+    const handlers = {};
+    loadAdapter({ on: (name, handler) => { (handlers[name] ??= []).push(handler); } });
+    for (const start of handlers.session_start) start({}, {sessionManager: {getSessionId: () => 'one'}});
+    const deadline = Date.now() + 4000;
+    while (!existsSync(seen) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(readFileSync(seen, 'utf8'), '/homes/pi pi');
+  } finally {
+    for (const added of process.listeners('exit').filter(one => !exits.includes(one))) process.off('exit', added);
+    for (const name of ['SLIMEMOLD_PYTHON', 'PI_CODING_AGENT_DIR']) {
+      if (name in before) process.env[name] = before[name]; else delete process.env[name];
+    }
+    rmSync(root, {recursive: true, force: true});
   }
 });
 

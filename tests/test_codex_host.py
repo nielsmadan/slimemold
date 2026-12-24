@@ -9,12 +9,12 @@ import subprocess
 import sys
 import sysconfig
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -95,9 +95,11 @@ def test_owned_root_can_drain_once(
     tool, peer = socket.socketpair()
     with tool, peer, registered(launch, monkeypatch):
         tool.settimeout(2)
+        assert launch.verified_session() is None
         for _ in range(2):
             launch.request(peer, "root")
             assert json.loads(tool.recv(128)) == {"status": "requested"}
+            assert launch.verified_session() == "root"
         assert isinstance(launch.child, Mock)
         launch.child.send_signal.assert_called_once_with(signal.SIGHUP)
 
@@ -508,6 +510,33 @@ def test_exact_tmux_server_and_pane(
 def test_uncertain_pane_target_is_not_absence(target: str) -> None:
     with pytest.raises(ValueError):
         pane_root(target, {})
+
+
+def test_a_drained_server_hands_its_verified_thread_to_the_launch_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = MagicMock(spec=subprocess.Popen, pid=42, returncode=None)
+    child.__enter__.return_value = child
+    noted: list[tuple[str, str | None]] = []
+
+    def serve(launch: host.Launch, _: object) -> int:
+        launch.draining = Mock(session="root")
+        child.returncode = 0
+        return 0
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "alder")
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "1" * 8)
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    monkeypatch.setattr(host, "control_listener", lambda _: nullcontext())
+    monkeypatch.setattr(host.Launch, "serve", serve)
+    monkeypatch.setattr(
+        "slimemold.launch_records.notify",
+        lambda action, member, _: noted.append((action, member.session)),
+    )
+    args = ["app-server", "--listen", f"unix://{REMOTE}"]
+    assert host.run_server("codex", args, REMOTE, tmp_path / "channel") == 0
+    assert noted == [("start", None), ("end", "root")]
 
 
 def test_server_launch_keeps_original_codex_args_and_scopes_tool_to_channel(tmp_path: Path) -> None:

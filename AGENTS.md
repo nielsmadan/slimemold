@@ -48,6 +48,9 @@ workflow call, covered by `tests/test_release.py`.
   request list, the dispatch store and the session view, and only reads.
   `waiting.py` holds what waits for the maintainer: the poll collects it (`waiting.json`), and
   `work` and the digest read it through the same function.
+  `recorded_sessions.py` is `sessions --recorded`: it lists sessions only from IDs Slime Mold stored
+  (launch records and the dispatch store), because its reader deletes sessions. A doubtful row is
+  left out and named in `problems`.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues

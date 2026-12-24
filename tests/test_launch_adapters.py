@@ -78,7 +78,8 @@ def ended_member(launch: records.Launch, kind: records.Kind) -> dict[str, object
 def test_claude_host_recording_does_not_change_child_exit(tmp_path: Path, recordable: bool) -> None:
     kind = records.Kind.CLAUDE
     env = fixture_env(tmp_path, kind.harness, "1" * 32) | {
-        "FIXTURE_MEMBER": kind if recordable else ""
+        "FIXTURE_MEMBER": kind if recordable else "",
+        "CLAUDE_CONFIG_DIR": "/homes/claude",
     }
     launch = records.identity(env, kind)
     assert launch is not None
@@ -91,7 +92,7 @@ def test_claude_host_recording_does_not_change_child_exit(tmp_path: Path, record
         return
     record = ended_member(launch, kind)
     assert record["member"] == "claude"
-    assert record["session_id"] == "native-1"
+    assert (record["session_id"], record["home"]) == ("native-1", "/homes/claude")
 
 
 CLAUDE_WHERE_NAMES_RESOLVE_SLOWLY = """

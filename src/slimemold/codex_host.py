@@ -220,6 +220,9 @@ class Launch:
         self.terminal = terminal
         self.dispatched = dispatch is not None
 
+    def verified_session(self) -> str | None:
+        return self.draining.session if self.draining is not None else None
+
     def log_shutdown(self, problem: str | None) -> None:
         if problem is not None and self.shutdown_problem != problem:
             print(f"slimemold: Codex spore close {problem}", file=sys.stderr, flush=True)
@@ -431,7 +434,12 @@ def run_server(binary: str, args: Sequence[str], path: Path, channel: Path) -> i
         subprocess.Popen(server_args(args, channel), executable=binary, env=env) as child,
     ):
         launch = Launch(child, path, binding_store(env), env, dispatch_host(path, os.environ))
-        with forward_stop(launch.stop), watch_child(Kind.CODEX_SERVER, child, os.environ):
+        with (
+            forward_stop(launch.stop),
+            watch_child(
+                Kind.CODEX_SERVER, child, os.environ, session_at_end=launch.verified_session
+            ),
+        ):
             return launch.serve(listener)
 
 

@@ -65,6 +65,37 @@ def test_end_does_not_replace_another_member_or_its_first_end(tmp_path: Path) ->
     assert records.read_member(launch.file(SERVER))["ended_at"] == at + 2
 
 
+def test_an_end_adds_the_session_only_where_the_start_named_none(tmp_path: Path) -> None:
+    launch = workspace(tmp_path)
+    at = int(STAMP.timestamp())
+    records.started(launch, SERVER, TABLE)
+    records.ended(launch, replace(SERVER, session="thread-1"), at + 1)
+    assert records.read_member(launch.file(SERVER))["session_id"] == "thread-1"
+    named = replace(SERVER, id="5" * 32, session="thread-1")
+    records.started(launch, named, TABLE)
+    records.ended(launch, replace(named, session="thread-2"), at + 1)
+    assert records.read_member(launch.file(named))["session_id"] == "thread-1"
+
+
+@pytest.mark.parametrize(
+    ("value", "recorded"),
+    [
+        ("/homes/codex", "/homes/codex"),
+        ("homes/codex", None),
+        ("/homes/a/../b", None),
+        ("/" + "x" * 2000, None),
+    ],
+)
+def test_a_record_names_the_absolute_home_of_its_own_harness(
+    tmp_path: Path, value: str, recorded: str | None
+) -> None:
+    env = metadata(tmp_path, CODEX_ID) | {"CODEX_HOME": value, "CLAUDE_CONFIG_DIR": "/homes/claude"}
+    launch = records.identity(env, SERVER.kind)
+    assert launch is not None
+    records.started(launch, SERVER, TABLE)
+    assert records.read_member(launch.file(SERVER))["home"] == recorded
+
+
 def test_delayed_end_cannot_mark_a_member_with_reused_pids(tmp_path: Path) -> None:
     launch = workspace(tmp_path)
     replacement = replace(SERVER, id="4" * 32)
@@ -247,9 +278,11 @@ def test_watcher_dispatches_only_observed_lifecycle_events(
     child = Mock(spec=subprocess.Popen, pid=SERVER.child, returncode=None)
     spawn_recorder = Mock(return_value=Mock(spec=subprocess.Popen))
     monkeypatch.setattr(subprocess, "Popen", spawn_recorder)
-    with records.watch_child(SERVER.kind, child, env):
+    with records.watch_child(SERVER.kind, child, env, session_at_end=lambda: "thread-1"):
         child.returncode = returncode
-    assert [call.args[0][4] for call in spawn_recorder.call_args_list] == recorded_actions
+    calls = [call.args[0] for call in spawn_recorder.call_args_list]
+    assert [argv[4] for argv in calls] == recorded_actions
+    assert [argv[9:] for argv in calls] == [[], ["thread-1"]][: len(calls)]
 
 
 def test_harness_child_keeps_normal_environment_only(tmp_path: Path) -> None:
