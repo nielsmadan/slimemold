@@ -229,3 +229,23 @@ def test_empty_prompt_is_recognized_with_any_footer(
 def test_prompt_needs_its_closing_rule(below: str) -> None:
     screen = f"{'─' * 30}\n>\n{below}\n"
     assert prompt_row(screen.encode(), b"2|1\n") is None
+
+
+HINT = "\x1b[90mAuto mode: safe commands approved (shift+tab to cycle)\x1b[39m"
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (HINT, 1),
+        ("", 1),
+        ("\x1b[38;5;90mdraft\x1b[39m", None),
+        ("\x1b[90m\x1b[39mdraft", None),
+        ("dra\x1b[90mft from history\x1b[39m", None),
+        ("Auto mode: safe commands approved (shift+tab to cycle)", None),
+    ],
+)
+def test_grey_hint_is_no_draft(typed: str, expected: int | None) -> None:
+    rule = f"\x1b[90m{'─' * 30}"
+    screen = f"{rule}\n\x1b[94m>\x1b[39m {typed}\n{rule}\n\x1b[39mAG | example-model\n"
+    assert prompt_row(screen.encode(), b"2|1\n") == expected

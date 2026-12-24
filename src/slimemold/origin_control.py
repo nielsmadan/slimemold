@@ -159,13 +159,28 @@ def refusal(output: bytes, *, attached: int) -> str | None:
     return "the worker's terminal or input line changed during the check; retry"
 
 
+def without_hints(screen: str) -> str:
+    """The screen as plain text, without what is drawn in grey, except for rules."""
+    kept, grey = [], False
+    for index, part in enumerate(re.split(r"\x1b\[([0-9;]*)m", screen)):
+        if index % 2 == 0:
+            kept.append(re.sub(r"[^\n─]", "", part) if grey else part)
+            continue
+        for code in re.sub(r"[34]8;(?:5;\d+|2;\d+;\d+;\d+)", "38", part).split(";"):
+            if code == "90":
+                grey = True
+            elif code in ("", "0") or re.fullmatch(r"3\d|9[1-7]", code):
+                grey = False
+    return "".join(kept)
+
+
 def prompt_row(screen: bytes, cursor: bytes) -> int | None:
     report = re.fullmatch(rb"2\|([0-9]{1,3})\n", cursor)
     if report is None or (row := int(report[1])) == 0:
         return None
-    lines = screen.decode("utf-8", errors="replace").split("\n")
+    lines = without_hints(screen.decode("utf-8", errors="replace")).split("\n")
     box = "\n".join(lines[row - 1 : row + 2])
-    return row if re.fullmatch(r"─{20,}\n>\n─{20,}", box) else None
+    return row if re.fullmatch(r"─{20,}\n> *\n─{20,}", box) else None
 
 
 def guard(witness: TerminalWitness, *, attached: int, row: int | None = None) -> str:
@@ -210,7 +225,7 @@ def send_quit(
 ) -> None:
     pane = witness.pane.pane.decode("ascii")
     require_owned(witness, control, deadline)
-    screen = control.query(witness.socket, ("capture-pane", "-p", "-t", pane), deadline)
+    screen = control.query(witness.socket, ("capture-pane", "-p", "-e", "-t", pane), deadline)
     cursor = control.query(
         witness.socket,
         ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}"),
