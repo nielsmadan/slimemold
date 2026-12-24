@@ -19,7 +19,7 @@ from slimemold.clock_io import JSON, child_environment
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request
 from slimemold.dispatch_observation import read_report
-from slimemold.layout import HOME_KEYS, read_source, required_string
+from slimemold.layout import HOME_KEYS, read_source, required_string, with_approval
 from slimemold.origin_observer import OriginObserver, OriginProgram
 from slimemold.pi_spawn import PiSpawner, terminal_socket_name
 from slimemold.sync import Settings, load_settings, replace_file
@@ -119,7 +119,7 @@ def configured_wrapper(settings: Settings, harness: str) -> Path:
 
 
 def prepare_role(directory: Path, root: Path, name: str) -> Path:
-    layers = (Path("AGENTS.md"), Path("spores/AGENTS.md"))
+    layers = with_approval(root, (Path("AGENTS.md"), Path("spores/AGENTS.md")))
     prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
     # Concurrent preparations may read different revisions of the role.
     revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
