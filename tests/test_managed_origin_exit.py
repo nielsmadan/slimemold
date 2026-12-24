@@ -374,6 +374,26 @@ def test_interrupted_controller_leaves_the_send_uncertain(
     worker.terminal.assert_no_quit()
 
 
+@pytest.mark.parametrize("error", [TimeoutError("reply lost"), OSError("disconnected")])
+def test_send_that_fails_after_the_claim_is_uncertain_and_not_repeated(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, error: OSError
+) -> None:
+    sends: list[str] = []
+
+    def lose_reply(*_: object, claim: Callable[[], str | None], **_checks: object) -> str:
+        assert claim() is None
+        sends.append("quit")
+        raise error
+
+    monkeypatch.setattr(close, "request_quit", lose_reply)
+    monkeypatch.setattr(close, "EXIT_SECONDS", 0)
+    first = worker.end()
+    assert (first.submission, first.exited) == ("submitting", False)
+    assert "may already have been sent" in first.detail
+    assert worker.end() == first
+    assert sends == ["quit"]
+
+
 def test_lead_that_changes_before_the_send_gets_no_input(worker: Worker) -> None:
     leads = iter(["lead", "other"])
     result = worker.end(caller=lambda: next(leads))
