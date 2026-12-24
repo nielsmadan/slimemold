@@ -8,6 +8,7 @@ import pytest
 from slimemold import cli, github, pull_list, reviewed_merges
 from slimemold.alerts import Alert, Retained
 from slimemold.clock_io import Services
+from slimemold.poll import ReviewAnswers
 from test_github import NODE
 
 HEADING = "Merged without review by Pat (Jr.) after an independent review"
@@ -39,6 +40,21 @@ def block(first: str = "No", last: str = "Yes", note: str = "details") -> str:
             "✅ **QA:** checked\\",
             f"⚠️ **Look closer:** {last} {note}",
         ]
+    )
+
+
+def short_block(first: str = "No", after: str = "") -> str:
+    return (
+        "\r\n".join(
+            [
+                "## Reviewed",
+                "",
+                f"✅ **For Pat (Jr.):** {first} — reason\\",
+                "✅ **What:** change and reason\\",
+                "✅ **Checked:** independent, zero findings; Head 0123abc",
+            ]
+        )
+        + after
     )
 
 
@@ -444,3 +460,66 @@ def test_bad_list_state_is_reported_and_left_for_repair(
     path.write_text(json.dumps(value))
     assert clock.poll() == 1
     assert json.loads(path.read_text()) == value
+
+
+def test_three_line_block_is_listed_whenever_the_maintainer_answer_is_no(
+    clock: Clock,
+) -> None:
+    clock.enable()
+    assert clock.poll() == 0
+    clock.pages = [
+        [
+            merge(3, short_block()),
+            merge(4, short_block(first="Yes")),
+            merge(5, short_block(after="\r\n")),
+            merge(6, short_block(after="\r\n\r\n### Detail\r\n")),
+            merge(7, short_block(first="Nobody")),
+            merge(8, short_block(), "dependency-bot"),
+        ]
+    ]
+    assert clock.poll() == 0
+    assert clock.digest(2)[2:] == [
+        HEADING,
+        "project: #3, #5, #6",
+        "project: no readable summary on #7",
+    ]
+    assert pull_list.load(clock.state / pull_list.NAME, "dev")
+    listed = json.loads((clock.state / pull_list.NAME).read_text())["repos"]["org/project"]
+    assert {
+        p["number"]: (p["answers"], p["maintainer_text"], p["look_closer_text"])
+        for p in listed["pulls"]
+        if p["number"] in (3, 4)
+    } == {
+        3: ({"maintainer": False, "look_closer": None}, "No — reason", None),
+        4: ({"maintainer": True, "look_closer": None}, "Yes — reason", None),
+    }
+
+
+def lines(*names: str) -> str:
+    marked = {"For": "For Pat (Jr.):** Yes", "Look closer": "Look closer:** No"}
+    rows = (f"✅ **{marked.get(name, name + ':** text')}\\" for name in names)
+    return "\n".join(["## Reviewed", "", *rows])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        lines("For", "What", "Checked", "Look closer"),
+        lines("For", "What", "Checked", "QA"),
+        lines("For", "What", "Why", "Checked"),
+        lines("For", "Checked", "What"),
+        lines("For", "What", "Review", "Findings", "QA", "Look closer"),
+        lines("For", "What", "Checked").replace("✅ **Checked", "**Checked"),
+        lines("For", "What", "Checked") + "\nand a fourth line",
+        "preamble\n" + lines("For", "What", "Checked"),
+    ],
+)
+def test_block_that_mixes_or_breaks_the_forms_is_unreadable(body: str) -> None:
+    assert reviewed_merges.summary(body, "Pat (Jr.)") is None
+
+
+@pytest.mark.parametrize("end", ["", "\n", "\n\nmore", "\n  \n**Look closer:** Yes", "\n  "])
+def test_three_line_block_ends_at_a_blank_line_or_the_end(end: str) -> None:
+    assert reviewed_merges.answers(lines("For", "What", "Checked") + end, "Pat (Jr.)") == (
+        ReviewAnswers(maintainer=True, look_closer=None)
+    )

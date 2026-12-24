@@ -17,6 +17,7 @@ PREFIX = 8192
 MAX_LABEL = 64
 MARK = r"^(?:✅|⚠️) +\*\*"
 MIDDLE = ("What", "Why", "Review", "Findings", "QA")
+BLOCK_END = r"[^\n]*+(?=\n[ \t]*+(?:\n|\Z)|\Z)"
 
 
 def load_label(path: Path) -> str | None:
@@ -30,24 +31,31 @@ def load_label(path: Path) -> str | None:
     return label
 
 
-def summary(body: object, label: str) -> tuple[ReviewAnswers, str, str] | None:
+def summary(body: object, label: str) -> tuple[ReviewAnswers, str, str | None] | None:
     if not isinstance(body, str):
         return None
     prefix = body[: PREFIX + 1].encode("utf-8", errors="replace")
     text = prefix[:PREFIX].decode("utf-8", errors="ignore")
     if len(prefix) > PREFIX:
         text += "…"  # A cut in the middle of an answer is not a word boundary.
-    rows = (
-        MARK + re.escape(f"For {label}") + answer("first"),
+    text = text.replace("\r\n", "\n")
+    first = MARK + re.escape(f"For {label}") + answer("first")
+    seven = (
+        first,
         *(MARK + name + r":\*\*" for name in MIDDLE),
         MARK + "Look closer" + answer("last"),
     )
-    pattern = r"\A## Reviewed\n\n" + r"[^\n]*\n".join(rows)
-    match = re.match(pattern, text.replace("\r\n", "\n"), re.MULTILINE)
+    three = (first, MARK + r"What:\*\*", MARK + r"Checked:\*\*" + BLOCK_END)
+    match = opening(seven, text) or opening(three, text)
     if match is None:
         return None
-    found = ReviewAnswers(match["first"] == "Yes", match["last"] == "Yes")
-    return found, written(match["first_line"]), written(match["last_line"])
+    last, last_line = (match.groupdict().get(name) for name in ("last", "last_line"))
+    found = ReviewAnswers(match["first"] == "Yes", None if last is None else last == "Yes")
+    return found, written(match["first_line"]), None if last_line is None else written(last_line)
+
+
+def opening(rows: Sequence[str], text: str) -> re.Match[str] | None:
+    return re.match(r"\A## Reviewed\n\n" + r"[^\n]*\n".join(rows), text, re.MULTILINE)
 
 
 def answer(name: str) -> str:
@@ -155,7 +163,10 @@ def refresh(  # noqa: PLR0913
             and name in previous
             and m.at > after
             and m.author == settings.dev
-            and (m.answers is None or (not m.answers.maintainer and m.answers.look_closer))
+            and (
+                m.answers is None
+                or (not m.answers.maintainer and m.answers.look_closer is not False)
+            )
         ]
         by_number = {i.number: i for i in (*waiting, *fresh)}
         through = max([after, *(m.at for m in snapshot.merges)])
