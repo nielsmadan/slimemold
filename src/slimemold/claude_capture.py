@@ -141,7 +141,7 @@ def destination(parent: Path, homes: Iterable[Path]) -> Path:
             or any(inside(spot, home) for home in homes)
         ):
             raise Refused(Reason.DESTINATION)
-    except OSError:
+    except (OSError, ValueError):
         raise Refused(Reason.DESTINATION) from None
     return spot
 
@@ -156,7 +156,7 @@ def transcript_file(live: Live, home: Path) -> tuple[Path, BinaryIO]:
         ):
             raise Refused(Reason.TRANSCRIPT_PATH)
         source = open_regular(path)
-    except OSError:
+    except (OSError, ValueError):
         raise Refused(Reason.TRANSCRIPT_PATH) from None
     return path, source
 

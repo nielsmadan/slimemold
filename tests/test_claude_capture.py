@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import io
 import json
 import os
 import signal
@@ -504,11 +505,52 @@ def test_a_transcript_that_changes_under_the_copy_is_refused(
     fleet.refused(Reason.TRANSCRIPT_CHANGED)
 
 
+def test_a_transcript_swapped_for_a_link_to_itself_is_refused(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def swap() -> None:
+        kept = fleet.transcript.rename(fleet.transcript.with_name("kept"))
+        fleet.transcript.symlink_to(kept)
+
+    during_copy(monkeypatch, swap)
+
+    fleet.refused(Reason.TRANSCRIPT_CHANGED)
+
+
+def test_the_copy_is_private_while_it_is_written(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modes: list[int] = []
+    during_copy(
+        monkeypatch,
+        lambda: modes.extend(
+            stat.S_IMODE(path.stat().st_mode) for path in fleet.parent.rglob("*.jsonl")
+        ),
+    )
+    previous = os.umask(0)
+    try:
+        fleet.capture()
+    finally:
+        os.umask(previous)
+
+    assert modes == [0o600]
+
+
+def test_a_file_already_at_the_copy_path_is_not_written_over(tmp_path: Path) -> None:
+    taken = tmp_path / "transcript.jsonl"
+    taken.write_text("kept")
+
+    with pytest.raises(FileExistsError):
+        claude_capture.seal(io.BytesIO(FINISHED), taken)
+
+    assert taken.read_text() == "kept"
+
+
 def test_a_transcript_that_shrinks_behind_the_cut_is_refused(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fleet.write(FINISHED + lines(*[PROMPT] * 4000))
-    during_copy(monkeypatch, lambda: os.truncate(fleet.transcript, 100_000))
+    during_copy(monkeypatch, lambda: os.truncate(fleet.transcript, 200_000))
 
     fleet.refused(Reason.TRANSCRIPT_CHANGED)
 
@@ -593,6 +635,14 @@ def test_a_reporter_problem_after_the_copy_still_says_to_try_again(fleet: Fleet)
     fleet.problems = [[], ["an old record"]]
 
     fleet.refused(Reason.REPORTER_PROBLEMS)
+
+
+def test_one_bad_record_beside_the_sessions_own_is_refused(fleet: Fleet) -> None:
+    fleet.reports = [[fleet.record, {"protocol": 2}]]
+
+    refusal = fleet.refused(Reason.REPORTER_PROBLEMS)
+
+    assert str(refusal).endswith("First: the reporter returned an invalid session")
 
 
 def test_a_reporter_problem_is_refused_with_its_first_words(fleet: Fleet) -> None:
@@ -760,6 +810,10 @@ def elsewhere(fleet: Fleet, case: str) -> str:
             path = os.path.relpath(fleet.transcript)
         case "missing":
             path = folder / name
+        case "nul":
+            path = f"{folder}\x00/{name}"
+        case "lone surrogate":
+            path = f"{folder}\ud800/{name}"
         case "fifo":
             path = folder / name
             os.mkfifo(path)
@@ -779,6 +833,8 @@ def elsewhere(fleet: Fleet, case: str) -> str:
         "linked directory out of the home",
         "relative",
         "missing",
+        "nul",
+        "lone surrogate",
         "fifo",
     ],
 )
@@ -805,7 +861,18 @@ def test_a_claude_home_reached_through_a_link_is_accepted(fleet: Fleet) -> None:
 
 @pytest.mark.parametrize(
     "case",
-    ["claude", "codex", "pi", "below", "linked parent", "linked home", "missing", "file"],
+    [
+        "claude",
+        "codex",
+        "pi",
+        "below",
+        "linked parent",
+        "linked home",
+        "missing",
+        "file",
+        "nul",
+        "lone surrogate",
+    ],
 )
 def test_an_unusable_destination_is_refused(fleet: Fleet, case: str) -> None:
     below = fleet.homes["codex"] / "kept"
@@ -824,6 +891,10 @@ def test_an_unusable_destination_is_refused(fleet: Fleet, case: str) -> None:
             parent = fleet.root / "absent"
         case "file":
             parent = taken
+        case "nul":
+            parent = fleet.root / "a\x00b"
+        case "lone surrogate":
+            parent = fleet.root / "a\ud800b"
         case _:
             parent = fleet.homes[case]
     before = sorted(fleet.root.rglob("*"))
