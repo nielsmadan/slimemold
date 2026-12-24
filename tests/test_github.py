@@ -1137,5 +1137,5 @@ def test_a_repository_is_not_changed_by_marking_its_refused_commits() -> None:
     reply = copy.deepcopy(REPLY)
     refused(MAIN_ROLLUP, HEAD_ROLLUP)(reply)
     before = copy.deepcopy(reply)
-    github.snapshot(reply)
+    github.repository(reply, github.first_page)
     assert reply == before

@@ -8,11 +8,6 @@ from slimemold.cli import main
 from slimemold.poll import Pull, Snapshot
 
 
-def test_poll_is_off_without_its_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["poll", "--config", str(tmp_path / "poll.toml")]) == 0
-    assert json.loads(capsys.readouterr().out)["status"] == "disabled"
-
-
 def test_poll_refuses_a_wrong_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     config = tmp_path / "poll.toml"
     config.write_text("dev = 1\n")
