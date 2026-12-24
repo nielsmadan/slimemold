@@ -1,10 +1,13 @@
 import sqlite3
+import subprocess
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.attempt_members import PinnedLaunch, ProcessPin
-from slimemold.attempt_readiness import reports_generation
+from slimemold.attempt_readiness import local_rows, report_problems, reports_generation
+from slimemold.clock_io import JSON
 from slimemold.dispatch import checked_id, transaction
 from slimemold.dispatch_observation import read_report, report_environment, store_identity
 from slimemold.launch_records import Kind, identity
@@ -110,6 +113,52 @@ def native_matches(
     return reports_generation(
         lambda args: read_report(args, native_env, remaining), "codex", session, pin
     )
+
+
+REPORT_SECONDS = 5.0
+
+
+def report_gap(report: JSON, session: str) -> str | None:
+    if report_problems(report):
+        return (
+            "HooklineSinker's session report has problems, "
+            "and the worker's host cannot close until it is clean"
+        )
+    if any(row["session"]["id"] == session for row in local_rows(report, "codex")):
+        return None
+    return (
+        "HooklineSinker has no record of the worker's session, "
+        "and the worker's host cannot close without one"
+    )
+
+
+def close_gap(directory: Path, reference: str, env: Mapping[str, str]) -> str | None:
+    # `reference` is an attempt ID or its finish receipt.
+    try:
+        with transaction(directory, initialize=False, read_only=True) as db:
+            row = db.execute(
+                "SELECT r.session FROM attempt_readiness r JOIN attempt_launches l USING(attempt_id) "
+                "LEFT JOIN attempt_finishes f USING(attempt_id) "
+                "WHERE l.harness='codex' AND ? IN (r.attempt_id, f.receipt)",
+                (reference,),
+            ).fetchone()
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    if row is None:
+        return None
+    deadline = time.monotonic() + REPORT_SECONDS
+    try:
+        report = read_report(
+            ("hooklinesinker", "sessions", "--json"),
+            report_environment(env),
+            lambda: max(0.0, deadline - time.monotonic()),
+        )
+        return report_gap(report, row[0])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        return (
+            "HooklineSinker's session report cannot be read, "
+            "and the worker's host cannot close without it"
+        )
 
 
 def dispatch_host(endpoint: Path, env: Mapping[str, str]) -> DispatchHost | None:

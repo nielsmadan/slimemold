@@ -187,7 +187,12 @@ def invoke_close(case: Case, parent: int, receipt: str) -> subprocess.CompletedP
 
 
 def invoke_spore(
-    case: Case, parent: int, *args: str, partial: bool = False, state_root: Path | None = None
+    case: Case,
+    parent: int,
+    *args: str,
+    partial: bool = False,
+    state_root: Path | None = None,
+    tools: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     snapshot = [
         (pid, p.parent, p.start.isoformat(), p.executable) for pid, p in case.worker.table.items()
@@ -207,7 +212,7 @@ def invoke_spore(
         ],
         env={
             "HOME": root,
-            "PATH": os.defpath,
+            "PATH": os.defpath if tools is None else f"{tools}{os.pathsep}{os.defpath}",
             "XDG_STATE_HOME": root,
             "XDG_CONFIG_HOME": root,
             "XDG_DATA_HOME": root,
@@ -1011,6 +1016,103 @@ def test_native_report_refuses_oversize_or_timeout(
     deadline = time.monotonic() + budget
     with pytest.raises(error, match=reason):
         read_report((sys.executable, "-I", "-c", code), {}, lambda: host.time_left(deadline))
+
+
+def fake_hooklinesinker(root: Path, output: str) -> Path:
+    tools = root / "tools"
+    tools.mkdir(exist_ok=True)
+    (tools / "report").write_text(output)
+    command = tools / "hooklinesinker"
+    command.write_text('#!/bin/sh\ntest "$*" = "sessions --json" && cat "${0%/*}/report"\n')
+    command.chmod(0o700)
+    return tools
+
+
+def session_report(*sessions: JSON, problems: tuple[JSON, ...] = ()) -> str:
+    return json.dumps({"protocol": 1, "sessions": sessions, "problems": problems})
+
+
+NO_RECORD = (
+    "HooklineSinker has no record of the worker's session, "
+    "and the worker's host cannot close without one"
+)
+PROBLEMS = (
+    "HooklineSinker's session report has problems, "
+    "and the worker's host cannot close until it is clean"
+)
+UNREADABLE = (
+    "HooklineSinker's session report cannot be read, and the worker's host cannot close without it"
+)
+
+GAPS: dict[str, tuple[Callable[[JSON], str], str]] = {
+    "expired": (lambda row: session_report(), NO_RECORD),
+    "another-session": (
+        lambda row: session_report({**row, "session": {"id": str(uuid4())}}),
+        NO_RECORD,
+    ),
+    "stopped-row": (lambda row: session_report({**row, "running": False}), NO_RECORD),
+    "problems": (lambda row: session_report(row, problems=({"message": "bad"},)), PROBLEMS),
+    "not-json": (lambda row: "no report", UNREADABLE),
+    "incomplete": (lambda row: json.dumps({"protocol": 1, "sessions": [row]}), UNREADABLE),
+    "malformed-row": (lambda row: session_report({**row, "session": None}), UNREADABLE),
+}
+
+
+def requested_reply(
+    case: Case, command: str, tools: Path | None
+) -> tuple[list[str], dict[str, object]]:
+    target = case.receipt if command == "close" else case.worker.attempt
+    reply = invoke_spore(case, 50, command, target, tools=tools)
+    assert reply.returncode == 0, reply.stderr
+    body = json.loads(reply.stdout)
+    assert body["state"] == "requested"
+    lines = [line for line in reply.stderr.splitlines() if "HooklineSinker" in line]
+    if command == "close":
+        assert reply.stderr.splitlines() == lines
+    return lines, body
+
+
+@pytest.mark.parametrize("command", ["close", "retire"])
+@pytest.mark.parametrize("gap", GAPS)
+def test_requested_codex_close_says_why_the_host_cannot_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, gap: str
+) -> None:
+    case = codex_case(tmp_path, monkeypatch, finished=command == "close")
+    bind_lead(case, 50, "lead")
+    output, reason = GAPS[gap]
+    lines, body = requested_reply(
+        case, command, fake_hooklinesinker(tmp_path, output(case.worker.report))
+    )
+    assert lines == [f"slimemold spore {command}: {reason}"]
+    assert set(body) == (
+        {"receipt", "state"} if command == "close" else {"attempt", "receipt", "state", "queued"}
+    )
+
+
+@pytest.mark.parametrize("command", ["close", "retire"])
+def test_requested_codex_close_with_a_record_says_nothing_about_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    case = codex_case(tmp_path, monkeypatch, finished=command == "close")
+    bind_lead(case, 50, "lead")
+    tools = fake_hooklinesinker(tmp_path, session_report(case.worker.report))
+    assert requested_reply(case, command, tools)[0] == []
+
+
+def test_missing_hooklinesinker_does_not_fail_a_close(case: Case) -> None:
+    bind_lead(case, 50, "lead")
+    assert requested_reply(case, "close", None)[0] == [f"slimemold spore close: {UNREADABLE}"]
+
+
+def test_queued_close_says_nothing_about_an_expired_record(case: Case, tmp_path: Path) -> None:
+    bind_lead(case, 50, "lead")
+    assert invoke_close(case, 50, case.receipt).returncode == 0
+    with case.registered():
+        case.poll()
+    reply = invoke_spore(
+        case, 50, "close", case.receipt, tools=fake_hooklinesinker(tmp_path, session_report())
+    )
+    assert (json.loads(reply.stdout)["state"], reply.stderr) == ("accepted", "")
 
 
 def failed_codex(case: Case, *, joined: bool, marked: bool = True) -> tuple[str, str]:

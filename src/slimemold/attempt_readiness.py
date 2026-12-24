@@ -217,7 +217,7 @@ def live(launch: PinnedLaunch, *, phase: str = "readiness") -> dict[int, Process
     return table
 
 
-def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSON | None:
+def report_problems(report: JSON) -> list[object]:
     problems = report.get("problems")
     if (
         type(report.get("protocol")) is not int
@@ -225,14 +225,22 @@ def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSO
         or not isinstance(problems, list)
     ):
         raise ValueError("incomplete native session report")
-    require_clean("hooklinesinker sessions", "problems", problems)
+    return problems
+
+
+def local_rows(report: JSON, harness: str) -> list[JSON]:
+    return [
+        row
+        for row in rows(report, "sessions")
+        if row.get("agent") == harness and row.get("running") is True and row["remoteHost"] is None
+    ]
+
+
+def generation_row(report: JSON, harness: str, sid: str, pin: ProcessPin) -> JSON | None:
+    require_clean("hooklinesinker sessions", "problems", report_problems(report))
     candidates = []
     matches = []
-    for row in rows(report, "sessions"):
-        if row.get("agent") != harness or row.get("running") is not True:
-            continue
-        if row["remoteHost"] is not None:
-            continue
+    for row in local_rows(report, harness):
         proc, session = row["process"], row["session"]
         if not isinstance(proc, dict) or not isinstance(session, dict):
             raise TypeError("invalid native session report")
