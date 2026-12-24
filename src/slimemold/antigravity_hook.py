@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import time
 from collections.abc import Mapping
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from slimemold.antigravity_startup import (
     HOLD,
+    HOOK_PYTHON,
     STARTUP_ERRORS,
     STARTUP_FILE,
     consume_slot,
@@ -25,7 +27,18 @@ REPORT_SECONDS = 5
 def main() -> None:
     if not (slot := os.environ.get(STARTUP_FILE)):
         return
-    note = run(Path(slot), child_environment(os.environ))
+    pinned_is_gone = False
+    if os.path.isabs(python := os.environ.get(HOOK_PYTHON, "")):
+        # The registered command may name a runtime that a deploy has replaced since the launch.
+        pinned = {key: value for key, value in os.environ.items() if key != HOOK_PYTHON}
+        try:
+            os.execve(python, (python, "-I", "-m", "slimemold.antigravity_hook"), pinned)  # noqa: S606
+        except OSError:
+            pinned_is_gone = True
+    env = child_environment(os.environ)
+    if shutil.which("callboard", path=env.get("PATH", "")) is None:
+        return
+    note = run(Path(slot), env, usable=not pinned_is_gone)
     if note is not None:
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": note}}]}))
 
@@ -45,7 +58,7 @@ def read_event() -> JSON:
     return event if isinstance(event, dict) else fallback
 
 
-def run(slot: Path, env: Mapping[str, str]) -> str | None:
+def run(slot: Path, env: Mapping[str, str], *, usable: bool = True) -> str | None:
     event = read_event()
     if not root_startup_event(event):
         return None
@@ -53,7 +66,9 @@ def run(slot: Path, env: Mapping[str, str]) -> str | None:
         return HOLD
     home = Path(home_value)
     try:
-        runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
+        runtime_python(
+            Path(sys.prefix), Path(__file__), isolated=usable and bool(sys.flags.isolated)
+        )
     except StartHeld:
         with suppress(*STARTUP_ERRORS):
             consume_slot(home, slot)

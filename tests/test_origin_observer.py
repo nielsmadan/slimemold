@@ -18,6 +18,7 @@ import pytest
 from origin_observer_fixture import FixtureObserver, clock
 from slimemold import origin_observer as observer
 from slimemold.attempt_origin import OriginStart
+from slimemold.launch_stages import StagePaths, injected_command
 from slimemold.leftover_sessions import Generation
 from slimemold.origin_terminal import Identity, Pane, identity
 from slimemold.private_terminal import socket_id
@@ -185,6 +186,34 @@ def test_injected_stage_reads_empty_argv_slots_but_stops_before_brief() -> None:
     block = struct.pack("=i", 21) + b"/path/python\0\0" + b"\0".join(prefix) + b"\0"
     assert observer.injected_arguments(block + b"synthetic brief\0ENV=test\0") == prefix
     assert observer.injected_arguments(block + b"different brief\0") == prefix
+
+
+@pytest.mark.parametrize(
+    ("source", "accepted"),
+    [
+        ("/runtime/v1/lib/python3.13/site-packages/slimemold/launch.py", True),
+        ("/configured/wrapper", True),
+        ("/runtime/v2/lib/python3.13/site-packages/slimemold/launch.py", False),
+        ("/runtime/v1/lib/python3.13/site-packages/other/launch.py", False),
+        ("/runtime/v1/../v2/lib/python3.13/site-packages/slimemold/launch.py", False),
+    ],
+)
+def test_the_injected_stage_runs_the_wrapper_or_the_launcher_of_its_runtime(
+    source: str, accepted: bool
+) -> None:
+    launch = ("fleet-antigravity", "test-model", "medium", "/path/role.md", "--", "brief")
+    command = injected_command(
+        Path("/runtime/v1/bin/python"),
+        Path(source),
+        "antigravity",
+        paths=StagePaths(*[Path("/fixture")] * 5),
+        env={},
+        handoff="{}",
+        args=(*launch[1:4], "--require-origin-ack", "--"),
+    )
+    fields = tuple(map(os.fsencode, command))
+    wrapper = Path("/configured/wrapper")
+    assert observer.matches_injected_stage(fields, wrapper, launch) is accepted
 
 
 def test_unsupported_platform_refuses_before_terminal_probe(

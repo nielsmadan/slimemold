@@ -1,5 +1,41 @@
-# Use the launcher core from an installation wrapper
+# How the launcher works
 
+`python -I -m slimemold.launch` is the launcher an installation should use. The README describes
+[its file, wrappers and exits](../README.md#the-launcher). It runs in three processes, each
+replacing the one before, and the code is the same for every harness:
+
+1. **Start** (`start` in `launch.py`) resolves the runtime's directory once and executes that
+   runtime's own Python on the packaged `launch.py`.
+2. **Prepare** checks that it runs isolated in the resolved runtime, reads the launcher file, asks
+   the clock policy, checks the arguments, the home, the programs on `PATH` and the store, and executes the injector with
+   the third stage as its command. Without an injector, and for the remote Codex UI, it executes
+   the third stage directly.
+3. **Finish** checks that the runtime, the launcher file, the arguments and the store variable are
+   what they were before the injection, then builds the environment and executes the harness.
+
+What the injector must not replace travels in the private arguments of the third stage: the
+caller's process variables, the terminal pair, the paths, and digests of the launcher file and of
+the launch arguments. Secrets, and the variables under `pass`, travel only in the environment.
+
+For Antigravity, prepare also checks the hooks and the required settings and records the origin
+assignment; finish hands over to the same origin handshake that the wrapper API below uses. The
+origin observer accepts the third stage when it runs the `launch.py` of the runtime it names.
+`SLIMEMOLD_HOOK_PYTHON` tells the startup hook which interpreter the launch was pinned to. The
+hook moves to it at once, so the registered command can go through a link that deploys move. If
+that interpreter is gone, the worker is told to hold. The hook does nothing if `callboard` is not on
+`PATH`; prepare refuses such a launch, because the worker would never get its role.
+
+A dispatched worker also gets a hint for joining Callboard: `SLIMEMOLD_SPORE_HANDLE` and
+`SLIMEMOLD_SPORE_SESSION` on Pi, `SLIMEMOLD_CODEX_SPORE_STARTUP=1` on the Codex server.
+
+The launcher starts new sessions only; it has no form for a resume or a fork. The stages pass the
+arguments on unread, and `plan_launch` in `launcher.py` alone turns them into a command, an identity
+and join hints, so another form belongs there. An argument after the harness that starts with `-` is
+refused today and is free to select one.
+
+## Use the launcher core from an installation wrapper
+
+An installation whose wrappers need code of their own can call the parts directly.
 Slime Mold ships an opt-in Python API alongside the existing launch adapters. Installing it does
 not change which wrappers Bellhop calls. A wrapper still receives `MODEL EFFORT PROMPT_FILE` and
 the harness-specific tail from Bellhop. This API is for those managed starts, not interactive
@@ -77,87 +113,26 @@ Antigravity uses a separate two-stage API because the injected process must be o
 it execs `agy`. It supports dispatched spore roles, not standing agents or resume. It does not
 establish readiness; the dispatcher still verifies the original conversation, delivery and answer.
 
-The wrapper is one file that runs three times. Its public `fleet-antigravity` alias resolves the
-pinned runtime and execs it on the wrapper, adding one marker before the public arguments:
+A wrapper with code of its own calls `prepare_antigravity` from `slimemold.antigravity_launch`
+before the injection and `exec_antigravity` after it, both under the resolved runtime's isolated
+interpreter. `prepare_antigravity` asks the clock policy, checks the arguments and the native home,
+records the origin assignment and returns an opaque handoff. Its paths are absolute. `app_home` is
+the canonical, private (0700) native home, separate from the account home. `state_home` is the
+shared XDG state root, not its `slimemold/clock` descendant. `fleet_root` is the installation's base
+for `~/<name>` paths in the fleet role text; its last folder name must match `<name>` so the hook
+can tell the worker which absolute path to use. `hooklinesinker` is the absolute executable to
+query, after its configured ingestion hook runs. `origin_env` is the original caller's environment.
+
+For a supervised launch the injector must execute this vector exactly (one value per placeholder,
+including empty terminal metadata and a single unsplit message):
 
 ```text
-<RUNTIME>/bin/python -I -B <RESOLVED_WRAPPER_SOURCE> --fleet-core-prepare MODEL EFFORT ROLE [--require-origin-ack] -- MESSAGE
+<RUNTIME>/bin/python -I -B <SOURCE> --fleet-core-injected antigravity <RUNTIME> <TMUX> <PANE> <ACCOUNT_HOME> <APP_HOME> <XDG_CONFIG_HOME> <XDG_DATA_HOME> <XDG_STATE_HOME> <HANDOFF> MODEL EFFORT ROLE --require-origin-ack -- MESSAGE
 ```
 
-Under that interpreter the wrapper calls one entry, for this stage and for the one after
-injection:
-
-```python
-from slimemold.antigravity_stages import InjectedStage, Installation, run_antigravity
-from slimemold.launcher import StartHeld
-
-
-def installation() -> Installation:
-    return Installation(
-        account_home=account_home,
-        app_home=app_home,
-        config_home=xdg_config_home,
-        data_home=xdg_data_home,
-        state_home=xdg_state_home,
-        fleet_root=role_catalog_root,
-        hooklinesinker=hooklinesinker_executable,
-    )
-
-
-def injector(paths: Installation):
-    return injector_argv_prefix, injector_environment
-
-
-def child_env(stage: InjectedStage):
-    return filtered_child_environment
-
-
-try:
-    run_antigravity(
-        sys.argv[1:],
-        os.environ,
-        source=resolved_wrapper_source,
-        installation=installation,
-        injector=injector,
-        child_env=child_env,
-    )
-except StartHeld as held:
-    sys.exit(held.exit_code)
-```
-
-`installation` runs before injection and before the policy check, so it must not touch the injector
-or the secret store. Take the account home from the bootstrap or the operating system, not from
-anything injected. All paths are absolute. `app_home` is the canonical, private (0700) native home,
-separate from the account home. `state_home` is the shared XDG state root, not its
-`slimemold/clock` descendant. `fleet_root` is the installation's base for `~/<name>` paths in the
-fleet role text. Its last folder name must match `<name>` so the hook can tell the worker which
-absolute path to use. `hooklinesinker` is the absolute executable to query, after its configured
-ingestion hook runs.
-
-`injector` runs only after the policy check admits the launch. Put profile validation and secret
-store selection here. It returns the argv that precedes the private command, starting with an
-absolute executable, and the injector's environment. A `StartHeld` aborts before it is called. The
-environment passed to `run_antigravity` in this stage must still carry the original caller's origin
-assignment and terminal identity.
-
-`child_env` runs only in the injected stage. It receives the runtime's Python, the account home,
-the native home, the XDG config and data roots, and `terminal_env`, which holds `TMUX` and
-`TMUX_PANE` when both were present and is empty otherwise.
-
-The core builds and reads the injected argv. For supervised launches the injector must exec it
-exactly (one value per placeholder, including empty terminal metadata and a single unsplit
-message):
-
-```text
-<RUNTIME>/bin/python -I -B <RESOLVED_WRAPPER_SOURCE> --fleet-core-injected antigravity <RUNTIME> <TMUX> <PANE> <ACCOUNT_HOME> <APP_HOME> <XDG_CONFIG_HOME> <XDG_DATA_HOME> <XDG_STATE_HOME> <HANDOFF> MODEL EFFORT ROLE --require-origin-ack -- MESSAGE
-```
-
-A private marker typed at the public alias arrives after the prepare marker, where the core refuses
-it. The handoff is an opaque string for trusted private argv, not a public flag or credential; do
-not log it, persist it, or let callers replace it.
-
-`slimemold.antigravity_launch` still exports `prepare_antigravity` and `exec_antigravity`, which
-`run_antigravity` calls, for wrappers that build and parse these vectors themselves.
+`<SOURCE>` is the resolved `launcher_source`, or the packaged `slimemold/launch.py` of that runtime.
+The launcher uses the same vector for every harness. The handoff is for trusted private argv, not a
+public flag or credential; do not log it, persist it, or let callers replace it.
 
 The installation owns account selection, XDG config/data, PATH, credentials, subscription, Git
 identity, sandbox and hook provisioning. The core restores the admitted native `HOME` and shared
@@ -213,11 +188,10 @@ uv run --locked python tests/fixtures/replay_antigravity.py dist/slimemold-$(uv 
 ```
 
 The replays use temporary runtimes, a synthetic policy result and injector, and fake harness
-binaries. The [minimal Antigravity consumer](../tests/fixtures/antigravity_stages_consumer.py) uses
-`run_antigravity`; the [two-function consumer](../tests/fixtures/antigravity_consumer.py) builds the
-private argv itself. The Antigravity replay runs both, checks that they inject the same vector and
-that the observer matches it, and checks the original role, exact claim and receipt, and fails closed on
-replay, a replacement root, a non-isolated hook, a bad ack and a policy hold. It does not activate a wrapper, read the live policy
-or load real credentials. For actual native CLI evidence, use a fresh, isolated installation
+binaries. The [Antigravity consumer](../tests/fixtures/antigravity_consumer.py) builds the private
+argv itself. Its replay checks that the observer matches that argv, checks the original role, exact
+claim and receipt, and fails closed on replay, a replacement root, a non-isolated hook, a bad ack
+and a policy hold. It does not activate a wrapper, read the live policy or load real credentials.
+For actual native CLI evidence, use a fresh, isolated installation
 fixture with the same loopback and network-isolation prerequisites as [the paired QA](origin-handoff.md#disposable-qa).
 Neither replay is the upgrade matrix for a replacement installation wrapper.

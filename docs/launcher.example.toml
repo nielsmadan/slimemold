@@ -1,0 +1,84 @@
+# The launcher file of one installation: ~/.config/slimemold/launcher.toml, or the file the wrapper
+# names with --config. It must be a regular file of yours, with one hard link, that nobody else can
+# write. An unknown key is an error. It holds names and paths, never a secret value.
+#
+# A path is absolute or starts with ~/, which means the account's home for every harness.
+
+# Where a held start leaves its line. Default: launch-holds.log in the clock's state root
+# (~/.local/state/slimemold). A start held before this file is read, or because it is damaged, is always
+# recorded there.
+hold_log = "~/Library/Logs/example/launch-holds.log"
+
+# The harness gets PATH as: path_first, the caller's absolute entries, path_last.
+# Default for path_last: /usr/bin, /bin, /usr/sbin, /sbin.
+path_first = ["/opt/example/bin"]
+path_last = ["/opt/example/tools", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+# More variables of the caller to pass on. These always pass: USER, LOGNAME, SHELL, LANG, TERM,
+# TMPDIR, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_CACHE_HOME, BELLHOP_RUNTIME_DIR,
+# BELLHOP_HOOKLINESINKER, everything that starts with LC_, and TMUX with TMUX_PANE when both are
+# set. HOME is the account's home.
+# Never name a credential here; those belong in required_secrets or optional_secrets.
+pass = ["EXAMPLE_REGION"]
+
+# Fixed variables for every harness. A value that starts with ~/ becomes a path in the account's home.
+[env]
+GIT_CONFIG_GLOBAL = "~/example/gitconfig"
+
+# The command that puts the secrets into the environment of the command after it. Leave the whole
+# table out to take the named secrets from the caller's environment instead.
+[injector]
+command = ["/bin/sh", "/opt/example/bin/with-secrets"]
+
+# The file the injector must read, and the variable that tells it so. The launcher sets the
+# variable, checks it again after the injection, and leaves it set for the harness.
+# Leave out both if the injector has no such file.
+store = "~/example/secrets.enc"
+store_variable = "EXAMPLE_SECRETS_FILE"
+# The store must not be any of these files, under any name.
+forbidden_stores = ["~/.config/example/personal.enc"]
+# true also refuses a caller whose store_variable already names this store. Keep it false if a
+# launched session may start another one: it carries the variable. Default: false.
+forbid_caller_store = false
+
+# Variables for the injector only.
+[injector.env]
+EXAMPLE_REQUIRE_SECRETS = "1"
+
+# One table per harness you use. Every harness gets the homes of all of them, except Antigravity's.
+# A caller that names another home than this one is refused.
+[claude]
+home = "~/example/homes/claude"
+required_secrets = ["EXAMPLE_GIT_TOKEN", "EXAMPLE_CLAUDE_TOKEN"]
+optional_secrets = ["EXAMPLE_SEARCH_KEY"]
+
+# These secrets reach the Codex server. The remote Codex UI never gets any.
+[codex]
+home = "~/example/homes/codex"
+required_secrets = ["EXAMPLE_GIT_TOKEN"]
+optional_secrets = ["EXAMPLE_SEARCH_KEY"]
+
+[pi]
+home = "~/example/homes/pi/agent"
+required_secrets = ["EXAMPLE_GIT_TOKEN"]
+
+[pi.env]
+EXAMPLE_PI_MODE = "worker"
+
+[antigravity]
+home = "~/example/homes/antigravity"
+required_secrets = ["EXAMPLE_GIT_TOKEN"]
+# The folder that ~/<its name> means in the text of a worker's role.
+fleet_root = "~/example"
+hooklinesinker = "/opt/example/bin/hooklinesinker"
+# The SessionStart command that .gemini/config/hooks.json must hold, exactly as written there.
+startup_hook = "/opt/example/slimemold/current/bin/python -I -m slimemold.antigravity_hook"
+
+# Settings that .gemini/antigravity-cli/settings.json must hold with exactly this value.
+[antigravity.required_settings]
+enableTerminalSandbox = true
+
+# Antigravity runs with HOME set to its own home, so name here what it would look for in yours.
+[antigravity.env]
+AGENT_HARNESS = "antigravity"
+EXAMPLE_KEY_FILE = "~/.config/example/key"

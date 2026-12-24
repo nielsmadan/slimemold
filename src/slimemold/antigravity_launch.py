@@ -85,6 +85,29 @@ def prepare_antigravity(  # noqa: PLR0913
 ) -> str:
     python = runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
     check_start(python, account_home)
+    return origin_handoff(
+        python,
+        args,
+        account_home=account_home,
+        app_home=app_home,
+        state_home=state_home,
+        fleet_root=fleet_root,
+        hooklinesinker=hooklinesinker,
+        origin_env=origin_env,
+    )
+
+
+def origin_handoff(  # noqa: PLR0913
+    python: Path,
+    args: Sequence[str],
+    *,
+    account_home: Path,
+    app_home: Path,
+    state_home: Path,
+    fleet_root: Path,
+    hooklinesinker: Path,
+    origin_env: Mapping[str, str],
+) -> str:
     launch = invocation(args)
     if not all(path.is_absolute() for path in (app_home, state_home, fleet_root, hooklinesinker)):
         raise ValueError("expected absolute Antigravity launch paths")

@@ -240,6 +240,12 @@ def prepare_launch(
 ) -> LaunchPlan:
     python = runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
     check_start(python, home)
+    return plan_launch(python, harness, args, runtime_dir=runtime_dir)
+
+
+def plan_launch(
+    python: Path, harness: str, args: Sequence[str], *, runtime_dir: Path | None = None
+) -> LaunchPlan:
     if harness not in ("claude", "codex", "pi"):
         raise ValueError("unknown harness")
     match args:

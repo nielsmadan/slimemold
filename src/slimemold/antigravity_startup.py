@@ -18,6 +18,7 @@ from slimemold.clock_io import JSON, rows
 from slimemold.leftover_sessions import Generation, positive_int
 
 STARTUP_FILE = "SLIMEMOLD_ANTIGRAVITY_STARTUP"
+HOOK_PYTHON = "SLIMEMOLD_HOOK_PYTHON"
 STARTUP_PREFIX = ".slimemold-antigravity-start-"
 STARTUP_LIMIT = 65536
 HOLD = (

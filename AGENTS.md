@@ -78,6 +78,11 @@ workflow call, covered by `tests/test_release.py`.
   transcript content, and no command calls it yet. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
   the copy.
+- Launcher: `launch.py` is the one route that starts a harness ([docs](docs/launcher.md));
+  `launcher_file.py` reads its TOML file, `launcher.py` holds the start check and the arguments of
+  Claude, Codex and Pi, `antigravity_profile.py` checks the Antigravity home. `launch_stages.py`
+  owns the injected argument vector, which `origin_observer.py` must recognize. `tests/launch_fixture.py`
+  runs it end to end in a disposable runtime with recorders in place of the harnesses.
 - Antigravity workers: `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured
   attempt, `attempt_origin_idle.py` decides whether the worker is idle, and `origin_control.py` is the
   only code that types into a worker's private terminal ([docs](docs/origin-handoff.md)).
