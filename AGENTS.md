@@ -91,6 +91,9 @@ workflow call, covered by `tests/test_release.py`.
 
 - Python 3.13, standard library only at runtime (`dependencies = []`). Ruff at 100 columns,
   strict mypy over `src` and `tests`, pytest turns warnings into errors.
+  `tests/conftest.py` puts stand-ins for the harnesses and for `stagedoor`, `callboard`, `bellhop`
+  and the other tools Slime Mold runs first on PATH, and a test that calls one fails. Give a test
+  its own fake instead. `HOME` is an empty directory unless a test sets it.
 - The watchdog never imports or links Slime Mold code. [docs/health-contract.md](docs/health-contract.md)
   is the whole interface between them: a compatible addition keeps `schema_version`, anything else
   raises it, and both sides change together.
