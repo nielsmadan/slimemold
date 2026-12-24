@@ -34,6 +34,7 @@ from slimemold import (
     attempt_start,
     callboard_routes,
     clock_install,
+    codex_dispatch,
     cycle,
     cycle_force,
     cycle_gate,
@@ -1918,7 +1919,14 @@ def run_spore_close(args: argparse.Namespace) -> int:
         print(f"slimemold spore close: {exc}", file=sys.stderr)
         return 1
     print(json.dumps({"receipt": args.receipt, "state": state}))
+    if state == "requested":
+        print_close_gap("close", directory, args.receipt)
     return 0
+
+
+def print_close_gap(command: str, directory: Path, reference: str) -> None:
+    if gap := codex_dispatch.close_gap(directory, reference, os.environ):
+        print(f"slimemold spore {command}: {gap}", file=sys.stderr)
 
 
 def retirement_caller(directory: Path, bindings: Path) -> Callable[[], str]:
@@ -2011,6 +2019,8 @@ def run_spore_retire(args: argparse.Namespace) -> int:
             "A host-queued close requires retirement support in the original host or adapter.",
             file=sys.stderr,
         )
+    if retirement.state == "requested":
+        print_close_gap("retire", directory, retirement.attempt)
     return status
 
 

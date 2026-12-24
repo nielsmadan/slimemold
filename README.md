@@ -971,6 +971,10 @@ controller verified that every original pinned process generation is gone. The c
 returns after one check. Retry with the same finish receipt while pending or after a restart.
 The current bound session of the same lead can recover the saved result.
 
+The Codex host can close a worker only while HooklineSinker reports the worker's session. While a
+Codex request is `requested`, `spore close` and `spore retire` read that report once and print one
+line on stderr if it has no record of the session, has problems or cannot be read.
+
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
 pinned process and native session before requesting its own graceful shutdown. A dispatched
 Pi spore stays in its original native session. Pi declines in-process switches and forks for
