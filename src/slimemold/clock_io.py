@@ -138,6 +138,7 @@ class Snapshot:
     blocked: str | None = None
     failed_before_ready: bool = False
     codex: bool = False
+    harness: str | None = None
 
 
 def confirmed_exit(
@@ -179,7 +180,9 @@ def snapshot(
             None,
         )
         if sid and own is not None:
-            return Snapshot(sid, seen, cause, codex=own.get("harness", configured) == "codex")
+            harness = own.get("harness")
+            codex = (harness or configured) == "codex"
+            return Snapshot(sid, seen, cause, codex=codex, harness=harness)
         return Snapshot(None, seen, cause, "live binding not confirmed reachable", codex=codex)
     if state == "failed" and sid not in seen and not any(s.get("agent") == agent for s in listed):
         reason = bound.get("detail")

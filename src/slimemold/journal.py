@@ -17,6 +17,7 @@ from slimemold.sync import replace_file
 DAY = 24 * 60 * 60
 MAX_TICK = 30 * 60
 STAMP = re.compile(r"[0-9]{8}-[0-9]{4}\.json")
+HARNESS = "old-harness"
 
 
 def message_id(value: object) -> str:
@@ -57,9 +58,16 @@ class Intent:
     attempt: int = 0
     notice_attempt: int = 0
     generation: CodexGeneration | None = None
+    harness: str | None = None
+
+    @property
+    def lacks_generation(self) -> bool:
+        return self.generation is None and self.harness in (None, "codex")
 
     def encode(self) -> str:
         data = asdict(self)
+        # An older build refuses a pending file with a field it does not know.
+        del data["harness"]
         if self.generation is None:
             del data["generation"]
         return json.dumps(data) + "\n"
@@ -73,7 +81,7 @@ class Intent:
         raw = json.loads(text)
         if isinstance(raw, dict):
             raw.setdefault("generation", None)
-        if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)}:
+        if not isinstance(raw, dict) or set(raw) != {f.name for f in fields(cls)} - {"harness"}:
             raise ValueError(f"invalid pending slot: {path}")
         if raw["generation"] is not None:
             value = raw["generation"]
@@ -123,7 +131,24 @@ class Journal:
 
     def pending(self, slot: Slot) -> Intent | None:
         path = self.file("pending", slot)
-        return Intent.load(path) if path.exists() else None
+        return self.noted(path.name, Intent.load(path)) if path.exists() else None
+
+    def note_harness(self, slot: Slot, intent: Intent) -> None:
+        note = {"session_id": intent.old, "harness": intent.harness}
+        replace_file(self.file(HARNESS, slot), json.dumps(note) + "\n", durable=True)
+
+    def noted(self, name: str, intent: Intent) -> Intent:
+        try:
+            note = json.loads((self.root / HARNESS / name).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return intent
+        if (
+            not isinstance(note, dict)
+            or note.get("session_id") != intent.old
+            or not isinstance(note.get("harness"), str)
+        ):
+            return intent
+        return replace(intent, harness=note["harness"])
 
     def pending_restarts(
         self,
@@ -149,7 +174,7 @@ class Journal:
                     Intent.load(path) if read_text is None else Intent.decode(read_text(path), path)
                 )
                 if intent.action == "restart" and intent.old is not None:
-                    yield intent
+                    yield self.noted(path.name, intent)
 
     def save(self, slot: Slot, intent: Intent) -> None:
         replace_file(self.file("pending", slot), intent.encode(), durable=True)
@@ -161,6 +186,7 @@ class Journal:
             durable=True,
         )
         self.file("pending", slot).unlink(missing_ok=True)
+        self.file(HARNESS, slot).unlink(missing_ok=True)
 
     def prepare_rollback(self, env: Mapping[str, str]) -> int:
         with tick_lock(self.root):
@@ -180,7 +206,7 @@ class Journal:
 
     def prune(self, now: float) -> list[str]:
         errors = []
-        for directory in (self.root / "fired", self.root / "pending"):
+        for directory in (self.root / "fired", self.root / "pending", self.root / HARNESS):
             if directory.exists():
                 for path in directory.iterdir():
                     agent, _, stamp = path.name.rpartition("__")
