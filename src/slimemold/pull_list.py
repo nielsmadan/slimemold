@@ -154,7 +154,7 @@ def reviewed(body: str | None, label: str | None) -> tuple[Answers, str | None, 
     return (
         Answers(answers.maintainer, answers.look_closer),
         shown(maintainer_line, LINE_LIMIT),
-        shown(look_closer_line, LINE_LIMIT),
+        None if look_closer_line is None else shown(look_closer_line, LINE_LIMIT),
     )
 
 

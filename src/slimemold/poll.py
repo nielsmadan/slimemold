@@ -206,7 +206,7 @@ class ReadDeadline(Exception):
 @dataclass(frozen=True)
 class ReviewAnswers:
     maintainer: bool
-    look_closer: bool
+    look_closer: bool | None
 
 
 @dataclass(frozen=True)
