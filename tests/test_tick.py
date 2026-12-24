@@ -402,6 +402,28 @@ def test_legacy_codex_record_without_teardown_evidence_defers(case: TickCase) ->
     assert case.backend.launches == []
 
 
+@pytest.mark.parametrize("live", [NEW, None], ids=["running", "start-failed"])
+def test_a_launch_for_another_slot_does_not_clear_a_codex_restart_without_teardown_evidence(
+    case: TickCase, live: str | None
+) -> None:
+    case.journal.save(case.slot, Intent("restart", OLD, True, "cb_0123456789ab"))
+    other = Slot(Job("test", "launch", case.slot.job.cron), case.slot.minute - 30)
+    case.backend.view = Snapshot(
+        live,
+        frozenset({live} if live else ()),
+        launch_cause(other, Intent("launch", None)),
+        failed_before_ready=live is None,
+        codex=True,
+    )
+    assert case.tick() == 0
+    waiting = json.loads(case.output[0])
+    assert (waiting["status"], waiting["reason"]) == (
+        "deferred",
+        "cannot establish previous Codex launch generation",
+    )
+    assert case.backend.launches == [] and not case.journal.fired(case.slot)
+
+
 class Bound(Fake):
     def __init__(self, before: str, configured: str) -> None:
         super().__init__()

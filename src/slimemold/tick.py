@@ -52,7 +52,7 @@ def unfinished_restart(
     return any(
         prior.old in view.seen
         or (prior.generation is not None and not teardown.gone(prior.generation))
-        or (view.codex and prior.generation is None)
+        or (view.codex and prior.lacks_generation)
         for prior in journal.pending_restarts(agent, apart_from=apart_from)
     )
 
@@ -233,16 +233,18 @@ class Dispatch:
         if intent is None:
             if slot.job.action == "launch" and view.live:
                 return Outcome("deferred", "previous run still active")
-            intent = Intent(slot.job.action, view.live)
+            intent = Intent(slot.job.action, view.live, harness=view.harness)
             if view.codex and view.live:
                 intent = replace(
                     intent, generation=self.backend.generation(slot.job.agent, view.live)
                 )
+            if intent.harness is not None:
+                self.journal.note_harness(slot, intent)
             self.journal.save(slot, intent)
         elif (
             intent.old
             and view.codex
-            and intent.generation is None
+            and intent.lacks_generation
             and not launched_for(slot, view.cause)
         ):
             if intent.old != view.live:
