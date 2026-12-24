@@ -2,9 +2,10 @@ import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, time
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, time, timedelta
 from pathlib import Path
+from typing import Any
 
 from slimemold import reviewed_merges, stale_pulls, task_list
 from slimemold.alerts import counted
@@ -27,6 +28,12 @@ DONE_ROOM = 700
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
 FILES_ROOM = 300
+SCALES = (1.0, 0.8, 0.6, 0.45, 0.3)
+WAITING_HEADING = "Waiting for you:"
+NOTHING_WAITING = "Nothing is waiting for you."
+LINKED = 150
+SHORTEST_TITLE = 20
+DAY_HOURS = 24
 UPDATES_ROOM = 250
 MERGES_ROOM = 450
 STALE_ROOM = 300
@@ -115,6 +122,7 @@ class Sources:
     stalled: Sequence[Overdue] | None = ()
     recovery_notices: tuple[str, ...] = ()
     recovery_seen: tuple[str, ...] = ()
+    waiting: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -346,13 +354,58 @@ def part(heading: str, lines: Sequence[str], room: int, more: str) -> tuple[list
     return [*([heading] if heading else []), *lines[:kept], *rest], kept
 
 
-def done_part(titles: Sequence[str]) -> tuple[list[str], list[str]]:
+def age(since: str | None, now: datetime) -> str:
+    if since is None:
+        return "age unknown"
+    passed = max(now.astimezone() - datetime.fromisoformat(since), timedelta())
+    hours = int(passed / timedelta(hours=1))
+    if hours < 1:
+        return "under 1 hour"
+    days = hours // DAY_HOURS
+    return counted(days, "day") if days else counted(hours, "hour")
+
+
+def waiting_line(item: Mapping[str, Any], now: datetime) -> str:
+    start = f"- {age(item['since'], now)}: {item['key']}"
+    link = item["url"]
+    end = f" {link}" if link and len(link) <= LINKED else ""
+    room = max(LINE - len(start) - len(end) - 1, SHORTEST_TITLE)
+    title = cut(item["title"].replace("`", ""), room)
+    return f"{start} {title}{end}"
+
+
+def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
+    items, problems = listing["items"], listing["problems"]
+    if listing["complete"] and not items:
+        return [NOTHING_WAITING]
+    head = [WAITING_HEADING, *(cut(f"This may not be the whole list: {p}", LINE) for p in problems)]
+    lines = [waiting_line(item, now) for item in items]
+    return part("\n".join(head), lines, room, "and {count} more waiting")[0]
+
+
+def unlisted_updates(
+    listing: Mapping[str, Entry], waiting: Mapping[str, Any] | None
+) -> Mapping[str, Entry]:
+    if waiting is None:
+        return listing
+    shown = {item["key"].lower() for item in waiting["items"]}
+
+    def others(slug: str, entry: Entry) -> Entry:
+        if entry.waiting is None:
+            return entry
+        left = tuple(u for u in entry.waiting if f"{slug}#{u.number}".lower() not in shown)
+        return replace(entry, waiting=left)
+
+    return {slug: others(slug, entry) for slug, entry in listing.items()}
+
+
+def done_part(titles: Sequence[str], room: int = DONE_ROOM) -> tuple[list[str], list[str]]:
     if not titles:
         return ["No task was closed since the last digest."], []
     lines, kept = part(
         "Tasks closed since the last digest:",
         [f"- {cut(name, LINE)}" for name in titles],
-        DONE_ROOM,
+        room,
         "{count} more follow in the next digest.",
     )
     return lines, list(titles[kept:])
@@ -370,15 +423,15 @@ def next_part(notes: Mapping[str, str | None], budget: int = NEXT_ROOM) -> list[
         return []
     heading = "Next:"
     room = budget - len(heading) - 1 - MORE
-    shown = list(notes.items())[: room // SHORTEST_NEXT]
-    each = min(NEXT, room // len(shown) - 1)
+    shown = list(notes.items())[: max(room // SHORTEST_NEXT, 0)]
+    each = min(NEXT, room // len(shown) - 1) if shown else 0
     more = [f"and {len(notes) - len(shown)} more"] if len(notes) > len(shown) else []
     lines = (f"{name}: {next_steps(text, each - len(name) - 2)}" for name, text in shown)
     return [heading, *lines, *more]
 
 
-def files_part(lines: Sequence[str]) -> list[str]:
-    return part("", lines, FILES_ROOM, "and new files in {count} more directories")[0]
+def files_part(lines: Sequence[str], room: int = FILES_ROOM) -> list[str]:
+    return part("", lines, room, "and new files in {count} more directories")[0]
 
 
 def update_words(item: Leftover) -> str:
@@ -408,13 +461,15 @@ def repository_line(slug: str, read: Entry, now: datetime) -> str | None:
     return line
 
 
-def updates_part(listing: Mapping[str, Entry], now: datetime) -> list[str]:
+def updates_part(
+    listing: Mapping[str, Entry], now: datetime, room: int = UPDATES_ROOM
+) -> list[str]:
     found = (repository_line(slug, read, now) for slug, read in sorted(listing.items()))
     lines = [cut(line, UPDATE_LINE) for line in found if line is not None]
     if not lines:
         return []
     heading = "Dependency updates waiting for you:"
-    return part(heading, lines, UPDATES_ROOM, "and {count} more repositories")[0]
+    return part(heading, lines, room, "and {count} more repositories")[0]
 
 
 def standing_line(row: stale_pulls.Standing, now: datetime) -> str:
@@ -466,15 +521,15 @@ def stalled_lines(rows: Sequence[Overdue] | None, room: int) -> list[str]:
     return shown
 
 
-def progress_part(sources: Sources, now: datetime) -> list[str]:
+def progress_part(sources: Sources, now: datetime, scale: float = 1.0) -> list[str]:
     pulls, tasks = sources.standing, sources.stalled
     pull_part = pulls is None or bool(pulls)
     task_part = tasks is None or bool(tasks)
     mixed = pull_part and task_part
     heading = [PROGRESS_HEADING] if mixed or pulls or tasks else []
     heading_cost = len(PROGRESS_HEADING) if heading else 0
-    pull_room = (STANDING_SHARE if mixed else STALE_ROOM) - heading_cost
-    task_room = STALE_ROOM - (STANDING_SHARE if mixed else heading_cost)
+    pull_room = int(((STANDING_SHARE if mixed else STALE_ROOM) - heading_cost) * scale)
+    task_room = int((STALE_ROOM - (STANDING_SHARE if mixed else heading_cost)) * scale)
     return [*heading, *standing_lines(pulls, now, pull_room), *stalled_lines(tasks, task_room)]
 
 
@@ -538,6 +593,73 @@ def recovery_part(notices: Sequence[str], room: int) -> str:
     return ""
 
 
+def fitted(  # noqa: PLR0913, PLR0917
+    settings: DigestSettings,
+    sources: Sources,
+    finished: Sequence[str],
+    merges: list[str],
+    new_files: Sequence[str],
+    now: datetime,
+) -> tuple[str, list[str]]:
+    backlog = sources.backlog
+    updates = unlisted_updates(sources.updates, sources.waiting)
+
+    def build(scale: float) -> tuple[list[list[str]], list[str]]:
+        def share(room: int) -> int:
+            return int(room * scale)
+
+        standing = progress_part(sources, now, scale)
+        given = STALE_ROOM // 2 if standing else 0
+        room = share(OPEN_ROOM - (200 if merges else 0) - given)
+        held: list[str] = []
+        board: list[list[str]] = []
+        if tasks := sources.tasks:
+            board.append(list(tasks.finished))
+            if tasks.open is not None:
+                board.append(plan_part(tasks.open, room))
+        elif backlog is not None:
+            done, held = done_part(finished, share(DONE_ROOM))
+            board = [done, plan_part(backlog.open, room)]
+        elif settings.backlog:
+            board = [[UNREADABLE]]
+        following = next_part(
+            sources.notes,
+            share(
+                NEXT_ROOM
+                - (250 if merges else 0)
+                - given
+                - (RECOVERY_ROOM if sources.recovery_notices else 0)
+            ),
+        )
+        return [
+            *board,
+            following,
+            updates_part(updates, now, share(UPDATES_ROOM)),
+            standing,
+            merges,
+            files_part(new_files, share(FILES_ROOM)),
+        ], held
+
+    if sources.waiting is None:
+        parts, held = build(1.0)
+        composed = compose(parts, now)
+        room = min(RECOVERY_ROOM, MESSAGE_LIMIT - len(composed) - 2)
+        return composed + recovery_part(sources.recovery_notices, room), held
+
+    recovery = recovery_part(sources.recovery_notices, RECOVERY_ROOM)
+
+    def whole(lead: list[str], parts: Sequence[list[str]]) -> str:
+        return compose([lead, *parts], now) + recovery
+
+    # The waiting list takes what the other parts do not need at their smallest.
+    smallest = build(SCALES[-1])
+    spare = MESSAGE_LIMIT - len(whole([], smallest[0])) - 2
+    lead = waiting_part(sources.waiting, now, spare)
+    fitting = (built for built in map(build, SCALES) if len(whole(lead, built[0])) <= MESSAGE_LIMIT)
+    parts, held = next(fitting, smallest)
+    return whole(lead, parts), held
+
+
 def draft(
     settings: DigestSettings,
     progress: Progress | None,
@@ -562,40 +684,8 @@ def draft(
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    standing = progress_part(sources, now)
-    given = STALE_ROOM // 2 if standing else 0
-    room = OPEN_ROOM - (200 if merges else 0) - given
-    held: list[str] = []
-    board: list[list[str]] = []
-    if tasks := sources.tasks:
-        board.append(list(tasks.finished))
-        if tasks.open is not None:
-            board.append(plan_part(tasks.open, room))
-    elif backlog is not None:
-        finished, held = done_part(fresh(based[source], backlog.done))
-        board = [finished, plan_part(backlog.open, room)]
-    elif settings.backlog:
-        board = [[UNREADABLE]]
-    text = compose(
-        [
-            *board,
-            next_part(
-                sources.notes,
-                NEXT_ROOM
-                - (250 if merges else 0)
-                - given
-                - (RECOVERY_ROOM if sources.recovery_notices else 0),
-            ),
-            updates_part(sources.updates, now),
-            standing,
-            merges,
-            files_part(added(based, files)),
-        ],
-        now,
-    )
-    text += recovery_part(
-        sources.recovery_notices, min(RECOVERY_ROOM, MESSAGE_LIMIT - len(text) - 2)
-    )
+    finished = [] if backlog is None else fresh(based[source], backlog.done)
+    text, held = fitted(settings, sources, finished, merges, added(based, files), now)
     notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
     room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(text) - 2)
     for count in range(len(notices), 0, -1):

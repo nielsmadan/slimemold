@@ -756,3 +756,70 @@ def open_claim_evidence(slug: str, number: int, token: str) -> tuple[str, str, s
 
     query = CLAIM_QUERY.replace("createdAt", "createdAt state")
     return _ask_pull(slug, number, token, query, read)
+
+
+SEARCH_FIRST = 100
+SEARCH_QUERY = f"""
+query($q: String!) {{
+  search(query: $q, type: ISSUE, first: {SEARCH_FIRST}) {{
+    pageInfo {{ hasNextPage }}
+    nodes {{ ... on PullRequest {{
+      number title url repository {{ nameWithOwner }}
+      timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {{
+        nodes {{ ... on ReviewRequestedEvent {{
+          createdAt requestedReviewer {{ ... on User {{ login }} }}
+        }} }}
+      }}
+    }} }}
+  }}
+}}
+"""
+
+
+@dataclass(frozen=True)
+class Requested:
+    repo: str
+    number: int
+    title: str
+    url: str
+    requested_at: str | None
+
+
+@dataclass(frozen=True)
+class Requests:
+    found: tuple[Requested, ...]
+    cut: bool = False
+    partial: bool = False
+
+
+def requested(node: Mapping[str, object], reviewer: str) -> Requested:
+    repo = node["repository"]["nameWithOwner"]  # type: ignore[index]
+    title, url = node["title"], node["url"]
+    if not (isinstance(repo, str) and isinstance(title, str) and isinstance(url, str)):
+        raise Unexpected("invalid pull request")
+    events = node["timelineItems"]["nodes"]  # type: ignore[index]
+    asked = [
+        moment(event["createdAt"])
+        for event in events
+        if event and login(event, "requestedReviewer").lower() == reviewer.lower()
+    ]
+    number = int(node["number"])  # type: ignore[call-overload]
+    return Requested(repo, number, title, url, asked[-1] if asked else None)
+
+
+def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
+    wanted = f"is:pr is:open archived:false review-requested:{reviewer} sort:created-asc"
+    body = json.dumps({"query": SEARCH_QUERY, "variables": {"q": wanted}}).encode()
+    try:
+        reply = json.loads(send(body, token))
+    except json.JSONDecodeError:
+        raise Unreachable("GitHub's answer is not JSON") from None
+    try:
+        search = reply["data"]["search"]
+        nodes = search["nodes"]
+        found = tuple(requested(node, reviewer) for node in nodes if node)
+        partial = bool(reply.get("errors")) or not all(nodes)
+        return Requests(found, not whole(search), partial)
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
+        reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
+        raise ValueError(f"unexpected answer from GitHub: {reason}") from None

@@ -22,6 +22,11 @@ HEADING = "Open without progress:"
 FILES = {f"/s/{n:02}": ["a.md"] for n in range(40)}
 
 
+@pytest.fixture(autouse=True)
+def without_the_waiting_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "listed_waiting", lambda paths, now: None)
+
+
 def text(sources: Sources) -> str:
     pending = draft(
         SETTINGS, Progress(None, {BOARD: [], **{key: [] for key in FILES}}), sources, NOW

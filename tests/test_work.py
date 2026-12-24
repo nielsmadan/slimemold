@@ -377,6 +377,11 @@ def test_the_whole_document_with_all_four_sources(
                 shown(5, state="ready", phase="other", updated_at=NOW, stale=False),
             ],
         },
+        "waiting_for_maintainer": {
+            "complete": False,
+            "problems": ["Nothing has been collected yet."],
+            "items": [],
+        },
     }
     assert rows[14]["waiting_for"] == {"kind": "maintainer", "who": "keeper"}
     assert list(document["owners"][2]["pulls"][0]) == ["repo", *listing[0]]

@@ -16,6 +16,11 @@ from test_poll_stalled import HOUR, Clock
 from test_work import stamp
 
 
+@pytest.fixture(autouse=True)
+def without_the_waiting_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "listed_waiting", lambda paths, now: None)
+
+
 class DigestClock(Clock):
     def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
         super().__init__(path, patch)

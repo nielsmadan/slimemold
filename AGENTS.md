@@ -46,6 +46,8 @@ workflow call, covered by `tests/test_release.py`.
   which never means "no limit".
   `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
   request list, the dispatch store and the session view, and only reads.
+  `waiting.py` holds what waits for the maintainer: the poll collects it (`waiting.json`), and
+  `work` and the digest read it through the same function.
   `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
   remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
   belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues
