@@ -13,11 +13,11 @@ from slimemold.attempt_receipt import (
     JoinMismatch,
     Progress,
     accept_receipt,
+    create_exchange,
     find_exchange,
     generation_matches,
     joined,
     key_for,
-    load,
     message,
     origin_for,
     progress,
@@ -82,9 +82,7 @@ def load_prompt(db: sqlite3.Connection, origin: OriginStart) -> tuple[Exchange, 
         body, reply, path, device, inode, length, digest = row
         cursor = Cursor(Path(path), device, inode, length, digest) if path is not None else None
         return exchange, Prompt(body, reply, cursor)
-    if exchange is not None:
-        raise ValueError("supplied-evidence exchange has no observed pre-send boundary")
-    exchange = load(db, origin.attempt)
+    exchange = create_exchange(db, origin.attempt)
     reply = f"STARTUP_ANSWER {origin.key[0]} {exchange.challenge}"
     body = (
         f"Startup check for {origin.key[0]}. "

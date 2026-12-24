@@ -72,7 +72,6 @@ class Action:
 class Input:
     environment: Mapping[str, str]
     busy: Callable[[attempt_origin.OriginStart], str | None]
-    fixture_socket: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -188,15 +187,11 @@ class Authority:
     source: tuple[int, int]
     action: Action
     lead: str
-    fixture_socket: Path | None
 
     def origin(self, db: sqlite3.Connection) -> attempt_origin.OriginStart:
         if self.source != store_identity(self.directory):
             raise ValueError("dispatch state changed while checking the original terminal")
-        managed = attempt_origin.managed_home(db, self.action.attempt) is not None
-        if managed and self.fixture_socket is not None:
-            raise ValueError("a configured attempt cannot use fixture evidence")
-        if not managed and self.fixture_socket is None:
+        if attempt_origin.managed_home(db, self.action.attempt) is None:
             raise ValueError(f"{self.action.kind} requires a configured Antigravity attempt")
         return authorize(db, self.action, self.lead)
 
@@ -292,7 +287,7 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     if source is None:
         raise ValueError("dispatch state is missing")
     lead = caller()
-    authority = Authority(directory, source, action, lead, native.fixture_socket)
+    authority = Authority(directory, source, action, lead)
     with transaction(directory, initialize=False, timeout=1) as db:
         start = authority.origin(db)
         witness = attempt_origin.saved_terminal(db, attempt)
@@ -303,7 +298,7 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     if exited_at is not None:
         gone = Processes("gone", "gone", "gone")
         return Result(attempt, receipt, submission, gone, True, EXITED)
-    if witness is None or native.fixture_socket not in (None, witness.socket):
+    if witness is None:
         return Result(attempt, receipt, submission, Processes(), False, NO_TERMINAL)
     request = Request(authority, start, witness, receipt)
     states, refused = observe(witness), None

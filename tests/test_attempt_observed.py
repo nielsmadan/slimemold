@@ -1,18 +1,14 @@
 import json
-import subprocess
-import sys
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
 import pytest
 
-from origin_observer_fixture import clock
-from receipt_replay_fixture import PROCESS, SESSION, seed
+from origin_seed import PROCESS, SESSION, seed
 from slimemold import agy_transcript
 from slimemold.attempt_observed import Controller
-from slimemold.attempt_receipt import Evidence, Failure, Progress, replay
+from slimemold.attempt_receipt import Failure, Progress
 from slimemold.clock_io import JSON
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 
@@ -28,11 +24,11 @@ def encoded(*records: JSON) -> bytes:
 
 class Case:
     def __init__(self, home: Path, deadline: int = DEADLINE):
-        self.home = home
+        self.directory = home / "state/slimemold/clock"
         self.deadline = deadline
-        self.attempt = seed(home, deadline)
-        self.handle = f"spore-{self.attempt}"
         self.app = home / "app"
+        self.attempt = seed(self.directory, self.app, deadline)
+        self.handle = f"spore-{self.attempt}"
         self.path = agy_transcript.transcript_path(self.app, SESSION)
         self.path.parent.mkdir(parents=True)
         self.path.write_bytes(PREFIX)
@@ -62,9 +58,7 @@ class Case:
         self.others: list[JSON] = []
 
     def run(self) -> Progress:
-        return Controller(clock(self.home)[1], self.app, self.call, lambda: self.now).step(
-            self.attempt
-        )
+        return Controller(self.directory, self.app, self.call, lambda: self.now).step(self.attempt)
 
     def call(self, cmd: tuple[str, ...], budget: float) -> JSON | None:
         assert 0 < budget <= 4
@@ -82,7 +76,7 @@ class Case:
                     "sessions": [self.report_row, *self.others],
                 }
             case ("bellhop", "send"):
-                with transaction(clock(self.home)[1], initialize=False, read_only=True) as db:
+                with transaction(self.directory, initialize=False, read_only=True) as db:
                     stored = db.execute(
                         "SELECT path,length FROM attempt_answer_cursors WHERE attempt_id=?",
                         (self.attempt,),
@@ -153,8 +147,7 @@ class Case:
 
 
 @pytest.fixture
-def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
-    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+def case(tmp_path: Path) -> Case:
     return Case(tmp_path)
 
 
@@ -242,27 +235,6 @@ def test_uncertain_send_does_not_retry_from_a_rewritten_prefix(case: Case) -> No
     retried = case.run()
     assert retried == first
     assert [cmd[1] for cmd in case.commands if cmd[0] == "bellhop"] == ["send"]
-
-
-def test_old_exchange_keeps_exact_legacy_text(case: Case) -> None:
-    board = {"schema_version": 1, "status": "ok", "participants": [case.join_row]}
-    evidence = Evidence(board=board)
-    directory = clock(case.home)[1]
-    first = replay(directory, case.attempt, evidence, clock=lambda: case.now)
-    assert first.command is not None
-    assert first.command[5] == (
-        f"Startup check for {case.handle}. "
-        f"Answer attempt {case.attempt} with challenge {first.exchange.challenge}."
-    )
-    with pytest.raises(ValueError, match="no observed pre-send boundary"):
-        case.run()
-    assert replay(directory, case.attempt, evidence, clock=lambda: case.now) == first
-
-
-def test_observed_exchange_does_not_accept_replay_input(case: Case) -> None:
-    case.run()
-    with pytest.raises(ValueError, match="does not accept supplied evidence"):
-        replay(clock(case.home)[1], case.attempt, Evidence())
 
 
 @pytest.mark.parametrize(
@@ -464,101 +436,9 @@ def test_fresh_confirmed_receipt_for_exact_id(case: Case) -> None:
     assert (result.state, result.exchange.failure) == ("failed", Failure.ID)
 
 
-def test_controller_entry_in_separate_processes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
-    case = Case(tmp_path, int(time.time()) + 60)
-    home = case.home
-    (home / "pair-state").mkdir()
-    bins = home / "bin"
-    bins.mkdir()
-    driver = f"""#!{sys.executable}
-import json, sys
-from pathlib import Path
-cmd = Path(sys.argv[0]).name
-args = sys.argv[1:]
-root = Path.cwd()
-with (root/'calls').open('a') as log:
-    print(json.dumps([cmd,*args]), file=log)
-envelope = {{'schema_version':1,'status':'ok','warnings':[]}}
-if cmd == 'callboard':
-    report = envelope | {{'participants': [{case.join_row!r}]}}
-elif cmd == 'hooklinesinker':
-    report = {{'protocol':1,'problems':[],'sessions':[{case.report_row!r}]}}
-else:
-    key_record = root/'key'
-    target = {{'kind':'session','agent':None,'session_id':{SESSION!r},'harness':'antigravity',
-               'process_generation':{{'pid':{PROCESS.pid},'started_at':{PROCESS_START!r}}}}}
-    msg = {{'id':{MID!r},'target':target,'sender':'slimemold'}}
-    if args[0] == 'send':
-        key_record.write_text(args[2])
-        report = envelope | {{'message': msg | {{'key':args[2],'state':'sent'}}}}
-    else:
-        report = envelope | {{'messages': [msg | {{'key':key_record.read_text(),'state':'confirmed'}}]}}
-print(json.dumps(report))
-"""
-    for name in ("callboard", "hooklinesinker", "bellhop"):
-        path = bins / name
-        path.write_text(driver)
-        path.chmod(0o700)
-    script = Path(__file__).with_name("receipt_replay_fixture.py")
-    launch = (
-        "import runpy,sys; p,*a=sys.argv[1:];sys.path.insert(0,p.rsplit('/',1)[0]);"
-        "sys.argv=[p,*a];runpy.run_path(p,run_name='__main__')"
-    )
-    cmd = (
-        sys.executable,
-        "-I",
-        "-c",
-        launch,
-        str(script),
-        "--home",
-        str(home),
-        "observe",
-        "--attempt",
-        case.attempt,
-        "--app-home",
-        str(case.app),
-        "--bellhop-state",
-        str(home / "pair-state"),
-    )
-
-    def step() -> JSON:
-        output = subprocess.check_output(
-            cmd, env={"HOME": str(home), "PATH": str(bins)}, timeout=10
-        )
-        result: JSON = json.loads(output)
-        assert (result["mode"], result["deadline"], result["session"]) == (
-            "observed-answer",
-            case.deadline,
-            SESSION,
-        )
-        return result
-
-    sent = step()
-    waiting = step()
-    assert (waiting["state"], waiting["exchange"]["delivered"]) == ("waiting", True)
-    transport = [
-        row
-        for line in (home / "calls").read_text().splitlines()
-        if (row := json.loads(line))[0] == "bellhop"
-    ]
-    case.sent = tuple(transport[0])
-    case.tail(*case.turn(sent["exchange"]["challenge"]))
-    ready = step()
-    assert (ready["state"], ready["exchange"]["message_id"], ready["exchange"]["answered"]) == (
-        "ready",
-        MID,
-        True,
-    )
-    calls = [json.loads(line) for line in (home / "calls").read_text().splitlines()]
-    assert [row[1] for row in calls if row[0] == "bellhop"] == ["send", "status", "status"]
-
-
 def test_observation_leaves_dispatch_writable_and_discards_stale_results(case: Case) -> None:
     first = case.run()
-    directory = clock(case.home)[1]
+    directory = case.directory
     paused, release = Event(), Event()
 
     def slow_status(cmd: tuple[str, ...], budget: float) -> JSON | None:
@@ -602,7 +482,7 @@ def test_send_returning_after_deadline_retains_id_without_answering(case: Case) 
 
 
 def test_failed_origin_cannot_start_an_exchange(case: Case) -> None:
-    with transaction(clock(case.home)[1], initialize=False) as db:
+    with transaction(case.directory, initialize=False) as db:
         db.execute(
             "UPDATE attempt_origin_starts SET failure=?, native_session_id=NULL WHERE attempt_id=?",
             ("fixture failure", case.attempt),

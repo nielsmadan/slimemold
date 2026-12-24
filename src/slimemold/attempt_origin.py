@@ -5,19 +5,16 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
 from slimemold.attempt_members import require_attempt
-from slimemold.clock_io import child_environment
-from slimemold.dispatch import checked_id, table_exists, transaction
+from slimemold.dispatch import table_exists, transaction
 from slimemold.launch_records import MAX_RECORD
 from slimemold.leftover_sessions import Generation, LaunchKey, positive_int
-from slimemold.origin_terminal import Identity, Ownership, Pane, TerminalWitness, probe
-from slimemold.private_terminal import binary, tmux_client
+from slimemold.origin_terminal import Identity, Pane, TerminalWitness
 
 TABLE = "attempt_origin_starts"
 DIRECTORY_MODE = 0o700
@@ -95,9 +92,7 @@ def require_private_directory(info: os.stat_result) -> None:
         raise ValueError("original-session directory is not private")
 
 
-def reserve(
-    db: sqlite3.Connection, directory: Path, start: OriginStart, *, app_home: Path | None = None
-) -> None:
+def reserve(db: sqlite3.Connection, directory: Path, start: OriginStart, *, app_home: Path) -> None:
     target = start.path(directory)
     target.parent.mkdir(mode=DIRECTORY_MODE, exist_ok=True)
     require_private_directory(target.parent.lstat())
@@ -109,11 +104,8 @@ def reserve(
         "VALUES (?,?,?,?,?)",
         (start.attempt, *start.key, start.deadline),
     )
-    if app_home is not None:
-        db.execute(MANAGED_SCHEMA)
-        db.execute(
-            "INSERT INTO attempt_managed_origins VALUES (?,?)", (start.attempt, str(app_home))
-        )
+    db.execute(MANAGED_SCHEMA)
+    db.execute("INSERT INTO attempt_managed_origins VALUES (?,?)", (start.attempt, str(app_home)))
 
 
 def managed_home(db: sqlite3.Connection, attempt: str) -> Path | None:
@@ -301,11 +293,8 @@ def insert_terminal(db: sqlite3.Connection, attempt: str, terminal: TerminalWitn
     )
 
 
-def remember(
-    directory: Path, attempt: str, observed: Generation | TerminalWitness | None
-) -> OriginProgress:
-    terminal = observed if isinstance(observed, TerminalWitness) else None
-    process = observed.native.generation() if isinstance(observed, TerminalWitness) else observed
+def remember(directory: Path, attempt: str, terminal: TerminalWitness | None) -> OriginProgress:
+    process = terminal.native.generation() if terminal is not None else None
     with transaction(directory, initialize=False) as db:
         start = stored(db, attempt)
         if start is None:
@@ -313,7 +302,8 @@ def remember(
         if process is not None and start.process not in (None, process):
             raise ValueError("original native process already recorded")
         if (
-            process is not None
+            terminal is not None
+            and process is not None
             and start.process is None
             and start.failure is None
             and time.time() < start.deadline
@@ -322,9 +312,8 @@ def remember(
                 "UPDATE attempt_origin_starts SET pid=?,started_at=? WHERE attempt_id=?",
                 (positive_int(process.pid), positive_int(process.started_at), attempt),
             )
-            if terminal is not None:
-                validate_terminal(start, terminal, process)
-                insert_terminal(db, attempt, terminal)
+            validate_terminal(start, terminal, process)
+            insert_terminal(db, attempt, terminal)
             start = OriginStart(attempt, start.key, start.deadline, process)
         return resolve(db, directory, start)
 
@@ -366,30 +355,3 @@ def saved_terminal(db: sqlite3.Connection, attempt: str) -> TerminalWitness | No
     )
     validate_terminal(start, terminal, start.process)
     return terminal
-
-
-def ownership(directory: Path, attempt: str, socket: Path, env: Mapping[str, str]) -> Ownership:
-    deadline = time.monotonic() + 2
-
-    def load_terminal() -> TerminalWitness | None:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("private terminal verification timed out")
-        with transaction(directory, initialize=False, read_only=True, timeout=left) as db:
-            return saved_terminal(db, attempt)
-
-    try:
-        checked_id(attempt, "attempt ID")
-        terminal = load_terminal()
-        if terminal is None:
-            return "unverified"
-        if terminal.socket != socket:
-            return "mismatch"
-        require_private_directory(socket.parent.lstat())
-        client = tmux_client(binary("tmux", env), socket.parent, child_environment(env))
-        result = probe(terminal, client, deadline)
-        if result in ("owned", "native-exited") and terminal != load_terminal():
-            return "unverified"
-        return result if time.monotonic() < deadline else "unverified"
-    except (OSError, sqlite3.Error, TypeError, ValueError):
-        return "unverified"

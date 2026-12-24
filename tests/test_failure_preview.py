@@ -202,7 +202,9 @@ def test_fixture_diagnosis_rechecks_and_finishes_once(  # noqa: PLR0915
         return {}
 
     monkeypatch.setattr(attempt_start, "launch_roots", inert_launch)
-    pending = attempt_start.start_waiting(tmp_path, receipt, launcher)
+    pending = attempt_start.start_for_readiness(
+        tmp_path, receipt, lambda *_: launcher, deadline=int(time.time()) + 60
+    )
     assert pending.launch is None
     assert preview(tmp_path)["state"] == "pending"
     assert preview(tmp_path)["state"] == "pending"

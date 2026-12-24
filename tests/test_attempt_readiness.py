@@ -50,7 +50,12 @@ def test_receipt_recovers_the_startup_challenge_after_pin(worker: Worker) -> Non
 
     def advance() -> attempt_start.StartupProgress:
         return attempt_start.advance_startup(
-            w.directory, w.receipt, launcher, w.call, deadline=w.deadline + 60
+            w.directory,
+            w.receipt,
+            lambda *_: launcher,
+            w.call,
+            deadline=w.deadline + 60,
+            origin_call=lambda *_: pytest.fail("unexpected original-session lookup"),
         )
 
     w.confirmation = "sent"

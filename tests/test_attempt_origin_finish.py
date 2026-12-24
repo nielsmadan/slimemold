@@ -9,16 +9,15 @@ from uuid import uuid4
 
 import pytest
 
-from origin_observer_fixture import clock
-from receipt_replay_fixture import PROCESS, SESSION
+from origin_seed import PROCESS, SESSION
 from slimemold import agy_transcript
 from slimemold import attempt_origin_finish as finish
 from slimemold import attempt_origin_shutdown as shutdown
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_drop import record_drop
 from slimemold.attempt_finish import origin_finish_receipt
-from slimemold.attempt_origin_exchange import ObservedReport, State
-from slimemold.attempt_receipt import Answer, Evidence, Exchange, replay
+from slimemold.attempt_origin_exchange import EXCHANGE_SECONDS, ObservedReport, State
+from slimemold.attempt_receipt import Exchange
 from slimemold.clock_io import JSON
 from slimemold.dispatch import table_exists, transaction
 from test_attempt_observed import Case, encoded
@@ -35,10 +34,6 @@ class FinishedOrigin(Case):
     wrong_receipt = False
     delivery_state = "confirmed"
     status_hook: Callable[[], object] | None = None
-
-    @property
-    def directory(self) -> Path:
-        return clock(self.home)[1]
 
     def enter(self) -> None:
         startup = self.run()
@@ -72,7 +67,7 @@ class FinishedOrigin(Case):
         if cmd[1] == "send":
             self.finish_send = cmd
             if self.late_send:
-                self.now += finish.FINISH_SECONDS
+                self.now += EXCHANGE_SECONDS
             if self.lost_send:
                 self.lost_send = False
                 return None
@@ -125,7 +120,7 @@ class FinishedOrigin(Case):
             self.directory,
             shutdown.Action(self.attempt, "retire"),
             lambda: LEAD,
-            shutdown.Input({}, lambda _: "busy", self.home / "unused.sock"),
+            shutdown.Input({}, lambda _: "busy"),
         )
 
     def receipt(self) -> str | None:
@@ -151,25 +146,6 @@ def test_refuses_missing_and_unready_origin(origin: FinishedOrigin) -> None:
         origin.accept()
 
 
-def test_supplied_readiness_cannot_authorize_finish(origin: FinishedOrigin) -> None:
-    board = {"schema_version": 1, "status": "ok", "participants": [origin.join_row]}
-    first = replay(
-        origin.directory, origin.attempt, Evidence(board=board), clock=lambda: origin.now
-    )
-    origin.sent = first.command
-    delivery = {"schema_version": 1, "status": "ok", "message": origin.message(MID, "confirmed")}
-    answer = Answer(first.exchange.challenge, origin.handle, "antigravity", SESSION, PROCESS)
-    result = replay(
-        origin.directory,
-        origin.attempt,
-        Evidence(board, delivery, answer),
-        clock=lambda: origin.now,
-    )
-    assert result.state == "ready"
-    with pytest.raises(ValueError, match="verified original-conversation readiness"):
-        origin.step()
-
-
 def test_original_report_needs_independent_lead_acceptance_and_then_recovers_offline(
     origin: FinishedOrigin,
 ) -> None:
@@ -187,7 +163,7 @@ def test_original_report_needs_independent_lead_acceptance_and_then_recovers_off
     assert waiting.detail == "missing completion evidence for this task attempt"
     assert waiting.report is not None and waiting.report.evidence == {"distinct": "2"}
     origin.tail(user | {"content": "Another message after the finish report."}, model)
-    origin.now += finish.FINISH_SECONDS + 1
+    origin.now += EXCHANGE_SECONDS + 1
     accepted = origin.accept()
     result = origin.step()
     assert result.state == "finished" and result.receipt == origin.receipt()
@@ -359,7 +335,7 @@ def test_deadline_passing_at_final_observation_cannot_stage_report(
         result = snapshot(path)
         calls += 1
         if calls == 3:
-            origin.now += finish.FINISH_SECONDS
+            origin.now += EXCHANGE_SECONDS
         return result
 
     monkeypatch.setattr(agy_transcript, "snapshot", cross_deadline)
@@ -448,7 +424,7 @@ def test_concurrent_reissues_of_the_same_challenge_get_one_successor(
     origin.enter()
     first = origin.step()
     assert first.challenge is not None
-    origin.now += finish.FINISH_SECONDS
+    origin.now += EXCHANGE_SECONDS
     controller = finish.FinishController(
         origin.directory, origin.app, origin.call, lambda: origin.now
     )
@@ -499,7 +475,7 @@ def test_expired_exchange_cannot_be_renewed_by_retry(origin: FinishedOrigin) -> 
     origin.accept()
     origin.step()
     origin.tail(*origin.report())
-    origin.now += finish.FINISH_SECONDS
+    origin.now += EXCHANGE_SECONDS
     expired = origin.step()
     assert replace(expired, challenge=None) == finish.Result(
         "failed", "finish exchange deadline expired"
@@ -578,7 +554,7 @@ def test_retry_disowns_an_observation_of_the_previous_challenge(
         in_flight = pool.submit(origin.step)
         try:
             assert paused.wait(4)
-            origin.now += finish.FINISH_SECONDS
+            origin.now += EXCHANGE_SECONDS
             assert origin.step(retry=first.challenge).state == "waiting"
         finally:
             resume.set()

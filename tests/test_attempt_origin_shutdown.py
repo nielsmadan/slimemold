@@ -6,7 +6,6 @@ from uuid import uuid4
 
 import pytest
 
-from origin_observer_fixture import input_idle, stopped
 from slimemold import attempt_origin, retirement_record
 from slimemold import attempt_origin_shutdown as close
 from slimemold.attempt_origin_finish import SCHEMA
@@ -15,6 +14,8 @@ from slimemold.dispatch import Request, begin_attempt, record_request, transacti
 from slimemold.origin_control import prompt_row
 from slimemold.origin_terminal import Identity, Pane, TerminalWitness
 from slimemold.resource_sample import ProcessReading
+
+NATIVE_INPUT = close.Input({}, lambda _: None)
 
 
 @pytest.fixture
@@ -37,19 +38,16 @@ def terminal(tmp_path: Path) -> tuple[str, TerminalWitness]:
             attempt_origin.OriginStart(
                 attempt, (f"spore-{attempt}", "antigravity", attempt), int(time.time()) + 10
             ),
+            app_home=tmp_path / "antigravity",
         )
     attempt_origin.remember(tmp_path, attempt, witness)
     return attempt, witness
 
 
-def native_input(witness: TerminalWitness) -> close.Input:
-    return close.Input({}, lambda _: None, witness.socket)
-
-
 def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
     tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    attempt, witness = terminal
+    attempt, _ = terminal
     action = close.Action(attempt, "retire")
     sent: list[str] = []
 
@@ -61,9 +59,9 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
     monkeypatch.setattr(close, "request_quit", lose_reply)
     monkeypatch.setattr(close, "EXIT_SECONDS", 0)
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("live", "live", "live"))
-    first = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
+    first = close.shutdown(tmp_path, action, lambda: "lead", NATIVE_INPUT)
     assert (first.submission, first.exited) == ("submitting", False)
-    second = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
+    second = close.shutdown(tmp_path, action, lambda: "lead", NATIVE_INPUT)
     assert (second.receipt, second.submission, second.exited) == (
         first.receipt,
         "submitting",
@@ -71,13 +69,13 @@ def test_ambiguous_submission_is_not_replayed_but_exit_is_checked(
     )
     assert sent == ["attempted"]
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "unverified", "gone"))
-    partial = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
+    partial = close.shutdown(tmp_path, action, lambda: "lead", NATIVE_INPUT)
     assert (partial.exited, partial.processes) == (
         False,
         close.Processes("gone", "unverified", "gone"),
     )
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
-    last = close.shutdown(tmp_path, action, lambda: "lead", native_input(witness))
+    last = close.shutdown(tmp_path, action, lambda: "lead", NATIVE_INPUT)
     assert (last.receipt, last.submission, last.exited) == (first.receipt, "submitting", True)
     assert sent == ["attempted"]
     with transaction(tmp_path, initialize=False, read_only=True) as db:
@@ -104,7 +102,7 @@ def save_finish(directory: Path, attempt: str) -> str:
 def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
     tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    attempt, witness = terminal
+    attempt, _ = terminal
     finish = save_finish(tmp_path, attempt)
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
     for actor, action, message in (
@@ -113,12 +111,12 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
         ("lead", close.Action(attempt, "retire"), "already finished"),
     ):
         with pytest.raises(ValueError, match=message):
-            close.shutdown(tmp_path, action, lambda: actor, native_input(witness))  # noqa: B023
+            close.shutdown(tmp_path, action, lambda: actor, NATIVE_INPUT)  # noqa: B023
     result = close.shutdown(
         tmp_path,
         close.Action(attempt, "close", finish),
         lambda: "lead",
-        native_input(witness),
+        NATIVE_INPUT,
     )
     assert (result.receipt, result.submission, result.exited) == (finish, "pending", True)
     with transaction(tmp_path, initialize=False, read_only=True) as db:
@@ -150,7 +148,7 @@ def test_exit_checks_birth_and_distinguishes_unavailable_process_reads(
 def test_durable_request_not_a_send_when_witness_is_lost(
     tmp_path: Path, terminal: tuple[str, TerminalWitness], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    attempt, witness = terminal
+    attempt, _ = terminal
     with transaction(tmp_path, initialize=False) as db:
         db.execute("DROP TABLE attempt_origin_terminals")
 
@@ -162,7 +160,7 @@ def test_durable_request_not_a_send_when_witness_is_lost(
         tmp_path,
         close.Action(attempt, "retire"),
         lambda: "lead",
-        native_input(witness),
+        NATIVE_INPUT,
     )
     assert (result.submission, result.processes, result.exited) == (
         "pending",
@@ -170,43 +168,6 @@ def test_durable_request_not_a_send_when_witness_is_lost(
         False,
     )
     assert "no original terminal is saved" in result.detail
-
-
-def test_only_same_binding_self_root_idle_stop_after_invocation_settles() -> None:
-    pre: dict[str, object] = {
-        "event": "PreInvocation",
-        "root": "original",
-        "session": "original",
-        "binding": "A",
-        "invocation": 0,
-    }
-    stop = {**pre, "event": "Stop", "idle": True, "invocation": None}
-    assert stopped([pre, stop], "original")
-    for events in (
-        [stop],
-        [pre, {**stop, "binding": "A-new"}],
-        [pre, {**stop, "session": "child"}],
-        [pre, {**stop, "idle": False}],
-        [pre, stop, pre],
-        [pre, stop, {**stop, "session": "second", "root": "second"}],
-    ):
-        assert not stopped(events, "original")
-
-
-def test_event_offset_does_not_hide_another_conversations_unfinished_turn() -> None:
-    original: dict[str, object] = {
-        "event": "PreInvocation",
-        "root": "original",
-        "session": "original",
-        "binding": "A",
-        "invocation": 0,
-    }
-    other = {**original, "root": "other", "session": "other", "binding": "B"}
-    other_stop = {**other, "event": "Stop", "idle": True}
-    original_stop = {**original, "event": "Stop", "idle": True}
-    assert not input_idle([original, other, other_stop], 1)
-    assert not input_idle([original, {**original_stop, "binding": "X"}, other, other_stop], 2)
-    assert input_idle([original, original_stop, other, other_stop], 2)
 
 
 FOOTERS = ("? for shortcuts   Gemini 3.6 Flash · medium", "AG | example-model medium | 3%", "")

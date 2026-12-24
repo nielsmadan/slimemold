@@ -23,7 +23,7 @@ from slimemold import (
     spore_start,
 )
 from slimemold.attempt_readiness import saved_exchange
-from slimemold.attempt_start import ObserveOrigin, recorded_start, start_for_readiness
+from slimemold.attempt_start import ObserveOrigin, recorded_start
 from slimemold.bindings import BINDINGS_FILE
 from slimemold.clock_io import JSON
 from slimemold.dispatch import begin_attempt, transaction
@@ -565,52 +565,6 @@ def test_lost_witness_write_cannot_relaunch_or_rebind(
     assert site.launches == [(attempt, deadline, witness)]
 
 
-def test_configured_start_does_not_adopt_fixture_reservation(
-    tmp_path: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    site = Site(tmp_path.resolve(), runtime, monkeypatch)
-    receipt = site.dispatch(capsys)
-    attempt = begin_attempt(site.directory, receipt).id
-    original = attempt_origin.OriginStart(
-        attempt, (f"spore-{attempt}", "antigravity", attempt), int(time.time()) + 60
-    )
-    with transaction(site.directory, initialize=False) as db:
-        attempt_origin.reserve(db, site.directory, original)
-    assert cli.main(["spore", "start", receipt]) == 1
-    assert "different original-session reservation mode" in capsys.readouterr().err
-    assert site.launches == []
-    with transaction(site.directory, initialize=False, read_only=True) as db:
-        assert attempt_origin.stored(db, attempt) == original
-        assert attempt_origin.managed_home(db, attempt) is None
-
-
-def test_fixture_start_does_not_adopt_configured_reservation(
-    tmp_path: Path,
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    site = Site(tmp_path.resolve(), runtime, monkeypatch)
-    receipt = site.dispatch(capsys)
-    assert cli.main(["spore", "start", receipt]) == 0
-    ((attempt, deadline, witness),) = site.launches
-    with pytest.raises(ValueError, match="different original-session reservation mode"):
-        start_for_readiness(
-            site.directory,
-            receipt,
-            lambda *_: pytest.fail("prepared fixture launch"),
-            deadline=deadline + 30,
-            origin_only=True,
-        )
-    assert site.launches == [(attempt, deadline, witness)]
-    with transaction(site.directory, initialize=False, read_only=True) as db:
-        assert attempt_origin.managed_home(db, attempt) == site.app
-        assert attempt_origin.saved_terminal(db, attempt) == witness
-
-
 def test_retire_rechecks_lead_after_observing_original_processes_gone(
     tmp_path: Path,
     runtime: Path,
@@ -700,15 +654,6 @@ def test_early_retire_does_not_send_input_or_certify_a_partial_exit(
     assert cli.main(retire) == 1
     assert "expected exactly one bound session" in capsys.readouterr().err
     site.caller_pid = 200
-    with pytest.raises(ValueError, match="a configured attempt cannot use fixture evidence"):
-        attempt_origin_shutdown.shutdown(
-            site.directory,
-            attempt_origin_shutdown.Action(attempt, "retire"),
-            lambda: "lead",
-            attempt_origin_shutdown.Input(
-                {}, lambda _: pytest.fail("used fixture evidence"), runtime / "owned.tmux"
-            ),
-        )
     site.check_exit(retire, capsys, monkeypatch, attempt)
     assert cli.main(start) == 1
     assert "this attempt has a retirement request" in capsys.readouterr().err

@@ -12,7 +12,6 @@ from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_pulls import exists
 from slimemold.dispatch import checked_id, transaction
 from slimemold.leftover_sessions import Generation
-from slimemold.self_exit import processes
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS attempt_shutdowns (
@@ -46,20 +45,6 @@ def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str])
     if harness not in ("codex", "pi", "claude"):
         raise ValueError("spore close requires a supported harness")
 
-    def confirm_lead() -> None:
-        if caller() != lead:
-            raise ValueError("the calling lead changed while waiting to close this receipt")
-
-    return _request_shutdown(directory, finish_receipt, confirm_lead=confirm_lead)
-
-
-def request_shutdown(directory: Path, finish_receipt: str) -> ShutdownState:
-    return _request_shutdown(directory, finish_receipt)
-
-
-def _request_shutdown(
-    directory: Path, finish_receipt: str, *, confirm_lead: Callable[[], None] | None = None
-) -> ShutdownState:
     if verify_exit(directory, finish_receipt).exited:
         return "exited"
     with transaction(directory, initialize=False) as db:
@@ -67,8 +52,8 @@ def _request_shutdown(
             "SELECT 1 FROM attempt_exits WHERE finish_receipt=?", (finish_receipt,)
         ).fetchone():
             return "exited"
-        if confirm_lead is not None:
-            confirm_lead()
+        if caller() != lead:
+            raise ValueError("the calling lead changed while waiting to close this receipt")
         db.execute(SCHEMA)
         db.execute(
             "INSERT INTO attempt_shutdowns(finish_receipt) VALUES (?) "
@@ -159,21 +144,6 @@ def pending(
     return waiting
 
 
-def accept_shutdown(
-    directory: Path, current_session: Callable[[], str | None], request_close: Callable[[str], None]
-) -> str | None:
-    def observes(request: PendingClose) -> bool:
-        return (
-            current_session() == request.session
-            and not request.launch.process_mismatch(processes(), phase="shutdown")
-            and current_session() == request.session
-        )
-
-    return accept_pinned_shutdown(
-        directory, observes, lambda request: request_close(request.receipt)
-    )
-
-
 def still_pending(
     db: sqlite3.Connection, request: PendingClose, *, include_retirements: bool = False
 ) -> bool:
@@ -214,25 +184,16 @@ def accept_pinned_shutdown(
     observes: Callable[[PendingClose], bool],
     request_close: Callable[[PendingClose], None],
     *,
-    owner: Generation | None = None,
+    owner: Generation,
     include_retirements: bool = False,
 ) -> str | None:
-    pid = getpid()
-    if owner is not None and owner.pid != pid:
+    if owner.pid != getpid():
         return None
     try:
         with transaction(directory, initialize=False, read_only=True, timeout=0) as db:
             waiting = pending(
-                db,
-                pid,
-                owner.started_at if owner is not None else None,
-                include_retirements=include_retirements,
+                db, owner.pid, owner.started_at, include_retirements=include_retirements
             )
-        if not waiting:
-            return None
-        if owner is None:
-            table = processes()
-            waiting = [p for p in waiting if p.owner.live(table)]
         if len(waiting) != 1 or not observes(request := waiting[0]):
             return None
         with transaction(directory, initialize=False, exclusive=True, timeout=0) as db:

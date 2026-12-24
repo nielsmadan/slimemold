@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
 from contextlib import closing, suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -15,12 +14,11 @@ from uuid import uuid4
 
 import pytest
 
-from origin_observer_fixture import FixtureObserver, clock
 from slimemold import origin_observer as observer
 from slimemold.attempt_origin import OriginStart
 from slimemold.leftover_sessions import Generation
 from slimemold.origin_terminal import Identity, Pane, identity
-from slimemold.private_terminal import socket_id
+from slimemold.private_terminal import OwnedTerminal, socket_id
 from slimemold.resource_sample import read_process
 
 GENERATION = Generation(712, 1_800_000_000)
@@ -133,17 +131,6 @@ def test_failing_stage_probe_returns_no_witness_or_ack(
     assert not handoff.path.with_name(handoff.ack_name).exists()
 
 
-def test_fixture_refuses_clock_state_outside_the_synthetic_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
-    home = tmp_path / "home"
-    (home / "state").mkdir(parents=True)
-    (home / "state/slimemold").symlink_to(tmp_path, target_is_directory=True)
-    with pytest.raises(ValueError, match="private fixture home"):
-        clock(home)
-
-
 def test_ready_record_never_follows_a_symlink(handoff: observer.Handoff) -> None:
     target = handoff.path.with_suffix(".target")
     target.touch(mode=0o600)
@@ -228,29 +215,32 @@ sys.exit(13)
 """
 
 
-class BarrierObserver(FixtureObserver):
-    def _acknowledge(
-        self,
-        handoff: observer.Handoff,
-        directory: int,
-        ready: observer.Ready,
-        waiting: Callable[[], bool],
-        budget: observer.Budget,
-    ) -> bool:
-        result = super()._acknowledge(handoff, directory, ready, waiting, budget)
-        if self.mode == "invalid-ack":
-            marker = self.evidence / "rejected-ack"
-            while not marker.is_file() and budget.remaining():
-                time.sleep(min(0.01, budget.remaining()))
-            assert marker.is_file()
-        return result
+class CapturingObserver(observer.OriginObserver):
+    terminal: OwnedTerminal | None = None
+
+    def _owned_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> OwnedTerminal:
+        self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        return self.terminal
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
 @pytest.mark.parametrize("mode", ["ordinary", "invalid-ack"])
-def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
+def test_private_terminal_barrier_with_a_disposable_exec(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if (tmux := shutil.which("tmux")) is None:
         pytest.skip("private tmux unavailable")
+    if mode == "invalid-ack":
+        publish = observer.Handoff.publish
+        monkeypatch.setattr(
+            observer.Handoff,
+            "publish",
+            lambda exchange, directory, _raw, waiting: publish(
+                exchange, directory, b"{}\n", waiting
+            ),
+        )
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         home = Path(temp).resolve()
         launch = home / "launch"
@@ -265,7 +255,7 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
             "XDG_STATE_HOME": str(home / "state"),
             "PATH": os.pathsep.join((str(Path(tmux).parent), os.defpath)),
         }
-        app = BarrierObserver(
+        app = CapturingObserver(
             directory,
             home,
             env,
@@ -278,7 +268,6 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
                 home,
             ),
         )
-        app.configure(home, mode)
         deadline = int(time.time()) + 6
         start = OriginStart(attempt, (name, "antigravity", attempt), deadline)
         origin = start.path(directory)
@@ -304,6 +293,7 @@ def test_private_terminal_barrier_with_a_disposable_exec(mode: str) -> None:
                 assert pane.process == result.native
             else:
                 assert (result, ack) == (None, {})
+                assert (home / "rejected-ack").is_file()
                 assert terminal.root.poll() is not None
                 with pytest.raises(ProcessLookupError):
                     read_process(terminal.pane_pid)
