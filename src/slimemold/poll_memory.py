@@ -20,6 +20,7 @@ from slimemold.poll import (
     observe,
     routed,
     stands,
+    status_unread_line,
     told_of,
     with_claims,
     withheld_line,
@@ -313,6 +314,8 @@ def surveyed(
         done.fault(repo, "; ".join(faults) or None)
         if (withheld := withheld_line(repo, snapshot)) is not None:
             done.lines.append(withheld)
+        if (unread := status_unread_line(repo, snapshot)) is not None:
+            done.lines.append(unread)
         if snapshot.merges_cut:
             done.resume = done.resume or repo.slug
         if before is None:

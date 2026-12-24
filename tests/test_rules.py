@@ -880,6 +880,7 @@ REPO_FIELDS = {
     "merged": "agents",
     "review": "review mode",
     "requested": "review mode",
+    "ignored_status": "commit status",
 }
 
 
