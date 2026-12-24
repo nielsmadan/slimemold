@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause
+from slimemold.clock_io import DeliveryFailed, Snapshot, launch_cause, launched_for
 from slimemold.codex_exit import CodexGeneration, UncertainGeneration
 from slimemold.events import STDOUT, Sink, stamp
 from slimemold.journal import MAX_TICK, BusyError, Intent, Journal, issued, tick_lock
@@ -243,7 +243,7 @@ class Dispatch:
             intent.old
             and view.codex
             and intent.generation is None
-            and view.cause != launch_cause(slot, intent)
+            and not launched_for(slot, view.cause)
         ):
             if intent.old != view.live:
                 raise UncertainGeneration("cannot establish previous Codex launch generation")

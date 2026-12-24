@@ -431,6 +431,8 @@ class Bound(Fake):
         cause = launch_cause(slot, intent)
         self.launches.append(cause)
         outcome = self.outcomes.pop(0) if self.outcomes else "ready"
+        if outcome == "request lost":
+            raise TimeoutError("launch request never arrived")
         if outcome == "pane closed":
             detail = "start failed: the agent's tmux pane closed before it was ready"
             self.binding = {
@@ -451,19 +453,26 @@ class Bound(Fake):
     [("codex", "claude"), ("claude", "codex"), ("codex", "pi"), ("pi", "codex")],
 )
 @pytest.mark.parametrize(
-    ("outcome", "launches"), [("ready", 1), ("pane closed", 2), ("reply lost", 1)]
+    ("outcomes", "launches"),
+    [
+        (["ready"], 1),
+        (["pane closed"], 2),
+        (["reply lost"], 1),
+        (["request lost"], 2),
+        (["pane closed", "request lost"], 3),
+    ],
 )
 def test_a_restart_completes_across_a_harness_change(
-    case: TickCase, before: str, configured: str, outcome: str, launches: int
+    case: TickCase, before: str, configured: str, outcomes: list[str], launches: int
 ) -> None:
     backend = Bound(before, configured)
-    backend.outcomes = [outcome]
+    backend.outcomes = list(outcomes)
     case.dispatch = replace(case.dispatch, backend=backend)
     assert case.tick() == 0
     assert backend.launches == [] and len(backend.notices) == 1
     backend.exits = True
-    case.tick(1)
-    case.tick(2)
+    for minute in (1, 2, 3):
+        case.tick(minute)
     assert len(backend.launches) == launches
     assert json.loads(case.journal.file("fired", case.slot).read_text())["session_id"] == NEW
     assert case.journal.pending(case.slot) is None

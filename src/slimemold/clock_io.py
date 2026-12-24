@@ -428,3 +428,7 @@ class Services:
 
 def launch_cause(slot: Slot, intent: Intent) -> str:
     return f"schedule {slot.key}:{intent.attempt}"
+
+
+def launched_for(slot: Slot, cause: str | None) -> bool:
+    return cause is not None and cause.startswith(f"schedule {slot.key}:")
