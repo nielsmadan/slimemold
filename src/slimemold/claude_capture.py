@@ -24,6 +24,7 @@ MAX_BYTES = 64 * 1024 * 1024
 CHUNK_BYTES = 1024 * 1024
 NOTE_CHARS = 200
 COPY_NAME = "transcript.jsonl"
+THINKING = ("thinking", "redacted_thinking")
 
 
 class Reason(Enum):
@@ -189,6 +190,14 @@ def block_ids(message: terminal.Record, kind: str, key: str) -> set[str]:
     }
 
 
+# A final message is often a thinking row, then its answer, both already marked end_turn.
+def answers(message: terminal.Record) -> bool:
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") not in THINKING for block in content
+    )
+
+
 @dataclass
 class Turns:
     ends: dict[str, Cut] = field(default_factory=dict)
@@ -207,7 +216,7 @@ class Turns:
                     return
                 # Re-inserting keeps the dict ordered by where each message ends.
                 self.ends.pop(turn, None)
-                if message.get("stop_reason") == "end_turn":
+                if message.get("stop_reason") == "end_turn" and answers(message):
                     self.ends[turn] = Cut(size, sha256(), bool(self.calls))
 
     def cut(self) -> Cut:

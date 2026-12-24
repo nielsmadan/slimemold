@@ -41,6 +41,10 @@ def said(turn: str, *, stop: str | None = "end_turn", side: bool = False) -> Row
     return assistant(turn, {"type": "text", "text": MARKER}, stop=stop, side=side)
 
 
+def thought(turn: str, kind: str = "thinking") -> Row:
+    return assistant(turn, {"type": kind, kind: MARKER})
+
+
 def calls(turn: str, tool: str, *, side: bool = False) -> Row:
     block = {"type": "tool_use", "id": tool, "name": "Read", "input": {}}
     return assistant(turn, block, stop="tool_use", side=side)
@@ -306,8 +310,8 @@ def test_discard_removes_nothing_it_did_not_create(fleet: Fleet) -> None:
         calls("s1", "s-t1", side=True),
         calls("m3", "t3"),
         said("m3", stop=None),
-        {"type": "user", "message": {"id": "m3", "stop_reason": "end_turn"}},
-        {"type": "progress", "message": {"id": "m3", "stop_reason": "end_turn"}},
+        {**said("m3"), "type": "user"},
+        {**said("m3"), "type": "progress"},
     ],
 )
 def test_rows_that_finish_no_main_turn_are_left_out(fleet: Fleet, unfinished: Row) -> None:
@@ -336,6 +340,27 @@ def test_the_last_row_of_a_message_with_several_rows_is_the_cut(fleet: Fleet) ->
     holds(fleet.capture(), content)
 
 
+def test_a_copy_ending_after_the_thinking_row_returns_to_the_turn_before(fleet: Fleet) -> None:
+    answer = json.dumps(said("m3")).encode()
+    fleet.write(FINISHED + lines(PROMPT, thought("m3")) + answer[:40])
+
+    holds(fleet.capture(), FINISHED)
+
+
+def test_a_thinking_row_and_its_answer_are_copied_whole(fleet: Fleet) -> None:
+    content = FINISHED + lines(PROMPT, thought("m3"), said("m3"))
+    fleet.write(content + lines(*BOOKKEEPING))
+
+    holds(fleet.capture(), content)
+
+
+@pytest.mark.parametrize("kind", ["thinking", "redacted_thinking"])
+def test_a_message_with_nothing_but_thinking_finishes_no_turn(fleet: Fleet, kind: str) -> None:
+    fleet.write(FINISHED + lines(PROMPT, thought("m3", kind), *BOOKKEEPING))
+
+    holds(fleet.capture(), FINISHED)
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -344,6 +369,8 @@ def test_the_last_row_of_a_message_with_several_rows_is_the_cut(fleet: Fleet) ->
         lines(said("m1"), said("m1", stop=None)),
         json.dumps(said("m1")).encode(),
         lines(said("s1", side=True)),
+        lines(PROMPT, thought("m1"), thought("m1", "redacted_thinking")),
+        lines(assistant("m1")),
         lines({"type": "assistant", "message": {"stop_reason": "end_turn"}}),
     ],
 )
