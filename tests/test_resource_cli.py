@@ -9,8 +9,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from rules_fixture import install_list
 from slimemold import (
     cli,
+    recipient_list,
     resource_cases,
     resource_cli,
     resource_history,
@@ -195,3 +197,27 @@ def test_register_uses_installed_state_and_exact_selected_child(
     clock = tmp_path / ".local/state/slimemold/clock"
     assert api.call_args.args == (clock / "resources/readings.sqlite3", ("boot", 123, 456))
     assert api.call_args.kwargs["launch_dir"] == clock / "launches"
+
+
+def test_the_resource_monitor_follows_the_installed_list_not_the_config_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / ".config"
+    directory = config / "slimemold"
+    directory.mkdir(parents=True)
+    (directory / "resources.toml").write_text('monitor = "observer"')
+    (directory / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nwrapper_dir="wrappers"\n'
+        'bellhop_config="../bellhop/config.toml"\ndefault_cwd="work"\n'
+        'clock_recipients=["observer"]\n[homes]\n'
+    )
+    policy = service_policy.ClockPolicy(frozenset({"observer", "other"}))
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: policy)
+    path = install_list(directory, tmp_path, "other")
+    assert resource_cli.recipients(config, tmp_path) == {"other"}
+    assert not resource_cli.monitor_allowed(tmp_path, "observer")
+    path.write_text("clock_recipients = []\n")
+    with pytest.raises(recipient_list.Damaged, match=r"^recipients\.toml: "):
+        resource_cli.recipients(config, tmp_path)
+    with pytest.raises(recipient_list.Damaged, match=r"^recipients\.toml: "):
+        resource_cli.monitor_allowed(tmp_path, "observer")

@@ -62,6 +62,7 @@ from slimemold import (
     poll_worker_send,
     pull_list,
     queries,
+    recipient_list,
     resource_cli,
     resource_delivery,
     reviewed_merges,
@@ -496,18 +497,21 @@ def service_paths(paths: ClockPaths) -> ClockPaths:
 
 
 def run_tick(
-    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+    args: argparse.Namespace,
+    paths: ClockPaths,
+    policy: service_policy.ClockPolicy | None,
+    sink: Sink,
 ) -> int:
     schedule: Path | None = args.schedule
+    recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
-        settings = load_settings(
-            args.config or paths.config_home / "slimemold/config.toml", account_home=paths.home
-        )
+        config = args.config or paths.config_home / "slimemold/config.toml"
+        settings = load_settings(config, account_home=paths.home)
         schedule = settings.schedule_file
         if schedule is None:
             raise ValueError("schedule_file is not configured")
-        if recipients is not None:
-            recipients = recipients & settings.clock_recipients
+        if policy is not None:
+            recipients = recipient_list.permitted(config, settings, policy)
             if not recipients:
                 raise ValueError("no configured clock_recipients allowed by installed policy")
         if (
@@ -658,16 +662,17 @@ def recorded(path: Path, job: str, *, service: bool) -> AbstractContextManager[R
 
 
 def run_nudge(
-    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+    args: argparse.Namespace,
+    paths: ClockPaths,
+    policy: service_policy.ClockPolicy | None,
+    sink: Sink,
 ) -> int:
-    settings = load_settings(
-        args.config or paths.config_home / "slimemold/config.toml", account_home=paths.home
-    )
+    config = args.config or paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
     if settings.nudge is None:
         sink.write(stamp({"event": "nudge", "status": "disabled"}, time.time()))
         return 0
-    if recipients is not None:
-        recipients = recipients & settings.clock_recipients
+    recipients = None if policy is None else recipient_list.permitted(config, settings, policy)
     services = Services(paths.env, recipients)
     for member in settings.nudge.members:
         services.check_recipient(member)
@@ -781,7 +786,7 @@ def report_pause(
 def run_clock(args: argparse.Namespace) -> int:
     paths = clock_paths(args)
     store = paths.state_dir / NAME
-    recipients = None
+    policy: service_policy.ClockPolicy | None = None
     policy_error = None
     install_error = None
     if args.as_clock:
@@ -796,7 +801,6 @@ def run_clock(args: argparse.Namespace) -> int:
                 if decision.decision == "paused" and args.command == "tick" and args.apply:
                     serve_cycle_request(policy, store)
                 return 0
-            recipients = policy.recipients
         try:
             paths = service_paths(paths)
         except (OSError, ValueError) as exc:
@@ -809,12 +813,12 @@ def run_clock(args: argparse.Namespace) -> int:
             raise policy_error
         if install_error is not None:
             raise install_error
-        if args.as_clock and args.apply:
+        if args.apply and policy is not None:
             if args.command == "tick":
                 start_after_request(policy, paths, sink)
-            elif args.command == "nudge" and recipients:
-                recover_direct_messages(paths, recipients, sink)
-        return command(args, paths, recipients, sink)
+            elif args.command == "nudge":
+                recover_direct_messages(paths, policy, sink)
+        return command(args, paths, policy, sink)
 
     if not args.apply:
         return execute(STDOUT)
@@ -831,7 +835,9 @@ def run_clock(args: argparse.Namespace) -> int:
     return 1 if run.failure else run.exit
 
 
-def recover_direct_messages(paths: ClockPaths, recipients: frozenset[str], sink: Sink) -> None:
+def recover_direct_messages(
+    paths: ClockPaths, policy: service_policy.ClockPolicy, sink: Sink
+) -> None:
     config = paths.config_home / "slimemold/config.toml"
 
     def settings() -> SyncSettings:
@@ -841,7 +847,9 @@ def recover_direct_messages(paths: ClockPaths, recipients: frozenset[str], sink:
         return sync
 
     try:
-        allowed = settings().clock_recipients & recipients
+        allowed = recipient_list.permitted(config, settings(), policy)
+    except recipient_list.Damaged:
+        raise
     except (OSError, ValueError):
         sink.write(
             stamp(
@@ -861,7 +869,7 @@ def recover_direct_messages(paths: ClockPaths, recipients: frozenset[str], sink:
         sync = settings()
         reason = clock_send_gate(
             agent,
-            sync.clock_recipients,
+            recipient_list.listed(config, sync),
             scheduled(sync.schedule_file, dm_recovery.read_regular),
             as_clock=True,
         )
@@ -1264,8 +1272,9 @@ def cycle_clock(*, needs_pause: bool) -> CycleClock:
 
 
 def cycle_services(paths: ClockPaths, policy: service_policy.ClockPolicy) -> CycleClock:
-    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
-    recipients = policy.recipients & settings.clock_recipients
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    recipients = recipient_list.permitted(config, settings, policy)
     if not recipients:
         raise Refused("no configured clock_recipients are allowed by the installed policy")
     return clock_for(paths, policy, settings, recipients)
@@ -1572,8 +1581,9 @@ def attach_edges(store: Path) -> attach_start.Edges:
 
 
 def attach_jobs(paths: ClockPaths, policy: service_policy.ClockPolicy, agent: str) -> list[Job]:
-    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
-    clock_starts = agent in policy.recipients & settings.clock_recipients
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    clock_starts = agent in recipient_list.permitted(config, settings, policy)
     if settings.schedule_file is None or not clock_starts:
         return []
     return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
@@ -1602,6 +1612,8 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
             raise Refused("the clock is starting the fleet after a shutdown on request")
         try:
             jobs = attach_jobs(paths, policy, agent)
+        except recipient_list.Damaged as exc:
+            raise Refused(printable(exc)) from None
         except (OSError, ValueError) as exc:
             raise Refused(f"the clock's schedule could not be read ({printable(exc)})") from None
         records = attach_start.Records(clock.services, jobs, Journal(paths.state_dir))
@@ -2284,22 +2296,26 @@ class PollDelivery:
 
 
 def run_poll_job(
-    args: argparse.Namespace, paths: ClockPaths, recipients: frozenset[str] | None, sink: Sink
+    args: argparse.Namespace,
+    paths: ClockPaths,
+    policy: service_policy.ClockPolicy | None,
+    sink: Sink,
 ) -> int:
     config = args.config or paths.config_home / "slimemold/poll.toml"
     if not args.apply:
-        return run_poll(config, paths, recipients)
+        return run_poll(config, paths, None if policy is None else policy.recipients)
     settings = load_poll(config)
     if settings is None:
         sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
         return 0
     jobs: Sequence[Job] = ()
     sync = paths.config_home / "slimemold/config.toml"
-    if recipients is not None or sync.exists():
+    recipients = None
+    if policy is not None or sync.exists():
         loaded = load_settings(sync, account_home=paths.home)
         jobs = scheduled(loaded.schedule_file)
-        if recipients is not None:
-            recipients = recipients & loaded.clock_recipients
+        if policy is not None:
+            recipients = recipient_list.permitted(sync, loaded, policy)
     delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
     deadline = time.monotonic() + POLL_SECONDS
     polled = ordinary_round(config, delivery, sink, deadline)
@@ -2995,7 +3011,7 @@ def deliver_updates(
 
 def idle_recipients(paths: ClockPaths, allowed: frozenset[str] | None) -> frozenset[str]:
     sync = paths.config_home / "slimemold/config.toml"
-    configured = load_settings(sync, account_home=paths.home).clock_recipients
+    configured = recipient_list.listed(sync, load_settings(sync, account_home=paths.home))
     return configured if allowed is None else configured & allowed
 
 
@@ -3355,6 +3371,7 @@ class StalledRound:
         if not self.rule_current():
             return None
         sync = load_settings(self.sync, account_home=self.paths.home)
+        recipients = recipient_list.listed(self.sync, sync)
         agents = load_agents(sync.agents_dir)
         if deadline - time.monotonic() < stalled_probe.READ_SECONDS:
             return None
@@ -3369,6 +3386,7 @@ class StalledRound:
             not self.rule_current()
             or work.settings(path) != settings
             or load_settings(self.sync, account_home=self.paths.home) != sync
+            or recipient_list.listed(self.sync, sync) != recipients
             or load_agents(sync.agents_dir) != agents
         ):
             return None
@@ -3378,7 +3396,7 @@ class StalledRound:
             poll_stalled.View(
                 poll_stalled.tasks(listed.value),
                 frozenset(a.name for a in agents),
-                sync.clock_recipients,
+                recipients,
                 None if observed is None else observed.activity,
                 int(time.time()) if observed is None else observed.observation_time,
                 self.hours,
@@ -3759,6 +3777,7 @@ def run_sync(args: argparse.Namespace) -> int:
                 settings, args.config, args.rules_commit, overwrite=args.overwrite_rules
             ):
                 print(line)
+            warn_recipients(args.config, settings)
             return 0
         if args.overwrite_rules:
             raise ValueError("--overwrite-rules requires --rules-commit")
@@ -3770,7 +3789,13 @@ def run_sync(args: argparse.Namespace) -> int:
     if notice:
         print(notice)
     print(f"Synced {len(names)} agents: {', '.join(names)}")
+    warn_recipients(args.config, settings)
     return 0
+
+
+def warn_recipients(config: Path, settings: SyncSettings) -> None:
+    for note in recipient_list.notes(config, settings):
+        print(f"slimemold sync: warning: {note}", file=sys.stderr)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

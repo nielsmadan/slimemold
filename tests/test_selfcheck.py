@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from rules_fixture import install_list
 from slimemold.cli import BUILD, main
 from slimemold.clock_install import ClockInstallation
 from slimemold.service_policy import ClockPolicy
@@ -291,3 +292,36 @@ def test_a_launchctl_that_cannot_run_fails_the_jobs_check(
 
     monkeypatch.setattr("slimemold.selfcheck.subprocess.run", missing)
     assert "FileNotFoundError" in failed(machine, capsys, "jobs_loaded")
+
+
+def test_selfcheck_says_the_config_key_is_unused_and_fails_on_a_damaged_list(
+    machine: Machine, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.config.write_text(f'clock_recipients = ["sample"]\n{machine.config.read_text()}')
+    path = install_list(machine.config.parent, tmp_path, "sample")
+    code, checks = machine.check(capsys)
+    assert (code, checks["config_parses"]) == (
+        0,
+        (
+            True,
+            (
+                "config and service policy loaded; "
+                "clock_recipients in the sync config is unused: recipients.toml decides"
+            ),
+        ),
+    )
+    path.write_text("clock_recipients = []\n")
+    code, checks = machine.check(capsys)
+    passed, message = checks["config_parses"]
+    assert (code, passed) == (1, False)
+    assert message.startswith("Damaged: recipients.toml: expected only clock_recipients")
+
+
+def test_selfcheck_fails_on_a_damaged_list_without_a_config_key(
+    machine: Machine, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    install_list(machine.config.parent, tmp_path, "sample").write_text("clock_recipients = []\n")
+    code, checks = machine.check(capsys)
+    passed, message = checks["config_parses"]
+    assert (code, passed) == (1, False)
+    assert message.startswith("Damaged: recipients.toml: ")

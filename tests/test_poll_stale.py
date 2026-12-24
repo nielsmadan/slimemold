@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from rules_fixture import install_list
 from slimemold import claims as pull_claims
 from slimemold import cli, poll_stale, pull_list, service_policy
 from slimemold.alerts import lock
@@ -867,3 +868,29 @@ def test_a_damaged_record_is_reported_without_a_usable_rule_too(
         board.rule.write_text(rule)
     assert board.run() == 1
     assert [s["status"] for s in nudge_lines(capsys)] == ["stale-nudge-error"]
+
+
+@pytest.mark.parametrize("service", [False, True])
+@pytest.mark.parametrize("listed", ["lead-r", "alder"])
+def test_stale_messages_follow_the_installed_list_not_the_config_key(  # noqa: PLR0913, PLR0917
+    board: Nudged,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Capture,
+    service: bool,
+    listed: str,
+) -> None:
+    board.rule.unlink()
+    assert board.run() == 0
+    board.rule.write_text("quiet_days = 3\n")
+    capsys.readouterr()
+    board.recipients("alder" if listed == "lead-r" else "lead-r")
+    install_list(board.sync.parent, tmp_path, listed)
+    if service:
+        board.service(monkeypatch)
+    told = ["lead-r"] if listed == "lead-r" else []
+    assert (cli.main(["poll", "--as-clock"]) if service else board.preview()) == 0
+    shown = [line["to"] for line in nudge_lines(capsys) if line["status"] == "preview"]
+    assert shown == [[t] for t in told]
+    assert (cli.main(CLOCK) if service else board.run()) == 0
+    assert [to for to, _ in board.nudges()] == told

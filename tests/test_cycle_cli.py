@@ -13,6 +13,7 @@ import pytest
 
 from cycle_wire import CLOCK, ID, SOCKET, Wire
 from dispatch_fixture import Worker
+from rules_fixture import install_list
 from slimemold import (
     cli,
     clock_install,
@@ -1435,3 +1436,53 @@ def test_a_start_by_hand_goes_on_when_the_note_is_a_directory(
     capsys.readouterr()
     events, _ = ticked(capsys)
     assert start_events(events) == []
+
+
+def test_a_shutdown_asks_who_the_installed_list_names_not_the_config_key(
+    installed: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.config('["alder", "dusk"]')
+    install_list(installed.home / ".config/slimemold", tmp_path, "birch")
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 3
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "alder (0a0a0a0a): not asked: alder is not in clock_recipients"
+    )
+    assert [call[4] for call in installed.wire.calls if call[3] == "dm"] == ["birch"]
+
+
+@pytest.mark.parametrize("command", [["cycle", "shutdown"], ["cycle", "start"]])
+def test_a_damaged_list_stops_a_cycle_command_by_name(
+    installed: Installed,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+) -> None:
+    directory = installed.home / ".config/slimemold"
+    install_list(directory, tmp_path, "alder").write_text("clock_recipients = []\n")
+    if command[-1] == "start":
+        installed.marker.unlink()
+    assert main(command) != 0
+    assert "recipients.toml: expected only clock_recipients" in capsys.readouterr().err
+    assert installed.wire.calls == []
+
+
+def test_a_damaged_list_refuses_a_served_shutdown_request_by_name(
+    installed: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = installed.home / ".config/slimemold"
+    install_list(directory, tmp_path, "alder").write_text("clock_recipients = []\n")
+    ask(installed)
+    problem = failed(capsys, installed)
+    assert "recipients.toml: expected only clock_recipients" in str(problem)
+    assert installed.wire.calls == []
+
+
+def test_a_damaged_list_gives_up_a_requested_start_by_name(
+    requested: Installed, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    directory = requested.home / ".config/slimemold"
+    install_list(directory, tmp_path, "alder").write_text("clock_recipients = []\n")
+    events, _ = ticked(capsys)
+    (start,) = start_events(events)
+    assert "recipients.toml: expected only clock_recipients" in str(start)
+    assert requested.wire.launched() == []

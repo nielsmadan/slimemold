@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from rules_fixture import install_list
 from slimemold import (
     clock_install,
     digest_rate_limits,
@@ -2052,3 +2053,49 @@ def test_due_digest_default_off_skips_observation(
     digesting.at(monkeypatch, 9)
     assert main(NUDGE) == 0
     assert "The plan, in order:" in digesting.messages()
+
+
+@pytest.mark.parametrize("listed", ["other", "sample"])
+def test_a_service_tick_follows_the_installed_list_not_the_config_key(
+    clock_home: Path, policy: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], listed: str
+) -> None:
+    policy.write_text('clock_recipients = ["sample", "other"]\n')
+    config = tmp_path / "home/.config/slimemold"
+    text = (config / "config.toml").read_text()
+    wrong = "other" if listed == "sample" else "sample"
+    (config / "config.toml").write_text(text.replace('["sample"]', f'["{wrong}"]', 1))
+    (config / "schedule.jsonl").write_text(
+        '{"agent":"sample","action":"launch","cron":"* * * * *"}\n'
+    )
+    install_list(config, tmp_path, listed)
+    code = main(["tick", "--as-clock"])
+    printed = capsys.readouterr()
+    refused = "sample is not in clock_recipients" in printed.out + printed.err
+    assert refused == (listed == "other")
+    if listed == "sample":
+        assert code == 0
+        assert '"status": "preview"' in printed.out
+
+
+def test_a_service_nudge_follows_the_installed_list_not_the_config_key(
+    clock_home: Path, policy: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy.write_text('clock_recipients = ["sample", "other"]\n')
+    config = tmp_path / "home/.config/slimemold"
+    install_list(config, tmp_path, "other")
+    assert main(["nudge", "--as-clock"]) == 1
+    assert "sample is not in clock_recipients" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["tick", "nudge"])
+def test_a_damaged_list_fails_the_service_run_by_name(
+    command: str,
+    clock_home: Path,
+    policy: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = tmp_path / "home/.config/slimemold"
+    install_list(config, tmp_path, "sample").write_text("clock_recipients = []\n")
+    assert main([command, "--as-clock"]) == 1
+    assert "recipients.toml: expected only clock_recipients" in capsys.readouterr().err
