@@ -38,6 +38,10 @@ def service_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
+def service_user() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
 def policy_document(anchor: Path, owner: int, filename: str) -> dict[str, object]:
     directory = anchor / "slimemold"
     for parent in (anchor, directory):

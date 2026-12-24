@@ -66,6 +66,8 @@ from slimemold import (
     recipient_list,
     resource_cli,
     resource_delivery,
+    restart,
+    restart_record,
     reviewed_merges,
     service_policy,
     spore_start,
@@ -157,7 +159,7 @@ from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.rules import skipped_rules, synchronize_rules
 from slimemold.schedule import Job, parse_schedule
-from slimemold.self_exit import Process, caller, processes, request_exit
+from slimemold.self_exit import Process, ancestors, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
 from slimemold.store import (
@@ -180,7 +182,7 @@ from slimemold.store import (
 )
 from slimemold.sync import Settings as SyncSettings
 from slimemold.sync import load_settings, parse_settings, replace_file, synchronize
-from slimemold.tick import Dispatch, TickExpired, tick
+from slimemold.tick import JOB_ERRORS, Dispatch, TickExpired, Wait, choose, tick
 
 PROBLEM_LIMIT = 20
 RETENTION = 30 * DAY
@@ -420,9 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_failure_preview(commands)
     add_dispatch(commands)
-    resource_cli.add_parsers(commands)
-    terminal.add_parsers(commands)
-    cycle.add_parsers(commands)
+    for module in (resource_cli, terminal, cycle, restart):
+        module.add_parsers(commands)
     add_poll(commands, config_home)
     add_work(commands)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
@@ -532,7 +533,11 @@ def run_tick(
             != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
-    dispatch = Dispatch(Journal(paths.state_dir), Services(paths.env, recipients))
+    dispatch = Dispatch(
+        Journal(paths.state_dir),
+        Services(paths.env, recipients),
+        asked=partial(restart_record.open_slots, paths.state_dir),
+    )
     return tick(schedule, dispatch, apply=args.apply, sink=sink)
 
 
@@ -694,9 +699,9 @@ def run_nudge(
         with tick_lock(paths.state_dir) if args.apply else contextlib.nullcontext():
             event, state = nudge_once(
                 settings.nudge,
-                jobs,
                 services,
                 State.load(path),
+                restarting=any_restarting(paths, jobs, settings.nudge.members, time.time()),
                 apply=args.apply,
                 attached_lookup=partial(attached_clients, binding_store(paths.env)),
             )
@@ -718,6 +723,14 @@ def scheduled(
     return jobs
 
 
+def any_restarting(
+    paths: ClockPaths, jobs: Sequence[Job], agents: Sequence[str], now: float
+) -> bool:
+    return restart_near(jobs, agents, now) or any(
+        restart_record.under_way(paths.state_dir, agent, now) for agent in agents
+    )
+
+
 def receipt(reply: Mapping[str, object]) -> str | None:
     sent = reply.get("message")
     try:
@@ -736,10 +749,10 @@ def attached_clients(store: Path) -> tuple[frozenset[str], str | None]:
 
 def nudge_once(  # noqa: PLR0913
     nudge: NudgeSettings,
-    jobs: Sequence[Job],
     services: Services,
     state: State,
     *,
+    restarting: bool,
     apply: bool,
     attached_lookup: Callable[[], tuple[frozenset[str], str | None]],
 ) -> tuple[dict[str, object], State]:
@@ -757,7 +770,7 @@ def nudge_once(  # noqa: PLR0913
         state,
         members_from(sessions, nudge.members),
         now,
-        restarting=restart_near(jobs, nudge.members, now),
+        restarting=restarting,
         attached=attached,
     )
     event = {
@@ -1463,7 +1476,7 @@ def cycle_lock(paths: ClockPaths) -> Iterator[None]:
     try:
         held = alerts_lock(paths.state_dir / cycle_record.LOCK)
     except BlockingIOError:
-        raise CycleBusy("another cycle command is running") from None
+        raise CycleBusy("another cycle command, an attach start or a restart is running") from None
     with held:
         yield
 
@@ -1472,10 +1485,12 @@ def cycle_console(wait: float) -> cycle_shutdown.Console:
     return cycle_shutdown.Console(print, time.time, time.monotonic, time.sleep, wait)
 
 
-def fleet_look(
-    clock: CycleClock,
-) -> Callable[[], tuple[Mapping[str, terminal.Binding], Mapping[int, Process]]]:
-    return lambda: (terminal.bound_sessions(clock.store), processes())
+def fleet_look(clock: CycleClock) -> cycle_shutdown.Look:
+    return look_at(clock.store)
+
+
+def look_at(store: Path) -> cycle_shutdown.Look:
+    return lambda: (terminal.bound_sessions(store), processes())
 
 
 def note_forced(store: Path, now: Callable[[], float], event: Mapping[str, object]) -> None:
@@ -1486,7 +1501,18 @@ def note_forced(store: Path, now: Callable[[], float], event: Mapping[str, objec
 def shutdown_options(
     clock: CycleClock, console: cycle_shutdown.Console, new_id: str, *, force: bool, unseen: bool
 ) -> cycle_shutdown.Options:
-    edges = cycle_force.Edges(
+    forcing = cycle_force.Forcing(
+        force_edges(clock, console), clock.paths.state_dir, console, unseen
+    )
+    return cycle_shutdown.Options(
+        new_id,
+        partial(cycle_force.surviving, forcing=forcing),
+        partial(cycle_force.force_all, forcing=forcing) if force or unseen else None,
+    )
+
+
+def force_edges(clock: CycleClock, console: cycle_shutdown.Console) -> cycle_force.Edges:
+    return cycle_force.Edges(
         look=fleet_look(clock),
         processes=processes,
         panes=partial(terminal.panes_on, run=terminal.command),
@@ -1497,12 +1523,6 @@ def shutdown_options(
         ),
         note=partial(note_forced, clock.paths.state_dir / NAME, console.now),
         own=os.getpid(),
-    )
-    forcing = cycle_force.Forcing(edges, clock.paths.state_dir, console, unseen)
-    return cycle_shutdown.Options(
-        new_id,
-        partial(cycle_force.surviving, forcing=forcing),
-        partial(cycle_force.force_all, forcing=forcing) if force or unseen else None,
     )
 
 
@@ -1787,6 +1807,11 @@ def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
             raise Refused(printable(exc)) from None
         except (OSError, ValueError) as exc:
             raise Refused(f"the clock's schedule could not be read ({printable(exc)})") from None
+        if restart_record.under_way(paths.state_dir, agent, time.time()):
+            raise Refused(
+                "an interrupted `slimemold restart` of it is not finished; the clock goes on "
+                "with it, or run that command again"
+            )
         records = attach_start.Records(clock.services, jobs, Journal(paths.state_dir))
         edges = attach_edges(paths.state_dir / NAME)
         return attach_start.start(agent, records, ready, edges, run_id=uuid4().hex)
@@ -1796,7 +1821,9 @@ def attach_stop(exc: BaseException) -> attach_start.Stop:
     if isinstance(exc, attach_start.Stop):
         return exc
     if isinstance(exc, CycleBusy):
-        reason = "a cycle command or another attach start is running; try again in a moment"
+        reason = (
+            "a cycle command, another attach start or a restart is running; try again in a moment"
+        )
         return attach_start.Stop(attach_start.REFUSED, reason)
     if isinstance(exc, KeyboardInterrupt):
         reason = "interrupted before anything was started"
@@ -1838,6 +1865,194 @@ def run_cycle(args: argparse.Namespace) -> int:
             else "Nothing is lost: run it again to continue."
         )
         print(f"{name}: interrupted. {lost}", file=sys.stderr)
+        return INTERRUPTED
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"{name}: {printable(exc)}", file=sys.stderr)
+        return 1
+
+
+@dataclass(frozen=True)
+class RestartView:
+    paths: ClockPaths
+    policy: service_policy.ClockPolicy
+    settings: SyncSettings
+    known: restart.Known
+    earlier: restart_record.Round | None
+    scope: restart.Scope
+
+
+def restart_view(args: argparse.Namespace) -> RestartView:
+    paths = service_clock_paths()
+    policy = service_policy.installed_policy()
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    agents = load_agents(settings.agents_dir)
+    if args.agent is not None and all(agent.name != args.agent for agent in agents):
+        raise Refused(
+            f"{printable(args.agent)} is not an agent of the clock's own sync config, {config}"
+        )
+    allowed = recipient_list.permitted(config, settings, policy)
+    if args.agent is not None and args.agent not in allowed:
+        raise Refused(f"{args.agent} {restart.NOT_ALLOWED}")
+    known = restart.known_now(agents, allowed, look_at(binding_store(paths.env)))
+    earlier = restart_record.load(paths.state_dir)
+    everyone = args.agent is None
+    joins = restart_record.continues(earlier, time.time(), everyone=everyone)
+    scope = (
+        restart.scope_of_all(known, earlier, Journal(paths.state_dir), continuing=joins)
+        if everyone
+        else restart.scope_of_one(args.agent, earlier if joins else None)
+    )
+    return RestartView(paths, policy, settings, known, earlier, scope)
+
+
+def asked_by(table: Mapping[int, Process]) -> dict[str, object]:
+    chain = [pid for pid in ancestors(os.getpid(), table)[1:] if pid != 1]
+    try:
+        terminal_name = os.ttyname(sys.stdin.fileno())
+    except (OSError, ValueError, AttributeError):
+        terminal_name = None
+    return {
+        "user": service_policy.service_user(),
+        "terminal": terminal_name,
+        "through": [printable(Path(table[pid].executable).name) for pid in chain],
+    }
+
+
+def clock_jobs(settings: SyncSettings) -> list[Job]:
+    if settings.schedule_file is None:
+        return []
+    return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
+
+
+def clock_work_due(jobs: Sequence[Job], allowed: frozenset[str], journal: Journal) -> bool:
+    restarts = {job.agent: job for job in jobs if job.action == "restart"}
+    return any(
+        choose(job, journal, time.time(), datetime.fromtimestamp, restarts.get(job.agent))
+        is not None
+        for job in jobs
+        if job.agent in allowed
+    )
+
+
+def restart_desk(
+    view: RestartView,
+    clock: CycleClock,
+    console: cycle_shutdown.Console,
+    sink: Sink,
+    ending: str | None,
+) -> restart.Desk:
+    directory = clock.paths.state_dir
+    services = restart.Asking(
+        clock.paths.env, clock.services.clock_recipients, elapsed=console.elapsed
+    )
+    dispatch = Dispatch(
+        Journal(directory),
+        services,
+        Wait(console.elapsed, console.sleep),
+        asked=partial(restart_record.open_slots, directory),
+    )
+
+    def clock_work(jobs: Sequence[Job]) -> None:
+        schedule = view.settings.schedule_file
+        try:
+            if schedule is None or not clock_work_due(jobs, view.known.allowed, dispatch.journal):
+                return
+            console.say("The clock has scheduled work due; doing that first.")
+            tick(schedule, dispatch, apply=True, sink=sink)
+        except (*JOB_ERRORS, TickExpired) as exc:
+            console.say(f"the clock's scheduled work was not all done: {cycle_record.plain(exc)}")
+
+    edges = replace(force_edges(clock, console), barred=restart.barred)
+    return restart.Desk(
+        dispatch,
+        services,
+        partial(clock_jobs, view.settings),
+        console,
+        fleet_look(clock),
+        cycle_force.Forcing(edges, directory, console, ending == "force-unseen", restart.FORCED),
+        ending is not None,
+        lambda: restart.barred(service_policy.pause_decision(clock.marker)),
+        clock_work,
+        sink,
+    )
+
+
+def show_restart_preview(args: argparse.Namespace) -> int:
+    view = restart_view(args)
+    held = restart.barred(service_policy.pause_decision(view.policy.pause_marker))
+    if args.json:
+        found = restart.document(view.scope, view.scope.settled, restart_id=None, held=held)
+        print(json.dumps(found))
+    else:
+        for text in restart.preview(view.scope, view.known, held):
+            print(text)
+    return 0
+
+
+def apply_restart(args: argparse.Namespace) -> int:
+    paths = service_clock_paths()
+    if reason := hand_gate(paths, service_policy.installed_policy()).refusal(paused=False):
+        raise Refused(reason)
+    console = replace(cycle_console(0), say=to_stderr if args.json else say_now)
+    ending = "force" if args.force else "force-unseen" if args.force_unseen else None
+    with cycle_lock(paths):
+        if cycle_request_start.pending(paths.state_dir):
+            raise Refused("the clock is starting the fleet after a shutdown on request")
+        view = restart_view(args)
+        clock = clock_for(paths, view.policy, view.settings, view.known.allowed)
+        current = restart_record.joined(
+            view.earlier,
+            Journal(paths.state_dir),
+            console.now(),
+            uuid4().hex,
+            everyone=view.scope.everyone,
+        )
+        with recorded(paths.state_dir / NAME, "restart", service=False) as run:
+            sink = Sink(unspoken, run.record)
+            request = {
+                "event": "restart-request",
+                "restart": current.id,
+                "all": view.scope.everyone,
+                "agents": list(view.scope.names),
+                "ending": ending,
+                "asked_by": asked_by(processes()),
+            }
+            sink.write(stamp(request, console.now()))
+            if view.scope.earlier is not None and view.scope.everyone:
+                console.say("Continuing the restart that was begun and not finished.")
+            desk = restart_desk(view, clock, console, sink, ending)
+            results = restart.carry_out(desk, view.scope, current)
+            run.exit = restart.exit_code(results)
+    status = run.exit or int(run.failure is not None)
+    console.say(restart.verdict(results))
+    if args.json:
+        print(json.dumps(restart.document(view.scope, results, restart_id=current.id, held=None)))
+    return status
+
+
+def say_now(text: str) -> None:
+    print(text, flush=True)
+
+
+def run_restart(args: argparse.Namespace) -> int:
+    name = "slimemold restart"
+    try:
+        return apply_restart(args) if args.apply else show_restart_preview(args)
+    except CycleBusy:
+        reason = "a cycle command, an attach start or another restart is running"
+        print(f"{name}: refused: {reason}; try again in a moment", file=sys.stderr)
+        return REFUSED
+    except Refused as exc:
+        print(f"{name}: refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except KeyboardInterrupt:
+        print(
+            f"{name}: interrupted. The lines above say how far each agent got. The clock still "
+            "starts an agent that was asked and exits within the next half hour; run this again "
+            "to continue.",
+            file=sys.stderr,
+        )
         return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
         print(f"{name}: {printable(exc)}", file=sys.stderr)
@@ -2915,7 +3130,7 @@ def direct_message(
 def held(delivery: PollDelivery, agent: str | None) -> str | None:
     if delivery.as_clock and service_policy.installed_start_decision().decision != "allowed":
         return "paused"
-    if agent is not None and restart_near(delivery.jobs, [agent], time.time()):
+    if agent is not None and any_restarting(delivery.paths, delivery.jobs, [agent], time.time()):
         return RESTART_WINDOW
     return None
 
@@ -3395,7 +3610,11 @@ def poll_send_gate(
     delivery: PollDelivery, target: str | None, allowed: frozenset[str]
 ) -> str | None:
     sync = delivery.paths.config_home / "slimemold/config.toml"
-    return clock_send_gate(sync, target, allowed, delivery.jobs, as_clock=delivery.as_clock)
+    reason = clock_send_gate(sync, target, allowed, delivery.jobs, as_clock=delivery.as_clock)
+    if reason is not None or target is None:
+        return reason
+    under_way = restart_record.under_way(delivery.paths.state_dir, target, time.time())
+    return "restart-window" if under_way else None
 
 
 def clock_send_gate(
@@ -4097,6 +4316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args, start_for_attach),
         "cycle": lambda: run_cycle(args),
+        "restart": lambda: run_restart(args),
     }
     if args.command in queries:
         return queries[args.command]()

@@ -214,7 +214,7 @@ def test_a_second_run_at_the_same_time_is_refused(
 ) -> None:
     installed.state.mkdir(parents=True)
     with lock(installed.state / LOCK):
-        refused(capsys, installed, "another cycle command is running")
+        refused(capsys, installed, "another cycle command, an attach start or a restart is running")
 
 
 def test_an_interrupt_says_that_nothing_is_lost(
@@ -805,7 +805,9 @@ def test_the_start_command_refuses_while_another_cycle_command_runs(
     stopped: Installed, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with lock(stopped.state / LOCK):
-        start_refused(capsys, stopped, "another cycle command is running")
+        start_refused(
+            capsys, stopped, "another cycle command, an attach start or a restart is running"
+        )
 
 
 @pytest.mark.parametrize("command", ["shutdown", "start"])

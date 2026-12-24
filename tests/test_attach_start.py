@@ -17,13 +17,13 @@ import pytest
 
 from cycle_wire import answer
 from rules_fixture import install_list
-from slimemold import attach_start, cli, service_policy, terminal
+from slimemold import attach_start, cli, restart_record, service_policy, terminal
 from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.codex_exit import CodexGeneration
 from slimemold.cycle_record import LOCK
 from slimemold.cycle_request_start import NAME as REQUESTED
-from slimemold.journal import Intent
+from slimemold.journal import Intent, Journal
 from slimemold.self_exit import Process
 from slimemold.store import NAME as HISTORY
 from slimemold.store import events_after
@@ -482,8 +482,8 @@ def test_a_running_cycle_command_holds_the_start(
     with lock(desk.installed.state / LOCK):
         assert attach(desk, "alder") == attach_start.REFUSED
     assert capsys.readouterr().err == (
-        "slimemold attach: alder was not started: a cycle command or another attach start is "
-        "running; try again in a moment\n"
+        "slimemold attach: alder was not started: a cycle command, another attach start "
+        "or a restart is running; try again in a moment\n"
     )
     assert desk.installed.wire.calls == []
 
@@ -514,7 +514,7 @@ def test_a_second_attach_while_the_first_waits_starts_nothing(
     assert second == [attach_start.REFUSED]
     assert desk.installed.wire.launched() == ["alder"]
     assert desk.execs == opened(desk, "$1")
-    assert "another attach start is running" in capsys.readouterr().err
+    assert "another attach start or a restart is running" in capsys.readouterr().err
 
 
 def schedule(desk: Desk, row: str) -> None:
@@ -821,3 +821,17 @@ def test_without_an_admin_list_attach_follows_the_installed_list_alone(
     assert held == bool(error)
     assert error in capsys.readouterr().err
     assert bool(desk.installed.wire.launches) != held
+
+
+def test_an_unfinished_restart_of_the_agent_holds_the_start(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    minute = int(time.time() // 60)
+    asked = Intent("restart", "0a0a-old", True, "cb_0123456789ab")
+    Journal(desk.installed.state).save(restart_record.slot_at("alder", minute), asked)
+    restart_record.save(
+        desk.installed.state, restart_record.Round("a" * 32, minute * 60, False, {"alder": minute})
+    )
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "an interrupted `slimemold restart` of it is not finished" in capsys.readouterr().err
+    assert desk.installed.wire.launched() == []

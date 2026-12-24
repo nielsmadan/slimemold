@@ -9,7 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from slimemold import restart_record
 from slimemold.cli import BUILD, main
+from slimemold.journal import Intent, Journal
 from slimemold.nudge import (
     Member,
     NudgeSettings,
@@ -489,3 +491,18 @@ def test_an_applied_nudge_that_is_switched_off_is_still_a_run(
     start, event, finish = (r.entry for r in read(state / NAME).records)
     assert printed["status"] == "disabled"
     assert (start.kind, event.body, finish.body["exit"]) == ("run-start", printed, 0)
+
+
+def test_a_nudge_waits_while_a_member_is_restarted_on_demand(
+    board: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    minute = int(time.time() // 60)
+    asked = Intent("restart", "old", True, "cb_0123456789ab")
+    Journal(tmp_path).save(restart_record.slot_at("brigid", minute), asked)
+    restart_record.save(
+        tmp_path, restart_record.Round("a" * 32, minute * 60, False, {"brigid": minute})
+    )
+    args = ["nudge", "--config", str(board), "--state-dir", str(tmp_path), "--apply"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "restart-window"
+    assert not (tmp_path / "sent").exists()

@@ -95,7 +95,7 @@ clock_recipients = ["example", "other"]
 
 - While `recipients.toml` is beside the sync config, it alone is the list, and `clock_recipients` in the sync config is not read. Without the file, that key is the list.
 - With a list in the administrator’s [clock policy](#scheduler), the clock may contact only the agents on both.
-- The policy may leave its list out. The installed `recipients.toml` then decides alone, and service runs, cycle commands and a person’s [`attach` start](#starting-an-agent-to-attach-to-it) need it: without the file they message and start nobody and fail, naming it, whatever the sync config says, and `selfcheck` fails `config_parses`. `sync` does not warn about that. Where this document speaks of the administrator’s list, such a policy adds no limit of its own.
+- The policy may leave its list out. The installed `recipients.toml` then decides alone, and service runs, cycle commands, [`restart`](#restarting-an-agent-now) and a person’s [`attach` start](#starting-an-agent-to-attach-to-it) need it: without the file they message and start nobody and fail, naming it, whatever the sync config says, and `selfcheck` fails `config_parses`. `sync` does not warn about that. Where this document speaks of the administrator’s list, such a policy adds no limit of its own.
 - A list in the administrator’s policy is one that the account the clock runs as cannot rewrite. Without it, any process of that account can edit the installed file and so add agents, from the next run on and with no review. The review of the definitions repository covers what `sync` installs, not such an edit, which the next `sync --rules-commit` refuses to overwrite without `--overwrite-rules`.
 - A file that is there but cannot be read as a list is damaged: unreadable or empty, holding anything else, a link that leads nowhere or somewhere else, or not a regular file. The sync config’s key is never used in its place. Service runs and cycle commands message and start nobody and fail, naming the file, and a person’s [`attach` start](#starting-an-agent-to-attach-to-it) is refused. Restore it with `sync --rules-commit FULL_COMMIT_ID --overwrite-rules`, after deleting it if it is a directory or a foreign link; that option also replaces any other rule file edited by hand. `selfcheck` fails `config_parses` meanwhile.
 - A message that names `clock_recipients` means this list, limited by the administrator’s if there is one, wherever the list is kept.
@@ -827,7 +827,7 @@ With `--apply`, each finding is sent once:
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
 - **Delivery failures of GitHub findings, idle workers and stale pull requests:** a message that could not be sent is tried again on the next two runs. After the third failure it is dropped and the run fails, which the failed-run alert reports. For GitHub findings, an agent outside the [recipient list](#the-recipient-list) counts as such a failure. So does a DM that Callboard stored without handing its ring on. Such a message is never written or rung a second time: each following run asks Callboard for its receipt and counts it delivered once the ring went out, the agent read it, or the ring was held on purpose because the agent is away. A ring still on its way to Bellhop waits without counting, and a failed one is not counted while its agent is near a restart or the clock is paused. A receipt that cannot be read counts like a failed ring. A stored message keeps being checked even when its finding stops being true, so a ring that never went out is still reported and a finding that returns is not written twice. If the receipt still shows a failed ring after three runs, the run fails and names the stored message, which the agent finds at its next start.
-- **Waiting:** nothing is sent to an agent whose scheduled restart is near, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
+- **Waiting:** nothing is sent to an agent whose scheduled restart is near, that [`slimemold restart`](#restarting-an-agent-now) is restarting, or while the clock is paused. Both are checked again before each message, so a pause set while a run is sending stops the rest of it. Neither counts as a failure.
 - **Unclaimed:** the `owners` are told once, on the third run a pull request is still unclaimed.
 - **Faults:** a repository whose answer is refused or makes no sense fails the run, which the failed-run alert reports. The same fault on the next runs is only logged, so a standing fault alerts once.
 - **Withheld checks:** when the token may not read the check state of some commits (the paragraph on the token below), the run still reads, delivers and remembers everything else in that repository, treats those commits' checks as unknown, and writes one `checks-withheld` line per such repository, with `commits` for how many commits were affected and no text from GitHub. A commit with unknown checks produces no `red`, `red-main`, `maintainer`, `update-red` or `update-stuck` finding and is not listed as an update with no checks. A `red` or `red-main` notice already told is not forgotten and is not told again, and one still waiting to be sent, as is a `maintainer` or an update notice, waits for as long as the state stays unknown (the other findings of that repository go out meanwhile); all are handled as usual once the state can be read again. A review is still asked for, since unknown is not failed. The first run that meets it fails like any other fault (it is stored in `poll.json` under `faults`), the same fault on later runs is only logged, and the fault clears once a read has none. The preview (without `--apply`) prints the same line and exits 1 on every run that meets it, since it keeps no faults. A commit that is withheld and also has a check suite that could not start counts as failed and is not counted in `commits`. The operator's remedy is to grant the token read access to commit statuses (checks) on that repository.
@@ -1547,8 +1547,9 @@ After the request it looks every second for the agent's session in Bellhop's sto
 - the [recipient list](#the-recipient-list) is damaged, or the administrator’s policy has no list and `recipients.toml` is missing;
 - the agent is not in the clock's own sync config (`attach --config` can name one that is not), or that config names another Bellhop;
 - the shell reads Bellhop's sessions from another place than the one the clock starts agents through (a different `HOME` or `XDG_STATE_HOME`), since attach would then start the agent in one and wait for it in the other;
-- a `cycle` command or another `attach` start is running (they share one lock, held for the whole start and wait), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
+- a `cycle` command, another `attach` start or a [`restart`](#restarting-an-agent-now) is running (they share one lock, held for the whole run), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
 - the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run. This does not hold for an agent the clock may not start, one missing from the [recipient list](#the-recipient-list) or the administrator’s;
+- an interrupted [`slimemold restart`](#restarting-an-agent-now) of the agent is not finished: the clock goes on with it, or run that command again;
 - an earlier restart of the agent is still on record and its old session is not confirmed gone, the same test by which the clock holds its own start; a record whose old session has gone does not hold the start;
 - Bellhop's binding for the agent is unclear (still `starting`, `failed` in a way that may have left something behind, live but not reachable) or Bellhop cannot be asked: check it as [an agent that stays unclear](#starting-the-fleet-again) describes. A binding whose earlier start failed before the session was ready, or whose session has plainly exited, is started.
 
@@ -1579,6 +1580,79 @@ A start that was requested and then interrupted, timed out or was killed before 
 - [`cycle shutdown`](#bringing-the-fleet-down) is asked for by a person and is not held.
 
 A client counts as attached when tmux, on the socket Bellhop recorded, lists the bound pane in a tmux session with a client attached. When tmux cannot be asked, the session counts as not attached.
+
+### Restarting an agent now
+
+```sh
+slimemold restart lead-a               # preview: what would happen; writes nothing, asks nobody
+slimemold restart lead-a --apply       # restart it now
+slimemold restart --all --apply        # restart every running agent, a few at a time
+slimemold restart lead-a --apply --force        # and end its session if it does not exit in time
+slimemold restart lead-a --apply --force-unseen # as --force, also where the notice was never found in the transcript
+slimemold restart --all --apply --json # one JSON document on stdout, progress on stderr
+```
+
+`restart` gives an agent the treatment of its [scheduled restart](#scheduler), right away: the same notice, the same 270 seconds, the same start through Bellhop, the same journal and run history. It ends no session itself unless `--force` or `--force-unseen` is given. The new session starts on the definition the last `sync` rendered. The schedule file is only read.
+
+**What happens to one agent.**
+
+1. It gets the clock's restart notice, which asks it to save and exit.
+2. When its session has gone, the replacement is started.
+3. If it still runs after 270 seconds, it is left alone, and its line names the command that would end it. Should it exit within the next half hour after all, the clock starts the replacement.
+4. The start is tried again for up to 150 seconds, at most three times when it plainly fails.
+
+When Bellhop's view of the agent is unclear, as in the moment a session exits, the command looks three times within 20 seconds before it gives the agent up.
+
+**With `--force`** a session that still runs after 270 seconds is ended by closing the tmux pane that Bellhop recorded for it, and the agent is started again. **That cannot be undone, and work the session has not saved is lost.** The rules are those of [`cycle shutdown --force`](#with---force): the pane must still hold exactly the process that was asked and no other agent's session, and the session must have had its notice for 60 seconds; one that got it late gets the rest of that minute. `--force-unseen` also ends a session whose notice was never found in its transcript, such as one that hangs. A session for which no notice could be stored is not ended by either. Running the command again with one of them asks the session once more and waits the 270 seconds again. Each forced end is written to the run history, which sends the [alert](#alerts) for forced ends, and to `restart.forced.json`.
+
+A named agent that is not running is started. `--all` takes every agent of the clock's own sync config that is running and leaves the others alone, also one that ends by itself before its turn. The exception is an agent that an earlier, unfinished `restart` asked to exit and that the clock has not started since: it is started.
+
+**The order of `--all`.** At most three agents are restarted at a time, and never more than half of those to be restarted (one at a time for up to three). The next group begins when the last one is back. The agents defined under one directory are spread evenly over the order, so that they are not down together. If an agent does not come back, the groups after it are left alone, since whatever kept it down could take the whole fleet down. An agent whose old session was not ended still runs, so it does not stop the others. A scheduled start or restart that falls due meanwhile is done between two groups.
+
+**The daily restart.** A scheduled restart of the agent whose slot window is open when the command finishes counts as done, so it does not run a second time. Any other one runs as usual, also when it comes ten minutes later. If the clock is at work, the command waits for it, up to 10 minutes. An agent the clock restarted in that time is `already restarted`. A restart the clock has asked for, with at least 270 seconds of its window left, is joined without a second notice; one with less time left gets a new notice.
+
+**Who may run it.** It refuses for the same reasons about its caller as [`cycle start`](#starting-the-fleet-again): standard input must be a terminal, and the command must not run inside an agent's session. Those catch mistakes and are no barrier against a process on the same account; it gives such a process nothing it could not do with tmux and Bellhop directly. An agent must be on the [recipient list](#the-recipient-list), and on the administrator’s if there is one: a named one that is not is refused, and `--all` leaves it out and says so. While starts are [paused](#service-pause) the command refuses. A pause set while it runs is looked at before each group, also after a wait for the clock, and before each forced end and each start. No `cycle` command, `attach` start or second `restart` runs beside it. The preview has no such conditions, but names a pause.
+
+**The output.** One line as each step is taken, one result for each agent, and a last line that counts them:
+
+```text
+lead-a (0a0a0a0a): asked to save and exit
+lead-a: restarted (session 1b1b1b1b)
+1 of 1 agents have a fresh session.
+```
+
+| Result | Meaning |
+|---|---|
+| `restarted` | a new session runs; the line says so if the old one was ended by force |
+| `started` | it was not running, and now is |
+| `already restarted` | the clock did it meanwhile, or an earlier run of the same interrupted `--all` |
+| `not running`, `left out` | only with `--all`: left alone |
+| `not restarted` | its old session still runs, or it was not asked; the reason follows |
+| `not back` | no new session was confirmed after its old one was gone, or its group ran out of time; the reason follows |
+| `not reached` | nothing was done to it: an earlier group stopped the run, starts were paused, or the clock did not let go; the reason follows |
+
+With `--json` the document has `schema_version` 1, `apply`, `restart` (the ID of this restart), `held` (in a preview, the pause that would stop it), `all`, `groups`, `agents` and `finished`. Each entry of `agents` has `agent`, `result`, `detail`, `earlier_session`, `session` and `forced`. A preview lists in `agents` only those it would leave alone. A refusal prints no document.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every agent that was to be restarted has a fresh session, or it was a preview |
+| 1 | something failed: the installation, the policy, the schedule or a record could not be read, or everything was done but the run history could not be written |
+| 2 | refused; nothing was done |
+| 3 | not finished: at least one agent is `not restarted`, `not back` or `not reached` |
+| 130 | interrupted with Ctrl-C |
+
+**The history.** `slimemold log` shows a `restart-request` event, one `restart-result` per agent, and the `slot` and `phase` events of a scheduled restart. The request's `ending` is `force`, `force-unseen` or `null`, and its `asked_by` holds what the machine can tell: the account, the terminal, and the names of the programs the command was started through. It cannot tell a person from a program that has a terminal.
+
+**Running it again.** `restart.json` in the clock's state directory notes which agents were asked. After an interruption, or an unfinished run, the same command continues: `--all` skips the agents that already have a fresh session, as long as the last step is less than an hour old. To restart one of them once more, name it. If the command was killed, an applied service tick takes over what it had begun: it starts the replacement once the old session has gone, within the 30 minutes of a scheduled restart's recovery. It never ends a session, and it does not begin agents the command had not reached. Until then the clock's own messages to that agent are held, the [nudge](#nudge) waits as it does around a scheduled restart, and `attach` does not start the agent. The same holds for a session that was left alone. An agent still down after that is started by its next scheduled `launch` or `restart`, or by running the command again.
+
+**Limits.**
+
+- One group holds the clock's lock for as long as it takes, usually under 6 minutes and at most 25. The clock's other ticks and nudges report `busy` meanwhile. In the extreme case a scheduled start whose whole window falls into that time is missed.
+- A direct message to an agent that is between its two sessions can start it. The command then finds it running and starts no second one.
+- An agent that opened a new session inside the same process, as some harnesses do on a clear command, is `not restarted`: run the command again.
+- An unfinished restart appears among the health report's `restart_misses`, as a scheduled one does.
+
+**Going back to an earlier Slime Mold.** The journal files are unchanged, so an earlier build reads them, and it ignores `restart.json`. It does not take over an interrupted restart: finish that first (run the command until it exits with 0), or start the agent by hand. For Codex agents run [`prepare-rollback`](docs/codex-restart.md) as before. A rollback does not bring back a session that was ended.
 
 ### Before the machine goes down
 

@@ -336,8 +336,10 @@ class Services:
     def sender(self) -> tuple[str, ...]:
         return ("--from", CLOCK) if self.clock_recipients is not None else ()
 
-    def notify(self, old: str, key: str, message: str) -> None:
-        self.ring(old, key, f"Scheduled restart notice; read: callboard read {message_id(message)}")
+    def notify(self, old: str, key: str, message: str) -> str | None:
+        return self.ring(
+            old, key, f"Scheduled restart notice; read: callboard read {message_id(message)}"
+        )
 
     def ring(self, old: str, key: str, text: str) -> str | None:
         try:

@@ -32,6 +32,7 @@ from slimemold import (
     github,
     poll_memory,
     poll_worker,
+    restart_record,
     service_policy,
 )
 from slimemold.alerts import Alert, lock, sender_executable
@@ -42,6 +43,7 @@ from slimemold.clock_io import ServiceError, Services
 from slimemold.dispatch import Request, record_request, transaction
 from slimemold.events import Sink
 from slimemold.github import Unreachable
+from slimemold.journal import Intent, Journal
 from slimemold.poll import Merge, Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import TRIES
@@ -1573,3 +1575,32 @@ def test_an_unreachable_github_is_copied_to_the_named_agents_and_a_review_reques
     assert [text for agent, text in world.dms if agent == "watcher"] == [
         f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
     ]
+
+
+def under_restart(world: World) -> None:
+    minute = int(time.time() // 60)
+    asked = Intent("restart", "old", True, "cb_0123456789ab")
+    Journal(world.state).save(restart_record.slot_at("enki", minute), asked)
+    restart_record.save(
+        world.state, restart_record.Round("a" * 32, minute * 60, False, {"enki": minute})
+    )
+
+
+def test_an_agent_restarted_on_demand_waits_without_losing_a_try(
+    world: World, tmp_path: Path
+) -> None:
+    waiting = delivery(world, tmp_path)
+    under_restart(world)
+    sink, seen = written()
+    memory, lost = deliver_poll(waiting, QUEUE, QUEUE.pending, sink)
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert (memory.pending, lost) == (QUEUE.pending[:1], False)
+    assert (seen[0]["status"], seen[0]["target"]) == ("restart-window", "enki")
+
+
+def test_every_poll_sender_waits_for_an_on_demand_restart(world: World, tmp_path: Path) -> None:
+    waiting = delivery(world, tmp_path)
+    allowed = frozenset({"enki", "lead"})
+    under_restart(world)
+    assert cli.poll_send_gate(waiting, "enki", allowed) == "restart-window"
+    assert cli.poll_send_gate(waiting, "lead", allowed) is None
