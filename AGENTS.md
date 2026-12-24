@@ -65,6 +65,12 @@ workflow call, covered by `tests/test_release.py`.
   which it holds for the start and its wait. `cycle_force.py` is the only code that ends another
   session by force (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
   which `alerts.py` turns into a message.
+- Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
+  completed turn into a new private directory, without touching the session, and returns the session
+  ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry
+  transcript content, and no command calls it yet. The caller passes every harness home,
+  Antigravity's included, and a destination whose permission bits keep other users from replacing
+  the copy.
 - Antigravity workers: `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured
   attempt, `attempt_origin_idle.py` decides whether the worker is idle, and `origin_control.py` is the
   only code that types into a worker's private terminal ([docs](docs/origin-handoff.md)).
