@@ -123,7 +123,6 @@ def change_case(args: argparse.Namespace) -> dict[str, object]:
         bindings=bindings,
         disposition=args.disposition,
         evidence=args.evidence,
-        signal_allowed=True,
         authorize=lambda: (
             service_policy.installed_cleanup_monitor() == who.agent
             and monitor_allowed(home, who.agent)

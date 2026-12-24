@@ -31,6 +31,7 @@ CASE_HEADROOM = 32
 RETIRE_PROBES = 256
 SAMPLE_SECONDS = 60
 AUDIT_LIMIT = 40
+MAX_DUE = 32
 ACTIONS = (
     "eligibility_verified",
     "term_intent",
@@ -404,8 +405,6 @@ def load(db: sqlite3.Connection, finding_id: str) -> Case | None:
     if found is None:
         return None
     raw = json.loads(found[0])
-    for key in ("sampled_elapsed", "sampled_awake", "cpu_ns"):
-        raw.pop(key, None)
     raw["owner"] = owner_value(raw["owner"]) if raw["owner"] is not None else None
     case = Case(**raw)
     if case.id != finding_id:
@@ -490,8 +489,7 @@ def due(
     history: Path,
     now: int,
     *,
-    limit: int = 32,
-    include: Callable[[CaseCheck], bool] | None = None,
+    include: Callable[[CaseCheck], bool],
 ) -> tuple[CaseCheck, ...]:
     with readable(history) as db:
         if db is None:
@@ -501,13 +499,11 @@ def due(
             for finding_id, at, status in db.execute(
                 "SELECT id, next_check_at, json_extract(body, '$.status') "
                 "FROM cases WHERE next_check_at <= ? "
-                "ORDER BY json_extract(body, '$.status') = 'owner_live', next_check_at, id LIMIT ?",
-                (now, limit if include is None else -1),
+                "ORDER BY json_extract(body, '$.status') = 'owner_live', next_check_at, id",
+                (now,),
             )
         )
-        if include is None:
-            return tuple(checks)
-        return tuple(islice(filter(include, checks), limit))
+        return tuple(islice(filter(include, checks), MAX_DUE))
 
 
 def tracked(history: Path, ids: tuple[str, ...]) -> frozenset[str]:

@@ -78,10 +78,9 @@ def due_cases(
     path: Path,
     now: int,
     *,
-    limit: int = 32,
-    include: Callable[[CaseCheck], bool] | None = None,
+    include: Callable[[CaseCheck], bool],
 ) -> tuple[CaseCheck, ...]:
-    return store.due(path, now, limit=limit, include=include)
+    return store.due(path, now, include=include)
 
 
 def tracked_cases(path: Path, finding_ids: tuple[str, ...]) -> frozenset[str]:
@@ -96,11 +95,9 @@ def case_report(path: Path, finding_id: str) -> dict[str, object] | None:
         return summary(db, case)
 
 
-def wiring_check(disposition: str | None, evidence: str | None, signal_allowed: bool) -> None:
+def wiring_check(disposition: str | None, evidence: str | None) -> None:
     if disposition is None and evidence is None:
         return
-    if not signal_allowed:
-        raise ValueError("only the verified resource monitor may record a disposition")
     if disposition not in DISPOSITIONS or evidence is None or not EVIDENCE_ID.fullmatch(evidence):
         raise ValueError(
             "a disposition requires a Callboard message, dispatch receipt or run record ID"
@@ -340,12 +337,10 @@ def follow_case(  # noqa: PLR0913
     bindings: Path,
     disposition: str | None = None,
     evidence: str | None = None,
-    signal_allowed: bool = False,
-    authorize: Callable[[], bool] | None = None,
+    authorize: Callable[[], bool],
 ) -> dict[str, object]:
     ident = checked_id(finding_id)
-    wiring_check(disposition, evidence, signal_allowed)
-    permission = authorize if signal_allowed and authorize is not None else lambda: False
+    wiring_check(disposition, evidence)
     try:
         with store.locked(path, wait=FOLLOW_LOCK_WAIT) as db:
             invocation = Follow(
@@ -354,7 +349,7 @@ def follow_case(  # noqa: PLR0913
                 bindings,
                 cast(Disposition | None, disposition),
                 evidence,
-                permission,
+                authorize,
                 int(time.time()),
             )
             updated = follow_locked(db, ident, invocation)
