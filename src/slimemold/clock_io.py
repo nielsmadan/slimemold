@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from slimemold.codex_exit import (
+    CODEX_EXITS,
     CodexGeneration,
     capture,
     gone_in_round,
@@ -140,16 +141,11 @@ class Snapshot:
 
 
 def confirmed_exit(
-    harness: object, reason: object, sid: str | None, gone: Callable[[str], bool] | None
+    reason: object, sid: str | None, codex_gone: Callable[[str], bool] | None
 ) -> bool:
-    if harness != "codex":
-        return reason == "process exited"
-    return (
-        reason in ("app server exited", "thread no longer listed")
-        and sid is not None
-        and gone is not None
-        and gone(sid)
-    )
+    if reason in CODEX_EXITS:
+        return sid is not None and codex_gone is not None and codex_gone(sid)
+    return reason == "process exited"
 
 
 def snapshot(
@@ -160,7 +156,8 @@ def snapshot(
     row = next((a for a in inventory(agents, "agents") if a.get("agent") == agent), None)
     if row is None or row.get("configured") is not True:
         raise ValueError(f"agent is not configured in bellhop: {agent}")
-    codex = row.get("harness") == "codex"
+    configured = row.get("harness")
+    codex = configured == "codex"
     bound = row["binding"]
     if bound is None:
         blocked = (
@@ -173,16 +170,21 @@ def snapshot(
     if sid is not None:
         sid = identifier(sid)
     if state == "live":
-        if sid and any(
-            s["session_id"] == sid and s.get("agent") == agent and s.get("reachable") is True
-            for s in listed
-        ):
-            return Snapshot(sid, seen, cause, codex=codex)
+        own = next(
+            (
+                s
+                for s in listed
+                if s["session_id"] == sid and s.get("agent") == agent and s.get("reachable") is True
+            ),
+            None,
+        )
+        if sid and own is not None:
+            return Snapshot(sid, seen, cause, codex=own.get("harness", configured) == "codex")
         return Snapshot(None, seen, cause, "live binding not confirmed reachable", codex=codex)
     if state == "failed" and sid not in seen and not any(s.get("agent") == agent for s in listed):
         reason = bound.get("detail")
-        if confirmed_exit(row.get("harness"), reason, sid, codex_gone):
-            return Snapshot(None, seen, cause, codex=codex)
+        if confirmed_exit(reason, sid, codex_gone):
+            return Snapshot(None, seen, cause, codex=reason in CODEX_EXITS)
         if isinstance(reason, str) and (
             reason == "start failed: the agent's tmux pane closed before it was ready"
             or reason.startswith(
@@ -426,3 +428,7 @@ class Services:
 
 def launch_cause(slot: Slot, intent: Intent) -> str:
     return f"schedule {slot.key}:{intent.attempt}"
+
+
+def launched_for(slot: Slot, cause: str | None) -> bool:
+    return cause is not None and cause.startswith(f"schedule {slot.key}:")

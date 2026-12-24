@@ -12,6 +12,8 @@ from slimemold.codex_pane import inventory, pane_location, pane_root
 from slimemold.codex_transport import paired_terminal
 from slimemold.self_exit import Process, ancestors, processes
 
+CODEX_EXITS = ("app server exited", "thread no longer listed")
+
 
 class UncertainGeneration(ValueError):
     pass
@@ -52,7 +54,7 @@ def recorded(
         or type(row[0]) is not int
         or row[0] <= 0
         or not isinstance(row[1], str)
-        or (state == "failed" and row[2] not in {"thread no longer listed", "app server exited"})
+        or (state == "failed" and row[2] not in CODEX_EXITS)
     ):
         raise UncertainGeneration("cannot confirm Codex binding")
     return row[0], row[1], row[3], row[4]
