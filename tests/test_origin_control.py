@@ -170,8 +170,12 @@ def private_terminal(draft: str = "", name: str = "fixture") -> Iterator[Fixture
                 stop_bootstrap(root)
 
 
-def test_owned_control_connection_submits_quit() -> None:
-    with private_terminal() as terminal:
+GREY_HINT = " \x1b[90mAuto mode: safe commands approved\x1b[39m"
+
+
+@pytest.mark.parametrize("hint", ["", GREY_HINT])
+def test_owned_control_connection_submits_quit(hint: str) -> None:
+    with private_terminal(hint) as terminal:
         assert terminal.quit(None, lambda: None) is None
         (terminal.home / "exit-stub").touch()
         assert terminal.root.wait(timeout=2) == 0
