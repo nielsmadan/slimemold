@@ -148,6 +148,7 @@ def test_python_recipes_scrub_inherited_environment(
         env=env,
         capture_output=True,
         text=True,
+        timeout=10,
         check=False,
     )
 
