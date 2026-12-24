@@ -969,6 +969,77 @@ def overlaps_binding(
     )
 
 
+def aware_time(value: str | None) -> datetime | None:
+    try:
+        stamp = None if value is None else datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp if stamp is not None and stamp.tzinfo is not None else None
+
+
+def claims_process(record: Record, identity: tuple[int, datetime]) -> bool:
+    process = part(record, "process")
+    pid = process.get("pid")
+    if type(pid) is not int or pid != identity[0] or record.get("running") is False:
+        return False
+    started = aware_time(text(process, "startedAt"))
+    return started is None or started == identity[1]
+
+
+def route_matches(record: Record, target: Target | None) -> bool:
+    tmux = record.get("tmux")
+    return tmux is None or (
+        target is not None
+        and target.session.isprintable()
+        and isinstance(tmux, dict)
+        and tmux.get("sessionName") in (None, target.session)
+        and same_pane(target, text(tmux, "socket"), text(tmux, "pane"))
+    )
+
+
+def process_ended(binding: Binding, table: Table, own: int) -> bool:
+    return (
+        own in table
+        and process_identity(binding) is not None
+        and not process_matches(binding, table)
+    )
+
+
+def verified_record(
+    binding: Binding,
+    bound: Mapping[str, Binding],
+    table: Table,
+    reported: Reported,
+    hostname: str,
+) -> Record | None:
+    identity = process_identity(binding)
+    if not binding.session_id or identity is None or not process_matches(binding, table):
+        return None
+    sharing = sum(
+        item.session_id == binding.session_id or item.owner == binding.owner
+        for item in bound.values()
+    )
+    matches = [
+        record
+        for (_, sid), records in reported.items()
+        for record in records
+        if sid == binding.session_id or claims_process(record, identity)
+    ]
+    if sharing != 1 or len(matches) != 1:
+        return None
+    record = matches[0]
+    native = native_binding(binding.harness, binding.session_id, record, hostname)
+    if (
+        record.get("agent") != binding.harness
+        or text(part(record, "session"), "id") != binding.session_id
+        or native is None
+        or process_identity(native) != identity
+        or not route_matches(record, binding.target)
+    ):
+        return None
+    return record
+
+
 def native_sessions(reported: Reported, hostname: str) -> list[tuple[str, Binding, Record]]:
     return [
         (route, binding, record)

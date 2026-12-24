@@ -81,36 +81,13 @@ def collect(names: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
         ):
             continue
         identity = terminal.process_identity(binding)
-        if identity is None or not terminal.process_matches(binding, table):
-            continue
+        record = terminal.verified_record(binding, bindings, table, reported, hostname)
         if (
-            sum(
-                item.session_id == binding.session_id or item.owner == binding.owner
-                for item in bindings.values()
-            )
-            != 1
-        ):
-            continue
-        matches = [
-            record
-            for (_, sid), records in reported.items()
-            for record in records
-            if sid == binding.session_id or claims_process(record, identity)
-        ]
-        if len(matches) != 1:
-            continue
-        record = matches[0]
-        native = terminal.native_binding("claude", binding.session_id, record, hostname)
-        if (
-            record.get("agent") != "claude"
-            or terminal.text(terminal.part(record, "session"), "id") != binding.session_id
-            or native is None
-            or terminal.process_identity(native) != identity
-            or not route_matches(record, binding.target)
+            identity is None
+            or record is None
             or terminal.part(record, "activity").get("problem") != "rate_limit"
+            or not valid_timestamp(record, identity[1], observed_at)
         ):
-            continue
-        if not valid_timestamp(record, identity[1], observed_at):
             continue
         found.append(name)
     if not terminal.bindings_unchanged(store, version):
@@ -118,34 +95,6 @@ def collect(names: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
     return tuple(found)
 
 
-def aware_time(value: str | None) -> datetime | None:
-    try:
-        stamp = None if value is None else datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return stamp if stamp is not None and stamp.tzinfo is not None else None
-
-
-def claims_process(record: terminal.Record, identity: tuple[int, datetime]) -> bool:
-    process = terminal.part(record, "process")
-    pid = process.get("pid")
-    if type(pid) is not int or pid != identity[0] or record.get("running") is False:
-        return False
-    started = aware_time(terminal.text(process, "startedAt"))
-    return started is None or started == identity[1]
-
-
-def route_matches(record: terminal.Record, target: terminal.Target | None) -> bool:
-    tmux = record.get("tmux")
-    return tmux is None or (
-        target is not None
-        and target.session.isprintable()
-        and isinstance(tmux, dict)
-        and tmux.get("sessionName") in (None, target.session)
-        and terminal.same_pane(target, terminal.text(tmux, "socket"), terminal.text(tmux, "pane"))
-    )
-
-
 def valid_timestamp(record: terminal.Record, started: datetime, now: datetime) -> bool:
-    stamp = aware_time(terminal.text(record, "observedAt"))
+    stamp = terminal.aware_time(terminal.text(record, "observedAt"))
     return stamp is not None and started <= stamp <= now

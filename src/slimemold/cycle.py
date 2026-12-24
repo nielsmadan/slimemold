@@ -332,14 +332,6 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
 
 
-def process_ended(binding: terminal.Binding, table: terminal.Table, own: int) -> bool:
-    return (
-        own in table
-        and terminal.process_identity(binding) is not None
-        and not terminal.process_matches(binding, table)
-    )
-
-
 def observed_sessions(
     agents: Sequence[Agent], env: Mapping[str, str], own: int
 ) -> tuple[list[Session], list[str]]:
@@ -349,7 +341,7 @@ def observed_sessions(
             agent,
             item.harness,
             item.session_id,
-            ended=process_ended(item, view.seen.table, own),
+            ended=terminal.process_ended(item, view.seen.table, own),
         )
         for agent, item in (view.seen.bound or {}).items()
     ]
