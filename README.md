@@ -523,9 +523,9 @@ The entry of an agent that waits also gets `unavailable`, the reason with the pr
 Bellhop tells whoever tries to start or wake it. It goes when the command comes back. Bellhop knows this
 key from 0.6.0 on, and an older one refuses its whole config because of it. So before each render with a
 waiting agent, the installed Bellhop is asked with a small config of its own in a temporary directory, and
-the key is left out unless Bellhop answers with its text. **Before you go back to an older Bellhop** while
-an agent waits, delete the `unavailable` lines from its config by hand, and run `slimemold sync`
-afterwards: otherwise it delivers to nobody.
+the key is left out unless Bellhop answers with its text. **If you go back to an older Bellhop** while
+an agent waits, run `slimemold sync` right after installing it, which takes the key out. Until then
+Bellhop delivers to nobody; to avoid even that, delete the `unavailable` lines by hand before.
 
 An agent with a row gets the homes of all its harnesses in its Bellhop entry, so that Bellhop can still
 reach a session started on another provider. Each needs a `[homes]` entry.
