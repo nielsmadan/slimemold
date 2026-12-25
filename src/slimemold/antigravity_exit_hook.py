@@ -1,0 +1,172 @@
+import json
+import math
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from contextlib import suppress
+from datetime import datetime
+from pathlib import Path
+
+from slimemold.attempt_origin import unique_fields
+from slimemold.clock_io import JSON, child_environment
+from slimemold.dispatch_observation import REPORT_LIMIT
+from slimemold.self_exit import (
+    SESSION_PATTERN,
+    Process,
+    ancestors,
+    antigravity_request_dir,
+    check_private_dir,
+    processes,
+)
+
+MAX_REQUEST_BYTES = 4096
+CANCEL_EVENTS = ("PreInvocation", "UserPromptSubmit")
+
+
+def read_event() -> JSON | None:
+    try:
+        raw = sys.stdin.buffer.read(REPORT_LIMIT + 1)
+        if len(raw) > REPORT_LIMIT:
+            return None
+        event = json.loads(raw, object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def root_conversation(event: JSON) -> str | None:
+    conversation = event.get("conversationId")
+    if not isinstance(conversation, str) or not re.fullmatch(SESSION_PATTERN, conversation):
+        return None
+    root = event.get("rootConversationId")
+    if root is not None and (not isinstance(root, str) or (root and root != conversation)):
+        return None
+    return conversation
+
+
+def ancestor_agy(pid: int, table: Mapping[int, Process]) -> tuple[int, datetime] | None:
+    try:
+        chain = ancestors(pid, table)[1:]
+    except ValueError:
+        return None
+    for ancestor in chain:
+        if Path(table[ancestor].executable).name == "agy":
+            return ancestor, table[ancestor].start
+    return None
+
+
+def read_request(path: Path) -> JSON | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        st = path.lstat()
+        if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            return None
+        if st.st_size > MAX_REQUEST_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def matching_request(
+    data: JSON, *, conversation: str, agy_pid: int, agy_start: datetime
+) -> float | None:
+    pid = data.get("pid")
+    stamp = data.get("process_started_at")
+    receipt = data.get("receipt")
+    expires_at = data.get("expires_at")
+    if (
+        data.get("version") != 1
+        or data.get("session") != conversation
+        or type(pid) is not int
+        or pid != agy_pid
+        or not isinstance(stamp, str)
+        or not isinstance(receipt, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", receipt)
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or not math.isfinite(expires_at)
+    ):
+        return None
+    try:
+        started = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return float(expires_at) if started == agy_start else None
+
+
+def _load_matching_request(
+    request_path: Path, *, conversation: str, agy_pid: int, agy_start: datetime
+) -> float | None:
+    try:
+        check_private_dir(request_path.parent)
+    except (OSError, ValueError):
+        return None
+    data = read_request(request_path)
+    if data is None:
+        return None
+    return matching_request(data, conversation=conversation, agy_pid=agy_pid, agy_start=agy_start)
+
+
+def handle_event(
+    event: JSON,
+    *,
+    env: Mapping[str, str],
+    pid: int,
+    table: Mapping[int, Process],
+    now: float,
+) -> int | None:
+    kind = event.get("hookEventName")
+    conversation = root_conversation(event) if kind == "Stop" or kind in CANCEL_EVENTS else None
+    agy = ancestor_agy(pid, table) if conversation is not None else None
+    if agy is None or conversation is None:
+        return None
+    agy_pid, agy_start = agy
+    request_path = antigravity_request_dir(env) / f"{conversation}.json"
+    expires_at = _load_matching_request(
+        request_path, conversation=conversation, agy_pid=agy_pid, agy_start=agy_start
+    )
+    if expires_at is None:
+        return None
+    if kind in CANCEL_EVENTS:
+        with suppress(OSError):
+            request_path.unlink()
+        return None
+    if now < expires_at:
+        try:
+            request_path.unlink()
+        except OSError:
+            return None
+        return agy_pid
+    return None
+
+
+def main() -> None:
+    event = read_event()
+    if event is None:
+        return
+    try:
+        table = processes()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    target = handle_event(
+        event,
+        env=child_environment(os.environ),
+        pid=os.getpid(),
+        table=table,
+        now=time.time(),
+    )
+    if target is not None:
+        with suppress(ProcessLookupError):
+            os.kill(target, signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    main()
