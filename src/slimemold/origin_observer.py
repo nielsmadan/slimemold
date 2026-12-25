@@ -492,19 +492,9 @@ class OriginObserver(PrivateTerminalSpawner):
                     and bool(budget.remaining())
                 )
 
-            if not waiting() or not self._acknowledge(handoff, directory, ready, waiting, budget):
+            if not waiting() or not handoff.publish(directory, ready.raw, waiting):
                 return None
             return self._exec(queue, stage, budget, lambda: pane() == original)
-
-    def _acknowledge(
-        self,
-        handoff: Handoff,
-        directory: int,
-        ready: Ready,
-        waiting: Callable[[], bool],
-        budget: Budget,
-    ) -> bool:
-        return handoff.publish(directory, ready.raw, waiting)
 
     def _exec(
         self, queue: ProcessQueue, stage: Identity, budget: Budget, same_pane: Callable[[], bool]

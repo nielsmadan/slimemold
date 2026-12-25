@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker, request_shutdown
 from slimemold import (
     accept_merges,
     attempt_accept,
@@ -42,7 +42,6 @@ from slimemold.attempt_finish import (
     finish_attempt,
 )
 from slimemold.attempt_members import PinnedLaunch, ProcessPin
-from slimemold.attempt_shutdown import request_shutdown
 from slimemold.attempt_start import ROOTS, STARTS
 from slimemold.bindings import binding_store
 from slimemold.clock_io import JSON
@@ -144,7 +143,6 @@ def codex_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, finished: boo
     monkeypatch.setattr(host, "processes", lambda **_: dict(worker.table))
     monkeypatch.setattr(host, "peer_pid", lambda _: TERMINAL_OWNER)
     monkeypatch.setattr(attempt_shutdown, "getpid", lambda: SERVER_OWNER)
-    monkeypatch.setattr(attempt_shutdown, "processes", lambda: dict(worker.table))
     transport = Mock(side_effect=lambda p, s, **_: (p, s) == (TERMINAL, SERVER))
     monkeypatch.setattr(host, "connected_terminal", transport)
 

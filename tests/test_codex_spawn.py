@@ -15,7 +15,13 @@ import pytest
 
 from slimemold import attempt_start, service_policy
 from slimemold.attempt_readiness import Readiness
-from slimemold.attempt_start import FleetLauncher, Profile, advance_startup, plan, start_waiting
+from slimemold.attempt_start import (
+    FleetLauncher,
+    Profile,
+    advance_startup,
+    plan,
+    start_for_readiness,
+)
 from slimemold.codex_dispatch import recorded_roots
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
@@ -86,15 +92,19 @@ CONTROLLER = """
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
-from slimemold.attempt_start import FleetLauncher, Profile, start_waiting
+from slimemold import service_policy
+from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
 from slimemold.codex_spawn import CodexSpawner
 
 directory, cwd, role, runtime = map(Path, sys.argv[1:5])
 spawn = CodexSpawner(directory, cwd, os.environ)
 launcher = FleetLauncher({"normal": Profile("codex", "model", "medium")}, role, runtime, spawn)
-result = start_waiting(directory, sys.argv[5], launcher)
+service_policy.installed_start_decision = lambda: service_policy.StartDecision("allowed", "fixture")
+result = start_for_readiness(
+    directory, sys.argv[5], lambda *_: launcher, deadline=int(time.time()) + 60)
 print(json.dumps({"attempt": result.attempt_id, "pinned": result.launch is not None,
                   "controller": os.getpid()}))
 """
@@ -221,11 +231,15 @@ def test_refused_version_reaches_dispatch_readiness(
     deadline = int(time.time()) + 60
     if scenario == "missing-root":
         monkeypatch.setattr(attempt_start, "generation", lambda child: None)
-        pending = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+        pending = advance_startup(
+            f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
+        )
         assert isinstance(pending.status, Readiness)
         assert pending.status.state == "waiting"
         missing_root_outcome(f, attempt, payload)
-        final = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+        final = advance_startup(
+            f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
+        )
         assert final.status == Readiness("failed", "no verified join by deadline", None)
         return
     if scenario == "recover-after-deadline":
@@ -239,7 +253,7 @@ service_policy.installed_start_decision = lambda: service_policy.StartDecision("
 attempt_start.record_refusal = lambda *a, **k: os._exit(77)
 spawn = CodexSpawner(state, work, os.environ)
 launcher = attempt_start.FleetLauncher({"normal": attempt_start.Profile("codex", "model", "medium")}, role, runtime, spawn)
-attempt_start.start_for_readiness(state, sys.argv[5], launcher, deadline=int(sys.argv[6]))
+attempt_start.start_for_readiness(state, sys.argv[5], lambda *_: launcher, deadline=int(sys.argv[6]))
 """
         crashed = subprocess.run(
             [
@@ -264,14 +278,18 @@ attempt_start.start_for_readiness(state, sys.argv[5], launcher, deadline=int(sys
         assert (f.state / "codex-start-failures" / f"{attempt}.json").is_file()
         with transaction(f.state, initialize=False) as db:
             db.execute("UPDATE attempt_readiness SET deadline=?", (int(time.time()) - 1,))
-    result = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+    result = advance_startup(
+        f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
+    )
     assert isinstance(result.status, Readiness)
     assert result.status.state == "failed"
     assert result.status.detail == (
         "slimemold: unverified Codex version: codex-cli 9.9.9; "
         "tested: codex-cli 0.172.0, codex-cli 0.179.0"
     )
-    retry = advance_startup(f.state, receipt, launcher, no_call, deadline=deadline)
+    retry = advance_startup(
+        f.state, receipt, lambda *_: launcher, no_call, deadline=deadline, origin_call=no_call
+    )
     assert retry == result
     with transaction(f.state, initialize=False, read_only=True) as db:
         roots = recorded_roots(db, (role.stem, "codex", attempt[:8]))
@@ -358,7 +376,8 @@ def test_pair_is_pinned_and_recoverable_after_its_controller_exits(
         assert (f.work / "server-stderr-ok").is_file()
         assert roots[Kind.CODEX_SERVER].live(processes())
         retry = FleetLauncher({}, f.role, f.runtime, never_spawn)
-        result = start_waiting(f.state, receipt, retry)
+        deadline = int(time.time()) + 60
+        result = start_for_readiness(f.state, receipt, lambda *_: retry, deadline=deadline)
         assert result.launch is not None
         assert {(pin.role, pin.part, pin.pid) for pin in result.launch.processes} == {
             (kind, part, member[field])
@@ -377,7 +396,7 @@ def test_pair_is_pinned_and_recoverable_after_its_controller_exits(
         assert sock.read_bytes() == b"replacement entry"
     else:
         assert not sock.exists()
-    assert start_waiting(f.state, receipt, retry) == result
+    assert start_for_readiness(f.state, receipt, lambda *_: retry, deadline=deadline) == result
 
 
 def test_constructor_refuses_a_mismatched_clock_state(fixture: Fixture) -> None:
@@ -385,8 +404,15 @@ def test_constructor_refuses_a_mismatched_clock_state(fixture: Fixture) -> None:
         CodexSpawner(fixture.root / "other/clock", fixture.work, fixture.env)
 
 
-def test_refuses_to_replace_an_existing_terminal_endpoint(fixture: Fixture) -> None:
+def test_refuses_to_replace_an_existing_terminal_endpoint(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     f = fixture
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
     stub_tmux = f.root / "bin/tmux"
     shim(stub_tmux, 'test "$*" = "-N -V"')
     spawn = CodexSpawner(f.state, f.work, f.env)
@@ -398,7 +424,7 @@ def test_refuses_to_replace_an_existing_terminal_endpoint(fixture: Fixture) -> N
     sock.write_bytes(b"existing endpoint")
     launcher = FleetLauncher({"normal": PROFILE}, f.role, f.runtime, never_spawn)
     with pytest.raises(ValueError, match="dispatch endpoint already exists"):
-        start_waiting(f.state, receipt, launcher)
+        start_for_readiness(f.state, receipt, lambda *_: launcher, deadline=int(time.time()) + 60)
     for argv in (launch.server, launch.terminal):
         with pytest.raises(FileExistsError, match="terminal socket already exists"):
             spawn(argv)

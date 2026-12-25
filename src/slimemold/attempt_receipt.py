@@ -1,18 +1,14 @@
 import re
 import sqlite3
-import time
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 from slimemold.attempt_origin import OriginStart, stored
 from slimemold.attempt_readiness import envelope, rejected_push
 from slimemold.clock_io import JSON, rows
-from slimemold.dispatch import checked_id, table_exists, transaction
 from slimemold.leftover_sessions import Generation
 
 SCHEMA = """
@@ -68,29 +64,12 @@ class Exchange:
 
 
 @dataclass(frozen=True)
-class Answer:
-    challenge: str
-    handle: str
-    harness: str
-    session: str
-    process: Generation
-
-
-@dataclass(frozen=True)
-class Evidence:
-    board: JSON | None = None
-    receipt: JSON | None = None
-    answer: Answer | None = None
-
-
-@dataclass(frozen=True)
 class Progress:
     state: Literal["waiting", "ready", "failed"]
     deadline: int
     session: str | None
     process: Generation | None
     exchange: Exchange
-    command: tuple[str, ...] | None = None
 
 
 def find_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
@@ -113,10 +92,7 @@ def find_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
     )
 
 
-def load(db: sqlite3.Connection, attempt: str) -> Exchange:
-    existing = find_exchange(db, attempt)
-    if existing is not None:
-        return existing
+def create_exchange(db: sqlite3.Connection, attempt: str) -> Exchange:
     exchange = Exchange(uuid4().hex)
     db.execute(
         "INSERT INTO attempt_receipt_exchanges VALUES (?,?,NULL,'unknown',0,0,NULL)",
@@ -243,25 +219,6 @@ def mismatch(
     return None
 
 
-def next_command(origin: OriginStart, session: str, exchange: Exchange) -> tuple[str, ...]:
-    if exchange.message_id is not None:
-        return ("bellhop", "status", exchange.message_id, "--json")
-    body = (
-        f"Startup check for {origin.key[0]}. "
-        f"Answer attempt {origin.attempt} with challenge {exchange.challenge}."
-    )
-    return (
-        "bellhop",
-        "send",
-        "--key",
-        key_for(origin, exchange),
-        session,
-        body,
-        "--session-only",
-        "--json",
-    )
-
-
 def origin_for(db: sqlite3.Connection, attempt: str) -> OriginStart:
     origin = stored(db, attempt)
     if origin is None or origin.key[1] != "antigravity":
@@ -293,66 +250,8 @@ def save(db: sqlite3.Connection, attempt: str, previous: Exchange, exchange: Exc
     return exchange
 
 
-def progress(
-    origin: OriginStart, exchange: Exchange, command: tuple[str, ...] | None = None
-) -> Progress:
+def progress(origin: OriginStart, exchange: Exchange) -> Progress:
     state: Literal["waiting", "ready", "failed"] = (
         "failed" if exchange.failure else "ready" if exchange.terminal() else "waiting"
     )
-    return Progress(state, origin.deadline, origin.session, origin.process, exchange, command)
-
-
-def replay(
-    directory: Path,
-    attempt: str,
-    evidence: Evidence,
-    *,
-    clock: Callable[[], float] = time.time,
-) -> Progress:
-    checked_id(attempt, "attempt ID")
-    with transaction(directory, initialize=False) as db:
-        origin = origin_for(db, attempt)
-        if (
-            table_exists(db, "attempt_answer_cursors")
-            and db.execute(
-                "SELECT 1 FROM attempt_answer_cursors WHERE attempt_id=?", (attempt,)
-            ).fetchone()
-        ):
-            raise ValueError("observed exchange does not accept supplied evidence")
-        exchange = load(db, attempt)
-        command = None
-        if not exchange.terminal():
-            updated, command = advance(origin, exchange, evidence, now=clock())
-            exchange = save(db, attempt, exchange, updated)
-        return progress(origin, exchange, None if exchange.failure else command)
-
-
-def advance(
-    origin: OriginStart,
-    exchange: Exchange,
-    evidence: Evidence,
-    *,
-    now: float,
-) -> tuple[Exchange, tuple[str, ...] | None]:
-    if origin.failure is not None:
-        return replace(exchange, failure=Failure.ORIGIN), None
-    if now >= origin.deadline:
-        return replace(exchange, failure=Failure.DEADLINE), None
-    try:
-        has_join = joined(origin, evidence.board)
-    except JoinMismatch:
-        return replace(exchange, failure=Failure.JOIN), None
-    if not has_join or origin.process is None or origin.session is None:
-        return exchange, None
-    if evidence.answer == Answer(
-        exchange.challenge, *origin.key[:2], origin.session, origin.process
-    ):
-        exchange = replace(exchange, answered=True)
-    if evidence.receipt is not None and not exchange.delivered:
-        exchange = accept_receipt(origin, origin.process, exchange, evidence.receipt)
-    command = (
-        next_command(origin, origin.session, exchange)
-        if not exchange.terminal() and not exchange.delivered
-        else None
-    )
-    return exchange, command
+    return Progress(state, origin.deadline, origin.session, origin.process, exchange)

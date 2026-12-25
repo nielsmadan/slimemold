@@ -27,7 +27,7 @@ from slimemold import (
 from slimemold.attempt_exit import remaining_processes
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
-from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness, start_waiting
+from slimemold.attempt_start import FleetLauncher, Profile, StartResult
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
@@ -142,6 +142,18 @@ def no_start(args: tuple[str, ...]) -> subprocess.Popen[bytes]:
     pytest.fail(f"unexpected second start of {args[0]}")
 
 
+def no_origin(*_args: object) -> JSON:
+    pytest.fail("unexpected original-session lookup")
+
+
+def start(
+    directory: Path, receipt: str, launcher: FleetLauncher, deadline: int = 4_000_000_000
+) -> StartResult:
+    return attempt_start.start_for_readiness(
+        directory, receipt, lambda *_: launcher, deadline=deadline
+    )
+
+
 @pytest.mark.parametrize("harness", ["pi", "codex", "claude"])
 def test_racing_starts_and_recovery_from_original_fleet_processes(
     fixture: Fixture, harness: str
@@ -151,7 +163,7 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     expected = begin_attempt(f.directory, receipt).id
     launcher = f.launcher(harness)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: start_waiting(f.directory, receipt, launcher), range(2)))
+        results = list(pool.map(lambda _: start(f.directory, receipt, launcher), range(2)))
     assert [(r.attempt_id, r.launch) for r in results] == [(expected, None)] * 2
     prefix = (f"fleet-{harness}", "vendor/model", "medium", str(f.role))
     message = (
@@ -186,7 +198,7 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
         time.sleep(0.02)
 
     retry = replace(launcher, profiles={}, spawn=no_start)
-    result = start_waiting(f.directory, receipt, retry)
+    result = start(f.directory, receipt, retry)
     assert result.attempt_id == expected
     assert isinstance(result.launch, PinnedLaunch)
     assert {(p.role, p.pid) for p in result.launch.processes if p.part == "owner"} == {
@@ -194,7 +206,7 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     }
     assert len(result.launch.processes) == {"pi": 1, "claude": 2, "codex": 4}[harness]
     f.stop()
-    assert start_waiting(f.directory, receipt, retry) == result
+    assert start(f.directory, receipt, retry) == result
 
 
 def assert_synthetic_root_inventory(native: ProcessPin, started_at: datetime) -> None:
@@ -233,13 +245,13 @@ def test_process_pins_recover_without_a_join_or_original_root(fixture: Fixture) 
     f = fixture
     launcher = f.launcher("claude")
     deadline = int(time.time()) + 300
-    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    first = start(f.directory, f.receipt, launcher, deadline=deadline)
     assert first.launch is None
     (f.directory / "records").touch()
     wait_until((f.directory / "claude.seen").exists)
 
     retry = replace(launcher, spawn=no_start)
-    result = start_for_readiness(f.directory, f.receipt, retry, deadline=deadline + 600)
+    result = start(f.directory, f.receipt, retry, deadline=deadline + 600)
     launch = recover_launch(f.directory, first.attempt_id)
     assert launch is not None
     assert result == attempt_start.StartResult(first.attempt_id, launch)
@@ -261,7 +273,12 @@ def test_process_pins_recover_without_a_join_or_original_root(fixture: Fixture) 
         return {"schema_version": 1, "status": "ok", "participants": []}
 
     progress = attempt_start.advance_startup(
-        f.directory, f.receipt, retry, no_join, deadline=deadline + 600
+        f.directory,
+        f.receipt,
+        lambda *_: retry,
+        no_join,
+        deadline=deadline + 600,
+        origin_call=no_origin,
     )
     assert calls == [("callboard", "who", "--json")]
     assert progress.status == attempt_readiness.Readiness(
@@ -273,7 +290,7 @@ def test_process_pins_recover_without_a_join_or_original_root(fixture: Fixture) 
         ).fetchone() == (deadline, None, 0, 0)
     assert set(remaining_processes(launch)) == {owner, native}
     f.stop()
-    assert start_for_readiness(f.directory, f.receipt, retry, deadline=deadline + 600) == result
+    assert start(f.directory, f.receipt, retry, deadline=deadline + 600) == result
     assert remaining_processes(launch) == ()
 
 
@@ -314,8 +331,8 @@ def test_lost_start_reply_stays_pending_without_trusting_an_unattributed_process
 
     launcher = replace(f.launcher("pi"), spawn=lost)
     with pytest.raises(TimeoutError, match="lost launch reply"):
-        start_waiting(f.directory, f.receipt, launcher)
-    again = start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start))
+        start(f.directory, f.receipt, launcher)
+    again = start(f.directory, f.receipt, replace(launcher, spawn=no_start))
     assert again.attempt_id == begin_attempt(f.directory, f.receipt).id
     assert again.launch is None
     assert len(f.calls) == 1
@@ -334,7 +351,7 @@ def test_matching_pi_session_outside_the_launcher_tree_stays_pending(
 ) -> None:
     f = fixture
     launcher = f.launcher("pi")
-    result = start_waiting(f.directory, f.receipt, launcher)
+    result = start(f.directory, f.receipt, launcher)
     assert result.launch is None
     original = f.children[0]
     other = f.spawn(f.calls[0])
@@ -346,13 +363,13 @@ def test_matching_pi_session_outside_the_launcher_tree_stays_pending(
     wait_for_pi_record(f.directory)
     assert (original.poll() is not None) == original_exited
     assert other.poll() is None
-    assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+    assert start(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
 def test_reused_root_pid_cannot_pin_the_current_pi_generation(fixture: Fixture) -> None:
     f = fixture
     launcher = f.launcher("pi")
-    result = start_waiting(f.directory, f.receipt, launcher)
+    result = start(f.directory, f.receipt, launcher)
     assert result.launch is None
     with transaction(f.directory, initialize=False) as db:
         db.execute(
@@ -361,7 +378,7 @@ def test_reused_root_pid_cannot_pin_the_current_pi_generation(fixture: Fixture) 
         )
     (f.directory / "records").touch()
     wait_for_pi_record(f.directory)
-    assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+    assert start(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
 @pytest.mark.parametrize("role", [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL])
@@ -378,7 +395,7 @@ def test_codex_member_already_exited_when_spawn_returns(fixture: Fixture, role: 
         return child
 
     launcher = replace(f.launcher("codex"), spawn=spawn)
-    result = start_waiting(f.directory, f.receipt, launcher)
+    result = start(f.directory, f.receipt, launcher)
     assert result.launch is None
     with transaction(f.directory, initialize=False) as db:
         roots = db.execute(
@@ -387,7 +404,7 @@ def test_codex_member_already_exited_when_spawn_returns(fixture: Fixture, role: 
     assert roots == (
         [(Kind.CODEX_SERVER, f.children[0].pid)] if role == Kind.CODEX_TERMINAL else []
     )
-    assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+    assert start(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
 def test_codex_server_exits_while_waiting_for_its_socket(
@@ -410,13 +427,13 @@ def test_codex_server_exits_while_waiting_for_its_socket(
 
         monkeypatch.setattr(Path, "is_socket", socket_probe)
         launcher = replace(f.launcher("codex"), spawn=spawn)
-        result = start_waiting(f.directory, f.receipt, launcher)
+        result = start(f.directory, f.receipt, launcher)
         assert result.launch is None
         with transaction(f.directory, initialize=False) as db:
             assert db.execute(
                 "SELECT role, pid FROM attempt_roots WHERE attempt_id=?", (result.attempt_id,)
             ).fetchall() == [(Kind.CODEX_SERVER, server.pid)]
-        assert start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
+        assert start(f.directory, f.receipt, replace(launcher, spawn=no_start)) == result
 
 
 @pytest.mark.parametrize("failure", [OSError, KeyboardInterrupt], ids=["refused", "interrupted"])
@@ -438,8 +455,8 @@ def test_a_partial_codex_start_is_never_replayed(
 
     launcher = replace(f.launcher("codex"), spawn=partial)
     with pytest.raises(failure, match="fixture terminal unavailable"):
-        start_waiting(f.directory, f.receipt, launcher)
-    result = start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start))
+        start(f.directory, f.receipt, launcher)
+    result = start(f.directory, f.receipt, replace(launcher, spawn=no_start))
     assert result.launch is None
     assert len(f.children) == 1
     assert f.children[0].poll() is None
@@ -457,11 +474,11 @@ def test_missing_start_marker_table_cannot_authorize_another_launch(fixture: Fix
 
     launcher = replace(f.launcher("pi"), spawn=lost)
     with pytest.raises(TimeoutError):
-        start_waiting(f.directory, f.receipt, launcher)
+        start(f.directory, f.receipt, launcher)
     with transaction(f.directory, initialize=False) as db:
         db.execute("DROP TABLE attempt_starts")
     with pytest.raises(ValueError, match="incomplete dispatch start schema"):
-        start_waiting(f.directory, f.receipt, replace(launcher, spawn=no_start))
+        start(f.directory, f.receipt, replace(launcher, spawn=no_start))
 
 
 def test_bad_codex_runtime_can_be_corrected_before_start(fixture: Fixture) -> None:
@@ -469,13 +486,13 @@ def test_bad_codex_runtime_can_be_corrected_before_start(fixture: Fixture) -> No
     launcher = f.launcher("codex")
     runtime = f.directory / "runtime"
     with pytest.raises(ValueError, match="existing absolute"):
-        start_waiting(f.directory, f.receipt, replace(launcher, runtime=runtime, spawn=no_start))
+        start(f.directory, f.receipt, replace(launcher, runtime=runtime, spawn=no_start))
     runtime.mkdir()
     runtime.chmod(0o755)
     with pytest.raises(ValueError, match="not private"):
-        start_waiting(f.directory, f.receipt, replace(launcher, runtime=runtime, spawn=no_start))
+        start(f.directory, f.receipt, replace(launcher, runtime=runtime, spawn=no_start))
     runtime.chmod(0o700)
-    assert start_waiting(f.directory, f.receipt, replace(launcher, runtime=runtime)).launch is None
+    assert start(f.directory, f.receipt, replace(launcher, runtime=runtime)).launch is None
     assert len(f.children) == 2
 
 
@@ -498,7 +515,7 @@ def test_controller_crash_after_pin_keeps_deadline_and_generations(
         return f.spawn(args)
 
     launcher = replace(f.launcher(harness), spawn=spawn)
-    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    first = start(f.directory, f.receipt, launcher, deadline=deadline)
     assert first.launch is None
     (f.directory / "records").touch()
     roles = [Kind(harness)] if harness != "codex" else [Kind.CODEX_SERVER, Kind.CODEX_TERMINAL]
@@ -515,7 +532,9 @@ def refuse(args):
     raise AssertionError(args)
 directory = Path(sys.argv[1])
 launcher = FleetLauncher({}, directory / "task-one.md", directory, refuse)
-result = start_for_readiness(directory, sys.argv[2], launcher, deadline=int(sys.argv[3]))
+result = start_for_readiness(
+    directory, sys.argv[2], lambda *_: launcher, deadline=int(sys.argv[3])
+)
 assert result.launch is not None
 os._exit(79)
 """
@@ -544,9 +563,7 @@ os._exit(79)
     assert (finding["reason"], finding["launch_id"]) == ("unbound", pins.key[2])
     assert {p["pid"] for p in finding["processes"]} == {p.pid for p in pins.processes}
 
-    retry = start_for_readiness(
-        f.directory, f.receipt, replace(launcher, spawn=no_start), deadline=deadline + 60
-    )
+    retry = start(f.directory, f.receipt, replace(launcher, spawn=no_start), deadline=deadline + 60)
     assert (retry.attempt_id, retry.launch) == (first.attempt_id, pins)
     assert read_snapshot(f.directory) == snap
 
@@ -562,7 +579,12 @@ def test_advancing_receipt_waits_through_hold_and_expires_an_unpinned_start(
 
     def advance() -> attempt_start.StartupProgress:
         return attempt_start.advance_startup(
-            f.directory, f.receipt, f.launcher("pi"), no_message, deadline=deadline
+            f.directory,
+            f.receipt,
+            lambda *_: f.launcher("pi"),
+            no_message,
+            deadline=deadline,
+            origin_call=no_origin,
         )
 
     hold = service_policy.StartDecision("paused", "fixture hold")
@@ -596,7 +618,7 @@ def test_controller_retries_a_held_receipt_after_admission(
     hold = service_policy.StartDecision(decision, "fixture start held")
     with monkeypatch.context() as patch:
         patch.setattr(service_policy, "installed_start_decision", lambda: hold)
-        held = start_for_readiness(
+        held = start(
             f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline
         )
         assert held.held == hold
@@ -608,9 +630,7 @@ def test_controller_retries_a_held_receipt_after_admission(
     with ThreadPoolExecutor(max_workers=2) as pool:
         resumed = list(
             pool.map(
-                lambda _: start_for_readiness(
-                    f.directory, f.receipt, f.launcher("pi"), deadline=deadline + 60
-                ),
+                lambda _: start(f.directory, f.receipt, f.launcher("pi"), deadline=deadline + 60),
                 range(2),
             )
         )
@@ -619,7 +639,7 @@ def test_controller_retries_a_held_receipt_after_admission(
     (f.directory / "records").touch()
     wait_for_pi_record(f.directory)
     monkeypatch.setattr(service_policy, "installed_start_decision", lambda: hold)
-    recovered = start_for_readiness(
+    recovered = start(
         f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 120
     )
     assert recovered.launch is not None and recovered.held is None
@@ -645,7 +665,7 @@ def test_hold_preserves_an_unmarked_readiness_exchange(
             original = attempt_readiness.load_exchange(db, attempt.id, None)
     hold = service_policy.StartDecision("paused", "fixture pause")
     monkeypatch.setattr(service_policy, "installed_start_decision", lambda: hold)
-    result = start_for_readiness(
+    result = start(
         f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 300
     )
     assert result.held == (hold if state == "waiting" else None)
@@ -680,7 +700,7 @@ def test_controller_commit_failure_prevents_launch(fixture: Fixture, trigger: st
         )
         db.execute(trigger)
     with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
-        start_for_readiness(
+        start(
             f.directory,
             f.receipt,
             replace(f.launcher("pi"), spawn=no_start),
@@ -692,9 +712,7 @@ def test_controller_commit_failure_prevents_launch(fixture: Fixture, trigger: st
     assert (row["start_marked"], row["readiness"]) == (False, "unobserved")
     with transaction(f.directory, initialize=False) as db:
         db.execute("DROP TRIGGER fail_commit")
-    result = start_for_readiness(
-        f.directory, f.receipt, f.launcher("pi"), deadline=int(time.time()) + 300
-    )
+    result = start(f.directory, f.receipt, f.launcher("pi"), deadline=int(time.time()) + 300)
     assert result.attempt_id == row["attempt"] and len(f.children) == 1
 
 
@@ -702,10 +720,8 @@ def test_expired_controller_start_cannot_be_extended_on_retry(fixture: Fixture) 
     f = fixture
     launcher = replace(f.launcher("pi"), spawn=no_start)
     deadline = int(time.time()) - 1
-    original = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
-    assert (
-        start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 300) == original
-    )
+    original = start(f.directory, f.receipt, launcher, deadline=deadline)
+    assert start(f.directory, f.receipt, launcher, deadline=deadline + 300) == original
     snap = read_snapshot(f.directory)
     assert snap is not None
     [row] = snap["attempts"]
@@ -714,26 +730,40 @@ def test_expired_controller_start_cannot_be_extended_on_retry(fixture: Fixture) 
 
 def test_controller_refuses_start_with_missing_original_deadline(fixture: Fixture) -> None:
     f = fixture
-    result = start_waiting(f.directory, f.receipt, f.launcher("pi"))
-    assert result.launch is None
+    assert start(f.directory, f.receipt, f.launcher("pi")).launch is None
     launcher = replace(f.launcher("pi"), spawn=no_start)
-    with pytest.raises(ValueError, match="initialized startup check"):
-        start_for_readiness(f.directory, f.receipt, launcher, deadline=int(time.time()) + 300)
     (f.directory / "records").touch()
     wait_for_pi_record(f.directory)
-    assert start_waiting(f.directory, f.receipt, launcher).launch is not None
+    with transaction(f.directory, initialize=False) as db:
+        saved = db.execute("SELECT * FROM attempt_readiness").fetchone()
+        db.execute("DELETE FROM attempt_readiness")
     with pytest.raises(ValueError, match="initialized startup check"):
-        start_for_readiness(f.directory, f.receipt, launcher, deadline=int(time.time()) + 300)
+        start(f.directory, f.receipt, launcher)
+    with transaction(f.directory, initialize=False) as db:
+        db.execute(
+            f"INSERT INTO attempt_readiness VALUES ({','.join('?' * len(saved))})",  # noqa: S608
+            saved,
+        )
+    assert start(f.directory, f.receipt, launcher).launch is not None
+    with transaction(f.directory, initialize=False) as db:
+        db.execute("DELETE FROM attempt_readiness")
+    with pytest.raises(ValueError, match="initialized startup check"):
+        start(f.directory, f.receipt, launcher)
 
 
 @pytest.mark.parametrize("deadline", [0, -1, True])
 def test_controller_requires_a_positive_integer_deadline(fixture: Fixture, deadline: int) -> None:
+    def no_launcher(*_args: object) -> FleetLauncher:
+        pytest.fail("unexpected launcher preparation")
+
     with pytest.raises(ValueError, match="positive readiness deadline"):
-        start_for_readiness(
+        attempt_start.advance_startup(
             fixture.directory,
             fixture.receipt,
-            replace(fixture.launcher("pi"), spawn=no_start),
+            no_launcher,
+            no_origin,
             deadline=deadline,
+            origin_call=no_origin,
         )
 
 
@@ -748,7 +778,7 @@ def test_controller_respects_failed_exchange_before_start(fixture: Fixture) -> N
         change=lambda exchange: replace(exchange, failure="fixture startup failure"),
     )
     assert failed.result().state == "failed"
-    result = start_for_readiness(
+    result = start(
         f.directory, f.receipt, replace(f.launcher("pi"), spawn=no_start), deadline=deadline + 30
     )
     assert (result.attempt_id, result.launch) == (attempt.id, None)
@@ -784,10 +814,10 @@ def test_controller_checks_original_deadline_after_marker_commit(
         launcher = replace(f.launcher("pi"), spawn=no_start)
         with monkeypatch.context() as patch:
             patch.setattr(attempt_start, "time", SimpleNamespace(time=clock))
-            result = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 30)
+            result = start(f.directory, f.receipt, launcher, deadline=deadline + 30)
         assert clock() == deadline
     assert (result.attempt_id, result.launch) == (attempt.id, None)
-    assert start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline + 60) == result
+    assert start(f.directory, f.receipt, launcher, deadline=deadline + 60) == result
     snap = read_snapshot(f.directory)
     assert snap is not None
     [row] = snap["attempts"]
@@ -809,7 +839,7 @@ def test_claude_requires_relay_config_before_spawning(fixture: Fixture, config: 
         fixture.launcher("claude"), claude_mcp_config=sources[config], spawn=no_start
     )
     with pytest.raises(ValueError, match="Bellhop Claude MCP config"):
-        start_waiting(fixture.directory, fixture.receipt, launcher)
+        start(fixture.directory, fixture.receipt, launcher)
     snapshot = read_snapshot(fixture.directory)
     assert snapshot is not None
     assert snapshot["attempts"][0]["start_marked"] is False
@@ -822,14 +852,14 @@ def test_verified_join_does_not_authorize_failed_codex_drain(
     (f.directory / "records").touch()
     deadline = int(time.time()) + 120
     launcher = f.launcher("codex")
-    first = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    first = start(f.directory, f.receipt, launcher, deadline=deadline)
     until = time.monotonic() + 8
     while not all(
         (f.directory / f"{role}.seen").exists() for role in (Kind.CODEX_SERVER, Kind.CODEX_TERMINAL)
     ):
         assert time.monotonic() < until
         time.sleep(0.02)
-    result = start_for_readiness(f.directory, f.receipt, launcher, deadline=deadline)
+    result = start(f.directory, f.receipt, launcher, deadline=deadline)
     assert result.launch is not None
     pin = attempt_readiness.harness_process(result.launch)
     sid = str(uuid4())

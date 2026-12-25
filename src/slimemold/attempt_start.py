@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, overload
+from typing import overload
 from uuid import UUID
 
 from slimemold import (
@@ -74,9 +74,7 @@ class LaunchPlan:
     terminal_role: Kind
 
 
-type ObserveOrigin = Callable[
-    [tuple[str, ...], Mapping[str, str], int], Generation | TerminalWitness | None
-]
+type ObserveOrigin = Callable[[tuple[str, ...], Mapping[str, str], int], TerminalWitness | None]
 
 
 @dataclass(frozen=True)
@@ -90,8 +88,7 @@ class FleetLauncher:
     origin_app_home: Path | None = None
 
 
-type LauncherSource = FleetLauncher | Callable[[Request, str], FleetLauncher]
-type StartMode = Literal["ordinary", "fixture-origin", "configured"]
+type LauncherSource = Callable[[Request, str], FleetLauncher]
 
 
 @dataclass(frozen=True)
@@ -267,31 +264,6 @@ def reconcile(
         return None
 
 
-def start_waiting(directory: Path, receipt: str, launcher: FleetLauncher) -> StartResult:
-    return _start_waiting(directory, receipt, launcher, deadline=None)
-
-
-def start_for_readiness(  # noqa: PLR0913
-    directory: Path,
-    receipt: str,
-    launcher: LauncherSource,
-    *,
-    deadline: int,
-    lead: str | None = None,
-    origin_only: bool = False,
-) -> StartResult:
-    if type(deadline) is not int or deadline <= 0:
-        raise ValueError("expected a positive readiness deadline")
-    return _start_waiting(
-        directory,
-        receipt,
-        launcher,
-        deadline=deadline,
-        lead=lead,
-        mode="fixture-origin" if origin_only else "ordinary",
-    )
-
-
 @dataclass(frozen=True)
 class StartupProgress:
     attempt_id: str
@@ -306,21 +278,14 @@ def advance_startup(  # noqa: PLR0913
     *,
     deadline: int,
     lead: str | None = None,
-    origin_call: attempt_observed.Call | None = None,
+    origin_call: attempt_observed.Call,
 ) -> StartupProgress:
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("expected a positive readiness deadline")
-    start = _start_waiting(
-        directory,
-        receipt,
-        launcher,
-        deadline=deadline,
-        lead=lead,
-        mode="ordinary" if origin_call is None else "configured",
-    )
+    start = start_for_readiness(directory, receipt, launcher, deadline=deadline, lead=lead)
     if start.held is not None:
         return StartupProgress(start.attempt_id, start.held)
-    if start.origin is not None and origin_call is not None:
+    if start.origin is not None:
         status = observed_readiness(directory, start.attempt_id, start.origin, origin_call)
     else:
         status = check_readiness(directory, start.attempt_id, deadline, call)
@@ -365,32 +330,26 @@ def readiness_deadline(
     return exchange.deadline
 
 
-def _start_waiting(  # noqa: PLR0913
+def start_for_readiness(
     directory: Path,
     receipt: str,
     source: LauncherSource,
     *,
-    deadline: int | None,
+    deadline: int,
     lead: str | None = None,
-    mode: StartMode = "ordinary",
 ) -> StartResult:
     attempt_id = begin_attempt(directory, receipt, lead=lead).id
-    if isinstance(source, FleetLauncher):
-        launcher = source
-    else:
-        pending = _try_start(directory, receipt, attempt_id, None, deadline, mode=mode)
-        if isinstance(pending, StartResult):
-            return pending
-        launcher = source(pending, attempt_id)
-    prepared = _try_start(directory, receipt, attempt_id, launcher, deadline, mode=mode)
+    pending = _try_start(directory, receipt, attempt_id, None, deadline)
+    if isinstance(pending, StartResult):
+        return pending
+    launcher = source(pending, attempt_id)
+    prepared = _try_start(directory, receipt, attempt_id, launcher, deadline)
     if isinstance(prepared, StartResult):
         return prepared
     start = prepared.start
     observed = None
     if time.time() < start.deadline:
         observed = prepared.observe(prepared.argv, start.environment(directory), start.deadline)
-    if mode == "configured" and not isinstance(observed, TerminalWitness):
-        observed = None
     progress = attempt_origin.remember(directory, attempt_id, observed)
     return StartResult(attempt_id, None, origin=progress)
 
@@ -421,11 +380,7 @@ def record_refusal(
     attempt: str,
     agent: str,
     roots: Mapping[Kind, Generation],
-    *,
-    deadline: int | None,
 ) -> None:
-    if deadline is None:
-        return
     reason = codex_start_failure.read_failure(
         directory, attempt, agent, roots.get(Kind.CODEX_SERVER)
     )
@@ -452,33 +407,26 @@ def prepare_origin(  # noqa: PLR0913
     receipt: str,
     launcher: FleetLauncher | None,
     *,
-    deadline: int | None,
+    deadline: int,
     marked: bool,
-    managed: bool,
-) -> StartResult | PreparedOrigin | Request:
+) -> StartResult | PreparedOrigin:
     if marked or saved_exchange(db, attempt) is not None:
         raise ValueError("attempt already has a legacy startup reservation")
     origin = attempt_origin.stored(db, attempt)
     if origin is not None:
-        if managed != (attempt_origin.managed_home(db, attempt) is not None):
-            raise ValueError("attempt has a different original-session reservation mode")
-        if managed:
-            retirement_record.require_not_retired(db, attempt)
+        retirement_record.require_not_retired(db, attempt)
         return StartResult(attempt, None, origin=attempt_origin.resolve(db, directory, origin))
     if dropped(db, attempt):
         raise ValueError("the lead dropped this attempt before startup")
     request = request_for(db, receipt)
-    if launcher is None:
-        db.rollback()
-        return request
-    profile = launcher.profiles.get(request.profile)
+    profile = launcher.profiles.get(request.profile) if launcher is not None else None
     if (
-        profile is None
+        launcher is None
+        or profile is None
         or profile.harness != "antigravity"
         or launcher.observe_origin is None
         or launcher.role.stem != f"spore-{attempt}"
-        or managed != (launcher.origin_app_home is not None)
-        or deadline is None
+        or launcher.origin_app_home is None
     ):
         raise ValueError("invalid managed original-session launcher")
     args, message = wrapper_args(request, profile, launcher.role)
@@ -492,23 +440,13 @@ def prepare_origin(  # noqa: PLR0913
     return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
 
 
-def require_readiness_launcher(
-    db: sqlite3.Connection, attempt: str, launcher: FleetLauncher | None
-) -> None:
-    if launcher is not None and launcher.observe_origin is not None:
-        raise ValueError("original-session handoff does not support readiness")
-    attempt_origin.require_ordinary(db, attempt)
-
-
 @overload
 def _try_start(
     directory: Path,
     receipt: str,
     attempt_id: str,
     launcher: FleetLauncher,
-    deadline: int | None,
-    *,
-    mode: StartMode,
+    deadline: int,
 ) -> StartResult | PreparedOrigin: ...
 
 
@@ -518,34 +456,24 @@ def _try_start(
     receipt: str,
     attempt_id: str,
     launcher: None,
-    deadline: int | None,
-    *,
-    mode: StartMode,
+    deadline: int,
 ) -> StartResult | Request: ...
 
 
-def _try_start(  # noqa: PLR0913
+def _try_start(
     directory: Path,
     receipt: str,
     attempt_id: str,
     launcher: FleetLauncher | None,
-    deadline: int | None,
-    *,
-    mode: StartMode,
+    deadline: int,
 ) -> StartResult | PreparedOrigin | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
-    saved_deadline = None
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
-        origin = mode == "fixture-origin" or (
-            mode == "configured"
-            and (
-                attempt_origin.stored(db, attempt_id) is not None
-                or (launcher is not None and launcher.observe_origin is not None)
-            )
-        )
-        if origin:
+        if attempt_origin.stored(db, attempt_id) is not None or (
+            launcher is not None and launcher.observe_origin is not None
+        ):
             marked = recorded_start(db, attempt_id, initialize=False) is not None
             return prepare_origin(
                 db,
@@ -555,21 +483,16 @@ def _try_start(  # noqa: PLR0913
                 launcher,
                 deadline=deadline,
                 marked=marked or existing is not None,
-                managed=mode == "configured",
             )
-        require_readiness_launcher(db, attempt_id, launcher)
         if existing:
-            if deadline is not None:
-                load_exchange(db, attempt_id, None)
+            load_exchange(db, attempt_id, None)
             return StartResult(attempt_id, existing)
         row = recorded_start(db, attempt_id)
         if row is None and dropped(db, attempt_id):
             raise ValueError("the lead dropped this attempt before startup")
-        if deadline is not None:
-            readiness = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
-            if isinstance(readiness, StartResult):
-                return readiness
-            saved_deadline = readiness
+        saved_deadline = readiness_deadline(db, attempt_id, deadline, marked=row is not None)
+        if isinstance(saved_deadline, StartResult):
+            return saved_deadline
         if row is None:
             request = request_for(db, receipt)
             if launcher is None:
@@ -605,8 +528,8 @@ def _try_start(  # noqa: PLR0913
                 )
             }
     if launch is not None:
-        if saved_deadline is not None and time.time() >= saved_deadline:
+        if time.time() >= saved_deadline:
             return StartResult(attempt_id, None)
         roots = launch_roots(directory, attempt_id, *launch)
-    record_refusal(directory, attempt_id, agent, roots, deadline=deadline)
+    record_refusal(directory, attempt_id, agent, roots)
     return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))

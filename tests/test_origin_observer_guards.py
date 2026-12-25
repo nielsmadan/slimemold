@@ -179,20 +179,18 @@ def test_observer_withholds_ack_without_current_matching_evidence(
             def publish(
                 exchange: observer.Handoff,
                 directory: int,
-                ready: observer.Ready,
+                raw: bytes,
                 waiting: Callable[[], bool],
-                saved: observer.Budget,
             ) -> bool:
                 nonlocal final_pass, checked_stage
                 final_pass, checked_stage = True, False
                 if fault == "changed-ready":
                     path.write_bytes(json.dumps(record | {"phase_nonce": uuid4().hex}).encode())
-                return observer.OriginObserver._acknowledge(
-                    app, exchange, directory, ready, waiting, saved
-                )
+                return publish_ack(exchange, directory, raw, waiting)
 
             monkeypatch.setattr(app, "_stage", probe)
-            monkeypatch.setattr(app, "_acknowledge", publish)
+            publish_ack = observer.Handoff.publish
+            monkeypatch.setattr(observer.Handoff, "publish", publish)
             monkeypatch.setattr(app, "_exec", Mock(return_value=stage))
             with handoff.directory() as directory:
                 outcome = app._observe(handoff, directory, (), budget(), current_pane)

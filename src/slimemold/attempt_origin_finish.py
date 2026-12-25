@@ -58,7 +58,6 @@ BEGIN
     SELECT RAISE(ABORT, 'attempt has already finished');
 END
 """
-FINISH_SECONDS = attempt_origin_exchange.EXCHANGE_SECONDS
 
 
 def accept_diagnosis(

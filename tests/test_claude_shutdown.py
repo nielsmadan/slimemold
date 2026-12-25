@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 
-from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker, request_shutdown
 from slimemold import (
     attempt_finish,
     attempt_retire,
@@ -22,7 +22,6 @@ from slimemold import (
     retirement_record,
 )
 from slimemold.attempt_members import recover_launch
-from slimemold.attempt_shutdown import request_shutdown
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.claude_host import DispatchClose
 from slimemold.dispatch import transaction

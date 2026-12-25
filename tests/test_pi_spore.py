@@ -26,10 +26,10 @@ from dispatch_cli_fixture import (
     stop_fleet,
     wait_until,
 )
-from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker
+from dispatch_fixture import STAMP, Worker, finish_worker, ready_worker, request_shutdown
 from slimemold import attempt_retire, pi_shutdown
 from slimemold.attempt_members import PinnedLaunch, recover_launch
-from slimemold.attempt_shutdown import pending, request_shutdown
+from slimemold.attempt_shutdown import pending
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.bindings import binding_store
 from slimemold.dispatch import NAME, begin_attempt, transaction

@@ -16,6 +16,7 @@ from slimemold import (
 from slimemold.attempt_finish import Completion, Dropped, FinishReport, finish_attempt
 from slimemold.attempt_members import StartedMember, pin_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
+from slimemold.attempt_shutdown import ShutdownState, close_spore
 from slimemold.clock_io import JSON
 from slimemold.dispatch import Request, begin_attempt, record_request
 from slimemold.launch_records import Kind
@@ -176,3 +177,7 @@ def finish_worker(worker: Worker, monkeypatch: pytest.MonkeyPatch) -> str:
         worker.call,
         lambda task: Completion(task, Dropped(task.lead, "fixture decision")),
     )
+
+
+def request_shutdown(directory: Path, finish_receipt: str) -> ShutdownState:
+    return close_spore(directory, finish_receipt, lambda: "lead")
