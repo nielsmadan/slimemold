@@ -1,7 +1,7 @@
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,9 +90,9 @@ def test_snooze_replace_and_unsnooze_contract(
     waits.poll()
 
     # Snooze PR with timezone offset and different case; list spelling is preserved.
-    until_offset = "2026-12-26T00:00:00+02:00"
-    expected_until = "2026-12-25T22:00:00Z"
-    assert NOW < int(datetime.fromisoformat(expected_until).timestamp()) <= NOW + 7 * DAY
+    until_ts = NOW + DAY
+    until_offset = datetime.fromtimestamp(until_ts, tz=timezone(timedelta(hours=2))).isoformat()
+    expected_until = utc(until_ts)
     code, said = snooze_cmd(waits, capsys, "O/Project#30", until_offset)
     assert code == 0
     assert said == {
