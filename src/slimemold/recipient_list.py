@@ -1,7 +1,7 @@
 import tomllib
 from pathlib import Path
 
-from slimemold import rule_store
+from slimemold import rule_source, rule_store
 from slimemold.schedule import parse_schedule
 from slimemold.service_policy import ClockPolicy, name_list
 from slimemold.sync import Settings
@@ -131,4 +131,25 @@ def notes(config: Path, settings: Settings) -> list[str]:
             for member in missing_members(names, settings)
         ),
         *schedule_notes(settings.schedule_file, names),
+    ]
+
+
+def entry_notes(config: Path, settings: Settings, commit: str) -> list[str]:
+    path = settings.bellhop_config
+    try:
+        names = listed(config, settings)
+    except Damaged:
+        return []
+    try:
+        defined = rule_source.agent_names(settings.agents_dir, commit)
+        data = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        entries = data.get("agents", {})
+        if not isinstance(entries, dict):
+            raise TypeError("agents: expected a table")
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        return [f"agents on the recipient list were not checked for an entry in {path}: {exc}"]
+    return [
+        f"{agent} is defined and on the recipient list but has no entry in {path}, so the clock "
+        "cannot start it: bring agents_dir up to this commit and run plain slimemold sync"
+        for agent in sorted((names & defined) - entries.keys())
     ]

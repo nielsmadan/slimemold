@@ -76,3 +76,9 @@ def read_rules(agents: Path, commit: str, accepted: set[str]) -> dict[str, bytes
         if name not in accepted or mode not in {b"100644", b"100755"} or kind != b"blob":
             raise ValueError(f"refused rules entry {name!r}: expected an accepted regular file")
     return {name: read("cat-file", "blob", oid) for _, _, oid, name in blobs}
+
+
+def agent_names(agents: Path, commit: str) -> frozenset[str]:
+    listing = git(agents, "ls-tree", "-r", "--name-only", "-z", commit)
+    paths = [Path(os.fsdecode(name)) for name in listing.split(b"\0")[:-1]]
+    return frozenset(path.parent.name for path in paths if path.name == "agent.toml")
