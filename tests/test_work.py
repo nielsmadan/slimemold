@@ -382,6 +382,7 @@ def test_the_whole_document_with_all_four_sources(
             "problems": ["Nothing has been collected yet."],
             "items": [],
         },
+        "providers": {"status": "ok", "out": [], "moved": {}, "waiting": []},
     }
     assert rows[14]["waiting_for"] == {"kind": "maintainer", "who": "keeper"}
     assert list(document["owners"][2]["pulls"][0]) == ["repo", *listing[0]]

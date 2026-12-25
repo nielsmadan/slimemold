@@ -12,10 +12,11 @@ from uuid import UUID
 
 import pytest
 
-from launch_fixture import HANDLE, MESSAGE, SECRETS, SESSION, Installation, build_runtime
+from launch_fixture import HANDLE, MESSAGE, SECRETS, SESSION, Installation, Result, build_runtime
 from slimemold import launch as launcher
 from slimemold import launcher_file
 from slimemold.attempt_origin import OriginStart
+from slimemold.launcher import fork_arguments
 from slimemold.launcher_file import CALLER_VARIABLES, parse_launcher_file, read_launcher_file
 from slimemold.leftover_sessions import Generation
 from slimemold.origin_observer import OriginObserver, OriginProgram
@@ -78,6 +79,23 @@ def test_claude_gets_its_command_and_environment(site: Installation) -> None:
         **SECRETS,
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
     }
+
+
+def test_a_fork_gets_claudes_environment_and_no_identity(site: Installation) -> None:
+    options = fork_arguments(SESSION, "claude-opus-5-6[1m]", "high", site.prompt, MESSAGE)
+    done = site.run("claude", *options, env={"SLIMEMOLD_LAUNCH_AGENT": "inherited"})
+    assert done.returncode == 0, done.stderr
+    result = Result(**json.loads(done.stdout))
+    program = str(site.home / "bin/claude")
+    assert result.argv[-15:] == [program, "--fallback-model", "", *options]
+    assert result.env == {**shared_env(site), **SECRETS}
+
+
+def test_a_paused_clock_holds_a_fork(site: Installation) -> None:
+    site.file("decision", "paused")
+    options = fork_arguments(SESSION, "claude-opus-5-6", "high", site.prompt, MESSAGE)
+    assert site.run("claude", *options).returncode == 75
+    assert not site.was_injected
 
 
 def test_codex_server_gets_the_prompt_and_its_secrets(site: Installation) -> None:

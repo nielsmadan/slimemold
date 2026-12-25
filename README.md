@@ -143,7 +143,7 @@ A build from before `tasks.toml` or `digest.toml` could be installed refuses tho
 
 ## Self-exit on macOS
 
-In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi and Claude Code sessions, run `slimemold exit` as a standalone Bash tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
+In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi, Claude Code and Antigravity sessions, run `slimemold exit` as a standalone shell tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
 
 The caller must descend directly from a single live Bellhop binding (schema 3 or 4), optionally through system shells. The process start time must match. Inherited session IDs are ignored; the adapter socket is a discovery hint, not proof of ownership. Slime Mold checks its kernel-reported peer PID and matches the current native session ID. Missing adapters, stale or ambiguous bindings, and unknown schemas are refusals.
 
@@ -152,6 +152,38 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 - **Pi:** load the wheel's `slimemold/adapters/pi.ts` with `pi -e PATH`. Find it with `python -c 'from importlib.resources import files; print(files("slimemold") / "adapters/pi.ts")'` in the Slime Mold environment. Use the wheel's extension in place, or set `SLIMEMOLD_PYTHON` to the absolute Slime Mold interpreter at Pi startup if loading a source checkout or a copy. The extension independently checks the live binding with that interpreter before the call and again before `ctx.shutdown()`; it does not trust the shell's choice of executable.
 - **Claude Code:** in the Slime Mold environment use `python -I -m slimemold.claude_host` in place of `claude`, followed by the usual arguments. It starts `claude` from the launcher's PATH and supplies its own `--settings` overlay. The supervisor receives native HTTP hook events on loopback and checks that the connecting socket belongs to the owned Claude process. The Bash tool's Unix socket only supplies receipts. A matching Bash result followed by a top-level `Stop` permits one `SIGTERM` to the owned child; if native hooks cannot connect, the request fails closed. Set other hooks in normal Claude settings, not a second `--settings` argument.
 - **Codex:** use the Slime Mold environment's `python -I -m slimemold.codex_host` for **both** final Codex invocations: the app-server and its matching remote terminal. Preserve Bellhop's arguments. The server registers the native `slimemold.exit` tool for that launch. It drains its own server, then the paired terminal owner closes its own child. Other steward launches are untouched. See [setup, tool approval and verification](docs/codex-restart.md).
+- **Antigravity:** `slimemold exit` checks the caller's live Bellhop binding and writes a private 120-second request (`session`, `agy` PID, process start time, and receipt) under `$XDG_STATE_HOME/slimemold/antigravity-exit`. It refuses if Antigravity's terminal sandbox hides the process list, so permanent agents must run with the terminal sandbox off. Register `slimemold.antigravity_exit_hook` in `.gemini/config/hooks.json` for `PreInvocation` (records the `lastUserInput` digest on the post-request model call and cancels on `invocationNum == 0` or a changed input digest), `PreToolUse` (cancels if another tool call starts after `slimemold exit`), and `Stop` (honors a matching, unexpired root-conversation request once when `terminationReason == "NO_TOOL_CALL"` and `fullyIdle` is `true` by removing it and sending `SIGTERM` to that exact `agy` process):
+
+  ```json
+  "slimemold-exit": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ]
+  }
+  ```
 
 When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and, when known, a native session ID and the harness home. For a permanent agent, Codex's server records its first verified thread ID from Bellhop's live binding while it runs, or when the launch ends through the `slimemold.exit` tool. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
@@ -207,6 +239,59 @@ The injector's own failures keep their exit status. If `current` leads nowhere, 
 **Rolling back.** To return to an older wrapper, put it back; the launcher file can stay. Before you roll Slime Mold back to a build without `slimemold.launch`, first restore the older wrappers, and for Antigravity also the older `launcher_source` and startup hook, then move `current`. With the new wrappers on such a build nothing starts. Keep a runtime on disk while a session started from it still runs.
 
 [How the launcher works](docs/launcher.md) covers the steps and the Python API for wrappers that need their own code.
+
+## Fork a session
+
+`slimemold fork start` starts a Claude Code session that was forked from another one, in a tmux pane of its own. You can then talk to a copy of a busy agent while the original keeps working. It takes on standard input the receipt that [Ringleader](https://github.com/nielsmadan/ringleader) prints for the fork, starts exactly that session and prints where it runs:
+
+```sh
+rl session fork-checkpoint ... > receipt.json
+slimemold fork start --original alder --effort high < receipt.json
+```
+
+```json
+{"version": 1, "status": "started", "operation_id": "0123…", "session_id": "5e0c…", "tmux_socket": "/private/tmp/tmux-501/default", "tmux_session": "fork-alder-0123…", "tmux_pane": "%7"}
+```
+
+`status` is `already_running` when the pane was there before. Attach with `tmux -S <tmux_socket> attach -t '=<tmux_session>'`, and end the fork as you end any Claude session.
+
+**You need** [the launcher](#the-launcher) with its file and a `[claude]` table whose `home` is the home the fork was written to, Claude Code, tmux 3.2 or newer (on your `PATH` or in a directory the launcher file names) with a running server, and a receipt with `version` 1 and `harness` `claude-code`. Slime Mold does not make the copy; Ringleader does.
+
+| Option | Meaning |
+| --- | --- |
+| `--original NAME` | what the fork is told it is a copy of; the receipt does not say |
+| `--effort LEVEL` | Claude's effort level: `low`, `medium`, `high`, `xhigh` or `max` |
+| `--notice-file FILE` | text to put before the notice; UTF-8, at most 256 KiB. The copied history does not hold the original's system prompt, so name its role file here if the fork should keep that role |
+| `--socket PATH` | the tmux server to use, by default the one you call from |
+| `--config FILE` | the launcher file, by default `~/.config/slimemold/launcher.toml` |
+
+**What the fork is told.** A notice at the end of its system prompt, which takes precedence over the text before it, says that it is a fork and of whom, that it must never join, answer or send as the original's handle, that the original goes on with its own work, and that decisions have to be written down where the original will find them. The notice is in every request, also after a compaction. The first message says the same briefly, so the fork makes one request as soon as it starts.
+
+**Its model** is the one in the receipt and no other. The start turns off the fallback models that Claude's settings can name, so an overloaded or unknown model shows its error in the pane where an ordinary session might switch to another one. The name is not checked beforehand. This was tested with Claude Code 2.1.355; another version could read the empty `--fallback-model` value that does it differently.
+
+**Its environment** comes from the tmux server, not from the caller: only the variables the launcher passes on, those under `pass` in its file, and, without an `[injector]` table, the named secrets. So without an injector the secrets must be in the environment the tmux server was started with. `PATH` is the server's too, with the launcher file's directories around it. No `SLIMEMOLD_*`, `BELLHOP_*` or `CALLBOARD_*` variable gets in from the caller or the tmux server; one that your launcher file or its injector sets does. The fork has no agent name and no launch ID. A startup hook of yours still runs and may give it a handle.
+
+**Running it again** with the same receipt finds the running pane and starts nothing, whatever the other options say. A closed fork cannot be reopened: make a new one. `claude --resume <session_id>` typed by hand opens the conversation, but without the notice and with the settings' fallback models.
+
+A refusal is `{"version": 1, "status": "refused", "error": {"code", "message"}}` and quotes nothing from the session:
+
+| Code | Exit | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 2 | an option is wrong, or no tmux server was named; a missing or unknown option gives a usage message instead |
+| `invalid_receipt` | 1 | the receipt is incomplete, of another version or harness, or its paths do not exist or belong together |
+| `paused` | 75 | the clock is [paused](#service-pause), and no fork starts while it is |
+| `start_unavailable` | 69 | the clock policy or the installed runtime cannot be used |
+| `launcher_unusable` | 1 | the launcher file, the Claude home, `claude` or a secret is missing or wrong |
+| `tmux_unavailable` | 1 | no tmux server answers at that socket |
+| `state_unusable` | 1 | the record of the start cannot be kept |
+| `busy` | 1 | another fork is being started |
+| `start_failed` | 1 | the fork ended before Claude ran; its pane stays open and shows why |
+| `fork_gone` | 1 | the fork was started before, and its pane has ended or never opened |
+| `receipt_changed` | 1 | the operation or the session was started with another receipt |
+| `other_server` | 1 | the fork was started on another tmux server, or that server has ended |
+| `unsure` | 1 | the fork was started, but its pane cannot be confirmed; look for it before you make another |
+
+After the first eight nothing was started, and you can use the receipt again. After the others you cannot start it again. The record of each start is in `~/.local/state/slimemold/clock/fork-starts/` of the account, whatever `XDG_STATE_HOME` or `HOME` says in the calling shell. Keep it: without it, a second call would start a second session on the same conversation.
 
 ## Scheduler
 
@@ -294,8 +379,8 @@ agents, not only the first. Without the file, all agents of the provider wait.
   of them, give or take one.
 - If no provider of the table is left, it waits.
 
-Whenever a provider goes out or comes back, the shares are made even again, and as many agents as
-possible keep their place. With three providers of which two are out, everybody runs on the third. When
+Whenever a provider goes out or comes back, the shares are made even again, and agents keep their place
+as far as the shares allow. With three providers of which two are out, everybody runs on the third. When
 one of the two returns, it gets its own agents back and half of those of the other. As long as the same
 providers are out, nobody changes: a new agent goes where fewest of its row are.
 
@@ -324,7 +409,9 @@ Pi serves several providers. If an agent has two of them on Pi and one is out, a
 than the outage may be on either: it is named with the command that restarts it, and not asked. An agent
 that was just starting on a provider that is out is named too; run the command again for it.
 
-An agent that waited for another provider whose time is over by now is started as with `back`.
+An agent that waited for another provider whose time is over by now is started as with `back`. Both
+commands also start an agent that is down because an earlier run, or a `restart`, was interrupted after
+its session had exited, whichever provider it is on.
 
 If a moved agent does not come back, the groups after it are left alone, since its new place may not
 work at all.
@@ -379,9 +466,34 @@ is out:
 - `slimemold dispatch` and `slimemold spore start` refuse a profile on that provider and name the
   profiles that can be used. A worker that is already running goes on.
 
-Once the time is over, profiles can be used again at once. An agent can start again after the next
-`slimemold sync` or `slimemold provider back`, which put its entry back and remove the file when nothing
-is out any more.
+**When the time is over,** everybody goes back without a command. Profiles can be used again at once, and
+the clock's next `tick --apply` puts the entries of the agents back. It interrupts nobody:
+
+- An agent on another provider changes when it starts next, such as at its daily restart.
+- An agent that waited is started right away if messages wait for it in Bellhop. Otherwise it starts at
+  its next time in the schedule. If Bellhop does not say how many messages wait, an agent without a
+  time in the schedule is started right away too.
+- A start that Bellhop refuses is tried again at each run. One that was accepted and then failed is
+  tried again within half an hour: until then Bellhop answers the repeated request with the first one.
+- If another provider is still out, its agents are shared out again, as after `provider back`.
+
+The clock reads no definitions for this. It uses `provider-out.sides.json`, beside the record, in which
+each `sync`, `out` and `back` keeps the row of every agent and its entry for each provider. So a
+definition or a table that has changed since then, or is broken, keeps nobody on the wrong provider and
+is not put into effect unseen: the agent goes back on the definition of the last sync. If that file is
+missing or damaged, the agents stay where they are and the run fails with what helps, `slimemold sync`.
+A failure that lasts is recorded at every run, but fails only one run in half an hour, so that it does
+not send an [alert](#alerts) every minute.
+
+The clock also finishes a `sync`, `out` or `back` that was cut short before it had written the entries,
+from the same file, so with the definitions of the last `sync` that was completed. It asks no session to
+exit: run `out` again for that.
+
+While the clock is [paused](#service-pause), the return waits too. `slimemold log` shows it as
+`provider-return` events. A `sync` or `provider back` run after the time does the same for the entries.
+
+While a provider is out, the daily digest has a line with its name, the time and the agents that moved
+or wait, and [`slimemold work --json`](#open-work) has them under `providers`.
 
 While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
@@ -396,7 +508,9 @@ can write the file or run a harness itself.
 An older build ignores `strengths.toml`, so every agent of a provider that is out waits there, and it
 refuses a definition that has `strength`. Before you roll back past this build, run
 `slimemold provider back` for every provider that is out, take `strength` out of the definitions, run
-`slimemold sync`, and remove `provider-out.json` if it is still there. If the clock's
+`slimemold sync`, and remove `provider-out.json` if it is still there. A build that knows
+`strengths.toml` but not `provider-out.sides.json` needs none of this, but returns nobody by itself:
+run `slimemold sync` there after the time. If the clock's
 state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older
 build does not read it.
 
@@ -544,6 +658,8 @@ enabled = true
 
 This uses the same room and three-message budget. Failed-run and history alerts go first. After the service nudge, the clock gives the inventory reader up to five seconds within the alert step's time budget. It rechecks the pause policy before each leftover send and sends nothing for a partial or unavailable inventory. An alert identifies the launch and why it was flagged; it never stops a process or changes health.
 
+The leftover-session scan runs in the alert pass, after the nudge's run-finish record is written, and a failure of that pass is only logged. A nudge that exited 0 is therefore no evidence that a scan happened; check the alert errors and the coverage state.
+
 An existing finding can be reported when enabled. Each launch has one key even if its reason changes or it remains listed for days. Confirmed sends and permanent outcomes are kept in `leftover-alerts.json`, separate from the failed-run cursor. If a send fails without a permanent outcome, or the local index is lost, a still-verified launch can be retried under the same key for the sender to deduplicate. A damaged or full leftover index withholds new leftover alerts and leaves the index alone; failed-run alerts still go out. Removing the opt-in file stops these alerts without forgetting keys. Older builds ignore both new files.
 
 A `finish_requested` worker whose processes all still run and match its launch without an end record is no longer treated as incomplete. It becomes a `finished` finding six hours after its acceptance time, or after its launch start and readiness deadline when it was dropped; before then it produces neither a finding nor an issue. Its alert names the worker, task, lead, and `slimemold spore close <finish receipt>` when available. `leftover-alerts.json` stores no finding reasons, so an older build still reads it and simply reports such workers as `dispatch_exit_unverified` again.
@@ -606,7 +722,7 @@ at = "08:00"
 sample = "~/team/notes/sample.md"
 ```
 
-`room` is the destination and `at` the local time from which the day's digest may go out. `next` is optional, and its paths are absolute or under `~/`. Old `backlog` and `watch` keys are ignored and reported once per digest built. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
+`room` is the destination and `at` the local time from which the day's digest may go out. `next` is optional, and its paths are absolute or under `~/`. Old `backlog` and `watch` keys are ignored and reported once per digest built. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>` (and `slimemold-digest-<date>-report` when split into two messages).
 
 At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
@@ -644,7 +760,7 @@ Keys must match `[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}`. Titles drop backticks and non
 
 A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long.
 
-Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The one exception is what waits for you: it comes first and takes the room it needs. The other parts keep their shares while the message fits and shrink, down to under a third, when it does not; the reviewed merges, the direct-message wake problems and finished tasks read from task lists keep theirs. Items of the waiting list that still do not fit are counted. The shares of a day with every other part add up to 3,194. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items and agents that do not fit are counted.
+Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and each message stays under 3,500 characters. When [what waits for the maintainer](#what-waits-for-the-maintainer) fits together with the rest of the digest without shrinking the report below 60% of its shares, they go out in one message (`slimemold-digest-<date>`). When the waiting list is too long for both to fit, the clock sends two messages: the waiting list first (`slimemold-digest-<date>`) and the report second (`slimemold-digest-<date>-report`), each up to 3,500 characters, so neither crushes the other. Items of the waiting list that still do not fit are counted. The shares of a day with every other part add up to 3,194. The rate-limit lines described below have no share: they go at the end of the report message when space is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items and agents that do not fit are counted.
 
 To include last-turn rate limits, set `rate_limit_sessions = ["sample"]` (up to 50 distinct names) in `digest.toml` before any table headings. For each named configured Bellhop Claude agent whose current live binding and reporter agree, the digest says “Last Claude turn was rate-limited” when that marker is present. The observation can be unavailable, and does not establish an active quota, reset time or recovery. A saved retry keeps its original text. The notice uses up to 250 characters of space left after the other sections and counts omitted names when space permits. The clock must find `hooklinesinker` on its service PATH. Observation failures are reported on stderr.
 
@@ -652,7 +768,7 @@ The observer uses Hooklinesinker status records, not transcript contents. Bellho
 
 Before rolling back to a build without this option, remove `rate_limit_sessions` from `digest.toml` and keep `digest.json`; a saved digest retains its text.
 
-Before a digest is sent, its key, room, text and the state it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading notes again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up and the event names the key. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+Before a digest is sent, its key, room, text and the state it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading notes again. Before rolling back to an older build, let a digest saved as two messages go out first, or the older build drops the report. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up and the event names the key. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
 
 `digest-tasks.json` keeps SHA-256 digests of finished UIDs in the clock state directory. After the first baseline, only UIDs printed in a delivered digest enter its reported list. A retry uses the saved message and sender key. As with other digest sections, a final uncertain sender receipt counts as reported because the message may have arrived.
 
@@ -1433,6 +1549,8 @@ diagnosis or a permission to start one.
 
 Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.
 
+The dispatch store uses SQLite's default rollback journal. A writer that opens with `BEGIN IMMEDIATE` can take its lock and still fail at `COMMIT` with `SQLITE_BUSY` while a reader holds the database. A write that must land, such as recording a finish, opens with `BEGIN EXCLUSIVE` and retries within a time limit.
+
 Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null except when `state` is `finish_requested` and an acceptance row exists, in which case it holds `accepted_at`. A finished or exited attempt also includes `finish_receipt` with its finish receipt. A retirement adds a separate `retirement` field (`requested`, `accepted`, or `exited`) without changing that projection or making the attempt eligible for workload cleanup through finished-dispatch evidence.
 
 Each row also carries `lead`, the agent that dispatched the task, and `pulls`, the pull requests the attempt claimed with `spore claim`, as `{"repo": "owner/widgets", "number": 12}` with the repository in lower case, ordered by repository and number. `pulls` is empty before the first claim, and a finished or dropped attempt keeps its claims. They say who holds a pull request, not whether that session still runs. A claim with an invalid repository or number, or one whose attempt is missing, makes the whole snapshot unavailable. `dropped` is true once the lead recorded a drop for the attempt, which the `state` does not show before the attempt finishes.
@@ -1489,6 +1607,8 @@ slimemold work --json
 ```
 
 Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
+
+`providers` says which [providers are out](#when-a-provider-runs-out): `out` lists each with `provider`, `until`, `since` and `by`, and `moved` and `waiting` name the agents on their alternative and those that cannot start. Its `status` is `ok`, or `unreadable` with `null` for the rest.
 
 ### Sources
 
@@ -1561,11 +1681,11 @@ Items are ordered oldest first, and one without a time comes last. `key` is uniq
 
 | `kind` | What it is | `since` |
 |---|---|---|
-| `pull` | An open pull request that requests the maintainer's review, whoever opened it, in any repository the poll's token can see, and every row of [`slimemold pulls`](#pull-request-list) that waits for the maintainer. One in both is one item. Archived repositories are left out. | when the review was last requested from that login; `null` for a request to a team only, or a row no review was requested for |
+| `pull` | An open, non-draft pull request that requests the maintainer's review, whoever opened it, in any repository the poll's token can see, and every row of [`slimemold pulls`](#pull-request-list) that waits for the maintainer. One in both is one item. Archived repositories are left out. In a repository the poll watches, pull requests whose checks fail or run are left out until checks pass. In a repository the poll does not watch, pull requests with failing checks are kept with `reason` stating that checks fail and nobody is assigned. Pull requests whose check state is unknown or absent are kept. | when the review was last requested from that login; `null` for a request to a team only, or a row no review was requested for |
 | `task` | A task with `maintainer_tag` in the [task source](#task-source), in any state its command lists | when the clock first saw it waiting |
 | `wait` | A task in one of `blocked_states`, without that tag, whose hold reason contains one of the maintainer's names | when the clock first saw it waiting |
 
-`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, and `null` for a pull request. A task whose link is a pull request already in the list is left out.
+`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. A task whose link is a pull request already in the list is left out.
 
 The names are optional. Put them in `waiting.toml` beside `poll.toml`, a file written by hand that [rules installation](#installing-clock-rules) refuses. Without it there are no `wait` items. A name matches as a whole word, in any case:
 

@@ -88,7 +88,8 @@ workflow call, covered by `tests/test_release.py`.
   agents whose own provider is out among the others and takes plain values only; `provider_out.py`
   renders the places under the record's lock; `provider_plan.py` words `provider status`;
   `provider_switch.py` decides whom `provider out` and `back` restart or start, and `restart.py`
-  carries that out. `Services.provider_hold` is the one check whether an agent waits, and it raises when
+  carries that out. `provider_return.py` lets the clock put agents back at the given time from the
+  entries of the last render; it must never read the definitions. `Services.provider_hold` is the one check whether an agent waits, and it raises when
   the record is unreadable. `Services.request_start` makes it for every start that goes through it.
   The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
   are the only ones, and so is the one before a restart notice in `tick.py`.
@@ -98,6 +99,10 @@ workflow call, covered by `tests/test_release.py`.
   transcript content, and no command calls it yet. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
   the copy.
+- Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
+  notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
+  option. The record is written before the pane, under one lock, so a crash leads to a refusal and
+  never to a second session. `fork_pane.py` is what the pane runs first.
 - Launcher: `launch.py` is the one route that starts a harness ([docs](docs/launcher.md));
   `launcher_file.py` reads its TOML file, `launcher.py` holds the start check and the arguments of
   Claude, Codex and Pi, `antigravity_profile.py` checks the Antigravity home. `launch_stages.py`

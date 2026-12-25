@@ -109,6 +109,7 @@ class Sources:
     recovery_notices: tuple[str, ...] = ()
     recovery_seen: tuple[str, ...] = ()
     waiting: Mapping[str, Any] | None = None
+    outage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,8 @@ class Pending:
     text: str
     seen: Mapping[str, Sequence[str]]
     task_batch: str | None = None
+    follow_up: str | None = None
+    key_suffix: str = ""
 
 
 @dataclass(frozen=True)
@@ -203,7 +206,15 @@ def pending_from(value: object) -> Pending | None:
     batch = value.get("task_batch")
     if batch is not None and not (isinstance(batch, str) and re.fullmatch(r"[0-9a-f]{64}", batch)):
         raise ValueError("invalid pending task batch")
-    return Pending(value["date"], value["room"], value["text"], value["seen"], batch)
+    follow_up = value.get("follow_up")
+    if follow_up is not None and not isinstance(follow_up, str):
+        raise ValueError("invalid pending follow-up")
+    key_suffix = value.get("key_suffix", "")
+    if not isinstance(key_suffix, str):
+        raise TypeError("invalid pending key suffix")
+    return Pending(
+        value["date"], value["room"], value["text"], value["seen"], batch, follow_up, key_suffix
+    )
 
 
 def load_progress(path: Path) -> Progress | None:
@@ -226,8 +237,13 @@ def load_progress(path: Path) -> Progress | None:
 def save_progress(path: Path, progress: Progress) -> None:
     temporary = path.with_suffix(".tmp")
     data = asdict(progress)
-    if progress.pending and progress.pending.task_batch is None:
-        del data["pending"]["task_batch"]
+    if progress.pending:
+        if progress.pending.task_batch is None:
+            del data["pending"]["task_batch"]
+        if progress.pending.follow_up is None:
+            del data["pending"]["follow_up"]
+        if not progress.pending.key_suffix:
+            del data["pending"]["key_suffix"]
     temporary.write_text(json.dumps(data) + "\n")
     temporary.replace(path)
 
@@ -301,9 +317,10 @@ def waiting_line(item: Mapping[str, Any], now: datetime) -> str:
     start = f"- {age(item['since'], now)}: {item['key']}"
     link = item["url"]
     end = f" {link}" if link and len(link) <= LINKED else ""
-    room = max(LINE - len(start) - len(end) - 1, SHORTEST_TITLE)
+    reason = f" ({item['reason']})" if item["kind"] == "pull" and item.get("reason") else ""
+    room = max(LINE - len(start) - len(reason) - len(end) - 1, SHORTEST_TITLE)
     title = cut(item["title"].replace("`", ""), room)
-    return f"{start} {title}{end}"
+    return cut(f"{start} {title}{reason}{end}", LINE)
 
 
 def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
@@ -449,6 +466,9 @@ def stalled_lines(rows: Sequence[Overdue] | None, room: int) -> list[str]:
     return shown
 
 
+OUTAGE_ROOM = 400
+
+
 def progress_part(sources: Sources, now: datetime, scale: float = 1.0) -> list[str]:
     pulls, tasks = sources.standing, sources.stalled
     pull_part = pulls is None or bool(pulls)
@@ -521,11 +541,11 @@ def recovery_part(notices: Sequence[str], room: int) -> str:
     return ""
 
 
-def fitted(
+def fitted_messages(
     sources: Sources,
     merges: list[str],
     now: datetime,
-) -> str:
+) -> tuple[str, ...]:
     updates = unlisted_updates(sources.updates, sources.waiting)
 
     def build(scale: float) -> list[list[str]]:
@@ -550,6 +570,7 @@ def fitted(
             ),
         )
         return [
+            [] if sources.outage is None else [cut(sources.outage, OUTAGE_ROOM)],
             *board,
             following,
             updates_part(updates, now, share(UPDATES_ROOM)),
@@ -561,20 +582,28 @@ def fitted(
         parts = build(1.0)
         composed = compose(parts, now)
         room = min(RECOVERY_ROOM, MESSAGE_LIMIT - len(composed) - 2)
-        return composed + recovery_part(sources.recovery_notices, room)
+        return (composed + recovery_part(sources.recovery_notices, room),)
 
     recovery = recovery_part(sources.recovery_notices, RECOVERY_ROOM)
 
     def whole(lead: list[str], parts: Sequence[list[str]]) -> str:
         return compose([lead, *parts], now) + recovery
 
-    # The waiting list takes what the other parts do not need at their smallest.
+    waiting_budget = MESSAGE_LIMIT - len(compose([], now)) - 2
+    lead = waiting_part(sources.waiting, now, waiting_budget)
+    for scale in (1.0, 0.8, 0.6):
+        built = build(scale)
+        if len(candidate := whole(lead, built)) <= MESSAGE_LIMIT:
+            return (candidate,)
+
     smallest = build(SCALES[-1])
-    spare = MESSAGE_LIMIT - len(whole([], smallest)) - 2
-    lead = waiting_part(sources.waiting, now, spare)
-    fitting = (built for built in map(build, SCALES) if len(whole(lead, built)) <= MESSAGE_LIMIT)
-    parts = next(fitting, smallest)
-    return whole(lead, parts)
+    report_fitting = (
+        text
+        for built in map(build, SCALES)
+        if len(text := compose(built, now) + recovery) <= MESSAGE_LIMIT
+    )
+    report = next(report_fitting, compose(smallest, now) + recovery)
+    return (compose([lead], now), report)
 
 
 def draft(
@@ -597,9 +626,9 @@ def draft(
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    text = fitted(sources, merges, now)
+    messages = list(fitted_messages(sources, merges, now))
     notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
-    room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(text) - 2)
+    room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(messages[-1]) - 2)
     for count in range(len(notices), 0, -1):
         more = len(notices) - count
         lines = [
@@ -607,7 +636,7 @@ def draft(
             *([f"and {more} more last turns were rate-limited"] if more else []),
         ]
         if lines and len("\n".join(lines)) <= room:
-            text += "\n\n" + "\n".join(lines)
+            messages[-1] += "\n\n" + "\n".join(lines)
             break
     reported: dict[str, Sequence[str]] = dict(based)
     if shown:
@@ -615,6 +644,9 @@ def draft(
     if sources.recovery_seen:
         reported[DIGEST_SEEN] = sources.recovery_seen
     batch = sources.tasks.batch if sources.tasks else None
+    follow_up = messages[1] if len(messages) > 1 else None
     return Progress(
-        current.sent, based, Pending(f"{now:%Y-%m-%d}", settings.room, text, reported, batch)
+        current.sent,
+        based,
+        Pending(f"{now:%Y-%m-%d}", settings.room, messages[0], reported, batch, follow_up),
     )

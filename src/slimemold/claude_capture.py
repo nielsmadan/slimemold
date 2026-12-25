@@ -20,7 +20,7 @@ from slimemold.bindings import binding_store
 from slimemold.events import printable
 from slimemold.self_exit import processes
 
-MAX_BYTES = 64 * 1024 * 1024
+MAX_BYTES = 128 * 1024 * 1024
 CHUNK_BYTES = 1024 * 1024
 NOTE_CHARS = 200
 COPY_NAME = "transcript.jsonl"

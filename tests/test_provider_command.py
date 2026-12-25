@@ -489,3 +489,18 @@ def test_a_session_that_may_be_on_either_provider_is_named_and_not_asked(
     assert "run: slimemold restart alder --apply" in printed
     assert switch.started == {} and "alder" not in town.wire.history
     assert load(switch.directory).moved == {"alder": "second"}
+
+
+@pytest.mark.parametrize("command", [("out", "router", "--until", SHOWN), ("back", "router")])
+def test_an_agent_left_down_by_an_interrupted_restart_is_started_as_well(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch, command: tuple[str, ...]
+) -> None:
+    def stop(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(restart.Group, "settle", stop)
+        assert main(["restart", "alder", "--apply"]) == 130
+    assert "alder" not in switch.town.agents and switch.started == {}
+    assert main(["provider", *command, "--yes"]) == 0
+    assert switch.started == {"alder": "claude"}

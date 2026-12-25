@@ -25,6 +25,8 @@ _CHECK_EXITS: dict[int, Literal["allowed", "paused", "unavailable"]] = {
 }
 _DISPATCH_HANDLE = re.compile(r"spore-[0-9a-f]{32}")
 _CODEX_SOCKET = re.compile(r"codex-([a-z0-9_-]+)-([0-9a-f]{6,64})\.sock")
+# A fallbackModel in Claude's settings would send the fork's conversation to another model.
+_NO_FALLBACK = ("--fallback-model", "")
 
 
 class StartHeld(Exception):
@@ -151,6 +153,52 @@ def _claude(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _In
     return _Invocation("claude", (*options, *tail), native)
 
 
+def fork_arguments(
+    session: str, model: str, effort: str, notice: Path, message: str
+) -> tuple[str, ...]:
+    return (
+        *("--resume", session, "--model", model, "--effort", effort),
+        *("--append-system-prompt-file", str(notice), "--system-prompt-snapshot", "off"),
+        *("--", message),
+    )
+
+
+def _claude_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+    match args:
+        case (
+            "--resume",
+            session,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--append-system-prompt-file",
+            notice,
+            "--system-prompt-snapshot",
+            "off",
+            "--",
+            message,
+        ) if message.strip():
+            native = _native_uuid(session)
+        case _:
+            raise ValueError(
+                "expected --resume, --model, --effort, --append-system-prompt-file, "
+                "--system-prompt-snapshot off and a message for a fork, in this order"
+            )
+    _require_model_and_effort(model, effort)
+    prompt = _prompt_path(notice)
+    _read_prompt(prompt, None)
+    return LaunchPlan(
+        "claude",
+        ("claude", *_NO_FALLBACK, *args),
+        MappingProxyType({}),
+        prompt,
+        native,
+        None,
+        runtime_dir,
+    )
+
+
 def _pi(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invocation:
     match tail:
         case ("--session-id", session):
@@ -235,6 +283,21 @@ def _read_prompt(prompt: Path, limit: int | None) -> str:
         raise ValueError("expected a UTF-8 prompt file") from None
 
 
+def _require_model_and_effort(model: str, effort: str) -> None:
+    if any(
+        not value.strip() or not value.isprintable() or value.startswith("-")
+        for value in (model, effort)
+    ):
+        raise ValueError("invalid model or effort")
+
+
+def _prompt_path(value: str) -> Path:
+    prompt = Path(value)
+    if not prompt.is_absolute():
+        raise ValueError("prompt must be an absolute path to a regular file")
+    return prompt
+
+
 def prepare_launch(
     harness: str, args: Sequence[str], *, home: Path, runtime_dir: Path | None = None
 ) -> LaunchPlan:
@@ -248,23 +311,19 @@ def plan_launch(
 ) -> LaunchPlan:
     if harness not in ("claude", "codex", "pi"):
         raise ValueError("unknown harness")
+    if runtime_dir is not None:
+        if not runtime_dir.is_absolute():
+            raise ValueError("expected an absolute Bellhop runtime directory")
+        runtime_dir = runtime_dir.resolve()
+    if harness == "claude" and args and args[0] == "--resume":
+        return _claude_fork(args, runtime_dir)
     match args:
         case (model, effort, prompt_arg, *tail):
             pass
         case _:
             raise ValueError("expected MODEL EFFORT PROMPT_FILE and the Bellhop arguments")
-    if any(
-        not value.strip() or not value.isprintable() or value.startswith("-")
-        for value in (model, effort)
-    ):
-        raise ValueError("invalid model or effort")
-    if runtime_dir is not None:
-        if not runtime_dir.is_absolute():
-            raise ValueError("expected an absolute Bellhop runtime directory")
-        runtime_dir = runtime_dir.resolve()
-    prompt = Path(prompt_arg)
-    if not prompt.is_absolute():
-        raise ValueError("prompt must be an absolute path to a regular file")
+    _require_model_and_effort(model, effort)
+    prompt = _prompt_path(prompt_arg)
     match harness:
         case "claude":
             invocation = _claude(model, effort, prompt, tuple(tail))

@@ -429,6 +429,15 @@ class Services:
             timeout=LAUNCH_TIMEOUT if within is None else min(within, LAUNCH_TIMEOUT),
         )
 
+    def messages_waiting(self, names: Sequence[str]) -> dict[str, int]:
+        rows = self.call("bellhop", "agents").get("agents")
+        counts = {
+            row.get("agent"): row.get("waiting")
+            for row in (rows if isinstance(rows, list) else ())
+            if isinstance(row, dict)
+        }
+        return {name: count for name in names if type(count := counts.get(name)) is int}
+
     def views(self, names: Sequence[str]) -> dict[str, Snapshot | str]:
         agents, sessions = self.call("bellhop", "agents"), self.call("bellhop", "sessions")
 

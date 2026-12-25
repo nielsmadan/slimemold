@@ -49,6 +49,7 @@ from slimemold import (
     dispatch_observation,
     dm_recovery,
     failure_preview,
+    fork_start,
     launch_retention,
     leftover_alerts,
     leftover_coverage,
@@ -63,6 +64,7 @@ from slimemold import (
     provider_out,
     provider_plan,
     provider_record,
+    provider_return,
     provider_switch,
     pull_list,
     queries,
@@ -106,6 +108,7 @@ from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     DigestSettings,
+    Pending,
     Progress,
     Sources,
     draft,
@@ -444,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_failure_preview(commands)
     add_dispatch(commands)
-    for module in (resource_cli, terminal, cycle, restart):
+    for module in (resource_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
@@ -522,6 +525,7 @@ def run_tick(
 ) -> int:
     config = args.config or paths.config_home / "slimemold/config.toml"
     schedule: Path | None = args.schedule
+    returned = 0
     recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
         settings = load_settings(config, account_home=paths.home)
@@ -538,12 +542,92 @@ def run_tick(
             != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
+        if args.apply:
+            services = Services(paths.env, recipients, config.absolute().parent)
+            returned = return_from_outage(paths, settings, services, config.absolute().parent, sink)
     dispatch = Dispatch(
         Journal(paths.state_dir),
         Services(paths.env, recipients, config.absolute().parent),
         asked=partial(restart_record.open_slots, paths.state_dir),
     )
-    return tick(schedule, dispatch, apply=args.apply, sink=sink)
+    return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
+
+
+BACK_PROMPT = (
+    "Your provider is back after an outage. You were not running because it was out. Consult your "
+    "standing instructions, read your memory.md and state/current.md, and read the messages that "
+    "waited for you. No new task is assigned by this notification."
+)
+
+
+def return_from_outage(
+    paths: ClockPaths, settings: SyncSettings, services: Services, directory: Path, sink: Sink
+) -> int:
+    def note(status: str, **more: object) -> None:
+        sink.write(stamp({"event": "provider-return", "status": status, **more}, time.time()))
+
+    def messages(names: Sequence[str]) -> dict[str, int]:
+        try:
+            return services.messages_waiting(names)
+        except (ServiceError, ValueError, OSError):
+            return {}
+
+    try:
+        found = provider_return.put_back(directory, settings.bellhop_config, time.time, messages)
+        if found is not None:
+            left = found.after.moved.keys() | found.after.waiting.keys()
+            before = found.before.moved.keys() | found.before.waiting.keys()
+            providers = sorted(found.before.out.keys() - found.after.out.keys())
+            status = "back" if providers else "finished"
+            note(status, providers=providers, agents=sorted(before - left))
+        due = provider_record.load(directory).returned
+        failed = bool(due) and start_returned(paths, services, directory, due, note)
+        return counted_failure(directory) if failed else 0
+    except (provider_record.Busy, CycleBusy) as exc:
+        note("busy", reason=str(exc))
+        return 0
+    except (ServiceError, ValueError, OSError) as exc:
+        note("error", error=printable(exc))
+        return counted_failure(directory)
+
+
+def counted_failure(directory: Path) -> int:
+    try:
+        return int(provider_return.first_failure(directory, time.time()))
+    except (ValueError, OSError):
+        return 1
+
+
+def start_returned(
+    paths: ClockPaths,
+    services: Services,
+    directory: Path,
+    due: Sequence[str],
+    note: Callable[..., None],
+) -> bool:
+    allowed = services.clock_recipients
+    settled = {name for name in due if allowed is not None and name not in allowed}
+    failed = False
+    with cycle_lock(paths):
+        for name, view in services.views([name for name in due if name not in settled]).items():
+            if isinstance(view, str):
+                note("error", target=name, error=view)
+                failed = True
+            elif view.live is not None:
+                settled.add(name)
+            else:
+                key = f"provider-back:{name}:{int(time.time()) // provider_return.TRY_EVERY}"
+                try:
+                    services.request_start(
+                        name, cause="provider back", key=key, prompt=BACK_PROMPT, within=30
+                    )
+                    note("starting", target=name)
+                except (ServiceError, ValueError, OSError) as exc:
+                    note("error", target=name, error=printable(exc))
+                    failed = True
+    if settled:
+        provider_out.note_started(directory, settled)
+    return failed
 
 
 def run_query(args: argparse.Namespace) -> int:
@@ -997,6 +1081,14 @@ def listed_waiting(paths: ClockPaths, now: datetime) -> dict[str, object] | None
     return waiting.current(config, paths.state_dir, int(now.timestamp()))
 
 
+def outage_line(paths: ClockPaths, now: datetime) -> str | None:
+    try:
+        record = provider_record.load(paths.config_home / "slimemold")
+    except ValueError:
+        return "provider-out.json is unreadable, so no agent can start."
+    return provider_plan.outage_summary(record, now.timestamp())
+
+
 def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) -> None:
     if settings.ignored_keys:
         ignored_keys = {
@@ -1009,6 +1101,16 @@ def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) 
     if settings.tasks and old.exists(follow_symlinks=False):
         ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
         to_stderr(render(ignored, time.time()))
+
+
+def send_digest_part(paths: ClockPaths, room: str, key: str, text: str) -> bool:
+    try:
+        send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
+    except Retained as exc:
+        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
+        to_stderr(render(kept, time.time()))
+        return exc.status != "undeliverable"
+    return True
 
 
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
@@ -1069,6 +1171,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 ),
                 standing=listed_standing(paths) if building else (),
                 waiting=listed_waiting(paths, now) if building else None,
+                outage=outage_line(paths, now) if building else None,
                 recovery_notices=recovery_notices,
                 recovery_seen=recovery_seen,
                 stalled=(
@@ -1096,14 +1199,20 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         reserved or pending.task_batch or memory.exists()
     ):
         replace_file(fence, through + "\n", durable=True)
-    key = f"slimemold-digest-{pending.date}"
-    delivered = True
-    try:
-        send(pending.room, Alert(key, pending.text, 0), paths.env, command=paths.alert_command)
-    except Retained as exc:
-        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
-        to_stderr(render(kept, time.time()))
-        delivered = exc.status != "undeliverable"
+    key = f"slimemold-digest-{pending.date}{pending.key_suffix}"
+    delivered = send_digest_part(paths, pending.room, key, pending.text)
+    if pending.follow_up is not None:
+        follow_up = Pending(
+            pending.date,
+            pending.room,
+            pending.follow_up,
+            pending.seen,
+            pending.task_batch,
+            key_suffix="-report",
+        )
+        save_progress(state, Progress(progress.sent, progress.seen, follow_up))
+        key = f"slimemold-digest-{pending.date}-report"
+        delivered = send_digest_part(paths, pending.room, key, pending.follow_up)
     if pending.task_batch and not digest_tasks.settle(
         memory, pending.task_batch, delivered=delivered
     ):
@@ -2994,7 +3103,13 @@ def collect_waiting(config: Path, delivery: PollDelivery, sink: Sink, deadline: 
             update_error(sink, "waiting-search-failed", exc)
             unanswered, bad = True, bad or isinstance(exc, ValueError)
     listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
-    search = waiting.search_part(answers, failed=unanswered, before=before.search, now=now)
+    search = waiting.search_part(
+        answers,
+        failed=unanswered,
+        before=before.search,
+        now=now,
+        context=(settings, pulls),
+    )
     search = replace(search, items=waiting.owned(search.items, settings, pulls))
     tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
     waiting.save(path, waiting.Stored(settings.maintainer, search, listed, tasks))
@@ -4546,6 +4661,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
+        "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args, start_for_attach),
         "cycle": lambda: run_cycle(args),

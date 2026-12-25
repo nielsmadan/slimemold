@@ -6,11 +6,13 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from slimemold import github, pull_list, work
+from slimemold import github, poll, pull_list, work
 from slimemold.alerts import counted
 from slimemold.files import read_file, replace_file
 from slimemold.health import INTERVAL
 from slimemold.poll import Settings, load_settings
+
+FAILING_CHECKS = "checks fail; nobody is assigned"
 
 CONFIG = "waiting.toml"
 NAME = "waiting.json"
@@ -160,7 +162,39 @@ def search_tokens(
     return tuple(dict.fromkeys(tokens)), tuple(missing)
 
 
-def request_item(found: github.Requested) -> Item:
+def stored_checks_map(
+    stored: Mapping[str, pull_list.Entry],
+) -> dict[tuple[str, int], str]:
+    return {
+        (slug.lower(), pull.number): pull.checks
+        for slug, entry in stored.items()
+        for pull in entry.pulls
+        if pull.state in pull_list.OPEN
+    }
+
+
+def request_item(
+    found: github.Requested,
+    watched: frozenset[str] = frozenset(),
+    *,
+    repos: Mapping[str, poll.Repo] = {},
+    stored_checks: Mapping[tuple[str, int], str] = {},
+) -> Item | None:
+    if found.draft:
+        return None
+    slug = found.repo.lower()
+    repo = repos.get(slug)
+    is_watched = repo is not None or slug in watched
+    if is_watched:
+        judged = stored_checks.get((slug, found.number))
+        if judged is not None:
+            if judged in ("failing", "running"):
+                return None
+        elif found.checks in pull_list.RUNNING or (
+            found.checks in poll.FAILED and (repo is None or repo.ignored_status is None)
+        ):
+            return None
+    reason = FAILING_CHECKS if (not is_watched and found.checks in poll.FAILED) else None
     at = work.updated_time(found.requested_at)
     return Item(
         PULL,
@@ -168,13 +202,67 @@ def request_item(found: github.Requested) -> Item:
         pull_list.plain(found.title, work.TITLE),
         found.url,
         since=None if at is None else moment(int(at.timestamp())),
+        reason=reason,
     )
 
 
+def check_rank(state: str | None) -> int:
+    if state in poll.FAILED:
+        return 4
+    if state in pull_list.RUNNING:
+        return 3
+    if state == "SUCCESS":
+        return 2
+    return 0 if state == poll.WITHHELD else 1
+
+
+def combined_requests(answers: Sequence[github.Requests]) -> tuple[github.Requested, ...]:
+    merged_reqs: dict[tuple[str, int], github.Requested] = {}
+    for answer in answers:
+        for found in answer.found:
+            key = (found.repo.lower(), found.number)
+            prev = merged_reqs.get(key)
+            if prev is None:
+                merged_reqs[key] = found
+                continue
+            checks = (
+                found.checks if check_rank(found.checks) > check_rank(prev.checks) else prev.checks
+            )
+            requested_at = max(
+                (t for t in (prev.requested_at, found.requested_at) if t is not None),
+                default=None,
+            )
+            merged_reqs[key] = replace(
+                prev,
+                draft=prev.draft or found.draft,
+                checks=checks,
+                requested_at=requested_at,
+            )
+    return tuple(merged_reqs.values())
+
+
 def search_part(
-    answers: Sequence[github.Requests], *, failed: bool, before: Part, now: int
+    answers: Sequence[github.Requests],
+    *,
+    failed: bool,
+    before: Part,
+    now: int,
+    context: tuple[Settings, Mapping[str, pull_list.Entry]] | None = None,
 ) -> Part:
-    items = tuple(request_item(found) for answer in answers for found in answer.found)
+    repos = {repo.slug.lower(): repo for repo in context[0].repos} if context else {}
+    stored_checks = stored_checks_map(context[1]) if context else {}
+    items = tuple(
+        item
+        for found in combined_requests(answers)
+        if (
+            item := request_item(
+                found,
+                repos=repos,
+                stored_checks=stored_checks,
+            )
+        )
+        is not None
+    )
     problems = (
         *([SEARCH_CUT] if any(answer.cut for answer in answers) else []),
         *([SEARCH_PARTIAL] if any(answer.partial for answer in answers) else []),
@@ -190,7 +278,9 @@ def listed_items(settings: Settings, stored: Mapping[str, pull_list.Entry]) -> t
         for repo in settings.repos
         if repo.slug in stored
         for pull in stored[repo.slug].pulls
-        if pull.state in pull_list.OPEN and pull.waiting_for.kind == "maintainer"
+        if pull.state == "open"
+        and pull.checks not in ("failing", "running")
+        and pull.waiting_for.kind == "maintainer"
     )
 
 

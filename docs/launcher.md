@@ -35,10 +35,25 @@ the original session, never after a resume, a fork or a reload. A failed join be
 the worker. So does a missing `callboard`. A session without the two hints is left alone. What Codex does
 with its hint is up to a hook of the installation.
 
-The launcher starts new sessions only; it has no form for a resume or a fork. The stages pass the
-arguments on unread, and `plan_launch` in `launcher.py` alone turns them into a command, an identity
-and join hints, so another form belongs there. An argument after the harness that starts with `-` is
-refused today and is free to select one.
+The stages pass the arguments on unread, and `plan_launch` in `launcher.py` alone turns them into
+a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
+session, there is one for a [forked Claude session](../README.md#fork-a-session). It is chosen by
+`--resume` right after the harness and takes these arguments in this order and no others:
+
+```text
+claude --resume UUID --model MODEL --effort EFFORT --append-system-prompt-file NOTICE --system-prompt-snapshot off -- MESSAGE
+```
+
+It executes `claude` itself, not `claude_host`: a person closes a fork, and nothing waits for its
+exit. The plan has no identity and no join hints. `--system-prompt-snapshot off` keeps the notice in
+every request; with snapshots on, a compaction can lose it. The launcher adds `--fallback-model ""`,
+because a `fallbackModel` in Claude's settings otherwise sends the conversation to that model after
+a 404 or repeated 529 answers. Both were tested on Claude Code 2.1.355.
+
+`slimemold fork start` is the caller. It writes the notice and a private record, then opens a pane
+that runs `fork_pane.py`, which reads the command from the record, reduces the tmux server's
+environment to the allowed names and executes the launcher. So tmux gets no text of the caller to
+interpret, and no secret appears in an argument or in the record.
 
 ## Use the launcher core from an installation wrapper
 
@@ -149,6 +164,8 @@ acknowledgment it execs `agy --model MODEL --effort EFFORT --prompt-interactive 
 It does not spawn another process for native startup. With no origin assignment no clock receipt
 is written; if the supervisor selects acknowledgment, the whole assignment and original deadline
 are required. See [the v1 wire protocol](origin-handoff.md) for the ready, ack and receipt records.
+
+On macOS, `sandbox-exec` cannot be nested inside a profile that denies anything: the inner call fails with `sandbox_apply: Operation not permitted`. With Antigravity 1.6.2's own sandbox on and the CLI also wrapped in an outer profile, its command tool exits 71 before the command starts, so the wrapper, not Antigravity, can be the cause.
 
 Register a `SessionStart` hook **after** Hooklinesinker ingestion. It must run the same pinned
 runtime's absolute Python (shell-quote the path as needed):

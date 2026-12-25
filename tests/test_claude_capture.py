@@ -423,6 +423,16 @@ def test_a_cut_past_the_size_limit_is_refused(
     fleet.refused(Reason.TOO_LARGE)
 
 
+def test_a_transcript_of_127_mib_is_copied_and_one_of_129_is_not(fleet: Fleet) -> None:
+    def padded(mebibytes: int) -> bytes:
+        return b'{"type":"padding","text":"' + b"x" * (mebibytes << 20) + b'"}\n' + FINISHED
+
+    fleet.write(padded(129))
+    fleet.refused(Reason.TOO_LARGE)
+    fleet.write(padded(127))
+    assert fleet.capture().size == len(padded(127))
+
+
 def test_a_line_longer_than_the_limit_is_refused(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
