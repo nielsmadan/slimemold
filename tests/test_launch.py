@@ -12,12 +12,12 @@ from uuid import UUID
 import pytest
 
 from launch_fixture import HANDLE, MESSAGE, SECRETS, SESSION, Installation, build_runtime
-from origin_observer_fixture import FixtureObserver
 from slimemold import launch as launcher
 from slimemold.attempt_origin import OriginStart
 from slimemold.launcher_file import CALLER_VARIABLES, parse_launcher_file, read_launcher_file
 from slimemold.leftover_sessions import Generation
-from slimemold.origin_observer import OriginProgram
+from slimemold.origin_observer import OriginObserver, OriginProgram
+from slimemold.private_terminal import OwnedTerminal
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHES = ("claude", "codex-server", "codex-ui", "pi", "antigravity")
@@ -146,6 +146,16 @@ def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
     }
 
 
+class ObserverWithItsTerminal(OriginObserver):
+    terminal: OwnedTerminal | None = None
+
+    def _owned_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> OwnedTerminal:
+        self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        return self.terminal
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
 def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> None:
     if (tmux := shutil.which("tmux")) is None:
@@ -164,7 +174,7 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> N
         clock.parent.mkdir(parents=True)
         socket = site.home / "o.sock"
         caller = site.caller() | {"PATH": f"{Path(tmux).parent}:{os.defpath}"}
-        observer = FixtureObserver(
+        observer = ObserverWithItsTerminal(
             clock,
             site.home,
             caller,
@@ -178,7 +188,6 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> N
                 alias_in_bootstrap=True,
             ),
         )
-        observer.configure(site.home, "ordinary")
         site.file("injected.json", json.dumps(site.injected))
         attempt = UUID(SESSION).hex
         deadline = int(time.time()) + 15
@@ -293,6 +302,11 @@ def test_the_injector_cannot_replace_launch_metadata(site: Installation, launch:
     assert {name: env[name] for name in replaced} == {name: expected[name] for name in replaced}
 
 
+def test_the_injector_wins_for_a_variable_under_pass(site: Installation) -> None:
+    site.injected["FIXTURE_PASSED"] = "from the injector"
+    assert site.launch("claude").env["FIXTURE_PASSED"] == "from the injector"
+
+
 def test_one_part_of_a_terminal_pair_is_dropped(site: Installation) -> None:
     env = site.launch("claude", env={"TMUX": ""}).env
     assert not {"TMUX", "TMUX_PANE"} & env.keys()
@@ -363,6 +377,11 @@ def test_a_file_others_can_write_holds_the_start(site: Installation) -> None:
 def test_an_unknown_key_holds_the_start(site: Installation) -> None:
     site.write(site.toml(top='shell = "/bin/sh"'))
     assert "unknown keys in launcher file: 'shell'" in damaged_hold(site)
+
+
+def test_a_deeply_nested_file_holds_the_start(site: Installation) -> None:
+    site.write("pass = " + "[" * 100_000)
+    assert "invalid TOML" in damaged_hold(site)
 
 
 def test_a_missing_file_holds_the_start(site: Installation) -> None:
@@ -688,7 +707,11 @@ HOME = {"claude": {"home": "/fixture"}}
         ({"injector": {"command": ["/inject"], "forbidden_stores": ["/s"]}}, "need a store"),
         ({"injector": {"command": ["/i"], "forbid_caller_store": 1}}, "true or false"),
         ({"injector": []}, "injector: expected a table"),
-        ({"antigravity": {"home": "/fixture"}}, "antigravity.fleet_root"),
+        ({"antigravity": {"home": "/fixture"}}, "antigravity.required_settings"),
+        (
+            {"antigravity": {"home": "/fixture", "required_settings": {}}},
+            "antigravity.fleet_root",
+        ),
         (
             {"claude": {"home": "/f", "required_secrets": ["A"], "optional_secrets": ["A"]}},
             "both required and optional: A",

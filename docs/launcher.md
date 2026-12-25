@@ -22,8 +22,8 @@ assignment; finish hands over to the same origin handshake that the wrapper API 
 origin observer accepts the third stage when it runs the `launch.py` of the runtime it names.
 `SLIMEMOLD_HOOK_PYTHON` tells the startup hook which interpreter the launch was pinned to. The
 hook moves to it at once, so the registered command can go through a link that deploys move. If
-that interpreter is gone, the worker is told to hold. The hook does nothing if `callboard` is not on
-`PATH`; prepare refuses such a launch, because the worker would never get its role.
+that interpreter is gone, or the worker cannot join Callboard, the hook tells the worker to hold.
+Prepare refuses a launch without `callboard` on `PATH`, because the worker would never get its role.
 
 A dispatched worker also gets a hint for joining Callboard: `SLIMEMOLD_SPORE_HANDLE` and
 `SLIMEMOLD_SPORE_SESSION` on Pi, `SLIMEMOLD_CODEX_SPORE_STARTUP=1` on the Codex server.

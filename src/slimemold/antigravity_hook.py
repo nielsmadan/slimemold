@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import sys
 import time
 from collections.abc import Mapping
@@ -36,8 +35,6 @@ def main() -> None:
         except OSError:
             pinned_is_gone = True
     env = child_environment(os.environ)
-    if shutil.which("callboard", path=env.get("PATH", "")) is None:
-        return
     note = run(Path(slot), env, usable=not pinned_is_gone)
     if note is not None:
         print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": note}}]}))

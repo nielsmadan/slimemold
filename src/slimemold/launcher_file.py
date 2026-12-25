@@ -84,7 +84,7 @@ def read_launcher_file(path: Path, home: Path) -> LauncherFile:
     raw = _private_bytes(path)
     try:
         data = tomllib.loads(raw.decode("utf-8"))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ValueError(f"{path}: invalid TOML") from None
     try:
         return parse_launcher_file(data, home, hashlib.sha256(raw).hexdigest())
@@ -278,6 +278,8 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
 
 
 def _antigravity(table: Table, home: Path) -> AntigravityProfile:
+    if "required_settings" not in table:
+        raise ValueError("antigravity.required_settings: expected a table, empty to require none")
     return AntigravityProfile(
         _path(table.get("fleet_root"), "antigravity.fleet_root", home),
         _path(table.get("hooklinesinker"), "antigravity.hooklinesinker", home),

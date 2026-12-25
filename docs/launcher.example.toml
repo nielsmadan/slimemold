@@ -18,6 +18,8 @@ path_last = ["/opt/example/tools", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 # TMPDIR, XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_CACHE_HOME, BELLHOP_RUNTIME_DIR,
 # BELLHOP_HOOKLINESINKER, everything that starts with LC_, and TMUX with TMUX_PANE when both are
 # set. HOME is the account's home.
+# If the injector sets a variable named here or one that starts with LC_, the harness gets the
+# injector's value.
 # Never name a credential here; those belong in required_secrets or optional_secrets.
 pass = ["EXAMPLE_REGION"]
 
@@ -75,6 +77,7 @@ hooklinesinker = "/opt/example/bin/hooklinesinker"
 startup_hook = "/opt/example/slimemold/current/bin/python -I -m slimemold.antigravity_hook"
 
 # Settings that .gemini/antigravity-cli/settings.json must hold with exactly this value.
+# The table is required; leave it empty to require none.
 [antigravity.required_settings]
 enableTerminalSandbox = true
 

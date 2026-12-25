@@ -1,7 +1,6 @@
 import io
 import json
 import os
-import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +10,7 @@ import pytest
 
 import test_antigravity_startup as fixtures
 from slimemold import antigravity_hook as hook
-from slimemold.antigravity_startup import HOLD, HOOK_PYTHON, STARTUP_FILE
+from slimemold.antigravity_startup import CLAIM_HOLD, HOLD, HOOK_PYTHON, STARTUP_FILE
 from slimemold.clock_io import JSON
 from slimemold.launcher import StartHeld
 from test_antigravity_startup import Case, joined, snapshot
@@ -52,7 +51,6 @@ def test_hook_holds_the_worker_when_the_pinned_runtime_is_gone(
     monkeypatch.setenv(STARTUP_FILE, str(slot))
     monkeypatch.setenv("HOME", str(case.home))
     monkeypatch.setenv(HOOK_PYTHON, str(case.home / "removed/bin/python"))
-    monkeypatch.setattr(shutil, "which", Mock(return_value="/fixture/callboard"))
     monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(json.dumps(event).encode())))
     hook.main()
     [step] = json.loads(capsys.readouterr().out)["injectSteps"]
@@ -60,15 +58,27 @@ def test_hook_holds_the_worker_when_the_pinned_runtime_is_gone(
     assert not slot.exists()
 
 
-def test_hook_does_nothing_without_callboard(
+def test_hook_holds_the_worker_without_callboard(
     case: Case, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _, slot = case.begin()
+    initial, slot = case.begin()
+    event = case.event(initial)
+
+    def report(args: tuple[str, ...], env: Mapping[str, str], _: Callable[[], float]) -> JSON:
+        if args[0] == "callboard":
+            raise FileNotFoundError(args[0])
+        return snapshot(event)
+
+    monkeypatch.setattr(hook, "runtime_python", Mock(return_value=Path("/fixture/bin/python")))
+    monkeypatch.setattr(hook, "read_report", report)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(json.dumps(event).encode())))
     monkeypatch.setenv(STARTUP_FILE, str(slot))
-    monkeypatch.setenv("PATH", str(case.home))
+    monkeypatch.setenv("HOME", str(case.home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(case.state))
     hook.main()
-    assert capsys.readouterr().out == ""
-    assert slot.is_file()
+    [step] = json.loads(capsys.readouterr().out)["injectSteps"]
+    assert step["systemMessage"]["systemMessage"] == CLAIM_HOLD
+    assert not slot.exists()
 
 
 def test_hook_outputs_role_and_filters_child_commands(
@@ -92,7 +102,6 @@ def test_hook_outputs_role_and_filters_child_commands(
     monkeypatch.setenv("HOME", str(case.home))
     monkeypatch.setenv("XDG_STATE_HOME", str(case.state))
     monkeypatch.setenv("FIXTURE_CREDENTIAL", "not for hook commands")
-    monkeypatch.setattr(shutil, "which", Mock(return_value="/fixture/callboard"))
     hook.main()
     output = json.loads(capsys.readouterr().out)
     message = output["injectSteps"][0]["systemMessage"]["systemMessage"]
