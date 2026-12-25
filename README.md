@@ -517,6 +517,14 @@ While `provider-out.json` is unreadable, `sync` changes nothing and no agent or 
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
 and run `slimemold sync` right away: that puts every agent back on its own provider.
 
+The entry of an agent that waits also gets `unavailable`, the reason with the provider and the time, which
+Bellhop tells whoever tries to start or wake it. It goes when the command comes back. Bellhop knows this
+key from 0.6.0 on, and an older one refuses its whole config because of it. So before each render with a
+waiting agent, the installed Bellhop is asked with a small config of its own in a temporary directory, and
+the key is left out unless Bellhop answers with its text. **Before you go back to an older Bellhop** while
+an agent waits, delete the `unavailable` lines from its config by hand, and run `slimemold sync`
+afterwards: otherwise it delivers to nobody.
+
 An agent with a row gets the homes of all its harnesses in its Bellhop entry, so that Bellhop can still
 reach a session started on another provider. Each needs a `[homes]` entry.
 

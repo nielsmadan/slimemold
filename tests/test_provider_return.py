@@ -392,8 +392,19 @@ def test_a_sync_cut_short_is_finished_with_the_definitions_of_the_last_completed
         assert switch.sync() == 1
     assert main(TICK) == 0
     assert switch.entry("alder") == before
+    assert main([*OUT, "--yes"]) == 2
+    assert switch.entry("alder") == before
     assert switch.sync() == 0
     assert switch.entry("alder") != before
+
+
+def test_an_unreadable_record_fails_one_run_in_half_an_hour(
+    away: Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(provider_return, "TRY_EVERY", 10**8)
+    (away.directory / NAME).write_text("{")
+    assert [main(TICK) for _ in range(3)] == [1, 0, 0]
+    assert [status for status, _ in events(away.town)] == ["error"] * 3
 
 
 def test_every_change_of_an_entry_goes_into_the_history_of_its_agent(switch: Switch) -> None:

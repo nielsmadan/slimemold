@@ -8,7 +8,7 @@ import pytest
 
 from dispatch_fixture import Worker
 from pty_driver import Driver
-from slimemold import cli, github, service_policy
+from slimemold import bellhop_reason, cli, github, service_policy
 from slimemold.launch_records import AGENT, LAUNCH
 
 REAL_TOOLS = (
@@ -67,6 +67,13 @@ def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) 
 @pytest.fixture(autouse=True)
 def no_review_search(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "review_requests", lambda reviewer, token: github.Requests(()))
+
+
+@pytest.fixture(autouse=True)
+def bellhop_without_reasons() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bellhop_reason, "supported", lambda: False)
+        yield
 
 
 @pytest.fixture

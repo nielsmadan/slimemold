@@ -39,7 +39,6 @@ class Record:
     waiting: Mapping[str, Sequence[str]] = field(default_factory=dict)
     returned: Sequence[str] = ()
     unfinished: bool = False
-    failed_in: int = 0
 
     @property
     def empty(self) -> bool:
@@ -83,7 +82,6 @@ def decode(text: str) -> Record:
         raise ValueError("written by another version of this command")
     out, moved, waiting = (table(data, key) for key in ("out", "moved", "waiting"))
     returned, unfinished = data.get("returned", []), data.get("unfinished", False)
-    failed_in = data.get("failed_in", 0)
     waits = {name: value for name, value in waiting.items() if isinstance(value, list) and value}
     named = [*out, *moved.values(), *(provider for value in waits.values() for provider in value)]
     if (
@@ -91,7 +89,6 @@ def decode(text: str) -> Record:
         or not all(map(valid_provider, named))
         or not isinstance(returned, list)
         or type(unfinished) is not bool
-        or type(failed_in) is not int
         or not all(map(valid_name, (*moved, *waiting, *returned)))
     ):
         raise ValueError("unexpected contents")
@@ -101,7 +98,6 @@ def decode(text: str) -> Record:
         waits,
         tuple(returned),
         unfinished,
-        failed_in,
     )
 
 
@@ -156,6 +152,10 @@ def outages(providers: Sequence[str], out: Mapping[str, Outage]) -> str:
     return " and ".join(f"{name} is out until {spoken(out[name].until)}" for name in providers)
 
 
+def waits(providers: Sequence[str], out: Mapping[str, Outage]) -> str:
+    return f"it waits for its provider: {outages(providers, out)}"
+
+
 def hold(directory: Path, agent: str, now: float) -> str | None:
     record = load(directory)
     providers = record.waiting.get(agent)
@@ -167,4 +167,4 @@ def hold(directory: Path, agent: str, now: float) -> str | None:
             "its provider is back, and it can start once the clock has put it back; "
             "`slimemold sync` does that at once"
         )
-    return f"it waits for its provider: {outages(providers, active)}"
+    return waits(providers, active)

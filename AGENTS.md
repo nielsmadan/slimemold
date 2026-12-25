@@ -95,6 +95,8 @@ workflow call, covered by `tests/test_release.py`.
   the record is unreadable. `Services.request_start` makes it for every start that goes through it.
   The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
   are the only ones, and so is the one before a restart notice in `tick.py`.
+  `bellhop_reason.py` asks the installed Bellhop whether it knows `unavailable`; no other code may write
+  that key.
 - Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
   completed turn into a new private directory, without touching the session, and returns the session
   ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry
