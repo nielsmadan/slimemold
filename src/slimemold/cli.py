@@ -1397,7 +1397,9 @@ def calling_agent(bindings: Path | None = None) -> str:
 
 
 REFUSED = 2
+UNREADABLE = 3
 INTERRUPTED = 130
+UNREADABLE_GRACE = 15
 
 REQUEST_ASKS_WITHIN = 120
 
@@ -2270,20 +2272,52 @@ def run_provider(args: argparse.Namespace) -> int:
 
 def run_spore_start(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
+    unreadable_errors = (
+        attempt_readiness.UnreadableReport,
+        ServiceError,
+        subprocess.SubprocessError,
+    )
     try:
         lead = calling_agent()
         deadline = int(time.time()) + 300
+        grace_until: float | None = None
         env = child_environment(os.environ)
         while True:
-            progress = attempt_start.advance_startup(
-                directory,
-                args.receipt,
-                partial(spore_start.launcher_for, directory, env),
-                attempt_readiness.session_command,
-                deadline=deadline,
-                lead=lead,
-                origin_call=partial(spore_start.native_command, env),
-            )
+            try:
+                progress = attempt_start.advance_startup(
+                    directory,
+                    args.receipt,
+                    partial(spore_start.launcher_for, directory, env),
+                    attempt_readiness.session_command,
+                    deadline=deadline,
+                    lead=lead,
+                    origin_call=partial(spore_start.native_command, env),
+                )
+            except unreadable_errors as exc:
+                if not args.wait:
+                    print(
+                        f"slimemold spore start: {printable(exc)}; try again with the same receipt",
+                        file=sys.stderr,
+                    )
+                    return 1
+                now = time.time()
+                effective_deadline = (
+                    attempt_start.saved_deadline(directory, args.receipt) or deadline
+                )
+                if now < effective_deadline:
+                    grace_until = None
+                elif grace_until is None:
+                    grace_until = max(effective_deadline, now) + UNREADABLE_GRACE
+                if grace_until is not None and now >= grace_until:
+                    print(
+                        f"slimemold spore start: {printable(exc)}; attempt stays waiting, "
+                        "try again with the same receipt",
+                        file=sys.stderr,
+                    )
+                    return UNREADABLE
+                time.sleep(1)
+                lead = calling_agent()
+                continue
             if not args.wait or not isinstance(progress.status, attempt_readiness.Readiness):
                 break
             if progress.status.state != "waiting":
@@ -2293,8 +2327,8 @@ def run_spore_start(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("slimemold spore start: interrupted; retry with the same receipt", file=sys.stderr)
         return INTERRUPTED
-    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError, KeyError, TypeError) as exc:
-        print(f"slimemold spore start: {exc}", file=sys.stderr)
+    except (*STORE_ERRORS, KeyError, TypeError) as exc:
+        print(f"slimemold spore start: {printable(exc)}", file=sys.stderr)
         return 1
     status = progress.status
     state: str

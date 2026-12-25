@@ -36,7 +36,7 @@ from slimemold.attempt_readiness import (
     saved_exchange,
 )
 from slimemold.codex_transport import control_path, terminal_socket
-from slimemold.dispatch import Request, begin_attempt, transaction
+from slimemold.dispatch import Request, begin_attempt, table_exists, transaction
 from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.layout import Engine, valid_name
 from slimemold.leftover_sessions import Generation, LaunchKey, member, member_files
@@ -261,6 +261,21 @@ def reconcile(
 class StartupProgress:
     attempt_id: str
     status: service_policy.StartDecision | Readiness
+
+
+def saved_deadline(directory: Path, receipt: str) -> int | None:
+    with (
+        suppress(ValueError, sqlite3.Error),
+        transaction(directory, initialize=False, read_only=True) as db,
+    ):
+        if not table_exists(db, "attempts"):
+            return None
+        row = db.execute("SELECT attempt_id FROM attempts WHERE receipt=?", (receipt,)).fetchone()
+        if row is None:
+            return None
+        exchange = saved_exchange(db, row[0])
+        return exchange.deadline if exchange is not None else None
+    return None
 
 
 def advance_startup(  # noqa: PLR0913

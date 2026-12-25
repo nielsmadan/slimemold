@@ -64,6 +64,7 @@ def test_spore_answer_reports_expiration(
     joined: Worker, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(time, "time", lambda: joined.deadline)
+    assert joined.check().state == "failed"
     assert main(["spore", "answer", joined.attempt, joined.challenge]) == 1
     assert json.loads(capsys.readouterr().out) == {
         "state": "failed",
