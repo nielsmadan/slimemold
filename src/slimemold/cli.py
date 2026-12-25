@@ -105,6 +105,7 @@ from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
     DigestSettings,
+    Pending,
     Progress,
     Sources,
     draft,
@@ -1010,6 +1011,16 @@ def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) 
         to_stderr(render(ignored, time.time()))
 
 
+def send_digest_part(paths: ClockPaths, room: str, key: str, text: str) -> bool:
+    try:
+        send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
+    except Retained as exc:
+        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
+        to_stderr(render(kept, time.time()))
+        return exc.status != "undeliverable"
+    return True
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
     config_path = paths.config_home / "slimemold/digest.toml"
@@ -1095,14 +1106,20 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         reserved or pending.task_batch or memory.exists()
     ):
         replace_file(fence, through + "\n", durable=True)
-    key = f"slimemold-digest-{pending.date}"
-    delivered = True
-    try:
-        send(pending.room, Alert(key, pending.text, 0), paths.env, command=paths.alert_command)
-    except Retained as exc:
-        kept = {"event": "digest", "status": exc.status, "key": key, "error": str(exc)}
-        to_stderr(render(kept, time.time()))
-        delivered = exc.status != "undeliverable"
+    key = f"slimemold-digest-{pending.date}{pending.key_suffix}"
+    delivered = send_digest_part(paths, pending.room, key, pending.text)
+    if pending.follow_up is not None:
+        follow_up = Pending(
+            pending.date,
+            pending.room,
+            pending.follow_up,
+            pending.seen,
+            pending.task_batch,
+            key_suffix="-report",
+        )
+        save_progress(state, Progress(progress.sent, progress.seen, follow_up))
+        key = f"slimemold-digest-{pending.date}-report"
+        delivered = send_digest_part(paths, pending.room, key, pending.follow_up) and delivered
     if pending.task_batch and not digest_tasks.settle(
         memory, pending.task_batch, delivered=delivered
     ):
@@ -2862,7 +2879,13 @@ def collect_waiting(config: Path, delivery: PollDelivery, sink: Sink, deadline: 
             update_error(sink, "waiting-search-failed", exc)
             unanswered, bad = True, bad or isinstance(exc, ValueError)
     listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
-    search = waiting.search_part(answers, failed=unanswered, before=before.search, now=now)
+    search = waiting.search_part(
+        answers,
+        failed=unanswered,
+        before=before.search,
+        now=now,
+        watched=(repo.slug for repo in settings.repos),
+    )
     search = replace(search, items=waiting.owned(search.items, settings, pulls))
     tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
     waiting.save(path, waiting.Stored(settings.maintainer, search, listed, tasks))

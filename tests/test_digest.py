@@ -1,10 +1,12 @@
+import subprocess
 from dataclasses import replace
 from datetime import datetime, time
 from pathlib import Path
 
 import pytest
 
-from slimemold import reviewed_merges
+from slimemold import cli, reviewed_merges
+from slimemold.alerts import Alert
 from slimemold.digest import (
     DigestSettings,
     Pending,
@@ -432,3 +434,82 @@ def test_rate_limit_notices_fit_without_changing_busy_digest() -> None:
     assert base is not None and with_notice is not None
     assert with_notice.text.startswith(base.text)
     assert len(with_notice.text) < 3500
+
+
+def test_long_waiting_list_splits_into_two_messages_keeping_report_whole() -> None:
+    items = [
+        {
+            "kind": "pull",
+            "key": f"owner/project-{n}#1",
+            "title": f"Update dependency {n} to latest major version",
+            "url": f"https://github.com/owner/project-{n}/pull/1",
+            "owner": "lead-a",
+            "since": "2026-12-20T08:00:00Z",
+            "reason": None,
+        }
+        for n in range(1, 35)
+    ]
+    sources = Sources(
+        {f"agent-{n}": "## Next\n" + "ship feature " * 15 for n in range(1, 6)},
+        updates={f"o/repo-{n}": Entry(AT, waiting(f"o/repo-{n}", 1, 2)) for n in range(1, 5)},
+        tasks=TaskBoard(
+            ["Tasks closed since the last digest:", "- P-1 Ship it"],
+            ["P-2 Next task", "P-3 After that"],
+        ),
+        waiting={"complete": True, "problems": [], "items": items},
+    )
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
+    assert pending is not None
+    assert pending.follow_up is not None
+    assert len(pending.text) <= 3500
+    assert len(pending.follow_up) <= 3500
+    assert "Waiting for you:" in pending.text
+    assert "and " in pending.text and "more waiting" in pending.text
+    assert "Tasks closed since the last digest:" in pending.follow_up
+    assert "The plan, in order:" in pending.follow_up
+    assert "P-2 Next task" in pending.follow_up
+    assert "repo-1: #1 (major version), #2 (major version)" in pending.follow_up
+
+
+def test_two_message_digest_retries_only_follow_up_after_first_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    config = tmp_path / "config"
+    (config / "slimemold").mkdir(parents=True)
+    state.mkdir()
+    (config / "slimemold" / "digest.toml").write_text('room = "digest"\nat = "08:00"\n')
+    save_progress(
+        state / "digest.json",
+        Progress(None, {}, Pending("2027-01-15", "digest", "first", {}, follow_up="second")),
+    )
+    sent: list[tuple[str, str]] = []
+
+    def fake_send(room: str, alert: Alert, env: object, *, command: object = None) -> None:
+        sent.append((alert.key, alert.text))
+        if alert.key.endswith("-report") and len(sent) == 2:
+            raise subprocess.SubprocessError("transient")
+
+    monkeypatch.setattr(cli, "send", fake_send)
+    paths = cli.ClockPaths(
+        config_home=config,
+        state_dir=state,
+        home=tmp_path,
+        env={},
+        alert_command=("stagedoor", "send"),
+    )
+    with pytest.raises(subprocess.SubprocessError):
+        cli.deliver_digest(paths, NOW)
+    saved = load_progress(state / "digest.json")
+    assert saved is not None and saved.pending is not None
+    assert saved.pending.text == "second"
+    assert saved.pending.key_suffix == "-report"
+
+    cli.deliver_digest(paths, NOW)
+    assert sent == [
+        ("slimemold-digest-2027-01-15", "first"),
+        ("slimemold-digest-2027-01-15-report", "second"),
+        ("slimemold-digest-2027-01-15-report", "second"),
+    ]
+    done = load_progress(state / "digest.json")
+    assert done is not None and done.pending is None and done.sent == "2027-01-15"

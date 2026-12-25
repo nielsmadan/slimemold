@@ -760,7 +760,8 @@ query($q: String!) {{
   search(query: $q, type: ISSUE, first: {SEARCH_FIRST}) {{
     pageInfo {{ hasNextPage }}
     nodes {{ ... on PullRequest {{
-      number title url repository {{ nameWithOwner }}
+      number title url isDraft repository {{ nameWithOwner }}
+      commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
       timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {{
         nodes {{ ... on ReviewRequestedEvent {{
           createdAt requestedReviewer {{ ... on User {{ login }} }}
@@ -779,6 +780,8 @@ class Requested:
     title: str
     url: str
     requested_at: str | None
+    draft: bool = False
+    checks: str | None = None
 
 
 @dataclass(frozen=True)
@@ -788,7 +791,45 @@ class Requests:
     partial: bool = False
 
 
-def requested(node: Mapping[str, object], reviewer: str) -> Requested:
+def search_rollup_withheld(error: object) -> int | None:
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return None
+    match error.get("path"):
+        case [
+            "search",
+            "nodes",
+            int(index),
+            "commits",
+            "nodes",
+            int(first),
+            "commit",
+            "statusCheckRollup",
+        ] if type(index) is int and index >= 0 and type(first) is int and first == 0:
+            return index
+    return None
+
+
+def requested_checks(node: Mapping[str, object], *, withheld: bool) -> str | None:
+    if withheld:
+        return WITHHELD
+    commits = node.get("commits")
+    if commits is None:
+        return None
+    nodes = commits["nodes"]  # type: ignore[index]
+    if not nodes:
+        return None
+    rolled = nodes[0]["commit"]["statusCheckRollup"]
+    if rolled is None:
+        return None
+    state = rolled["state"]
+    if state not in CHECKS:
+        raise Unexpected("unknown check state")
+    return str(state)
+
+
+def requested(
+    node: Mapping[str, object], reviewer: str, *, checks_withheld: bool = False
+) -> Requested:
     repo = node["repository"]["nameWithOwner"]  # type: ignore[index]
     title, url = node["title"], node["url"]
     if not (isinstance(repo, str) and isinstance(title, str) and isinstance(url, str)):
@@ -800,7 +841,9 @@ def requested(node: Mapping[str, object], reviewer: str) -> Requested:
         if event and login(event, "requestedReviewer").lower() == reviewer.lower()
     ]
     number = int(node["number"])  # type: ignore[call-overload]
-    return Requested(repo, number, title, url, asked[-1] if asked else None)
+    draft = node["isDraft"] is True
+    checks = requested_checks(node, withheld=checks_withheld)
+    return Requested(repo, number, title, url, asked[-1] if asked else None, draft, checks)
 
 
 def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
@@ -813,8 +856,17 @@ def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
     try:
         search = reply["data"]["search"]
         nodes = search["nodes"]
-        found = tuple(requested(node, reviewer) for node in nodes if node)
-        partial = bool(reply.get("errors")) or not all(nodes)
+        errors = reply.get("errors") or ()
+        withheld = {
+            index for error in errors if (index := search_rollup_withheld(error)) is not None
+        }
+        other_errors = any(search_rollup_withheld(error) is None for error in errors)
+        found = tuple(
+            requested(node, reviewer, checks_withheld=index in withheld)
+            for index, node in enumerate(nodes)
+            if node
+        )
+        partial = other_errors or not all(nodes)
         return Requests(found, not whole(search), partial)
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
         reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__

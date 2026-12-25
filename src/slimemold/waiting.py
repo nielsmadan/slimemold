@@ -6,11 +6,13 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from slimemold import github, pull_list, work
+from slimemold import github, poll, pull_list, work
 from slimemold.alerts import counted
 from slimemold.files import read_file, replace_file
 from slimemold.health import INTERVAL
 from slimemold.poll import Settings, load_settings
+
+FAILING_CHECKS = "checks fail; nobody is assigned"
 
 CONFIG = "waiting.toml"
 NAME = "waiting.json"
@@ -160,7 +162,13 @@ def search_tokens(
     return tuple(dict.fromkeys(tokens)), tuple(missing)
 
 
-def request_item(found: github.Requested) -> Item:
+def request_item(found: github.Requested, watched: frozenset[str] = frozenset()) -> Item | None:
+    if found.draft:
+        return None
+    is_watched = found.repo.lower() in watched
+    if is_watched and (found.checks in poll.FAILED or found.checks in pull_list.RUNNING):
+        return None
+    reason = FAILING_CHECKS if (not is_watched and found.checks in poll.FAILED) else None
     at = work.updated_time(found.requested_at)
     return Item(
         PULL,
@@ -168,13 +176,25 @@ def request_item(found: github.Requested) -> Item:
         pull_list.plain(found.title, work.TITLE),
         found.url,
         since=None if at is None else moment(int(at.timestamp())),
+        reason=reason,
     )
 
 
 def search_part(
-    answers: Sequence[github.Requests], *, failed: bool, before: Part, now: int
+    answers: Sequence[github.Requests],
+    *,
+    failed: bool,
+    before: Part,
+    now: int,
+    watched: Iterable[str] = (),
 ) -> Part:
-    items = tuple(request_item(found) for answer in answers for found in answer.found)
+    watched_repos = frozenset(slug.lower() for slug in watched)
+    items = tuple(
+        item
+        for answer in answers
+        for found in answer.found
+        if (item := request_item(found, watched_repos)) is not None
+    )
     problems = (
         *([SEARCH_CUT] if any(answer.cut for answer in answers) else []),
         *([SEARCH_PARTIAL] if any(answer.partial for answer in answers) else []),
@@ -190,7 +210,9 @@ def listed_items(settings: Settings, stored: Mapping[str, pull_list.Entry]) -> t
         for repo in settings.repos
         if repo.slug in stored
         for pull in stored[repo.slug].pulls
-        if pull.state in pull_list.OPEN and pull.waiting_for.kind == "maintainer"
+        if pull.state == "open"
+        and pull.checks not in ("failing", "running")
+        and pull.waiting_for.kind == "maintainer"
     )
 
 

@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from slimemold import cli, github, pull_list, waiting
+from slimemold import cli, github, poll, pull_list, waiting
 from slimemold.cli import main
 from slimemold.clock_io import Services
 from slimemold.digest import (
@@ -36,10 +36,17 @@ def utc(epoch: float) -> str:
     return f"{datetime.fromtimestamp(epoch, UTC):%Y-%m-%dT%H:%M:%SZ}"
 
 
-def requested(number: int, ago: int | None = DAY, repo: str = "o/project") -> Requested:
+def requested(
+    number: int,
+    ago: int | None = DAY,
+    repo: str = "o/project",
+    *,
+    draft: bool = False,
+    checks: str | None = None,
+) -> Requested:
     url = f"https://github.com/{repo}/pull/{number}"
     at = None if ago is None else utc(NOW - ago)
-    return Requested(repo, number, f"Change {number}", url, at)
+    return Requested(repo, number, f"Change {number}", url, at, draft=draft, checks=checks)
 
 
 def task(
@@ -100,7 +107,7 @@ def keys(found: dict[str, Any]) -> list[str]:
     return [item["key"] for item in found["items"]]
 
 
-def digest_of(waits: Waits, sources: Sources | None = None) -> str:
+def digest_pending(waits: Waits, sources: Sources | None = None) -> Any:
     config = waits.fleet.root / "digest.toml"
     config.write_text('room = "digest"\nat = "00:00"\n')
     settings = load_settings(config, waits.fleet.root)
@@ -109,7 +116,11 @@ def digest_of(waits: Waits, sources: Sources | None = None) -> str:
     listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
     progress = draft(settings, None, sources or Sources({}, waiting=listed), now)
     assert progress.pending is not None
-    return progress.pending.text
+    return progress.pending
+
+
+def digest_of(waits: Waits, sources: Sources | None = None) -> str:
+    return str(digest_pending(waits, sources).text)
 
 
 def test_each_kind_of_item_is_listed_oldest_first(
@@ -425,16 +436,18 @@ def test_a_list_too_long_for_the_message_is_cut_and_counted(waits: Waits) -> Non
         waiting=backlog,
     )
 
-    text = digest_of(waits, crowded)
+    pending = digest_pending(waits, crowded)
 
-    assert len(text) <= MESSAGE_LIMIT
-    part = text.split("\n\n")[1].splitlines()
+    assert len(pending.text) <= MESSAGE_LIMIT
+    assert pending.follow_up is not None
+    assert len(pending.follow_up) <= MESSAGE_LIMIT
+    part = pending.text.split("\n\n")[1].splitlines()
     shown = len(part) - 2
     assert part[1].startswith("- 1 day: o/project#1 Change 1 ")
     assert part[-1] == f"and {60 - shown} more waiting"
     assert shown >= 15
-    assert "\nNext:\n" in text
-    assert "Dependency updates waiting for you:\nand 1 more repositories" in text
+    assert "\nNext:\n" in pending.follow_up
+    assert "Dependency updates waiting for you:\nproject: #99 (major version)" in pending.follow_up
 
 
 def test_a_short_list_leaves_the_other_parts_whole(waits: Waits) -> None:
@@ -593,10 +606,12 @@ def test_wake_problems_stay_whole_beside_any_list(waits: Waits, count: int) -> N
         waiting=waiting.listing(True, [], items),
     )
 
-    text = digest_of(waits, sources)
+    pending = digest_pending(waits, sources)
 
-    assert len(text) <= MESSAGE_LIMIT
-    assert text.endswith("\n\n" + "\n".join(notices))
+    assert len(pending.text) <= MESSAGE_LIMIT
+    last = pending.follow_up or pending.text
+    assert len(last) <= MESSAGE_LIMIT
+    assert last.endswith("\n\n" + "\n".join(notices))
 
 
 @pytest.mark.parametrize(
@@ -652,12 +667,20 @@ def test_backticks_stay_out_of_the_message_only() -> None:
     assert lines[1] == "- age unknown: P-1 Fix run"
 
 
-def node(number: int, *events: tuple[str | None, str]) -> dict[str, object]:
+def node(
+    number: int,
+    *events: tuple[str | None, str],
+    is_draft: bool = False,
+    checks: str | None = "SUCCESS",
+) -> dict[str, object]:
+    rollup = None if checks is None else {"state": checks}
     return {
         "number": number,
         "title": f"Change {number}",
         "url": f"https://github.com/o/n/pull/{number}",
+        "isDraft": is_draft,
         "repository": {"nameWithOwner": "o/n"},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
         "timelineItems": {
             "nodes": [
                 {"createdAt": at, "requestedReviewer": {"login": who} if who else {}}
@@ -725,3 +748,92 @@ def test_an_unexpected_search_answer_is_refused(reply: object) -> None:
 def test_a_search_answer_that_is_not_json_is_unreachable() -> None:
     with pytest.raises(Unreachable, match="not JSON"):
         github.review_requests("keeper", "secret", lambda body, token: b"<html>")
+
+
+def test_watched_repo_hides_failing_and_running_checks_until_green(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.answer = Requests(
+        (
+            requested(1, repo="o/project", checks="FAILURE"),
+            requested(2, repo="o/project", checks="ERROR"),
+            requested(3, repo="o/project", checks="PENDING"),
+            requested(4, repo="o/project", checks="EXPECTED"),
+            requested(5, repo="o/project", checks="SUCCESS"),
+            requested(6, repo="o/project", checks=None),
+            requested(7, repo="o/project", checks=poll.WITHHELD),
+        )
+    )
+    waits.poll()
+    assert keys(waits.shown(capsys)) == ["o/project#5", "o/project#6", "o/project#7"]
+
+    waits.answer = Requests((requested(1, repo="o/project", checks="SUCCESS"),))
+    waits.poll(at=NOW + 60)
+    assert keys(waits.shown(capsys)) == ["o/project#1"]
+
+
+def test_unwatched_repo_keeps_failing_checks_with_reason(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.answer = Requests(
+        (
+            requested(1, repo="o/unwatched", checks="FAILURE"),
+            requested(2, repo="o/unwatched", checks="SUCCESS"),
+            requested(3, repo="o/unwatched", checks=poll.WITHHELD),
+        )
+    )
+    waits.poll()
+    items = {item["key"]: item for item in waits.shown(capsys)["items"]}
+    assert list(items) == ["o/unwatched#1", "o/unwatched#2", "o/unwatched#3"]
+    assert items["o/unwatched#1"]["reason"] == waiting.FAILING_CHECKS
+    assert items["o/unwatched#2"]["reason"] is None
+    assert items["o/unwatched#3"]["reason"] is None
+
+
+def test_draft_pull_request_is_excluded_even_when_requested(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.answer = Requests(
+        (
+            requested(1, repo="o/project", draft=True, checks="SUCCESS"),
+            requested(2, repo="o/unwatched", draft=True, checks="SUCCESS"),
+            requested(3, repo="o/project", draft=False, checks="SUCCESS"),
+        )
+    )
+    waits.poll()
+    assert keys(waits.shown(capsys)) == ["o/project#3"]
+
+
+def test_search_reads_draft_and_withheld_check_state() -> None:
+    error = {
+        "type": "FORBIDDEN",
+        "path": ["search", "nodes", 1, "commits", "nodes", 0, "commit", "statusCheckRollup"],
+    }
+    reply = {
+        **found([node(1, is_draft=True, checks="FAILURE"), node(2, checks=None)]),
+        "errors": [error],
+    }
+    _, send = replying(reply)
+    answer = github.review_requests("keeper", "secret", send)
+    assert answer.partial is False
+    assert [(r.number, r.draft, r.checks) for r in answer.found] == [
+        (1, True, "FAILURE"),
+        (2, False, poll.WITHHELD),
+    ]
+
+
+def test_maintainer_tag_task_and_linked_pull_dedup(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(
+        task(1, tags=("for-keeper",), where="https://github.com/o/project/pull/10"),
+        task(2, tags=("for-keeper",), where="https://github.com/o/project/pull/11"),
+    )
+    waits.answer = Requests(
+        (
+            requested(10, repo="o/project", checks="SUCCESS"),
+            requested(11, repo="o/project", checks="FAILURE"),
+        )
+    )
+    waits.poll()
+    assert keys(waits.shown(capsys)) == ["o/project#10", "P-2"]
