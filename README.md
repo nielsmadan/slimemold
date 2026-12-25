@@ -208,6 +208,59 @@ The injector's own failures keep their exit status. If `current` leads nowhere, 
 
 [How the launcher works](docs/launcher.md) covers the steps and the Python API for wrappers that need their own code.
 
+## Fork a session
+
+`slimemold fork start` starts a Claude Code session that was forked from another one, in a tmux pane of its own. You can then talk to a copy of a busy agent while the original keeps working. It takes on standard input the receipt that [Ringleader](https://github.com/nielsmadan/ringleader) prints for the fork, starts exactly that session and prints where it runs:
+
+```sh
+rl session fork-checkpoint ... > receipt.json
+slimemold fork start --original alder --effort high < receipt.json
+```
+
+```json
+{"version": 1, "status": "started", "operation_id": "0123…", "session_id": "5e0c…", "tmux_socket": "/private/tmp/tmux-501/default", "tmux_session": "fork-alder-0123…", "tmux_pane": "%7"}
+```
+
+`status` is `already_running` when the pane was there before. Attach with `tmux -S <tmux_socket> attach -t '=<tmux_session>'`, and end the fork as you end any Claude session.
+
+**You need** [the launcher](#the-launcher) with its file and a `[claude]` table whose `home` is the home the fork was written to, Claude Code, tmux 3.2 or newer (on your `PATH` or in a directory the launcher file names) with a running server, and a receipt with `version` 1 and `harness` `claude-code`. Slime Mold does not make the copy; Ringleader does.
+
+| Option | Meaning |
+| --- | --- |
+| `--original NAME` | what the fork is told it is a copy of; the receipt does not say |
+| `--effort LEVEL` | Claude's effort level: `low`, `medium`, `high`, `xhigh` or `max` |
+| `--notice-file FILE` | text to put before the notice; UTF-8, at most 256 KiB. The copied history does not hold the original's system prompt, so name its role file here if the fork should keep that role |
+| `--socket PATH` | the tmux server to use, by default the one you call from |
+| `--config FILE` | the launcher file, by default `~/.config/slimemold/launcher.toml` |
+
+**What the fork is told.** A notice at the end of its system prompt, which takes precedence over the text before it, says that it is a fork and of whom, that it must never join, answer or send as the original's handle, that the original goes on with its own work, and that decisions have to be written down where the original will find them. The notice is in every request, also after a compaction. The first message says the same briefly, so the fork makes one request as soon as it starts.
+
+**Its model** is the one in the receipt and no other. The start turns off the fallback models that Claude's settings can name, so an overloaded or unknown model shows its error in the pane where an ordinary session might switch to another one. The name is not checked beforehand. This was tested with Claude Code 2.1.355; another version could read the empty `--fallback-model` value that does it differently.
+
+**Its environment** comes from the tmux server, not from the caller: only the variables the launcher passes on, those under `pass` in its file, and, without an `[injector]` table, the named secrets. So without an injector the secrets must be in the environment the tmux server was started with. `PATH` is the server's too, with the launcher file's directories around it. No `SLIMEMOLD_*`, `BELLHOP_*` or `CALLBOARD_*` variable gets in from the caller or the tmux server; one that your launcher file or its injector sets does. The fork has no agent name and no launch ID. A startup hook of yours still runs and may give it a handle.
+
+**Running it again** with the same receipt finds the running pane and starts nothing, whatever the other options say. A closed fork cannot be reopened: make a new one. `claude --resume <session_id>` typed by hand opens the conversation, but without the notice and with the settings' fallback models.
+
+A refusal is `{"version": 1, "status": "refused", "error": {"code", "message"}}` and quotes nothing from the session:
+
+| Code | Exit | Meaning |
+| --- | --- | --- |
+| `invalid_request` | 2 | an option is wrong, or no tmux server was named; a missing or unknown option gives a usage message instead |
+| `invalid_receipt` | 1 | the receipt is incomplete, of another version or harness, or its paths do not exist or belong together |
+| `paused` | 75 | the clock is [paused](#service-pause), and no fork starts while it is |
+| `start_unavailable` | 69 | the clock policy or the installed runtime cannot be used |
+| `launcher_unusable` | 1 | the launcher file, the Claude home, `claude` or a secret is missing or wrong |
+| `tmux_unavailable` | 1 | no tmux server answers at that socket |
+| `state_unusable` | 1 | the record of the start cannot be kept |
+| `busy` | 1 | another fork is being started |
+| `start_failed` | 1 | the fork ended before Claude ran; its pane stays open and shows why |
+| `fork_gone` | 1 | the fork was started before, and its pane has ended or never opened |
+| `receipt_changed` | 1 | the operation or the session was started with another receipt |
+| `other_server` | 1 | the fork was started on another tmux server, or that server has ended |
+| `unsure` | 1 | the fork was started, but its pane cannot be confirmed; look for it before you make another |
+
+After the first eight nothing was started, and you can use the receipt again. After the others you cannot start it again. The record of each start is in `~/.local/state/slimemold/clock/fork-starts/` of the account, whatever `XDG_STATE_HOME` or `HOME` says in the calling shell. Keep it: without it, a second call would start a second session on the same conversation.
+
 ## Scheduler
 
 To publish the schedule, add `schedule_file = "jobs.schedule"` to the **top level** of the sync config and run `slimemold sync`. This replaces the generated file, including removing rows for retired agents. It doesn't start a clock or a session. Leave `schedule_file` unset to keep scheduling out of sync.

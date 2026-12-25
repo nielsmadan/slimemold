@@ -591,3 +591,67 @@ def test_does_not_classify_a_standing_prompt_as_a_dispatch(
     assert plan.prompt_file == prompt
     assert plan.identity_env[AGENT] == stem
     assert plan.dispatch_handle is None
+
+
+FORK_MESSAGE = '-- starts like an option; $(false)\n"second" line'
+
+
+def fork_args(notice: Path, **changes: str) -> tuple[str, ...]:
+    values = {
+        "--resume": SESSION,
+        "--model": "claude-opus-5-6[1m]",
+        "--effort": "high",
+        "--append-system-prompt-file": str(notice),
+        "--system-prompt-snapshot": "off",
+        **{f"--{name.replace('_', '-')}": value for name, value in changes.items()},
+    }
+    return (*(part for pair in values.items() for part in pair), "--", FORK_MESSAGE)
+
+
+def test_a_fork_resumes_directly_without_an_identity(tmp_path: Path, check: object) -> None:
+    notice = prompt_file(tmp_path, dispatched=True)
+
+    plan = launcher.prepare_launch("claude", fork_args(notice), home=tmp_path)
+
+    assert plan.argv == ("claude", "--fallback-model", "", *fork_args(notice))
+    assert (plan.role, dict(plan.identity_env), plan.dispatch_handle) == ("claude", {}, None)
+    assert (plan.native_session_id, plan.prompt_file) == (UUID(SESSION), notice)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"resume": "original-session"},
+        {"model": " "},
+        {"model": "--dangerously-skip-permissions"},
+        {"effort": "-x"},
+        {"append_system_prompt_file": "notice.md"},
+        {"append_system_prompt_file": "/nonexistent/notice.md"},
+        {"system_prompt_snapshot": "on"},
+        {"settings": "{}"},
+    ],
+)
+def test_a_fork_takes_exactly_its_own_options(
+    tmp_path: Path, check: object, changes: dict[str, str]
+) -> None:
+    args = fork_args(prompt_file(tmp_path), **changes)
+
+    with pytest.raises((ValueError, FileNotFoundError)):
+        launcher.prepare_launch("claude", args, home=tmp_path)
+
+
+def test_a_fork_needs_its_options_in_order_and_one_message(tmp_path: Path, check: object) -> None:
+    args = fork_args(prompt_file(tmp_path))
+    reordered = (*args[:2], *args[4:6], *args[2:4], *args[6:])
+
+    renamed = ("--settings" if arg == "--append-system-prompt-file" else arg for arg in args)
+
+    for wrong in (reordered, tuple(renamed), args[:-1], args[:-2], (*args, "more"), args[:2]):
+        with pytest.raises(ValueError, match="for a fork"):
+            launcher.prepare_launch("claude", wrong, home=tmp_path)
+
+
+@pytest.mark.parametrize("harness", ["codex", "pi"])
+def test_only_claude_has_a_form_for_a_fork(tmp_path: Path, check: object, harness: str) -> None:
+    with pytest.raises(ValueError, match="invalid model or effort"):
+        launcher.prepare_launch(harness, fork_args(prompt_file(tmp_path)), home=tmp_path)

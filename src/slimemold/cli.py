@@ -49,6 +49,7 @@ from slimemold import (
     dispatch_observation,
     dm_recovery,
     failure_preview,
+    fork_start,
     launch_retention,
     leftover_alerts,
     leftover_coverage,
@@ -445,7 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_failure_preview(commands)
     add_dispatch(commands)
-    for module in (resource_cli, terminal, cycle, restart):
+    for module in (resource_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
@@ -4569,6 +4570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
+        "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args, start_for_attach),
         "cycle": lambda: run_cycle(args),
