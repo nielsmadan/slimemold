@@ -640,6 +640,22 @@ def test_the_pane_of_a_failed_start_is_found_until_it_is_closed(forks: Forks) ->
     assert fork_start.pane_of(recorded(forks), env) is None
 
 
+@pytest.mark.parametrize(
+    ("dead", "pid", "found"),
+    [("1", "", True), ("1", "50", True), ("1", "51", False), ("0", "50", True), ("0", "", False)],
+)
+def test_a_marked_pane_is_found_also_when_tmux_gives_a_dead_one_no_pid(
+    monkeypatch: pytest.MonkeyPatch, dead: str, pid: str, *, found: bool
+) -> None:
+    mark = "a" * 32
+    line = f"%5 {dead} {pid} {mark}:50 fork-enki"
+    monkeypatch.setattr(fork_start.Server, "ask", lambda self, *command: line)
+    server = fork_start.Server(Path("/fixture"), (1, 2), "7 8", cast("Any", None))
+
+    pane = fork_start.ForkPane("%5", 50, "fork-enki", dead=dead == "1")
+    assert server.marked_panes(mark) == ([pane] if found else [])
+
+
 def test_the_way_back_lets_a_fork_close_whose_first_call_died(forks: Forks) -> None:
     pane = str(forks.start()["tmux_pane"])
     forks.tmux("set-option", "-p", "-t", pane, "remain-on-exit", "failed")

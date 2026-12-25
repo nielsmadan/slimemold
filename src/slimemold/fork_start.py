@@ -287,7 +287,8 @@ class Server:
         found = {
             line[1]: ForkPane(line[1], int(line[5]), line[6], dead=line[2] == "1")
             for line in lines
-            if line and line[4] == mark and line[3] == ("" if line[2] == "1" else line[5])
+            # Some versions of tmux give a dead pane no PID.
+            if line and line[4] == mark and line[3] in (line[5], "" if line[2] == "1" else line[5])
         }
         return list(found.values())
 
