@@ -7,6 +7,7 @@ from pathlib import Path
 HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
 HARNESS_PROVIDERS = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 APPROVAL = Path("APPROVAL.md")
+STRENGTHS = Path("strengths.toml")
 
 WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 
@@ -21,6 +22,10 @@ class Engine:
     def provider(self) -> str:
         return HARNESS_PROVIDERS.get(self.harness) or self.model.partition("/")[0]
 
+    @property
+    def bare_model(self) -> str:
+        return self.model.removeprefix(f"{self.provider}/")
+
 
 @dataclass(frozen=True)
 class Agent:
@@ -34,8 +39,9 @@ class Agent:
     keepalive: bool = False
     wake: str | None = None
     group: str | None = field(default=None, compare=False)
-    alternative: Engine | None = None
     wake_days: tuple[int, ...] = ()
+    strength: str | None = None
+    others: tuple[Engine, ...] = ()
 
     @property
     def own(self) -> Engine:
@@ -43,7 +49,13 @@ class Agent:
 
     @property
     def engines(self) -> tuple[Engine, ...]:
-        return (self.own,) if self.alternative is None else (self.own, self.alternative)
+        return (self.own, *self.others)
+
+    def on(self, provider: str | None) -> Engine | None:
+        return next((engine for engine in self.engines if engine.provider == provider), None)
+
+
+type Row = dict[str, Engine]
 
 
 def valid_name(name: str) -> bool:
@@ -92,16 +104,53 @@ def parse_engine(
     return Engine(harness, model, required_string(data, "effort"))
 
 
-def parse_alternative(value: object, own: Engine) -> Engine:
+def parse_side(provider: str, value: object) -> Engine:
     if not isinstance(value, dict) or value.keys() != {"harness", "model", "effort"}:
-        raise ValueError("alternative: expected a table of harness, model and effort")
-    try:
-        engine = parse_engine(value)
-    except ValueError as exc:
-        raise ValueError(f"alternative: {exc}") from exc
-    if engine.provider == own.provider:
-        raise ValueError(f"alternative: is on the agent's own provider, {own.provider}")
+        raise ValueError("expected a table of harness, model and effort")
+    engine = parse_engine(value)
+    if engine.provider != provider:
+        raise ValueError(f"its engine is on {engine.provider}")
     return engine
+
+
+def parse_strengths(text: str) -> dict[str, Row]:
+    rows: dict[str, Row] = {}
+    for name, sides in tomllib.loads(text).items():
+        if not isinstance(sides, dict) or not sides:
+            raise ValueError(f"{name}: expected one engine for each provider")
+        rows[name] = {}
+        for provider, value in sides.items():
+            try:
+                rows[name][provider] = parse_side(provider, value)
+            except ValueError as exc:
+                raise ValueError(f"{name}.{provider}: {exc}") from exc
+    for name, row in rows.items():
+        first = next(iter(rows))
+        if row.keys() != rows[first].keys():
+            raise ValueError(f"{name}: names other providers than {first}")
+    return rows
+
+
+def fitting_row(agent: Agent, rows: Mapping[str, Row]) -> str | None:
+    own = agent.own
+    same = [
+        name
+        for name, row in rows.items()
+        if own.provider in row and row[own.provider].bare_model == own.bare_model
+    ]
+    exact = [name for name in same if rows[name][own.provider].effort == own.effort]
+    found = exact if len(same) > 1 else same
+    return found[0] if len(found) == 1 else None
+
+
+def with_strength(agent: Agent, rows: Mapping[str, Row]) -> Agent:
+    if agent.strength is not None and agent.strength not in rows:
+        raise ValueError(f"strength: {STRENGTHS} has no row {agent.strength!r}")
+    name = agent.strength or fitting_row(agent, rows)
+    if name is None:
+        return agent
+    others = tuple(e for provider, e in rows[name].items() if provider != agent.own.provider)
+    return replace(agent, strength=name, others=others)
 
 
 def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Agent:
@@ -117,7 +166,7 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
         "keepalive",
         "wake",
         "wake_days",
-        "alternative",
+        "strength",
     }:
         raise ValueError(f"unknown agent keys: {', '.join(sorted(unknown))}")
     own = parse_engine(data)
@@ -142,10 +191,8 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
         restart,
         keepalive,
         wake,
-        alternative=(
-            parse_alternative(data["alternative"], own) if "alternative" in data else None
-        ),
         wake_days=wake_days,
+        strength=required_string(data, "strength") if "strength" in data else None,
     )
 
 
@@ -165,7 +212,18 @@ def raise_walk_error(error: OSError) -> None:
     raise error
 
 
+def load_strengths(root: Path) -> dict[str, Row]:
+    path = root / STRENGTHS
+    if not path.exists(follow_symlinks=False):
+        return {}
+    try:
+        return parse_strengths(read_source(path))
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def load_agents(root: Path) -> list[Agent]:
+    rows = load_strengths(root)
     agents: dict[str, Agent] = {}
     for folder, dirs, files in root.walk(on_error=raise_walk_error):
         dirs[:] = sorted(d for d in dirs if d != ".git")
@@ -182,7 +240,7 @@ def load_agents(root: Path) -> list[Agent]:
             if (root / p).exists(follow_symlinks=False)
         ]
         try:
-            agent = parse_agent(folder.name, read_source(manifest), layers)
+            agent = with_strength(parse_agent(folder.name, read_source(manifest), layers), rows)
             agents[folder.name] = replace(agent, group=rel.parent.name or None)
         except ValueError as exc:
             raise ValueError(f"{manifest}: {exc}") from exc

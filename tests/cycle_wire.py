@@ -49,6 +49,7 @@ class Wire:
         self.starting: dict[str, str] = {}
         self.becoming: dict[str, str] = {}
         self.launches: list[dict[str, str]] = []
+        self.born: list[str] = []
         self.waited: list[bool] = []
         self.keys: set[str] = set()
         self.unlisted = False
@@ -137,7 +138,9 @@ class Wire:
             if binding and binding["state"] == "starting" and agent in self.becoming:
                 outcome = self.becoming.pop(agent)
                 if outcome == "live":
-                    self.running(agent, f"new-{agent}", str(binding["cause"]))
+                    again = f"-{self.born.count(agent) + 1}" if agent in self.born else ""
+                    self.born.append(agent)
+                    self.running(agent, f"new-{agent}{again}", str(binding["cause"]))
                 else:
                     self.bound(agent, "failed", f"start failed: {outcome}")
 

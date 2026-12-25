@@ -1,13 +1,14 @@
-from collections.abc import Collection, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 
 from slimemold.journal import Journal
-from slimemold.layout import Agent
-from slimemold.provider_out import Synced, Waiting, rendered, returned
+from slimemold.layout import HARNESS_PROVIDERS, Agent
+from slimemold.provider_out import Synced, Waiting, choices, rendered, returned
 from slimemold.provider_plan import (
     SCHEMA,
     Change,
     Fleet,
+    Session,
     change_line,
     change_object,
     changes,
@@ -24,6 +25,11 @@ from slimemold.restart_record import Round
 CALLER = (
     "its session gave this command, so it was not asked to exit; it changes when it starts next"
 )
+UNKNOWN = (
+    "its session may run on a provider that is out, but its harness serves several providers and "
+    "does not say which; to start it again in its place, run: slimemold restart {} --apply"
+)
+STARTING = "it was just starting on a provider that is out; run the same command again"
 RUNS_ON = (
     "still running, left alone; it can use what is left of the allowance until its turn ends, "
     "and once its session has ended it cannot start until its provider is back"
@@ -38,48 +44,60 @@ class Caller:
     journal: Journal
 
 
-def on_own_side(agent: Agent, fleet: Fleet, record: Record) -> bool:
-    session, other = fleet.sessions[agent.name], agent.alternative
-    if other is None or agent.own.harness != other.harness:
-        return other is None or session.harness != other.harness
-    return session.started is None or session.started <= record.out[agent.own.provider].since
+def on_blocked(agent: Agent, session: Session, out: Mapping[str, Outage]) -> bool | None:
+    fixed = HARNESS_PROVIDERS.get(session.harness)
+    may = (
+        [engine.provider for engine in agent.engines if engine.harness == session.harness]
+        if fixed is None
+        else [fixed]
+    )
+    blocked = [out[provider] for provider in may if provider in out]
+    if len(blocked) == len(may):
+        return bool(blocked)
+    after = session.started is not None and all(session.started > one.since for one in blocked)
+    return False if after or not blocked else None
 
 
-def out_scope(fleet: Fleet, record: Record, caller: Caller) -> Scope:
+def running(agent: Agent, session: Session, record: Record, caller: Caller) -> str | None:
+    blocked = on_blocked(agent, session, record.out)
+    if blocked is None:
+        return UNKNOWN.format(agent.name)
+    if agent.name in record.waiting:
+        return RUNS_ON
+    if agent.name == caller.agent:
+        return CALLER
+    if agent.name not in caller.allowed:
+        return f"it {NOT_ALLOWED}; it changes when it starts next"
+    return None
+
+
+def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
     settled: list[Done] = []
     chosen: list[Agent] = []
     for agent in fleet.agents:
-        name, up = agent.name, agent.name in fleet.sessions
-        if name in record.waiting:
-            if up:
-                settled.append(Done(name, "left out", RUNS_ON))
-        elif name not in record.moved or (up and not on_own_side(agent, fleet, record)):
+        name, session = agent.name, fleet.sessions.get(agent.name)
+        allowed = name in caller.allowed
+        if session is not None:
+            if on_blocked(agent, session, record.out) is False:
+                continue
+            reason = running(agent, session, record, caller)
+            if reason is None:
+                chosen.append(agent)
+            else:
+                settled.append(Done(name, "left out", reason))
+        elif (starting := fleet.starting.get(name)) is not None:
+            if on_blocked(agent, starting, record.out) is not False:
+                settled.append(Done(name, "not reached", STARTING))
+        elif name in record.waiting:
             continue
-        elif up and name == caller.agent:
-            settled.append(Done(name, "left out", CALLER))
-        elif up and name not in caller.allowed:
-            detail = f"it {NOT_ALLOWED}; it changes when it starts next"
-            settled.append(Done(name, "left out", detail))
-        elif up or (name in caller.allowed and left_down(name, caller.earlier, caller.journal)):
+        elif name in record.returned and not allowed:
+            settled.append(Done(name, "left out", f"it {NOT_ALLOWED}; start it yourself"))
+        elif allowed and (
+            name in record.returned or left_down(name, caller.earlier, caller.journal)
+        ):
             chosen.append(agent)
     waking = frozenset(agent.name for agent in chosen if agent.name not in fleet.sessions)
     return Scope(grouped(chosen), tuple(settled), False, None, waking)
-
-
-def back_scope(fleet: Fleet, record: Record, caller: Caller) -> Scope:
-    due = [
-        agent
-        for agent in fleet.agents
-        if agent.name in record.returned and agent.name not in fleet.sessions
-    ]
-    chosen = [agent for agent in due if agent.name in caller.allowed]
-    settled = tuple(
-        Done(agent.name, "left out", f"it {NOT_ALLOWED}; start it yourself")
-        for agent in due
-        if agent.name not in caller.allowed
-    )
-    names = frozenset(agent.name for agent in chosen)
-    return Scope(grouped(chosen), settled, False, None, names)
 
 
 def dealt_with(
@@ -113,12 +131,9 @@ def planned(
     if until is not None:
         since = int(now) if already is None else already.since
         out[provider] = Outage(until, since, "preview")
-    after = rendered(fleet.agents, out)
-    if until is None:
-        due = Record(returned=returned(fleet.agents, record, after, starts=True))
-        scope = back_scope(fleet, due, caller)
-    else:
-        scope = out_scope(fleet, after, caller)
+    after = rendered(fleet.agents, choices(fleet.agents, record, out), out)
+    due = returned(fleet.agents, record, after, starts=True)
+    scope = scope_of(fleet, replace(after, returned=due), caller)
     return Plan(provider, until, already, changes(fleet.agents, record, out), out, scope)
 
 
@@ -145,7 +160,6 @@ def plan_lines(fleet: Fleet, plan: Plan, refused: str | None) -> list[str]:
     if plan.until is None:
         head = [] if plan.already else [f"{plan.provider} is not out."]
         head.append(f"With {plan.provider} back:")
-        doing = "Would be started:"
     else:
         head = (
             [f"{plan.provider} is already out until {spoken(plan.already.until)}."]
@@ -153,9 +167,12 @@ def plan_lines(fleet: Fleet, plan: Plan, refused: str | None) -> list[str]:
             else []
         )
         head.append(f"With {plan.provider} out until {spoken(plan.until)}:")
-        doing = "Would be asked to save and exit now, and started again:"
     listed = [
-        *listing(doing, [line(name) for name in now]),
+        *listing(
+            "Would be asked to save and exit now, and started again:",
+            [line(name) for name in now if name not in plan.scope.waking],
+        ),
+        *listing("Would be started:", [line(name) for name in now if name in plan.scope.waking]),
         *listing("Would change at their next start:", [line(name) for name in moves]),
         *listing("Could not start until a provider is back:", [line(name) for name in waits]),
         *listing(

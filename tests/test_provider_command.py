@@ -1,23 +1,25 @@
 import json
 import os
+import sqlite3
 import tomllib
+from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 
-from provider_fixture import SHOWN, UNTIL
-from slimemold import provider_out, restart
+from provider_fixture import SHOWN, UNTIL, strengths
+from slimemold import provider_out, provider_plan, restart
 from slimemold.cli import main
-from slimemold.provider_record import NAME, load
+from slimemold.provider_record import NAME, load, save
 from slimemold.self_exit import Process
 from test_restart import Town, this_minute, town
 from test_terminal import BEGAN
 
 __all__ = ["this_minute", "town"]
 
-OWN = 'harness = "claude"\nmodel = "m"\neffort = "high"\n'
-PI = '\n[alternative]\nharness = "pi"\nmodel = "router/m"\neffort = "low"\n'
+OWN = 'harness = "claude"\nmodel = "big"\neffort = "high"\n'
 OUT = ("provider", "out", "anthropic", "--until", SHOWN)
 BACK = ("provider", "back", "anthropic")
 ALONE = (
@@ -35,7 +37,8 @@ class Switch:
         homes = 'claude = "/homes/claude"\npi = "/homes/pi"\ncodex = "/homes/codex"\n'
         config.write_text(config.read_text() + homes)
         for path in ("leads/alder", "leads/birch"):
-            self.write(path, OWN + PI)
+            self.write(path, OWN)
+        strengths(self.directory / "agents", strong="anthropic big high, router router/m low")
         rung = town.wire.before
 
         def before(argv: list[str]) -> None:
@@ -69,7 +72,7 @@ def switch(town: Town, capsys: pytest.CaptureFixture[str]) -> Switch:
     return found
 
 
-def test_out_moves_the_running_agents_and_leaves_one_without_an_alternative_alone(
+def test_out_moves_the_running_agents_and_leaves_one_without_a_row_alone(
     switch: Switch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     town = switch.town
@@ -77,7 +80,7 @@ def test_out_moves_the_running_agents_and_leaves_one_without_an_alternative_alon
     printed = capsys.readouterr().out.splitlines()
     assert printed[0].startswith(f"anthropic is out until {SHOWN} (since ")
     assert printed[1:] == [
-        "On their alternative while a provider is out: alder, birch",
+        "On another provider while their own is out: alder (router), birch (router)",
         "Cannot start while a provider is out: cedar, dusk",
         f"cedar: left out: {ALONE}",
         "alder (old-alde): asked to save and exit",
@@ -169,7 +172,7 @@ def test_a_session_that_does_not_answer_is_reported_and_left_running(
     assert town.wire.launched() == ["birch", "alder"]
 
 
-def test_an_agent_whose_alternative_is_out_too_waits_until_one_of_them_is_back(
+def test_an_agent_with_every_provider_out_waits_until_one_of_them_is_back(
     switch: Switch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     town = switch.town
@@ -226,7 +229,7 @@ def test_an_agent_the_clock_may_not_message_is_named_and_not_asked(
     switch: Switch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     town = switch.town
-    switch.write("leads/dusk", OWN + PI)
+    switch.write("leads/dusk", OWN)
     town.up("dusk", "old-dusk")
     assert switch.sync() == 0
     assert main([*OUT, "--yes"]) == 0
@@ -267,7 +270,7 @@ def test_a_restart_under_way_is_joined_without_a_second_notice(
 def test_changed_definitions_are_refused_before_anybody_is_touched(
     switch: Switch, capsys: pytest.CaptureFixture[str], command: tuple[str, ...]
 ) -> None:
-    switch.write("stewards/cedar", OWN + PI)
+    switch.write("stewards/cedar", OWN)
     before = switch.entry("alder")
     assert main([*command]) == 0
     assert "--yes would be refused now: the agent definitions" in capsys.readouterr().out
@@ -286,12 +289,12 @@ def test_the_previews_name_who_would_be_asked_started_or_left_alone(
     assert capsys.readouterr().out.splitlines() == [
         f"With anthropic out until {SHOWN}:",
         "Would be asked to save and exit now, and started again:",
-        "  alder (running on claude): claude m high -> pi router/m low",
+        "  alder (running on claude): claude big high -> pi router/m low",
         "Would change at their next start:",
-        "  birch (not running): claude m high -> pi router/m low",
+        "  birch (not running): claude big high -> pi router/m low",
         "Could not start until a provider is back:",
-        "  cedar (running on claude): has no alternative; its session is left alone",
-        "  dusk (not running): has no alternative",
+        "  cedar (running on claude): has no row in strengths.toml; its session is left alone",
+        "  dusk (not running): has no row in strengths.toml",
         "This is a preview; nothing was done. Add --yes to do it.",
     ]
     assert town.wire.history == {} and not (switch.directory / NAME).exists()
@@ -355,3 +358,134 @@ def test_a_forced_restart_spares_an_agent_whose_provider_goes_out_meanwhile(
     assert main(["restart", "cedar", "--apply", "--force"]) == 3
     assert "cedar: not restarted: it still runs and was left alone" in capsys.readouterr().out
     assert town.closed == [] and town.agents["cedar"][0] == "old-cedar"
+
+
+@pytest.fixture
+def three(switch: Switch, capsys: pytest.CaptureFixture[str]) -> Switch:
+    strengths(
+        switch.directory / "agents",
+        strong="anthropic big high, openai gpt high, router router/m low",
+    )
+    assert switch.sync() == 0
+    assert main([*OUT, "--yes"]) == 0
+    assert switch.started == {"alder": "codex", "birch": "pi"}
+    switch.started.clear()
+    capsys.readouterr()
+    return switch
+
+
+def test_only_agents_whose_present_provider_goes_out_are_asked(
+    three: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["provider", "out", "openai", "--until", SHOWN, "--yes"]) == 0
+    assert three.started == {"alder": "pi"}
+    assert "birch (" not in capsys.readouterr().out.split("alder (router), birch (router)")[1]
+    three.started.clear()
+    assert main(["provider", "back", "openai", "--yes"]) == 0
+    assert three.started == {}
+    assert sorted(load(three.directory).moved.values()) == ["openai", "router"]
+
+
+def test_an_agent_back_home_is_asked_when_the_provider_it_still_runs_on_goes_out(
+    three: Switch,
+) -> None:
+    assert main([*BACK, "--yes"]) == 0
+    assert three.started == {}
+    assert main(["provider", "out", "openai", "--until", SHOWN, "--yes"]) == 0
+    assert three.started == {"alder": "claude"}
+    assert load(three.directory).moved == {}
+
+
+def test_back_asks_a_session_that_had_no_open_provider_until_now(three: Switch) -> None:
+    for provider in ("router", "openai"):
+        three.town.stubborn.add("birch")
+        three.town.wire.seen.add("new-birch")
+        assert main(["provider", "out", provider, "--until", SHOWN, "--yes"]) in (0, 3)
+        three.town.passed += 40 * 60
+    three.town.stubborn.clear()
+    three.started.clear()
+    assert load(three.directory).waiting.keys() == {"alder", "birch", "cedar", "dusk"}
+    assert main(["provider", "back", "openai", "--yes"]) == 0
+    assert three.started["birch"] == "codex"
+
+
+def test_a_session_left_on_a_provider_is_asked_once_its_agent_has_a_place_again(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    router_out = ["provider", "out", "router", "--until", SHOWN, "--yes"]
+    assert main(router_out) == 0
+    assert main([*OUT, "--yes"]) == 0
+    assert f"alder: left out: {ALONE}" in capsys.readouterr().out
+    assert switch.started == {}
+    assert main(["provider", "back", "router", "--yes"]) == 0
+    assert switch.started == {"alder": "pi", "birch": "pi"}
+
+
+def test_an_agent_that_came_up_just_before_the_entries_were_written_is_asked(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    town = switch.town
+    town.down("birch")
+    real = provider_out.take_out
+
+    def late(source: provider_out.Source, *args: object) -> provider_out.Synced:
+        town.up("birch", "late-birch")
+        return real(source, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(provider_out, "take_out", late)
+    assert main([*OUT, "--yes"]) == 0
+    assert switch.started == {"alder": "pi", "birch": "pi"}
+
+
+def test_an_agent_still_starting_on_the_provider_is_named_and_the_run_unfinished(
+    switch: Switch, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    town = switch.town
+    town.down("birch")
+    write = town.write
+
+    def starting() -> None:
+        write()
+        db = town.installed.home / ".local/state/bellhop/bellhop.sqlite"
+        with closing(sqlite3.connect(db)) as store, store:
+            store.execute(
+                "INSERT INTO bindings (agent, harness, state) VALUES ('birch', 'claude', 'starting')"
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(town, "write", starting)
+        starting()
+        assert main([*OUT, "--yes"]) == 3
+    assert "birch: not reached: it was just starting on a provider" in capsys.readouterr().out
+    assert switch.started == {"alder": "pi"}
+
+
+def test_out_also_starts_who_waited_for_a_provider_whose_time_is_over(switch: Switch) -> None:
+    assert main([*OUT, "--yes"]) == 0
+    switch.town.down("cedar")
+    switch.started.clear()
+    record = load(switch.directory)
+    over = replace(record.out["anthropic"], since=1000, until=2000)
+    save(switch.directory, replace(record, out={"anthropic": over}))
+    assert main(["provider", "out", "router", "--until", SHOWN, "--yes"]) == 0
+    assert switch.started == {"cedar": "claude", "alder": "claude", "birch": "claude"}
+    assert load(switch.directory).returned == ()
+
+
+def test_a_session_that_may_be_on_either_provider_is_named_and_not_asked(
+    switch: Switch, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    town = switch.town
+    switch.write("leads/alder", 'harness = "pi"\nmodel = "router/m"\neffort = "low"\n')
+    strengths(switch.directory / "agents", strong="router router/m low, second second/m low")
+    town.harness["alder"] = "pi"
+    town.write()
+    monkeypatch.setattr(provider_plan, "started", lambda text: 1000.0)
+    assert switch.sync() == 0
+    capsys.readouterr()
+    assert main(["provider", "out", "router", "--until", SHOWN, "--yes"]) == 0
+    printed = capsys.readouterr().out
+    assert "alder: left out: its session may run on a provider that is out" in printed
+    assert "run: slimemold restart alder --apply" in printed
+    assert switch.started == {} and "alder" not in town.wire.history
+    assert load(switch.directory).moved == {"alder": "second"}

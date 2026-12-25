@@ -4,12 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from provider_fixture import UNTIL
+from provider_fixture import UNTIL, strengths
 from slimemold import files
 from slimemold.cli import main
 from slimemold.provider_out import Moved, Source, bring_back, note_started, sync_available, take_out
 from slimemold.provider_record import NAME, Outage, Record, load
-from test_provider_out import CLAUDE, OWN
+from test_provider_out import BARE, OWN, STRONG
 from test_sync import config, save
 
 __all__ = ["config"]
@@ -18,8 +18,9 @@ NOW = 2000.0
 
 @pytest.fixture
 def staffed(config: Path) -> Path:
-    save(config.parent / "agents/alder/agent.toml", OWN + CLAUDE)
-    save(config.parent / "agents/birch/agent.toml", OWN)
+    save(config.parent / "agents/alder/agent.toml", OWN)
+    save(config.parent / "agents/birch/agent.toml", BARE)
+    strengths(config.parent / "agents", strong=STRONG)
     sync_available(config, lambda: NOW)
     return config
 
@@ -100,7 +101,7 @@ def test_a_time_that_passed_while_waiting_for_the_lock_is_refused(staffed: Path)
 
 
 def edit_manifest(config: Path) -> None:
-    save(config.parent / "agents/birch/agent.toml", OWN + CLAUDE)
+    save(config.parent / "agents/birch/agent.toml", OWN)
 
 
 def edit_prompt(config: Path) -> None:
@@ -115,7 +116,13 @@ def add_agent(config: Path) -> None:
     save(config.parent / "agents/cedar/agent.toml", OWN)
 
 
-@pytest.mark.parametrize("change", [edit_manifest, edit_prompt, edit_config, add_agent])
+def edit_strengths(config: Path) -> None:
+    strengths(config.parent / "agents", strong=STRONG.replace("max", "low"))
+
+
+@pytest.mark.parametrize(
+    "change", [edit_strengths, edit_manifest, edit_prompt, edit_config, add_agent]
+)
 def test_definitions_that_moved_on_are_refused_until_a_sync(
     staffed: Path, change: Callable[[Path], None]
 ) -> None:

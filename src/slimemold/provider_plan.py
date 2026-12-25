@@ -1,11 +1,11 @@
 import argparse
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from slimemold.layout import Agent, Engine
-from slimemold.provider_out import Choice, Waiting, choice, split_profiles
+from slimemold.layout import STRENGTHS, Agent, Engine
+from slimemold.provider_out import Choice, Waiting, choices, split_profiles
 from slimemold.provider_record import UNTIL, Outage, Record, spoken
 
 SCHEMA = 1
@@ -23,6 +23,7 @@ class Fleet:
     agents: Sequence[Agent]
     profiles: Mapping[str, Engine]
     sessions: Mapping[str, Session]
+    starting: Mapping[str, Session] = field(default_factory=dict)
 
     @property
     def providers(self) -> list[str]:
@@ -49,17 +50,18 @@ def add_parsers(
     )
     out = actions.add_parser(
         "out",
-        help="move the agents on a provider to their alternative until it is back",
-        description="Agents on this provider start on their alternative from now on; those without "
-        "one cannot start until it is back. With --yes the running ones that move are asked to "
-        "save and exit and are started again. Without --yes nothing is done.",
+        help="move the agents on a provider to the others until it is back",
+        description="Agents of this provider are shared among the providers that are left, each on "
+        "a model of the same row of strengths.toml; those without a row cannot start until it is "
+        "back. With --yes the sessions that run on it are asked to save and exit and are started "
+        "again. Without --yes nothing is done.",
         allow_abbrev=False,
     )
     back = actions.add_parser(
         "back",
         help="put the agents of a provider back on it",
         description="Agents of this provider start on it again. With --yes those that waited for "
-        "it are started; those on their alternative change when they start next. Without --yes "
+        "it are started; those on another provider change when they start next. Without --yes "
         "nothing is done.",
         allow_abbrev=False,
     )
@@ -103,12 +105,13 @@ def check_provider(name: str, fleet: Fleet, record: Record) -> None:
 def in_force(agent: Agent, record: Record) -> Choice | None:
     if agent.name in record.waiting:
         return Waiting(tuple(record.waiting[agent.name]))
-    return agent.alternative if agent.name in record.moved else None
+    return agent.on(record.moved.get(agent.name))
 
 
 def changes(agents: Sequence[Agent], record: Record, out: Collection[str]) -> list[Change]:
+    chosen = choices(agents, record, out)
     found = [
-        Change(agent, in_force(agent, record) or agent.own, choice(agent, out)) for agent in agents
+        Change(agent, in_force(agent, record) or agent.own, chosen[agent.name]) for agent in agents
     ]
     return [
         change
@@ -138,7 +141,7 @@ def choice_object(agent: Agent, found: Choice) -> dict[str, object]:
     if isinstance(found, Waiting):
         return {"state": "waiting", "providers": list(found.providers)}
     return {
-        "state": "own" if found == agent.own else "alternative",
+        "state": "own" if found == agent.own else "moved",
         "provider": found.provider,
         "harness": found.harness,
         "model": found.model,
@@ -222,7 +225,7 @@ def status_lines(fleet: Fleet, record: Record, now: float) -> list[str]:
             + (
                 f"cannot start, waits for {' and '.join(found.providers)}"
                 if isinstance(found, Waiting)
-                else f"starts on its alternative, {words(found)}"
+                else f"starts on {words(found)}"
             )
             for agent, found in affected(fleet, record)
         ),
@@ -248,9 +251,9 @@ def change_line(change: Change, session: Session | None) -> str:
         before = "waiting" if isinstance(change.before, Waiting) else words(change.before)
         return f"{head}{before} -> {words(change.after)}"
     why = (
-        "has no alternative"
-        if change.agent.alternative is None
-        else "the provider of its alternative is out too"
+        f"has no row in {STRENGTHS}"
+        if change.agent.strength is None
+        else "every provider of its row is out"
     )
     return f"{head}{why}{'' if session is None else '; its session is left alone'}"
 
@@ -258,8 +261,9 @@ def change_line(change: Change, session: Session | None) -> str:
 def sync_lines(agents: Sequence[Agent], before: Record, after: Record) -> list[str]:
     left = after.moved.keys() | after.waiting.keys()
     returned = (before.moved.keys() | before.waiting.keys()) - left
+    moved = [f"{name} ({provider})" for name, provider in after.moved.items()]
     groups = (
-        ("On their alternative while a provider is out", after.moved),
+        ("On another provider while their own is out", moved),
         ("Cannot start while a provider is out", after.waiting),
         ("Back on their own provider", returned & {agent.name for agent in agents}),
     )
