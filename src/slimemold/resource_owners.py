@@ -281,6 +281,7 @@ def attribute(sample: Sample, inventory: Inventory) -> Result:
     result = descend(table, anchors, hosts, boundaries, issues)
     if any(
         item.state in WORKER_LIVE
+        and any(pin.live(legacy) for pin in item.generations)
         and not all(
             pin.live(legacy) and result.get(pin.pid) == (key[0], item.session, key[2])
             for pin in item.generations

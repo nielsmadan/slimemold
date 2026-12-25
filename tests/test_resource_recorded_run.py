@@ -287,7 +287,7 @@ def test_registered_child_follows_its_dispatch_from_readiness_to_verified_exit(
         ),
     )
     fleet.end(except_role=Kind.CODEX_TERMINAL)
-    assert fleet.verify(run).reason == "fleet_inventory_incomplete"
+    assert fleet.verify(run).reason == "owner_end_unverified"
 
     for pid in (104, 105, 114, 115):
         del worker.table[pid]

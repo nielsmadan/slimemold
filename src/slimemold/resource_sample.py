@@ -4,7 +4,8 @@ import os
 import resource
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from functools import cache
 from typing import cast
@@ -475,30 +476,40 @@ def inspect_descriptors(boot: str, pid: int, started_us: int) -> DescriptorReadi
 
 def _processes(
     native: _Darwin, whole: _PidList | None, local: _PidList | None
-) -> dict[int, ProcessReading]:
+) -> tuple[dict[int, ProcessReading], set[int]]:
     whole_pids = whole.pids if whole is not None else ()
     local_pids = local.pids if local is not None else ()
     pids = dict.fromkeys(pid for pid in (*local_pids, *whole_pids) if pid > 0)
     deadline = time.monotonic() + _PROCESS_BUDGET_SECONDS
     observed: dict[int, ProcessReading] = {}
+    vanished: set[int] = set()
     for pid in pids:
         if time.monotonic() >= deadline:
             break
         try:
             observed[pid] = native.process(pid)
-        except OSError:
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                vanished.add(pid)
             continue
-    return observed
+    return observed, vanished
 
 
 def _covers_uid(
-    local: _PidList | None, observed: dict[int, ProcessReading], uid: int, own_pid: int
+    local: _PidList | None,
+    observed: Mapping[int, ProcessReading],
+    vanished: AbstractSet[int],
+    uid: int,
+    own_pid: int,
 ) -> bool:
     return (
         local is not None
         and local.complete
         and own_pid in local.pids
-        and all(pid in observed and observed[pid].uid == uid for pid in local.pids)
+        and own_pid in observed
+        and all(
+            (pid in observed and observed[pid].uid == uid) or pid in vanished for pid in local.pids
+        )
     )
 
 
@@ -518,12 +529,12 @@ def collect() -> Sample:
 
     local = _optional(lambda: native.pids(uid))
     whole = _optional(native.pids)
-    observed = _processes(native, whole, local)
+    observed, vanished = _processes(native, whole, local)
     if whole is None:
         issues.append("process_inventory_unavailable")
     elif not whole.complete or any(pid > 0 and pid not in observed for pid in whole.pids):
         issues.append("process_inventory_partial")
-    complete_uid = uid if _covers_uid(local, observed, uid, os.getpid()) else None
+    complete_uid = uid if _covers_uid(local, observed, vanished, uid, os.getpid()) else None
     if local is None:
         issues.append("local_inventory_unavailable")
     elif complete_uid is None:
