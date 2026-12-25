@@ -57,9 +57,7 @@ class Daily:
             {"HOME": str(home), "PATH": os.defpath},
             str(self.sender),
         )
-        self.backlog = home / "backlog"
-        self.backlog.write_text("## Done\n- Old.\n## Open\n1. **Legacy**\n")
-        (self.config / "digest.toml").write_text('room="sample"\nat="08:00"\nbacklog="~/backlog"\n')
+        (self.config / "digest.toml").write_text('room="sample"\nat="08:00"\n')
         self.switch()
 
     def switch(self, finished: Sequence[str] | None = None) -> None:
@@ -79,23 +77,6 @@ class Daily:
 @pytest.fixture
 def daily(tmp_path: Path) -> Daily:
     return Daily(tmp_path)
-
-
-def test_absent_option_preserves_backlog_text_and_state(daily: Daily) -> None:
-    (daily.config / digest_tasks.CONFIG).unlink()
-    daily.run(1, hour=7)
-    daily.backlog.write_text("## Done\n- Old.\n- New.\n## Open\n1. **Legacy**\n")
-    assert daily.run(1) == (
-        "Slime Mold, Thursday 2026-01-01\n\nTasks closed since the last digest:\n- New\n\n"
-        "The plan, in order:\n1. Legacy"
-    )
-    assert json.loads((daily.state / "digest.json").read_bytes()) == {
-        "sent": "2026-01-01",
-        "pending": None,
-        "seen": {str(daily.backlog): ["New", "Old"]},
-    }
-    assert not daily.memory.exists()
-    assert not (daily.state / digest_tasks.DAY).exists()
 
 
 def test_only_a_fresh_due_digest_runs_commands_and_uses_their_lists(daily: Daily) -> None:
@@ -275,7 +256,11 @@ def test_retry_without_staged_tasks_ignores_damaged_optional_memory(
     fail = daily.home / "fail"
     fail.touch()
     attempted = daily.run(1)
-    assert (digest_tasks.UNREADABLE if enabled else "1. Legacy") in attempted
+    assert attempted == (
+        "Slime Mold, Thursday 2026-01-01\n\n" + digest_tasks.UNREADABLE
+        if enabled
+        else "Slime Mold, Thursday 2026-01-01"
+    )
     fail.unlink()
     assert daily.run(1) == attempted
     assert json.loads((daily.state / "digest.json").read_bytes())["pending"] is None

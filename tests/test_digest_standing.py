@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import cli, digest, reviewed_merges, stale_pulls
-from slimemold.digest import Backlog, DigestSettings, Progress, Sources, draft
+from slimemold.digest import DigestSettings, Progress, Sources, TaskBoard, done_part, draft
 from slimemold.stale_pulls import Standing
 from slimemold.updates import Entry, Leftover
 from test_poll_stale import Nudged
@@ -14,12 +14,8 @@ from test_stale_pulls import DAY, QUIET, Capture, aged, ended_by_close, snapshot
 
 NOW = datetime(2027, 1, 13, 8, 5)
 AT = int(NOW.timestamp())
-BOARD = "/s/backlog.md"
-SETTINGS = DigestSettings("digest", time(8), (), Path(BOARD))
+SETTINGS = DigestSettings("digest", time(8))
 HEADING = "Open without progress:"
-
-
-FILES = {f"/s/{n:02}": ["a.md"] for n in range(40)}
 
 
 @pytest.fixture(autouse=True)
@@ -28,15 +24,13 @@ def without_the_waiting_list(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def text(sources: Sources) -> str:
-    pending = draft(
-        SETTINGS, Progress(None, {BOARD: [], **{key: [] for key in FILES}}), sources, NOW
-    ).pending
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
     assert pending is not None
     return pending.text
 
 
 def standing(*rows: Standing) -> list[str]:
-    shown = Sources({}, None, {}, standing=rows)
+    shown = Sources({}, standing=rows)
     parts = text(shown).split("\n\n")
     return next((part.split("\n") for part in parts if part.startswith(HEADING)), [])
 
@@ -96,15 +90,14 @@ def full(rows: list[Standing], *, merges: bool = True, limited: int = 0) -> Sour
     many = tuple(reviewed_merges.Item(n, "2027-01-12", False) for n in range(1000, 1200))
     repository = reviewed_merges.Repository("Pat", "2027-01-01T00:00:00Z", many)
     return Sources(
-        FILES,
-        Backlog(
-            tuple(f"{n:03}" for n in range(400)),
-            tuple(f"{n:03}." for n in range(400)),
-        ),
         {f"agent{n}": "## Next\n" + "z" * 500 for n in range(30)},
         {f"o/{n:02}": Entry(AT, (Leftover(f"o/{n:02}", 1, "major"),)) for n in range(40)},
         "Pat" if merges else None,
         {f"o/m{n}": repository for n in range(9)} if merges else {},
+        tasks=TaskBoard(
+            done_part(tuple(f"{n:03}" for n in range(400)))[0],
+            tuple(f"{n:03}." for n in range(400)),
+        ),
         rate_limited=tuple(f"agent{n}" for n in range(limited)),
         standing=rows,
     )
@@ -118,7 +111,7 @@ CROWD = [row(n, 4) for n in range(100, 200)]
 
 
 def test_the_fullest_day_fits_with_every_part_at_its_share() -> None:
-    assert sizes(full(CROWD)) == [32, 683, 623, 759, 221, 250, 435, 276]
+    assert sizes(full(CROWD)) == [32, 683, 623, 759, 221, 250, 435]
     ceilings = [
         digest.DONE_ROOM,
         digest.OPEN_ROOM - 200 - 150,
@@ -126,10 +119,9 @@ def test_the_fullest_day_fits_with_every_part_at_its_share() -> None:
         digest.UPDATES_ROOM,
         digest.STALE_ROOM,
         digest.MERGES_ROOM,
-        digest.FILES_ROOM,
     ]
     title = len("Slime Mold, Wednesday 2027-01-13")
-    assert title + sum(2 + room for room in ceilings) == 3496
+    assert title + sum(2 + room for room in ceilings) == 3194
     assert digest.MESSAGE_LIMIT == 3500
 
 
@@ -147,11 +139,11 @@ def test_the_plan_and_the_next_steps_give_up_150_each_only_when_the_part_is_ther
 def test_the_rate_limit_lines_get_only_what_the_other_parts_leave() -> None:
     names = tuple(f"{'agent-' * 9}{n:02}" for n in range(9))
     crowded = replace(full(CROWD), rate_limited=names)
-    crowded = replace(crowded, files={}, notes={})
+    crowded = replace(crowded, notes={})
     assert text(crowded).count("Last Claude turn was rate-limited") == 2
     busiest = replace(full(CROWD), rate_limited=names)
     assert text(busiest).startswith(text(full(CROWD)))
-    assert text(busiest).count("Last Claude turn was rate-limited") == 1
+    assert text(busiest).count("Last Claude turn was rate-limited") == 2
     assert len(text(busiest)) < 3500
 
 

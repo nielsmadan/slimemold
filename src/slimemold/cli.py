@@ -105,12 +105,11 @@ from slimemold.attempt_snapshot import read_snapshot, read_version
 from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services, child_environment, inventory
 from slimemold.digest import (
+    DigestSettings,
     Progress,
     Sources,
-    backlog_of,
     draft,
     due,
-    listing,
     load_progress,
     save_progress,
 )
@@ -998,9 +997,24 @@ def listed_waiting(paths: ClockPaths, now: datetime) -> dict[str, object] | None
     return waiting.current(config, paths.state_dir, int(now.timestamp()))
 
 
+def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) -> None:
+    if settings.ignored_keys:
+        ignored_keys = {
+            "event": "digest",
+            "status": "old-key-ignored",
+            "file": config_path.name,
+            "keys": list(settings.ignored_keys),
+        }
+        to_stderr(render(ignored_keys, time.time()))
+    if settings.tasks and old.exists(follow_symlinks=False):
+        ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
+        to_stderr(render(ignored, time.time()))
+
+
 def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     state = paths.state_dir / "digest.json"
-    settings = load_digest(paths.config_home / "slimemold/digest.toml", paths.home)
+    config_path = paths.config_home / "slimemold/digest.toml"
+    settings = load_digest(config_path, paths.home)
     if settings is None:
         state.unlink(missing_ok=True)
         return
@@ -1021,9 +1035,8 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
             return
         building = due(settings, progress or Progress(None, {}), now)
         old = paths.config_home / "slimemold" / digest_tasks.CONFIG
-        if building and settings.tasks and old.exists(follow_symlinks=False):
-            ignored = {"event": "digest", "status": "old-task-file-ignored", "file": old.name}
-            to_stderr(render(ignored, time.time()))
+        if building:
+            warn_ignored_digest(config_path, settings, old)
         tasks = digest_tasks.prepare(
             settings.tasks or old,
             memory,
@@ -1044,10 +1057,6 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
             settings,
             progress,
             Sources(
-                listing(settings.watch),
-                backlog_of(read_notes(settings.backlog))
-                if settings.backlog and tasks is None
-                else None,
                 {name: read_notes(file) for name, file in settings.next},
                 listed_updates(paths),
                 label,

@@ -532,29 +532,26 @@ The clock can send one summary a day. It is off until `digest.toml` exists besid
 ```toml
 room = "digest"
 at = "08:00"
-backlog = "~/team/backlog.md"
-watch = ["~/team/incidents"]
 
 [next]
 sample = "~/team/notes/sample.md"
 ```
 
-`room` is the destination and `at` the local time from which the day's digest may go out. `backlog`, `watch` and `next` are optional, and their paths are absolute or under `~/`. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
+`room` is the destination and `at` the local time from which the day's digest may go out. `next` is optional, and its paths are absolute or under `~/`. Old `backlog` and `watch` keys are ignored and reported once per digest built. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
 
-At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to ten parts:
+At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
 - **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem.
-- **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. By default, the entries under `## Done` in the `backlog` file that no digest has reported yet. Each entry is a `- ` line. One written as `Title (owner): details` is shown, and remembered, as `Title (owner)`; any other is taken whole.
-- **The plan.** By default, the items under `## Open` in the same file, in the file's order: each line that starts with a number and a title in bold, with a parenthesis that directly follows the title, such as its owner.
+- **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. Read from task lists via `[tasks]` or `digest-tasks.toml`.
+- **The plan.** Open items from the same task lists, sorted by the configured order field.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
 - **Dependency updates waiting.** One line per repository from the poll's list of [dependency updates](#dependency-updates), while `updates.toml` exists: the first two updates with their number and why they wait, a count of the rest, and a note when the repository could not be read, has more open pull requests than were read, or was last read more than 26 hours ago. A line stays within 80 characters by naming fewer updates, down to the bare count, never by dropping the count or a note; so at least two repositories are named, and further ones are counted. A pull request already named under what waits for you is not repeated here. The part is left out when nothing is left to name, and repeats each day until the updates are merged or closed.
 - **Open without progress.** [Stale and parked pull requests](#in-the-digest) and [overdue stalled tasks](#stalled-tasks-in-the-digest), when their respective rules are enabled.
 - **Merged without review by the maintainer after an independent review.** With [reviewed merge summaries](#reviewed-merge-summaries) enabled, the heading uses the configured maintainer label. A line such as `project: #129, #131` lists the merges whose opening summary says the maintainer was not needed, unless its **Look closer** line says `No`. A separate line such as `project: no readable summary on #140` accounts for a missing or malformed summary. Only numbers printed in a delivered digest count as reported. The section has 450 characters, including its heading and overflow count. Numbers that do not fit wait for the next digest, as do the numbers in an undeliverable digest. An empty section is omitted.
-- **New files.** The files that appeared in each `watch` directory, naming up to five that fit on one line and counting the rest.
 - **Direct-message wake problems.** Failed or unknown [recovery wakes](#unreached-direct-messages) not yet reported by a delivered digest, within the clock history retention period. The summary names the agent and the first Callboard message ID of up to two wakes, then counts any more. Full batches remain in the clock log.
 - **Last Claude turns that were rate-limited.** An optional notice for named agents, shown only when the session reporter and live binding agree.
 
-To read these first two parts from task lists, add a `[tasks]` table to `digest.toml`, after the top-level keys, since a key written under a table header belongs to that table. All four keys are required. A wrong or missing one refuses the whole file, so no digest goes out, a saved one included, until it is fixed; `sync` refuses such a file before installing it. An older build refuses the table too ([rolling back](#rolling-back-past-an-installed-digesttoml)). With it the digest skips the backlog file, even if `backlog` is set.
+To read these first two parts from task lists, add a `[tasks]` table to `digest.toml`, after the top-level keys, since a key written under a table header belongs to that table. All four keys are required. A wrong or missing one refuses the whole file, so no digest goes out, a saved one included, until it is fixed; `sync` refuses such a file before installing it. An older build refuses the table too ([rolling back](#rolling-back-past-an-installed-digesttoml)).
 
 ```toml
 [tasks]
@@ -576,9 +573,9 @@ A finished line looks like `- P-35 Fix the timer (ann)`. The first digest to rea
 
 Keys must match `[A-Z][A-Z0-9]{0,15}-[0-9]{1,10}`. Titles drop backticks and nonprintable characters, collapse whitespace to single spaces and are cut to 140 characters including the ellipsis. An owner appears in parentheses only if it matches `[a-z][a-z0-9_-]{0,23}`. An empty cleaned title leaves just the key. An unsafe key is omitted, and a task with neither a usable key nor a title appears as “Unnamed task”.
 
-A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long. A backlog that cannot be read, or that lacks either section, is not an empty one: the message says the backlog could not be read, and what was known about it is kept.
+A section runs from its `##` heading to the next `#` or `##` heading; headings inside fenced code blocks do not count, and a fence ends only at a marker of the kind that opened it, at least as long.
 
-Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The one exception is what waits for you: it comes first and takes the room it needs. The other parts keep their shares while the message fits and shrink, down to under a third, when it does not; the reviewed merges, the direct-message wake problems and finished tasks read from task lists keep theirs. Items of the waiting list that still do not fit are counted. The shares of a day with every other part add up to 3,496. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items, agents, file names and directories that do not fit are counted.
+Each part has its own share of the message, headings and counts included, so a long one cannot push out another, and the whole message stays under 3,500 characters. The one exception is what waits for you: it comes first and takes the room it needs. The other parts keep their shares while the message fits and shrink, down to under a third, when it does not; the reviewed merges, the direct-message wake problems and finished tasks read from task lists keep theirs. Items of the waiting list that still do not fit are counted. The shares of a day with every other part add up to 3,194. The rate-limit lines described below have no share: they get what is left, so they are the first to be dropped on a full day. A line is cut at 200 characters. Finished entries that do not fit are counted in the message and reported in the next digest; open items and agents that do not fit are counted.
 
 To include last-turn rate limits, set `rate_limit_sessions = ["sample"]` (up to 50 distinct names) in `digest.toml` before any table headings. For each named configured Bellhop Claude agent whose current live binding and reporter agree, the digest says “Last Claude turn was rate-limited” when that marker is present. The observation can be unavailable, and does not establish an active quota, reset time or recovery. A saved retry keeps its original text. The notice uses up to 250 characters of space left after the other sections and counts omitted names when space permits. The clock must find `hooklinesinker` on its service PATH. Observation failures are reported on stderr.
 
@@ -586,21 +583,19 @@ The observer uses Hooklinesinker status records, not transcript contents. Bellho
 
 Before rolling back to a build without this option, remove `rate_limit_sessions` from `digest.toml` and keep `digest.json`; a saved digest retains its text.
 
-A file counts as new by its name: every name reported so far is kept in `digest.json` in the clock's state directory, with the date of the last digest, so a file that goes away and comes back is not news again. The first run that reads a directory or a backlog, whether or not a digest is due, takes what is there as known. Finished backlog entries are remembered like file names.
-
-Before a digest is sent, its key, room, text and the names it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading the backlog, notes or directories again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run; files that appear in the meantime wait for the next day's digest. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up, the event names the key, and the files it would have announced are announced in the next one. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+Before a digest is sent, its key, room, text and the state it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading notes again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up and the event names the key. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
 
 `digest-tasks.json` keeps SHA-256 digests of finished UIDs in the clock state directory. After the first baseline, only UIDs printed in a delivered digest enter its reported list. A retry uses the saved message and sender key. As with other digest sections, a final uncertain sender receipt counts as reported because the message may have arrived.
 
 ### Moving the digest into the definitions repository
 
 1. Deploy a build that accepts `rules/digest.toml`.
-2. Commit as `rules/digest.toml` the `digest.toml` in use, followed by a `[tasks]` header and the lines of `digest-tasks.toml`. Keep the paths as they are: what the digest has already reported from `watch` and `backlog` is remembered by their paths.
+2. Commit as `rules/digest.toml` the `digest.toml` in use, followed by a `[tasks]` header and the lines of `digest-tasks.toml`.
 3. Run `slimemold sync --rules-commit FULL_COMMIT_ID`. The new bytes differ from the hand-written file, so it refuses with `digest.toml: unmanaged file differs`. Compare the two files, and check that the refusal names no other file.
 4. Run it again with `--overwrite-rules`. That flag applies to every file in the set.
 5. Once a digest has gone out, delete `digest-tasks.toml`.
 
-The finished-task memory and the day's reservation stay where they are, so the first digest after the move neither repeats nor drops a finished task. To undo the move by committing a `digest.toml` without `[tasks]`, restore `digest-tasks.toml` first; without either, the digest goes back to the backlog file.
+The finished-task memory and the day's reservation stay where they are, so the first digest after the move neither repeats nor drops a finished task. To undo the move by committing a `digest.toml` without `[tasks]`, restore `digest-tasks.toml` first.
 
 #### Rolling back past an installed `digest.toml`
 

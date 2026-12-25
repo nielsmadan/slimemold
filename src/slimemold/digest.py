@@ -18,16 +18,13 @@ RATE_LIMIT_SESSIONS = 50
 RATE_LIMIT_ROOM = 250
 MESSAGE_LIMIT = 3500
 RECOVERY_ROOM = 250
-NAMES = 5
 LINE = 200
-DIRECTORY = 40
 NEXT = 400
 SHORTEST_NEXT = 95
 MORE = 50
 DONE_ROOM = 700
 OPEN_ROOM = 1000
 NEXT_ROOM = 1200
-FILES_ROOM = 300
 SCALES = (1.0, 0.8, 0.6, 0.45, 0.3)
 WAITING_HEADING = "Waiting for you:"
 NOTHING_WAITING = "Nothing is waiting for you."
@@ -58,8 +55,6 @@ TASKS_EXPECTED = (
     "and owner_field and order_field as text"
 )
 STALLED_UNREAD = "Stalled tasks could not be read."
-UNREADABLE = "The backlog could not be read, so what was finished and the plan are missing."
-OPEN_ITEM = re.compile(r"(\d+)\. \*\*(.+?)\*\*(?: (\([^)]*\)))?")
 
 
 @dataclass(frozen=True)
@@ -88,17 +83,10 @@ def task_settings(data: object) -> TaskSettings:
 class DigestSettings:
     room: str
     at: time
-    watch: tuple[Path, ...]
-    backlog: Path | None = None
     next: tuple[tuple[str, Path], ...] = ()
     rate_limit_sessions: tuple[str, ...] = ()
     tasks: TaskSettings | None = None
-
-
-@dataclass(frozen=True)
-class Backlog:
-    done: tuple[str, ...]
-    open: tuple[str, ...]
+    ignored_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -110,9 +98,7 @@ class TaskBoard:
 
 @dataclass(frozen=True)
 class Sources:
-    files: Mapping[str, Sequence[str]]
-    backlog: Backlog | None
-    notes: Mapping[str, str | None]
+    notes: Mapping[str, str | None] = field(default_factory=dict)
     updates: Mapping[str, Entry] = field(default_factory=dict)
     maintainer_label: str | None = None
     merges: Mapping[str, reviewed_merges.Repository] = field(default_factory=dict)
@@ -151,22 +137,20 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     except FileNotFoundError:
         return None
     data = tomllib.loads(text)
-    room, at, watch = data.get("room"), data.get("at"), data.get("watch", [])
-    backlog, following = data.get("backlog"), data.get("next", {})
+    room, at = data.get("room"), data.get("at")
+    following = data.get("next", {})
     rate_limit_sessions = data.get("rate_limit_sessions", [])
     lists = data.get("tasks")
+    ignored = tuple(key for key in ("backlog", "watch") if key in data)
     try:
         when = datetime.strptime(at, "%H:%M").time() if isinstance(at, str) else None
     except ValueError:
         when = None
     if (
-        data.keys() - {"room", "at", "watch", "backlog", "next", "rate_limit_sessions", "tasks"}
+        data.keys() - {"room", "at", "backlog", "watch", "next", "rate_limit_sessions", "tasks"}
         or not isinstance(room, str)
         or not valid_name(room)
         or when is None
-        or not isinstance(watch, list)
-        or not all(located(d) for d in watch)
-        or not (backlog is None or located(backlog))
         or not isinstance(rate_limit_sessions, list)
         or not all(isinstance(name, str) and valid_name(name) for name in rate_limit_sessions)
         or len(rate_limit_sessions) > RATE_LIMIT_SESSIONS
@@ -175,8 +159,8 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
         or not all(valid_name(name) and located(file) for name, file in following.items())
     ):
         raise ValueError(
-            f"{path}: expected room, at as HH:MM, watch as a list of directories, "
-            "backlog as a file, next as a table of files, rate_limit_sessions as a list of up to 50 "
+            f"{path}: expected room, at as HH:MM, "
+            "next as a table of files, rate_limit_sessions as a list of up to 50 "
             "distinct names, and tasks as a table"
         )
     try:
@@ -190,11 +174,10 @@ def load_settings(path: Path, home: Path) -> DigestSettings | None:
     return DigestSettings(
         room,
         when,
-        tuple(place(d) for d in watch),
-        None if backlog is None else place(backlog),
         tuple((name, place(file)) for name, file in following.items()),
         tuple(rate_limit_sessions),
         tasks,
+        ignored,
     )
 
 
@@ -249,39 +232,8 @@ def save_progress(path: Path, progress: Progress) -> None:
     temporary.replace(path)
 
 
-def listing(directories: Sequence[Path]) -> dict[str, list[str]]:
-    return {
-        str(directory): sorted(p.name for p in directory.iterdir() if p.is_file())
-        if directory.is_dir()
-        else []
-        for directory in directories
-    }
-
-
 def due(settings: DigestSettings, progress: Progress, now: datetime) -> bool:
     return now.time() >= settings.at and progress.sent != f"{now:%Y-%m-%d}"
-
-
-def fresh(reported: Sequence[str], names: Sequence[str]) -> list[str]:
-    return [name for name in names if name not in set(reported)]
-
-
-def file_line(directory: str, new: Sequence[str]) -> str:
-    label = f"New in {cut(Path(directory).name, DIRECTORY)}: "
-
-    def naming(count: int) -> str:
-        rest = len(new) - count
-        return f"{label}{', '.join(new[:count])}{f' and {rest} more' if rest else ''}"
-
-    lines = (naming(count) for count in range(min(len(new), NAMES), 0, -1))
-    return next((line for line in lines if len(line) <= LINE), f"{label}{len(new)} new files")
-
-
-def added(seen: Mapping[str, Sequence[str]], found: Mapping[str, Sequence[str]]) -> list[str]:
-    news = (
-        (directory, fresh(seen.get(directory, names), names)) for directory, names in found.items()
-    )
-    return [file_line(directory, new) for directory, new in news if new]
 
 
 def read(path: Path) -> str | None:
@@ -311,26 +263,6 @@ def section(text: str, heading: str) -> list[str] | None:
         elif body is not None and line.strip():
             body.append(line.strip())
     return body
-
-
-def title(entry: str) -> str:
-    head, owner, _ = entry.partition("): ")
-    return (f"{head})" if owner else entry.rstrip(".")).replace("`", "")
-
-
-def backlog_of(text: str | None) -> Backlog | None:
-    done, remaining = (None if text is None else section(text, name) for name in ("Done", "Open"))
-    if done is None or remaining is None:
-        return None
-    items = [OPEN_ITEM.match(line) for line in remaining]
-    return Backlog(
-        tuple(title(line[2:]) for line in done if line.startswith("- ")),
-        tuple(
-            f"{m[1]}. {m[2].rstrip('.,:')}{' ' + m[3] if m[3] else ''}".replace("`", "")
-            for m in items
-            if m is not None
-        ),
-    )
 
 
 def cut(text: str, room: int) -> str:
@@ -428,10 +360,6 @@ def next_part(notes: Mapping[str, str | None], budget: int = NEXT_ROOM) -> list[
     more = [f"and {len(notes) - len(shown)} more"] if len(notes) > len(shown) else []
     lines = (f"{name}: {next_steps(text, each - len(name) - 2)}" for name, text in shown)
     return [heading, *lines, *more]
-
-
-def files_part(lines: Sequence[str], room: int = FILES_ROOM) -> list[str]:
-    return part("", lines, room, "and new files in {count} more directories")[0]
 
 
 def update_words(item: Leftover) -> str:
@@ -593,35 +521,25 @@ def recovery_part(notices: Sequence[str], room: int) -> str:
     return ""
 
 
-def fitted(  # noqa: PLR0913, PLR0917
-    settings: DigestSettings,
+def fitted(
     sources: Sources,
-    finished: Sequence[str],
     merges: list[str],
-    new_files: Sequence[str],
     now: datetime,
-) -> tuple[str, list[str]]:
-    backlog = sources.backlog
+) -> str:
     updates = unlisted_updates(sources.updates, sources.waiting)
 
-    def build(scale: float) -> tuple[list[list[str]], list[str]]:
+    def build(scale: float) -> list[list[str]]:
         def share(room: int) -> int:
             return int(room * scale)
 
         standing = progress_part(sources, now, scale)
         given = STALE_ROOM // 2 if standing else 0
         room = share(OPEN_ROOM - (200 if merges else 0) - given)
-        held: list[str] = []
         board: list[list[str]] = []
         if tasks := sources.tasks:
             board.append(list(tasks.finished))
             if tasks.open is not None:
                 board.append(plan_part(tasks.open, room))
-        elif backlog is not None:
-            done, held = done_part(finished, share(DONE_ROOM))
-            board = [done, plan_part(backlog.open, room)]
-        elif settings.backlog:
-            board = [[UNREADABLE]]
         following = next_part(
             sources.notes,
             share(
@@ -637,14 +555,13 @@ def fitted(  # noqa: PLR0913, PLR0917
             updates_part(updates, now, share(UPDATES_ROOM)),
             standing,
             merges,
-            files_part(new_files, share(FILES_ROOM)),
-        ], held
+        ]
 
     if sources.waiting is None:
-        parts, held = build(1.0)
+        parts = build(1.0)
         composed = compose(parts, now)
         room = min(RECOVERY_ROOM, MESSAGE_LIMIT - len(composed) - 2)
-        return composed + recovery_part(sources.recovery_notices, room), held
+        return composed + recovery_part(sources.recovery_notices, room)
 
     recovery = recovery_part(sources.recovery_notices, RECOVERY_ROOM)
 
@@ -653,11 +570,11 @@ def fitted(  # noqa: PLR0913, PLR0917
 
     # The waiting list takes what the other parts do not need at their smallest.
     smallest = build(SCALES[-1])
-    spare = MESSAGE_LIMIT - len(whole([], smallest[0])) - 2
+    spare = MESSAGE_LIMIT - len(whole([], smallest)) - 2
     lead = waiting_part(sources.waiting, now, spare)
-    fitting = (built for built in map(build, SCALES) if len(whole(lead, built[0])) <= MESSAGE_LIMIT)
-    parts, held = next(fitting, smallest)
-    return whole(lead, parts), held
+    fitting = (built for built in map(build, SCALES) if len(whole(lead, built)) <= MESSAGE_LIMIT)
+    parts = next(fitting, smallest)
+    return whole(lead, parts)
 
 
 def draft(
@@ -666,12 +583,8 @@ def draft(
     sources: Sources,
     now: datetime,
 ) -> Progress:
-    files, backlog = sources.files, sources.backlog
-    source = str(settings.backlog)
     seen = {} if progress is None else progress.seen
-    found = {**files} if backlog is None else {**files, source: list(backlog.done)}
-    kept = {source: seen[source]} if settings.backlog and backlog is None and source in seen else {}
-    based = {**{key: seen.get(key, names) for key, names in found.items()}, **kept}
+    based: dict[str, Sequence[str]] = {}
     previous_refs = seen.get(reviewed_merges.SEEN, [])
     if previous_refs:
         based[reviewed_merges.SEEN] = previous_refs
@@ -684,8 +597,7 @@ def draft(
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    finished = [] if backlog is None else fresh(based[source], backlog.done)
-    text, held = fitted(settings, sources, finished, merges, added(based, files), now)
+    text = fitted(sources, merges, now)
     notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
     room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(text) - 2)
     for count in range(len(notices), 0, -1):
@@ -697,10 +609,7 @@ def draft(
         if lines and len("\n".join(lines)) <= room:
             text += "\n\n" + "\n".join(lines)
             break
-    reported: dict[str, Sequence[str]] = {
-        key: sorted({*names, *found.get(key, [])} - set(held if key == source else []))
-        for key, names in based.items()
-    }
+    reported: dict[str, Sequence[str]] = dict(based)
     if shown:
         reported[reviewed_merges.SEEN] = [*acknowledged, *shown]
     if sources.recovery_seen:
