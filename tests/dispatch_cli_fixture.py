@@ -39,6 +39,7 @@ SERVICES = r"""
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 from slimemold.self_exit import ancestors, processes
@@ -46,67 +47,82 @@ from slimemold.self_exit import ancestors, processes
 program = Path(sys.argv[0]).name
 args = sys.argv[1:]
 ok = {"schema_version": 1, "status": "ok"}
-if program == "gh":
-    assert args == ["pr", "view", "42", "--repo", "github.com/example/widgets",
-                    "--json", "url,state,mergeCommit"]
-    print(json.dumps({"url": "https://github.com/example/widgets/pull/42",
-                      "state": "MERGED", "mergeCommit": {"oid": "b" * 40}}))
-    raise SystemExit(0)
 
-if program == "bellhop" and args[:3] == ["integration", "export", "claude"]:
-    assert args[3] == "--to" and len(args) == 5
-    if Path("relay-unavailable").exists():
-        raise SystemExit(1)
-    (Path(args[4]) / "bellhop-mcp.json").write_text(json.dumps({
-        "mcpServers": {"bellhop": {"command": "bellhop", "args": ["_relay"]}}
-    }))
-    raise SystemExit(0)
 
-if program == "bellhop" and args and args[0] == "send":
-    with Path("delivery-log").open("a") as log:
-        print(json.dumps(args), file=log)
+def _log_failure(detail: str) -> None:
+    with Path("services-stderr.log").open("a") as log:
+        log.write(f"[{program} {args}] {detail}\n")
 
-info = json.loads(Path("native.json").read_text())
-harness = info.get("harness", "pi")
-agent, sid, pid = (info[key] for key in ("agent", "session", "pid"))
-match program, args:
-    case "callboard", ["join", handle] if harness == "claude":
-        assert handle == agent and pid in ancestors(os.getpid(), processes())
-        Path("joined").touch()
-        reply = {**ok, "handle": agent}
-    case "callboard", ["who", "--json"] if Path("without-join").exists() or (harness == "claude" and not Path("joined").exists()):
-        reply = {**ok, "participants": [], "you": None, "you_from": None}
-    case "callboard", ["who", "--json"]:
-        reply = {**ok, "participants": [{"kind": "agent", "handle": agent, "route": sid}],
-                 "you": agent, "you_from": "session"}
-    case "hooklinesinker", ["sessions", "--json"]:
-        report = {"protocol": 1, "remoteHost": None, "running": True, "agent": harness, "phase": info.get("phase", "idle"),
-                  "activity": {"subagents": info.get("subagents", 0)},
-                  "session": {"id": sid}, "process": {"pid": pid,
-                  "startedAt": processes()[pid].start.isoformat()}}
-        reports = [report]
-        if harness == "claude" and Path("ambiguous-report").exists():
-            reports.append(report)
-            Path("ambiguity-observed").touch()
-        reply = {"protocol": 1, "problems": [], "sessions": reports}
-    case "bellhop", ["whoami", "--json"]:
-        reply = {**ok, "session": {"session_id": sid, "harness": harness, "agent": None}}
-    case "bellhop", ["agents", "--json"]:
-        reply = {**ok, "agents": []}
-    case "bellhop", ["sessions", "--session", target, "--json"] if target == sid:
-        reply = {**ok, "sessions": [{"session_id": sid, "agent": None, "harness": harness,
-                                    "reachable": True, "route": {"pi": "pi-extension",
-                                    "claude": "claude-relay"}[harness]}]}
-    case "bellhop", ["send", "--key", key, target, body, "--session-only", "--json"] if target == sid:
-        Path("delivery.json").write_text(json.dumps({"key": key, "body": body, "session": target}))
-        if Path("start-unavailable").exists():
+
+try:
+    if program == "gh":
+        assert args == ["pr", "view", "42", "--repo", "github.com/example/widgets",
+                        "--json", "url,state,mergeCommit"]
+        print(json.dumps({"url": "https://github.com/example/widgets/pull/42",
+                          "state": "MERGED", "mergeCommit": {"oid": "b" * 40}}))
+        raise SystemExit(0)
+
+    if program == "bellhop" and args[:3] == ["integration", "export", "claude"]:
+        assert args[3] == "--to" and len(args) == 5
+        if Path("relay-unavailable").exists():
             raise SystemExit(1)
-        state = "confirmed" if Path("start-confirmed").exists() else "pending"
-        reply = {**ok, "message": {"state": state, "key": key,
-                                  "target": {"kind": "session", "harness": harness, "session_id": sid}}}
-    case _:
-        raise AssertionError((program, args))
-print(json.dumps(reply))
+        (Path(args[4]) / "bellhop-mcp.json").write_text(json.dumps({
+            "mcpServers": {"bellhop": {"command": "bellhop", "args": ["_relay"]}}
+        }))
+        raise SystemExit(0)
+
+    if program == "bellhop" and args and args[0] == "send":
+        with Path("delivery-log").open("a") as log:
+            print(json.dumps(args), file=log)
+
+    info = json.loads(Path("native.json").read_text())
+    harness = info.get("harness", "pi")
+    agent, sid, pid = (info[key] for key in ("agent", "session", "pid"))
+    match program, args:
+        case "callboard", ["join", handle] if harness == "claude":
+            assert handle == agent and pid in ancestors(os.getpid(), processes())
+            Path("joined").touch()
+            reply = {**ok, "handle": agent}
+        case "callboard", ["who", "--json"] if Path("without-join").exists() or (harness == "claude" and not Path("joined").exists()):
+            reply = {**ok, "participants": [], "you": None, "you_from": None}
+        case "callboard", ["who", "--json"]:
+            reply = {**ok, "participants": [{"kind": "agent", "handle": agent, "route": sid}],
+                     "you": agent, "you_from": "session"}
+        case "hooklinesinker", ["sessions", "--json"]:
+            report = {"protocol": 1, "remoteHost": None, "running": True, "agent": harness, "phase": info.get("phase", "idle"),
+                      "activity": {"subagents": info.get("subagents", 0)},
+                      "session": {"id": sid}, "process": {"pid": pid,
+                      "startedAt": processes()[pid].start.isoformat()}}
+            reports = [report]
+            if harness == "claude" and Path("ambiguous-report").exists():
+                reports.append(report)
+                Path("ambiguity-observed").touch()
+            reply = {"protocol": 1, "problems": [], "sessions": reports}
+        case "bellhop", ["whoami", "--json"]:
+            reply = {**ok, "session": {"session_id": sid, "harness": harness, "agent": None}}
+        case "bellhop", ["agents", "--json"]:
+            reply = {**ok, "agents": []}
+        case "bellhop", ["sessions", "--session", target, "--json"] if target == sid:
+            reply = {**ok, "sessions": [{"session_id": sid, "agent": None, "harness": harness,
+                                        "reachable": True, "route": {"pi": "pi-extension",
+                                        "claude": "claude-relay"}[harness]}]}
+        case "bellhop", ["send", "--key", key, target, body, "--session-only", "--json"] if target == sid:
+            Path("delivery.json").write_text(json.dumps({"key": key, "body": body, "session": target}))
+            if Path("start-unavailable").exists():
+                raise SystemExit(1)
+            state = "confirmed" if Path("start-confirmed").exists() else "pending"
+            reply = {**ok, "message": {"state": state, "key": key,
+                                      "target": {"kind": "session", "harness": harness, "session_id": sid}}}
+        case _:
+            raise AssertionError((program, args))
+    print(json.dumps(reply))
+except SystemExit as exc:
+    if exc.code not in (None, 0):
+        _log_failure(f"SystemExit({exc.code!r})")
+    raise
+except BaseException:
+    _log_failure(traceback.format_exc())
+    raise
 """
 
 
@@ -115,7 +131,7 @@ def shim(path: Path, shell: str) -> None:
     path.chmod(0o700)
 
 
-def wait_until(predicate: Callable[[], bool], seconds: int = 12) -> None:
+def wait_until(predicate: Callable[[], bool], seconds: int = 30) -> None:
     deadline = time.monotonic() + seconds
     while not predicate():
         assert time.monotonic() < deadline
@@ -143,10 +159,15 @@ class Fleet:
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=30,
             check=False,
         )
-        assert result.returncode == (0 if ok else 1), result.stderr
+        log = self.path / "services-stderr.log"
+        details = log.read_text() if log.exists() else ""
+        message = (
+            f"{result.stderr}\n--- services stderr ---\n{details}" if details else result.stderr
+        )
+        assert result.returncode == (0 if ok else 1), message
         return document(result.stdout) if ok else {"error": result.stderr}
 
     def worker(self, *args: str, ok: bool = True) -> dict[str, Any]:

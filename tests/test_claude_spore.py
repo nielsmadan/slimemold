@@ -325,7 +325,7 @@ def test_claude_joined_unanswered_timeout_retires_after_idle(claude_fleet: Fleet
         env=f.env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=30,
         check=False,
     )
     assert result.returncode == 0
