@@ -131,13 +131,11 @@ def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> di
             raise ValueError("Pi launch must name its own process")
     elif member.child == member.owner or table[member.child].parent != member.owner:
         raise ValueError("launch child is not owned by its host")
-    sid = session_id(member.session)
     return {
         **member_identity(launch, member),
         "owner": process(member.owner, table),
         "child": process(member.child, table) if member.child != member.owner else None,
-        "session_id": sid,
-        "sessions": [sid] if sid is not None else [],
+        "session_id": session_id(member.session),
         "home": launch.home,
         "ended_at": None,
     }
@@ -200,20 +198,6 @@ def owns_open_record(record: Mapping[str, object], launch: Launch, member: Membe
     )
 
 
-def merged_sessions(record: Mapping[str, object], extra: str | None) -> list[str]:
-    raw = record.get("sessions")
-    items = raw if isinstance(raw, list) else []
-    seen: list[str] = []
-    for candidate in (*items, record.get("session_id"), extra):
-        if (
-            isinstance(candidate, str)
-            and (valid := session_id(candidate)) is not None
-            and valid not in seen
-        ):
-            seen.append(valid)
-    return seen
-
-
 def record_session(launch: Launch, member: Member) -> None:
     if (sid := session_id(member.session)) is None:
         return
@@ -227,16 +211,9 @@ def record_session(launch: Launch, member: Member) -> None:
             if attempt == REOPENS - 1:
                 raise
             time.sleep(0.05)
-    if not owns_open_record(record, launch, member):
+    if not owns_open_record(record, launch, member) or record.get("session_id") is not None:
         return
-    sessions = merged_sessions(record, sid)
-    if record.get("session_id") == sid and record.get("sessions") == sessions:
-        return
-    updated = {**record, "session_id": sid, "sessions": sessions}
-    payload = json.dumps(updated) + "\n"
-    if len(payload.encode()) > MAX_RECORD:
-        return
-    replace_file(path, payload)
+    replace_file(path, json.dumps({**record, "session_id": sid}) + "\n")
 
 
 def ended(launch: Launch, member: Member, at: int) -> None:
@@ -244,16 +221,9 @@ def ended(launch: Launch, member: Member, at: int) -> None:
     path = launch.file(member)
     record = read_member(path)
     if owns_open_record(record, launch, member):
-        sid = session_id(member.session)
-        existing = record.get("session_id")
-        session = existing if isinstance(existing, str) and session_id(existing) else sid
-        sessions = merged_sessions(record, sid)
-        closed = {**record, "session_id": session, "sessions": sessions, "ended_at": at}
-        payload = json.dumps(closed) + "\n"
-        if len(payload.encode()) > MAX_RECORD:
-            closed = {**record, "session_id": session, "ended_at": at}
-            payload = json.dumps(closed) + "\n"
-        replace_file(path, payload)
+        session = record.get("session_id") or session_id(member.session)
+        closed = {**record, "session_id": session, "ended_at": at}
+        replace_file(path, json.dumps(closed) + "\n")
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:

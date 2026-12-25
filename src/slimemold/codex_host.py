@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -166,7 +166,7 @@ class Launch:
     shutdown_problem: str | None = None
     agent: str | None = None
     on_session: Callable[[str], None] | None = None
-    recorded_sessions: set[str] = field(default_factory=set)
+    recorded_session: str | None = None
 
     def stop(self) -> None:
         if not self.closing:
@@ -263,14 +263,19 @@ class Launch:
         return str(sid)
 
     def poll_session(self) -> None:
-        if self.dispatch is not None or self.on_session is None or self.closing:
+        if (
+            self.dispatch is not None
+            or self.on_session is None
+            or self.closing
+            or self.recorded_session is not None
+        ):
             return
         try:
             sid = self.bound_session()
         except (*IO_ERRORS, TypeError):
             return
-        if sid is not None and sid not in self.recorded_sessions:
-            self.recorded_sessions.add(sid)
+        if sid is not None:
+            self.recorded_session = sid
             self.on_session(sid)
 
     def log_shutdown(self, problem: str | None) -> None:
@@ -393,8 +398,8 @@ class Launch:
             self.draining = bound
         elif self.draining != bound:
             raise ValueError("another generation is draining")
-        if self.on_session is not None and self.draining.session not in self.recorded_sessions:
-            self.recorded_sessions.add(self.draining.session)
+        if self.on_session is not None and self.recorded_session is None:
+            self.recorded_session = self.draining.session
             self.on_session(self.draining.session)
         # A failed acknowledgment must not turn a delivered drain into a reported refusal.
         with suppress(OSError):
@@ -438,7 +443,10 @@ class Launch:
                     dispatch_stream = None
                 timeout = None
                 watching = (
-                    self.dispatch is None and self.on_session is not None and not self.closing
+                    self.dispatch is None
+                    and self.on_session is not None
+                    and self.recorded_session is None
+                    and not self.closing
                 )
                 if (
                     self.unconfirmed is not None

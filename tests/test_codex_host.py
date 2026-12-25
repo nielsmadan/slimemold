@@ -622,7 +622,7 @@ def test_terminal_owner_acts_on_paired_clean_exit_only(
         child.terminate.assert_not_called()
 
 
-def test_poll_session_records_verified_permanent_threads_once_each(launch: host.Launch) -> None:
+def test_poll_session_records_only_first_verified_permanent_thread(launch: host.Launch) -> None:
     seen: list[str] = []
     launch.agent = "a"
     launch.on_session = seen.append
@@ -631,7 +631,7 @@ def test_poll_session_records_verified_permanent_threads_once_each(launch: host.
     with closing(sqlite3.connect(launch.db)) as db, db:
         db.execute("UPDATE bindings SET session_id='second-thread' WHERE agent='a'")
     launch.poll_session()
-    assert seen == ["root", "second-thread"]
+    assert seen == ["root"]
 
 
 @pytest.mark.parametrize(

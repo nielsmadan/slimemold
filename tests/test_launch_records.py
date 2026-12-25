@@ -360,7 +360,7 @@ def test_a_record_that_keeps_being_replaced_is_reported(
         records.read_member(path)
 
 
-def test_record_session_updates_open_record_and_preserves_on_end(
+def test_record_session_sets_first_id_once_and_preserves_on_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     table = {
@@ -378,20 +378,17 @@ def test_record_session_updates_open_record_and_preserves_on_end(
 
     records.record_session(launch, replace(member, session="thread-1"))
     assert records.read_member(path)["session_id"] == "thread-1"
-    assert records.read_member(path)["sessions"] == ["thread-1"]
 
     records.record_session(launch, replace(member, session="thread-2"))
-    assert records.read_member(path)["session_id"] == "thread-2"
-    assert records.read_member(path)["sessions"] == ["thread-1", "thread-2"]
+    assert records.read_member(path)["session_id"] == "thread-1"
 
     records.ended(launch, member, 123456)
     closed = records.read_member(path)
-    assert closed["session_id"] == "thread-2"
-    assert closed["sessions"] == ["thread-1", "thread-2"]
+    assert closed["session_id"] == "thread-1"
     assert closed["ended_at"] == 123456
 
     records.record_session(launch, replace(member, session="thread-3"))
-    assert records.read_member(path)["sessions"] == ["thread-1", "thread-2"]
+    assert records.read_member(path)["session_id"] == "thread-1"
 
 
 @pytest.mark.parametrize("ending", ["exit_tool", "forced_end", "crash", "reboot"])
@@ -446,7 +443,6 @@ def test_watch_child_keeps_recorded_session_across_endings(tmp_path: Path, endin
         time.sleep(0.02)
     saved = records.read_member(member_file)
     assert saved["session_id"] == expected
-    assert saved["sessions"] == [expected]
     if ending == "reboot":
         assert saved["ended_at"] is None
     else:

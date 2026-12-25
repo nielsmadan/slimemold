@@ -880,7 +880,7 @@ def test_permanent_codex_agent_keeps_id_on_reboot_when_processes_vanish(
     assert (rows[THREAD]["running"], rows[THREAD]["ended_at"]) == (False, None)
 
 
-def test_new_thread_in_same_codex_server_keeps_both_running_while_in_use(
+def test_second_thread_in_same_codex_server_is_not_recorded(
     studio: Studio, capsys: pytest.CaptureFixture[str]
 ) -> None:
     launch = studio.launch("cedar", "codex")
@@ -899,29 +899,12 @@ def test_new_thread_in_same_codex_server_keeps_both_running_while_in_use(
             ),
         )
     rows, problems = listing(capsys)
-    assert (set(rows), problems) == ({THREAD, OTHER}, [])
-    for sid in (THREAD, OTHER):
-        assert (rows[sid]["running"], rows[sid]["ended_at"]) == (True, None)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert (rows[THREAD]["running"], rows[THREAD]["ended_at"]) == (True, None)
 
     studio.end(Kind.CODEX_SERVER)
     studio.end(Kind.CODEX_TERMINAL)
     rows, problems = listing(capsys)
-    assert (set(rows), problems) == ({THREAD, OTHER}, [])
-    for sid in (THREAD, OTHER):
-        assert rows[sid]["running"] is False
-        assert rows[sid]["ended_at"] is not None
-
-
-def test_legacy_launch_record_without_sessions_field_is_still_listed(
-    studio: Studio, capsys: pytest.CaptureFixture[str]
-) -> None:
-    launch = studio.launch("cedar", "codex")
-    studio.member(launch, Kind.CODEX_SERVER, THREAD)
-    path = next((studio.clock / "launches").glob("cedar.*.codex-server.*.json"))
-    legacy = json.loads(path.read_text())
-    legacy.pop("sessions", None)
-    path.write_text(json.dumps(legacy) + "\n")
-
-    rows, problems = listing(capsys)
     assert ([*rows], problems) == ([THREAD], [])
-    assert rows[THREAD]["running"] is True
+    assert rows[THREAD]["running"] is False
+    assert rows[THREAD]["ended_at"] is not None
