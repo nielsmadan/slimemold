@@ -599,7 +599,7 @@ def test_running_is_false_only_when_processes_and_the_reporter_both_say_so(
     studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, ENDED_SESSION)
     studio.end()
     at = "2026-01-01T00:01:00Z"
-    ended, unknown = (False, at), (None, at)
+    ended, unknown = (False, at), (None, None)
 
     def seen() -> tuple[object, object]:
         row = listing(capsys)[0][ENDED_SESSION]

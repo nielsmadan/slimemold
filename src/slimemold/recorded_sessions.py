@@ -41,8 +41,8 @@ RESUMES = False
 READ_TRIES = 3
 READ_WAIT = 0.2
 UNSURE = (
-    "running is unknown (null) for every session not seen alive, because hooklinesinker could not "
-    "answer in full; try again later"
+    "running and ended_at are null for every session not seen alive, because hooklinesinker could "
+    "not answer in full; try again later"
 )
 READ_ERRORS = (OSError, TypeError, ValueError, RecursionError)
 
@@ -400,7 +400,7 @@ def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, obj
                 "agent": owner if isinstance(owner, str) else None,
                 "spore": asdict(owner) if isinstance(owner, Spore) else None,
                 "running": running,
-                "ended_at": None if running else ended_at,
+                "ended_at": ended_at if running is False else None,
                 "resume": RESUMES,
             }
         )
