@@ -223,7 +223,7 @@ slimemold fork start --original alder --effort high < receipt.json
 
 `status` is `already_running` when the pane was there before. Attach with `tmux -S <tmux_socket> attach -t '=<tmux_session>'`, and end the fork as you end any Claude session.
 
-**You need** [the launcher](#the-launcher) with its file and a `[claude]` table whose `home` is the home the fork was written to, Claude Code, tmux 3.2 or newer with a running server, and a receipt with `version` 1 and `harness` `claude-code`. Slime Mold does not make the copy; Ringleader does.
+**You need** [the launcher](#the-launcher) with its file and a `[claude]` table whose `home` is the home the fork was written to, Claude Code, tmux 3.2 or newer (on your `PATH` or in a directory the launcher file names) with a running server, and a receipt with `version` 1 and `harness` `claude-code`. Slime Mold does not make the copy; Ringleader does.
 
 | Option | Meaning |
 | --- | --- |
@@ -237,7 +237,7 @@ slimemold fork start --original alder --effort high < receipt.json
 
 **Its model** is the one in the receipt and no other. The start turns off the fallback models that Claude's settings can name, so an overloaded or unknown model shows its error in the pane where an ordinary session might switch to another one. The name is not checked beforehand. This was tested with Claude Code 2.1.355; another version could read the empty `--fallback-model` value that does it differently.
 
-**Its environment** comes from the tmux server, not from the caller: only the variables the launcher passes on, those under `pass` in its file, and, without an `[injector]` table, the named secrets. So without an injector the secrets must be in the environment the tmux server was started with. No `SLIMEMOLD_*`, `BELLHOP_*` or `CALLBOARD_*` variable gets in, and the fork has no agent name and no launch ID. A startup hook of yours still runs and may give it a handle.
+**Its environment** comes from the tmux server, not from the caller: only the variables the launcher passes on, those under `pass` in its file, and, without an `[injector]` table, the named secrets. So without an injector the secrets must be in the environment the tmux server was started with. `PATH` is the server's too, with the launcher file's directories around it. No `SLIMEMOLD_*`, `BELLHOP_*` or `CALLBOARD_*` variable gets in from the caller or the tmux server; one that your launcher file or its injector sets does. The fork has no agent name and no launch ID. A startup hook of yours still runs and may give it a handle.
 
 **Running it again** with the same receipt finds the running pane and starts nothing, whatever the other options say. A closed fork cannot be reopened: make a new one. `claude --resume <session_id>` typed by hand opens the conversation, but without the notice and with the settings' fallback models.
 
@@ -255,11 +255,11 @@ A refusal is `{"version": 1, "status": "refused", "error": {"code", "message"}}`
 | `busy` | 1 | another fork is being started |
 | `start_failed` | 1 | the fork ended before Claude ran; its pane stays open and shows why |
 | `fork_gone` | 1 | the fork was started before, and its pane has ended or never opened |
-| `receipt_changed` | 1 | the operation was started with another receipt |
+| `receipt_changed` | 1 | the operation or the session was started with another receipt |
 | `other_server` | 1 | the fork was started on another tmux server, or that server has ended |
 | `unsure` | 1 | the fork was started, but its pane cannot be confirmed; look for it before you make another |
 
-After the first eight nothing was started, and you can use the receipt again. After the others you cannot start it again. The record of each start is in `fork-starts/` in the clock's state directory. Keep it: without it, a second call would start a second session on the same conversation.
+After the first eight nothing was started, and you can use the receipt again. After the others you cannot start it again. The record of each start is in `~/.local/state/slimemold/clock/fork-starts/` of the account, whatever `XDG_STATE_HOME` or `HOME` says in the calling shell. Keep it: without it, a second call would start a second session on the same conversation.
 
 ## Scheduler
 

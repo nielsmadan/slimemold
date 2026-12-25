@@ -25,6 +25,7 @@ TMUX = shutil.which("tmux")
 OPERATION = "0123456789abcdef0123456789abcdef"
 FORK = "5e0c1f2a-9b34-4d56-8e71-2a3b4c5d6e7f"
 MODEL = "claude-opus-5-6[1m]"
+SERVER_PATH = "/fixture/server:/usr/bin:/bin"
 MARKER = "synthetic-marker-text"
 FOREIGN = {
     "SLIMEMOLD_LAUNCH_AGENT": "original",
@@ -80,7 +81,7 @@ class Forks:
 
     def serve(self, name: str, **more: str) -> Path:
         socket = self.sockets / name
-        env = {"HOME": str(self.site.home), "PATH": os.environ["PATH"], **SERVER_ENV, **more}
+        env = {"HOME": str(self.site.home), "PATH": SERVER_PATH, **SERVER_ENV, **more}
         command = ("-f", os.devnull, "new-session", "-d", "-s", "keeper", "sleep", "600")
         subprocess.run((str(TMUX), "-S", str(socket), *command), env=env, check=True, timeout=10)
         return socket
@@ -133,6 +134,7 @@ class Forks:
         socket: Path | None = None,
         effort: str = "high",
         path: str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> subprocess.Popen[str]:
         self.site.file("injected.json", json.dumps(self.site.injected))
         python = str(self.site.current / "bin/python")
@@ -144,6 +146,7 @@ class Forks:
                 "PATH": path or os.environ["PATH"],
                 **dict.fromkeys(FOREIGN, "caller"),
                 "FIXTURE_PASSED": "from the caller",
+                **(env or {}),
             },
             cwd=self.site.home,
             stdin=subprocess.PIPE,
@@ -168,9 +171,12 @@ class Forks:
         socket: Path | None = None,
         effort: str = "high",
         path: str | None = None,
+        env: Mapping[str, str] | None = None,
         **changes: object,
     ) -> Document:
-        begun = self.begin(*options, changes=changes, socket=socket, effort=effort, path=path)
+        begun = self.begin(
+            *options, changes=changes, socket=socket, effort=effort, path=path, env=env
+        )
         code, result = self.ended(begun)
         assert code == 0, result
         return result
@@ -197,7 +203,7 @@ class Forks:
 
     @property
     def record(self) -> Path:
-        return self.records / f"{OPERATION}.json"
+        return self.records / f"{OPERATION}.{FORK}.json"
 
     def runs(self) -> list[Document]:
         runs = self.site.home / "claude-runs"
@@ -260,7 +266,7 @@ def test_the_pane_gets_the_named_variables_of_the_tmux_server_only(forks: Forks)
     home = forks.site.home
     assert env == {
         "HOME": str(home),
-        "PATH": env["PATH"],
+        "PATH": f"{forks.site.bins}:{SERVER_PATH}",
         "SHELL": env["SHELL"],
         "USER": "fixture",
         "LANG": "en_US.UTF-8",
@@ -355,6 +361,76 @@ def test_a_changed_receipt_is_refused(forks: Forks) -> None:
     assert forks.refused(destination_model="claude-sonnet-5-6")[0] == "receipt_changed"
     assert forks.refused(hidden_context=[])[0] == "receipt_changed"
     assert len(forks.runs()) == 1
+
+
+def test_a_session_is_not_started_again_under_another_operation(forks: Forks) -> None:
+    forks.start()
+
+    assert forks.refused(operation_id="f" * 32)[0] == "receipt_changed"
+    assert len(forks.runs()) == 1
+
+
+def test_an_operation_is_not_started_again_with_another_session(forks: Forks) -> None:
+    forks.start()
+    receipt = forks.receipt()
+    other = "0d9f7c1e-4a55-4c0e-9b1f-7f2f6f0a1b2c"
+    native = Path(str(receipt["native_path"])).with_name(f"{other}.jsonl")
+    native.touch()
+
+    refused = forks.refused(session_id=other, native_path=str(native))
+
+    assert (refused[0], len(forks.runs())) == ("receipt_changed", 1)
+
+
+def test_a_caller_with_another_state_folder_finds_the_same_fork(forks: Forks) -> None:
+    first = forks.start()
+
+    again = forks.start(env={"XDG_STATE_HOME": str(forks.site.home / "elsewhere")})
+
+    assert again == {**first, "status": "already_running"}
+    assert len(forks.runs()) == 1
+
+
+@pytest.mark.parametrize("caller", ["another claude first", "a bare ssh command"])
+def test_the_pane_has_the_path_of_the_tmux_server_and_not_the_callers(
+    forks: Forks, caller: str
+) -> None:
+    site = forks.site
+    tools = Path(str(TMUX)).parent
+    first, last = 'path_first = ["~/bin"]', 'path_last = ["/usr/bin", "/bin"]'
+    named = f"path_last = {json.dumps([str(tools)])}"
+    site.write(site.toml().replace(first, "path_first = []").replace(last, named))
+    decoy = site.home / "decoy"
+    decoy.mkdir()
+    (decoy / "claude").write_text(f"#!/bin/sh\ntouch {shlex.quote(str(decoy / 'ran'))}\n")
+    (decoy / "claude").chmod(0o700)
+    server = f"{site.bins}:/fixture/server:/usr/bin:/bin"
+    path = {
+        "another claude first": f"{decoy}:{os.environ['PATH']}",
+        "a bare ssh command": "/usr/bin:/bin:/usr/sbin:/sbin",
+    }[caller]
+
+    forks.start(socket=forks.serve("server", PATH=server), path=path)
+
+    [run] = forks.runs()
+    env = run["env"]
+    assert isinstance(env, dict)
+    assert (env["PATH"], (decoy / "ran").exists()) == (
+        f"{server}:{tools}" if str(tools) not in server.split(":") else server,
+        False,
+    )
+
+
+def test_a_tmux_found_nowhere_is_refused(forks: Forks) -> None:
+    nowhere = forks.site.home / "nowhere"
+    nowhere.mkdir()
+    folders = 'path_last = ["/usr/bin", "/bin"]'
+    forks.site.write(forks.site.toml().replace(folders, "path_last = []"))
+
+    code, message = forks.refused(path=str(nowhere))
+
+    assert (code, "the launcher file names" in message) == ("tmux_unavailable", True)
+    assert not forks.record.exists()
 
 
 def test_another_tmux_server_is_refused(forks: Forks) -> None:
@@ -683,13 +759,13 @@ def test_a_start_that_waits_too_long_for_another_one_is_refused(
     tmp_path: Path, receipt: Document, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(fork_start, "LOCK_SECONDS", 0.05)
-    env = {"XDG_STATE_HOME": str(tmp_path / "state")}
-    directory = fork_start.private_directory(env)
+    monkeypatch.setattr(fork_start, "service_home", lambda: tmp_path)
+    directory = fork_start.private_directory(tmp_path)
     read = read_receipt(io.BytesIO(json.dumps(receipt).encode()))
     chosen = read_options(options(socket=tmp_path / "socket"), {}, Path("/home"))
 
     with start_lock(directory), pytest.raises(Refused) as caught:
-        fork_start.start(read, chosen, env)
+        fork_start.start(read, chosen, {})
 
     assert caught.value.code == "busy"
     with (directory / "lock").open() as lock:

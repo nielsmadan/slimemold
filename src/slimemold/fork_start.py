@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ from slimemold.attempt_origin import unique_fields
 from slimemold.clock_io import child_environment
 from slimemold.files import acquire_lock, read_file, replace_file
 from slimemold.fork_pane import ForkRecord, PaneStart, allowed, pane_environment, read_record
-from slimemold.launch_records import check_directory, clock_directory, state_home
+from slimemold.launch_records import check_directory, clock_directory
 from slimemold.launcher import StartHeld, check_start, fork_arguments, runtime_python
 from slimemold.launcher_file import CALLER_VARIABLES, TERMINAL_VARIABLES, read_launcher_file
 from slimemold.private_terminal import TerminalClient, binary, socket_id, tmux_client
@@ -250,11 +251,38 @@ class Server:
         return list(found.values())
 
 
+def with_tmux(env: Mapping[str, str], config: Path) -> Mapping[str, str]:
+    path = env.get("PATH", os.defpath)
+    if shutil.which("tmux", path=path):
+        return env
+    try:
+        file = read_launcher_file(config, service_home())
+    except LAUNCHER_ERRORS as error:
+        raise unusable_launcher(error) from None
+    search = os.pathsep.join((path, *map(str, (*file.path_first, *file.path_last))))
+    if shutil.which("tmux", path=search) is None:
+        raise Refused(
+            "tmux_unavailable",
+            "tmux is neither on your PATH nor in a directory the launcher file names",
+        )
+    return {**env, "PATH": search}
+
+
+def unusable_launcher(error: Exception) -> Refused:
+    return Refused("launcher_unusable", f"the launcher cannot start this fork: {error}")
+
+
+def fork_client(env: Mapping[str, str]) -> TerminalClient:
+    # tmux gives a new pane its client's PATH, even with -E.
+    kept = {name: value for name, value in child_environment(env).items() if name != "PATH"}
+    return tmux_client(binary("tmux", env), Path("/"), kept)
+
+
 def running_server(socket: Path, env: Mapping[str, str]) -> Server | None:
     file = socket_id(socket)
     if file is None:
         return None
-    client = tmux_client(binary("tmux", env), Path("/"), child_environment(env))
+    client = fork_client(env)
     asked = ("display-message", "-p", "#{pid} #{start_time}")
     done = client(socket, asked, time.monotonic() + TMUX_SECONDS)
     if done.returncode and done.stderr.startswith(NO_SERVER):
@@ -274,12 +302,9 @@ def start_lock(directory: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def private_directory(env: Mapping[str, str]) -> Path:
+def private_directory(account: Path) -> Path:
     try:
-        state = state_home(env)
-        if state is None:
-            raise ValueError("no state directory")
-        directory = clock_directory(state) / DIRECTORY
+        directory = clock_directory(account / ".local/state") / DIRECTORY
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         check_directory(directory)
     except (OSError, ValueError):
@@ -290,7 +315,20 @@ def private_directory(env: Mapping[str, str]) -> Path:
 
 
 def record_path(directory: Path, receipt: Receipt) -> Path:
-    return directory / f"{receipt.operation}.json"
+    return directory / f"{receipt.operation}.{receipt.session}.json"
+
+
+def started_before(directory: Path, receipt: Receipt) -> bool:
+    path = record_path(directory, receipt)
+    known = {
+        name
+        for name in os.listdir(directory)
+        if name.endswith(f".{receipt.session}.json")
+        or (name.startswith(f"{receipt.operation}.") and name.endswith(".json"))
+    }
+    if known - {path.name}:
+        raise changed_receipt()
+    return bool(known)
 
 
 def known_record(path: Path) -> ForkRecord:
@@ -300,12 +338,16 @@ def known_record(path: Path) -> ForkRecord:
     return record
 
 
+def changed_receipt() -> Refused:
+    return Refused(
+        "receipt_changed",
+        "this operation or this session was started with another receipt; nothing was started",
+    )
+
+
 def same_server(record: ForkRecord, receipt: Receipt, server: Server | None) -> Server:
     if record.receipt != receipt.digest:
-        raise Refused(
-            "receipt_changed",
-            "this operation was started with another receipt; nothing was started",
-        )
+        raise changed_receipt()
     if server is None or (record.socket, record.socket_file, record.server) != (
         str(server.socket),
         server.file,
@@ -372,9 +414,7 @@ def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) 
         if file.injector is None:
             launch.secrets(started, "claude", env)
     except LAUNCHER_ERRORS as error:
-        raise Refused(
-            "launcher_unusable", f"the launcher cannot start this fork: {error}"
-        ) from None
+        raise unusable_launcher(error) from None
     message = MESSAGE.format(original=options.original)
     arguments = fork_arguments(receipt.session, receipt.model, options.effort, notice, message)
     launcher = (str(python), "-I", "-m", "slimemold.launch", "--config", str(options.config))
@@ -448,7 +488,7 @@ def placed(
     directory: Path, receipt: Receipt, options: Options, env: Mapping[str, str]
 ) -> tuple[str, Server, ForkRecord, ForkPane]:
     path = record_path(directory, receipt)
-    known = os.path.lexists(path)
+    known = started_before(directory, receipt)
     server = running_server(options.socket, env)
     if known:
         record = known_record(path)
@@ -462,7 +502,7 @@ def placed(
 
 
 def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[str, object]:
-    directory = private_directory(env)
+    directory = private_directory(service_home())
     try:
         with start_lock(directory):
             status, server, record, pane = placed(directory, receipt, options, env)
@@ -491,7 +531,8 @@ def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[st
 def run(args: argparse.Namespace, env: Mapping[str, str], receipt: BinaryIO) -> int:
     try:
         options = read_options(args, env, service_home())
-        print(json.dumps(start(read_receipt(receipt), options, env)))
+        read = read_receipt(receipt)
+        print(json.dumps(start(read, options, with_tmux(env, options.config))))
     except Refused as refusal:
         error = {"code": refusal.code, "message": str(refusal)}
         print(json.dumps({"version": 1, "status": "refused", "error": error}))
