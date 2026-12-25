@@ -368,7 +368,7 @@ def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str
     )
     omit = {*ORIGIN_KEYS, ORIGIN_DEADLINE, "ANTIGRAVITY_CONVERSATION_ID", *METADATA}
     child = {key: value for key, value in env.items() if key not in omit}
-    child.update(HOME=str(app), XDG_STATE_HOME=str(state))
+    child.update(HOME=str(app), ANTIGRAVITY_HOME=str(app), XDG_STATE_HOME=str(state))
     if not launch.dispatched:
         child.setdefault("XDG_CONFIG_HOME", str(account / ".config"))
         child.setdefault("XDG_DATA_HOME", str(account / ".local/share"))

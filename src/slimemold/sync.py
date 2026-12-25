@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from slimemold import service_policy
 from slimemold.files import replace_file
 from slimemold.layout import HOME_KEYS, Agent, Engine, required_string, valid_name
 from slimemold.nudge import NudgeSettings, parse_nudge
@@ -71,9 +72,7 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
     base = path.absolute().parent
 
     def resolve(value: str) -> Path:
-        if account_home is not None and (value == "~" or value.startswith("~/")):
-            return account_home / value[1:].lstrip("/")
-        return base / Path(value).expanduser()
+        return base / service_policy.expand_account_home(value, account_home)
 
     paths = {key: resolve(required_string(data, key)) for key in fields}
     resolved_homes = {key: resolve(required_string(homes, key)) for key in homes}

@@ -4,6 +4,7 @@ import stat
 import sys
 import tomllib
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from os import access, fstat, getuid, lstat
 from pathlib import Path
@@ -40,6 +41,37 @@ def service_home() -> Path:
 
 def service_user() -> str:
     return pwd.getpwuid(os.getuid()).pw_name
+
+
+def _same_home(home: str, harness_home: str) -> bool:
+    left, right = Path(home), Path(harness_home)
+    if left == right:
+        return True
+    try:
+        return left.resolve() == right.resolve()
+    except OSError:
+        return False
+
+
+def account_home(env: Mapping[str, str] | None = None) -> Path:
+    source = os.environ if env is None else env
+    home = source.get("HOME")
+    harness_home = source.get("ANTIGRAVITY_HOME")
+    if home and harness_home and _same_home(home, harness_home):
+        return service_home()
+    return Path(home) if home else Path.home()
+
+
+def expand_account_home(
+    value: str,
+    home: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if value == "~" or value.startswith("~/"):
+        resolved = account_home(env) if home is None else home
+        return resolved / value[1:].lstrip("/")
+    return Path(value).expanduser()
 
 
 def policy_document(anchor: Path, owner: int, filename: str) -> dict[str, object]:

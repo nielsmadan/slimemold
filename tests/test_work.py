@@ -14,6 +14,7 @@ import pytest
 
 from dispatch_fixture import Worker, finish_worker, ready_worker
 from slimemold import (
+    cli,
     clock_install,
     pull_list,
     service_policy,
@@ -1431,3 +1432,62 @@ def test_a_command_given_an_environment_runs_in_it() -> None:
     )
 
     assert printed.stdout == "yes\n"
+
+
+def test_work_resolves_tilde_against_account_home_when_home_matches_antigravity_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(foreign))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(account / ".config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(account / ".local/state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(account / ".local/share"))
+    monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    monkeypatch.setattr(
+        terminal,
+        "command",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, json.dumps({"protocol": 1, "problems": [], "sessions": []}), ""
+        ),
+    )
+    config = account / ".config/slimemold"
+    config.mkdir(parents=True)
+    agent = account / "agents/lead"
+    agent.mkdir(parents=True)
+    (agent / "agent.toml").write_text('harness = "codex"\nmodel = "gpt"\neffort = "low"\n')
+    (config / "config.toml").write_text(
+        'agents_dir = "~/agents"\n'
+        'prompt_dir = "~/prompts"\n'
+        'wrapper_dir = "~/bin"\n'
+        'bellhop_config = "~/.config/bellhop/config.toml"\n'
+        'default_cwd = "~/work"\n'
+        "[homes]\n"
+    )
+    assert main(["work", "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert "lead" in owners(document)
+
+
+def test_clock_paths_stays_in_temporary_home_when_xdg_is_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    trial = tmp_path / "trial-home"
+    other = tmp_path / "other-antigravity"
+    monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    monkeypatch.setenv("HOME", str(trial))
+    args = cli.build_parser().parse_args(["work"])
+
+    monkeypatch.delenv("ANTIGRAVITY_HOME", raising=False)
+    paths = cli.clock_paths(args)
+    assert paths.home == trial
+    assert paths.config_home == trial / ".config"
+    assert paths.state_dir == trial / ".local/state/slimemold/clock"
+
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(other))
+    paths = cli.clock_paths(args)
+    assert paths.home == trial
+    assert paths.config_home == trial / ".config"
+    assert paths.state_dir == trial / ".local/state/slimemold/clock"

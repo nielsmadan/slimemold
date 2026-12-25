@@ -15,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 from uuid import uuid4
 
-from slimemold import claude_capture, fork_start, launch, terminal
+from slimemold import claude_capture, fork_start, launch, service_policy, terminal
 from slimemold.attach_start import FAILED, INTERRUPTED, PAUSED, REFUSED, UNAVAILABLE, Stop
 from slimemold.attempt_origin import unique_fields
 from slimemold.bindings import binding_store
@@ -125,7 +125,13 @@ def original(agent: str, bellhop_config: Path) -> Original:
         if harness != "claude":
             raise Stop(REFUSED, f"it runs on {harness}, and {ADVICE[Reason.NOT_CLAUDE]}")
         _, model, effort, prompt = entry["command"][:4]
-        found = Original(agent, model, effort, Path(prompt), Path(entry["cwd"]).expanduser())
+        found = Original(
+            agent,
+            model,
+            effort,
+            Path(prompt),
+            service_policy.expand_account_home(entry["cwd"]),
+        )
     except (OSError, ValueError, LookupError, TypeError):
         raise Stop(
             REFUSED, "its entry in Bellhop's config has no usable start command; run slimemold sync"

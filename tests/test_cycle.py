@@ -444,3 +444,15 @@ def test_the_fleets_working_places_are_the_default_and_each_agents_own(tmp_path:
         Agent("birch", "pi", "x", "low", None, "prompt"),
     ]
     assert cycle.places(tmp_path, agents) == [tmp_path, Path.home() / "elsewhere"]
+
+
+def test_places_expands_agent_cwd_tilde_against_account_home_when_home_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(foreign))
+    monkeypatch.setattr("slimemold.service_policy.service_home", lambda: account)
+    agents = [Agent("alder", "claude", "sonnet", "high", "~/elsewhere", "prompt")]
+    assert cycle.places(tmp_path, agents) == [tmp_path, account / "elsewhere"]

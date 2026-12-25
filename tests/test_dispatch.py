@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import cli
+from slimemold import cli, provider_record, service_policy
 from slimemold.dispatch import MAX_BRIEF_BYTES, NAME, Request, read_brief, record_request
 
 REQUEST = Request("widgets", "fix-title", "widgets-lead", "routine", "Fix the title.\n")
@@ -138,3 +139,44 @@ def test_corrupt_receipt_is_refused_on_retry(tmp_path: Path) -> None:
         db.execute("UPDATE requests SET receipt = 'broken'")
     with pytest.raises(ValueError, match="invalid dispatch receipt"):
         record_request(tmp_path, REQUEST)
+
+
+def test_dispatch_profile_check_resolves_tilde_against_account_home_when_home_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(foreign))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(account / ".config"))
+    monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
+    config = account / ".config/slimemold"
+    (account / "agents/spores").mkdir(parents=True)
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir="~/agents"\nprompt_dir="~/prompts"\nwrapper_dir="~/bin"\n'
+        'bellhop_config="~/.config/bellhop/config.toml"\ndefault_cwd="~/work"\n'
+        '[homes]\ncodex="~/homes/codex"\n'
+    )
+    (account / "agents/spores/profiles.toml").write_text(
+        '[routine]\nharness="claude"\nmodel="opus"\neffort="high"\n'
+        '[other]\nharness="codex"\nmodel="mini"\neffort="low"\n'
+    )
+    provider_record.save(
+        config,
+        provider_record.Record(
+            out={
+                "openai": provider_record.Outage(
+                    int(time.time()) + 3600, int(time.time()) - 60, "test"
+                )
+            },
+            moved={},
+            waiting={},
+            returned=(),
+        ),
+    )
+    brief = tmp_path / "brief"
+    brief.write_text(REQUEST.brief)
+    assert cli.main(dispatch_args(tmp_path, brief)) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "waiting"

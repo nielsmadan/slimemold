@@ -22,6 +22,7 @@ from slimemold import (
     service_policy,
     spore_start,
 )
+from slimemold.clock_io import child_environment
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
 from slimemold.layout import Engine
@@ -142,6 +143,52 @@ def test_a_worker_is_not_started_while_the_provider_of_its_profile_is_out(tmp_pa
         ValueError, match=r"openai is out until .*; profiles that can be used: large"
     ):
         launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
+
+
+def test_launcher_for_resolves_tilde_against_account_home_when_home_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(foreign))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(account / ".config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
+    monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
+    config = account / ".config/slimemold"
+    (account / "agents/spores").mkdir(parents=True)
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir="~/agents"\nprompt_dir="~/prompts"\nwrapper_dir="~/bin"\n'
+        'bellhop_config="~/.config/bellhop/config.toml"\ndefault_cwd="~/work"\n'
+        '[homes]\ncodex="~/homes/codex"\n'
+    )
+    (account / "agents/spores/profiles.toml").write_text(
+        '[normal]\nharness="codex"\nmodel="mini"\neffort="low"\n'
+        '[large]\nharness="claude"\nmodel="opus"\neffort="high"\n'
+    )
+    record(config, "openai")
+    env = child_environment(
+        {
+            "HOME": str(foreign),
+            "ANTIGRAVITY_HOME": str(foreign),
+            "XDG_CONFIG_HOME": str(account / ".config"),
+        }
+    )
+    with pytest.raises(
+        ValueError, match=r"openai is out until .*; profiles that can be used: large"
+    ):
+        launcher_for(tmp_path, env, REQUEST, "attempt")
+
+    receipt = record_request(tmp_path / "state/slimemold/clock", REQUEST)
+    assert cli.main(["spore", "start", receipt]) == 1
+    assert "profiles that can be used: large" in capsys.readouterr().err
 
 
 def test_first_start_creates_the_configured_private_runtime(tmp_path: Path) -> None:

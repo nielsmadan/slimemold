@@ -547,7 +547,7 @@ def clock_paths(args: argparse.Namespace) -> ClockPaths:
         env = {"HOME": str(home), "PATH": os.defpath, "LANG": "en_US.UTF-8"}
         alert_command = None
     else:
-        home, env = Path.home(), child_environment(os.environ)
+        home, env = service_policy.account_home(os.environ), child_environment(os.environ)
         alert_command = os.environ.get(clock_install.ALERT_COMMAND)
     config_home = Path(env.get("XDG_CONFIG_HOME") or home / ".config")
     state_home = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
@@ -741,7 +741,7 @@ def run_health(args: argparse.Namespace) -> int:
         noted = [f"history row {p.seq}: {p.message}" for p in page.problems[:PROBLEM_LIMIT]]
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
-    home = Path.home()
+    home = service_policy.account_home(os.environ)
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     if link_warning := antigravity_ends.health_warning(config_home, home):
         noted.append(link_warning)
@@ -766,7 +766,7 @@ def run_health(args: argparse.Namespace) -> int:
 
 
 def run_selfcheck(args: argparse.Namespace) -> int:
-    home = Path.home()
+    home = service_policy.account_home(os.environ)
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     state_home = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
     config = args.config or config_home / "slimemold/config.toml"

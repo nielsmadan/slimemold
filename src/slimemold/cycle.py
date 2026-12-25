@@ -119,7 +119,10 @@ def unsaved(found: Sequence[Tree]) -> list[Tree]:
 
 
 def places(default_cwd: Path, agents: Sequence[Agent]) -> list[Path]:
-    return [default_cwd, *(Path(agent.cwd).expanduser() for agent in agents if agent.cwd)]
+    return [
+        default_cwd,
+        *(service_policy.expand_account_home(agent.cwd) for agent in agents if agent.cwd),
+    ]
 
 
 def holding(path: object, branch: object, changed: object, unpushed: object) -> str:
