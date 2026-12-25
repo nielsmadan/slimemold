@@ -3,7 +3,7 @@ import json
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -815,16 +815,21 @@ def requested_checks(node: Mapping[str, object], *, withheld: bool) -> str | Non
     commits = node.get("commits")
     if commits is None:
         return None
-    nodes = commits["nodes"]  # type: ignore[index]
+    if (
+        not isinstance(commits, Mapping)
+        or not isinstance(nodes := commits.get("nodes"), Sequence)
+        or isinstance(nodes, str)
+    ):
+        return WITHHELD
+    first = nodes[0] if nodes else None
+    commit = first.get("commit") if isinstance(first, Mapping) else None
     if not nodes:
         return None
-    rolled = nodes[0]["commit"]["statusCheckRollup"]
-    if rolled is None:
-        return None
-    state = rolled["state"]
-    if state not in CHECKS:
-        raise Unexpected("unknown check state")
-    return str(state)
+    if not isinstance(commit, Mapping):
+        return WITHHELD
+    rolled = commit.get("statusCheckRollup")
+    state = rolled.get("state") if isinstance(rolled, Mapping) else None
+    return None if rolled is None else (str(state) if state in CHECKS else WITHHELD)
 
 
 def requested(

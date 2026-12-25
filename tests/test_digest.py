@@ -8,6 +8,7 @@ import pytest
 from slimemold import cli, reviewed_merges
 from slimemold.alerts import Alert, Retained
 from slimemold.digest import (
+    LINE,
     DigestSettings,
     Pending,
     Progress,
@@ -24,6 +25,7 @@ from slimemold.digest import (
     read,
     save_progress,
     section,
+    waiting_line,
 )
 from slimemold.updates import Entry, Leftover
 
@@ -576,3 +578,19 @@ def test_two_message_digest_settles_report_when_only_first_message_is_undelivera
     done = load_progress(state / "digest.json")
     assert done is not None and done.pending is None
     assert done.seen == seen_data
+
+
+def test_waiting_line_shows_reason_for_pull_within_line_limit() -> None:
+    item = {
+        "kind": "pull",
+        "key": "owner/unwatched#7",
+        "title": "Update dependency " + "x" * 180,
+        "url": "https://github.com/owner/unwatched/pull/7",
+        "owner": None,
+        "since": "2026-12-20T08:00:00Z",
+        "reason": "checks fail; nobody is assigned",
+    }
+    line = waiting_line(item, NOW)
+    assert len(line) <= LINE
+    assert "(checks fail; nobody is assigned)" in line
+    assert "https://github.com/owner/unwatched/pull/7" in line

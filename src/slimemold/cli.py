@@ -2884,7 +2884,7 @@ def collect_waiting(config: Path, delivery: PollDelivery, sink: Sink, deadline: 
         failed=unanswered,
         before=before.search,
         now=now,
-        watched=(repo.slug for repo in settings.repos),
+        context=(settings, pulls),
     )
     search = replace(search, items=waiting.owned(search.items, settings, pulls))
     tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)

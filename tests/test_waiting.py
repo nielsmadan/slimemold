@@ -859,12 +859,20 @@ def test_search_part_combines_multiple_tokens_order_independently(reverse: bool)
         )
     )
     answers = (second, first) if reverse else (first, second)
+    settings = poll.Settings(
+        "bot",
+        "rev",
+        "keeper",
+        "alerts",
+        {},
+        (poll.Repo("o/project", "lead-a", (), "steward", ()),),
+    )
     part = waiting.search_part(
         answers,
         failed=False,
         before=waiting.Part(),
         now=NOW,
-        watched=("o/project",),
+        context=(settings, {}),
     )
     assert [(item.key, item.reason) for item in part.items] == [
         ("o/unwatched#4", waiting.FAILING_CHECKS)
@@ -888,3 +896,69 @@ def test_listed_items_excludes_drafts_and_failing_or_running_checks(waits: Waits
         )
     }
     assert [item.key for item in waiting.listed_items(settings, stored)] == ["o/project#4"]
+
+
+def test_watched_repo_uses_stored_poll_checks_and_ignored_status() -> None:
+    settings = poll.Settings(
+        "bot",
+        "rev",
+        "keeper",
+        "alerts",
+        {},
+        (
+            poll.Repo("o/plain", "lead-a", (), "steward", ()),
+            poll.Repo(
+                "o/ignored",
+                "lead-b",
+                (),
+                "steward",
+                (),
+                ignored_status=poll.CommitStatus("ci/lint", "lint failed"),
+            ),
+        ),
+    )
+    stored = {
+        "o/plain": pull_list.Entry(
+            NOW,
+            True,
+            (pull(1, "Could not start", state="open", checks="failing"),),
+        ),
+        "o/ignored": pull_list.Entry(
+            NOW,
+            True,
+            (pull(2, "Only ignored red", state="open", checks="passing"),),
+        ),
+    }
+    answers = (
+        Requests(
+            (
+                requested(1, repo="o/plain", checks=None),
+                requested(2, repo="o/ignored", checks="FAILURE"),
+                requested(3, repo="o/plain", checks="FAILURE"),
+                requested(4, repo="o/ignored", checks="FAILURE"),
+            )
+        ),
+    )
+    part = waiting.search_part(
+        answers, failed=False, before=waiting.Part(), now=NOW, context=(settings, stored)
+    )
+    assert [item.key for item in part.items] == ["o/ignored#2", "o/ignored#4"]
+
+
+def test_search_treats_odd_commit_or_unknown_rollup_as_withheld_for_that_pr_only() -> None:
+    odd_commit = {**node(1), "commits": {"nodes": [{"commit": None}]}}
+    null_commit_node = {**node(2), "commits": {"nodes": [None]}}
+    unknown_state = {
+        **node(3),
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "WEIRD"}}}]},
+    }
+    normal = node(4, checks="SUCCESS")
+    _, send = replying(found([odd_commit, null_commit_node, unknown_state, normal]))
+    answer = github.review_requests("keeper", "secret", send)
+    assert answer.partial is False
+    assert [(r.number, r.checks) for r in answer.found] == [
+        (1, poll.WITHHELD),
+        (2, poll.WITHHELD),
+        (3, poll.WITHHELD),
+        (4, "SUCCESS"),
+    ]

@@ -162,12 +162,38 @@ def search_tokens(
     return tuple(dict.fromkeys(tokens)), tuple(missing)
 
 
-def request_item(found: github.Requested, watched: frozenset[str] = frozenset()) -> Item | None:
+def stored_checks_map(
+    stored: Mapping[str, pull_list.Entry],
+) -> dict[tuple[str, int], str]:
+    return {
+        (slug.lower(), pull.number): pull.checks
+        for slug, entry in stored.items()
+        for pull in entry.pulls
+        if pull.state in pull_list.OPEN
+    }
+
+
+def request_item(
+    found: github.Requested,
+    watched: frozenset[str] = frozenset(),
+    *,
+    repos: Mapping[str, poll.Repo] = {},
+    stored_checks: Mapping[tuple[str, int], str] = {},
+) -> Item | None:
     if found.draft:
         return None
-    is_watched = found.repo.lower() in watched
-    if is_watched and (found.checks in poll.FAILED or found.checks in pull_list.RUNNING):
-        return None
+    slug = found.repo.lower()
+    repo = repos.get(slug)
+    is_watched = repo is not None or slug in watched
+    if is_watched:
+        judged = stored_checks.get((slug, found.number))
+        if judged is not None:
+            if judged in ("failing", "running"):
+                return None
+        elif found.checks in pull_list.RUNNING or (
+            found.checks in poll.FAILED and (repo is None or repo.ignored_status is None)
+        ):
+            return None
     reason = FAILING_CHECKS if (not is_watched and found.checks in poll.FAILED) else None
     at = work.updated_time(found.requested_at)
     return Item(
@@ -221,13 +247,21 @@ def search_part(
     failed: bool,
     before: Part,
     now: int,
-    watched: Iterable[str] = (),
+    context: tuple[Settings, Mapping[str, pull_list.Entry]] | None = None,
 ) -> Part:
-    watched_repos = frozenset(slug.lower() for slug in watched)
+    repos = {repo.slug.lower(): repo for repo in context[0].repos} if context else {}
+    stored_checks = stored_checks_map(context[1]) if context else {}
     items = tuple(
         item
         for found in combined_requests(answers)
-        if (item := request_item(found, watched_repos)) is not None
+        if (
+            item := request_item(
+                found,
+                repos=repos,
+                stored_checks=stored_checks,
+            )
+        )
+        is not None
     )
     problems = (
         *([SEARCH_CUT] if any(answer.cut for answer in answers) else []),

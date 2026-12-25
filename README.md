@@ -537,7 +537,7 @@ at = "08:00"
 sample = "~/team/notes/sample.md"
 ```
 
-`room` is the destination and `at` the local time from which the day's digest may go out. `next` is optional, and its paths are absolute or under `~/`. Old `backlog` and `watch` keys are ignored and reported once per digest built. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>`.
+`room` is the destination and `at` the local time from which the day's digest may go out. `next` is optional, and its paths are absolute or under `~/`. Old `backlog` and `watch` keys are ignored and reported once per digest built. The digest uses the [same sender as alerts](#alerts), with the key `slimemold-digest-<date>` (and `slimemold-digest-<date>-report` when split into two messages).
 
 At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
@@ -583,7 +583,7 @@ The observer uses Hooklinesinker status records, not transcript contents. Bellho
 
 Before rolling back to a build without this option, remove `rate_limit_sessions` from `digest.toml` and keep `digest.json`; a saved digest retains its text.
 
-Before a digest is sent, its key, room, text and the state it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading notes again. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up and the event names the key. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
+Before a digest is sent, its key, room, text and the state it accounts for are saved. A saved digest is sent as it is, without rerunning list commands or reading notes again. Before rolling back to an older build, let a digest saved as two messages go out first, or the older build drops the report. A digest that cannot be sent is reported as a `digest` error event on stderr and the saved one is sent again, unchanged, at the next run. The day on which a digest finally goes through counts as that day's digest, so one delivered late the next morning is not followed by a second at `at`. When the sender reports that a digest can never be delivered, the day is given up and the event names the key. It never changes the exit status of the `nudge`. No digest goes out from a run in which the installed service policy could not be read. Removing `digest.toml` removes `digest.json`.
 
 `digest-tasks.json` keeps SHA-256 digests of finished UIDs in the clock state directory. After the first baseline, only UIDs printed in a delivered digest enter its reported list. A retry uses the saved message and sender key. As with other digest sections, a final uncertain sender receipt counts as reported because the message may have arrived.
 

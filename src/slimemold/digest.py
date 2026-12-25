@@ -316,9 +316,10 @@ def waiting_line(item: Mapping[str, Any], now: datetime) -> str:
     start = f"- {age(item['since'], now)}: {item['key']}"
     link = item["url"]
     end = f" {link}" if link and len(link) <= LINKED else ""
-    room = max(LINE - len(start) - len(end) - 1, SHORTEST_TITLE)
+    reason = f" ({item['reason']})" if item["kind"] == "pull" and item.get("reason") else ""
+    room = max(LINE - len(start) - len(reason) - len(end) - 1, SHORTEST_TITLE)
     title = cut(item["title"].replace("`", ""), room)
-    return f"{start} {title}{end}"
+    return cut(f"{start} {title}{reason}{end}", LINE)
 
 
 def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
