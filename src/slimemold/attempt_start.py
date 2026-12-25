@@ -38,7 +38,7 @@ from slimemold.attempt_readiness import (
 from slimemold.codex_transport import control_path, terminal_socket
 from slimemold.dispatch import Request, begin_attempt, transaction
 from slimemold.launch_records import Kind, dispatch_roles
-from slimemold.layout import valid_name
+from slimemold.layout import Engine, valid_name
 from slimemold.leftover_sessions import Generation, LaunchKey, member, member_files
 from slimemold.origin_terminal import TerminalWitness
 from slimemold.self_exit import ancestors, processes
@@ -60,13 +60,6 @@ CREATE TABLE attempt_roots (
 
 
 @dataclass(frozen=True)
-class Profile:
-    harness: str
-    model: str
-    effort: str
-
-
-@dataclass(frozen=True)
 class LaunchPlan:
     server: tuple[str, ...]
     terminal: tuple[str, ...]
@@ -79,7 +72,7 @@ type ObserveOrigin = Callable[[tuple[str, ...], Mapping[str, str], int], Termina
 
 @dataclass(frozen=True)
 class FleetLauncher:
-    profiles: Mapping[str, Profile]
+    profiles: Mapping[str, Engine]
     role: Path
     runtime: Path
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
@@ -106,7 +99,7 @@ class PreparedOrigin:
     observe: ObserveOrigin
 
 
-def wrapper_args(request: Request, profile: Profile, role: Path) -> tuple[tuple[str, ...], str]:
+def wrapper_args(request: Request, profile: Engine, role: Path) -> tuple[tuple[str, ...], str]:
     if (
         not role.is_absolute()
         or not valid_name(role.stem)
@@ -130,7 +123,7 @@ def wrapper_args(request: Request, profile: Profile, role: Path) -> tuple[tuple[
 def plan(  # noqa: PLR0913
     request: Request,
     attempt_id: str,
-    profile: Profile,
+    profile: Engine,
     role: Path,
     runtime: Path,
     *,

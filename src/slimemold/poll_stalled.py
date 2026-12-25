@@ -11,12 +11,11 @@ from pathlib import Path
 
 from slimemold import task_list, terminal, work
 from slimemold.alerts import counted
+from slimemold.files import read_file, replace_file
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
 from slimemold.poll_delivery import MORE, TRIES
 from slimemold.poll_memory import Notice, pending_notice
-from slimemold.sync import replace_file
 
 CONFIG = "stalled-tasks.toml"
 NAME = "poll-stalled-tasks.json"

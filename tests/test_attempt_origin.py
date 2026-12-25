@@ -28,16 +28,16 @@ from slimemold.attempt_snapshot import read_snapshot
 from slimemold.attempt_start import (
     FleetLauncher,
     ObserveOrigin,
-    Profile,
     StartResult,
     advance_startup,
     recorded_start,
     start_for_readiness,
 )
 from slimemold.dispatch import Request, begin_attempt, record_request, table_exists, transaction
+from slimemold.files import replace_file
+from slimemold.layout import Engine
 from slimemold.leftover_sessions import Generation
 from slimemold.origin_terminal import TerminalWitness
-from slimemold.sync import replace_file
 
 REQUEST = Request("sample", "origin", "lead", "candidate", "Sample startup instructions.")
 
@@ -93,7 +93,7 @@ def attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AttemptFixture:
         lambda: service_policy.StartDecision("allowed", "test"),
     )
     launcher = FleetLauncher(
-        {"candidate": Profile("antigravity", "fixture", "medium")}, role, cwd, refuse_observation
+        {"candidate": Engine("antigravity", "fixture", "medium")}, role, cwd, refuse_observation
     )
     return AttemptFixture(cwd, state, receipt, aid, int(time.time()) + 60, launcher)
 
@@ -382,7 +382,7 @@ def test_drop_during_preparation_prevents_origin_start(attempt: AttemptFixture) 
 def test_origin_start_refuses_wrong_harness(attempt: AttemptFixture) -> None:
     f = attempt
     other = replace(
-        f.launcher, profiles={REQUEST.profile: Profile("pi", "provider/model", "medium")}
+        f.launcher, profiles={REQUEST.profile: Engine("pi", "provider/model", "medium")}
     )
     with pytest.raises(ValueError, match="invalid managed original-session launcher"):
         replace(f, launcher=other).start(refuse_observation)

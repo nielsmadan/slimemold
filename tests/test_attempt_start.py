@@ -27,10 +27,11 @@ from slimemold import (
 from slimemold.attempt_exit import remaining_processes
 from slimemold.attempt_members import PinnedLaunch, ProcessPin, recover_launch
 from slimemold.attempt_snapshot import read_snapshot
-from slimemold.attempt_start import FleetLauncher, Profile, StartResult
+from slimemold.attempt_start import FleetLauncher, StartResult
 from slimemold.clock_io import JSON
 from slimemold.dispatch import NAME, Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
+from slimemold.layout import Engine
 from slimemold.self_exit import processes
 
 REQUEST = Request(
@@ -109,7 +110,7 @@ class Fixture:
 
     def launcher(self, harness: str) -> FleetLauncher:
         return FleetLauncher(
-            {"routine": Profile(harness, "vendor/model", "medium")},
+            {"routine": Engine(harness, "vendor/model", "medium")},
             self.role,
             self.directory,
             self.spawn,

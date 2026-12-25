@@ -1,11 +1,23 @@
 import re
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+HARNESS_PROVIDERS = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 APPROVAL = Path("APPROVAL.md")
+
+
+@dataclass(frozen=True)
+class Engine:
+    harness: str
+    model: str
+    effort: str
+
+    @property
+    def provider(self) -> str:
+        return HARNESS_PROVIDERS.get(self.harness) or self.model.partition("/")[0]
 
 
 @dataclass(frozen=True)
@@ -20,6 +32,15 @@ class Agent:
     keepalive: bool = False
     wake: str | None = None
     group: str | None = field(default=None, compare=False)
+    alternative: Engine | None = None
+
+    @property
+    def own(self) -> Engine:
+        return Engine(self.harness, self.model, self.effort)
+
+    @property
+    def engines(self) -> tuple[Engine, ...]:
+        return (self.own,) if self.alternative is None else (self.own, self.alternative)
 
 
 def valid_name(name: str) -> bool:
@@ -42,6 +63,30 @@ def daily_time(data: Mapping[str, object], key: str) -> str | None:
     return value
 
 
+def parse_engine(
+    data: Mapping[str, object], harnesses: Collection[str] = tuple(HOME_KEYS)
+) -> Engine:
+    harness = required_string(data, "harness")
+    if harness not in harnesses:
+        raise ValueError(f"unknown harness: {harness!r}")
+    model = required_string(data, "model")
+    if harness == "pi" and not re.fullmatch(r"[^/\s]+/\S+", model):
+        raise ValueError("Pi model must include provider/model")
+    return Engine(harness, model, required_string(data, "effort"))
+
+
+def parse_alternative(value: object, own: Engine) -> Engine:
+    if not isinstance(value, dict) or value.keys() != {"harness", "model", "effort"}:
+        raise ValueError("alternative: expected a table of harness, model and effort")
+    try:
+        engine = parse_engine(value)
+    except ValueError as exc:
+        raise ValueError(f"alternative: {exc}") from exc
+    if engine.provider == own.provider:
+        raise ValueError(f"alternative: is on the agent's own provider, {own.provider}")
+    return engine
+
+
 def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Agent:
     if not valid_name(name):
         raise ValueError(f"invalid agent name: {name!r}")
@@ -54,15 +99,10 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
         "restart",
         "keepalive",
         "wake",
+        "alternative",
     }:
         raise ValueError(f"unknown agent keys: {', '.join(sorted(unknown))}")
-    harness = required_string(data, "harness")
-    if harness not in HOME_KEYS:
-        raise ValueError(f"unknown harness: {harness!r}")
-    model = required_string(data, "model")
-    if harness == "pi" and not re.fullmatch(r"[^/\s]+/\S+", model):
-        raise ValueError("Pi model must include provider/model")
-    effort = required_string(data, "effort")
+    own = parse_engine(data)
     restart, wake = (daily_time(data, key) for key in ("restart", "wake"))
     keepalive = data.get("keepalive", False)
     if keepalive is not True and keepalive is not False:
@@ -72,7 +112,18 @@ def parse_agent(name: str, manifest: str, layers: list[tuple[Path, str]]) -> Age
     cwd = required_string(data, "cwd") if "cwd" in data else None
     prompt = "\n\n".join(f"# {path.as_posix()}\n\n{body.rstrip()}" for path, body in layers)
     return Agent(
-        name, harness, model, effort, cwd, prompt + "\n" if layers else "", restart, keepalive, wake
+        name,
+        own.harness,
+        own.model,
+        own.effort,
+        cwd,
+        prompt + "\n" if layers else "",
+        restart,
+        keepalive,
+        wake,
+        alternative=(
+            parse_alternative(data["alternative"], own) if "alternative" in data else None
+        ),
     )
 
 

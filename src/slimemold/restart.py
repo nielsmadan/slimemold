@@ -118,6 +118,7 @@ class Known:
     agents: Sequence[Agent]
     allowed: frozenset[str]
     running: frozenset[str]
+    holds: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -205,7 +206,9 @@ def known_now(agents: Sequence[Agent], allowed: frozenset[str], look: Look) -> K
     return Known(agents, allowed, running(listed(bindings)[0], table))
 
 
-def scope_of_one(agent: str, earlier: Round | None) -> Scope:
+def scope_of_one(agent: str, earlier: Round | None, hold: str | None = None) -> Scope:
+    if hold is not None:
+        return Scope((), (Done(agent, "not restarted", hold),), False, earlier)
     return Scope(((agent,),), (), False, earlier, frozenset({agent}))
 
 
@@ -230,6 +233,8 @@ def scope_of_all(
     for agent in known.agents:
         if agent.name not in known.allowed:
             settled.append(Done(agent.name, "left out", f"it {NOT_ALLOWED}"))
+        elif agent.name in known.holds:
+            settled.append(Done(agent.name, "left out", known.holds[agent.name]))
         elif agent.name in fresh:
             settled.append(Done(agent.name, "already restarted", "earlier in this restart"))
         elif agent.name in known.running or left_down(agent.name):
@@ -557,6 +562,9 @@ class Group:
                 outcome = Outcome("deferred", reason)
                 break
             try:
+                if reason := self.dispatch.backend.provider_hold(agent):
+                    outcome = Outcome("deferred", reason)
+                    break
                 outcome = self.dispatch.reconcile(work, console.now)
             except JOB_ERRORS as exc:
                 outcome = Outcome("error", str(exc))

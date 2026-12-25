@@ -9,11 +9,10 @@ from typing import Literal
 
 from slimemold.alerts import Alert, lock
 from slimemold.events import printable
+from slimemold.files import read_file, replace_file
 from slimemold.health import DAY
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
 from slimemold.poll_delivery import FAILED
-from slimemold.sync import replace_file
 
 CONFIG = "alert-copies.toml"
 STATE = "alert-copies.json"

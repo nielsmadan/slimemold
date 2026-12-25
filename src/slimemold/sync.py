@@ -1,12 +1,13 @@
 import json
 import os
-import tempfile
 import tomllib
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from slimemold.layout import HOME_KEYS, Agent, load_agents, required_string, valid_name
+from slimemold.files import replace_file
+from slimemold.layout import HOME_KEYS, Agent, Engine, required_string, valid_name
 from slimemold.nudge import NudgeSettings, parse_nudge
 
 BEGIN = "# BEGIN slimemold managed agents"
@@ -105,26 +106,41 @@ def prompt_path(settings: Settings, agent: Agent) -> Path:
     return settings.prompt_dir / f"{agent.name}.md"
 
 
-def render_agent(agent: Agent, settings: Settings) -> str:
-    home = settings.homes.get(agent.harness)
-    if home is None:
-        raise ValueError(f"{agent.name}: missing homes.{agent.harness}")
+def home_variables(agent: Agent, settings: Settings) -> str:
+    homes = {}
+    for harness in dict.fromkeys(engine.harness for engine in agent.engines):
+        home = settings.homes.get(harness)
+        if home is None:
+            raise ValueError(f"{agent.name}: missing homes.{harness}")
+        homes[HOME_KEYS[harness]] = home
+    return ", ".join(f"{key} = {quoted(home)}" for key, home in homes.items())
+
+
+def launch_lines(agent: Agent, settings: Settings, engine: Engine) -> list[str]:
     command = [
-        str(settings.wrapper_dir / f"fleet-{agent.harness}"),
-        agent.model,
-        agent.effort,
+        str(settings.wrapper_dir / f"fleet-{engine.harness}"),
+        engine.model,
+        engine.effort,
         str(prompt_path(settings, agent)),
     ]
-    lines = [
-        f"[agents.{agent.name}]",
-        f"harness = {quoted(agent.harness)}",
-        f"cwd = {quoted(agent.cwd or settings.default_cwd)}",
+    server = [f"server_command = {json.dumps([*command, 'app-server'], ensure_ascii=False)}"]
+    return [
         f"command = {json.dumps(command, ensure_ascii=False)}",
-        f"env = {{ {HOME_KEYS[agent.harness]} = {quoted(home)} }}",
+        *(server if engine.harness == "codex" else []),
     ]
-    if agent.harness == "codex":
-        lines.append(f"server_command = {json.dumps([*command, 'app-server'], ensure_ascii=False)}")
-    return "\n".join(lines)
+
+
+def render_agent(agent: Agent, settings: Settings, engine: Engine | None) -> str:
+    return "\n".join(
+        [
+            f"[agents.{agent.name}]",
+            f"harness = {quoted((engine or agent.own).harness)}",
+            f"cwd = {quoted(agent.cwd or settings.default_cwd)}",
+            *([] if engine is None else launch_lines(agent, settings, engine)),
+            # Bellhop reaches a live session through these homes, whichever engine started it.
+            f"env = {{ {home_variables(agent, settings)} }}",
+        ]
+    )
 
 
 def merge_config(existing: str, entries: list[str]) -> str:
@@ -145,28 +161,6 @@ def merge_config(existing: str, entries: list[str]) -> str:
             raise ValueError("unpaired or repeated slimemold markers in bellhop config")
     tomllib.loads(result)
     return result
-
-
-def replace_file(path: Path, contents: str, *, durable: bool = False) -> None:
-    if path.is_symlink():
-        raise ValueError(f"refusing to replace symlink: {path}")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(contents)
-            if durable:
-                f.flush()
-                os.fsync(f.fileno())
-        os.replace(temp, path)
-        if durable:
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-    finally:
-        Path(temp).unlink(missing_ok=True)
 
 
 def daily(time: str) -> str:
@@ -393,8 +387,24 @@ def check_output_collisions(outputs: list[tuple[str, Path]]) -> None:
             check_output_group(parents[identity], group)
 
 
-def synchronize(settings: Settings) -> list[str]:
-    agents = load_agents(settings.agents_dir)
+@dataclass(frozen=True)
+class Rendering:
+    settings: Settings
+    agents: Sequence[Agent]
+    bellhop: str | None
+
+    def write(self) -> None:
+        for agent in self.agents:
+            replace_file(prompt_path(self.settings, agent), agent.prompt)
+        if self.bellhop is not None:
+            replace_file(self.settings.bellhop_config, self.bellhop)
+        if self.settings.schedule_file is not None:
+            replace_file(self.settings.schedule_file, render_schedule(list(self.agents)))
+
+
+def render(
+    settings: Settings, agents: Sequence[Agent], engine: Callable[[Agent], Engine | None]
+) -> Rendering:
     path = settings.bellhop_config
     outputs = [("bellhop config", path)]
     outputs.extend((f"prompt {agent.name}", prompt_path(settings, agent)) for agent in agents)
@@ -408,7 +418,7 @@ def synchronize(settings: Settings) -> list[str]:
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError(f"expected a regular bellhop config: {path}")
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
-    merged = merge_config(existing, [render_agent(a, settings) for a in agents])
+    merged = merge_config(existing, [render_agent(a, settings, engine(a)) for a in agents])
     schedule = settings.schedule_file
     if schedule is not None and (
         schedule.is_symlink()
@@ -421,10 +431,4 @@ def synchronize(settings: Settings) -> list[str]:
         )
     ):
         raise ValueError(f"refusing to overwrite unmanaged schedule: {schedule}")
-    for agent in agents:
-        replace_file(prompt_path(settings, agent), agent.prompt)
-    if merged != existing:
-        replace_file(path, merged)
-    if schedule is not None:
-        replace_file(schedule, render_schedule(agents))
-    return [a.name for a in agents]
+    return Rendering(settings, agents, None if merged == existing else merged)

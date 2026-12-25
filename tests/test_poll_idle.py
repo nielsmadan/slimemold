@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from poll_worker_fixture import ATTEMPT, Field, row, snap
+from provider_fixture import record, waits
 from rules_fixture import install_list
 from slimemold import cli, poll_idle, service_policy
 from slimemold.clock_io import ServiceError, Services
@@ -264,9 +265,10 @@ def test_stored_receipt(clock: Clock) -> None:
     assert clock.asked == ["cb_0123456789ab"]
 
 
-@pytest.mark.parametrize("reason", ["paused", "restart-window"])
+@pytest.mark.parametrize("reason", ["paused", "restart-window", "provider-out"])
 def test_clock_holds_then_sends(clock: Clock, reason: str, monkeypatch: pytest.MonkeyPatch) -> None:
     clock.service(monkeypatch)
+    waits(clock.sync.parent, *(["lead"] if reason == "provider-out" else []))
     decision = service_policy.StartDecision("paused" if reason == "paused" else "allowed", "")
     monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
     jobs = [Job("lead", "restart", Cron.parse("* * * * *"))] if reason == "restart-window" else []
@@ -276,6 +278,7 @@ def test_clock_holds_then_sends(clock: Clock, reason: str, monkeypatch: pytest.M
     assert [n.tries for n in clock.ledger().pending] == [0]
     decision = service_policy.StartDecision("allowed", "")
     jobs.clear()
+    record(clock.sync.parent)
     assert cli.main(["poll", "--as-clock", "--apply"]) == 0
     assert clock.dms == [("lead", TEXT)]
 

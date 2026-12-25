@@ -40,7 +40,7 @@ def team(minutes_ago: float) -> list[Member]:
 
 
 def test_nudges_the_first_member_once_everyone_has_been_idle_long_enough() -> None:
-    decision = decide(SETTINGS, State(), team(20), NOW, restarting=False)
+    decision = decide(SETTINGS, State(), team(20), NOW, restarting=False, held=frozenset())
     assert (decision.status, decision.target) == ("sent", "enki")
     assert decision.state == State(
         last_nudge=NOW, nudged="enki", backoff_minutes=30, turn=1, quiet_since=NOW
@@ -48,13 +48,15 @@ def test_nudges_the_first_member_once_everyone_has_been_idle_long_enough() -> No
 
 
 def test_waits_while_the_team_has_been_idle_for_less_than_the_threshold() -> None:
-    decision = decide(SETTINGS, State(), team(5), NOW, restarting=False)
+    decision = decide(SETTINGS, State(), team(5), NOW, restarting=False, held=frozenset())
     assert (decision.status, decision.target) == ("waiting", None)
 
 
 def test_holds_off_while_any_member_is_working() -> None:
     members = [*team(30)[:2], Member("lu-ban", working=True, active_at=NOW)]
-    decision = decide(SETTINGS, State(backoff_minutes=60), members, NOW, restarting=False)
+    decision = decide(
+        SETTINGS, State(backoff_minutes=60), members, NOW, restarting=False, held=frozenset()
+    )
     assert decision.status == "busy"
     assert decision.state.backoff_minutes is None
 
@@ -62,7 +64,7 @@ def test_holds_off_while_any_member_is_working() -> None:
 def test_the_nudged_member_answering_keeps_the_backoff() -> None:
     state = State(last_nudge=NOW - 2 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
     members = [Member("enki", working=True, active_at=NOW), idle("brigid", 40), idle("lu-ban", 40)]
-    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    decision = decide(SETTINGS, state, members, NOW, restarting=False, held=frozenset())
     assert decision.status == "busy"
     assert decision.state.backoff_minutes == 30
 
@@ -70,11 +72,16 @@ def test_the_nudged_member_answering_keeps_the_backoff() -> None:
 def test_rotates_and_doubles_the_wait_up_to_the_ceiling_when_nothing_happens() -> None:
     state = State(last_nudge=NOW - 31 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
     members = [idle("enki", 29), idle("brigid", 120), idle("lu-ban", 120)]
-    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    decision = decide(SETTINGS, state, members, NOW, restarting=False, held=frozenset())
     assert (decision.status, decision.target) == ("sent", "brigid")
     assert decision.state.backoff_minutes == 60
     later = decide(
-        SETTINGS, replace_nudge(decision.state, NOW - 61 * MINUTE), team(70), NOW, restarting=False
+        SETTINGS,
+        replace_nudge(decision.state, NOW - 61 * MINUTE),
+        team(70),
+        NOW,
+        restarting=False,
+        held=frozenset(),
     )
     assert (later.target, later.state.backoff_minutes) == ("lu-ban", 60)
 
@@ -86,14 +93,14 @@ def replace_nudge(state: State, when: float) -> State:
 def test_waits_out_the_backoff_after_a_nudge_that_led_nowhere() -> None:
     state = State(last_nudge=NOW - 20 * MINUTE, nudged="enki", backoff_minutes=30, turn=1)
     members = [idle("enki", 18), idle("brigid", 120), idle("lu-ban", 120)]
-    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    decision = decide(SETTINGS, state, members, NOW, restarting=False, held=frozenset())
     assert decision.status == "waiting"
 
 
 def test_work_by_another_member_resets_the_backoff() -> None:
     state = State(last_nudge=NOW - 40 * MINUTE, nudged="enki", backoff_minutes=60, turn=1)
     members = [idle("enki", 39), idle("brigid", 20), idle("lu-ban", 120)]
-    decision = decide(SETTINGS, state, members, NOW, restarting=False)
+    decision = decide(SETTINGS, state, members, NOW, restarting=False, held=frozenset())
     assert (decision.status, decision.target) == ("sent", "brigid")
     assert decision.state.backoff_minutes == 30
 
@@ -102,7 +109,15 @@ def test_passes_over_a_member_with_an_attached_client_and_moves_the_rotation_on(
     def attached() -> frozenset[str]:
         return frozenset({"enki"})
 
-    decision = decide(SETTINGS, State(turn=3), team(20), NOW, restarting=False, attached=attached)
+    decision = decide(
+        SETTINGS,
+        State(turn=3),
+        team(20),
+        NOW,
+        restarting=False,
+        held=frozenset(),
+        attached=attached,
+    )
     assert (decision.status, decision.target) == ("sent", "brigid")
     assert decision.state.turn == 5
 
@@ -111,7 +126,15 @@ def test_passing_over_the_last_member_wraps_round_to_the_first() -> None:
     def attached() -> frozenset[str]:
         return frozenset({"lu-ban"})
 
-    decision = decide(SETTINGS, State(turn=2), team(20), NOW, restarting=False, attached=attached)
+    decision = decide(
+        SETTINGS,
+        State(turn=2),
+        team(20),
+        NOW,
+        restarting=False,
+        held=frozenset(),
+        attached=attached,
+    )
     assert (decision.status, decision.target) == ("sent", "enki")
     assert decision.state.turn == 4
 
@@ -124,6 +147,7 @@ def test_sends_nothing_while_every_member_has_an_attached_client() -> None:
         team(120),
         NOW,
         restarting=False,
+        held=frozenset(),
         attached=lambda: frozenset(SETTINGS.members),
     )
     assert (decision.status, decision.target) == ("attached", None)
@@ -131,15 +155,17 @@ def test_sends_nothing_while_every_member_has_an_attached_client() -> None:
 
 
 def test_never_nudges_near_a_restart() -> None:
-    decision = decide(SETTINGS, State(), team(120), NOW, restarting=True)
+    decision = decide(SETTINGS, State(), team(120), NOW, restarting=True, held=frozenset())
     assert decision.status == "restart-window"
 
 
 def test_counts_idle_time_from_its_own_first_sighting_without_session_times() -> None:
     members = [Member(n, working=False, active_at=None) for n in SETTINGS.members]
-    first = decide(SETTINGS, State(), members, NOW, restarting=False)
+    first = decide(SETTINGS, State(), members, NOW, restarting=False, held=frozenset())
     assert (first.status, first.state.quiet_since) == ("waiting", NOW)
-    later = decide(SETTINGS, first.state, members, NOW + 16 * MINUTE, restarting=False)
+    later = decide(
+        SETTINGS, first.state, members, NOW + 16 * MINUTE, restarting=False, held=frozenset()
+    )
     assert later.status == "sent"
 
 

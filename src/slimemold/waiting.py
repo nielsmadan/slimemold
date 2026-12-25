@@ -8,10 +8,9 @@ from pathlib import Path
 
 from slimemold import github, pull_list, work
 from slimemold.alerts import counted
+from slimemold.files import read_file, replace_file
 from slimemold.health import INTERVAL
-from slimemold.leftover_alerts import read_file
 from slimemold.poll import Settings, load_settings
-from slimemold.sync import replace_file
 
 CONFIG = "waiting.toml"
 NAME = "waiting.json"

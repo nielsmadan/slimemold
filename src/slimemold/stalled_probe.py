@@ -67,7 +67,8 @@ class Evidence:
         binding = self.bound.get(agent.name)
         if binding is None:
             return poll_stalled.Session(terminal.NOT_RUNNING)
-        if binding.harness != agent.harness or not terminal.process_matches(binding, self.table):
+        harnesses = {engine.harness for engine in agent.engines}
+        if binding.harness not in harnesses or not terminal.process_matches(binding, self.table):
             return poll_stalled.Session(terminal.UNKNOWN)
         row = terminal.its_record(binding, self.reporter)
         if row is None or binding.session_id is None:

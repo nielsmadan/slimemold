@@ -103,7 +103,7 @@ def test_an_unavailable_profile_does_not_spawn(fleet: Fleet, *, unsupported: boo
             '[normal]\nharness="unknown"\nmodel="example"\neffort="low"\n'
         )
         receipt = dispatch(fleet)
-        expected = "unsupported spore start harness: unknown"
+        expected = "unknown harness: 'unknown'"
     else:
         receipt = dispatch(fleet, "missing")
         expected = "unknown or invalid dispatch profile: missing"

@@ -6,9 +6,9 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 
+from slimemold.files import replace_file
 from slimemold.layout import required_string
 from slimemold.poll import ReviewAnswers, Settings, Snapshot, slug
-from slimemold.sync import replace_file
 
 CONFIG = "reviewed-merges.toml"
 LIST = "reviewed-merges.json"

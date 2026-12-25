@@ -7,8 +7,8 @@ from threading import Thread
 from uuid import UUID
 
 from slimemold.clock_io import child_environment
+from slimemold.files import replace_file
 from slimemold.private_terminal import PrivateTerminalSpawner, binary
-from slimemold.sync import replace_file
 
 
 def terminal_socket_name(name: str) -> str:

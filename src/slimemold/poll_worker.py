@@ -8,6 +8,7 @@ from slimemold.attempt_members import PinnedLaunch, ProcessPin, checked_launch
 from slimemold.attempt_snapshot import Snapshot
 from slimemold.claims import Claims
 from slimemold.clock_io import JSON
+from slimemold.files import replace_file
 from slimemold.launch_records import session_id
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import dispatch_attempt
@@ -15,7 +16,6 @@ from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import DONE, FAILED, HEAD, TO_AGENT, WAITING, line
 from slimemold.poll_memory import Claims as ObservedClaims
 from slimemold.poll_memory import Notice, Round
-from slimemold.sync import replace_file
 
 NAME = "poll-workers.json"
 VERSION = 1

@@ -3,6 +3,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from slimemold.files import replace_file
 from slimemold.layout import valid_name
 from slimemold.poll import (
     FAILED,
@@ -18,7 +19,6 @@ from slimemold.poll import (
 )
 from slimemold.poll_delivery import TRIES
 from slimemold.poll_memory import GONE, WAIT, YES, Notice, pending_notice, queued, texts
-from slimemold.sync import replace_file
 
 NAME = "poll-updates.json"
 RED, STUCK = "update-red", "update-stuck"

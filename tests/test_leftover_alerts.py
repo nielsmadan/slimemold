@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import leftover_alerts
+from slimemold import files, leftover_alerts
 
 
 def test_a_clock_leftover_opt_in_accepts_no_routing_override(tmp_path: Path) -> None:
@@ -20,11 +20,11 @@ def test_a_link_is_read_only_when_the_caller_asks_to_follow_it(tmp_path: Path) -
     link = tmp_path / "link"
     link.symlink_to("target")
     with pytest.raises(OSError) as refused:
-        leftover_alerts.read_file(link, 16)
+        files.read_file(link, 16)
     assert refused.value.errno == errno.ELOOP
-    assert leftover_alerts.read_file(link, 16, follow=True) == b"data"
+    assert files.read_file(link, 16, follow=True) == b"data"
     with pytest.raises(ValueError, match="exceeds its size limit"):
-        leftover_alerts.read_file(link, 3, follow=True)
+        files.read_file(link, 3, follow=True)
 
 
 def test_timing_out_the_worker_removes_its_private_snapshot(

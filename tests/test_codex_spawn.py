@@ -17,7 +17,6 @@ from slimemold import attempt_start, service_policy
 from slimemold.attempt_readiness import Readiness
 from slimemold.attempt_start import (
     FleetLauncher,
-    Profile,
     advance_startup,
     plan,
     start_for_readiness,
@@ -26,12 +25,13 @@ from slimemold.codex_dispatch import recorded_roots
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
+from slimemold.layout import Engine
 from slimemold.self_exit import ancestors, processes
 
 REQUEST = Request(
     "widgets", "small-fix", "lead", "normal", "A quote ' and a semicolon ;\nBoth literal."
 )
-PROFILE = Profile("codex", "model", "medium")
+PROFILE = Engine("codex", "model", "medium")
 STUB = r"""
 import json
 import os
@@ -44,7 +44,7 @@ from uuid import uuid4
 
 from slimemold.launch_records import Kind, Member, identity, started
 from slimemold.self_exit import processes
-from slimemold.sync import replace_file
+from slimemold.files import replace_file
 
 folder = Path.cwd()
 args = sys.argv[1:]
@@ -96,12 +96,13 @@ import time
 from pathlib import Path
 
 from slimemold import service_policy
-from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
+from slimemold.attempt_start import FleetLauncher, start_for_readiness
 from slimemold.codex_spawn import CodexSpawner
+from slimemold.layout import Engine
 
 directory, cwd, role, runtime = map(Path, sys.argv[1:5])
 spawn = CodexSpawner(directory, cwd, os.environ)
-launcher = FleetLauncher({"normal": Profile("codex", "model", "medium")}, role, runtime, spawn)
+launcher = FleetLauncher({"normal": Engine("codex", "model", "medium")}, role, runtime, spawn)
 service_policy.installed_start_decision = lambda: service_policy.StartDecision("allowed", "fixture")
 result = start_for_readiness(
     directory, sys.argv[5], lambda *_: launcher, deadline=int(time.time()) + 60)
@@ -248,11 +249,12 @@ import os, sys
 from pathlib import Path
 from slimemold import attempt_start, service_policy
 from slimemold.codex_spawn import CodexSpawner
+from slimemold.layout import Engine
 state, work, role, runtime = map(Path, sys.argv[1:5])
 service_policy.installed_start_decision = lambda: service_policy.StartDecision("allowed", "fixture")
 attempt_start.record_refusal = lambda *a, **k: os._exit(77)
 spawn = CodexSpawner(state, work, os.environ)
-launcher = attempt_start.FleetLauncher({"normal": attempt_start.Profile("codex", "model", "medium")}, role, runtime, spawn)
+launcher = attempt_start.FleetLauncher({"normal": Engine("codex", "model", "medium")}, role, runtime, spawn)
 attempt_start.start_for_readiness(state, sys.argv[5], lambda *_: launcher, deadline=int(sys.argv[6]))
 """
         crashed = subprocess.run(

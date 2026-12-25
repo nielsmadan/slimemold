@@ -61,6 +61,9 @@ from slimemold import (
     poll_updates,
     poll_worker,
     poll_worker_send,
+    provider_out,
+    provider_plan,
+    provider_record,
     pull_list,
     queries,
     recipient_list,
@@ -115,6 +118,7 @@ from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request, transaction
 from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
+from slimemold.files import replace_file
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import (
     Requests,
@@ -181,7 +185,7 @@ from slimemold.store import (
     window,
 )
 from slimemold.sync import Settings as SyncSettings
-from slimemold.sync import load_settings, parse_settings, replace_file, synchronize
+from slimemold.sync import load_settings, parse_settings
 from slimemold.tick import JOB_ERRORS, Dispatch, TickExpired, Wait, choose, tick
 
 PROBLEM_LIMIT = 20
@@ -385,6 +389,28 @@ def add_sync(
     )
 
 
+def add_queries(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    log = commands.add_parser("log", help="page through observed clock history, newest first")
+    status = commands.add_parser(
+        "status", help="show recent triggers and the latest trigger per agent"
+    )
+    trace = commands.add_parser("trace", help="follow a trigger through its recorded actions")
+    trace.add_argument("id", help="trigger ID from status or log")
+    for query in (status, trace, log):
+        query.add_argument(
+            "--json", action="store_true", help="print one JSON document (always on)"
+        )
+        query.add_argument("--state-dir", type=Path, help="clock state directory to read")
+    status.add_argument(
+        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="recent triggers (1-200)"
+    )
+    log.add_argument(
+        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="entries per page (1-200)"
+    )
+    log.add_argument("--since", type=int, help="include observations from this Unix second onward")
+    log.add_argument("--before", help="exclusive event ID from the previous page")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="slimemold", description="Run a fleet of coding agents.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
@@ -420,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_dispatch(commands)
     for module in (resource_cli, terminal, cycle, restart):
         module.add_parsers(commands)
+    provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
     add_work(commands)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
@@ -445,25 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--launchd-label",
         help="LaunchAgent that should be loaded (default: discover the installed clock job)",
     )
-    log = commands.add_parser("log", help="page through observed clock history, newest first")
-    status = commands.add_parser(
-        "status", help="show recent triggers and the latest trigger per agent"
-    )
-    trace = commands.add_parser("trace", help="follow a trigger through its recorded actions")
-    trace.add_argument("id", help="trigger ID from status or log")
-    for query in (status, trace, log):
-        query.add_argument(
-            "--json", action="store_true", help="print one JSON document (always on)"
-        )
-        query.add_argument("--state-dir", type=Path, help="clock state directory to read")
-    status.add_argument(
-        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="recent triggers (1-200)"
-    )
-    log.add_argument(
-        "--limit", type=int, default=queries.DEFAULT_LIMIT, help="entries per page (1-200)"
-    )
-    log.add_argument("--since", type=int, help="include observations from this Unix second onward")
-    log.add_argument("--before", help="exclusive event ID from the previous page")
+    add_queries(commands)
     return parser
 
 
@@ -511,10 +520,10 @@ def run_tick(
     policy: service_policy.ClockPolicy | None,
     sink: Sink,
 ) -> int:
+    config = args.config or paths.config_home / "slimemold/config.toml"
     schedule: Path | None = args.schedule
     recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
-        config = args.config or paths.config_home / "slimemold/config.toml"
         settings = load_settings(config, account_home=paths.home)
         schedule = settings.schedule_file
         if schedule is None:
@@ -531,7 +540,7 @@ def run_tick(
             raise ValueError("bellhop_config does not match the current bellhop instance")
     dispatch = Dispatch(
         Journal(paths.state_dir),
-        Services(paths.env, recipients),
+        Services(paths.env, recipients, config.absolute().parent),
         asked=partial(restart_record.open_slots, paths.state_dir),
     )
     return tick(schedule, dispatch, apply=args.apply, sink=sink)
@@ -686,7 +695,7 @@ def run_nudge(
         sink.write(stamp({"event": "nudge", "status": "disabled"}, time.time()))
         return 0
     recipients = None if policy is None else recipient_list.permitted(config, settings, policy)
-    services = Services(paths.env, recipients)
+    services = Services(paths.env, recipients, config.absolute().parent)
     for member in settings.nudge.members:
         services.check_recipient(member)
     jobs = scheduled(settings.schedule_file)
@@ -761,6 +770,7 @@ def nudge_once(  # noqa: PLR0913
         problems.extend([problem] if problem else [])
         return found
 
+    held = frozenset(member for member in nudge.members if services.provider_hold(member))
     decision = decide(
         nudge,
         state,
@@ -768,6 +778,7 @@ def nudge_once(  # noqa: PLR0913
         now,
         restarting=restarting,
         attached=attached,
+        held=held,
     )
     event = {
         "event": "nudge",
@@ -775,6 +786,7 @@ def nudge_once(  # noqa: PLR0913
         "target": decision.target,
         "apply": apply,
         **({"attached_unknown": problems[0]} if problems else {}),
+        **({"waiting_for_provider": sorted(held)} if held else {}),
     }
     if not apply or decision.target is None:
         return stamp(event, time.time()), decision.state
@@ -919,7 +931,10 @@ def recover_direct_messages(
         )
         return "pending-restart" if next(pending, None) is not None else None
 
-    dm_recovery.recover(paths.state_dir, Services(paths.env, allowed), allowed, gate, sink)
+    allowed -= provider_record.load(config.parent).waiting.keys()
+    dm_recovery.recover(
+        paths.state_dir, Services(paths.env, allowed, config.parent), allowed, gate, sink
+    )
 
 
 def deliver_resource_findings(paths: ClockPaths) -> None:
@@ -927,13 +942,13 @@ def deliver_resource_findings(paths: ClockPaths) -> None:
         if not (paths.config_home / "slimemold/resources.toml").exists():
             return
         recipients = partial(resource_cli.recipients, paths.config_home, paths.home)
-        services = Services(paths.env, recipients())
+        services = Services(paths.env, recipients(), paths.config_home / "slimemold")
         resource_delivery.deliver(
             paths.config_home,
             paths.state_dir,
             services,
             int(time.time()),
-            allowed=lambda name: name in recipients(),
+            allowed=lambda name: name in recipients() and services.provider_hold(name) is None,
         )
     except (OSError, ValueError, ServiceError, sqlite3.Error) as exc:
         to_stderr(json.dumps(error_event("resources-delivery", exc)))
@@ -1301,7 +1316,8 @@ def deliver_copies(
     config = paths.config_home / "slimemold/config.toml"
     settings = load_settings(config, account_home=paths.home)
     allowed = recipient_list.listed(config, settings)
-    services = Services(paths.env, allowed if as_clock else None)
+    services = Services(paths.env, allowed if as_clock else None, config.parent)
+    unrung_for = (RESTART_WINDOW, provider_record.HELD, provider_record.UNREADABLE)
     try:
         jobs = scheduled(settings.schedule_file)
     except (OSError, ValueError) as exc:
@@ -1313,7 +1329,7 @@ def deliver_copies(
     def gate(agent: str) -> alert_copies.Reach:
         current = recipient_list.listed(config, settings)
         held = clock_send_gate(config, agent, current, jobs, as_clock=as_clock)
-        if held is not None and held != RESTART_WINDOW:
+        if held is not None and held not in unrung_for:
             return alert_copies.Reach("hold", held)
         return alert_copies.Reach("ring" if held is None and agent not in quiet else "store")
 
@@ -1459,7 +1475,7 @@ def clock_for(
     return CycleClock(
         paths,
         binding_store(paths.env),
-        Services(paths.env, agents),
+        Services(paths.env, agents, paths.config_home / "slimemold"),
         policy.pause_marker,
         settings.default_cwd,
         settings.agents_dir,
@@ -1890,14 +1906,22 @@ def restart_view(args: argparse.Namespace) -> RestartView:
     allowed = recipient_list.permitted(config, settings, policy)
     if args.agent is not None and args.agent not in allowed:
         raise Refused(f"{args.agent} {restart.NOT_ALLOWED}")
-    known = restart.known_now(agents, allowed, look_at(binding_store(paths.env)))
+    services = Services(paths.env, allowed, config.parent)
+    holds = {
+        agent.name: reason
+        for agent in agents
+        if agent.name in allowed and (reason := services.provider_hold(agent.name))
+    }
+    known = replace(
+        restart.known_now(agents, allowed, look_at(binding_store(paths.env))), holds=holds
+    )
     earlier = restart_record.load(paths.state_dir)
     everyone = args.agent is None
     joins = restart_record.continues(earlier, time.time(), everyone=everyone)
     scope = (
         restart.scope_of_all(known, earlier, Journal(paths.state_dir), continuing=joins)
         if everyone
-        else restart.scope_of_one(args.agent, earlier if joins else None)
+        else restart.scope_of_one(args.agent, earlier if joins else None, holds.get(args.agent))
     )
     return RestartView(paths, policy, settings, known, earlier, scope)
 
@@ -1940,7 +1964,10 @@ def restart_desk(
 ) -> restart.Desk:
     directory = clock.paths.state_dir
     services = restart.Asking(
-        clock.paths.env, clock.services.clock_recipients, elapsed=console.elapsed
+        clock.paths.env,
+        clock.services.clock_recipients,
+        clock.paths.config_home / "slimemold",
+        elapsed=console.elapsed,
     )
     dispatch = Dispatch(
         Journal(directory),
@@ -2054,6 +2081,49 @@ def run_restart(args: argparse.Namespace) -> int:
         return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
         print(f"{name}: {printable(exc)}", file=sys.stderr)
+        return 1
+
+
+def provider_fleet(settings: SyncSettings) -> provider_plan.Fleet:
+    table = processes()
+    bound = cycle_shutdown.listed(terminal.bound_sessions(binding_store(os.environ)))[0]
+    found = {item.agent: (item.harness, cycle_shutdown.seen(item, table)) for item in bound}
+    profiles = settings.agents_dir / "spores/profiles.toml"
+    return provider_plan.Fleet(
+        load_agents(settings.agents_dir),
+        spore_start.valid_profiles(spore_start.profile_entries(settings.agents_dir))
+        if profiles.exists()
+        else {},
+        {
+            agent: provider_plan.Session(harness, seen == "running")
+            for agent, (harness, seen) in found.items()
+            if seen != "ended"
+        },
+    )
+
+
+def show_provider(args: argparse.Namespace) -> int:
+    now = time.time()
+    until = None if args.provider_action == "status" else provider_plan.until_time(args.until, now)
+    record = provider_record.load(args.config.absolute().parent)
+    fleet = provider_fleet(load_settings(args.config))
+    if until is None:
+        found = provider_plan.document(fleet, record, now)
+        lines = provider_plan.status_lines(fleet, record, now)
+    else:
+        provider_plan.check_provider(args.provider, fleet)
+        plan = provider_plan.planned(fleet, record, now, args.provider, until)
+        found = provider_plan.preview_document(fleet, plan)
+        lines = provider_plan.preview_lines(fleet, plan)
+    print(json.dumps(found) if args.json else "\n".join(lines))
+    return 0
+
+
+def run_provider(args: argparse.Namespace) -> int:
+    try:
+        return show_provider(args)
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"slimemold provider {args.provider_action}: {printable(exc)}", file=sys.stderr)
         return 1
 
 
@@ -2450,11 +2520,20 @@ def run_failure_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def refuse_dispatch(profile: str) -> None:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    out = provider_record.load(config_home / "slimemold").active(time.time())
+    if out:
+        root = load_settings(config_home / "slimemold/config.toml").agents_dir
+        spore_start.usable_profile(root, profile, out)
+
+
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
         brief = read_brief(args.brief)
         request = Request(args.project, args.task, lead, args.profile, brief)
+        refuse_dispatch(args.profile)
         receipt = record_request(clock_state_dir(args.state_dir), request)
     except STORE_ERRORS as exc:
         print(f"slimemold dispatch: {exc}", file=sys.stderr)
@@ -2713,7 +2792,12 @@ def run_poll_job(
         if policy is not None:
             recipients = recipient_list.permitted(sync, loaded, policy)
     delivery = PollDelivery(
-        settings, Services(paths.env, recipients), jobs, paths, args.as_clock, faults
+        settings,
+        Services(paths.env, recipients, paths.config_home / "slimemold"),
+        jobs,
+        paths,
+        args.as_clock,
+        faults,
     )
     deadline = time.monotonic() + POLL_SECONDS
     polled = ordinary_round(config, delivery, sink, deadline)
@@ -3130,7 +3214,17 @@ def held(delivery: PollDelivery, agent: str | None) -> str | None:
         return "paused"
     if agent is not None and any_restarting(delivery.paths, delivery.jobs, [agent], time.time()):
         return RESTART_WINDOW
-    return None
+    return provider_held(delivery.paths.config_home / "slimemold", agent)
+
+
+def provider_held(directory: Path, agent: str | None) -> str | None:
+    if agent is None:
+        return None
+    try:
+        waits = provider_record.hold(directory, agent, time.time())
+    except ValueError:
+        return provider_record.UNREADABLE
+    return None if waits is None else provider_record.HELD
 
 
 def worker_reach(delivery: PollDelivery, until: float) -> poll_worker_send.Reach:
@@ -3630,7 +3724,9 @@ def clock_send_gate(
         allowed = allowed & recipient_list.ceiling(sync, policy)
     if target is None or target not in allowed:
         return "recipient-removed"
-    return RESTART_WINDOW if restart_near(jobs, [target], time.time()) else None
+    if restart_near(jobs, [target], time.time()):
+        return RESTART_WINDOW
+    return provider_held(sync.parent, target)
 
 
 def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
@@ -3675,7 +3771,7 @@ def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
         posting.pending = queue.ledger.pending
         if notice not in still_due or posting.out_of_time():
             continue
-        if hold == RESTART_WINDOW:
+        if hold is not None:
             posting.note(hold, target=notice.to)
             continue
         if not watch.current():
@@ -4073,7 +4169,7 @@ def task_preview(
         sync = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
         delivery = PollDelivery(
             settings,
-            Services(paths.env, recipients),
+            Services(paths.env, recipients, paths.config_home / "slimemold"),
             scheduled(sync.schedule_file),
             paths,
             recipients is not None,
@@ -4241,13 +4337,18 @@ def run_sync(args: argparse.Namespace) -> int:
         if args.overwrite_rules:
             raise ValueError("--overwrite-rules requires --rules-commit")
         notice = skipped_rules(settings, args.config)
-        names = synchronize(settings)
+        synced = provider_out.sync_available(
+            args.config.absolute().parent, partial(load_settings, args.config), time.time
+        )
     except (ValueError, OSError) as exc:
         print(f"slimemold sync: {exc}", file=sys.stderr)
         return 1
     if notice:
         print(notice)
+    names = [agent.name for agent in synced.agents]
     print(f"Synced {len(names)} agents: {', '.join(names)}")
+    for line in provider_plan.sync_lines(synced.agents, synced.before, synced.after):
+        print(line)
     warn_recipients(args.config, settings)
     return 0
 
@@ -4303,6 +4404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "attach": lambda: terminal.run_attach(args, start_for_attach),
         "cycle": lambda: run_cycle(args),
         "restart": lambda: run_restart(args),
+        "provider": lambda: run_provider(args),
     }
     if args.command in queries:
         return queries[args.command]()

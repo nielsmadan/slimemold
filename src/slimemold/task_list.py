@@ -12,8 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.files import read_file
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
 
 CONFIG = "tasks.toml"
 LIMIT = 1024 * 1024

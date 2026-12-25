@@ -1,17 +1,19 @@
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
 from slimemold.clock_io import ServiceError, Snapshot
-from slimemold.cycle_record import NAME, Cycle, load, plain
+from slimemold.cycle_record import NAME, Cycle, load, plain, save
 from slimemold.cycle_shutdown import EXIT_UNFINISHED, POLL, Console
 
 DONE = "cycle.done.json"
+WAITING = "cycle.waiting.json"
 LOOK_ERRORS = (ServiceError, ValueError, KeyError, OSError, subprocess.SubprocessError)
 NO_RECORD_REMEDY = "Without it this command starts nothing; start the agents by hand."
+WAITING_REMEDY = "It names agents that waited for their provider. Correct it, or start them by hand and remove it."
 AGAIN = "Run this again"
 ALONE = " Send them no message until the last line: a second start can open a second session."
 Presence = Literal["back", "earlier", "absent", "unclear"]
@@ -27,6 +29,7 @@ class Requester(Protocol):
 class Starter(Requester, Protocol):
     def check_recipient(self, agent: str) -> None: ...
     def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]: ...
+    def provider_hold(self, agent: str) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -131,9 +134,16 @@ def reply_line(agent: str, reply: Reply, detail: str) -> str:
     return f"{agent}: no clear reply to the start request ({detail}); waiting for it"
 
 
-def verdict(cycle: Cycle, final: Mapping[str, Observed], left_out: Sequence[str]) -> str:
+def verdict(
+    cycle: Cycle,
+    final: Mapping[str, Observed],
+    left_out: Sequence[str],
+    holds: Mapping[str, str],
+) -> str:
     head = f"Start after shutdown {cycle.id[:8]}"
     out = f" Left out, not in clock_recipients: {', '.join(left_out)}." if left_out else ""
+    out += "".join(f" {agent} was not started: {why}." for agent, why in holds.items())
+    out += f" {AGAIN} then to start what waits." if holds else ""
     if not final:
         return f"{head}: nothing was started.{out or ' The shutdown recorded no session.'}"
     groups = {
@@ -176,6 +186,41 @@ def waited(
         console.sleep(min(POLL, left))
 
 
+@dataclass(frozen=True)
+class Recorded:
+    cycle: Cycle
+    earlier: frozenset[str]
+    problem: str | None = None
+
+
+def recorded(directory: Path) -> Recorded:
+    latest = load(directory / NAME, NO_RECORD_REMEDY)
+    try:
+        carried, problem = load(directory / WAITING, WAITING_REMEDY), None
+    except ValueError as exc:
+        if latest is None:
+            raise
+        carried, problem = None, str(exc)
+    found = [cycle for cycle in (latest, carried) if cycle is not None]
+    if not found:
+        done = " The last start completed." if (directory / DONE).exists() else ""
+        raise ValueError(f"no shutdown is on record in {directory / NAME}.{done}")
+    sessions = {item.session_id: item for cycle in found for item in cycle.sessions}
+    return Recorded(
+        replace(found[0], sessions=tuple(sessions.values())),
+        frozenset(item.agent for item in carried.sessions) if carried else frozenset(),
+        problem,
+    )
+
+
+def note_waiting(directory: Path, cycle: Cycle, waits: Collection[str]) -> None:
+    if waits:
+        left = tuple(item for item in cycle.sessions if item.agent in waits)
+        save(directory / WAITING, replace(cycle, sessions=left))
+    else:
+        (directory / WAITING).unlink(missing_ok=True)
+
+
 def start(
     services: Starter,
     directory: Path,
@@ -183,10 +228,8 @@ def start(
     run: str,
     held: Callable[[], str | None] = lambda: None,
 ) -> tuple[int, str]:
-    cycle = load(directory / NAME, NO_RECORD_REMEDY)
-    if cycle is None:
-        done = " The last start completed." if (directory / DONE).exists() else ""
-        raise ValueError(f"no shutdown is on record in {directory / NAME}.{done}")
+    record = recorded(directory)
+    cycle = record.cycle
     names = [agent for agent in agents(cycle) if allowed(services, agent)]
     left_out = [agent for agent in agents(cycle) if agent not in names]
     begun = datetime.fromtimestamp(cycle.started_at, UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -199,9 +242,19 @@ def start(
     deadline = console.elapsed() + console.wait
     first = looked(services, cycle, names)
     waiting: list[str] = []
+    holds: dict[str, str] = {}
     for agent in names:
         if first[agent].presence != "absent":
             console.say(first_line(agent, first[agent]))
+            continue
+        try:
+            reason = services.provider_hold(agent)
+        except ValueError as exc:
+            console.say(f"{agent}: not started: {plain(exc)}")
+            continue
+        if reason is not None:
+            holds[agent] = reason
+            console.say(f"{agent}: not started: {reason}")
             continue
         left = asking - console.elapsed()
         if left < 1:
@@ -216,10 +269,22 @@ def start(
         if reply != "failed":
             waiting.append(agent)
     waited(services, cycle, waiting, console, deadline)
-    final = looked(services, cycle, names)
-    text = verdict(cycle, final, left_out)
+    last = looked(services, cycle, names)
+    back = {agent for agent, seen in last.items() if seen.presence == "back"}
+    holds = {agent: why for agent, why in holds.items() if agent not in back}
+    final = {
+        agent: seen
+        for agent, seen in last.items()
+        if agent not in holds or seen.presence != "absent"
+    }
+    text = verdict(cycle, final, left_out, holds)
+    if record.problem is not None:
+        text += f" {record.problem}"
     console.say(text)
-    if any(seen.presence != "back" for seen in final.values()):
+    if record.problem is None:
+        note_waiting(directory, cycle, holds.keys() | (record.earlier - back))
+    if final.keys() - back or record.problem is not None:
         return EXIT_UNFINISHED, text
-    (directory / NAME).replace(directory / DONE)
+    if (directory / NAME).exists():
+        (directory / NAME).replace(directory / DONE)
     return 0, text

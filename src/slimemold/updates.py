@@ -5,8 +5,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.files import replace_file
 from slimemold.poll import Pull, Repo, Snapshot
-from slimemold.sync import replace_file
 
 NAME = "updates.toml"
 PROTECTED = (".github/workflows/",)

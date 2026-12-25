@@ -36,7 +36,7 @@ pi = "~/example/harness/pi"
 
 Paths in this config can also be relative to its directory. Use a private directory for generated prompts. Point `bellhop_config` at the config the intended bellhop instance reads.
 
-A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `keepalive` (boolean, default `false`), and `wake` (daily, local 24-hour `HH:MM`). Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt. If `agents_dir` itself holds `APPROVAL.md`, it is a layer directly after that directory's `AGENTS.md`, for every agent and every dispatched worker, so that the rules on approval can be a file with its own owner. It must be a regular file: a symlink or a directory of that name is refused. A file of that name anywhere else, including a repository root above `agents_dir`, is not read. A Slime Mold build without this support renders every prompt without the file and says nothing, so check the prompts after rolling back to an earlier one.
+A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `keepalive` (boolean, default `false`), `wake` (daily, local 24-hour `HH:MM`), and an [`[alternative]`](#when-a-provider-runs-out) on another provider. Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt. If `agents_dir` itself holds `APPROVAL.md`, it is a layer directly after that directory's `AGENTS.md`, for every agent and every dispatched worker, so that the rules on approval can be a file with its own owner. It must be a regular file: a symlink or a directory of that name is refused. A file of that name anywhere else, including a repository root above `agents_dir`, is not read. A Slime Mold build without this support renders every prompt without the file and says nothing, so check the prompts after rolling back to an earlier one.
 
 Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk. Sync refuses output destinations that address the same directory entry before writing any output. Different mounts of the same remote export may not be recognized as aliases; use one mount for all sync outputs. If the check cannot compare destinations, sync reports their paths and stops.
 
@@ -44,7 +44,7 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `alert-copies.toml`, `digest.toml`, `poll.toml`, `recipients.toml`, `resources.toml`, `stale-pulls.toml`, `stalled-tasks.toml`, `tasks.toml` and `updates.toml`, each with the keys described under [Alerts](#alerts), [Copies for agents](#copies-for-agents), [Daily digest](#daily-digest), [GitHub poll](#github-poll), [The recipient list](#the-recipient-list), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests), [Stalled tasks](#stalled-tasks), [Waiting tasks](#waiting-tasks) and [Dependency updates](#dependency-updates). Any other name, a directory or a symlink refuses the install. That includes `digest-tasks.toml`, `work.toml` and `config.toml`, which stay hand-written; a `[tasks]` table in `digest.toml` replaces the first. `digest.toml` and `tasks.toml` are installed whole, their commands and paths included, so a commit that changes one changes what the clock runs and reads.
 
-An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `leftover_alerts.read_file`, which by default opens with `O_NOFOLLOW` and refuses a link; only the `tasks.toml` reader asks it to follow one. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
+An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `files.read_file`, which by default opens with `O_NOFOLLOW` and refuses a link; only the `tasks.toml` reader asks it to follow one. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
 
 Run `slimemold sync --rules-commit FULL_COMMIT_ID` on the machine with that commit already present. Use the complete hexadecimal commit ID. Sync reads the commit’s tree locally, so staging or changing files in the checkout cannot change the installed bytes. This command installs only rules. Run plain `slimemold sync` separately to render launch entries, prompts and the schedule. The commands can run in either order. Plain sync reports a skipped nonempty `rules/` directory and leaves the installed rules and manifest alone.
 
@@ -260,6 +260,79 @@ One thing the service tick still does under a confirmed pause is a shutdown the 
 
 Before enabling the switch, confirm the upgrade and rollback order with the administrator. The recipient-only policy works with the previous clock reader; a policy with `pause_marker` does not. Before adding the key, verify the deployed checker, both guards, and a compatible rollback target. The protected marker directory must already exist and be readable by the shared user. Use the watchdog's authorized [resume operation](watchdog/README.md#kill-switch) to clear a pause. Check the launcher and Callboard logs for holds and retry only the intended wakes; resuming does not replay them.
 
+## When a provider runs out
+
+An agent definition may name one alternative on another provider, for the time its own provider's
+allowance is used up:
+
+```toml
+harness = "codex"
+model = "gpt-example"
+effort = "high"
+
+[alternative]
+harness = "claude"
+model = "opus-example"
+effort = "high"
+```
+
+All three keys are required. The provider follows from the harness: `anthropic` for `claude`,
+`openai` for `codex`, `google` for `antigravity`, which only workers use, and for `pi` the part of
+the model's name before the first `/`. An alternative on the agent's own provider is refused.
+
+```console
+$ slimemold provider status
+$ slimemold provider out openai --until "2027-01-28 10:20"
+```
+
+`provider status` names the providers that are out, until when and since when, who recorded it, what
+each affected agent starts on next and whether it has a session now, and the worker profiles that
+are left. `provider out` shows what would change for each agent and profile and does nothing.
+`--until` is local time and has to lie ahead.
+
+Both take `--json`. Times (`until`, `since`) are Unix seconds. An agent's `session` is `null`, or its
+harness and whether its process was `verified`. What an agent starts on has a `state`: `own` and
+`alternative` come with `provider`, `harness`, `model` and `effort`, and `waiting` with the
+`providers` it waits for. A provider whose time is over is `passed` until a sync has put its agents
+back. The preview gives `before` and `after` for each agent that would change, and
+`already_out_until`, the time on record when the provider is out already.
+
+What is out stands in `provider-out.json` beside the sync config, private to your account, with the
+two times and who recorded it. `slimemold sync` adds which agents it moved or left waiting. The file
+never holds a model: an agent only ever runs on what its reviewed definition names. While a provider
+is out:
+
+- `slimemold sync` renders the alternative of each agent on it. A session that is already running
+  is not touched and changes at its next start.
+- An agent without an alternative, or whose alternative is out too, waits for its provider. `sync`
+  renders its entry without a command, so that Bellhop cannot start it either; Bellhop keeps the
+  messages to it. The clock defers its slots with the reason, and asks no such agent to exit for a
+  restart; [`slimemold restart`](#restarting-an-agent-now) leaves it alone too, also with `--force`. A [shutdown](#bringing-the-fleet-down) of the whole fleet still asks it. The nudge, the poll's messages, the resource findings and the recovery of unreached
+  messages hold what is meant for it. `attach` does not start it, but still opens a session of it
+  that is running.
+- `slimemold dispatch` and `slimemold spore start` refuse a profile on that provider and name the
+  profiles that can be used. A worker that is already running goes on.
+
+Once the time is over, profiles can be used again at once. An agent can start again after the next
+`slimemold sync`, which puts its entry back and removes the file when nothing is out any more.
+
+While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
+clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
+and run `slimemold sync` right away: that puts every agent back on its own provider.
+
+An agent with an alternative on another harness gets both harness homes in its Bellhop entry, so
+that Bellhop can still reach a session started on the other side. Both need a `[homes]` entry.
+
+This protects nobody against an agent that wants to cheat. Every agent runs under your account and
+can write the file or run a harness itself.
+
+An older build refuses a definition that has an `[alternative]`, and does not know the file. Install
+this build before you add the first alternative. Before you roll back past it, take the
+`[alternative]` tables out of the definitions, remove `provider-out.json` if it is there, and run
+`slimemold sync` right away, which puts every entry back. If the clock's
+state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older
+build does not read it.
+
 ## Run history
 
 Every applied `tick` and `nudge` also appends what it did to `history.sqlite3` in the clock's state directory, `cycle shutdown` appends one event for each [forced end](#with---force), and `attach` appends `attach-start` events when it [starts an agent](#starting-an-agent-to-attach-to-it). It is a record of what was observed, kept beside the scheduler's journal and lock, which still decide what runs. Previews write nothing.
@@ -342,7 +415,7 @@ idle_minutes = 15
 max_backoff_minutes = 240
 ```
 
-When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, and passes over a member whose tmux session has a client attached, nudging the next one in rotation; when every member has one it sends nothing and the event's `status` is `attached` (class `skipped` in `slimemold log`). When the bindings cannot be read to tell, every member counts as not attached and the event carries `attached_unknown` with the reason. It shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
+When every member has been idle for `idle_minutes`, it sends one Callboard DM to the next member in rotation, asking it to check the shared work and pull in the others if there is something to do. After a nudge it waits twice as long before the next one, up to `max_backoff_minutes`, and starts over as soon as a member other than the nudged one becomes active. It never nudges while a member's restart slot is in its window or recovery time, and passes over a member whose tmux session has a client attached, nudging the next one in rotation; when every member has one it sends nothing and the event's `status` is `attached` (class `skipped` in `slimemold log`). It also passes over a member that [waits for its provider](#when-a-provider-runs-out) and names it in `waiting_for_provider`; when nobody is left because of one, the `status` is `provider-out`, also `skipped`. When the bindings cannot be read to tell, every member counts as not attached and the event carries `attached_unknown` with the reason. It shares the tick's lock, and keeps its state in `nudge.json` in the clock's state directory. If the configured schedule contains invalid rows, both preview and apply report the line errors and leave the rotation in place. Without a `[nudge]` table it does nothing.
 
 Each run prints one `nudge` event with `status`, `target` and `apply`. `sent` means two things. In a preview (`apply` is false) a target was chosen and nothing was sent. In an applied run Callboard's command for the DM answered with success, and `message` is that DM's ID, or `null` when the answer carried none. In neither case does it say that the recipient received, read or acted on the nudge.
 
@@ -387,7 +460,7 @@ Each named agent then gets a Callboard direct message from `slimemold-clock` wit
 - **Once per key and agent.** The clock notes the key in `alert-copies.json` in its state directory before it sends, and remembers it for 90 days. A copy that times out or whose answer is lost may have arrived, so it is not sent again (`error`). If Callboard plainly refused it or could not be started, nothing arrived and the note is taken back (`refused`): the copy, too, goes out later only if its alert still waits for the room, since the clock keeps no queue of copies. If the file is damaged, no copy is sent and it is left for repair.
 - **At most 6 per agent in any 6 hours,** whatever the number of alerts, runs or keys. The sixth says until when further alerts go to the room only; those are `limit`.
 - **Who may get one.** An agent must be on the [recipient list](#the-recipient-list) and on the administrator's list where the policy has one. Another name is reported with status `recipient-removed` and gets nothing. While starts are paused no copy is sent (`paused`). If the policy, the sync config or the recipient list cannot be read, nobody gets a copy. A `poll --apply` you run by hand sends its copies as you, not as the clock, and like its other messages they follow the recipient list alone.
-- **Without a ring** where a ring could open a second session: for an agent close to its scheduled restart, one whose earlier restart is unfinished, one that is not running while a [fleet start](#starting-the-fleet-again) is unfinished, and for everyone when the schedule cannot be read (`schedule-unreadable`) or Bellhop cannot be asked during such a start (`bellhop-unavailable`). The agent finds the copy in its inbox.
+- **Without a ring** where a ring could open a second session or none: for an agent that [waits for its provider](#when-a-provider-runs-out), one close to its scheduled restart, one whose earlier restart is unfinished, one that is not running while a [fleet start](#starting-the-fleet-again) is unfinished, and for everyone when the schedule cannot be read (`schedule-unreadable`) or Bellhop cannot be asked during such a start (`bellhop-unavailable`). The agent finds the copy in its inbox.
 - **When Callboard or Bellhop is the fault.** With Callboard down there is no copy, only the event on stderr and the message in the room. With Bellhop down, Callboard stores the copy without ringing and the event says `not-woken`; once Bellhop is back, the [recovery of direct messages](#unreached-direct-messages) can still wake the agent for it.
 
 Every problem is an `alert-copy` event on stderr with one of the statuses above (`limit`, `paused` and `recipient-removed` once per agent and run, with the number of copies `waiting`), except in a `cycle start` run by hand, which says it in words.
@@ -780,7 +853,7 @@ Stale ones come first, then parked ones, each oldest first. A line is cut at 80 
 
 #### Going back
 
-Rolling back to `4d81f6c` or `a8bc52b` needs nothing removed, except for [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml), [`digest.toml`](#rolling-back-past-an-installed-digesttoml) or [`recipients.toml`](#rolling-back-past-an-installed-recipientstoml). Both ignore `poll-stale.json` and `stale.lock`, and send a saved digest unchanged. They also ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` and `poll-stale.json` alone, except that a message already stored is followed until its receipt is settled.
+Rolling back to `4d81f6c` or `a8bc52b` needs nothing removed, except for [an `[alternative]` in a definition](#when-a-provider-runs-out), [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml), [`digest.toml`](#rolling-back-past-an-installed-digesttoml) or [`recipients.toml`](#rolling-back-past-an-installed-recipientstoml). Both ignore `poll-stale.json` and `stale.lock`, and send a saved digest unchanged. They also ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` and `poll-stale.json` alone, except that a message already stored is followed until its receipt is settled.
 
 ### Dependency updates
 
@@ -1540,12 +1613,13 @@ After the request it looks every second for the agent's session in Bellhop's sto
 - the agent is not in the clock's own sync config (`attach --config` can name one that is not), or that config names another Bellhop;
 - the shell reads Bellhop's sessions from another place than the one the clock starts agents through (a different `HOME` or `XDG_STATE_HOME`), since attach would then start the agent in one and wait for it in the other;
 - a `cycle` command, another `attach` start or a [`restart`](#restarting-an-agent-now) is running (they share one lock, held for the whole run), or the clock is starting the fleet after [a shutdown on request](#the-start-after-a-shutdown-on-request);
+- the agent is not running and [waits for its provider](#when-a-provider-runs-out), or it cannot be read whether it does;
 - the clock has a `launch` or `restart` of the agent due now (within five minutes of its time) or a restart of it in its recovery time: let the clock start it, or try again once it has run. This does not hold for an agent the clock may not start, one missing from the [recipient list](#the-recipient-list) or the administrator’s;
 - an interrupted [`slimemold restart`](#restarting-an-agent-now) of the agent is not finished: the clock goes on with it, or run that command again;
 - an earlier restart of the agent is still on record and its old session is not confirmed gone, the same test by which the clock holds its own start; a record whose old session has gone does not hold the start;
 - Bellhop's binding for the agent is unclear (still `starting`, `failed` in a way that may have left something behind, live but not reachable) or Bellhop cannot be asked: check it as [an agent that stays unclear](#starting-the-fleet-again) describes. A binding whose earlier start failed before the session was ready, or whose session has plainly exited, is started.
 
-**An agent only you start.** Give its manifest no `restart`, `keepalive` or `wake`, and leave its name off the [recipient list](#the-recipient-list), out of the nudge `members` and the routing files. The clock then neither starts nor contacts it, and `cycle start` leaves it out. `cycle shutdown` does not ask its session to exit either, and `--force` leaves it alone: it is named as not ended until you close it. This does not stop others: a Callboard direct message or `bellhop send --wake` still starts any agent in Bellhop's config that is not running.
+**An agent only you start.** Give its manifest no `restart`, `keepalive` or `wake`, and leave its name off the [recipient list](#the-recipient-list), out of the nudge `members` and the routing files. The clock then neither starts nor contacts it, and `cycle start` leaves it out. `cycle shutdown` does not ask its session to exit either, and `--force` leaves it alone: it is named as not ended until you close it. This does not stop others: a Callboard direct message or `bellhop send --wake` still starts any agent in Bellhop's config that is not running, unless it [waits for its provider](#when-a-provider-runs-out).
 
 When Bellhop gives no clear reply to the request (it timed out, or printed something that is not its answer), a line says so and the wait goes on.
 
@@ -1618,8 +1692,8 @@ lead-a: restarted (session 1b1b1b1b)
 | `restarted` | a new session runs; the line says so if the old one was ended by force |
 | `started` | it was not running, and now is |
 | `already restarted` | the clock did it meanwhile, also after the agent was first reported as `not restarted`, or an earlier run of the same interrupted `--all` did |
-| `not running`, `left out` | only with `--all`: left alone |
-| `not restarted` | its old session still runs, or it was not asked; the reason follows |
+| `not running`, `left out` | only with `--all`: left alone; an agent that [waits for its provider](#when-a-provider-runs-out) is `left out` |
+| `not restarted` | its old session still runs, or it was not asked, as when it waits for its provider; the reason follows |
 | `not back` | no new session was confirmed after its old one was gone, or its group ran out of time; the reason follows |
 | `not reached` | nothing was done to it: an earlier group stopped the run, starts were paused, or the clock did not let go; the reason follows |
 
@@ -1766,14 +1840,15 @@ slimemold cycle start --wait 600
 
 `cycle start` is for the same person, after the machine is up and they have logged in. It starts the agents whose sessions the shutdown recorded and that are not running, and reports which are running at the end.
 
-**What it needs.** The shutdown's record, `cycle.json`; without one it starts nothing. Starts must not be paused: lift the [pause](#service-pause) first. It refuses for the same reasons about its caller as `cycle shutdown`, and those are again no barrier against a process on the same account; unlike the shutdown, no administrator-set marker stands behind this command. It gives such a process nothing it could not do with Bellhop directly.
+**What it needs.** The shutdown's record, `cycle.json`, or `cycle.waiting.json` with the agents an earlier start left waiting for their provider; without either it starts nothing. Starts must not be paused: lift the [pause](#service-pause) first. It refuses for the same reasons about its caller as `cycle shutdown`, and those are again no barrier against a process on the same account; unlike the shutdown, no administrator-set marker stands behind this command. It gives such a process nothing it could not do with Bellhop directly.
 
 **What it does.** Its first line names the shutdown, when it began and the agents in scope. An agent the clock may not message (missing from the [recipient list](#the-recipient-list) or the administrator’s) is left out and named in the result; it does not hold the result open. Then the command asks Bellhop once for all agents and sessions; unlike the shutdown it has to, because only Bellhop knows whether a binding is still usable. For each agent:
 
 - a new, reachable session is `already running` and left alone;
 - the session the shutdown recorded, still running, is not started and is not counted as running: close it or let it finish, then run the command again;
 - an unclear state (Bellhop did not answer, a binding is still starting, or an earlier start failed in a way that may have left something behind) is `not started`, with the reason;
-- an agent whose session has plainly ended is started through Bellhop, as the clock starts one, without waiting for it to be ready. `starting` is printed before the request and its outcome after: `start requested`, `start failed` with Bellhop's reason, or `no clear reply`.
+- an agent that is not running and [waits for its provider](#when-a-provider-runs-out) is `not started`, with the reason. It does not hold the result open. It is kept in `cycle.waiting.json`, and the next run after a `slimemold sync` has put it back starts it, whether or not this start finished or there was another shutdown in between. An agent [left out](#the-recipient-list) of a run stays in that file. If the file is damaged, the agents of `cycle.json` are started all the same, both files stay as they are, and the run ends with exit status 3 and names the file;
+- any other agent whose session has plainly ended is started through Bellhop, as the clock starts one, without waiting for it to be ready. `starting` is printed before the request and its outcome after: `start requested`, `start failed` with Bellhop's reason, or `no clear reply`.
 
 One agent's failure does not stop the others. The start message tells the agent that the fleet was shut down and is being started again, to read its memory and state, and that no task is assigned.
 
@@ -1791,10 +1866,10 @@ Afterwards, check for an agent with two sessions. `slimemold sessions` shows one
 
 | Exit status | Meaning |
 |---|---|
-| 0 | every agent in scope runs in a new session, or the shutdown recorded none; the record is now `cycle.done.json` |
+| 0 | every agent in scope runs in a new session, or the shutdown recorded none; the record is now `cycle.done.json`. An agent that waits for its provider is not in this scope |
 | 1 | something failed: no record, or the installation, the policy or the record could not be read |
 | 2 | refused; nothing was started |
-| 3 | not finished: at least one agent is not running, still runs its earlier session, or could not be confirmed; the record stays |
+| 3 | not finished: at least one agent is not running, still runs its earlier session, or could not be confirmed, or `cycle.waiting.json` is damaged; the record stays |
 | 130 | interrupted with Ctrl-C; the record stays, so running it again continues |
 
 **Running it again** starts the agents that are plainly not running, each under a new random Bellhop key. An agent whose state stays unclear is never started by this command; it has to be checked and started by hand, as below. The record has no end of life for starting, so the first line is the place to check that it is the shutdown you mean.
@@ -1829,7 +1904,7 @@ A shutdown begun with `cycle shutdown` that no request joined leaves no note and
 Each step that has something to say writes one `cycle-start` event into the tick's run. It carries a `status` and, for `requested`, `back`, `overdue` and an `ignored` note that could be read, `cycle`, the shutdown's ID:
 
 - `requested`: the first step was made. Agents not started then are not started later: those that still ran their earlier session or whose state was unclear, those whose turn came after the two minutes or after starts were paused again, and those whose start Bellhop refused.
-- `back`: every agent in scope runs in a new session, or the shutdown recorded none, and the record is now `cycle.done.json`. `reason` is the last line `cycle start` would have printed, which says how many agents run.
+- `back`: every agent in scope runs in a new session, or the shutdown recorded none, and the record is now `cycle.done.json`. An agent that waits for its provider is named in `reason` and needs `cycle start` later. `reason` is the last line `cycle start` would have printed, which says how many agents run.
 - `overdue`: 300 seconds after the asking at least one agent is not running, still runs its earlier session or could not be confirmed; `reason` is that last line. The record stays for `cycle start`.
 - `refused` or `failed`: the start could not be made or carried through, and `reason` says why. The note is removed. If it could not be removed, `reason` begins with `its note stays`, nothing is sent, and the next tick tries again. A `failed` start is not an `error` of the tick: the tick's own work goes on and its run stays healthy, so the alert and `slimemold log` are where it shows.
 - `ignored`: the note was dropped and nothing was started, because `cycle.json` is gone or records another shutdown, or because the note could not be read.

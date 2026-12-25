@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from provider_fixture import record, waits
 from rules_fixture import install_list
 from slimemold import (
     alert_copies,
@@ -410,6 +411,10 @@ def test_service_nudge_delivers_a_sustained_resource_finding(
         return subprocess.CompletedProcess(args, 0, json.dumps(reply), "")
 
     monkeypatch.setattr("slimemold.clock_io.subprocess.run", launch)
+    waits(config, "sample")
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert requests == []
+    record(config)
     assert main(["nudge", "--as-clock", "--apply"]) == 0
     assert main(["nudge", "--as-clock", "--apply"]) == 0
     assert len(requests) == 1
@@ -2460,6 +2465,20 @@ def test_a_copy_for_an_agent_about_to_restart_is_stored_without_a_ring(copying: 
     assert main(NUDGE) == 0
     (copy,) = copying.sent()
     assert copy.endswith("\n--no-ping\n--json")
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_copy_for_an_agent_that_waits_for_its_provider_is_stored_without_a_ring(
+    copying: Copying, readable: bool
+) -> None:
+    copying.room.failed_tick()
+    record = waits(copying.config.parent, "sample") / "provider-out.json"
+    if not readable:
+        record.write_text("{")
+    assert main(NUDGE) == (0 if readable else 1)
+    copies = copying.sent()
+    assert len(copies) == (1 if readable else 2)
+    assert all(copy.endswith("\n--no-ping\n--json") for copy in copies)
 
 
 def test_an_unreadable_schedule_is_reported_and_the_copy_is_stored_without_a_ring(

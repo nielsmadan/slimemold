@@ -1,10 +1,13 @@
 import json
 import re
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from slimemold import provider_record
 from slimemold.codex_exit import (
     CODEX_EXITS,
     CodexGeneration,
@@ -236,6 +239,18 @@ def failed_notice(msg: object, sid: str, key: str) -> bool:
 class Services:
     env: Mapping[str, str]
     clock_recipients: frozenset[str] | None = None
+    config_dir: Path | None = None
+
+    def provider_hold(self, agent: str) -> str | None:
+        home = Path(self.env.get("HOME") or Path.home())
+        config_home = Path(self.env.get("XDG_CONFIG_HOME") or home / ".config")
+        return provider_record.hold(
+            self.config_dir or config_home / "slimemold", agent, time.time()
+        )
+
+    def check_provider_hold(self, agent: str) -> None:
+        if reason := self.provider_hold(agent):
+            raise ServiceError(reason, {"error": {"code": provider_record.HELD}})
 
     def call(self, *args: str, timeout: float = BOARD_SECONDS) -> JSON:
         return request(args, self.env, timeout)
@@ -401,6 +416,7 @@ class Services:
         self, agent: str, *, cause: str, key: str, prompt: str, within: float | None = None
     ) -> None:
         self.check_recipient(agent)
+        self.check_provider_hold(agent)
         self.call(
             "bellhop",
             "launch",

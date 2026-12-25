@@ -9,8 +9,7 @@ from pathlib import Path
 
 from slimemold import task_list
 from slimemold.digest import TaskBoard, TaskSettings, cut, done_part, task_settings
-from slimemold.leftover_alerts import read_file
-from slimemold.sync import replace_file
+from slimemold.files import read_file, replace_file
 
 CONFIG = "digest-tasks.toml"
 STATE = "digest-tasks.json"

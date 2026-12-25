@@ -25,6 +25,7 @@ from slimemold import (
 )
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.journal import Intent
+from slimemold.layout import Engine
 from slimemold.restart_health import due_time
 from slimemold.schedule import recovery_deadline
 from slimemold.service_policy import StartDecision
@@ -191,7 +192,7 @@ def test_fixture_diagnosis_rechecks_and_finishes_once(  # noqa: PLR0915
         pytest.fail(f"real launcher was called: {args}")
 
     launcher = attempt_start.FleetLauncher(
-        {"profile": attempt_start.Profile("pi", "vendor/model", "medium")},
+        {"profile": Engine("pi", "vendor/model", "medium")},
         role,
         tmp_path,
         no_spawn,

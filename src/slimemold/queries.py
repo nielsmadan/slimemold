@@ -6,6 +6,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from slimemold.provider_record import HELD, UNREADABLE
 from slimemold.selfcheck import MAGIC, WAL
 from slimemold.store import SCHEMA, SELECT, Record, decode
 
@@ -99,11 +100,12 @@ def outcome_class(raw: str) -> str:
         "worker-idle-error",
         "stale-nudge-error",
         "stalled-task-error",
+        UNREADABLE,
         "timed-out",
     )
     if raw in (*FAILURES, *RESTART_FAILED, *errors):
         return "error"
-    skipped = ("paused", "busy", "busy-lock", "disabled", "restart-window", "attached")
+    skipped = ("paused", "busy", "busy-lock", "disabled", "restart-window", "attached", HELD)
     if raw in (*skipped, *RESTART_SKIPPED, "preview", "ignored", "interrupted"):
         return "skipped"
     fine = ("sent", "fired", "ended", "back", "worker-to-lead", "running", "found-running")
