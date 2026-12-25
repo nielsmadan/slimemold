@@ -63,6 +63,7 @@ class Capture:
     path: Path
     sha256: str
     size: int
+    through: str | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class Cut:
     size: int
     sha256: str
     unanswered: bool
+    through: str | None = None
 
 
 def live_session(agent: str, env: Mapping[str, str], run: terminal.Run) -> Live:
@@ -217,7 +219,8 @@ class Turns:
                 # Re-inserting keeps the dict ordered by where each message ends.
                 self.ends.pop(turn, None)
                 if message.get("stop_reason") == "end_turn" and answers(message):
-                    self.ends[turn] = Cut(size, sha256(), bool(self.calls))
+                    through = terminal.text(row, "timestamp")
+                    self.ends[turn] = Cut(size, sha256(), bool(self.calls), through)
 
     def cut(self) -> Cut:
         if not self.ends:
@@ -321,7 +324,7 @@ def capture(
         except BaseException:
             remove(copy)
             raise
-    return Capture(live.session_id, copy, cut.sha256, cut.size)
+    return Capture(live.session_id, copy, cut.sha256, cut.size, cut.through)
 
 
 def discard(captured: Capture) -> None:

@@ -21,7 +21,7 @@ import pytest
 from launch_fixture import SECRETS, Installation, build_runtime
 from slimemold import fork_start
 from slimemold.files import acquire_lock
-from slimemold.fork_pane import pane_environment, read_record
+from slimemold.fork_pane import ForkRecord, pane_environment, read_record
 from slimemold.fork_start import Refused, project_folder, read_options, read_receipt, start_lock
 from slimemold.self_exit import Process
 
@@ -618,6 +618,92 @@ def test_a_fork_that_has_long_been_running_is_returned_without_a_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert Waiting(monkeypatch, OLD).run() == 0
+
+
+def recorded(forks: Forks) -> ForkRecord:
+    record = read_record(forks.record)
+    assert record is not None
+    return record
+
+
+def test_the_pane_of_a_failed_start_is_found_until_it_is_closed(forks: Forks) -> None:
+    forks.site.file("claude-gives-up", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+    forks.refused()
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+
+    pane = fork_start.pane_of(recorded(forks), env)
+    assert pane is not None
+    assert (pane.session, pane.dead) == (f"fork-enki-{OPERATION}", True)
+
+    forks.tmux("kill-session", "-t", pane.session)
+    assert fork_start.pane_of(recorded(forks), env) is None
+
+
+@pytest.mark.parametrize(
+    ("dead", "pid", "found"),
+    [("1", "", True), ("1", "50", True), ("1", "51", False), ("0", "50", True), ("0", "", False)],
+)
+def test_a_marked_pane_is_found_also_when_tmux_gives_a_dead_one_no_pid(
+    monkeypatch: pytest.MonkeyPatch, dead: str, pid: str, *, found: bool
+) -> None:
+    mark = "a" * 32
+    line = f"%5 {dead} {pid} {mark}:50 fork-enki"
+    monkeypatch.setattr(fork_start.Server, "ask", lambda self, *command: line)
+    server = fork_start.Server(Path("/fixture"), (1, 2), "7 8", cast("Any", None))
+
+    pane = fork_start.ForkPane("%5", 50, "fork-enki", dead=dead == "1")
+    assert server.marked_panes(mark) == ([pane] if found else [])
+
+
+def test_the_way_back_lets_a_fork_close_whose_first_call_died(forks: Forks) -> None:
+    pane = str(forks.start()["tmux_pane"])
+    forks.tmux("set-option", "-p", "-t", pane, "remain-on-exit", "failed")
+
+    fork_start.pane_of(recorded(forks), {"PATH": os.environ["PATH"]})
+
+    assert forks.tmux("show-options", "-p", "-t", pane, "remain-on-exit") == "remain-on-exit off\n"
+
+
+def test_a_fork_that_fails_after_claude_ran_leaves_no_pane(forks: Forks) -> None:
+    pane = str(forks.start()["tmux_pane"])
+
+    forks.tmux("respawn-pane", "-k", "-t", pane, "exit 7")
+
+    deadline = time.monotonic() + 5
+    while forks.panes() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert forks.panes() == []
+
+
+def test_the_sync_config_names_the_launcher_file(forks: Forks) -> None:
+    moved = forks.site.config.rename(forks.site.home / "deployed.toml")
+    folder = forks.site.config.parent
+    settings = "".join(
+        f'{key} = "{folder}"\n'
+        for key in ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
+    )
+    config = folder / "config.toml"
+    config.write_text(f"{settings}[homes]\n")
+    code, message = forks.refused()
+    assert (code, "launcher_file in ~/.config/slimemold/config.toml" in message) == (
+        "launcher_unusable",
+        True,
+    )
+
+    config.write_text(f'launcher_file = "~/deployed.toml"\n{settings}[homes]\n')
+    forks.start()
+
+    record = read_record(forks.record)
+    assert record is not None
+    assert str(moved) in record.pane.command
+
+
+def test_an_option_names_the_launcher_file_before_the_sync_config(forks: Forks) -> None:
+    (forks.site.config.parent / "config.toml").write_text("damaged")
+    assert forks.refused()[0] == "launcher_unusable"
+
+    assert forks.start("--config", str(forks.site.config))["status"] == "started"
 
 
 def test_a_home_the_launcher_does_not_use_is_refused_before_the_start(forks: Forks) -> None:

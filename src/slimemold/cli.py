@@ -49,6 +49,7 @@ from slimemold import (
     dispatch_observation,
     dm_recovery,
     failure_preview,
+    fork_attach,
     fork_start,
     launch_retention,
     leftover_alerts,
@@ -1975,6 +1976,44 @@ def start_for_attach(agent: str, ready: terminal.Ready) -> terminal.Place | int:
     head = f"{agent}: " if stop.under_way else f"{agent} was not started: "
     print(f"slimemold attach: {head}{printable(stop)}", file=sys.stderr)
     return stop.code
+
+
+def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
+    paths = service_clock_paths()
+    try:
+        policy = service_policy.installed_policy()
+    except service_policy.POLICY_ERRORS as exc:
+        raise attach_start.Stop(
+            attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
+        ) from None
+    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+
+    def look() -> fork_attach.Original:
+        gate = hand_gate(paths, policy)
+        if reason := gate.refusal(paused=False):
+            code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
+            raise attach_start.Stop(code, reason)
+        if all(known.name != agent for known in load_agents(settings.agents_dir)):
+            raise Refused("it is not a configured agent, and only those can be forked by name")
+        return fork_attach.original(agent, settings.bellhop_config)
+
+    tools = fork_attach.tools(settings, paths.home, paths.home / ".local/share")
+    search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
+    env = {**paths.env, "PATH": search}
+    edges = fork_attach.Edges(paths.home, env, partial(terminal.command, env=env), print)
+    return fork_attach.open_fork(agent, tools, edges, look, new=new)
+
+
+def fork_for_attach(agent: str, new: bool) -> terminal.Opened | int:
+    try:
+        return fork_attached(agent, new=new)
+    except (attach_start.Stop, Refused, KeyboardInterrupt) as exc:
+        stop = attach_stop(exc)
+        print(f"slimemold attach: no fork of {agent}: {printable(stop)}", file=sys.stderr)
+        return stop.code
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"slimemold attach: no fork of {agent}: {printable(exc)}", file=sys.stderr)
+        return 1
 
 
 def run_cycle(args: argparse.Namespace) -> int:
@@ -4697,7 +4736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "resources": lambda: resource_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
-        "attach": lambda: terminal.run_attach(args, start_for_attach),
+        "attach": lambda: terminal.run_attach(args, start_for_attach, fork_for_attach),
         "cycle": lambda: run_cycle(args),
         "restart": lambda: run_restart(args),
         "provider": lambda: run_provider(args),

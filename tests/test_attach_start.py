@@ -12,13 +12,14 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from cycle_wire import answer
 from provider_fixture import waits
 from rules_fixture import install_list
-from slimemold import attach_start, cli, restart_record, service_policy, terminal
+from slimemold import attach_start, cli, fork_attach, restart_record, service_policy, terminal
 from slimemold.alerts import lock
 from slimemold.cli import main
 from slimemold.codex_exit import CodexGeneration
@@ -823,3 +824,127 @@ def test_an_unfinished_restart_of_the_agent_holds_the_start(
     assert attach(desk, "alder") == attach_start.REFUSED
     assert "an interrupted `slimemold restart` of it is not finished" in capsys.readouterr().err
     assert desk.installed.wire.launched() == []
+
+
+FORKED = terminal.Opened((SOCKET, "=fork-birch-1"), "Fork of birch.", "/fixture/bin/tmux")
+Asked = tuple[str, fork_attach.Tools, fork_attach.Edges, Callable[[], object], bool]
+
+
+@pytest.fixture
+def forked(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[Asked]:
+    asked: list[Asked] = []
+
+    def open_fork(
+        agent: str,
+        tools: fork_attach.Tools,
+        edges: fork_attach.Edges,
+        look: Callable[[], object],
+        *,
+        new: bool,
+    ) -> terminal.Opened:
+        asked.append((agent, tools, edges, look, new))
+        return FORKED
+
+    monkeypatch.setattr(fork_attach, "original", lambda agent, config: agent)
+    monkeypatch.setattr(fork_attach, "open_fork", open_fork)
+    return asked
+
+
+@pytest.fixture
+def looking(forked: list[Asked], monkeypatch: pytest.MonkeyPatch) -> None:
+    returned = fork_attach.open_fork
+
+    def open_fork(*args: Any, **more: Any) -> terminal.Opened:
+        args[3]()
+        return returned(*args, **more)
+
+    monkeypatch.setattr(fork_attach, "open_fork", open_fork)
+
+
+def test_a_fork_is_attached_with_the_line_that_describes_it(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    main(["attach", "birch", "--fork", "--new"])
+
+    place = ["-S", SOCKET, "attach-session", "-t", "=fork-birch-1", "-E"]
+    said = [";", "display-message", "-d", terminal.LINE_MILLISECONDS, "Fork of birch."]
+    assert desk.execs == [["/fixture/bin/tmux", "tmux", *place, *said]]
+    assert capsys.readouterr().out == "Fork of birch.\n"
+    [(agent, tools, edges, look, new)] = forked
+    assert (agent, look(), new) == ("birch", "birch", True)
+    home = desk.installed.home
+    assert tools == fork_attach.Tools(
+        "rl",
+        home / ".local/share/ringleader/verified-targets.json",
+        home / ".config/slimemold/launcher.toml",
+    )
+    assert (edges.account, edges.env["HOME"]) == (home, str(home))
+    assert "XDG_STATE_HOME" not in edges.env
+
+
+@pytest.mark.parametrize("held", ["paused", "no terminal", "an agent's session"])
+@pytest.mark.usefixtures("looking")
+def test_a_new_fork_is_held_as_a_start_is(
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    held: str,
+) -> None:
+    match held:
+        case "paused":
+            desk.installed.marker.write_text("held")
+        case "no terminal":
+            monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+        case _:
+            desk.installed.table[os.getpid()] = Process(200, BEGAN, "python")
+
+    code = main(["attach", "birch", "--fork"])
+
+    assert code == (attach_start.PAUSED if held == "paused" else attach_start.REFUSED)
+    assert capsys.readouterr().err.startswith("slimemold attach: no fork of birch: ")
+    assert desk.execs == []
+
+
+@pytest.mark.usefixtures("looking")
+def test_only_a_configured_agent_is_forked_by_name(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["attach", "nobody", "--fork"]) == attach_start.REFUSED
+    assert "it is not a configured agent" in capsys.readouterr().err
+    assert forked == []
+
+
+def test_the_way_back_to_a_fork_does_not_ask_about_the_original(
+    desk: Desk, forked: list[Asked], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def moved(agent: str, config: Path) -> str:
+        raise attach_start.Stop(attach_start.REFUSED, "it runs on pi")
+
+    monkeypatch.setattr(fork_attach, "original", moved)
+    desk.installed.marker.write_text("held")
+
+    main(["attach", "birch", "--fork"])
+
+    assert len(desk.execs) == 1
+
+
+@pytest.mark.parametrize(
+    "options", [("--fork",), ("birch", "--new"), ("birch", "--fork", "--config", "/fixture")]
+)
+def test_fork_options_that_do_not_fit_together_are_refused(
+    desk: Desk, forked: list[Asked], options: tuple[str, ...]
+) -> None:
+    assert main(["attach", *options]) == 2
+    assert forked == []
+
+
+def test_a_fork_opens_on_the_tmux_server_bellhop_recorded(desk: Desk) -> None:
+    env = {"XDG_STATE_HOME": str(desk.installed.home / ".local/state")}
+    assert fork_attach.original_socket("birch", env) == Path(SOCKET)
+
+    with pytest.raises(attach_start.Stop, match="start it with `slimemold attach alder`"):
+        fork_attach.original_socket("alder", env)
+    desk.bound = [(*BIRCH[:4], None, *BIRCH[5:])]
+    desk.write()
+    with pytest.raises(attach_start.Stop, match="slimemold restart birch --apply"):
+        fork_attach.original_socket("birch", env)
