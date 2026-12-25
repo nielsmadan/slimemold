@@ -151,6 +151,13 @@ def case(tmp_path: Path) -> Case:
     return Case(tmp_path)
 
 
+def test_an_answer_that_ends_in_a_line_break_counts(case: Case) -> None:
+    sent = case.run()
+    user, model = case.turn(sent.exchange.challenge)
+    case.tail(user, model | {"content": model["content"] + "\n"})
+    assert case.run().state == "ready"
+
+
 def test_exact_completed_model_reply_on_fresh_controller(case: Case) -> None:
     sent = case.run()
     assert sent.exchange.message_id == MID

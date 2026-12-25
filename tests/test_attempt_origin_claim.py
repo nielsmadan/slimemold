@@ -583,6 +583,18 @@ def test_only_github_reporting_no_such_pull_request_fails_the_claim_at_once(
     assert task.held() == {PULL: task.attempt}
 
 
+def test_a_claim_report_may_end_in_a_line_break_but_not_go_on_after_it(task: CodeTask) -> None:
+    task.ask()
+    task.worker(task.line(PULL) + "\nDone.\n")
+    refused = task.claim(code=1)
+    assert refused["detail"] == "native reply is not a claim report for this challenge"
+    task.site.new_exchange()
+    task.ask("--retry", refused["challenge"])
+    task.worker(task.line(PULL) + "\n")
+    assert task.claim()["state"] == "claimed"
+    assert task.held() == {PULL: task.attempt}
+
+
 def test_an_expired_claim_is_replaced_and_its_late_reply_is_not_credited(
     task: CodeTask, monkeypatch: pytest.MonkeyPatch
 ) -> None:
