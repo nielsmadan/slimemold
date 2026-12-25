@@ -23,6 +23,7 @@ from slimemold.provider_plan import (
 from slimemold.provider_record import Outage, Record, spoken
 from slimemold.provider_started import Change as Named
 from slimemold.provider_started import provider_at
+from slimemold.restart import FORCED as RESTART_FORCED
 from slimemold.restart import (
     FRESH,
     NOT_ALLOWED,
@@ -36,6 +37,7 @@ from slimemold.restart import (
     words,
 )
 from slimemold.restart_record import Round
+from slimemold.tick import EXIT_WAIT
 
 CALLER = (
     "its session gave this command, so it was not asked to exit; it changes when it starts next"
@@ -50,6 +52,17 @@ STARTING = "it was just starting on a provider that is out; run the same command
 RUNS_ON = (
     "still running, left alone; it can use what is left of the allowance until its turn ends, "
     "and once its session has ended it cannot start until its provider is back"
+)
+FORCED = replace(
+    RESTART_FORCED,
+    next_rung="or, to end it anyway, run: slimemold restart {agent} --apply --force-unseen",
+)
+COULD_END = (
+    f"With --force, ended if they still run after {EXIT_WAIT} seconds; this cannot be undone, and "
+    "work they have not saved is lost:"
+)
+NEVER_ENDED = (
+    "Asked, but not ended even with --force, since their harness serves several providers:"
 )
 
 
@@ -164,6 +177,16 @@ class Plan:
     changes: Sequence[Change]
     out: Collection[str]
     scope: Scope
+    force: bool = False
+
+    def asked(self, *, fixed: bool) -> list[str]:
+        looked = self.scope.looked
+        chosen = looked.chosen if self.force and looked is not None else {}
+        return [
+            name
+            for name in self.scope.names
+            if name in chosen and (chosen[name].harness in HARNESS_PROVIDERS) == fixed
+        ]
 
 
 def planned(
@@ -217,6 +240,8 @@ def plan_lines(fleet: Fleet, plan: Plan, refused: str | None) -> list[str]:
             "Would be asked to save and exit now, and started again:",
             [line(name) for name in now if name not in plan.scope.waking],
         ),
+        *listing(COULD_END, [line(name) for name in plan.asked(fixed=True)]),
+        *listing(NEVER_ENDED, [line(name) for name in plan.asked(fixed=False)]),
         *listing("Would be started:", [line(name) for name in now if name in plan.scope.waking]),
         *listing("Would change at their next start:", [line(name) for name in moves]),
         *listing("Could not start until a provider is back:", [line(name) for name in waits]),
@@ -246,6 +271,7 @@ def plan_document(fleet: Fleet, plan: Plan, refused: str | None) -> dict[str, ob
             change_object(change, fleet.sessions.get(change.agent.name)) for change in plan.changes
         ],
         "starts": list(plan.scope.names),
+        "could_end": plan.asked(fixed=True),
         "left_alone": [{"agent": done.agent, "reason": done.detail} for done in plan.scope.settled],
         "profiles": profile_object(fleet.profiles, plan.out),
     }
