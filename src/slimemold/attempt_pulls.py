@@ -50,7 +50,7 @@ def pull_holder(db: sqlite3.Connection, slug: str, number: int) -> Task | None:
     return None if row is None else Task(*row)
 
 
-def require_unclaimed(directory: Path, slug: str, number: int) -> None:
+def require_unclaimed(directory: Path, slug: str, number: int, agent: str) -> None:
     try:
         with transaction(directory, initialize=False, read_only=True) as db:
             holder = pull_holder(db, slug, number)
@@ -60,7 +60,7 @@ def require_unclaimed(directory: Path, slug: str, number: int) -> None:
         raise ValueError(
             f"cannot check dispatched pull request claims ({exc}); nothing changed"
         ) from None
-    if holder is not None:
+    if holder is not None and holder.lead != agent:
         raise ValueError(
             f"{slug}#{number} is already claimed by the attempt for task {holder.task}"
         )

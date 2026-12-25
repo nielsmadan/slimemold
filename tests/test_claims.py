@@ -264,24 +264,26 @@ def test_pr_claim_refuses_pull_held_by_dispatch_attempt_or_unreadable_dispatch_s
         db.execute(attempt_pulls.SCHEMA)
         db.execute("INSERT INTO attempt_pulls VALUES ('o/shared', 7, ?)", (attempt,))
 
-    for caller_name in ("brigid", "enki"):
-        calling(monkeypatch, caller_name)
-        assert run(config, state, URL) == 1
-        out = capsys.readouterr()
-        assert out.out == ""
-        assert "o/shared#7 is already claimed by the attempt for task work" in out.err
-        assert not (state / claims.NAME).exists()
+    calling(monkeypatch, "brigid")
+    assert run(config, state, URL) == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "o/shared#7 is already claimed by the attempt for task work" in out.err
+    assert not (state / claims.NAME).exists()
 
-    claims.save(state / claims.NAME, {"o/shared": {7: "enki"}})
     calling(monkeypatch, "enki")
+    assert run(config, state, URL) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "claimed"
+    assert claims.load(state / claims.NAME) == {"o/shared": {7: "enki"}}
     assert run(config, state, URL) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "already-claimed"
 
     (state / "dispatch.sqlite3").write_text("not a sqlite database")
     before = (state / claims.NAME).read_text()
-    calling(monkeypatch, "brigid")
-    assert run(config, state, "https://github.com/o/shared/pull/8") == 1
-    out = capsys.readouterr()
-    assert out.out == ""
-    assert "cannot check dispatched pull request claims" in out.err
-    assert (state / claims.NAME).read_text() == before
+    for caller_name in ("brigid", "enki"):
+        calling(monkeypatch, caller_name)
+        assert run(config, state, "https://github.com/o/shared/pull/8") == 1
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert "cannot check dispatched pull request claims" in out.err
+        assert (state / claims.NAME).read_text() == before
