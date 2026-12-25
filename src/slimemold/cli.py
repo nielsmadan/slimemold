@@ -66,6 +66,7 @@ from slimemold import (
     provider_plan,
     provider_record,
     provider_return,
+    provider_started,
     provider_switch,
     pull_list,
     queries,
@@ -2266,7 +2267,7 @@ def run_restart(args: argparse.Namespace) -> int:
         return 1
 
 
-def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Fleet:
+def provider_fleet(settings: SyncSettings, bindings: Path, directory: Path) -> provider_plan.Fleet:
     table = processes()
     found = terminal.binding_snapshot(bindings, include_starting=True)[1]
     live = terminal.bound_sessions(bindings)
@@ -2279,7 +2280,10 @@ def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Flee
         else {},
         {
             item.agent: provider_plan.Session(
-                item.harness, seen == "running", provider_plan.started(item.process_started_at)
+                item.harness,
+                seen == "running",
+                provider_plan.started(item.process_started_at),
+                item,
             )
             for item in bound
             if (seen := cycle_shutdown.seen(item, table)) != "ended"
@@ -2289,13 +2293,15 @@ def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Flee
             for name, binding in found.items()
             if name not in live
         },
+        provider_started.load(directory),
     )
 
 
 def show_provider_status(args: argparse.Namespace) -> int:
     now = time.time()
     record = provider_record.load(args.config.absolute().parent)
-    fleet = provider_fleet(load_settings(args.config), binding_store(os.environ))
+    directory = args.config.absolute().parent
+    fleet = provider_fleet(load_settings(args.config), binding_store(os.environ), directory)
     if args.json:
         print(json.dumps(provider_plan.document(fleet, record, now)))
     else:
@@ -2320,7 +2326,7 @@ def provider_view(args: argparse.Namespace) -> ProviderView:
     settings = load_settings(config, account_home=paths.home)
     allowed = recipient_list.permitted(config, settings, policy)
     bindings = binding_store(paths.env)
-    fleet = provider_fleet(settings, bindings)
+    fleet = provider_fleet(settings, bindings, config.parent)
     provider_plan.check_provider(args.provider, fleet, provider_record.load(config.parent))
     caller = provider_switch.Caller(
         cycle_caller(bindings),
@@ -2361,7 +2367,7 @@ def apply_provider(args: argparse.Namespace) -> int:
             by = caller.agent or service_policy.service_user()
             synced = provider_out.take_out(source, args.provider, until, by)
         # Whoever started before the entries were written may be on the old provider.
-        fleet = provider_fleet(view.settings, binding_store(paths.env))
+        fleet = provider_fleet(view.settings, binding_store(paths.env), view.config.parent)
         scope = provider_switch.scope_of(fleet, synced.after, caller)
         for line in provider_switch.outcome_lines(fleet, synced, args.provider):
             console.say(line)

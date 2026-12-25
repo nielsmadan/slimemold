@@ -412,10 +412,18 @@ time and has to lie ahead. Then, a few at a time as [`restart --all`](#restartin
 - The session that gave the command, and an agent that is not on the
   [recipient list](#the-recipient-list), is named and not asked. It changes when it starts next.
 
-Which provider a session runs on follows from its harness, whatever its agent's place is by now. Only
-Pi serves several providers. If an agent has two of them on Pi and one is out, a session that is older
-than the outage may be on either: it is named with the command that restarts it, and not asked. An agent
-that was just starting on a provider that is out is named too; run the command again for it.
+Claude Code, Codex and Antigravity each run on one provider, so the harness says which provider a session
+runs on, whatever its agent's place is by now. Pi serves several. For it, `provider-out.engines.json`,
+beside the sync config, keeps since when the Bellhop entry of each agent has named which provider, and
+the start of the session says which one it was launched on. If that is not certain, the session is named
+with the command that restarts it, and not asked, unless every provider that could be meant is open. That
+holds for a session from before this record, so for each Pi session from the first `slimemold sync` of a
+build that writes it until its next start, and for one launched within ten seconds after a change.
+
+The command settles whom to ask when it begins. If another session of an agent has come up by the time
+its turn comes, it looks at that one again: on a provider that is open, the agent is done, and nobody is
+asked. An agent that was just starting on a provider that is out is named too; run the command again for
+it.
 
 An agent that waited for another provider whose time is over by now is started as with `back`. Both
 commands also start an agent that is down because an earlier run, or a `restart`, was interrupted after
@@ -425,7 +433,9 @@ If a moved agent does not come back, the groups after it are left alone, since i
 work at all.
 
 A group with a session that does not answer takes about five minutes, so an agent should run the
-command in the background.
+command in the background, as a job of its own session. It must not detach it, as with `nohup … &` from a
+shell that then ends: the command could no longer tell whose session gave it, and would ask that one to
+exit too.
 
 **`provider back --yes`** renders the entries for the provider again and starts the agents that waited
 for it and do not run. An agent on another provider goes on working and changes when it starts next,
@@ -516,7 +526,9 @@ can write the file or run a harness itself.
 An older build ignores `strengths.toml`, so every agent of a provider that is out waits there, and it
 refuses a definition that has `strength`. Before you roll back past this build, run
 `slimemold provider back` for every provider that is out, take `strength` out of the definitions, run
-`slimemold sync`, and remove `provider-out.json` if it is still there. A build that knows
+`slimemold sync`, and remove `provider-out.json` if it is still there. Remove
+`provider-out.engines.json` before you roll back past a build that writes it, because an older one does
+not keep it up to date. A build that knows
 `strengths.toml` but not `provider-out.sides.json` needs none of this, but returns nobody by itself:
 run `slimemold sync` there after the time. If the clock's
 state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older

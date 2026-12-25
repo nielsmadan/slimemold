@@ -4,9 +4,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from slimemold.cycle_record import Asked
 from slimemold.layout import STRENGTHS, Agent, Engine
 from slimemold.provider_out import Choice, Waiting, choices, split_profiles
 from slimemold.provider_record import UNTIL, Outage, Record, load, spoken
+from slimemold.provider_started import History
 
 SCHEMA = 1
 
@@ -16,6 +18,7 @@ class Session:
     harness: str
     verified: bool
     started: float | None = None
+    asked: Asked | None = None
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,7 @@ class Fleet:
     profiles: Mapping[str, Engine]
     sessions: Mapping[str, Session]
     starting: Mapping[str, Session] = field(default_factory=dict)
+    history: History = field(default_factory=dict)
 
     @property
     def providers(self) -> list[str]:

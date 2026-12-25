@@ -10,7 +10,7 @@ import pytest
 
 from cycle_wire import answer
 from provider_fixture import SHOWN, UNTIL, outages, strengths
-from slimemold import alerts, cli, provider_record, provider_return
+from slimemold import alerts, cli, provider_record, provider_return, provider_started
 from slimemold.cli import main
 from slimemold.clock_io import ServiceError, Services
 from slimemold.provider_plan import outage_object, outage_summary
@@ -394,3 +394,18 @@ def test_a_sync_cut_short_is_finished_with_the_definitions_of_the_last_completed
     assert switch.entry("alder") == before
     assert switch.sync() == 0
     assert switch.entry("alder") != before
+
+
+def test_every_change_of_an_entry_goes_into_the_history_of_its_agent(switch: Switch) -> None:
+    def named(agent: str) -> list[str | None]:
+        return [provider for _, provider in provider_started.load(switch.directory)[agent]]
+
+    scheduled(switch)
+    assert named("alder") == named("cedar") == [None, "anthropic"]
+    assert main([*OUT, "--yes"]) == 0
+    assert named("alder") == [None, "anthropic", None, "router"]
+    assert named("cedar") == [None, "anthropic", None]
+    time_is_over(switch, "anthropic")
+    assert main(TICK) == 0
+    assert named("alder") == [None, "anthropic", None, "router", None, "anthropic"]
+    assert named("cedar") == [None, "anthropic", None, "anthropic"]

@@ -9,6 +9,7 @@ from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengt
 from slimemold.placement import Seat, place
 from slimemold.provider_record import Outage, Record, load, lock, outages, save, spoken
 from slimemold.provider_return import keep
+from slimemold.provider_started import changing
 from slimemold.sync import Settings, load_settings, render
 
 SYNCED = "provider-out.synced"
@@ -147,6 +148,7 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             side = chosen[agent.name]
             return side if isinstance(side, Engine) else None
 
+        places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
         rendering = render(settings, agents, engine)
         if before != after:
             # Until the entries are written, an agent on either list may be without a command.
@@ -155,7 +157,8 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             save(directory, Record(after.out, moved, both, after.returned, unfinished=True))
         if deliberate:
             replace_file(directory / SYNCED, found + "\n")
-        rendering.write()
+        with changing(directory, places, source.clock):
+            rendering.write()
         keep(directory, settings, agents)
         if before != after or after.empty:
             save(directory, after)
