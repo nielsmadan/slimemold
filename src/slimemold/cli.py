@@ -151,6 +151,7 @@ from slimemold.poll_delivery import (
     FAILED,
     ROOM_FAULTS,
     TRIES,
+    WAITING,
     Letter,
     letters,
     settled,
@@ -3320,6 +3321,8 @@ class Posting:
                 f"{len(given_up)} poll notices for {target} were not delivered: {error}{subjects}"
             )
             self.note("gave-up", target=target, error=reason)
+        elif state == WAITING:
+            self.note("waiting", target=target, message=message)
         else:
             self.note("send-failed", target=target, message=message, reason=error)
         self.save(self.pending, sent if state == DONE else given_up)

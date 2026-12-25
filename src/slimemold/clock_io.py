@@ -365,6 +365,8 @@ class Services:
                 text,
                 "--key",
                 key,
+                "--urgency",
+                "now",
                 *self.sender,
             )
         except ServiceError as exc:

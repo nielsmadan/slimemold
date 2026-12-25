@@ -219,7 +219,7 @@ class Wire:
                 warnings.append(f"cannot recheck transcripts: {self.unchecked}")
             return answer(argv, {"status": "ok", "warnings": warnings, "messages": found})
         assert argv[:2] == ["bellhop", "send"] and argv[4] == "--key"
-        assert argv[6:] == ["--from", CLOCK, "--json"]
+        assert argv[6:] == ["--urgency", "now", "--from", CLOCK, "--json"]
         session, key = argv[2], argv[5]
         if key not in self.rings:
             state = "failed" if session in self.rejecting else "sent"
