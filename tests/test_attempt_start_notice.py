@@ -222,6 +222,9 @@ def test_antigravity_start_notice_sent_once_and_retries_on_failure(
     assert len(site.sends) == 1
 
     fail_notice = False
+    (tmp_path.resolve() / "agents/spores/profiles.toml").write_text(
+        '[native-diagnosis]\nharness = "antigravity"\nmodel = "changed-model"\neffort = "high"\n'
+    )
     assert cli.main(args) == 0
     second = json.loads(capsys.readouterr().out)
     assert second == {
@@ -233,11 +236,74 @@ def test_antigravity_start_notice_sent_once_and_retries_on_failure(
     assert len(site.sends) == 2
     assert site.sends[1][3] == f"start-{attempt}"
     assert site.sends[1][4] == site.session
-    assert site.sends[1][5] == attempt_start_notice.NOTICE_BODY
+    expected = (
+        f"{attempt_start_notice.NOTICE_BODY} "
+        "You were started with model example-native and reasoning effort medium."
+    )
+    assert site.sends[1][5] == expected
 
     assert cli.main(args) == 0
     assert json.loads(capsys.readouterr().out) == second
     assert len(site.sends) == 2
+
+
+def test_claude_start_notice_includes_stored_engine_and_repeats_identically(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    if worker.harness != "claude":
+        pytest.skip("claude-specific check")
+    prepare_worker(worker, monkeypatch)
+    with transaction(worker.directory, initialize=False) as db:
+        attempt_start_notice.record_engine(db, worker.attempt, "claude-sonnet-4-6", "high")
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+
+    bodies: list[str] = []
+    fail_first = True
+
+    def call(args: tuple[str, ...]) -> JSON:
+        nonlocal fail_first
+        if args[:2] == ("bellhop", "send") and args[3].startswith("start-"):
+            bodies.append(args[5])
+            if fail_first:
+                fail_first = False
+                raise ServiceError("bellhop send failed")
+        return worker.call(args)
+
+    monkeypatch.setattr(attempt_readiness, "session_command", call)
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    assert "worker was not told" in json.loads(capsys.readouterr().out)["detail"]
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    assert json.loads(capsys.readouterr().out)["detail"] == "startup reply verified"
+
+    expected = (
+        f"{attempt_start_notice.NOTICE_BODY} "
+        "You were started with model claude-sonnet-4-6 and reasoning effort high."
+    )
+    assert bodies == [expected, expected]
+
+
+def test_antigravity_start_notice_falls_back_when_engine_missing(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    args = ["spore", "start", receipt]
+    assert cli.main(args) == 0
+    attempt, _, _ = site.launches[0]
+    capsys.readouterr()
+
+    with transaction(site.directory, initialize=False) as db:
+        db.execute("DELETE FROM attempt_start_engines WHERE attempt_id=?", (attempt,))
+
+    site.append_reply()
+    assert cli.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+    assert len(site.sends) == 2
+    assert site.sends[1][5] == attempt_start_notice.NOTICE_BODY
 
 
 def test_store_with_start_notices_remains_readable_by_snapshot(

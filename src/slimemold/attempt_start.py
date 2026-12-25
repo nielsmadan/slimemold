@@ -468,6 +468,7 @@ def prepare_origin(  # noqa: PLR0913
         attempt, (launcher.role.stem, profile.harness, attempt), deadline
     )
     attempt_origin.reserve(db, directory, start, app_home=launcher.origin_app_home)
+    attempt_start_notice.record_engine(db, attempt, profile.model, profile.effort)
     return PreparedOrigin(start, (*args, "--", message), launcher.observe_origin)
 
 
@@ -548,6 +549,7 @@ def _try_start(
                 "INSERT INTO attempt_starts VALUES (?,?,?,?)",
                 (attempt_id, agent, harness, token),
             )
+            attempt_start_notice.record_engine(db, attempt_id, profile.model, profile.effort)
             failed_start.mark(db, attempt_id, harness)
         else:
             agent, harness = row
