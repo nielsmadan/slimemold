@@ -102,11 +102,11 @@ const owner = process as typeof process & {
 };
 
 function registerLaunch(pi: ExtensionAPI, python: string) {
-  const { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT } = process.env;
+  const { HOME, XDG_STATE_HOME, PI_CODING_AGENT_DIR, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT } = process.env;
   delete process.env.SLIMEMOLD_LAUNCH_ID;
   delete process.env.SLIMEMOLD_LAUNCH_AGENT;
   if (SLIMEMOLD_LAUNCH_ID && SLIMEMOLD_LAUNCH_AGENT) {
-    const env = { HOME, XDG_STATE_HOME, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT };
+    const env = { HOME, XDG_STATE_HOME, PI_CODING_AGENT_DIR, SLIMEMOLD_LAUNCH_ID, SLIMEMOLD_LAUNCH_AGENT };
     const pid = String(process.pid);
     let member: string | undefined;
     observeLaunch(pi, (action, session) => {

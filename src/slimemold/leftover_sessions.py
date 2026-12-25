@@ -14,7 +14,14 @@ from typing import Literal, NamedTuple
 from uuid import UUID
 
 from slimemold.bindings import require_binding_schema
-from slimemold.launch_records import Kind, check_directory, dispatch_roles, read_member, session_id
+from slimemold.launch_records import (
+    Kind,
+    check_directory,
+    dispatch_roles,
+    harness_home,
+    read_member,
+    session_id,
+)
 from slimemold.layout import valid_name
 from slimemold.self_exit import Process, ancestors
 
@@ -64,6 +71,7 @@ class Member:
     harness_process: Generation
     session: str | None
     ended_at: int | None
+    home: str | None = None
 
     @property
     def generations(self) -> frozenset[Generation]:
@@ -135,6 +143,14 @@ def native_session(value: object) -> str | None:
     return value
 
 
+def native_home(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or harness_home(value) is None:
+        raise ValueError("invalid harness home")
+    return value
+
+
 def member(path: Path) -> Member:
     row = read_member(path)
     if type(row.get("schema_version")) is not int or row["schema_version"] != 1:
@@ -177,6 +193,7 @@ def member(path: Path) -> Member:
         runtime,
         native_session(row.get("session_id")),
         ended,
+        native_home(row.get("home")),
     )
 
 

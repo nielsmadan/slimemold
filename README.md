@@ -153,7 +153,7 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 - **Claude Code:** in the Slime Mold environment use `python -I -m slimemold.claude_host` in place of `claude`, followed by the usual arguments. It starts `claude` from the launcher's PATH and supplies its own `--settings` overlay. The supervisor receives native HTTP hook events on loopback and checks that the connecting socket belongs to the owned Claude process. The Bash tool's Unix socket only supplies receipts. A matching Bash result followed by a top-level `Stop` permits one `SIGTERM` to the owned child; if native hooks cannot connect, the request fails closed. Set other hooks in normal Claude settings, not a second `--settings` argument.
 - **Codex:** use the Slime Mold environment's `python -I -m slimemold.codex_host` for **both** final Codex invocations: the app-server and its matching remote terminal. Preserve Bellhop's arguments. The server registers the native `slimemold.exit` tool for that launch. It drains its own server, then the paired terminal owner closes its own child. Other steward launches are untouched. See [setup, tool approval and verification](docs/codex-restart.md).
 
-When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and a native session ID when known. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
+When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and, when known, a native session ID and the harness home. Codex's server adds its session ID when the launch ends through the `slimemold.exit` tool. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
 Installation wrappers can opt in to the [packaged launcher core](docs/launcher.md) for the start check, harness arguments and launch identity. Installing the core does not select or replace a wrapper.
 
@@ -1383,6 +1383,7 @@ Commands for the person looking after the fleet.
 ```sh
 slimemold sessions          # configured agents, dispatched spores, and other local sessions
 slimemold sessions --json   # the same as one JSON document
+slimemold sessions --recorded --json  # every session whose ID Slime Mold recorded, ended ones included
 slimemold attach lead-a     # attach to that session's tmux session, starting the agent first if it is not running
 slimemold attach            # pick one from a list that narrows as you type
 ```
@@ -1414,6 +1415,43 @@ Without a name it needs a terminal, lists verified attachable sessions under the
 On a terminal (standard input and output both terminals, `TERM` set and not `dumb`) the choice is a picker on its own screen: a line to type in and the list below it with the same columns as `sessions`. The list holds the configured agents only: the running ones to attach to and the ones that are not running, to start. Any other session (a dispatched worker, someone's own session) is left out; `attach NAME` still reaches it and so does the numbered menu. A configured agent that is not running carries `[start]` in front of its row and `start` in the `TMUX` column. Typing narrows the list by session name, ignoring case, in this order: the exact name, names that start with what you typed, names that contain it, then names that contain its characters in order; rows of the same rank stay in list order. Up and Down (or Ctrl-P and Ctrl-N) move the highlight, PageUp, PageDown, Home and End move further, Backspace deletes a character and Ctrl-U clears the line. Enter chooses and Esc or Ctrl-C leaves without attaching to or starting anything (exit code 1). When the list is longer than the window it scrolls, and the last line says which rows show. The picker clears its screen when it ends and restores the terminal's settings on every way out, including `SIGTERM` and `SIGHUP`.
 
 What follows a choice is the same as for the numbered menu: attach to a running session, or for an agent that is not running ask `Start it and attach? [y/N]`; anything but `y` or `yes` starts nothing. When standard output is not a terminal, or `TERM` is `dumb` or unset, the numbered menu is used instead (standard input must still be a terminal; otherwise attach says to name a session or run it in a terminal, as before): the same list, every row it offers, including the other sessions, one numbered line each, and you type the number. If choices share a name, the list adds a `CONVERSATION` column with their IDs.
+
+### Sessions Slime Mold started
+
+`slimemold sessions --recorded --json` lists every harness session that Slime Mold started and whose ID it recorded, running or ended, for a tool that archives or deletes old sessions and must leave everybody else's alone. It changes nothing, takes no `--config`, reads no transcript and opens no file in a harness home. The dispatch store is read from a private copy, so the command takes no lock the clock could wait for.
+
+```json
+{"schema_version": 1,
+ "sessions": [{"harness": "claude", "session_id": "…", "home": "/srv/homes/claude", "agent": "lead-a", "spore": null,
+               "running": false, "ended_at": "2026-01-01T08:00:00Z", "resume": false}],
+ "problems": []}
+```
+
+| Field | Meaning |
+|---|---|
+| `harness` | `claude`, `codex`, `pi` or `antigravity` |
+| `session_id` | the native session ID as Slime Mold recorded it |
+| `home` | the harness home the session was started with, or `null` when it was not recorded; do not assume the harness's default home |
+| `agent`, `spore` | exactly one is set: the permanent agent's name, or the worker's `attempt`, `project`, `task` and `outcome` |
+| `spore.outcome` | `accepted` or `dropped` once the lead recorded that decision, otherwise `open`, also for a worker that was retired without either |
+| `running` | `true` when a process recorded for the session is alive or hooklinesinker reports the session as running, `false` when both were read and neither says so, otherwise `null` |
+| `ended_at` | when Slime Mold recorded that the session's process had ended (UTC, RFC 3339); `null` when there is no such record, and whenever `running` is not `false` |
+| `resume` | whether the agent's next start would reopen this session. Always `false`: Bellhop and the launcher open a new session at every start |
+
+A session is listed only under an ID that Slime Mold stored itself: in the launch record its adapter writes, or in the dispatch store. Nothing is inferred from a folder, a time, a name, a Bellhop binding or a harness's own session list. A second conversation opened in the same process, or a fork, is not listed. An ID recorded for two owners or with two homes, a record that cannot be read, and every session named by a worker's record that does not match its attempt (another launch, session or process) are left out and named in `problems`.
+
+`ended_at` comes from a launch record's end or from an exit that `spore retire`, or `spore close` for Antigravity, verified and stored with its time. A process that is merely gone, a finished task and a merged pull request are not ends, so a session cut off by a crash or a restart of the machine keeps `null`. It is also `null` unless `running` is `false`, because somebody may have resumed the session elsewhere. It says when Slime Mold's own process ended: if somebody resumed the session after that and closed it again, nothing here shows it.
+
+**`running: false` and `ended_at` do not prove that nobody has the session open.** They say that no recorded process is alive and that hooklinesinker, asked last, does not list the session. hooklinesinker can miss an open one: it drops the record of a Codex app-server session after 24 hours without an event, its records may have been reset, or the harness home may lack its hooks. For the first case, all Codex sessions not seen alive get `null` while a live Codex process is in neither Slime Mold's records nor hooklinesinker's list, and `problems` says so. A session that somebody opened inside a process that is accounted for, such as another agent's Codex server, still goes unnoticed. Before deleting a session, run the command again and also check for recent activity in the session itself.
+
+`problems` also holds what made `running` uncertain. Any problem hooklinesinker reports, which can be up to ten minutes old and come from another session, leaves `running` and so `ended_at` at `null` for every session not seen alive. One line then says so, which tells that apart from sessions that have not ended; run the command again later. When `problems` is not empty, the list may be short, and a launch whose record is damaged is missing from its session's row, so the row may show the end of an earlier launch. The command exits 0 either way. These sessions are missing:
+
+- **Permanent agents' sessions that ended more than 30 days ago**, because their launch records are [removed](#run-history). A worker stays listed from the dispatch store, which is not pruned; without its launch record it loses `home` (except for Antigravity) and, unless a retirement or an Antigravity close stored the time, `ended_at`.
+- **Permanent agents' sessions without a launch record**: those from before Slime Mold kept such records, those started without its [adapters](#self-exit-on-macos) or launch metadata, and those whose record could not be written. Nothing in `problems` tells you about these.
+- **A permanent Codex agent's session until it ends itself with the [`slimemold.exit` tool](#self-exit-on-macos)**, which is when its adapter learns the thread's ID. One that ends another way, or ended before this command existed, stays missing. `problems` counts these launches.
+- **A worker for which no session ID was stored**: Codex until its startup is verified, Antigravity until its original session is recorded, and Claude or Pi when its processes were never recorded with the attempt and its launch record is gone. `problems` counts these too.
+
+`home` is recorded at launch, when the harness's home variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `PI_CODING_AGENT_DIR`) is set to an absolute path without `..`. Launch records written before this command was added lack it.
 
 ### Starting an agent to attach to it
 

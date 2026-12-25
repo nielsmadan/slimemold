@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from slimemold import attach_picker, callboard_routes
+from slimemold import attach_picker, callboard_routes, recorded_sessions
 from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
 from slimemold.bindings import binding_store, require_binding_schema
 from slimemold.launch_records import Kind, clock_directory, state_home
@@ -738,6 +738,11 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     sessions = commands.add_parser("sessions", help="list local sessions and their state")
     sessions.add_argument("--config", type=Path, help="sync config to load")
     sessions.add_argument("--json", action="store_true", help="print one JSON document")
+    sessions.add_argument(
+        "--recorded",
+        action="store_true",
+        help="with --json, list every session whose ID Slime Mold recorded, ended ones included",
+    )
     attach = commands.add_parser(
         "attach",
         help="attach to a session's tmux session, starting a configured agent that is not running",
@@ -758,7 +763,23 @@ def configured_agents(args: argparse.Namespace, env: Mapping[str, str]) -> list[
     return load_agents(load_settings(config_path(args, env)).agents_dir)
 
 
+def run_recorded(args: argparse.Namespace, env: Mapping[str, str]) -> int:
+    if not args.json or args.config is not None:
+        reason = "--recorded needs --json and takes no --config"
+        print(f"slimemold sessions: {reason}", file=sys.stderr)
+        return 2
+    root = state_home(env)
+    if root is None:
+        print("slimemold sessions: the state home must be an absolute path", file=sys.stderr)
+        return 1
+    reporter = partial(reporter_answer, command, strict=True)
+    print(json.dumps(recorded_sessions.document(clock_directory(root), reporter)))
+    return 0
+
+
 def run_sessions(args: argparse.Namespace) -> int:
+    if args.recorded:
+        return run_recorded(args, os.environ)
     try:
         listed, problems = session_listing(configured_agents(args, os.environ), os.environ, command)
     except (OSError, ValueError) as exc:
