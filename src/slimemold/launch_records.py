@@ -24,6 +24,7 @@ METADATA = frozenset({AGENT, LAUNCH})
 MAX_RECORD = 4096
 MAX_HOME = 1024
 REOPENS = 3
+START_WAIT = 5.0
 
 
 class Kind(StrEnum):
@@ -203,12 +204,13 @@ def record_session(launch: Launch, member: Member) -> None:
         return
     check_directory(launch.directory)
     path = launch.file(member)
-    for attempt in range(REOPENS):
+    deadline = time.monotonic() + START_WAIT
+    while True:
         try:
             record = read_member(path)
             break
         except FileNotFoundError:
-            if attempt == REOPENS - 1:
+            if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
     if not owns_open_record(record, launch, member) or record.get("session_id") is not None:

@@ -701,3 +701,15 @@ def test_poll_session_refuses_unverified_or_foreign_bindings(
 
     launch.poll_session()
     assert seen == []
+
+
+def test_poll_session_skips_ps_and_tmux_without_matching_live_binding(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch.agent = "a"
+    launch.on_session = pytest.fail
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        db.execute("UPDATE bindings SET state='starting' WHERE agent='a'")
+    monkeypatch.setattr(host, "processes", pytest.fail)
+    monkeypatch.setattr(host, "pane_root", pytest.fail)
+    launch.poll_session()

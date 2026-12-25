@@ -230,10 +230,6 @@ class Launch:
     def bound_session(self) -> str | None:
         if self.dispatch is not None or self.agent is None or self.child.poll() is not None:
             return None
-        table = processes()
-        child_proc = table.get(self.child.pid)
-        if child_proc is None or child_proc.parent != os.getpid():
-            return None
         with binding_db(self.db) as conn:
             rows = conn.execute(
                 "SELECT agent, harness, session_id, app_server_pid, "
@@ -244,23 +240,30 @@ class Launch:
         if len(matching) != 1:
             return None
         agent, _, sid, pid, stamp, _, target = matching[0]
-        valid = (
-            agent == self.agent
-            and pid == self.child.pid
-            and isinstance(stamp, str)
+        if (
+            agent != self.agent
+            or pid != self.child.pid
+            or not isinstance(stamp, str)
+            or not isinstance(sid, str)
+            or session_id(sid) is None
+            or sum(row[2] == sid for row in rows) != 1
+        ):
+            return None
+        table = processes()
+        child_proc = table.get(self.child.pid)
+        valid_child = (
+            child_proc is not None
+            and child_proc.parent == os.getpid()
             and datetime.fromisoformat(stamp) == child_proc.start
-            and isinstance(sid, str)
-            and session_id(sid) is not None
-            and sum(row[2] == sid for row in rows) == 1
         )
-        root = pane_root(target or "", self.env) if valid else None
+        root = pane_root(target or "", self.env) if valid_child else None
         if (
             root is None
             or root not in ancestors(os.getpid(), table)
             or self.child.poll() is not None
         ):
             return None
-        return str(sid)
+        return sid
 
     def poll_session(self) -> None:
         if (
@@ -398,9 +401,6 @@ class Launch:
             self.draining = bound
         elif self.draining != bound:
             raise ValueError("another generation is draining")
-        if self.on_session is not None and self.recorded_session is None:
-            self.recorded_session = self.draining.session
-            self.on_session(self.draining.session)
         # A failed acknowledgment must not turn a delivered drain into a reported refusal.
         with suppress(OSError):
             conn.sendall(b'{"status":"requested"}\n')
