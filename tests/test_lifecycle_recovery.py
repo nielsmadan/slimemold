@@ -16,8 +16,6 @@ import pytest
 
 from slimemold import codex_tool, self_exit
 from slimemold.child_io import forward_stop, readable, watch_exits
-from slimemold.codex_exit import CodexGeneration
-from slimemold.journal import Intent, Journal
 
 
 def test_pi_event_contract() -> None:
@@ -32,30 +30,6 @@ def test_pi_event_contract() -> None:
         check=True,
         timeout=12,
     )
-
-
-def test_rollback_converts_only_after_all_generations_are_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pending = tmp_path / "pending"
-    pending.mkdir()
-    a = pending / "a.json"
-    b = pending / "b.json"
-    journal = Journal(tmp_path)
-    ordinary = Intent("restart", "old", True, "cb_0123456789ab")
-    assert "generation" not in json.loads(ordinary.encode())
-    g1 = CodexGeneration(9, "-S /t a:%2", 8, 10)
-    g2 = CodexGeneration(12, "-S /t b:%3", 11, 13)
-    for path, g in [(a, g1), (b, g2)]:
-        path.write_text(Intent("restart", "old", True, "cb_0123456789ab", generation=g).encode())
-    monkeypatch.setattr("slimemold.journal.teardown_complete", lambda env, g: g == g1)
-    with pytest.raises(ValueError, match="rollback not prepared"):
-        journal.prepare_rollback({})
-    assert [Intent.load(path).generation for path in (a, b)] == [g1, g2]
-    monkeypatch.setattr("slimemold.journal.teardown_complete", lambda *_: True)
-    assert journal.prepare_rollback({}) == 2
-    for path in (a, b):
-        assert path.read_text() == ordinary.encode()
 
 
 def test_wrong_cli_peer_receives_no_request(

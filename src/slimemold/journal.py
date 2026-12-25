@@ -3,13 +3,13 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Self
 
-from slimemold.codex_exit import CodexGeneration, teardown_complete
+from slimemold.codex_exit import CodexGeneration
 from slimemold.layout import valid_name
 from slimemold.schedule import Slot
 from slimemold.sync import replace_file
@@ -187,22 +187,6 @@ class Journal:
         )
         self.file("pending", slot).unlink(missing_ok=True)
         self.file(HARNESS, slot).unlink(missing_ok=True)
-
-    def prepare_rollback(self, env: Mapping[str, str]) -> int:
-        with tick_lock(self.root):
-            pending = [(p, Intent.load(p)) for p in (self.root / "pending").glob("*.json")]
-            conversions = []
-            for path, intent in pending:
-                if intent.generation is None:
-                    continue
-                if not teardown_complete(env, intent.generation):
-                    raise ValueError(
-                        f"{path.name}: old Codex teardown not confirmed; rollback not prepared"
-                    )
-                conversions.append((path, replace(intent, generation=None)))
-            for path, intent in conversions:
-                replace_file(path, intent.encode(), durable=True)
-            return len(conversions)
 
     def prune(self, now: float) -> list[str]:
         errors = []
