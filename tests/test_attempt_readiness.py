@@ -67,7 +67,11 @@ def test_receipt_recovers_the_startup_challenge_after_pin(worker: Worker) -> Non
     ready = advance()
     assert ready.status == Readiness("ready", "startup reply verified", w.sid)
     assert advance() == ready
-    assert len(w.keys) == 2 and len(set(w.keys)) == 1
+    assert w.keys == [
+        f"startup-{w.attempt}-{w.challenge}",
+        f"startup-{w.attempt}-{w.challenge}",
+        f"start-{w.attempt}",
+    ]
 
 
 def test_racing_checks_reuse_one_delivery_key(worker: Worker) -> None:
@@ -76,7 +80,10 @@ def test_racing_checks_reuse_one_delivery_key(worker: Worker) -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: w.check(), range(2)))
     assert all(r == Readiness("waiting", "waiting for startup reply", w.sid) for r in results)
-    assert len(w.keys) == 2 and len(set(w.keys)) == 1
+    assert w.keys == [
+        f"startup-{w.attempt}-{w.challenge}",
+        f"startup-{w.attempt}-{w.challenge}",
+    ]
     w.confirmation = "confirmed"
     assert w.check().state == "waiting"
     assert w.answer().state == "ready"
@@ -170,7 +177,10 @@ def test_lost_delivery_receipt_reuses_challenge_after_answer(worker: Worker) -> 
         check_readiness(w.directory, w.attempt, w.deadline, lost)
     assert w.answer() == Readiness("waiting", "waiting for delivery confirmation", w.sid)
     assert w.check() == Readiness("ready", "startup reply verified", w.sid)
-    assert len(w.keys) == 2 and len(set(w.keys)) == 1
+    assert w.keys == [
+        f"startup-{w.attempt}-{w.challenge}",
+        f"startup-{w.attempt}-{w.challenge}",
+    ]
 
 
 def test_rejected_receipt_persists_delivery_failure(

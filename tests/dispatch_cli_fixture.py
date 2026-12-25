@@ -107,7 +107,10 @@ try:
                                         "reachable": True, "route": {"pi": "pi-extension",
                                         "claude": "claude-relay"}[harness]}]}
         case "bellhop", ["send", "--key", key, target, body, "--session-only", "--json"] if target == sid:
-            Path("delivery.json").write_text(json.dumps({"key": key, "body": body, "session": target}))
+            if key.startswith("startup-"):
+                Path("delivery.json").write_text(
+                    json.dumps({"key": key, "body": body, "session": target})
+                )
             if Path("start-unavailable").exists():
                 raise SystemExit(1)
             state = "confirmed" if Path("start-confirmed").exists() else "pending"

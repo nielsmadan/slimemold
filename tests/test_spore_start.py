@@ -240,7 +240,10 @@ def test_wait_drives_late_join_and_answer(
         exchange = attempt_readiness.saved_exchange(db, worker.attempt)
     assert exchange is not None
     assert exchange.challenge == worker.challenge
-    assert worker.keys == [f"startup-{worker.attempt}-{exchange.challenge}"]
+    assert worker.keys == [
+        f"startup-{worker.attempt}-{exchange.challenge}",
+        f"start-{worker.attempt}",
+    ]
     assert sleeps == 2
 
 
@@ -271,7 +274,11 @@ def test_wait_interrupt_resume_keeps_exchange_and_deadline(
         after = attempt_readiness.saved_exchange(db, worker.attempt)
     assert after is not None
     assert (after.deadline, after.challenge) == (before.deadline, before.challenge)
-    assert len(worker.keys) == 2 and len(set(worker.keys)) == 1
+    assert worker.keys == [
+        f"startup-{worker.attempt}-{before.challenge}",
+        f"startup-{worker.attempt}-{before.challenge}",
+        f"start-{worker.attempt}",
+    ]
 
 
 def test_wait_respects_saved_deadline_on_resume(
@@ -387,7 +394,10 @@ def test_wait_launches_once_and_recovers_identity(  # noqa: PLR0915
     with transaction(directory, initialize=False) as db:
         exchange = attempt_readiness.saved_exchange(db, worker.attempt)
     assert exchange is not None and exchange.challenge == worker.challenge
-    assert worker.keys == [f"startup-{worker.attempt}-{exchange.challenge}"]
+    assert worker.keys == [
+        f"startup-{worker.attempt}-{exchange.challenge}",
+        f"start-{worker.attempt}",
+    ]
     assert len(workers) == 1
 
 

@@ -178,6 +178,14 @@ def start_pi(f: Fleet) -> tuple[str, str, int]:
     ready = f.controller("spore", "start", request)
     assert (ready["attempt"], ready["state"], ready["session"]) == (attempt, "ready", sid)
     assert f.json("delivery.json") == delivery
+    sends = [json.loads(line) for line in (f.path / "delivery-log").read_text().splitlines()]
+    assert [entry[2] for entry in sends] == [
+        delivery["key"],
+        delivery["key"],
+        delivery["key"],
+        f"start-{attempt}",
+    ]
+    assert all(entry[3] == sid for entry in sends)
     assert (f.path / "launches").read_text() == "launched\n"
 
     return str(attempt), sid, int(info["pid"])
