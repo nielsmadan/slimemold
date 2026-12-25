@@ -8,7 +8,9 @@ import sqlite3
 import subprocess
 import sys
 import sysconfig
-from collections.abc import Iterator
+import tempfile
+import time
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -620,3 +622,172 @@ def test_terminal_owner_acts_on_paired_clean_exit_only(
         child.terminate.assert_called_once_with()
     else:
         child.terminate.assert_not_called()
+
+
+def test_poll_session_records_only_first_verified_permanent_thread(launch: host.Launch) -> None:
+    seen: list[str] = []
+    launch.agent = "a"
+    launch.on_session = seen.append
+    launch.poll_session()
+    launch.poll_session()
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        db.execute("UPDATE bindings SET session_id='second-thread' WHERE agent='a'")
+    launch.poll_session()
+    assert seen == ["root"]
+
+
+@pytest.mark.parametrize(
+    "breach",
+    [
+        "wrong_agent",
+        "wrong_harness",
+        "starting",
+        "failed",
+        "wrong_socket",
+        "wrong_pid",
+        "wrong_start",
+        "wrong_parent",
+        "duplicate_session_id",
+        "foreign_pane",
+        "missing_pane",
+        "dispatched",
+        "invalid_session_id",
+    ],
+)
+def test_poll_session_refuses_unverified_or_foreign_bindings(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, breach: str
+) -> None:
+    seen: list[str] = []
+    launch.agent = "a"
+    launch.on_session = seen.append
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        if breach == "wrong_agent":
+            db.execute("UPDATE bindings SET agent='other' WHERE agent='a'")
+        elif breach == "wrong_harness":
+            db.execute("UPDATE bindings SET harness='claude' WHERE agent='a'")
+        elif breach in ("starting", "failed"):
+            db.execute("UPDATE bindings SET state=? WHERE agent='a'", (breach,))
+        elif breach == "wrong_socket":
+            db.execute("UPDATE bindings SET app_server_socket='/other.sock' WHERE agent='a'")
+        elif breach == "wrong_pid":
+            db.execute("UPDATE bindings SET app_server_pid=60 WHERE agent='a'")
+        elif breach == "wrong_start":
+            db.execute(
+                "UPDATE bindings SET process_started_at='2025-01-01T00:00:00+00:00' WHERE agent='a'"
+            )
+        elif breach == "duplicate_session_id":
+            db.execute(
+                "INSERT INTO bindings VALUES('b','codex','live','root',NULL,99,'/b.sock',?,?,NULL)",
+                (STAMP.isoformat(), TARGET),
+            )
+        elif breach == "invalid_session_id":
+            db.execute("UPDATE bindings SET session_id='../bad' WHERE agent='a'")
+    if breach == "wrong_parent":
+        monkeypatch.setattr(
+            host,
+            "processes",
+            lambda: {
+                1: Process(0, STAMP, "init"),
+                10: Process(1, STAMP, "pane"),
+                os.getpid(): Process(10, STAMP, "server host"),
+                42: Process(60, STAMP, "codex"),
+                60: Process(1, STAMP, "other host"),
+            },
+        )
+    elif breach == "foreign_pane":
+        monkeypatch.setattr(host, "pane_root", lambda *_: 60)
+    elif breach == "missing_pane":
+        monkeypatch.setattr(host, "pane_root", lambda *_: None)
+    elif breach == "dispatched":
+        launch.dispatch = DispatchHost(tmp_path / "clock", ("a", "codex", "00000042"))
+
+    launch.poll_session()
+    assert seen == []
+
+
+def test_poll_session_skips_ps_and_tmux_without_matching_live_binding(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launch.agent = "a"
+    launch.on_session = pytest.fail
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        db.execute("UPDATE bindings SET state='starting' WHERE agent='a'")
+    monkeypatch.setattr(host, "processes", pytest.fail)
+    monkeypatch.setattr(host, "pane_root", pytest.fail)
+    launch.poll_session()
+
+
+def wait_until(check: Callable[[], object], *, timeout: float = 5) -> object:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.02)
+    return check()
+
+
+def test_run_server_records_binding_inserted_after_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "bellhop/bellhop.sqlite"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE meta(key,value);INSERT INTO meta VALUES('schema_version','3');"
+            "CREATE TABLE bindings(agent,harness,state,session_id,pid,app_server_pid,app_server_socket,process_started_at,tmux_target,detail);"
+        )
+    server = tmp_path / "codex"
+    server.write_text("#!/bin/sh\nsleep 10\n")
+    server.chmod(0o755)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
+    monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
+    monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
+
+    launches = tmp_path / "slimemold/clock/launches"
+    observed: list[tuple[Path, str | None]] = []
+
+    with tempfile.TemporaryDirectory(prefix="codex-host-", dir="/tmp") as socket_dir:
+        sockets = Path(socket_dir)
+        endpoint, channel = sockets / "codex.sock", sockets / "control.sock"
+        args = ["app-server", "--listen", f"unix://{endpoint}"]
+
+        def drive() -> None:
+            member_file = wait_until(
+                lambda: (
+                    next(launches.glob("cedar.deadbeef.codex-server.*.json"), None)
+                    if launches.exists()
+                    else None
+                )
+            )
+            assert isinstance(member_file, Path)
+            started = json.loads(member_file.read_text())
+            child_pid = started["child"]["pid"]
+            child_stamp = datetime.fromtimestamp(started["child"]["started_at"], UTC).isoformat()
+            try:
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO bindings VALUES('cedar','codex','live','thread-e2e',NULL,?,?,?,'fixture',NULL)",
+                        (child_pid, str(endpoint), child_stamp),
+                    )
+                wait_until(
+                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
+                )
+                observed.append(
+                    (member_file, json.loads(member_file.read_text()).get("session_id"))
+                )
+            finally:
+                os.kill(child_pid, signal.SIGTERM)
+
+        driver = Thread(target=drive)
+        driver.start()
+        code = host.run_server(str(server), args, endpoint, channel)
+        driver.join(timeout=5)
+
+    assert not driver.is_alive() and code == -signal.SIGTERM
+    assert len(observed) == 1 and observed[0][1] == "thread-e2e"
+    member_file = observed[0][0]
+    assert wait_until(lambda: json.loads(member_file.read_text()).get("ended_at") is not None)
+    final = json.loads(member_file.read_text())
+    assert (final["session_id"], final["ended_at"] is not None) == ("thread-e2e", True)

@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -24,6 +25,7 @@ METADATA = frozenset({AGENT, LAUNCH})
 MAX_RECORD = 4096
 MAX_HOME = 1024
 REOPENS = 3
+START_WAIT = 5.0
 
 
 class Kind(StrEnum):
@@ -182,26 +184,65 @@ def read_member(path: Path) -> dict[str, object]:
     return record
 
 
-def ended(launch: Launch, member: Member, at: int) -> None:
-    check_directory(launch.directory)
-    path = launch.file(member)
-    record = read_member(path)
+def owns_open_record(record: Mapping[str, object], launch: Launch, member: Member) -> bool:
     owner, child = record.get("owner"), record.get("child")
-    owns_record = isinstance(owner, dict) and owner.get("pid") == member.owner
+    owns = isinstance(owner, dict) and owner.get("pid") == member.owner
     child_matches = (
         child is None
         if member.kind == Kind.PI
         else isinstance(child, dict) and child.get("pid") == member.child
     )
-    if (
-        owns_record
+    return (
+        owns
         and child_matches
         and all(record.get(key) == value for key, value in member_identity(launch, member).items())
         and record.get("ended_at") is None
-    ):
-        session = record.get("session_id") or session_id(member.session)
-        closed = {**record, "session_id": session, "ended_at": at}
-        replace_file(path, json.dumps(closed) + "\n")
+    )
+
+
+@contextmanager
+def launch_lock(directory: Path) -> Iterator[None]:
+    lock_path = directory.parent / "launch.lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def record_session(launch: Launch, member: Member) -> None:
+    if (sid := session_id(member.session)) is None:
+        return
+    check_directory(launch.directory)
+    path = launch.file(member)
+    deadline = time.monotonic() + START_WAIT
+    while True:
+        try:
+            with launch_lock(launch.directory):
+                record = read_member(path)
+                if not owns_open_record(record, launch, member) or (
+                    record.get("session_id") is not None
+                ):
+                    return
+                replace_file(path, json.dumps({**record, "session_id": sid}) + "\n")
+                return
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
+def ended(launch: Launch, member: Member, at: int) -> None:
+    check_directory(launch.directory)
+    path = launch.file(member)
+    with launch_lock(launch.directory):
+        record = read_member(path)
+        if owns_open_record(record, launch, member):
+            session = record.get("session_id") or session_id(member.session)
+            closed = {**record, "session_id": session, "ended_at": at}
+            replace_file(path, json.dumps(closed) + "\n")
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
@@ -249,14 +290,19 @@ def watch_child(
     session: str | None = None,
     *,
     session_at_end: Callable[[], str | None] = lambda: None,
-) -> Iterator[None]:
+) -> Iterator[Callable[[str], None]]:
     member = None
     with suppress(OSError, RuntimeError):
         if identity(env, kind) is not None:
             member = Member(kind, uuid4().hex, os.getpid(), child.pid, session)
             notify("start", member, env)
+
+    def update_session(found: str) -> None:
+        if member is not None and child.poll() is None and (valid := session_id(found)) is not None:
+            notify("session", replace(member, session=valid), env)
+
     try:
-        yield
+        yield update_session
     finally:
         if member is not None and child.returncode is not None:
             notify("end", replace(member, session=session or session_at_end()), env)
@@ -264,7 +310,7 @@ def watch_child(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "end"))
+    parser.add_argument("action", choices=("start", "session", "end"))
     parser.add_argument("kind", type=Kind, choices=list(Kind))
     parser.add_argument("member_id")
     parser.add_argument("owner", type=int)
@@ -279,6 +325,8 @@ def main(argv: list[str] | None = None) -> None:
             return
         if args.action == "end":
             ended(launch, member, int(time.time()))
+        elif args.action == "session":
+            record_session(launch, member)
         elif os.getppid() == member.owner:
             started(launch, member, processes())
 

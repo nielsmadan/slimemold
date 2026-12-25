@@ -822,3 +822,89 @@ def test_a_relative_state_home_is_refused(
     assert capsys.readouterr().err == (
         "slimemold sessions: the state home must be an absolute path\n"
     )
+
+
+def test_permanent_codex_agent_is_listed_while_running_and_after_endings(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launch = studio.launch("cedar", "codex")
+    studio.member(launch, Kind.CODEX_SERVER, None)
+    studio.member(launch, Kind.CODEX_TERMINAL, None)
+    server_member = studio.open[0][1]
+    launch_records.record_session(
+        launch,
+        launch_records.Member(
+            Kind.CODEX_SERVER,
+            server_member.id,
+            server_member.owner,
+            server_member.child,
+            THREAD,
+        ),
+    )
+
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert (rows[THREAD]["agent"], rows[THREAD]["running"], rows[THREAD]["ended_at"]) == (
+        "cedar",
+        True,
+        None,
+    )
+
+    studio.end(Kind.CODEX_SERVER)
+    studio.end(Kind.CODEX_TERMINAL)
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert rows[THREAD]["running"] is False
+    assert rows[THREAD]["ended_at"] is not None
+
+
+def test_permanent_codex_agent_keeps_id_on_reboot_when_processes_vanish(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launch = studio.launch("cedar", "codex")
+    studio.member(launch, Kind.CODEX_SERVER, None)
+    server_member = studio.open[0][1]
+    launch_records.record_session(
+        launch,
+        launch_records.Member(
+            Kind.CODEX_SERVER,
+            server_member.id,
+            server_member.owner,
+            server_member.child,
+            THREAD,
+        ),
+    )
+    studio.vanish()
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert (rows[THREAD]["running"], rows[THREAD]["ended_at"]) == (False, None)
+
+
+def test_second_thread_in_same_codex_server_is_not_recorded(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launch = studio.launch("cedar", "codex")
+    studio.member(launch, Kind.CODEX_SERVER, None)
+    studio.member(launch, Kind.CODEX_TERMINAL, None)
+    server_member = studio.open[0][1]
+    for sid in (THREAD, OTHER):
+        launch_records.record_session(
+            launch,
+            launch_records.Member(
+                Kind.CODEX_SERVER,
+                server_member.id,
+                server_member.owner,
+                server_member.child,
+                sid,
+            ),
+        )
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert (rows[THREAD]["running"], rows[THREAD]["ended_at"]) == (True, None)
+
+    studio.end(Kind.CODEX_SERVER)
+    studio.end(Kind.CODEX_TERMINAL)
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([THREAD], [])
+    assert rows[THREAD]["running"] is False
+    assert rows[THREAD]["ended_at"] is not None
