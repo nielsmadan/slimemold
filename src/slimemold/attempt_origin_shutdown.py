@@ -134,7 +134,7 @@ def authorize(db: sqlite3.Connection, action: Action, lead: str) -> attempt_orig
             raise ValueError("close requires the accepted finish receipt of this attempt")
         retirement_record.require_not_retired(db, attempt)
     elif finished is not None:
-        raise ValueError("attempt already finished; close with its finish receipt")
+        raise ValueError(f"attempt already finished; close with its finish receipt {finished}")
     return start
 
 

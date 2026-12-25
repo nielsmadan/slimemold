@@ -35,7 +35,6 @@ from slimemold import (
     attempt_start,
     callboard_routes,
     clock_install,
-    codex_dispatch,
     cycle,
     cycle_force,
     cycle_gate,
@@ -2401,7 +2400,7 @@ def run_spore_close(args: argparse.Namespace) -> int:
 
 
 def print_close_gap(command: str, directory: Path, reference: str) -> None:
-    if gap := codex_dispatch.close_gap(directory, reference, os.environ):
+    if gap := attempt_shutdown.close_gap(directory, reference, os.environ):
         print(f"slimemold spore {command}: {gap}", file=sys.stderr)
 
 
