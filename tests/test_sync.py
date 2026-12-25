@@ -147,6 +147,68 @@ def test_fork_settings_are_read_as_paths(config: Path) -> None:
     assert (settings.fork.ringleader, settings.fork.verified) == (Path("/account/rl"), None)
 
 
+def test_load_settings_expands_tilde_against_account_home_when_home_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(foreign))
+    monkeypatch.setattr("slimemold.service_policy.service_home", lambda: account)
+    config = tmp_path / "config.toml"
+    save(
+        config,
+        'agents_dir = "~/agents"\n'
+        'prompt_dir = "~/prompts"\n'
+        'wrapper_dir = "~/bin"\n'
+        'bellhop_config = "~/.config/bellhop/config.toml"\n'
+        'default_cwd = "~/work"\n'
+        'schedule_file = "~/jobs.schedule"\n'
+        "[homes]\n"
+        'antigravity = "~/harness/antigravity"\n',
+    )
+    settings = load_settings(config)
+    assert settings.agents_dir == account / "agents"
+    assert settings.prompt_dir == account / "prompts"
+    assert settings.wrapper_dir == account / "bin"
+    assert settings.bellhop_config == account / ".config/bellhop/config.toml"
+    assert settings.default_cwd == account / "work"
+    assert settings.schedule_file == account / "jobs.schedule"
+    assert settings.homes["antigravity"] == account / "harness/antigravity"
+    explicit = tmp_path / "explicit"
+    assert load_settings(config, account_home=explicit).agents_dir == explicit / "agents"
+
+
+def test_load_settings_keeps_temporary_home_when_antigravity_home_differs_or_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    trial = tmp_path / "trial-home"
+    other = tmp_path / "other-antigravity"
+    monkeypatch.setattr("slimemold.service_policy.service_home", lambda: account)
+    monkeypatch.setenv("HOME", str(trial))
+    monkeypatch.delenv("ANTIGRAVITY_HOME", raising=False)
+    config = trial / ".config/slimemold/config.toml"
+    save(trial / "agents/sample/agent.toml", MANIFEST)
+    save(
+        config,
+        'agents_dir = "~/agents"\n'
+        'prompt_dir = "~/prompts"\n'
+        'wrapper_dir = "~/bin"\n'
+        'bellhop_config = "~/.config/bellhop/config.toml"\n'
+        'default_cwd = "~/work"\n'
+        "[homes]\n"
+        'pi = "~/harness/pi"\n',
+    )
+    assert load_settings(config).agents_dir == trial / "agents"
+
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(other))
+    assert load_settings(config).agents_dir == trial / "agents"
+    assert main(["sync", "--config", str(config)]) == 0
+    assert (trial / ".config/bellhop/config.toml").exists()
+    assert not (account / ".config/bellhop/config.toml").exists()
+
+
 def test_an_unknown_fork_setting_is_refused(config: Path) -> None:
     save(config, config.read_text() + '\n[fork]\nother = "x"\n')
 

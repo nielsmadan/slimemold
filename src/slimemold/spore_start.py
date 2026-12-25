@@ -11,7 +11,7 @@ from pathlib import Path
 from sys import platform as host_platform
 from typing import Never
 
-from slimemold import provider_out, provider_record
+from slimemold import provider_out, provider_record, service_policy
 from slimemold.attempt_origin import require_private_directory
 from slimemold.attempt_readiness import rejected_push
 from slimemold.attempt_start import FleetLauncher
@@ -180,7 +180,9 @@ def launcher_for(
     directory: Path, env: Mapping[str, str], request: Request, attempt: str
 ) -> FleetLauncher:
     config_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    settings = load_settings(config_home / "slimemold/config.toml")
+    settings = load_settings(
+        config_home / "slimemold/config.toml", account_home=service_policy.account_home(env)
+    )
     bellhop_config = config_home / "bellhop/config.toml"
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")

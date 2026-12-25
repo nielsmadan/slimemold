@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from slimemold import attach_picker, callboard_routes, recorded_sessions
+from slimemold import attach_picker, callboard_routes, recorded_sessions, service_policy
 from slimemold.attempt_snapshot import Snapshot, read_snapshot, read_version
 from slimemold.bindings import binding_store, require_binding_schema
 from slimemold.launch_records import Kind, clock_directory, state_home
@@ -774,7 +774,11 @@ def config_path(args: argparse.Namespace, env: Mapping[str, str]) -> Path:
 
 
 def configured_agents(args: argparse.Namespace, env: Mapping[str, str]) -> list[Agent]:
-    return load_agents(load_settings(config_path(args, env)).agents_dir)
+    return load_agents(
+        load_settings(
+            config_path(args, env), account_home=service_policy.account_home(env)
+        ).agents_dir
+    )
 
 
 def run_recorded(args: argparse.Namespace, env: Mapping[str, str]) -> int:

@@ -75,6 +75,7 @@ def test_prepare_and_exec_isolate_original_inputs(
         assert program == "agy"
         assert env == {
             "HOME": str(site.app),
+            "ANTIGRAVITY_HOME": str(site.app),
             "XDG_STATE_HOME": str(site.state),
             "XDG_CONFIG_HOME": "/private/config",
             "AC_ANTIGRAVITY_HOOK_PYTHON": str(site.python),

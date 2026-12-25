@@ -144,6 +144,41 @@ def test_a_worker_is_not_started_while_the_provider_of_its_profile_is_out(tmp_pa
         launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
 
 
+def test_launcher_for_resolves_tilde_against_account_home_when_home_is_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = tmp_path / "account"
+    foreign = tmp_path / "harness-home"
+    monkeypatch.setenv("HOME", str(foreign))
+    monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    config = account / ".config/slimemold"
+    (account / "agents/spores").mkdir(parents=True)
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir="~/agents"\nprompt_dir="~/prompts"\nwrapper_dir="~/bin"\n'
+        'bellhop_config="~/.config/bellhop/config.toml"\ndefault_cwd="~/work"\n'
+        '[homes]\ncodex="~/homes/codex"\n'
+    )
+    (account / "agents/spores/profiles.toml").write_text(
+        '[normal]\nharness="codex"\nmodel="mini"\neffort="low"\n'
+        '[large]\nharness="claude"\nmodel="opus"\neffort="high"\n'
+    )
+    record(config, "openai")
+    with pytest.raises(
+        ValueError, match=r"openai is out until .*; profiles that can be used: large"
+    ):
+        launcher_for(
+            tmp_path,
+            {
+                "HOME": str(foreign),
+                "ANTIGRAVITY_HOME": str(foreign),
+                "XDG_CONFIG_HOME": str(account / ".config"),
+            },
+            REQUEST,
+            "attempt",
+        )
+
+
 def test_first_start_creates_the_configured_private_runtime(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
     runtime = tmp_path / "run"
