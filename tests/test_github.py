@@ -95,7 +95,8 @@ def test_fetch_asks_for_one_repo_and_reads_its_state() -> None:
 
     snapshot = github.fetch("owner/name", "secret", send)
     assert [(body["variables"], token) for body, token in sent] == [
-        ({"owner": "owner", "name": "name"}, "secret")
+        ({"owner": "owner", "name": "name"}, "secret"),
+        ({"owner": "owner", "name": "name", "c0": "h1"}, "secret"),
     ]
     assert (snapshot.main, snapshot.main_checks, snapshot.main_pull) == ("m1", None, 6)
     assert snapshot.merges == (Merge(6, "", "2026-01-02T00:00:00Z"),)
@@ -136,7 +137,9 @@ def test_notification_query_and_branch_decoding(notify: bool) -> None:
     queries = []
 
     def send(body: bytes, token: str) -> bytes:
-        queries.append(json.loads(body)["query"])
+        query = json.loads(body)["query"]
+        if "fragment Checks" not in query:
+            queries.append(query)
 
         def with_fields(reply: Any) -> None:
             reply["data"]["repository"]["defaultBranchRef"]["name"] = "trunk"
@@ -170,7 +173,9 @@ def test_fetch_with_updates_asks_for_and_reads_what_an_update_is_judged_by() -> 
     sent: list[dict[str, object]] = []
 
     def send(body: bytes, token: str) -> bytes:
-        sent.append(json.loads(body))
+        payload = json.loads(body)
+        if "fragment Checks" not in payload["query"]:
+            sent.append(payload)
         return changed(lambda reply: node(reply).update(UPDATE))
 
     (found,) = github.fetch_with_updates("owner/name", "secret", send).pulls
@@ -227,7 +232,10 @@ def paged(pages: list[dict[str, object]]) -> tuple[Callable[[bytes, str], bytes]
     asked: list[object] = []
 
     def send(body: bytes, token: str) -> bytes:
-        asked.append(json.loads(body)["variables"].get("after"))
+        payload = json.loads(body)
+        if "fragment Checks" in payload["query"]:
+            return json.dumps({"data": {"repository": {}}}).encode()
+        asked.append(payload["variables"].get("after"))
         reply = copy.deepcopy(REPLY) if len(asked) == 1 else {"data": {"repository": {}}}
         reply["data"]["repository"]["merged"] = pages[len(asked) - 1]
         return json.dumps(reply).encode()
@@ -676,9 +684,27 @@ def test_poll_reports_one_repo_as_unreachable_and_reads_the_next(
     )
 
     def cut_then_whole(request: urllib.request.Request, timeout: float) -> object:
-        asked = json.loads(request.data)["variables"]["name"]  # type: ignore[arg-type]
+        payload = json.loads(request.data)  # type: ignore[arg-type]
+        asked = payload["variables"]["name"]
         if asked == "cut":
             raise http.client.IncompleteRead(b"{")
+        if "fragment Checks" in payload["query"]:
+            found = {
+                k: {
+                    "oid": v,
+                    "status": None,
+                    "statusCheckRollup": {
+                        "contexts": {
+                            "statusContextCount": 0,
+                            "checkRunCount": 1,
+                            "checkRunCountsByState": [{"state": "FAILURE", "count": 1}],
+                        }
+                    },
+                }
+                for k, v in payload["variables"].items()
+                if k not in ("owner", "name")
+            }
+            return closing(io.BytesIO(json.dumps({"data": {"repository": found}}).encode()))
         reply: Any = copy.deepcopy(REPLY)
         reply["data"]["repository"]["defaultBranchRef"]["target"]["statusCheckRollup"] = {
             "state": "FAILURE"
@@ -809,7 +835,9 @@ def test_the_listing_reads_titles_closed_and_merged_pull_requests() -> None:
     queries: list[str] = []
 
     def send(body: bytes, token: str) -> bytes:
-        queries.append(json.loads(body)["query"])
+        query = json.loads(body)["query"]
+        if "fragment Checks" not in query:
+            queries.append(query)
         return changed(lambda reply: listing_reply(reply, more_closed=True))
 
     found = github.fetch("o/n", "secret", send, listing=True)
@@ -866,7 +894,8 @@ def test_a_failed_listing_falls_back_to_the_ordinary_read_inside_the_deadline() 
 
     def send(body: bytes, token: str) -> bytes:
         query = json.loads(body)["query"]
-        queries.append(query)
+        if "fragment Checks" not in query:
+            queries.append(query)
         if "closed:" in query:
             return b'{"errors": [{"message": "refused fixture field"}]}'
         return json.dumps(REPLY).encode()
