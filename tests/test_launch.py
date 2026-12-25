@@ -159,6 +159,7 @@ def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
         **shared_env(site),
         **secrets("FIXTURE_GIT_TOKEN"),
         "HOME": str(site.app),
+        "ANTIGRAVITY_HOME": str(site.app),
         "XDG_CONFIG_HOME": str(site.home / ".config"),
         "XDG_DATA_HOME": str(site.home / ".local/share"),
         "AGENT_HARNESS": "antigravity",
