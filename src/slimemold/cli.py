@@ -4677,6 +4677,7 @@ def run_sync(args: argparse.Namespace) -> int:
             ):
                 print(line)
             warn_recipients(args.config, settings)
+            warn(recipient_list.entry_notes(args.config, settings, args.rules_commit))
             return 0
         if args.overwrite_rules:
             raise ValueError("--overwrite-rules requires --rules-commit")
@@ -4709,7 +4710,11 @@ def copy_notes(config: Path, settings: SyncSettings) -> list[str]:
 
 
 def warn_recipients(config: Path, settings: SyncSettings) -> None:
-    for note in [*recipient_list.notes(config, settings), *copy_notes(config, settings)]:
+    warn([*recipient_list.notes(config, settings), *copy_notes(config, settings)])
+
+
+def warn(notes: Sequence[str]) -> None:
+    for note in notes:
         print(f"slimemold sync: warning: {note}", file=sys.stderr)
 
 

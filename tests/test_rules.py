@@ -910,6 +910,7 @@ def test_every_agent_field_of_the_poll_has_a_recipient_guard_case() -> None:
 def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     full: Checkout, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert full.sync() == 0
     assert full.pin(publish(full, UNLISTED_SET)) == 0
     generation = full.current.readlink()
     (full.repo / "rules/poll.toml").unlink()
@@ -1068,6 +1069,7 @@ def test_sync_says_that_an_equal_config_key_is_unused_and_is_quiet_without_it(
     full: Checkout, capsys: pytest.CaptureFixture[str]
 ) -> None:
     revision = publish(full, {LIST: list_bytes("example", "other")})
+    assert full.sync() == 0
     assert full.pin(revision) == 0
     assert capsys.readouterr().err == (
         f"slimemold sync: warning: clock_recipients in the sync config is unused: {LIST} decides\n"
@@ -1187,6 +1189,51 @@ def test_plain_sync_warns_of_an_agent_named_for_copies_that_the_list_leaves_out(
         "slimemold sync: warning: third is in alert-copies.toml but not on the recipient list, "
         "so it gets no copy\n"
     ) in capsys.readouterr().err
+
+
+def test_a_pinned_sync_warns_of_a_defined_agent_until_plain_sync_writes_its_entry(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = full.config.with_name("launch.toml")
+    revision = publish(full, {"tasks.toml": TASKS})
+    assert full.pin(revision) == 0
+    assert capsys.readouterr().err == (
+        "slimemold sync: warning: example is defined and on the recipient list but has no entry "
+        f"in {path}, so the clock cannot start it: bring agents_dir up to this commit and run "
+        "plain slimemold sync\n"
+    )
+    assert full.sync() == 0
+    assert full.pin(revision) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_pinned_sync_warns_of_an_agent_the_checkout_does_not_have_yet(
+    full: Checkout, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.sync() == 0
+    before = full.commit()
+    new = full.repo / "definitions/group/third"
+    new.mkdir(parents=True)
+    (new / "agent.toml").write_text('harness="codex"\nmodel="model"\neffort="high"\n')
+    revision = publish(full, {LIST: list_bytes("example", "third")})
+    full.git("checkout", "-q", before)
+    assert not new.exists()
+    capsys.readouterr()
+    assert full.pin(revision) == 0
+    assert "warning: third is defined and on the recipient list" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", ["[agents", "agents = 3\n"])
+def test_a_pinned_sync_installs_and_says_when_the_entries_could_not_be_read(
+    full: Checkout, capsys: pytest.CaptureFixture[str], text: str
+) -> None:
+    path = full.config.with_name("launch.toml")
+    path.write_text(text)
+    assert full.pin(publish(full, {"tasks.toml": TASKS})) == 0
+    assert capsys.readouterr().err.startswith(
+        "slimemold sync: warning: agents on the recipient list were not checked for an entry "
+        f"in {path}: "
+    )
 
 
 @pytest.mark.parametrize("listed", [("example", "other"), ("example",), None])
