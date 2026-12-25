@@ -164,17 +164,32 @@ def read_source(path: Path) -> Source:
             raise ValueError("not a usable fork source")
 
 
+def did_not_start(agent: str, socket: str, pane: ForkPane) -> Stop:
+    look = shlex.join(("tmux", "-S", socket, "attach", "-t", pane.session))
+    return Stop(
+        REFUSED,
+        f"its fork ended while it was starting; `{look}` shows why. "
+        f"Close that session, or add --new, to make another copy of {agent}",
+    )
+
+
 def running_fork(
     directory: Path, agent: str, env: Mapping[str, str]
 ) -> tuple[Source, Path, ForkPane] | None:
+    failed: Stop | None = None
     sources = [(read_source(path), path) for path in directory.glob(f"*{SOURCE}")]
     mine = [(source, path) for source, path in sources if source.agent == agent]
     for source, path in sorted(mine, key=lambda item: item[0].made, reverse=True):
         record = read_record(path.with_suffix(".json"))
-        pane = None if record is None else fork_start.running_pane(record, env)
-        if record is not None and pane is not None:
+        pane = None if record is None else fork_start.pane_of(record, env)
+        if record is None or pane is None:
+            path.unlink()
+        elif pane.dead:
+            failed = failed or did_not_start(agent, record.socket, pane)
+        else:
             return source, Path(record.socket), pane
-        path.unlink()
+    if failed is not None:
+        raise failed
     return None
 
 
@@ -210,30 +225,17 @@ def captured(original: Original, file: LauncherFile, directory: Path, edges: Edg
         raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
 
 
-def ringleader_environment(
-    file: LauncherFile, tools: Tools, env: Mapping[str, str]
-) -> dict[str, str]:
-    # Ringleader must find the claude the fork will run, not a wrapper the caller's PATH has first.
-    search = os.pathsep.join((*map(str, file.path_first), env["PATH"], *map(str, file.path_last)))
-    if shutil.which(tools.ringleader, path=search) is None:
-        raise Stop(
-            REFUSED,
-            f"Ringleader ({tools.ringleader}) was not found; install it, or name its program "
-            f"as `ringleader` under [fork] in ~/{fork_start.SYNC_CONFIG}",
-        )
-    return {**child_environment(env), "PATH": search}
-
-
 @dataclass(frozen=True)
 class Ringleader:
-    tools: Tools
+    program: str
+    verified: Path
     operations: Path
     env: Mapping[str, str]
 
     def ask(self, action: str, operation: str, *args: str, timeout: float) -> dict[str, object]:
         named = ("--operations", str(self.operations), "--operation-id", operation)
         done = subprocess.run(
-            (self.tools.ringleader, "session", action, *named, *args),
+            (self.program, "session", action, *named, *args),
             env=self.env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -253,15 +255,29 @@ class Ringleader:
             return {}
 
 
-def refusal_of(answer: Mapping[str, object], tools: Tools) -> str:
+def find_ringleader(
+    tools: Tools, operations: Path, env: Mapping[str, str], path: str
+) -> Ringleader:
+    program = shutil.which(tools.ringleader, path=os.pathsep.join((env["PATH"], path)))
+    if program is None:
+        raise Stop(
+            REFUSED,
+            f"Ringleader ({tools.ringleader}) was not found; install it, or name its program "
+            f"as `ringleader` under [fork] in ~/{fork_start.SYNC_CONFIG}",
+        )
+    # Ringleader must check the claude the fork will run, not one the caller's PATH has first.
+    return Ringleader(program, tools.verified, operations, {**child_environment(env), "PATH": path})
+
+
+def refusal_of(answer: Mapping[str, object], ringleader: Ringleader) -> str:
     error = answer.get("error")
     code, message = (
         (str(error.get("code")), str(error.get("message"))) if isinstance(error, dict) else ("", "")
     )
     if code in UNVERIFIED_WRITER:
         verify = (
-            *(tools.ringleader, "doctor", "--verify-conversion", "claude"),
-            *("--verified", str(tools.verified)),
+            *("env", f"PATH={ringleader.env['PATH']}", ringleader.program),
+            *("doctor", "--verify-conversion", "claude", "--verified", str(ringleader.verified)),
         )
         return (
             "Ringleader has not verified the installed Claude Code; run `"
@@ -281,10 +297,10 @@ def forked(
             operation,
             *("--source-agent", "claude", "--source-home", str(source.path.parent)),
             *("--source-file", source.path.name, "--source-id", source.session_id),
-            *("--source-sha256", source.sha256, "--destination-home", str(home.resolve())),
+            *("--source-sha256", source.sha256, "--destination-home", str(home)),
             *("--destination-cwd", str(original.cwd.resolve())),
             *("--destination-provider", "anthropic", "--destination-model", original.model),
-            *("--verified", str(ringleader.tools.verified)),
+            *("--verified", str(ringleader.verified)),
             timeout=RINGLEADER_SECONDS,
         )
     except Interrupted:
@@ -296,7 +312,7 @@ def forked(
             raise Stop(FAILED, "Ringleader gave no usable answer; try again") from None
     if answer.get("status") not in {"created", "already_created"}:
         ringleader.settle(operation)
-        raise Stop(REFUSED, refusal_of(answer, ringleader.tools))
+        raise Stop(REFUSED, refusal_of(answer, ringleader))
     return answer
 
 
@@ -331,15 +347,15 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
     file = fork_start.launcher_file(tools.launcher, edges.account)
     if "claude" not in file.harnesses:
         raise Stop(REFUSED, f"the launcher file {tools.launcher} has no [claude] table")
-    ringleader = Ringleader(
-        tools, directory / OPERATIONS, ringleader_environment(file, tools, edges.env)
-    )
+    home = file.harnesses["claude"].home.resolve()
     socket = original_socket(agent, edges.env)
+    path = fork_start.launch_path(tools.launcher, socket, home, edges.env)
+    ringleader = find_ringleader(tools, directory / OPERATIONS, edges.env, path)
     notice = notice_text(original)
     edges.say(f"slimemold attach: copying the conversation of {agent}")
     source = captured(original, file, directory, edges)
     try:
-        document = forked(source, original, file.harnesses["claude"].home, ringleader)
+        document = forked(source, original, home, ringleader)
     finally:
         claude_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))
@@ -352,14 +368,21 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
     )
     message = MESSAGE.format(original=agent, age=old)
     options = Options(agent, original.effort, notice, tools.launcher, socket, message)
-    result = fork_start.start(receipt, options, edges.env)
+    try:
+        result = fork_start.start(receipt, options, edges.env)
+    except Refused as refusal:
+        record = read_record(fork_start.record_path(directory, receipt))
+        pane = record and fork_start.pane_of(record, edges.env)
+        if refusal.code == "start_failed" and pane and pane.dead:
+            raise did_not_start(agent, str(socket), pane) from None
+        raise
     place = str(socket), f"={result['tmux_session']}"
     return Opened(place, f"Fork of {agent}. {old}", binary("tmux", edges.env))
 
 
-def open_again(original: Original, directory: Path, edges: Edges) -> Opened | None:
+def open_again(agent: str, directory: Path, edges: Edges) -> Opened | None:
     try:
-        found = running_fork(directory, original.agent, edges.env)
+        found = running_fork(directory, agent, edges.env)
     except ANSWER_ERRORS:
         raise Stop(
             REFUSED,
@@ -369,24 +392,21 @@ def open_again(original: Original, directory: Path, edges: Edges) -> Opened | No
         return None
     source, socket, pane = found
     line = (
-        f"Back in the fork of {original.agent} made at {clock_time(source.made)}. "
-        "--new makes another one."
+        f"Back in the fork of {agent} made at {clock_time(source.made)}. --new makes another one."
     )
     return Opened((str(socket), f"={pane.session}"), line, binary("tmux", edges.env))
 
 
 def open_fork(
-    original: Original, tools: Tools, edges: Edges, *, new: bool, hold: Stop | None
+    agent: str, tools: Tools, edges: Edges, look: Callable[[], Original], *, new: bool
 ) -> Opened:
     try:
         edges = replace(edges, env=fork_start.with_tmux(edges.env, tools.launcher))
         directory = fork_start.private_directory(edges.account)
         with interruptible(), fork_start.file_lock(directory / LOCK, LOCK_SECONDS):
-            if not new and (opened := open_again(original, directory, edges)) is not None:
+            if not new and (opened := open_again(agent, directory, edges)) is not None:
                 return opened
-            if hold is not None:
-                raise hold
-            return make_fork(original, tools, directory, edges)
+            return make_fork(look(), tools, directory, edges)
     except BlockingIOError:
         raise Stop(REFUSED, "another fork is being made; try again in a moment") from None
     except Refused as refusal:

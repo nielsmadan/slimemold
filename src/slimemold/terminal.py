@@ -1299,7 +1299,8 @@ def attach_fork(args: argparse.Namespace, fork: ForkAgent) -> int:
     if isinstance(opened, int):
         return opened
     print(opened.line, flush=True)
-    return attach_to(opened.place, opened.tmux, saying(opened.line))
+    # Without -E, tmux copies the caller's SSH_AUTH_SOCK into the fork's session.
+    return attach_to(opened.place, opened.tmux, ("-E", *saying(opened.line)))
 
 
 def run_attach(args: argparse.Namespace, start: StartAgent, fork: ForkAgent) -> int:

@@ -12,6 +12,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -826,7 +827,7 @@ def test_an_unfinished_restart_of_the_agent_holds_the_start(
 
 
 FORKED = terminal.Opened((SOCKET, "=fork-birch-1"), "Fork of birch.", "/fixture/bin/tmux")
-Asked = tuple[str, fork_attach.Tools, fork_attach.Edges, bool, attach_start.Stop | None]
+Asked = tuple[str, fork_attach.Tools, fork_attach.Edges, Callable[[], object], bool]
 
 
 @pytest.fixture
@@ -834,16 +835,14 @@ def forked(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[Asked]:
     asked: list[Asked] = []
 
     def open_fork(
-        original: str,
+        agent: str,
         tools: fork_attach.Tools,
         edges: fork_attach.Edges,
+        look: Callable[[], object],
         *,
         new: bool,
-        hold: attach_start.Stop | None,
     ) -> terminal.Opened:
-        asked.append((original, tools, edges, new, hold))
-        if hold is not None:
-            raise hold
+        asked.append((agent, tools, edges, look, new))
         return FORKED
 
     monkeypatch.setattr(fork_attach, "original", lambda agent, config: agent)
@@ -851,17 +850,28 @@ def forked(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[Asked]:
     return asked
 
 
+@pytest.fixture
+def looking(forked: list[Asked], monkeypatch: pytest.MonkeyPatch) -> None:
+    returned = fork_attach.open_fork
+
+    def open_fork(*args: Any, **more: Any) -> terminal.Opened:
+        args[3]()
+        return returned(*args, **more)
+
+    monkeypatch.setattr(fork_attach, "open_fork", open_fork)
+
+
 def test_a_fork_is_attached_with_the_line_that_describes_it(
     desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
 ) -> None:
     main(["attach", "birch", "--fork", "--new"])
 
-    place = ["-S", SOCKET, "attach-session", "-t", "=fork-birch-1"]
+    place = ["-S", SOCKET, "attach-session", "-t", "=fork-birch-1", "-E"]
     said = [";", "display-message", "-d", terminal.LINE_MILLISECONDS, "Fork of birch."]
     assert desk.execs == [["/fixture/bin/tmux", "tmux", *place, *said]]
     assert capsys.readouterr().out == "Fork of birch.\n"
-    [(agent, tools, edges, new, hold)] = forked
-    assert (agent, new, hold) == ("birch", True, None)
+    [(agent, tools, edges, look, new)] = forked
+    assert (agent, look(), new) == ("birch", "birch", True)
     home = desk.installed.home
     assert tools == fork_attach.Tools(
         "rl",
@@ -873,9 +883,9 @@ def test_a_fork_is_attached_with_the_line_that_describes_it(
 
 
 @pytest.mark.parametrize("held", ["paused", "no terminal", "an agent's session"])
-def test_a_fork_is_held_as_a_start_is(
+@pytest.mark.usefixtures("looking")
+def test_a_new_fork_is_held_as_a_start_is(
     desk: Desk,
-    forked: list[Asked],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     held: str,
@@ -895,12 +905,27 @@ def test_a_fork_is_held_as_a_start_is(
     assert desk.execs == []
 
 
+@pytest.mark.usefixtures("looking")
 def test_only_a_configured_agent_is_forked_by_name(
     desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["attach", "nobody", "--fork"]) == attach_start.REFUSED
     assert "it is not a configured agent" in capsys.readouterr().err
     assert forked == []
+
+
+def test_the_way_back_to_a_fork_does_not_ask_about_the_original(
+    desk: Desk, forked: list[Asked], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def moved(agent: str, config: Path) -> str:
+        raise attach_start.Stop(attach_start.REFUSED, "it runs on pi")
+
+    monkeypatch.setattr(fork_attach, "original", moved)
+    desk.installed.marker.write_text("held")
+
+    main(["attach", "birch", "--fork"])
+
+    assert len(desk.execs) == 1
 
 
 @pytest.mark.parametrize(

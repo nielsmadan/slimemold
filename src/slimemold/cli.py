@@ -1984,20 +1984,22 @@ def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
         raise attach_start.Stop(
             attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
         ) from None
-    gate = hand_gate(paths, policy)
-    reason = gate.refusal(paused=False)
-    hold = reason and attach_start.Stop(
-        attach_start.gate_code(gate.typed, gate.caller, gate.pause), reason
-    )
     settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
-    if all(known.name != agent for known in load_agents(settings.agents_dir)):
-        raise Refused("it is not a configured agent, and only those can be forked by name")
-    original = fork_attach.original(agent, settings.bellhop_config)
+
+    def look() -> fork_attach.Original:
+        gate = hand_gate(paths, policy)
+        if reason := gate.refusal(paused=False):
+            code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
+            raise attach_start.Stop(code, reason)
+        if all(known.name != agent for known in load_agents(settings.agents_dir)):
+            raise Refused("it is not a configured agent, and only those can be forked by name")
+        return fork_attach.original(agent, settings.bellhop_config)
+
     tools = fork_attach.tools(settings, paths.home, paths.home / ".local/share")
     search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
     env = {**paths.env, "PATH": search}
     edges = fork_attach.Edges(paths.home, env, partial(terminal.command, env=env), print)
-    return fork_attach.open_fork(original, tools, edges, new=new, hold=hold or None)
+    return fork_attach.open_fork(agent, tools, edges, look, new=new)
 
 
 def fork_for_attach(agent: str, new: bool) -> terminal.Opened | int:

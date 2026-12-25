@@ -1,10 +1,10 @@
 import json
+import shlex
 import signal
 import sys
 import threading
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -93,18 +93,24 @@ class Orchard:
         self.captures: list[Path] = []
         self.during_capture: Callable[[], None] = lambda: None
         self.now = NOW
+        self.gives_up = False
         path = f"{self.bins}:/usr/bin:/bin"
         self.env = {"HOME": str(root), "PATH": path}
         monkeypatch.setattr(claude_capture, "capture", self.capture)
         monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
+        monkeypatch.setattr(fork_start, "launch_path", self.launch_path)
         monkeypatch.setattr(fork_start, "start", self.start)
         monkeypatch.setattr(
-            fork_start, "running_pane", lambda record, env: self.running.get(record.mark)
+            fork_start, "pane_of", lambda record, env: self.running.get(record.mark)
         )
 
     @property
     def folder(self) -> Path:
         return self.root / ".local/state/slimemold/clock/fork-starts"
+
+    def launch_path(self, config: Path, socket: Path, home: Path, env: object) -> str:
+        assert (config, socket, home) == (self.launcher, SOCKET, self.home)
+        return f"{self.first}:/usr/bin:/bin"
 
     def capture(self, agent: str, parent: Path, homes: object, **more: object) -> Capture:
         assert (agent, homes) == ("alder", {"claude": self.home})
@@ -127,13 +133,19 @@ class Orchard:
         path.write_text(json.dumps(record.fields()))
         path.chmod(0o600)
         name = f"fork-alder-{len(self.starts)}"
-        self.running[mark] = ForkPane("%5", 50, name)
+        self.running[mark] = ForkPane("%5", 50, name, dead=self.gives_up)
+        if self.gives_up:
+            raise fork_start.failed_start()
         return {"tmux_session": name}
 
-    def open(self, *, new: bool = False, hold: Stop | None = None, agent: str = "alder") -> Opened:
+    def open(self, *, new: bool = False, hold: Stop | None = None) -> Opened:
+        def look() -> Original:
+            if hold is not None:
+                raise hold
+            return self.original
+
         edges = Edges(self.root, self.env, lambda *a, **k: None, self.said.append, lambda: self.now)  # type: ignore[arg-type]
-        chosen = replace(self.original, agent=agent)
-        return fork_attach.open_fork(chosen, self.tools, edges, new=new, hold=hold)
+        return fork_attach.open_fork("alder", self.tools, edges, look, new=new)
 
     def refused(self, *, new: bool = False, hold: Stop | None = None) -> tuple[int, str]:
         with pytest.raises(Stop) as caught:
@@ -223,7 +235,7 @@ def test_ringleader_gets_the_sealed_copy_and_finds_the_launchers_claude_first(
         MODEL,
         str(orchard.tools.verified),
     )
-    assert str(call["path"]).split(":")[:2] == [str(orchard.first), str(orchard.bins)]
+    assert call["path"] == f"{orchard.first}:/usr/bin:/bin"
 
 
 def test_the_same_command_returns_to_the_running_fork(orchard: Orchard) -> None:
@@ -258,6 +270,38 @@ def test_a_fork_that_ended_is_forgotten_and_a_new_one_made(orchard: Orchard) -> 
 
     assert orchard.open().place == (str(SOCKET), "=fork-alder-2")
     assert not ended.exists()
+
+
+def test_a_fork_that_did_not_start_is_shown_and_not_copied_again(orchard: Orchard) -> None:
+    orchard.gives_up = True
+
+    first = orchard.refused()
+
+    assert f"`tmux -S {SOCKET} attach -t fork-alder-1` shows why" in first[1]
+    assert orchard.refused() == first
+    assert (len(orchard.captures), len(orchard.starts)) == (1, 1)
+
+    orchard.gives_up = False
+    assert orchard.open(new=True).place[1] == "=fork-alder-2"
+    assert orchard.open().place[1] == "=fork-alder-2"
+
+
+def test_after_a_failed_start_was_closed_the_command_makes_a_new_fork(orchard: Orchard) -> None:
+    orchard.gives_up = True
+    orchard.refused()
+    orchard.running.clear()
+    orchard.gives_up = False
+
+    assert orchard.open().place[1] == "=fork-alder-2"
+
+
+def test_a_failed_second_fork_does_not_hide_the_first(orchard: Orchard) -> None:
+    orchard.open()
+    orchard.now += 60
+    orchard.gives_up = True
+    orchard.refused(new=True)
+
+    assert orchard.open().place[1] == "=fork-alder-1"
 
 
 def test_the_fork_of_another_agent_is_not_returned(orchard: Orchard) -> None:
@@ -323,7 +367,7 @@ def test_an_earlier_fork_that_cannot_be_checked_is_not_doubled_unasked(
     def silent(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
         raise ValueError("tmux did not answer")
 
-    monkeypatch.setattr(fork_start, "running_pane", silent)
+    monkeypatch.setattr(fork_start, "pane_of", silent)
 
     code, reason = orchard.refused()
 
@@ -349,7 +393,7 @@ def test_an_answer_that_was_lost_is_asked_for_again(orchard: Orchard) -> None:
         (
             "unsupported_writer",
             attach_start.REFUSED,
-            "run `rl doctor --verify-conversion claude --verified '",
+            "/bins/rl doctor --verify-conversion claude --verified '",
         ),
     ],
 )
@@ -365,6 +409,32 @@ def test_a_copy_ringleader_does_not_make_is_discarded_and_explained(
     assert dropped["action"] == "fork-checkpoint-discard"
     assert made["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
     assert orchard.starts == []
+
+
+def test_the_command_that_verifies_claude_checks_the_one_the_fork_runs(orchard: Orchard) -> None:
+    orchard.answers("unsupported_writer")
+
+    _, reason = orchard.refused()
+
+    command = shlex.split(reason.split("`")[1])
+    assert command[:3] == [
+        "env",
+        f"PATH={orchard.first}:/usr/bin:/bin",
+        str(orchard.program),
+    ]
+    assert command[-2:] == ["--verified", str(orchard.tools.verified)]
+
+
+def test_a_launch_that_cannot_work_is_refused_before_anything_is_copied(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object) -> str:
+        raise Refused("launcher_unusable", "a secret is missing")
+
+    monkeypatch.setattr(fork_start, "launch_path", refuse)
+
+    assert orchard.refused() == (attach_start.REFUSED, "a secret is missing")
+    assert orchard.captures == []
 
 
 def test_a_missing_ringleader_is_named_before_anything_is_copied(orchard: Orchard) -> None:

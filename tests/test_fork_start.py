@@ -21,7 +21,7 @@ import pytest
 from launch_fixture import SECRETS, Installation, build_runtime
 from slimemold import fork_start
 from slimemold.files import acquire_lock
-from slimemold.fork_pane import pane_environment, read_record
+from slimemold.fork_pane import ForkRecord, pane_environment, read_record
 from slimemold.fork_start import Refused, project_folder, read_options, read_receipt, start_lock
 from slimemold.self_exit import Process
 
@@ -618,6 +618,35 @@ def test_a_fork_that_has_long_been_running_is_returned_without_a_wait(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert Waiting(monkeypatch, OLD).run() == 0
+
+
+def recorded(forks: Forks) -> ForkRecord:
+    record = read_record(forks.record)
+    assert record is not None
+    return record
+
+
+def test_the_pane_of_a_failed_start_is_found_until_it_is_closed(forks: Forks) -> None:
+    forks.site.file("claude-gives-up", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+    forks.refused()
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+
+    pane = fork_start.pane_of(recorded(forks), env)
+    assert pane is not None
+    assert (pane.session, pane.dead) == (f"fork-enki-{OPERATION}", True)
+
+    forks.tmux("kill-session", "-t", pane.session)
+    assert fork_start.pane_of(recorded(forks), env) is None
+
+
+def test_the_way_back_lets_a_fork_close_whose_first_call_died(forks: Forks) -> None:
+    pane = str(forks.start()["tmux_pane"])
+    forks.tmux("set-option", "-p", "-t", pane, "remain-on-exit", "failed")
+
+    fork_start.pane_of(recorded(forks), {"PATH": os.environ["PATH"]})
+
+    assert forks.tmux("show-options", "-p", "-t", pane, "remain-on-exit") == "remain-on-exit off\n"
 
 
 def test_a_fork_that_fails_after_claude_ran_leaves_no_pane(forks: Forks) -> None:

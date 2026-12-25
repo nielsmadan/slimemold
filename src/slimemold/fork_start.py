@@ -120,6 +120,7 @@ class ForkPane:
     pane: str
     root: int
     session: str
+    dead: bool = False
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -281,14 +282,17 @@ class Server:
             raise ValueError("tmux did not answer")
         return done.stdout.decode()
 
-    def fork_panes(self, mark: str) -> list[ForkPane]:
+    def marked_panes(self, mark: str) -> list[ForkPane]:
         lines = map(PANE_LINE.fullmatch, self.ask("list-panes", "-a", "-F", PANES).splitlines())
         found = {
-            line[1]: ForkPane(line[1], int(line[3]), line[6])
+            line[1]: ForkPane(line[1], int(line[5]), line[6], dead=line[2] == "1")
             for line in lines
-            if line and line[2] == "0" and line[4] == mark and line[3] == line[5]
+            if line and line[4] == mark and line[3] == ("" if line[2] == "1" else line[5])
         }
         return list(found.values())
+
+    def fork_panes(self, mark: str) -> list[ForkPane]:
+        return [pane for pane in self.marked_panes(mark) if not pane.dead]
 
 
 def with_tmux(env: Mapping[str, str], config: Path) -> Mapping[str, str]:
@@ -431,7 +435,14 @@ def held(error: StartHeld) -> Refused:
     return Refused("start_unavailable", f"no fork can start: {error.reason}", error.exit_code)
 
 
-def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) -> PaneStart:
+@dataclass(frozen=True)
+class Ready:
+    python: Path
+    names: tuple[str, ...]
+    path: str
+
+
+def ready(config: Path, server: Server, home: Path) -> Ready:
     account = service_home()
     prefix = Path(sys.prefix).resolve()
     try:
@@ -439,9 +450,9 @@ def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) 
         check_start(python, account)
     except StartHeld as error:
         raise held(error) from None
-    file = launcher_file(options.config, account)
+    file = launcher_file(config, account)
     try:
-        started = launch.Launch(python, account, options.config, file, "claude")
+        started = launch.Launch(python, account, config, file, "claude")
         profile = started.profile
         secret_names = (*profile.required_secrets, *profile.optional_secrets)
         wanted = (
@@ -449,18 +460,39 @@ def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) 
             *(() if file.injector else secret_names),
         )
         names = tuple(name for name in wanted if allowed(name, wanted))
-        env = pane_environment(global_environment(server), names, str(receipt.home))
+        env = pane_environment(global_environment(server), names, str(home))
         launch.harness_home(started, env)
-        launch.require_programs("claude", launch.process_environment(started, env)["PATH"])
+        path = launch.process_environment(started, env)["PATH"]
+        launch.require_programs("claude", path)
         if file.injector is None:
             launch.secrets(started, "claude", env)
     except LAUNCHER_ERRORS as error:
         raise unusable_launcher(error) from None
+    return Ready(python, names, path)
+
+
+def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) -> PaneStart:
+    checked = ready(options.config, server, receipt.home)
     arguments = fork_arguments(
         receipt.session, receipt.model, options.effort, notice, options.message
     )
-    launcher = (str(python), "-I", "-m", "slimemold.launch", "--config", str(options.config))
-    return PaneStart(str(receipt.home), str(receipt.cwd), (*launcher, "claude", *arguments), names)
+    module = ("-I", "-m", "slimemold.launch", "--config", str(options.config))
+    command = (str(checked.python), *module, "claude", *arguments)
+    return PaneStart(str(receipt.home), str(receipt.cwd), command, checked.names)
+
+
+def no_server(socket: Path) -> Refused:
+    return Refused("tmux_unavailable", f"no tmux server runs at {socket}")
+
+
+def launch_path(config: Path, socket: Path, home: Path, env: Mapping[str, str]) -> str:
+    try:
+        server = running_server(socket, env)
+        if server is None:
+            raise no_server(socket)
+        return ready(config, server, home).path
+    except (*RECORD_ERRORS, subprocess.SubprocessError):
+        raise Refused("tmux_unavailable", f"tmux at {socket} could not be used") from None
 
 
 def session_name(original: str, operation: str) -> str:
@@ -539,6 +571,10 @@ def await_claude(
         sleep(POLL)
 
 
+def keep_no_longer(server: Server, pane: ForkPane) -> None:
+    server.ask("set-option", "-p", "-t", pane.pane, "remain-on-exit", "off")
+
+
 def placed(
     directory: Path, receipt: Receipt, options: Options, env: Mapping[str, str]
 ) -> tuple[str, Server, ForkRecord, ForkPane]:
@@ -550,19 +586,21 @@ def placed(
         server = same_server(record, receipt, server)
         return "already_running", server, record, only_pane(server, record, gone())
     if server is None:
-        raise Refused("tmux_unavailable", f"no tmux server runs at {options.socket}")
+        raise no_server(options.socket)
     record = write_record(directory, receipt, options, server)
     open_pane(server, session_name(options.original, receipt.operation), record.mark, path)
     return "started", server, record, only_pane(server, record, failed_start())
 
 
-def running_pane(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
+def pane_of(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
     server = running_server(Path(record.socket), env)
     if server is None or (record.socket_file, record.server) != (server.file, server.identity):
         return None
-    panes = server.fork_panes(record.mark)
+    panes = server.marked_panes(record.mark)
     if len(panes) > 1:
         raise ValueError("more than one pane carries the fork's mark")
+    if panes and not panes[0].dead:
+        keep_no_longer(server, panes[0])
     return panes[0] if panes else None
 
 
@@ -572,7 +610,7 @@ def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[st
         with start_lock(directory):
             status, server, record, pane = placed(directory, receipt, options, env)
         await_claude(server, record, pane, time.sleep)
-        server.ask("set-option", "-p", "-t", pane.pane, "remain-on-exit", "off")
+        keep_no_longer(server, pane)
     except BlockingIOError:
         raise Refused("busy", "another fork is being started; try again") from None
     except (*RECORD_ERRORS, subprocess.SubprocessError):
