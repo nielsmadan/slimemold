@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Self
 
 from slimemold.codex_exit import CodexGeneration
+from slimemold.files import replace_file
 from slimemold.layout import valid_name
 from slimemold.schedule import Slot
-from slimemold.sync import replace_file
 
 DAY = 24 * 60 * 60
 MAX_TICK = 30 * 60

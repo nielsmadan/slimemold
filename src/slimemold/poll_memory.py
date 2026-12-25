@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from slimemold.files import replace_file
 from slimemold.poll import (
     Event,
     Known,
@@ -25,7 +26,6 @@ from slimemold.poll import (
     with_claims,
     withheld_line,
 )
-from slimemold.sync import replace_file
 
 NAME = "poll.json"
 VERSION = 1

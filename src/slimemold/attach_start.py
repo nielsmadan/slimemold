@@ -39,6 +39,7 @@ class Stop(Exception):
 
 class StartServices(Requester, Teardown, Protocol):
     def views(self, names: Sequence[str]) -> Mapping[str, Snapshot | str]: ...
+    def provider_hold(self, agent: str) -> str | None: ...
 
 
 @dataclass(frozen=True)
@@ -98,6 +99,13 @@ def bellhop_view(agent: str, services: StartServices) -> Snapshot:
 
 def checked(agent: str, records: Records, edges: Edges) -> Snapshot:
     view = bellhop_view(agent, records.services)
+    if view.live is None:
+        try:
+            reason = records.services.provider_hold(agent)
+        except ValueError as exc:
+            raise Stop(REFUSED, plain(exc)) from None
+        if reason is not None:
+            raise Stop(REFUSED, reason)
     try:
         due = clock_due(agent, records.jobs, records.journal, edges.now(), edges.localtime)
         unfinished = view.live is None and unfinished_restart(

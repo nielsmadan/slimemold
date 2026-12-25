@@ -12,15 +12,14 @@ from slimemold.attempt_readiness import generation_row, harness_process
 from slimemold.attempt_snapshot import Version, read_snapshot, read_version
 from slimemold.clock_io import JSON
 from slimemold.dispatch import checked_id
+from slimemold.files import read_file, replace_file
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
 from slimemold.poll_delivery import TRIES
 from slimemold.poll_memory import Notice, pending_notice
 from slimemold.poll_worker_live import Gone, running
 from slimemold.poll_worker_send import PROBE_SECONDS, probe
 from slimemold.self_exit import Process, processes
-from slimemold.sync import replace_file
 
 CONFIG = "worker-idle.toml"
 NAME = "poll-worker-idle.json"

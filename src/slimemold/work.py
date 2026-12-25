@@ -11,8 +11,8 @@ from typing import Any
 from slimemold import dispatch, task_list, terminal
 from slimemold.attempt_snapshot import inventory, snapshot_query
 from slimemold.clock_io import JSON
+from slimemold.files import read_file
 from slimemold.layout import Agent, required_string, valid_name
-from slimemold.leftover_alerts import read_file
 from slimemold.leftover_sessions import DispatchAttempt, dispatch_attempt
 from slimemold.pull_list import plain
 from slimemold.self_exit import Process, processes

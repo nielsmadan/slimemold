@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from provider_fixture import record, waits
 from rules_fixture import install_list
 from slimemold import codex_exit, dm_recovery, service_policy
 from slimemold.alerts import lock
@@ -499,6 +500,19 @@ def test_a_failed_directory_sync_after_replacement_releases_the_unsent_ids(
     assert statuses(clock) == ["skipped"]
     assert dm_recovery.load(clock.ledger) == {}
     assert clock.wake_keys() == []
+    assert clock.run() == 0
+    assert clock.wake_keys() == [key()]
+
+
+def test_a_message_to_an_agent_that_waits_for_its_provider_wakes_it_once_it_is_back(
+    clock: Clock,
+) -> None:
+    waits(clock.config, "alder")
+    assert clock.run() == 0
+    assert clock.wake_keys() == []
+    assert clock.events() == []
+    assert not clock.ledger.exists()
+    record(clock.config)
     assert clock.run() == 0
     assert clock.wake_keys() == [key()]
 

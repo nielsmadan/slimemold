@@ -10,7 +10,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
-from slimemold.alerts import acquire
+from slimemold import files
 from slimemold.launch_records import check_directory
 from slimemold.resource_lifetime import Lifetime
 from slimemold.resource_sample import Sample, read_process
@@ -162,7 +162,7 @@ def private_file(path: Path, *, create: bool = True) -> int:
 
 def acquire_lock(descriptor: int, wait: float) -> None:
     try:
-        acquire(descriptor, wait)
+        files.acquire_lock(descriptor, wait)
     except BlockingIOError as exc:
         raise BusyError("resource case state is busy") from exc
 

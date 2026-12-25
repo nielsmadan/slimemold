@@ -1,0 +1,30 @@
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
+
+from slimemold.provider_record import Outage, Record, save
+
+UNTIL = int(datetime(2099, 12, 28, 10, 20).timestamp())
+SHOWN = "2099-12-28 10:20"
+WAITS = f"it waits for its provider: openai is out until {SHOWN}"
+NOT_BACK = "its provider is back, but it can start only after the next `slimemold sync`"
+
+
+def outages(*providers: str, until: int = UNTIL) -> dict[str, Outage]:
+    return {name: Outage(until, 1000, "alder") for name in providers}
+
+
+def record(
+    directory: Path,
+    *providers: str,
+    until: int = UNTIL,
+    moved: Mapping[str, str] | None = None,
+    waiting: Mapping[str, Sequence[str]] | None = None,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    save(directory, Record(outages(*providers, until=until), moved or {}, waiting or {}))
+    return directory
+
+
+def waits(directory: Path, *agents: str, until: int = UNTIL) -> Path:
+    return record(directory, "openai", until=until, waiting={agent: ["openai"] for agent in agents})

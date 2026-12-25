@@ -11,8 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from slimemold import launch_records as records
+from slimemold.files import replace_file
 from slimemold.self_exit import Process, processes
-from slimemold.sync import replace_file
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 SERVER = records.Member(records.Kind.CODEX_SERVER, "2" * 32, 20, 21)

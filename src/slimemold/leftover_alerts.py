@@ -1,8 +1,6 @@
 import hashlib
 import json
-import os
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -13,10 +11,10 @@ from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from slimemold.alerts import Alert, exchange
+from slimemold.files import read_file, replace_file
 from slimemold.layout import valid_name
 from slimemold.leftover_inventory import inspect
 from slimemold.leftover_sessions import FINDING_LIMIT, HARNESSES, generation
-from slimemold.sync import replace_file
 
 CONFIG = "leftover-alerts.toml"
 STATE = "leftover-alerts.json"
@@ -29,25 +27,6 @@ REASONS = {
     "unbound": "no live binding",
     "ended": "processes remain after the recorded end",
 }
-
-
-def read_file(
-    path: Path, limit: int, *, private: bool = False, follow: bool = False
-) -> bytes | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
-    except FileNotFoundError:
-        return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or (
-            private and (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1)
-        ):
-            raise ValueError(f"not a usable {path.name}")
-        raw = stream.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError(f"{path.name} exceeds its size limit")
-    return raw
 
 
 def enabled(path: Path) -> bool:

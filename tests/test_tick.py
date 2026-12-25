@@ -38,6 +38,9 @@ class Fake:
         if agent == "not-allowed":
             raise ValueError("not allowed")
 
+    def provider_hold(self, agent: str) -> str | None:
+        return None
+
     def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
         return self.view
 

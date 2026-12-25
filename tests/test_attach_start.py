@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from cycle_wire import answer
+from provider_fixture import waits
 from rules_fixture import install_list
 from slimemold import attach_start, cli, restart_record, service_policy, terminal
 from slimemold.alerts import lock
@@ -237,9 +238,11 @@ def test_a_session_someone_else_started_meanwhile_is_attached_without_a_second_s
     assert desk.execs == opened(desk, "$1")
 
 
+@pytest.mark.parametrize("waiting", [(), ("alder",)])
 def test_a_running_session_that_never_becomes_attachable_times_out_without_a_start(
-    desk: Desk, capsys: pytest.CaptureFixture[str]
+    desk: Desk, capsys: pytest.CaptureFixture[str], waiting: tuple[str, ...]
 ) -> None:
+    waits(desk.installed.home / ".config/slimemold", *waiting)
     desk.installed.wire.running("alder", "new-alder")
     assert attach(desk, "alder") == attach_start.TIMED_OUT
     assert capsys.readouterr().err == (

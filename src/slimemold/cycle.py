@@ -321,7 +321,7 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "start",
         help="start the agents the shutdown recorded",
         description="Start the agents recorded in the shutdown's cycle.json that are not "
-        "running. Starts must not be paused. Exit status 3 means not every agent is running.",
+        "running, and those an earlier start left waiting for their provider. Starts must not be paused. Exit status 3 means not every agent is running.",
     )
     start.add_argument(
         "--wait",

@@ -5,15 +5,14 @@ from pathlib import Path
 
 from slimemold import stale_pulls
 from slimemold.alerts import counted
+from slimemold.files import read_file, replace_file
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
 from slimemold.poll import Repo, Settings
 from slimemold.poll_delivery import MORE, TRIES
 from slimemold.poll_memory import Notice, pending_notice
 from slimemold.pull_list import Entry, Item, url
 from slimemold.stale_pulls import SLUG, days_quiet, decode_rows, encode_rows
-from slimemold.sync import replace_file
 
 NAME = "poll-stale.json"
 LOCK = "stale.lock"

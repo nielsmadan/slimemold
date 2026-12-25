@@ -14,9 +14,9 @@ from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
+from slimemold.files import replace_file
 from slimemold.layout import HOME_KEYS, valid_name
 from slimemold.self_exit import Process, processes
-from slimemold.sync import replace_file
 
 AGENT = "SLIMEMOLD_LAUNCH_AGENT"
 LAUNCH = "SLIMEMOLD_LAUNCH_ID"

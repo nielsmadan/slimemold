@@ -21,10 +21,10 @@ from slimemold.clock_io import (
 )
 from slimemold.codex_exit import CODEX_EXITS
 from slimemold.events import Sink, stamp
+from slimemold.files import replace_file
 from slimemold.journal import DAY, BusyError, message_id, tick_lock
 from slimemold.layout import valid_name
 from slimemold.store import STORE_ERRORS, named_since
-from slimemold.sync import replace_file
 
 EVENT = "dm-recovery"
 LEDGER = "dm-recovery.json"

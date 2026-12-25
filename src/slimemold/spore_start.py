@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import os
 import shutil
@@ -10,19 +11,29 @@ from pathlib import Path
 from sys import platform as host_platform
 from typing import Never
 
+from slimemold import provider_out, provider_record
 from slimemold.attempt_origin import require_private_directory
 from slimemold.attempt_readiness import rejected_push
-from slimemold.attempt_start import FleetLauncher, Profile
+from slimemold.attempt_start import FleetLauncher
 from slimemold.claude_spawn import ClaudeSpawner, export_relay
 from slimemold.claude_spawn import terminal_socket_name as claude_socket_name
 from slimemold.clock_io import JSON, child_environment
 from slimemold.codex_spawn import CodexSpawner
 from slimemold.dispatch import Request
 from slimemold.dispatch_observation import read_report
-from slimemold.layout import HOME_KEYS, read_source, required_string, with_approval
+from slimemold.files import replace_file
+from slimemold.layout import (
+    HOME_KEYS,
+    Engine,
+    parse_engine,
+    read_source,
+    valid_name,
+    with_approval,
+)
 from slimemold.origin_observer import OriginObserver, OriginProgram
 from slimemold.pi_spawn import PiSpawner, terminal_socket_name
-from slimemold.sync import Settings, load_settings, replace_file
+from slimemold.provider_record import Outage
+from slimemold.sync import Settings, load_settings
 
 PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
@@ -128,11 +139,35 @@ def prepare_role(directory: Path, root: Path, name: str) -> Path:
     return role
 
 
-def read_profile(root: Path, name: str) -> Profile:
-    entry = tomllib.loads(read_source(root / "spores/profiles.toml")).get(name)
-    if not isinstance(entry, dict) or entry.keys() != {"harness", "model", "effort"}:
+def profile_entries(root: Path) -> dict[str, object]:
+    return tomllib.loads(read_source(root / "spores/profiles.toml"))
+
+
+def parse_profile(entries: Mapping[str, object], name: str) -> Engine:
+    entry = entries.get(name)
+    if (
+        not valid_name(name)
+        or not isinstance(entry, dict)
+        or entry.keys() != {"harness", "model", "effort"}
+    ):
         raise ValueError(f"unknown or invalid dispatch profile: {name}")
-    return Profile(*(required_string(entry, key) for key in ("harness", "model", "effort")))
+    return parse_engine(entry, (*HOME_KEYS, "antigravity"))
+
+
+def valid_profiles(entries: Mapping[str, object]) -> dict[str, Engine]:
+    found = {}
+    for name in entries:
+        with contextlib.suppress(ValueError):
+            found[name] = parse_profile(entries, name)
+    return found
+
+
+def usable_profile(root: Path, name: str, out: Mapping[str, Outage]) -> Engine:
+    entries = profile_entries(root)
+    profile = parse_profile(entries, name)
+    if reason := provider_out.refusal(name, valid_profiles(entries), out):
+        raise ValueError(reason)
+    return profile
 
 
 def require_native_start(settings: Settings) -> None:
@@ -151,7 +186,8 @@ def launcher_for(
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
-    profile = read_profile(root, request.profile)
+    out = provider_record.load(config_home / "slimemold").active(time.time())
+    profile = usable_profile(root, request.profile, out)
     harness = profile.harness
     name = f"spore-{attempt}"
     spawner: type[CodexSpawner | PiSpawner | ClaudeSpawner] | None

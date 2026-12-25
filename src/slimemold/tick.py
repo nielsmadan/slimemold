@@ -31,6 +31,7 @@ LocalTime = Callable[[float], datetime]
 
 class Backend(Protocol):
     def check_recipient(self, agent: str) -> None: ...
+    def provider_hold(self, agent: str) -> str | None: ...
     def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot: ...
     def generation(self, agent: str, sid: str) -> CodexGeneration: ...
     def gone(self, generation: CodexGeneration) -> bool: ...
@@ -219,6 +220,8 @@ class Dispatch:
             self.observe(slot, {"phase": "notice-stored", "message": message}, None)
         if not in_window(slot, now()):
             return Outcome("deferred", "slot expired before notification")
+        if reason := self.backend.provider_hold(slot.job.agent):
+            return Outcome("deferred", reason)
         ring = {"message": message, "attempt": intent.notice_attempt}
         try:
             self.backend.notify(old, f"{slot.key}:notice:{intent.notice_attempt}", message)
@@ -245,6 +248,11 @@ class Dispatch:
             return replace(view, blocked="previous restart teardown not confirmed")
         return view
 
+    def withheld(self, slot: Slot, *, available: bool) -> str | None:
+        if not available:
+            return "outside the slot window"
+        return self.backend.provider_hold(slot.job.agent)
+
     def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
         intent = self.journal.pending(slot)
         if intent and intent.action != slot.job.action:
@@ -253,8 +261,8 @@ class Dispatch:
         if view.blocked:
             return Outcome("deferred", view.blocked)
         available = in_window(slot, now())
-        if not available and not issued(intent):
-            return Outcome("deferred", "outside the slot window")
+        if not issued(intent) and (reason := self.withheld(slot, available=available)):
+            return Outcome("deferred", reason)
         if intent is None:
             if slot.job.action == "launch" and view.live:
                 return Outcome("deferred", "previous run still active")
@@ -299,6 +307,8 @@ class Dispatch:
             if view.failed_before_ready and view.cause == launch_cause(slot, intent):
                 intent = replace(intent, attempt=intent.attempt + 1)
                 self.journal.save(slot, intent)
+            if reason := self.backend.provider_hold(slot.job.agent):
+                return Outcome("deferred", reason)
             cause = launch_cause(slot, intent)
             self.observe(slot, {"phase": "launch-requested", "cause": cause}, None)
             self.backend.launch(slot, intent)
@@ -404,9 +414,15 @@ class TickClock:
 
 def take(slot: Slot, dispatch: Dispatch, clock: TickClock, log: Log, *, apply: bool) -> Work | None:
     log.due += 1
+    result: Work | Outcome
     try:
         dispatch.backend.check_recipient(slot.job.agent)
-        result = dispatch.begin(slot, clock.now) if apply else Outcome("preview")
+        if apply:
+            result = dispatch.begin(slot, clock.now)
+        elif reason := dispatch.backend.provider_hold(slot.job.agent):
+            result = Outcome("deferred", reason)
+        else:
+            result = Outcome("preview")
     except UncertainGeneration as exc:
         result = Outcome("deferred", str(exc))
     except JOB_ERRORS as exc:

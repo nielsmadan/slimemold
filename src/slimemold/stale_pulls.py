@@ -7,10 +7,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from slimemold import claims
+from slimemold.files import replace_file
 from slimemold.layout import valid_name
 from slimemold.poll import Repo, Settings
 from slimemold.pull_list import OPEN, Entry, Facts, Item, Marks, plain, unknown_facts
-from slimemold.sync import replace_file
 
 CONFIG = "stale-pulls.toml"
 NAME = "parked.json"

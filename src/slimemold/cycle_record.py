@@ -7,10 +7,9 @@ from typing import Literal, get_args
 
 from slimemold.clock_io import identifier
 from slimemold.events import printable
+from slimemold.files import read_file, replace_file
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
-from slimemold.leftover_alerts import read_file
-from slimemold.sync import replace_file
 
 NAME = "cycle.json"
 PREVIOUS = "cycle.previous.json"

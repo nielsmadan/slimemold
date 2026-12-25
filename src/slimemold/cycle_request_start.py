@@ -9,8 +9,7 @@ from pathlib import Path
 from slimemold import cycle_record, cycle_start
 from slimemold.cycle_record import plain
 from slimemold.cycle_shutdown import Console
-from slimemold.leftover_alerts import read_file
-from slimemold.sync import replace_file
+from slimemold.files import read_file, replace_file
 
 NAME = "cycle.requested.json"
 VERSION = 1
@@ -106,14 +105,14 @@ def gave_up(directory: Path, status: str, exc: Exception) -> Step:
 
 
 def concluded(note: Note, status: int, verdict: str, now: int) -> Step | None:
+    advice = verdict.replace(cycle_start.AGAIN, BY_HAND)
     if status == 0:
         return Step(
             {"cycle": note.cycle, "status": BACK, "reason": verdict},
-            f"The clock's start after the requested shutdown is complete. {verdict}",
+            f"The clock's start after the requested shutdown is complete. {advice}",
         )
     if note.asked_at is not None and 0 <= now - note.asked_at < BACK_WITHIN:
         return None
-    advice = verdict.replace(cycle_start.AGAIN, BY_HAND)
     return Step(
         {"cycle": note.cycle, "status": "overdue", "reason": verdict},
         f"The clock's start after the requested shutdown is not complete after {BACK_WITHIN} "

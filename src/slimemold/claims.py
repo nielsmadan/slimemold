@@ -6,9 +6,9 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
+from slimemold.files import replace_file
 from slimemold.layout import valid_name
 from slimemold.poll import Settings
-from slimemold.sync import replace_file
 
 NAME = "claims.json"
 LOCK = "claims.lock"

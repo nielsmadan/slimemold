@@ -82,7 +82,7 @@ class State:
 
 @dataclass(frozen=True)
 class Decision:
-    status: Literal["restart-window", "busy", "waiting", "attached", "sent"]
+    status: Literal["restart-window", "busy", "waiting", "attached", "provider-out", "sent"]
     state: State
     target: str | None = None
 
@@ -124,6 +124,7 @@ def decide(  # noqa: PLR0913
     now: float,
     *,
     restarting: bool,
+    held: frozenset[str],
     attached: Callable[[], frozenset[str]] = frozenset,
 ) -> Decision:
     if restarting:
@@ -147,7 +148,7 @@ def decide(  # noqa: PLR0913
     ):
         return Decision("waiting", pending)
     count = len(settings.members)
-    passed_over = attached()
+    passed_over = attached() | held
     turn = next(
         (
             state.turn + step
@@ -157,7 +158,7 @@ def decide(  # noqa: PLR0913
         None,
     )
     if turn is None:
-        return Decision("attached", pending)
+        return Decision("provider-out" if held else "attached", pending)
     target = settings.members[turn % count]
     return Decision(
         "sent",

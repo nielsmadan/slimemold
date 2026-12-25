@@ -83,6 +83,13 @@ workflow call, covered by `tests/test_release.py`.
   forced end of `cycle_force.py`; it holds the cycle lock throughout and the tick lock for one group at a
   time. `restart_record.py` is its record (`restart.json`), from which `tick.py` finishes a restart whose
   command died; nothing goes into the journal's own files, so that earlier builds still read them.
+- Providers that are out: `provider_record.py` is `provider-out.json`: what is out, and which agents
+  the last render moved or left without a command. `provider_out.py` decides from a definition what
+  an agent runs on and renders it under the record's lock; `provider_plan.py` words `slimemold
+  provider`. `Services.provider_hold` is the one check whether an agent waits, and it raises when
+  the record is unreadable. `Services.request_start` makes it for every start that goes through it.
+  The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
+  are the only ones, and so is the one before a restart notice in `tick.py`.
 - Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
   completed turn into a new private directory, without touching the session, and returns the session
   ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry

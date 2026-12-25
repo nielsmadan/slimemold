@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TypedDict
 
 from slimemold import reviewed_merges
+from slimemold.files import replace_file
 from slimemold.poll import (
     FAILED,
     WITHHELD,
@@ -24,7 +25,6 @@ from slimemold.poll import (
     waits_for_maintainer,
 )
 from slimemold.poll_memory import Claims, FindingTargets
-from slimemold.sync import replace_file
 
 NAME = "pulls.json"
 VERSION = 1

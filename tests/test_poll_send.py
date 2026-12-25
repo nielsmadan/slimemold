@@ -22,6 +22,7 @@ from poll_worker_fixture import (
     ok,
     snap,
 )
+from provider_fixture import record, waits
 from slimemold import (
     attempt_exit,
     attempt_members,
@@ -760,6 +761,20 @@ def test_an_agent_near_its_restart_waits_without_losing_a_try(world: World, tmp_
     assert (memory.pending, lost) == (QUEUE.pending[:1], False)
     assert seen[0]["status"] == "restart-window"
     assert seen[0]["target"] == "enki"
+
+
+def test_an_agent_that_waits_for_its_provider_keeps_its_message_and_its_tries(
+    world: World, tmp_path: Path
+) -> None:
+    directory = waits(tmp_path / "config/slimemold", "enki")
+    sink, seen = written()
+    memory, lost = deliver_poll(delivery(world, tmp_path), QUEUE, QUEUE.pending, sink)
+    assert [to for to, _ in world.dms] == ["lead"]
+    assert (memory.pending, lost) == (QUEUE.pending[:1], False)
+    assert (seen[0]["status"], seen[0]["target"]) == ("provider-out", "enki")
+    record(directory)
+    deliver_poll(delivery(world, tmp_path), memory, memory.pending, sink)
+    assert [to for to, _ in world.dms] == ["lead", "enki"]
 
 
 def test_an_agent_the_clock_may_not_message_is_not_messaged(world: World, tmp_path: Path) -> None:

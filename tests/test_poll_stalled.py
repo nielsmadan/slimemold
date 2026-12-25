@@ -178,6 +178,18 @@ def test_session_age_reaches_the_full_quiet_time(clock: Clock) -> None:
     assert len(clock.dms) == 1
 
 
+@pytest.mark.parametrize(("alternative", "count"), [("claude", 1), ("pi", 0)])
+def test_a_session_counts_on_either_harness_of_its_agent(
+    clock: Clock, alternative: str, count: int
+) -> None:
+    (clock.sync.parent / "agents/lead/agent.toml").write_text(
+        'harness="codex"\nmodel="example"\neffort="low"\n[alternative]\n'
+        f'harness="{alternative}"\nmodel="vendor/example"\neffort="low"\n'
+    )
+    assert clock.run() == 0
+    assert len(clock.dms) == count
+
+
 @pytest.mark.parametrize("phase", ["working", "compacting", "permission", "unknown"])
 def test_only_idle_or_proven_absence_qualifies(clock: Clock, phase: str) -> None:
     clock.session("lead", phase, HOUR * 2)

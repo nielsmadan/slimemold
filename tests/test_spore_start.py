@@ -12,6 +12,7 @@ from typing import Literal
 import pytest
 
 from dispatch_fixture import Worker
+from provider_fixture import record
 from slimemold import (
     attempt_drop,
     attempt_readiness,
@@ -22,6 +23,7 @@ from slimemold import (
 )
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.launch_records import Kind
+from slimemold.layout import Engine
 from slimemold.leftover_sessions import Generation
 from slimemold.spore_start import launcher_for, runtime_directory
 
@@ -120,6 +122,24 @@ def test_fresh_start_requires_matching_bellhop_config(tmp_path: Path) -> None:
         'bellhop_config="other.toml"\ndefault_cwd="."\n[homes]\ncodex="."\n'
     )
     with pytest.raises(ValueError, match="bellhop_config does not match"):
+        launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
+
+
+def test_a_worker_is_not_started_while_the_provider_of_its_profile_is_out(tmp_path: Path) -> None:
+    config = tmp_path / "slimemold"
+    (config / "agents/spores").mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir="agents"\nprompt_dir="prompts"\nwrapper_dir="bin"\n'
+        'bellhop_config="../bellhop/config.toml"\ndefault_cwd="."\n[homes]\ncodex="."\n'
+    )
+    (config / "agents/spores/profiles.toml").write_text(
+        '[normal]\nharness="codex"\nmodel="mini"\neffort="low"\n'
+        '[large]\nharness="claude"\nmodel="opus"\neffort="high"\n'
+    )
+    record(config, "openai")
+    with pytest.raises(
+        ValueError, match=r"openai is out until .*; profiles that can be used: large"
+    ):
         launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
 
 
@@ -304,7 +324,7 @@ def test_wait_launches_once_and_recovers_identity(  # noqa: PLR0915
     role = tmp_path / "worker.md"
     role.write_text("fixture")
     launcher = attempt_start.FleetLauncher(
-        {"profile": attempt_start.Profile("pi", "fixture/model", "low")},
+        {"profile": Engine("pi", "fixture/model", "low")},
         role,
         tmp_path,
         lambda _: pytest.fail("unexpected real launch"),

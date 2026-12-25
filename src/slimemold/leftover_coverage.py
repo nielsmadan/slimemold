@@ -6,9 +6,8 @@ from pathlib import Path
 from typing import Literal
 
 from slimemold.alerts import Alert
+from slimemold.files import read_file, replace_file
 from slimemold.health import INTERVAL
-from slimemold.leftover_alerts import read_file
-from slimemold.sync import replace_file
 
 CONFIG = "leftover-coverage-alerts.toml"
 STATE = "leftover-coverage-alerts.json"

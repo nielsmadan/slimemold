@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from cycle_wire import CLOCK, SOCKET, Reply, Wire, answer
+from provider_fixture import WAITS, waits
 from rules_fixture import install_list
 from slimemold import cli, cycle_force, restart, restart_record, service_policy, terminal
 from slimemold.alerts import forced_alerts, lock
@@ -820,6 +821,48 @@ def test_a_pause_set_while_the_clock_is_waited_for_asks_nobody(
     assert main(["restart", "alder", "--apply"]) == 3
     assert "alder: not reached: starts are paused" in capsys.readouterr().out
     assert town.agents["alder"][0] == "old-alder" and town.wire.history == {}
+
+
+@pytest.mark.parametrize("force", [(), ("--force",), ("--force-unseen",)])
+def test_an_agent_that_waits_for_its_provider_is_neither_asked_nor_ended(
+    town: Town, capsys: pytest.CaptureFixture[str], force: tuple[str, ...]
+) -> None:
+    waits(town.installed.home / ".config/slimemold", "alder")
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    assert main(["restart", "alder", "--apply", *force]) == 3
+    assert f"alder: not restarted: {WAITS}" in capsys.readouterr().out
+    assert main(["restart", "--all", "--apply", *force]) == 0
+    assert f"alder: left out: {WAITS}" in capsys.readouterr().out
+    assert town.agents["alder"][0] == "old-alder" and town.closed == []
+    assert "alder" not in town.wire.history
+    assert town.wire.launched() == ["birch", "cedar"]
+    assert town.passed < 10
+
+
+def test_an_agent_whose_provider_goes_out_after_the_notice_is_not_started(
+    town: Town, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def goes_out(argv: list[str]) -> None:
+        town.rung(argv)
+        if argv[:2] == ["bellhop", "send"]:
+            waits(town.installed.home / ".config/slimemold", "alder")
+
+    town.wire.before = goes_out
+    assert main(["restart", "alder", "--apply"]) == 3
+    assert f"alder: not back: {WAITS}" in capsys.readouterr().out
+    assert town.wire.launched() == [] and town.passed < 100
+
+
+def test_a_restart_with_an_unreadable_record_does_nothing_and_names_the_way_out(
+    town: Town, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits(town.installed.home / ".config/slimemold", "alder").joinpath(
+        "provider-out.json"
+    ).write_text("{")
+    assert main(["restart", "--all", "--apply"]) == 1
+    assert "or remove it and run `slimemold sync`" in capsys.readouterr().err
+    assert town.wire.history == {} and town.wire.launched() == []
 
 
 def test_a_pause_set_after_the_notice_starts_nobody(town: Town) -> None:
