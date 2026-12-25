@@ -598,18 +598,24 @@ def test_running_is_false_only_when_processes_and_the_reporter_both_say_so(
 ) -> None:
     studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, ENDED_SESSION)
     studio.end()
-    ended = (False, "2026-01-01T00:01:00Z")
+    at = "2026-01-01T00:01:00Z"
+    ended, unknown = (False, at), (None, at)
 
     def seen() -> tuple[object, object]:
         row = listing(capsys)[0][ENDED_SESSION]
         return row["running"], row["ended_at"]
 
     assert seen() == ended
+    assert listing(capsys)[1] == []
     studio.problems.append("a hook is missing")
-    assert seen() == (None, None)
+    assert listing(capsys)[1] == [
+        recorded_sessions.UNSURE,
+        "a hook is missing",
+    ]
+    assert seen() == unknown
     studio.problems.clear()
     studio.reporter_exit = 1
-    assert seen() == (None, None)
+    assert seen() == unknown
     studio.reporter_exit = 0
     for reported, expected in (
         ({"running": True}, (True, None)),
@@ -621,10 +627,10 @@ def test_running_is_false_only_when_processes_and_the_reporter_both_say_so(
         assert seen() == expected
         studio.reported.clear()
     studio.reported.append({"protocol": 1, "running": True, "agent": "claude"})
-    assert seen() == (None, None)
+    assert seen() == unknown
     studio.reported.clear()
     own = studio.table.pop(os.getpid())
-    assert seen() == (None, None)
+    assert seen() == unknown
     studio.table[os.getpid()] = own
     assert seen() == ended
 
@@ -632,7 +638,7 @@ def test_running_is_false_only_when_processes_and_the_reporter_both_say_so(
         raise subprocess.TimeoutExpired("ps", 5)
 
     monkeypatch.setattr(recorded_sessions, "processes", no_processes)
-    assert seen() == (None, None)
+    assert seen() == unknown
 
 
 def test_a_reused_process_id_does_not_keep_a_session_running(

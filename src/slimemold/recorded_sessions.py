@@ -40,6 +40,10 @@ SHUTDOWNS = "attempt_origin_shutdowns"
 RESUMES = False
 READ_TRIES = 3
 READ_WAIT = 0.2
+UNSURE = (
+    "running is unknown (null) for every session not seen alive, because hooklinesinker could not "
+    "answer in full; try again later"
+)
 READ_ERRORS = (OSError, TypeError, ValueError, RecursionError)
 
 type Key = tuple[str, str]
@@ -396,7 +400,7 @@ def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, obj
                 "agent": owner if isinstance(owner, str) else None,
                 "spore": asdict(owner) if isinstance(owner, Spore) else None,
                 "running": running,
-                "ended_at": ended_at if running is False else None,
+                "ended_at": None if running else ended_at,
                 "resume": RESUMES,
             }
         )
@@ -415,7 +419,9 @@ def observe(reporter: Reporter) -> tuple[Observation, list[str]]:
         unseen = [f"processes unavailable: {exc}"]
     # Only the reporter can see a session resumed elsewhere, so it is asked last.
     reported, problems, usable = reporter()
-    return Observation(table, reported, usable and not problems), [*problems, *unseen]
+    complete = usable and not problems
+    unsure = [] if complete else [UNSURE]
+    return Observation(table, reported, complete), [*unsure, *problems, *unseen]
 
 
 def document(clock: Path, reporter: Reporter) -> dict[str, object]:
