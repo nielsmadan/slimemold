@@ -100,6 +100,20 @@ class Done:
     forced: bool = False
 
 
+def identity(item: Asked) -> tuple[str, str, int | None, str | None]:
+    return item.session_id, item.harness, item.pid, item.process_started_at
+
+
+@dataclass(frozen=True)
+class Looked:
+    chosen: Mapping[str, Asked]
+    came_up: Callable[[Asked], tuple[Result, str] | None]
+
+    def saw(self, item: Asked | None) -> bool:
+        chosen = None if item is None else self.chosen.get(item.agent)
+        return chosen is not None and item is not None and identity(chosen) == identity(item)
+
+
 @dataclass(frozen=True)
 class Scope:
     groups: tuple[tuple[str, ...], ...]
@@ -107,6 +121,7 @@ class Scope:
     everyone: bool
     earlier: Round | None = None
     waking: frozenset[str] = frozenset()
+    looked: Looked | None = None
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -343,12 +358,13 @@ def words(done: Done) -> str:
 
 class Group:
     def __init__(
-        self, desk: Desk, current: Round, fired_before: frozenset[str], *, waking: frozenset[str]
+        self, desk: Desk, current: Round, fired_before: frozenset[str], *, scope: Scope
     ) -> None:
         self.desk = desk
         self.current = current
         self.fired_before = fired_before
-        self.waking = waking
+        self.waking = scope.waking
+        self.looked = scope.looked
         self.jobs = desk.jobs()
         self.log = Log(desk.sink, desk.console.now)
         self.dispatch = replace(desk.dispatch, observe=self.log.phase)
@@ -430,10 +446,18 @@ class Group:
             agent_of(name) == agent for name in fired_names(self.desk.journal) - self.fired_before
         )
 
+    def overtaken(self, agent: str) -> tuple[Result, str] | None:
+        if self.clock_was_quicker(agent):
+            return "already restarted", "the clock did it since this command began"
+        if self.looked is None or agent not in self.up:
+            return None
+        item = self.items[agent]
+        return None if self.looked.saw(item) else self.looked.came_up(item)
+
     def begin(self, agent: str) -> Work | None:
         desk, console = self.desk, self.desk.console
-        if self.clock_was_quicker(agent):
-            self.finish(agent, "already restarted", "the clock did it since this command began")
+        if quicker := self.overtaken(agent):
+            self.finish(agent, *quicker)
             return None
         ended = agent not in self.up | self.waking
         if ended and not restart_record.unanswered(self.current, agent, desk.journal):
@@ -760,7 +784,7 @@ def carry_out(desk: Desk, scope: Scope, current: Round) -> tuple[Done, ...]:
             desk.clock_work(desk.jobs(), exited_since(desk, current))
             results.update(taken_over(desk, current, results))
             stop = desk.barred()
-        group = Group(desk, current, fired_before, waking=scope.waking)
+        group = Group(desk, current, fired_before, scope=scope)
         if stop is not None:
             not_reached(group, names, stop)
             results.update(group.done)

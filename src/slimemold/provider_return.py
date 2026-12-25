@@ -7,6 +7,7 @@ from slimemold.files import read_file, replace_file
 from slimemold.layout import Agent, valid_name
 from slimemold.placement import Seat, place
 from slimemold.provider_record import Record, load, lock, save, valid_provider
+from slimemold.provider_started import changing
 from slimemold.sync import Settings, merge_config, render_agent, schedule_rows
 
 NAME = "provider-out.sides.json"
@@ -178,7 +179,14 @@ def put_back(
             raise ValueError(f"refusing to replace symlink: {bellhop}")
         existing = bellhop.read_bytes().decode("utf-8")
         merged = merge_config(existing, entries)
+        places = {
+            found.agent: None
+            if found.agent in after.waiting
+            else after.moved.get(found.agent, found.sides[0].provider)
+            for found in fleet
+        }
         if merged != existing:
-            replace_file(bellhop, merged)
+            with changing(directory, places, clock):
+                replace_file(bellhop, merged)
         save(directory, after)
         return Returned(before, after)

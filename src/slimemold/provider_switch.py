@@ -1,6 +1,7 @@
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 
+from slimemold.cycle_record import Asked
 from slimemold.journal import Journal
 from slimemold.layout import HARNESS_PROVIDERS, Agent
 from slimemold.provider_out import Synced, Waiting, choices, rendered, returned
@@ -16,10 +17,24 @@ from slimemold.provider_plan import (
     profile_lines,
     profile_object,
     session_words,
+    started,
     sync_lines,
 )
 from slimemold.provider_record import Outage, Record, spoken
-from slimemold.restart import FRESH, NOT_ALLOWED, Done, Scope, exit_code, grouped, left_down, words
+from slimemold.provider_started import Change as Named
+from slimemold.provider_started import provider_at
+from slimemold.restart import (
+    FRESH,
+    NOT_ALLOWED,
+    Done,
+    Looked,
+    Result,
+    Scope,
+    exit_code,
+    grouped,
+    left_down,
+    words,
+)
 from slimemold.restart_record import Round
 
 CALLER = (
@@ -29,6 +44,7 @@ UNKNOWN = (
     "its session may run on a provider that is out, but its harness serves several providers and "
     "does not say which; to start it again in its place, run: slimemold restart {} --apply"
 )
+CAME_UP = "another session of it came up since this command looked"
 STARTING = "it was just starting on a provider that is out; run the same command again"
 RUNS_ON = (
     "still running, left alone; it can use what is left of the allowance until its turn ends, "
@@ -44,22 +60,25 @@ class Caller:
     journal: Journal
 
 
-def on_blocked(agent: Agent, session: Session, out: Mapping[str, Outage]) -> bool | None:
-    fixed = HARNESS_PROVIDERS.get(session.harness)
-    may = (
-        [engine.provider for engine in agent.engines if engine.harness == session.harness]
-        if fixed is None
-        else [fixed]
-    )
+def runs_on(session: Session, history: Sequence[Named]) -> str | None:
+    if session.harness in HARNESS_PROVIDERS:
+        return HARNESS_PROVIDERS[session.harness]
+    return None if session.started is None else provider_at(history, session.started)
+
+
+def on_blocked(
+    agent: Agent, session: Session, out: Mapping[str, Outage], history: Sequence[Named]
+) -> bool | None:
+    provider = runs_on(session, history)
+    if provider is not None:
+        return provider in out
+    may = [engine.provider for engine in agent.engines if engine.harness == session.harness]
     blocked = [out[provider] for provider in may if provider in out]
-    if len(blocked) == len(may):
-        return bool(blocked)
     after = session.started is not None and all(session.started > one.since for one in blocked)
-    return False if after or not blocked else None
+    return False if not blocked or (after and len(blocked) < len(may)) else None
 
 
-def running(agent: Agent, session: Session, record: Record, caller: Caller) -> str | None:
-    blocked = on_blocked(agent, session, record.out)
+def running(agent: Agent, blocked: bool | None, record: Record, caller: Caller) -> str | None:
     if blocked is None:
         return UNKNOWN.format(agent.name)
     if agent.name in record.waiting:
@@ -76,17 +95,18 @@ def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
     chosen: list[Agent] = []
     for agent in fleet.agents:
         name, session = agent.name, fleet.sessions.get(agent.name)
-        allowed = name in caller.allowed
+        allowed, history = name in caller.allowed, fleet.history.get(name, ())
         if session is not None:
-            if on_blocked(agent, session, record.out) is False:
+            blocked = on_blocked(agent, session, record.out, history)
+            if blocked is False:
                 continue
-            reason = running(agent, session, record, caller)
+            reason = running(agent, blocked, record, caller)
             if reason is None:
                 chosen.append(agent)
             else:
                 settled.append(Done(name, "left out", reason))
         elif (starting := fleet.starting.get(name)) is not None:
-            if on_blocked(agent, starting, record.out) is not False:
+            if on_blocked(agent, starting, record.out, history) is not False:
                 settled.append(Done(name, "not reached", STARTING))
         elif name in record.waiting:
             continue
@@ -96,8 +116,30 @@ def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
             name in record.returned or left_down(name, caller.earlier, caller.journal)
         ):
             chosen.append(agent)
-    waking = frozenset(agent.name for agent in chosen if agent.name not in fleet.sessions)
-    return Scope(grouped(chosen), tuple(settled), False, None, waking)
+    asked = {
+        agent.name: session
+        for agent in chosen
+        if (session := fleet.sessions.get(agent.name)) is not None
+    }
+    waking = frozenset(agent.name for agent in chosen if agent.name not in asked)
+    agents = {agent.name: agent for agent in chosen}
+
+    def came_up(item: Asked) -> tuple[Result, str] | None:
+        session = Session(item.harness, verified=True, started=started(item.process_started_at))
+        history = fleet.history.get(item.agent, ())
+        match on_blocked(agents[item.agent], session, record.out, history):
+            case True:
+                return None
+            case False:
+                return "started" if item.agent in waking else "already restarted", CAME_UP
+            case None:
+                return "left out", UNKNOWN.format(item.agent)
+
+    looked = Looked(
+        {name: session.asked for name, session in asked.items() if session.asked is not None},
+        came_up,
+    )
+    return Scope(grouped(chosen), tuple(settled), False, None, waking, looked)
 
 
 def dealt_with(

@@ -944,7 +944,7 @@ def side(harness: str, model: str) -> Engine:
         ("pi", None, ("router",), None),
         ("pi", 1000.0, ("router",), None),
         ("pi", 1001.0, ("router",), False),
-        ("pi", 1001.0, ("router", "second"), True),
+        ("pi", 1001.0, ("router", "second"), None),
         ("pi", 999.0, ("openai",), False),
     ],
 )
@@ -954,7 +954,7 @@ def test_a_session_is_on_a_blocked_provider_only_if_that_is_certain(
     others = (side("pi", "router/m"), side("pi", "second/m"))
     agent = replace(parse_agent("alder", OWN, []), strength="strong", others=others)
     session = provider_plan.Session(harness, True, started)
-    assert on_blocked(agent, session, outages(*out)) is blocked
+    assert on_blocked(agent, session, outages(*out), ()) is blocked
 
 
 def test_status_says_that_a_provider_is_back_but_its_agents_are_not_yet(
