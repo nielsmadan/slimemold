@@ -534,6 +534,52 @@ def test_a_worker_with_a_record_of_another_launch_is_not_listed(
     assert problems[0].endswith("its launch is not the one recorded for the attempt")
 
 
+def test_a_worker_whose_launch_record_names_other_processes_is_not_listed(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    studio.spore("task", "pi")
+    [path] = (studio.clock / "launches").iterdir()
+    record = json.loads(path.read_text())
+    path.write_text(json.dumps({**record, "owner": {**record["owner"], "pid": 7}}))
+    rows, problems = listing(capsys)
+    assert (rows, len(problems)) == ({}, 1)
+    assert problems[0].endswith("its process is not the one recorded for the attempt")
+
+
+def test_a_worker_with_a_record_of_another_harness_is_not_listed_under_either(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attempt, session = studio.spore("task", "claude")
+    studio.member(studio.launch(f"spore-{attempt}", "pi"), Kind.PI, session)
+    rows, problems = listing(capsys)
+    assert (rows, len(problems)) == ({}, 1)
+    assert problems[0].endswith("its launch is not the one recorded for the attempt")
+
+
+def test_a_worker_whose_startup_joined_another_session_is_a_problem(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    attempt, _ = studio.spore("task", "claude")
+    studio.damage("UPDATE attempt_readiness SET session=?", OTHER)
+    rows, problems = listing(capsys)
+    assert rows == {}
+    assert problems[0] == (
+        f"dispatch attempt {attempt}: startup joined a different session than the one assigned"
+    )
+
+
+def test_a_dispatch_store_of_another_schema_is_a_problem(
+    studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recorded_sessions, "READ_WAIT", 0)
+    studio.attempt("task")
+    studio.damage("PRAGMA user_version=2")
+    assert listing(capsys) == (
+        {},
+        ["dispatch store unavailable: unsupported dispatch schema"],
+    )
+
+
 def test_a_session_recorded_with_two_homes_is_not_listed(
     studio: Studio, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -639,6 +685,96 @@ def test_running_is_false_only_when_processes_and_the_reporter_both_say_so(
 
     monkeypatch.setattr(recorded_sessions, "processes", no_processes)
     assert seen() == unknown
+
+
+@pytest.mark.parametrize("gone", [0, 1])
+def test_a_session_runs_while_its_host_or_its_harness_is_alive(
+    studio: Studio, capsys: pytest.CaptureFixture[str], gone: int
+) -> None:
+    pid = studio.next_pid + gone
+    studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, AGENT_SESSION)
+    del studio.table[pid]
+    assert listing(capsys)[0][AGENT_SESSION]["running"] is True
+
+
+def test_a_worker_without_its_launch_record_runs_while_its_stored_process_is_alive(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, session = studio.spore("task", "claude")
+    for path in (studio.clock / "launches").iterdir():
+        path.unlink()
+    assert listing(capsys)[0][session]["running"] is True
+
+
+def test_a_worker_that_starts_while_the_command_reads_is_no_problem(
+    studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = recorded_sessions.launched
+
+    def starting(directory: Path) -> object:
+        studio.spore("late", "claude")
+        return read(directory)
+
+    monkeypatch.setattr(recorded_sessions, "launched", starting)
+    rows, problems = listing(capsys)
+    assert (len(rows), problems) == (1, [])
+
+
+def test_a_session_resumed_while_processes_are_read_is_running(
+    studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, ENDED_SESSION)
+    studio.end()
+
+    def resumed() -> dict[int, Process]:
+        studio.report("claude", ENDED_SESSION, running=True)
+        return studio.table
+
+    monkeypatch.setattr(recorded_sessions, "processes", resumed)
+    assert listing(capsys)[0][ENDED_SESSION]["running"] is True
+
+
+def test_an_unaccounted_codex_process_leaves_ended_codex_sessions_unknown(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, AGENT_SESSION)
+    studio.member(studio.launch("cedar", "codex"), Kind.CODEX_SERVER, None)
+    studio.end(session=THREAD)
+
+    def seen() -> tuple[object, object, object, int]:
+        rows, problems = listing(capsys)
+        row = rows[THREAD]
+        return row["running"], row["ended_at"], rows[AGENT_SESSION]["running"], len(problems)
+
+    ended = (False, "2026-01-01T00:01:00Z", False, 0)
+    assert seen() == ended
+    studio.table[900] = Process(1, STAMP, "/usr/local/bin/codex")
+    studio.table[901] = Process(900, STAMP, "/usr/local/bin/codex-code-mode-host")
+    assert seen() == (None, None, False, 1)
+    [problem] = listing(capsys)[1]
+    assert problem.endswith("nor hooklinesinker account for 1 live Codex process")
+    process = {"pid": 900, "startedAt": "2026-01-01T00:00:00Z"}
+    studio.report("codex", OTHER, running=True, process=process)
+    assert seen() == ended
+    studio.reported.clear()
+    studio.report("codex", OTHER, running=True, process={**process, "startedAt": "2025-01-01"})
+    assert seen() == (None, None, False, 1)
+    studio.reported.clear()
+    del studio.table[900], studio.table[901]
+    studio.member(studio.launch("cedar", "codex"), Kind.CODEX_SERVER, None)
+    _, item = studio.open[-1]
+    studio.table[item.child] = Process(item.owner, STAMP, "/usr/local/bin/codex")
+    row = listing(capsys)[0][THREAD]
+    assert (row["running"], row["ended_at"]) == (False, "2026-01-01T00:01:00Z")
+
+
+def test_a_codex_process_is_no_problem_when_no_codex_session_is_listed(
+    studio: Studio, capsys: pytest.CaptureFixture[str]
+) -> None:
+    studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, AGENT_SESSION)
+    studio.table[900] = Process(1, STAMP, "/usr/local/bin/codex")
+    rows, problems = listing(capsys)
+    assert ([*rows], problems) == ([AGENT_SESSION], [])
 
 
 def test_a_reused_process_id_does_not_keep_a_session_running(

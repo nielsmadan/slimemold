@@ -88,13 +88,16 @@ class Observation:
     table: Mapping[int, Process] | None
     reported: Reported
     complete: bool
+    strays: int = 0
 
     def running(self, key: Key, pins: Iterable[Generation]) -> bool | None:
         if self.table is not None and any(pin.live(self.table) for pin in pins):
             return True
         if any(record.get("running") is not False for record in self.reported.get(key, ())):
             return True
-        return None if self.table is None or not self.complete else False
+        if self.table is None or not self.complete or (key[0] == "codex" and self.strays):
+            return None
+        return False
 
 
 def outcome(db: sqlite3.Connection, attempt: str) -> Outcome:
@@ -273,14 +276,15 @@ def launch_claims(
             assigned = attempt.session if codex else str(UUID(attempt.spore.attempt))
             other_launch = attempt.launch is not None and attempt.launch != item.key
             other_session = session != assigned and not (codex and None in (session, assigned))
-            if other_launch or other_session:
+            other_process = attempt.launch is not None and not item.generations <= attempt.pins
+            if other_launch or other_session or other_process:
                 doubtful |= {
                     (name, value)
                     for name in (harness, attempt.harness)
                     for value in (session, assigned)
                     if name is not None and value is not None
                 }
-                what = "launch" if other_launch else "session"
+                what = "launch" if other_launch else "session" if other_session else "process"
                 problems.append(f"{where}: its {what} is not the one recorded for the attempt")
                 continue
             if assigned is None:
@@ -364,6 +368,17 @@ def owner_name(owner: str | Spore) -> str:
     return owner if isinstance(owner, str) else f"spore-{owner.attempt}"
 
 
+def unaccounted(strays: int, listed: Iterable[Mapping[str, object]]) -> list[str]:
+    if not strays or all(row["harness"] != "codex" or row["running"] for row in listed):
+        return []
+    problem = (
+        "running and ended_at are null for every Codex session not seen alive, because neither "
+        f"Slime Mold's records nor hooklinesinker account for {strays} live Codex "
+        f"{'process' if strays == 1 else 'processes'}"
+    )
+    return [problem]
+
+
 def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, object]], list[str]]:
     grouped: dict[Key, list[Claim]] = defaultdict(list)
     for claim in claims:
@@ -407,7 +422,44 @@ def rows(claims: Iterable[Claim], look: Observation) -> tuple[list[dict[str, obj
     return found, problems
 
 
-def observe(reporter: Reporter) -> tuple[Observation, list[str]]:
+def reported_process(record: Mapping[str, object]) -> Generation | None:
+    process = record.get("process")
+    if not isinstance(process, dict):
+        return None
+    try:
+        started = datetime.fromisoformat(process["startedAt"])
+        return Generation(positive_int(process["pid"]), int(started.timestamp()))
+    except (KeyError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def codex_processes(table: Mapping[int, Process]) -> set[Generation]:
+    named = {
+        pid: Path(item.executable).name
+        for pid, item in table.items()
+        if Path(item.executable).name.startswith("codex")
+    }
+    return {
+        Generation(pid, int(table[pid].start.timestamp()))
+        for pid, name in named.items()
+        if name == "codex" or table[pid].parent not in named
+    }
+
+
+# hooklinesinker drops the record of an idle Codex app-server session after a day, without a problem.
+def stray_codex(
+    table: Mapping[int, Process], reported: Reported, recorded: Collection[Generation]
+) -> int:
+    listed = {
+        reported_process(record)
+        for (harness, _), records in reported.items()
+        if harness == "codex"
+        for record in records
+    }
+    return len(codex_processes(table) - listed - set(recorded))
+
+
+def observe(reporter: Reporter, recorded: Collection[Generation]) -> tuple[Observation, list[str]]:
     table: Mapping[int, Process] | None = None
     unseen: list[str] = []
     try:
@@ -421,14 +473,17 @@ def observe(reporter: Reporter) -> tuple[Observation, list[str]]:
     reported, problems, usable = reporter()
     complete = usable and not problems
     unsure = [] if complete else [UNSURE]
-    return Observation(table, reported, complete), [*unsure, *problems, *unseen]
+    strays = stray_codex(table, reported, recorded) if table is not None else 0
+    return Observation(table, reported, complete, strays), [*unsure, *problems, *unseen]
 
 
 def document(clock: Path, reporter: Reporter) -> dict[str, object]:
     # An attempt is stored before its launch record, so records are read first.
     members, damaged = launched(clock / "launches")
     attempts, unread = dispatched(clock)
-    look, unseen = observe(reporter)
+    recorded = {pin for item in members if item.key[1] == "codex" for pin in item.generations}
+    recorded |= {pin for item in attempts if item.harness == "codex" for pin in item.pins}
+    look, unseen = observe(reporter, recorded)
     from_launches, doubtful, unnamed = launch_claims(members, attempts)
     known = {claim.owner for claim in from_launches if isinstance(claim.owner, Spore)}
     from_attempts, unverified = attempt_claims(attempts, known)
@@ -441,5 +496,13 @@ def document(clock: Path, reporter: Reporter) -> dict[str, object]:
     return {
         "schema_version": 1,
         "sessions": sessions,
-        "problems": [*damaged, *unread, *unnamed, *unverified, *conflicts, *unseen],
+        "problems": [
+            *damaged,
+            *unread,
+            *unnamed,
+            *unverified,
+            *conflicts,
+            *unaccounted(look.strays, sessions),
+            *unseen,
+        ],
     }
