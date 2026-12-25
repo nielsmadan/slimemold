@@ -37,10 +37,11 @@ class Record:
     out: Mapping[str, Outage] = field(default_factory=dict)
     moved: Mapping[str, str] = field(default_factory=dict)
     waiting: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    returned: Sequence[str] = ()
 
     @property
     def empty(self) -> bool:
-        return not (self.out or self.moved or self.waiting)
+        return not (self.out or self.moved or self.waiting or self.returned)
 
     def active(self, now: float) -> dict[str, Outage]:
         return {name: outage for name, outage in sorted(self.out.items()) if now < outage.until}
@@ -79,18 +80,21 @@ def decode(text: str) -> Record:
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise ValueError("written by another version of this command")
     out, moved, waiting = (table(data, key) for key in ("out", "moved", "waiting"))
+    returned = data.get("returned", [])
     waits = {name: value for name, value in waiting.items() if isinstance(value, list) and value}
     named = [*out, *moved.values(), *(provider for value in waits.values() for provider in value)]
     if (
         waits.keys() != waiting.keys()
         or not all(map(valid_provider, named))
-        or not all(map(valid_name, (*moved, *waiting)))
+        or not isinstance(returned, list)
+        or not all(map(valid_name, (*moved, *waiting, *returned)))
     ):
         raise ValueError("unexpected contents")
     return Record(
         {name: decode_outage(value) for name, value in out.items()},
         {name: str(provider) for name, provider in moved.items()},
         waits,
+        tuple(returned),
     )
 
 

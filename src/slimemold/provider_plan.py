@@ -15,6 +15,7 @@ SCHEMA = 1
 class Session:
     harness: str
     verified: bool
+    started: float | None = None
 
 
 @dataclass(frozen=True)
@@ -36,15 +37,6 @@ class Change:
     after: Choice
 
 
-@dataclass(frozen=True)
-class Plan:
-    provider: str
-    until: int
-    already: Outage | None
-    changes: Sequence[Change]
-    out: Collection[str]
-
-
 def add_parsers(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
@@ -57,18 +49,36 @@ def add_parsers(
     )
     out = actions.add_parser(
         "out",
-        help="preview which agents would move or wait while a provider is out",
-        description="Show what would happen to each agent and worker profile while a provider is "
-        "out. Nothing is done.",
+        help="move the agents on a provider to their alternative until it is back",
+        description="Agents on this provider start on their alternative from now on; those without "
+        "one cannot start until it is back. With --yes the running ones that move are asked to "
+        "save and exit and are started again. Without --yes nothing is done.",
         allow_abbrev=False,
     )
-    out.add_argument("provider", help="the provider that is out, such as openai")
+    back = actions.add_parser(
+        "back",
+        help="put the agents of a provider back on it",
+        description="Agents of this provider start on it again. With --yes those that waited for "
+        "it are started; those on their alternative change when they start next. Without --yes "
+        "nothing is done.",
+        allow_abbrev=False,
+    )
+    for parser in (out, back):
+        parser.add_argument("provider", help="the provider, such as openai")
+        parser.add_argument("--yes", action="store_true", help="do it; default is a preview")
     out.add_argument(
         "--until", required=True, metavar="'YYYY-MM-DD HH:MM'", help="local time of the return"
     )
-    for parser in (status, out):
-        parser.add_argument("--config", type=Path, default=config_home / "slimemold/config.toml")
+    status.add_argument("--config", type=Path, default=config_home / "slimemold/config.toml")
+    for parser in (status, out, back):
         parser.add_argument("--json", action="store_true", help="print one JSON document")
+
+
+def started(text: str | None) -> float | None:
+    try:
+        return None if text is None else datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
 
 
 def until_time(text: str, now: float) -> int:
@@ -83,8 +93,8 @@ def until_time(text: str, now: float) -> int:
     return found
 
 
-def check_provider(name: str, fleet: Fleet) -> None:
-    if name not in fleet.providers:
+def check_provider(name: str, fleet: Fleet, record: Record) -> None:
+    if name not in fleet.providers and name not in record.out:
         raise ValueError(
             f"no agent or worker profile uses {name!r}; those in use: {', '.join(fleet.providers)}"
         )
@@ -106,12 +116,6 @@ def changes(agents: Sequence[Agent], record: Record, out: Collection[str]) -> li
         if change.before != change.after
         and not (isinstance(change.before, Waiting) and isinstance(change.after, Waiting))
     ]
-
-
-def planned(fleet: Fleet, record: Record, now: float, provider: str, until: int) -> Plan:
-    active = record.active(now)
-    out = {*active, provider}
-    return Plan(provider, until, active.get(provider), changes(fleet.agents, record, out), out)
 
 
 def words(engine: Engine) -> str:
@@ -147,10 +151,23 @@ def profile_object(profiles: Mapping[str, Engine], out: Collection[str]) -> dict
     return {"refused": refused, "usable": usable}
 
 
+def change_object(change: Change, session: Session | None) -> dict[str, object]:
+    return {
+        "agent": change.agent.name,
+        "session": session_object(session),
+        "before": choice_object(change.agent, change.before),
+        "after": choice_object(change.agent, change.after),
+    }
+
+
 def affected(fleet: Fleet, record: Record) -> list[tuple[Agent, Choice]]:
     return [
         (agent, found) for agent in fleet.agents if (found := in_force(agent, record)) is not None
     ]
+
+
+def not_started(fleet: Fleet, record: Record) -> list[str]:
+    return [name for name in record.returned if name not in fleet.sessions]
 
 
 def document(fleet: Fleet, record: Record, now: float) -> dict[str, object]:
@@ -167,6 +184,7 @@ def document(fleet: Fleet, record: Record, now: float) -> dict[str, object]:
             }
             for name, outage in sorted(record.out.items())
         ],
+        "not_started_yet": not_started(fleet, record),
         "affected_agents": [
             {
                 "agent": agent.name,
@@ -182,8 +200,8 @@ def document(fleet: Fleet, record: Record, now: float) -> dict[str, object]:
 def outage_line(name: str, outage: Outage, *, active: bool) -> str:
     if active:
         return (
-            f"{name} is out until {spoken(outage.until)}, "
-            f"recorded {spoken(outage.since)} by {outage.by}."
+            f"{name} is out until {spoken(outage.until)} "
+            f"(since {spoken(outage.since)}, recorded by {outage.by})."
         )
     return (
         f"{name} was out until {spoken(outage.until)}; "
@@ -208,6 +226,10 @@ def status_lines(fleet: Fleet, record: Record, now: float) -> list[str]:
             )
             for agent, found in affected(fleet, record)
         ),
+        *(
+            f"{name}: its provider is back, but it has not started"
+            for name in not_started(fleet, record)
+        ),
         *profile_lines(fleet.profiles, active, "are refused"),
     ]
 
@@ -225,63 +247,12 @@ def change_line(change: Change, session: Session | None) -> str:
     if not isinstance(change.after, Waiting):
         before = "waiting" if isinstance(change.before, Waiting) else words(change.before)
         return f"{head}{before} -> {words(change.after)}"
-    if change.agent.alternative is None:
-        return f"{head}has no alternative"
-    return f"{head}the provider of its alternative is out too"
-
-
-def preview_lines(fleet: Fleet, plan: Plan) -> list[str]:
-    already = (
-        [f"{plan.provider} is already out until {spoken(plan.already.until)}."]
-        if plan.already
-        else []
+    why = (
+        "has no alternative"
+        if change.agent.alternative is None
+        else "the provider of its alternative is out too"
     )
-    groups = (
-        (
-            "Would move at their next start:",
-            [c for c in plan.changes if not isinstance(c.after, Waiting)],
-        ),
-        (
-            "Could not start until a provider is back:",
-            [c for c in plan.changes if isinstance(c.after, Waiting)],
-        ),
-    )
-    listed = [
-        line
-        for head, members in groups
-        if members
-        for line in (
-            head,
-            *(change_line(change, fleet.sessions.get(change.agent.name)) for change in members),
-        )
-    ]
-    return [
-        *already,
-        f"With {plan.provider} out until {spoken(plan.until)}:",
-        *(listed or ["No agent would change."]),
-        *profile_lines(fleet.profiles, plan.out, "would be refused"),
-        "This is a preview; nothing was done.",
-    ]
-
-
-def preview_document(fleet: Fleet, plan: Plan) -> dict[str, object]:
-    return {
-        "schema_version": SCHEMA,
-        "apply": False,
-        "provider": plan.provider,
-        "until": plan.until,
-        "already_out_until": plan.already.until if plan.already else None,
-        "changes": [
-            {
-                "agent": change.agent.name,
-                "session": session_object(fleet.sessions.get(change.agent.name)),
-                "before": choice_object(change.agent, change.before),
-                "after": choice_object(change.agent, change.after),
-            }
-            for change in plan.changes
-        ],
-        "profiles": profile_object(fleet.profiles, plan.out),
-    }
+    return f"{head}{why}{'' if session is None else '; its session is left alone'}"
 
 
 def sync_lines(agents: Sequence[Agent], before: Record, after: Record) -> list[str]:

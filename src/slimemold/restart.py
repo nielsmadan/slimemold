@@ -212,6 +212,19 @@ def scope_of_one(agent: str, earlier: Round | None, hold: str | None = None) -> 
     return Scope(((agent,),), (), False, earlier, frozenset({agent}))
 
 
+def left_down(agent: str, earlier: Round | None, journal: Journal) -> bool:
+    return (
+        earlier is not None
+        and bool(restart_record.unanswered(earlier, agent, journal))
+        and not started_after(agent, max(earlier.begun[agent]), journal)
+    )
+
+
+def grouped(agents: Sequence[Agent]) -> tuple[tuple[str, ...], ...]:
+    order = spread(agents)
+    return tuple(batched(order, at_once(len(order)), strict=False))
+
+
 def scope_of_all(
     known: Known, earlier: Round | None, journal: Journal, *, continuing: bool
 ) -> Scope:
@@ -220,14 +233,6 @@ def scope_of_all(
         agent for agent in begun if earlier and restart_record.restarted(earlier, agent, journal)
     }
     fresh = done if continuing else frozenset()
-
-    def left_down(agent: str) -> bool:
-        return (
-            earlier is not None
-            and bool(restart_record.unanswered(earlier, agent, journal))
-            and not started_after(agent, max(earlier.begun[agent]), journal)
-        )
-
     settled = []
     chosen = []
     for agent in known.agents:
@@ -237,14 +242,12 @@ def scope_of_all(
             settled.append(Done(agent.name, "left out", known.holds[agent.name]))
         elif agent.name in fresh:
             settled.append(Done(agent.name, "already restarted", "earlier in this restart"))
-        elif agent.name in known.running or left_down(agent.name):
+        elif agent.name in known.running or left_down(agent.name, earlier, journal):
             chosen.append(agent)
         else:
             settled.append(Done(agent.name, "not running", "left alone; name it to start it"))
-    order = spread(chosen)
-    groups = tuple(batched(order, at_once(len(order)), strict=False))
-    waking = frozenset(name for name in order if name not in known.running)
-    return Scope(groups, tuple(settled), True, earlier if continuing else None, waking)
+    waking = frozenset(agent.name for agent in chosen if agent.name not in known.running)
+    return Scope(grouped(chosen), tuple(settled), True, earlier if continuing else None, waking)
 
 
 def free_slot(
@@ -657,12 +660,21 @@ class Group:
         reason = f"still runs after {EXIT_WAIT} seconds"
         self.log.slot(work.slot, Outcome("awaiting_exit", reason))
 
+    def held(self, agent: str) -> str | None:
+        try:
+            return self.dispatch.backend.provider_hold(agent)
+        except JOB_ERRORS as exc:
+            return str(exc)
+
     def end(self, staying: Sequence[Work]) -> None:
         desk = self.desk
         ending: list[tuple[Work, Staying]] = []
         for work in staying:
             agent, old = work.slot.job.agent, work.intent.old
             self.still_runs(work)
+            if hold := self.held(agent):
+                self.finish(agent, "not restarted", f"it still runs and was left alone: {hold}")
+                continue
             item = self.items.get(agent)
             if old is None or item is None or item.session_id != old:
                 self.finish(
