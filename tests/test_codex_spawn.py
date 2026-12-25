@@ -95,12 +95,14 @@ import sys
 import time
 from pathlib import Path
 
+from slimemold import service_policy
 from slimemold.attempt_start import FleetLauncher, Profile, start_for_readiness
 from slimemold.codex_spawn import CodexSpawner
 
 directory, cwd, role, runtime = map(Path, sys.argv[1:5])
 spawn = CodexSpawner(directory, cwd, os.environ)
 launcher = FleetLauncher({"normal": Profile("codex", "model", "medium")}, role, runtime, spawn)
+service_policy.installed_start_decision = lambda: service_policy.StartDecision("allowed", "fixture")
 result = start_for_readiness(
     directory, sys.argv[5], lambda *_: launcher, deadline=int(time.time()) + 60)
 print(json.dumps({"attempt": result.attempt_id, "pinned": result.launch is not None,
@@ -402,8 +404,15 @@ def test_constructor_refuses_a_mismatched_clock_state(fixture: Fixture) -> None:
         CodexSpawner(fixture.root / "other/clock", fixture.work, fixture.env)
 
 
-def test_refuses_to_replace_an_existing_terminal_endpoint(fixture: Fixture) -> None:
+def test_refuses_to_replace_an_existing_terminal_endpoint(
+    fixture: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     f = fixture
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
     stub_tmux = f.root / "bin/tmux"
     shim(stub_tmux, 'test "$*" = "-N -V"')
     spawn = CodexSpawner(f.state, f.work, f.env)
