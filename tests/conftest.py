@@ -9,6 +9,7 @@ import pytest
 from dispatch_fixture import Worker
 from pty_driver import Driver
 from slimemold import bellhop_reason, cli, github, service_policy
+from slimemold.antigravity_startup import HOOK_PYTHON, STARTUP_FILE
 from slimemold.launch_records import AGENT, LAUNCH
 
 REAL_TOOLS = (
@@ -62,6 +63,8 @@ def no_real_tools(refusing_tools: Path, tmp_path_factory: pytest.TempPathFactory
 def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(AGENT, raising=False)
     monkeypatch.delenv(LAUNCH, raising=False)
+    monkeypatch.delenv(HOOK_PYTHON, raising=False)
+    monkeypatch.delenv(STARTUP_FILE, raising=False)
 
 
 @pytest.fixture(autouse=True)
