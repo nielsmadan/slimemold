@@ -19,6 +19,7 @@ from rules_fixture import (
 )
 from slimemold import (
     accept_merges,
+    alert_copies,
     alerts,
     digest,
     poll,
@@ -33,6 +34,7 @@ from slimemold import (
 )
 from slimemold.sync import load_settings
 
+COPIES = alert_copies.CONFIG
 FIRST = b'room = "first"\r\n'
 SECOND = b'room = "second"\n'
 DIGEST = (
@@ -556,6 +558,7 @@ owners = ["example", "other"]
 review = "author"
 """
 SET = {
+    COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
     "digest.toml": DIGEST,
     "poll.toml": POLL,
@@ -567,6 +570,7 @@ SET = {
     "updates.toml": b'bots = ["dependabot"]\n',
 }
 NEXT = {
+    COPIES: b"agents = []\n",
     ALERT: SECOND,
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
@@ -578,6 +582,7 @@ NEXT = {
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
 }
 INVALID = {
+    COPIES: (b'agents = "example"\n', "expected only agents, a list of different agent names"),
     ALERT: (b"wrong = true\n", "expected only room, the name of the room alerts go to"),
     "digest.toml": (
         DIGEST.replace(b'order_field = "rank"\n', b""),
@@ -607,6 +612,7 @@ INVALID = {
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
 }
 READERS = {
+    COPIES: alert_copies.load_agents,
     ALERT: alerts.load_room,
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
     "poll.toml": poll.load_settings,
@@ -698,6 +704,7 @@ def test_one_invalid_file_refuses_the_whole_set(
 
 
 OUTSIDER = {
+    "alert copies": (COPIES, b'agents = ["example", "outsider"]\n'),
     "reviewers key": (
         "poll.toml",
         POLL.replace(b'example = ["other"]', b'example = ["other"]\noutsider = ["example"]'),
@@ -783,7 +790,7 @@ def test_switch_files_new_kept_and_switched_off_by_hand(
     assert capsys.readouterr().out == "alerts.toml: installed, new\n"
     assert full.pin(publish(full, SET)) == 0
     assert capsys.readouterr().out == lines(
-        {ALERT: "unchanged"} | dict.fromkeys(sorted(SET.keys() - {ALERT}), "installed, new")
+        {name: "unchanged" if name == ALERT else "installed, new" for name in sorted(SET)}
     )
     (full.repo / "rules/updates.toml").unlink()
     dropped = full.commit()
@@ -917,7 +924,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     allow(full, "example", "other")
     assert full.pin(dropped) == 0
     assert capsys.readouterr().out == lines(
-        {ALERT: "unchanged", "digest.toml": "unchanged"}
+        {COPIES: "unchanged", ALERT: "unchanged", "digest.toml": "unchanged"}
         | {"poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
         | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
@@ -1166,6 +1173,19 @@ def test_plain_sync_warns_of_a_nudge_member_the_list_leaves_out(
     assert (
         f"third is in [nudge] members of the sync config but missing from {LIST}, "
         "so the nudge run fails\n"
+    ) in capsys.readouterr().err
+
+
+def test_plain_sync_warns_of_an_agent_named_for_copies_that_the_list_leaves_out(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert full.pin(publish(full, {LIST: list_bytes("example")})) == 0
+    full.config.with_name("alert-copies.toml").write_text('agents = ["example", "third"]\n')
+    capsys.readouterr()
+    assert full.sync() == 0
+    assert (
+        "slimemold sync: warning: third is in alert-copies.toml but not on the recipient list, "
+        "so it gets no copy\n"
     ) in capsys.readouterr().err
 
 

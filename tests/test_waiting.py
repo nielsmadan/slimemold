@@ -358,7 +358,7 @@ def test_a_collection_starts_only_with_time_for_the_search_and_the_tasks(
     assert settings is not None
     env = {"HOME": str(root), "PATH": os.defpath}
     paths = cli.ClockPaths(root, root, state, env, None)
-    delivery = cli.PollDelivery(settings, Services(env), (), paths, as_clock=False)
+    delivery = cli.PollDelivery(settings, Services(env), (), paths, as_clock=False, faults=[])
 
     cli.waiting_round(root / "poll.toml", delivery, STDOUT, time.monotonic() + seconds)
 

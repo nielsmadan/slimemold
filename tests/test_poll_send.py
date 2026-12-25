@@ -41,6 +41,7 @@ from slimemold.cli import ClockPaths, PollDelivery, deliver_poll, main
 from slimemold.clock_io import ServiceError, Services
 from slimemold.dispatch import Request, record_request, transaction
 from slimemold.events import Sink
+from slimemold.github import Unreachable
 from slimemold.poll import Merge, Pull, Review, Snapshot
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import TRIES
@@ -654,7 +655,7 @@ def delivery(world: World, tmp_path: Path, **changes: object) -> PollDelivery:
     assert settings is not None
     world.state.mkdir(exist_ok=True)
     paths = ClockPaths(tmp_path, tmp_path / "config", world.state, {})
-    base = PollDelivery(settings, Services({}, None), (), paths, as_clock=False)
+    base = PollDelivery(settings, Services({}, None), (), paths, as_clock=False, faults=[])
     return replace(base, **changes)  # type: ignore[arg-type]
 
 
@@ -1528,3 +1529,47 @@ def test_a_spores_turn_stops_for_a_pause_and_at_its_time(
     assert cli.worker_reach(base, time.monotonic()).stopped() == "out of time"
     state[0] = service_policy.StartDecision("paused", "marker")
     assert cli.worker_reach(base, time.monotonic() + 60).stopped() == "paused"
+
+
+def test_an_unreachable_github_is_copied_to_the_named_agents_and_a_review_request_is_not(
+    world: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = tmp_path / "config/slimemold"
+    config.mkdir(parents=True)
+    (config / "config.toml").write_text(
+        'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "wrap"\n'
+        'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n'
+        'clock_recipients = ["watcher"]\n[homes]\n'
+    )
+    (config / "alert-copies.toml").write_text('agents = ["watcher"]\n')
+    assert world.run() == 0
+    world.pulls = (asked(),)
+    assert world.run() == 0
+    ((_, request, _),) = world.alerts
+    assert "review" in request
+    assert [agent for agent, _ in world.dms if agent == "watcher"] == []
+
+    def unreachable(*args: object, **kwargs: object) -> Snapshot:
+        raise Unreachable("no route")
+
+    monkeypatch.setattr(cli, "fetch", unreachable)
+    since = int(time.time()) - 2 * poll_memory.OUTAGE
+    poll_memory.save(
+        world.state / poll_memory.NAME, replace(world.memory(), unreachable_since=since)
+    )
+    identities: list[object] = []
+    board = world.board
+
+    def noted(services: Services, *args: str) -> dict[str, object]:
+        identities.append(services.clock_recipients)
+        return board(*args)
+
+    monkeypatch.setattr(Services, "board", noted)
+    world.run()
+    world.run()
+    assert identities == [None]
+    room, key, text = world.alerts[-1]
+    assert (room, key) == ("alerts", f"slimemold-poll-unreachable-{since}")
+    assert [text for agent, text in world.dms if agent == "watcher"] == [
+        f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
+    ]

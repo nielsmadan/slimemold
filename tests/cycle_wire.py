@@ -91,13 +91,18 @@ class Wire:
                 error = {"code": "conversation_not_found", "message": "no conversation"}
                 return answer(argv, {"status": "error", "error": error}, 1)
             return answer(argv, {"status": "ok", "messages": self.history[agent]})
-        assert command == "dm" and rest[2:] == ["--no-ping", "--json"]
+        assert command == "dm" and rest[2:] in (["--no-ping", "--json"], ["--json"])
         agent, body = rest[0], rest[1]
         messages = self.history.setdefault(agent, [])
         message: dict[str, object] = {
             "id": f"cb_{len(self.calls):012x}",
             "sender": CLOCK,
             "body": body,
+            "receipts": [
+                {"recipient": agent, "ping": "none", "ping_state": None}
+                if "--no-ping" in rest
+                else {"recipient": agent, "ping": "idle", "ping_state": "sent"}
+            ],
         }
         messages.append(message)
         if agent in self.garbling:

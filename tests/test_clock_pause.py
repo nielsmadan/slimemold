@@ -1,4 +1,6 @@
+import contextlib
 import fcntl
+import io
 import json
 import os
 import shlex
@@ -16,6 +18,7 @@ import pytest
 
 from rules_fixture import install_list
 from slimemold import (
+    alert_copies,
     clock_install,
     digest_rate_limits,
     leftover_alerts,
@@ -26,7 +29,8 @@ from slimemold import (
 )
 from slimemold.cli import main
 from slimemold.clock_install import ClockInstallation
-from slimemold.clock_io import BOARD_SECONDS, JSON, Services
+from slimemold.clock_io import BOARD_SECONDS, JSON, Services, request
+from slimemold.journal import Intent
 from slimemold.nudge import State
 from slimemold.resource_sample import Sample
 from slimemold.self_exit import Process
@@ -47,6 +51,7 @@ from slimemold.updates import save as save_updates
 
 RECIPIENTS = 'clock_recipients = ["sample"]\n'
 START = ["policy", "start-check", "--json"]
+RUN = subprocess.run
 
 
 @pytest.fixture
@@ -508,7 +513,9 @@ def test_a_failed_launch_prune_does_not_skip_alert_handling(
         raise subprocess.TimeoutExpired("fixture process observation", 3)
 
     monkeypatch.setattr("slimemold.cli.launch_retention.prune", unavailable)
-    monkeypatch.setattr("slimemold.cli.send_alerts", lambda paths, store: checked.append(store))
+    monkeypatch.setattr(
+        "slimemold.cli.send_alerts", lambda paths, store, faults: checked.append(store)
+    )
     assert main(["nudge", "--as-clock", "--apply"]) == 0
     error = json.loads(capsys.readouterr().err)
     assert (error["event"], error["status"]) == ("prune-launches", "error")
@@ -2146,3 +2153,352 @@ def test_without_an_admin_list_a_service_run_follows_the_installed_list_alone(  
         assert [call for call in calls if {"dm", "send", "start"} & set(call)] == []
     elif command == "tick" and not apply:
         assert '"status": "preview"' in printed.out
+
+
+COPIED = json.dumps(
+    {
+        "status": "ok",
+        "message": {
+            "id": "cb_0123456789ab",
+            "receipts": [{"recipient": "sample", "ping": "idle", "ping_state": "sent"}],
+        },
+    }
+)
+
+
+class Copying:
+    def __init__(self, alerting: Alerting, tools: Path) -> None:
+        self.room = alerting
+        self.config = alerting.config / alert_copies.CONFIG
+        self.ledger = alerting.position.with_name(alert_copies.STATE)
+        self.calls = tools / "calls"
+        self.script = tools / "callboard"
+        self.answer(f"echo {shlex.quote(COPIED)}")
+        self.name("sample")
+
+    def answer(self, body: str) -> None:
+        record = f'printf "%s\\n" "$@" END >> {shlex.quote(str(self.calls))}'
+        self.script.write_text(f"#!/bin/sh\n{record}\n{body}\n")
+        self.script.chmod(0o700)
+
+    def name(self, *agents: str) -> None:
+        self.config.write_text(f"agents = {json.dumps(agents)}\n")
+
+    def sent(self) -> list[str]:
+        found = self.calls.read_text().split("\nEND\n")[:-1] if self.calls.exists() else []
+        assert all(c.startswith("--as\nslimemold-clock\ndm\n") for c in found)
+        return [call.removeprefix("--as\nslimemold-clock\ndm\n") for call in found]
+
+    def of_the_room(self) -> list[str]:
+        texts = self.room.messages()[1::3]
+        return [
+            f"sample\nFrom the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}\n--json"
+            for key, text in zip(self.room.keys(), texts, strict=True)
+        ]
+
+
+@pytest.fixture
+def copying(alerting: Alerting, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Copying:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    monkeypatch.setattr("slimemold.clock_io.subprocess.run", RUN)
+    monkeypatch.setattr(
+        clock_install,
+        "discover",
+        lambda home, uid: ClockInstallation(
+            "org.example.slimemold-tick", path=f"{tools}{os.pathsep}{os.defpath}"
+        ),
+    )
+    assert main(NUDGE) == 0
+    return Copying(alerting, tools)
+
+
+def reported(capsys: pytest.CaptureFixture[str]) -> list[dict[str, object]]:
+    return [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+
+
+def test_a_failed_run_is_copied_once_with_the_text_and_key_of_the_room(copying: Copying) -> None:
+    failed = copying.room.failed_tick()
+    assert (main(NUDGE), main(NUDGE)) == (0, 0)
+    assert copying.room.keys() == [f"slimemold-run-{failed}"]
+    assert copying.sent() == copying.of_the_room()
+
+
+def test_a_forced_end_is_copied(copying: Copying) -> None:
+    event = {
+        "event": "cycle-forced",
+        "at": 1_800_000_000,
+        "cycle": "5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f",
+        "agent": "alder",
+        "session": "0a0a0a0a-aaaa",
+        "harness": "claude",
+        "rung": "unseen",
+        "shown_for": None,
+        "began": 1_800_000_000,
+        "status": "ended",
+        "closed": True,
+        "unsaved": [],
+        "unread_places": 0,
+    }
+    record_observation(copying.room.store, 1_800_000_000, event)
+    assert main(NUDGE) == 0
+    (copy,) = copying.sent()
+    assert "alder (0a0a0a0a) was ended by force" in copy
+    assert [copy] == copying.of_the_room()
+
+
+def test_a_leftover_session_is_copied(
+    copying: Copying, leftover_reported: dict[str, object]
+) -> None:
+    assert main(NUDGE) == 0
+    (copy,) = copying.sent()
+    assert "sample: leftover pi launch" in copy
+    assert [copy] == copying.of_the_room()
+
+
+def test_incomplete_leftover_coverage_is_copied(
+    copying: Copying, coverage_clock: Callable[[int], None]
+) -> None:
+    scan_through(coverage_clock, 0, FOUR_HOURS)
+    (copy,) = copying.sent()
+    assert "Leftover-session coverage is partial." in copy
+    assert [copy] == copying.of_the_room()
+
+
+def test_the_daily_digest_is_not_copied(copying: Copying) -> None:
+    (copying.config.parent / "digest.toml").write_text('room = "daily"\nat = "00:00"\n')
+    assert main(NUDGE) == 0
+    (key,) = copying.room.keys()
+    assert key.startswith("slimemold-digest-")
+    assert copying.sent() == []
+
+
+@pytest.mark.parametrize("setting", [None, "agents = []\n"])
+def test_without_named_agents_callboard_is_not_called(
+    setting: str | None, copying: Copying, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copying.config.unlink()
+    if setting is not None:
+        copying.config.write_text(setting)
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert len(copying.room.keys()) == 1
+    assert (copying.sent(), reported(capsys)) == ([], [])
+
+
+def test_faults_are_copied_once_while_the_room_cannot_take_any_of_them(copying: Copying) -> None:
+    copying.room.sender("exit 3")
+    failed = [copying.room.failed_tick() for _ in range(2)]
+    assert main(NUDGE) == 0
+    failed.append(copying.room.failed_tick())
+    assert (main(NUDGE), copying.room.keys()) == (0, [])
+    assert len(copying.sent()) == 3
+    copying.room.sender(copying.room.record)
+    assert main(NUDGE) == 0
+    assert copying.room.keys() == [f"slimemold-run-{run}" for run in failed]
+    assert copying.sent() == copying.of_the_room()
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome"),
+    [
+        ("exit 1", ("error", "JSONDecodeError")),
+        (
+            """echo '{"status": "error", "error": {"message": "store is locked"}}'; exit 1""",
+            ("refused", "store is locked"),
+        ),
+        ("exec sleep 60", ("error", "timed out")),
+    ],
+)
+def test_a_failing_or_hanging_callboard_changes_neither_the_run_nor_the_room_message(
+    body: str,
+    outcome: tuple[str, str],
+    copying: Copying,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    status, problem = outcome
+    limit = 1 if problem == "timed out" else BOARD_SECONDS
+    monkeypatch.setattr(
+        "slimemold.clock_io.request", lambda args, env, _: request(args, env, limit)
+    )
+    copying.answer(body)
+    failed = copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert copying.room.keys() == [f"slimemold-run-{failed}"]
+    finished = read(copying.room.store).records[-1].entry
+    assert (finished.kind, finished.body["exit"]) == ("run-finish", 0)
+    (event,) = reported(capsys)
+    assert (event["event"], event["status"], event["agent"]) == ("alert-copy", status, "sample")
+    assert event["key"] == f"slimemold-run-{failed}"
+    assert problem in str(event["error"])
+    assert main(NUDGE) == 0
+    assert (len(copying.sent()), reported(capsys)) == (1, [])
+
+
+def test_a_missing_callboard_is_reported(
+    copying: Copying, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copying.script.unlink()
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    (event,) = reported(capsys)
+    assert event["status"] == "refused"
+    assert len(copying.room.keys()) == 1
+
+
+def test_a_slow_callboard_ends_the_copying_and_the_rest_is_counted(
+    copying: Copying, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real, board, passed = time.monotonic, Services.board, [0.0]
+
+    def slow(self: Services, *args: str) -> JSON:
+        passed[0] += BOARD_SECONDS
+        return board(self, *args)
+
+    monkeypatch.setattr(time, "monotonic", lambda: real() + passed[0])
+    monkeypatch.setattr(Services, "board", slow)
+    failed = [copying.room.failed_tick() for _ in range(4)]
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert len(copying.sent()) == 2
+    (event,) = reported(capsys)
+    assert (event["status"], event["key"], event["waiting"]) == (
+        "out-of-time",
+        f"slimemold-run-{failed[2]}",
+        2,
+    )
+
+
+def test_a_copy_is_sent_after_the_room_messages_and_after_the_run_is_recorded(
+    copying: Copying, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (copying.config.parent / "digest.toml").write_text('room = "daily"\nat = "00:00"\n')
+    seen: list[tuple[int, str]] = []
+    board = Services.board
+
+    def watched(self: Services, *args: str) -> JSON:
+        seen.append((len(copying.room.keys()), read(copying.room.store).records[-1].entry.kind))
+        return board(self, *args)
+
+    monkeypatch.setattr(Services, "board", watched)
+    copying.room.failed_tick()
+    assert main(NUDGE) == 0
+    assert seen == [(2, "run-finish")]
+
+
+def test_a_named_agent_the_clock_may_not_message_is_reported_and_the_others_get_the_copy(
+    copying: Copying, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copying.name("outsider", "sample")
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    (event,) = reported(capsys)
+    assert (event["agent"], event["status"]) == ("outsider", "recipient-removed")
+    assert copying.sent() == copying.of_the_room()
+
+
+def test_the_administrators_list_also_bounds_who_gets_a_copy(
+    copying: Copying, policy: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy.write_text('clock_recipients = ["other"]\n')
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert "recipient-removed" in [event["status"] for event in reported(capsys)]
+    assert (len(copying.room.keys()), copying.sent()) == (1, [])
+
+
+def test_an_agent_taken_off_the_list_between_two_copies_gets_no_more(
+    copying: Copying,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = Services.board
+
+    def then_off_the_list(self: Services, *args: str) -> JSON:
+        reply = board(self, *args)
+        with contextlib.redirect_stderr(io.StringIO()):
+            install_list(copying.config.parent, tmp_path, "other")
+        return reply
+
+    install_list(copying.config.parent, tmp_path, "sample")
+    monkeypatch.setattr(Services, "board", then_off_the_list)
+    for _ in range(3):
+        copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert len(copying.sent()) == 1
+    assert [(row["status"], row["waiting"]) for row in reported(capsys)] == [
+        ("recipient-removed", 2)
+    ]
+
+
+def test_a_pause_set_during_the_run_holds_the_copy(
+    copying: Copying, policy: Path, marker_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    marker = marker_dir / "paused"
+    set_marker(policy, marker)
+    copying.room.sender(f'{copying.room.record}\ntouch "{marker}"')
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    assert [event["status"] for event in reported(capsys)] == ["paused"]
+    assert (len(copying.room.keys()), copying.sent()) == (1, [])
+
+
+def test_a_copy_for_an_agent_about_to_restart_is_stored_without_a_ring(copying: Copying) -> None:
+    copying.room.failed_tick()
+    soon = datetime.now() + timedelta(minutes=2)
+    job = {"agent": "sample", "action": "restart", "cron": f"{soon.minute} {soon.hour} * * *"}
+    copying.config.with_name("schedule.jsonl").write_text(json.dumps(job) + "\n")
+    assert main(NUDGE) == 0
+    (copy,) = copying.sent()
+    assert copy.endswith("\n--no-ping\n--json")
+
+
+def test_an_unreadable_schedule_is_reported_and_the_copy_is_stored_without_a_ring(
+    copying: Copying, capsys: pytest.CaptureFixture[str]
+) -> None:
+    copying.room.failed_tick()
+    copying.config.with_name("schedule.jsonl").write_text("not a schedule\n")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    (event,) = reported(capsys)
+    assert (event["event"], event["status"]) == ("alert-copy", "schedule-unreadable")
+    (copy,) = copying.sent()
+    assert copy.endswith("\n--no-ping\n--json")
+
+
+@pytest.mark.parametrize("pending", [Intent("restart", "dead00").encode(), "{"])
+def test_a_copy_for_an_agent_whose_restart_is_unfinished_is_stored_without_a_ring(
+    pending: str, copying: Copying
+) -> None:
+    copying.room.failed_tick()
+    path = copying.ledger.parent / "pending/sample__20261224-0800.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(pending)
+    assert main(NUDGE) == 0
+    (copy,) = copying.sent()
+    assert copy.endswith("\n--no-ping\n--json")
+
+
+@pytest.mark.parametrize("damaged", ["setting", "ledger"])
+def test_a_damaged_setting_or_ledger_is_reported_and_the_room_still_gets_its_message(
+    damaged: str, copying: Copying, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = copying.config if damaged == "setting" else copying.ledger
+    path.touch(mode=0o600)
+    path.write_text("{")
+    copying.room.failed_tick()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    (event,) = reported(capsys)
+    assert (event["event"], event["status"]) == ("alert-copy", "error")
+    assert (len(copying.room.keys()), copying.sent()) == (1, [])
+    assert path.read_text() == "{"

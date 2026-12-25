@@ -44,6 +44,10 @@ workflow call, covered by `tests/test_release.py`.
   A service run is bounded by `ceiling()`: the administrator's list, or without one the installed
   file, which must then exist. A policy without a list leaves `administrator_list` `None`,
   which never means "no limit".
+  `alerts.py` words the alerts and runs the room's sender. `alert_copies.py` decides which agent gets a
+  copy of a fault alert and remembers it (`alert-copies.json`): every place that sends a fault to the
+  room also adds it to the run's `faults` list, which it is handed, and `copy_faults` in `cli.py`
+  sends the copies once the run is recorded.
   `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
   request list, the dispatch store and the session view, and only reads.
   `waiting.py` holds what waits for the maintainer: the poll collects it (`waiting.json`), and
