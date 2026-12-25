@@ -13,8 +13,10 @@ import pytest
 
 from slimemold import antigravity_origin as origin
 from slimemold import antigravity_startup as startup
+from slimemold import launch_records as records
 from slimemold.attempt_origin import read_record, session_for
 from slimemold.leftover_sessions import Generation
+from slimemold.self_exit import Process
 
 ATTEMPT = "a" * 32
 HANDLE = f"spore-{ATTEMPT}"
@@ -36,12 +38,14 @@ class Case:
     def begin(
         self, *, managed: bool = True, deadline: origin.OriginDeadline | None = None
     ) -> tuple[str, Path]:
-        return startup.prepare_startup(
+        initial, slot = startup.prepare_startup(
             startup.StartupPaths(self.role, self.home, self.fleet, HLS),
             "Initial; $(literal)\nmessage",
             self.target if managed else None,
             deadline=deadline,
         )
+        assert initial is not None
+        return initial, slot
 
     def event(self, initial: str, *, conversation: str = CONVERSATION) -> dict[str, Any]:
         return {
@@ -370,3 +374,167 @@ def test_receipt_appearing_with_ack_refuses_exec(
         case.begin(deadline=deadline)
     assert list(case.home.iterdir()) == []
     assert path.read_bytes() == b"pre-existing original"
+
+
+@pytest.mark.parametrize("message", [None, "Wake up and check inbox"])
+def test_permanent_agent_startup_joins_without_dispatcher_wait(
+    case: Case, message: str | None
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    initial, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, HLS),
+        message,
+        None,
+        dispatched=False,
+    )
+    assert initial == message
+    event = case.event(initial if initial is not None else "First user message later")
+    calls: list[tuple[tuple[str, ...], Mapping[str, str]]] = []
+
+    def report(args: tuple[str, ...], overrides: Mapping[str, str]) -> dict[str, Any]:
+        calls.append((args, overrides))
+        if args[0] == str(HLS):
+            return snapshot(event)
+        if args == ("bellhop", "whoami", "--json"):
+            return {"session": {"agent": "lead-a"}}
+        assert args == ("callboard", "join", "lead-a", "--json")
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "displaced": [],
+            "participant": {"handle": "lead-a", "kind": "agent", "route": "lead-a"},
+        }
+
+    note = case.hook(event, slot, report)
+    assert note is not None
+    assert "Callboard handle lead-a joined." in note
+    assert "dispatcher" not in note.lower()
+    assert calls[1][0] == ("bellhop", "whoami", "--json")
+    assert calls[2][0] == ("callboard", "join", "lead-a", "--json")
+    # A subsequent SessionStart (e.g. /clear) after the permanent slot is consumed says nothing.
+    assert case.hook(case.event("after clear", conversation=LATER), slot, report) is None
+
+
+def test_permanent_agent_records_session_before_claim_failure_and_uses_permanent_hold(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    table = {os.getpid(): Process(1, STARTED, "agy")}
+    launch_rec = records.Launch(
+        "lead-a", ATTEMPT, case.state / "slimemold/clock/launches", str(case.home)
+    )
+    member_rec = records.Member(records.Kind.ANTIGRAVITY, "b" * 32, os.getpid(), os.getpid())
+    records.started(launch_rec, member_rec, table)
+    _, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, HLS),
+        None,
+        None,
+        dispatched=False,
+        launch_record={
+            "agent": "lead-a",
+            "launch_id": ATTEMPT,
+            "member_id": member_rec.id,
+            "state_home": str(case.state),
+        },
+    )
+    event = case.event("hello")
+
+    def failing_join(args: tuple[str, ...], overrides: Mapping[str, str]) -> dict[str, Any]:
+        if args[0] == str(HLS):
+            return snapshot(event)
+        if args[0] == "bellhop":
+            return {"session": {"agent": "lead-a"}}
+        raise FileNotFoundError("callboard")
+
+    note = case.hook(event, slot, failing_join)
+    assert note == startup.PERMANENT_CLAIM_HOLD
+    assert "dispatcher" not in note.lower()
+    assert records.read_member(launch_rec.file(member_rec))["session_id"] == CONVERSATION
+
+    _, bad_slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, HLS), None, None, dispatched=False
+    )
+    bad_note = case.hook(
+        event, bad_slot, lambda _a, _o: {"protocol": 1, "problems": [], "sessions": []}
+    )
+    assert bad_note == startup.PERMANENT_HOLD
+    assert "dispatcher" not in bad_note.lower()
+
+
+def test_permanent_agent_waits_for_late_name_then_joins_once(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    _, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, HLS), None, None, dispatched=False
+    )
+    event = case.event("hello")
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    whoamis = 0
+    joins = 0
+
+    def report(args: tuple[str, ...], _overrides: Mapping[str, str]) -> dict[str, Any]:
+        nonlocal whoamis, joins
+        if args[0] == str(HLS):
+            return snapshot(event)
+        if args == ("bellhop", "whoami", "--json"):
+            whoamis += 1
+            return {"session": {"agent": "lead-a" if whoamis >= 3 else None}}
+        assert args == ("callboard", "join", "lead-a", "--json")
+        joins += 1
+        return {
+            "schema_version": 1,
+            "status": "ok",
+            "displaced": [],
+            "participant": {"handle": "lead-a", "kind": "agent", "route": "lead-a"},
+        }
+
+    note = case.hook(event, slot, report)
+    assert note is not None
+    assert "Callboard handle lead-a joined." in note
+    assert whoamis == 3
+    assert joins == 1
+
+
+def test_permanent_agent_does_not_join_when_name_never_arrives(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    _, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, HLS), None, None, dispatched=False
+    )
+    event = case.event("hello")
+    now = 100.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    calls: list[tuple[str, ...]] = []
+
+    def report(args: tuple[str, ...], _overrides: Mapping[str, str]) -> dict[str, Any]:
+        calls.append(args)
+        if args[0] == str(HLS):
+            return snapshot(event)
+        if args == ("bellhop", "whoami", "--json"):
+            return {"session": {"agent": None}}
+        raise AssertionError(f"unexpected callboard join: {args}")
+
+    note = case.hook(event, slot, report)
+    assert note == startup.PERMANENT_CLAIM_HOLD
+    assert "bellhop whoami" in note
+    assert "callboard join" in note
+    assert not any(args[0] == "callboard" for args in calls)

@@ -82,6 +82,11 @@ startup_hook = "/opt/example/slimemold/current/bin/python -I -m slimemold.antigr
 [antigravity.required_settings]
 enableTerminalSandbox = true
 
+# Optional settings passed with `agy --settings` for permanent agents only, never for workers.
+# Without this table nothing is passed. An older build refuses this key: remove it before rolling back.
+[antigravity.permanent_settings]
+enableTerminalSandbox = false
+
 # Antigravity runs with HOME set to its own home, so name here what it would look for in yours.
 [antigravity.env]
 AGENT_HARNESS = "antigravity"

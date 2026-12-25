@@ -232,6 +232,7 @@ def test_the_startup_hook_registered_through_the_runtime_link_joins(
 ) -> None:
     conversation = "37eb86ad-5d06-423f-9ffa-33fc26925d64"
     site.program("hooklinesinker", "import sys\nprint(open(sys.argv[0] + '.json').read())\n")
+    site.program("bellhop", 'import json\nprint(json.dumps({"session": {"agent": "lead-a"}}))\n')
     reply = {
         "schema_version": 1,
         "status": "ok",
@@ -806,3 +807,167 @@ HOME = {"claude": {"home": "/fixture"}}
 def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
+
+
+def _readme_exit_hooks(site: Installation) -> dict[str, object]:
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+    marker = '  ```json\n  "slimemold-exit": {'
+    start = readme.index(marker) + len("  ```json\n")
+    end = readme.index("\n  ```", start)
+    block = (
+        "{"
+        + readme[start:end].replace(
+            "/path/to/slimemold/current/bin/python", str(site.current / "bin/python")
+        )
+        + "}"
+    )
+    parsed: dict[str, dict[str, object]] = json.loads(block)
+    return parsed["slimemold-exit"]
+
+
+def _add_exit_hooks(site: Installation, *, skip: str | None = None) -> None:
+    hooks_path = site.app / ".gemini/config/hooks.json"
+    hooks = json.loads(hooks_path.read_text())
+    group = _readme_exit_hooks(site)
+    if skip is not None:
+        group.pop(skip, None)
+    hooks["90-exit"] = group
+    hooks_path.write_text(json.dumps(hooks))
+
+
+def test_launch_permanent_antigravity_passes_permanent_settings_and_records_session(
+    site: Installation,
+) -> None:
+    _add_exit_hooks(site)
+    config = (
+        site.config.read_text()
+        + "\n[antigravity.permanent_settings]\nenableTerminalSandbox = false\n"
+    )
+    site.config.write_text(config)
+    prompt = site.home / "prompts/lead-a.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text("Permanent lead role\n", encoding="utf-8")
+    conversation = "37eb86ad-5d06-423f-9ffa-33fc26925d64"
+    site.program("hooklinesinker", "import sys\nprint(open(sys.argv[0] + '.json').read())\n")
+    site.program("bellhop", 'import json\nprint(json.dumps({"session": {"agent": "lead-a"}}))\n')
+    reply = {
+        "schema_version": 1,
+        "status": "ok",
+        "displaced": [],
+        "participant": {"handle": "lead-a", "kind": "agent", "route": "lead-a"},
+    }
+    site.program(
+        "callboard",
+        f"import sys\nassert sys.argv[1:] == ['join', 'lead-a', '--json'], sys.argv[1:]\nprint({json.dumps(json.dumps(reply))})\n",
+    )
+    logs = site.app / f".gemini/antigravity-cli/brain/{conversation}/.system_generated/logs"
+    site.program(
+        "agy",
+        f"""
+import json, os, subprocess, sys
+from datetime import UTC, datetime
+from pathlib import Path
+print(json.dumps({{"argv": sys.argv[1:]}}))
+startup = json.loads(Path(os.environ["SLIMEMOLD_ANTIGRAVITY_STARTUP"]).read_text())
+transcript = {str(logs / "transcript.jsonl")!r}
+started = datetime.fromtimestamp(startup["process"]["started_at"], UTC)
+root = {{
+    "running": True, "protocol": 1, "agent": "antigravity", "event": "SessionStart",
+    "remoteHost": None, "session": {{"id": {conversation!r}, "transcriptPath": transcript}},
+    "process": {{"pid": os.getpid(), "startedAt": started.isoformat().replace("+00:00", "Z")}},
+}}
+Path({str(site.hls)!r} + ".json").write_text(
+    json.dumps({{"protocol": 1, "problems": [], "sessions": [root]}})
+)
+event = {{
+    "hookEventName": "SessionStart", "conversationId": {conversation!r},
+    "rootConversationId": {conversation!r}, "lastUserInput": "",
+    "transcriptPath": transcript,
+}}
+command = ({str(site.current / "bin/python")!r}, "-I", "-m", "slimemold.antigravity_hook")
+hook = subprocess.run(command, input=json.dumps(event), text=True, capture_output=True)
+print(hook.stdout, hook.stderr)
+""",
+    )
+    done = site.run("antigravity", "gemini-example", "medium", str(prompt))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.strip().splitlines()
+    argv = json.loads(lines[0])["argv"]
+    assert argv == [
+        "--agent",
+        "lead-a",
+        "--model",
+        "gemini-example",
+        "--effort",
+        "medium",
+        "--settings",
+        json.dumps({"enableTerminalSandbox": False}),
+    ]
+    [step] = json.loads(lines[1])["injectSteps"]
+    note = step["systemMessage"]["systemMessage"]
+    assert "Callboard handle lead-a joined." in note
+    assert "dispatcher" not in note.lower()
+    launches = list(
+        (site.home / "state/slimemold/clock/launches").glob("lead-a.*.antigravity.*.json")
+    )
+    assert len(launches) == 1
+    record = json.loads(launches[0].read_text())
+    assert record["session_id"] == conversation
+    assert record["child"] is None
+    assert record["home"] == str(site.app)
+
+
+def test_launch_dispatched_antigravity_omits_permanent_settings(site: Installation) -> None:
+    config = (
+        site.config.read_text()
+        + "\n[antigravity.permanent_settings]\nenableTerminalSandbox = false\n"
+    )
+    site.config.write_text(config)
+    seen = site.launch("antigravity")
+    assert "--settings" not in seen.argv
+    assert "--agent" not in seen.argv
+
+
+@pytest.mark.parametrize("missing", ["PreInvocation", "PreToolUse", "Stop"])
+def test_permanent_antigravity_refuses_missing_exit_hook(site: Installation, missing: str) -> None:
+    _add_exit_hooks(site, skip=missing)
+    prompt = site.home / "prompts/lead-a.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text("Permanent lead role\n", encoding="utf-8")
+    done = site.run("antigravity", "gemini-example", "medium", str(prompt))
+    assert done.returncode == 1
+    assert f"missing Antigravity {missing} hook for slimemold.antigravity_exit_hook" in done.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_pre_tool_use",
+    [
+        [{"type": "command", "command": "python -I -m slimemold.antigravity_exit_hook"}],
+        [
+            {
+                "matcher": "run_command",
+                "hooks": [
+                    {"type": "command", "command": "python -I -m slimemold.antigravity_exit_hook"}
+                ],
+            }
+        ],
+    ],
+    ids=["flat", "narrow-matcher"],
+)
+def test_permanent_antigravity_refuses_invalid_pre_tool_use_exit_hook(
+    site: Installation, bad_pre_tool_use: list[dict[str, object]]
+) -> None:
+    _add_exit_hooks(site)
+    hooks_path = site.app / ".gemini/config/hooks.json"
+    hooks = json.loads(hooks_path.read_text())
+    hooks["90-exit"]["PreToolUse"] = [
+        json.loads(json.dumps(entry).replace("python -I", f"{site.current / 'bin/python'} -I"))
+        for entry in bad_pre_tool_use
+    ]
+    hooks_path.write_text(json.dumps(hooks))
+    prompt = site.home / "prompts/lead-a.md"
+    prompt.parent.mkdir(parents=True, exist_ok=True)
+    prompt.write_text("Permanent lead role\n", encoding="utf-8")
+    done = site.run("antigravity", "gemini-example", "medium", str(prompt))
+    assert done.returncode == 1
+    assert "missing Antigravity PreToolUse hook for slimemold.antigravity_exit_hook" in done.stderr

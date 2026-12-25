@@ -1755,3 +1755,38 @@ def test_finished_worker_without_acceptance_table_uses_fallback_grace(
     assert len(findings) == 1
     assert findings[0]["reason"] == "finished"
     assert findings[0]["finish_receipt"] == receipt
+
+
+def test_antigravity_launch_record_and_session_start_times(tmp_path: Path) -> None:
+    fleet_dir = tmp_path / "launches"
+    fleet_dir.mkdir(mode=0o700)
+    launch_id = "c" * 32
+    member_id = "d" * 32
+    path = fleet_dir / f"{AGENT}.{launch_id}.antigravity.{member_id}.json"
+    record = {
+        "schema_version": 1,
+        "agent": AGENT,
+        "launch_id": launch_id,
+        "harness": "antigravity",
+        "member": "antigravity",
+        "member_id": member_id,
+        "owner": {"pid": 20, "started_at": START},
+        "child": None,
+        "session_id": "conv-1",
+        "home": str(tmp_path / "ag-home"),
+        "ended_at": None,
+    }
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    parsed = leftover_sessions.member(path)
+    assert parsed.kind is Kind.ANTIGRAVITY
+    assert parsed.harness_process == leftover_sessions.Generation(20, START)
+    launch_obj = leftover_sessions.Launch(
+        (AGENT, "antigravity", launch_id), parsed, (parsed,), (parsed.owner,), START, None
+    )
+    assert leftover_sessions.session_start_times([launch_obj]) == {
+        (AGENT, "antigravity", "conv-1"): START
+    }
+    path.write_text(json.dumps({**record, "child": {"pid": 21, "started_at": START}}))
+    with pytest.raises(ValueError, match="antigravity launch has a child"):
+        leftover_sessions.member(path)

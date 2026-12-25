@@ -33,6 +33,7 @@ class Kind(StrEnum):
     CODEX_SERVER = "codex-server"
     CODEX_TERMINAL = "codex-terminal"
     PI = "pi"
+    ANTIGRAVITY = "antigravity"
 
     @property
     def harness(self) -> str:
@@ -128,9 +129,10 @@ def member_identity(launch: Launch, member: Member) -> dict[str, object]:
 def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> dict[str, object]:
     if member.owner not in table or member.child not in table:
         raise ValueError("launch process not observed")
-    if member.kind == Kind.PI:
+    if member.kind in (Kind.PI, Kind.ANTIGRAVITY):
         if member.child != member.owner:
-            raise ValueError("Pi launch must name its own process")
+            label = "Pi" if member.kind == Kind.PI else "Antigravity"
+            raise ValueError(f"{label} launch must name its own process")
     elif member.child == member.owner or table[member.child].parent != member.owner:
         raise ValueError("launch child is not owned by its host")
     return {
@@ -189,7 +191,7 @@ def owns_open_record(record: Mapping[str, object], launch: Launch, member: Membe
     owns = isinstance(owner, dict) and owner.get("pid") == member.owner
     child_matches = (
         child is None
-        if member.kind == Kind.PI
+        if member.kind in (Kind.PI, Kind.ANTIGRAVITY)
         else isinstance(child, dict) and child.get("pid") == member.child
     )
     return (

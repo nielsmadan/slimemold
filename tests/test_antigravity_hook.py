@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ import pytest
 
 import test_antigravity_startup as fixtures
 from slimemold import antigravity_hook as hook
+from slimemold import antigravity_startup as startup
 from slimemold.antigravity_startup import CLAIM_HOLD, HOLD, HOOK_PYTHON, STARTUP_FILE
 from slimemold.clock_io import JSON
 from slimemold.launcher import StartHeld
@@ -145,3 +147,73 @@ def test_failed_hook_runtime_does_not_spend_child_slot_but_consumes_root(
     check.side_effect = None
     assert hook.run(slot, env) == HOLD
     report.assert_not_called()
+
+
+def test_permanent_hook_holds_without_dispatcher_message(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    _, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, fixtures.HLS),
+        None,
+        None,
+        dispatched=False,
+    )
+    monkeypatch.setattr(hook, "read_event", lambda: case.event("hi"))
+    assert hook.run(slot, {}) == startup.PERMANENT_HOLD
+    monkeypatch.setattr(
+        hook, "runtime_python", Mock(side_effect=StartHeld("unavailable", "not isolated"))
+    )
+    assert hook.run(slot, {"HOME": str(case.home)}) == startup.PERMANENT_HOLD
+
+
+def test_permanent_hook_caps_whoami_timeout_to_remaining_window(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    role = case.home.parent / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True, exist_ok=True)
+    role.write_text("Permanent role", encoding="utf-8")
+    _, slot = startup.prepare_startup(
+        startup.StartupPaths(role, case.home, case.fleet, fixtures.HLS),
+        None,
+        None,
+        dispatched=False,
+    )
+    event = case.event("hi")
+    now = 100.0
+    whoami_budgets: list[float] = []
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    def fake_read_report(
+        args: tuple[str, ...], _env: Mapping[str, str], remaining: Callable[[], float]
+    ) -> JSON:
+        nonlocal now
+        if args[0] == str(fixtures.HLS):
+            return snapshot(event)
+        if args[:2] == ("bellhop", "whoami"):
+            whoami_budgets.append(remaining())
+            now += 4.0
+            return {"session": {"agent": None}}
+        raise AssertionError(f"unexpected call: {args}")
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(hook, "runtime_python", Mock(return_value=Path("/fixture/bin/python")))
+    monkeypatch.setattr(hook, "read_event", lambda: event)
+    monkeypatch.setattr(hook, "read_report", fake_read_report)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    assert (
+        hook.run(slot, {"HOME": str(case.home), "XDG_STATE_HOME": str(case.state)})
+        == startup.PERMANENT_CLAIM_HOLD
+    )
+    assert len(whoami_budgets) == 2
+    assert whoami_budgets[0] == pytest.approx(5.0)
+    assert whoami_budgets[1] == pytest.approx(1.75)

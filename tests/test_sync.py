@@ -620,3 +620,52 @@ def test_missing_checkout_does_not_remove_registered_agents(config: Path) -> Non
     save(path, original)
     assert main(["sync", "--config", str(config)]) == 1
     assert path.read_text() == original
+
+
+def test_sync_accepts_antigravity_agent_and_strength(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    save(
+        cfg,
+        """agents_dir = "agents"
+prompt_dir = "prompts"
+wrapper_dir = "wrap"
+bellhop_config = "bellhop.toml"
+default_cwd = "work"
+[homes]
+claude = "harness/claude"
+antigravity = "harness/antigravity"
+""",
+    )
+    root = tmp_path / "agents"
+    save(root / "AGENTS.md", "Shared role")
+    save(
+        root / "strengths.toml",
+        '[strong.google]\nharness = "antigravity"\nmodel = "gemini-example"\neffort = "medium"\n',
+    )
+    save(
+        root / "lead/agent.toml",
+        'harness = "antigravity"\nmodel = "gemini-example"\neffort = "medium"\n',
+    )
+    save(
+        root / "backup/agent.toml",
+        'harness = "claude"\nmodel = "sonnet"\neffort = "high"\nstrength = "strong"\n',
+    )
+    bellhop = tmp_path / "bellhop.toml"
+    save(bellhop, "")
+    assert main(["sync", "--config", str(cfg)]) == 0
+    agents = tomllib.loads(bellhop.read_text())["agents"]
+    assert agents["lead"] == {
+        "command": [
+            str(tmp_path / "wrap/fleet-antigravity"),
+            "gemini-example",
+            "medium",
+            str(tmp_path / "prompts/lead.md"),
+        ],
+        "cwd": str(tmp_path / "work"),
+        "harness": "antigravity",
+        "env": {"ANTIGRAVITY_HOME": str(tmp_path / "harness/antigravity")},
+    }
+    assert agents["backup"]["env"] == {
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "harness/claude"),
+        "ANTIGRAVITY_HOME": str(tmp_path / "harness/antigravity"),
+    }

@@ -5,6 +5,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -15,12 +16,22 @@ from uuid import UUID, uuid4
 from slimemold.antigravity_origin import OriginDeadline, OriginTarget, publish_origin, wait_for_ack
 from slimemold.attempt_origin import RECORD_MODE, unique_fields
 from slimemold.clock_io import JSON, rows
+from slimemold.launch_records import Kind, Launch, Member, clock_directory, record_session
+from slimemold.layout import valid_name
 from slimemold.leftover_sessions import Generation, positive_int
 
 STARTUP_FILE = "SLIMEMOLD_ANTIGRAVITY_STARTUP"
 HOOK_PYTHON = "SLIMEMOLD_HOOK_PYTHON"
 STARTUP_PREFIX = ".slimemold-antigravity-start-"
+PERMANENT_STARTUP_PREFIX = ".slimemold-antigravity-permanent-"
 STARTUP_LIMIT = 65536
+NAME_WAIT_SECONDS = 6.0
+
+
+def is_permanent_slot(slot: Path) -> bool:
+    return slot.name.startswith(PERMANENT_STARTUP_PREFIX)
+
+
 HOLD = (
     "Automatic registration could not verify the original Antigravity conversation. "
     "Tell the dispatcher and wait before planning."
@@ -28,6 +39,11 @@ HOLD = (
 CLAIM_HOLD = (
     "Automatic Callboard registration could not be confirmed. "
     "Tell the dispatcher and wait before planning."
+)
+PERMANENT_HOLD = "Automatic registration could not verify the original Antigravity conversation."
+PERMANENT_CLAIM_HOLD = (
+    "Automatic Callboard registration could not be confirmed. Run `bellhop whoami`; once it shows "
+    "your agent name, run `callboard join` with that name."
 )
 STARTUP_ERRORS = (
     OSError,
@@ -66,12 +82,14 @@ def path_field(value: object) -> Path:
 @dataclass(frozen=True)
 class Startup:
     generation: Generation
-    initial_digest: str
+    initial_digest: str | None
     role_file: Path
     role_digest: str
     fleet_root: Path
     hooklinesinker: Path
     origin: OriginTarget | None
+    dispatched: bool = True
+    launch_record: Mapping[str, str] | None = None
 
     @property
     def handle(self) -> str:
@@ -86,7 +104,7 @@ class Startup:
         )
 
     def record(self) -> JSON:
-        return {
+        payload: dict[str, object] = {
             "process": self.generation.wire(),
             "initial_digest": self.initial_digest,
             "role_path": str(self.role_file),
@@ -99,22 +117,32 @@ class Startup:
                 else None
             ),
         }
+        if not self.dispatched:
+            payload["dispatched"] = False
+        if self.launch_record is not None:
+            payload["launch_record"] = dict(self.launch_record)
+        return payload
 
     @classmethod
     def parse(cls, record: object) -> "Startup":
         if not isinstance(record, dict) or not isinstance(process := record.get("process"), dict):
             raise TypeError("invalid Antigravity startup handoff")
         role = path_field(record.get("role_path"))
+        dispatched = record.get("dispatched", True)
+        if not isinstance(dispatched, bool):
+            raise TypeError("invalid Antigravity startup handoff")
         initial_digest, role_digest = record.get("initial_digest"), record.get("role_digest")
-        if (
-            re.fullmatch(r"spore-[a-f0-9]{32}", role.stem) is None
-            or not isinstance(initial_digest, str)
-            or not isinstance(role_digest, str)
-        ):
+        if dispatched:
+            valid_role = re.fullmatch(r"spore-[a-f0-9]{32}", role.stem) is not None
+            valid_initial = isinstance(initial_digest, str)
+        else:
+            valid_role = role.parent.parent.name != "spores" and valid_name(role.stem)
+            valid_initial = initial_digest is None or isinstance(initial_digest, str)
+        if not valid_role or not valid_initial or not isinstance(role_digest, str):
             raise ValueError("invalid Antigravity startup handoff")
         target = None
         if (origin := record.get("origin")) is not None:
-            if not isinstance(origin, dict):
+            if not dispatched or not isinstance(origin, dict):
                 raise ValueError("invalid Antigravity origin handoff")
             path = path_field(origin.get("file"))
             if path.name != f"{role.stem.removeprefix('spore-')}.json":
@@ -124,6 +152,7 @@ class Startup:
                     target = OriginTarget(path, (device, inode))
                 case _:
                     raise ValueError("invalid Antigravity origin directory identity")
+        launch_record = _parse_launch_record(record.get("launch_record"))
         return cls(
             Generation(positive_int(process.get("pid")), positive_int(process.get("started_at"))),
             initial_digest,
@@ -132,7 +161,20 @@ class Startup:
             path_field(record.get("fleet_root")),
             path_field(record.get("hooklinesinker")),
             target,
+            dispatched=dispatched,
+            launch_record=launch_record,
         )
+
+
+def _parse_launch_record(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TypeError("invalid Antigravity launch record handoff")
+    keys = ("agent", "launch_id", "member_id", "state_home")
+    if set(value) != set(keys) or not all(isinstance(value[k], str) and value[k] for k in keys):
+        raise ValueError("invalid Antigravity launch record handoff")
+    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -143,34 +185,46 @@ class StartupPaths:
     hooklinesinker: Path
 
 
-def prepare_startup(
+def prepare_startup(  # noqa: PLR0913
     paths: StartupPaths,
-    message: str,
+    message: str | None,
     origin: OriginTarget | None,
     *,
     deadline: OriginDeadline | None = None,
-) -> tuple[str, Path]:
+    dispatched: bool = True,
+    launch_record: Mapping[str, str] | None = None,
+) -> tuple[str | None, Path]:
     if deadline is not None and origin is None:
         raise ValueError("Antigravity acknowledgement requires a managed origin")
+    if not dispatched and (origin is not None or deadline is not None):
+        raise ValueError("permanent Antigravity agent cannot take a dispatch origin")
     pid = os.getpid()
-    initial = (
-        f"[Fleet startup {uuid4().hex}]\n"
-        "Wait for the dispatcher's startup check before planning or starting the task.\n\n"
-        f"{message}"
-    )
+    if dispatched:
+        if message is None:
+            raise ValueError("dispatched Antigravity worker requires an initial message")
+        initial: str | None = (
+            f"[Fleet startup {uuid4().hex}]\n"
+            "Wait for the dispatcher's startup check before planning or starting the task.\n\n"
+            f"{message}"
+        )
+    else:
+        initial = message
     startup = Startup(
         Generation(pid, positive_int(int(process_start(pid).timestamp()))),
-        digest(initial),
+        digest(initial) if initial is not None else None,
         paths.role,
         digest(read_role(paths.role)),
         paths.fleet_root,
         paths.hooklinesinker,
         origin,
+        dispatched=dispatched,
+        launch_record=launch_record,
     )
     slot = None
+    prefix = STARTUP_PREFIX if dispatched else PERMANENT_STARTUP_PREFIX
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=paths.app_home, prefix=STARTUP_PREFIX, delete=False
+            mode="w", encoding="utf-8", dir=paths.app_home, prefix=prefix, delete=False
         ) as record:
             slot = Path(record.name)
             os.fchmod(record.fileno(), RECORD_MODE)
@@ -209,8 +263,10 @@ def original_input(event: JSON, startup: Startup, home: Path) -> tuple[str, str]
         not isinstance(conversation, str)
         or str(UUID(conversation)) != conversation
         or event.get("rootConversationId") != conversation
-        or not isinstance(initial, str)
-        or digest(initial) != startup.initial_digest
+    ):
+        raise ValueError("Antigravity startup event did not match the initial prompt")
+    if startup.initial_digest is not None and (
+        not isinstance(initial, str) or digest(initial) != startup.initial_digest
     ):
         raise ValueError("Antigravity startup event did not match the initial prompt")
     transcript = path_field(event.get("transcriptPath"))
@@ -280,12 +336,30 @@ def record_root(path: Path, startup: Startup, conversation: str) -> None:
         os.link(record.name, path.with_suffix(".root.json"))
 
 
-def claim(report: Report, handle: str, conversation: str) -> bool:
-    answer = report(
-        ("callboard", "join", handle, "--native-session", conversation, "--json"),
-        {"ANTIGRAVITY_CONVERSATION_ID": conversation},
+def named(report: Report, handle: str, conversation: str) -> bool:
+    deadline = time.monotonic() + NAME_WAIT_SECONDS
+    while True:
+        with suppress(*STARTUP_ERRORS):
+            answer = report(
+                ("bellhop", "whoami", "--json"), {"ANTIGRAVITY_CONVERSATION_ID": conversation}
+            )
+            session = answer.get("session")
+            if isinstance(session, dict) and session.get("agent") == handle:
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def claim(report: Report, handle: str, conversation: str, *, dispatched: bool = True) -> bool:
+    args = (
+        ("callboard", "join", handle, "--native-session", conversation, "--json")
+        if dispatched
+        else ("callboard", "join", handle, "--json")
     )
+    answer = report(args, {"ANTIGRAVITY_CONVERSATION_ID": conversation})
     participant = answer.get("participant")
+    expected_route = conversation if dispatched else handle
     return (
         type(answer.get("schema_version")) is int
         and answer["schema_version"] == 1
@@ -294,7 +368,7 @@ def claim(report: Report, handle: str, conversation: str) -> bool:
         and isinstance(participant, dict)
         and participant.get("handle") == handle
         and participant.get("kind") == "agent"
-        and participant.get("route") == conversation
+        and participant.get("route") == expected_route
     )
 
 
@@ -310,16 +384,45 @@ def root_startup_event(event: JSON) -> bool:
 
 
 def consume_slot(home: Path, slot: Path) -> Startup:
-    if slot.parent != home or not slot.name.startswith(STARTUP_PREFIX):
+    if slot.parent != home or not slot.name.startswith((STARTUP_PREFIX, PERMANENT_STARTUP_PREFIX)):
         raise ValueError("invalid Antigravity startup slot")
     return consume_startup(slot)
+
+
+def _record_launch_session(startup: Startup, home: Path, conversation: str) -> None:
+    if startup.launch_record is None:
+        return
+    with suppress(*STARTUP_ERRORS):
+        rec = startup.launch_record
+        record_session(
+            Launch(
+                rec["agent"],
+                rec["launch_id"],
+                clock_directory(Path(rec["state_home"])) / "launches",
+                str(home),
+            ),
+            Member(
+                Kind.ANTIGRAVITY,
+                rec["member_id"],
+                startup.generation.pid,
+                startup.generation.pid,
+                conversation,
+            ),
+        )
 
 
 def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> str | None:
     if not root_startup_event(event):
         return None
+    dispatched = not is_permanent_slot(slot)
     try:
-        startup = consume_slot(home, slot)
+        try:
+            startup = consume_slot(home, slot)
+        except FileNotFoundError:
+            if not dispatched:
+                return None
+            raise
+        dispatched = startup.dispatched
         conversation, transcript = original_input(event, startup, home)
         snapshot = report((str(startup.hooklinesinker), "sessions", "--json"), {})
         verify_root(snapshot, startup, conversation, transcript)
@@ -330,14 +433,22 @@ def startup_message(event: JSON, *, home: Path, slot: Path, report: Report) -> s
             publish_origin(startup.origin, startup.generation, conversation)
         else:
             record_root(slot, startup, conversation)
+        _record_launch_session(startup, home, conversation)
     except STARTUP_ERRORS:
-        return HOLD
+        return HOLD if dispatched else PERMANENT_HOLD
     try:
-        joined = claim(report, startup.handle, conversation)
+        joined = (dispatched or named(report, startup.handle, conversation)) and claim(
+            report, startup.handle, conversation, dispatched=dispatched
+        )
     except STARTUP_ERRORS:
         joined = False
     if not joined:
-        return CLAIM_HOLD
+        return CLAIM_HOLD if dispatched else PERMANENT_CLAIM_HOLD
+    if not dispatched:
+        return (
+            f"In the fleet role, resolve ~/{startup.fleet_root.name} as {startup.fleet_root}. "
+            f"Callboard handle {startup.handle} joined."
+        )
     return (
         f"{role}\n\n"
         f"In the fleet role, resolve ~/{startup.fleet_root.name} as {startup.fleet_root}. "
