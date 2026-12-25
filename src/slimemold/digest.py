@@ -323,13 +323,23 @@ def waiting_line(item: Mapping[str, Any], now: datetime) -> str:
     return cut(f"{start} {title}{reason}{end}", LINE)
 
 
+def snoozed_line(snoozed: Sequence[Mapping[str, Any]]) -> str | None:
+    if not snoozed:
+        return None
+    keys = ", ".join(item["key"] for item in snoozed)
+    return cut(f"{len(snoozed)} snoozed: {keys}", LINE)
+
+
 def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
     items, problems = listing["items"], listing["problems"]
+    note = snoozed_line(listing.get("snoozed", ()))
     if listing["complete"] and not items:
-        return [NOTHING_WAITING]
+        return [NOTHING_WAITING, note] if note else [NOTHING_WAITING]
     head = [WAITING_HEADING, *(cut(f"This may not be the whole list: {p}", LINE) for p in problems)]
     lines = [waiting_line(item, now) for item in items]
-    return part("\n".join(head), lines, room, "and {count} more waiting")[0]
+    budget = room - (len(note) + 1 if note else 0)
+    shown = part("\n".join(head), lines, budget, "and {count} more waiting")[0]
+    return [*shown, note] if note else shown
 
 
 def unlisted_updates(
@@ -337,7 +347,7 @@ def unlisted_updates(
 ) -> Mapping[str, Entry]:
     if waiting is None:
         return listing
-    shown = {item["key"].lower() for item in waiting["items"]}
+    shown = {item["key"].lower() for item in (*waiting["items"], *waiting.get("snoozed", ()))}
 
     def others(slug: str, entry: Entry) -> Entry:
         if entry.waiting is None:

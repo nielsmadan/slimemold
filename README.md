@@ -788,7 +788,7 @@ sample = "~/team/notes/sample.md"
 
 At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
-- **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem.
+- **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem. Snoozed items are left out of those lines and named in one line (`2 snoozed: owner/project#12, P-12`), also when nothing else waits. A digest that was already saved is sent as it is.
 - **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. Read from task lists via `[tasks]` or `digest-tasks.toml`.
 - **The plan.** Open items from the same task lists, sorted by the configured order field.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
@@ -1746,7 +1746,12 @@ Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `sta
    "url": "https://github.com/owner/project/pull/12", "owner": "lead-a",
    "since": "2026-12-20T08:30:00Z", "reason": null},
   {"kind": "wait", "key": "P-12", "title": "Document retries", "url": null, "owner": "lead-b",
-   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose"}]}
+   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose"}],
+ "snoozed": [
+  {"kind": "pull", "key": "owner/project#15", "title": "Defer cleanup",
+   "url": "https://github.com/owner/project/pull/15", "owner": "lead-a",
+   "since": "2026-12-22T09:00:00Z", "reason": null,
+   "until": "2026-12-26T08:00:00Z", "snoozed_at": "2026-12-25T18:00:00Z"}]}
 ```
 
 Items are ordered oldest first, and one without a time comes last. `key` is unique in the list. `since` is an ISO 8601 time in UTC.
@@ -1767,9 +1772,20 @@ maintainer_names = ["Ada", "the maintainer"]
 
 Only `slimemold poll --apply` collects the list, because only the poll holds a GitHub token. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list at the next round after the maintainer has reviewed it or it was closed, and a task after it is done or lost the tag. The first-seen time goes with the item.
 
-`complete` is `false`, with the reason in `problems`, when the list may lack something: the search failed, was answered in part or found more than its 100 oldest; the task list, the names or the pull request list could not be read; a repository of `poll.toml` is missing from the pull request list, or was not read in full within 20 minutes; the last successful read is more than 20 minutes old; nothing has been collected yet; or the poll is off. A failed read keeps what the last one found; where one of several tokens fails, the list holds what the others returned. An empty list with `complete` `false` does not mean that nothing waits.
+`complete` is `false`, with the reason in `problems`, when the list may lack something: the search failed, was answered in part or found more than its 100 oldest; the task list, the names, the pull request list or the snoozed list could not be read; a repository of `poll.toml` is missing from the pull request list, or was not read in full within 20 minutes; the last successful read is more than 20 minutes old; nothing has been collected yet; or the poll is off. A failed read keeps what the last one found; where one of several tokens fails, the list holds what the others returned. An empty list with `complete` `false` does not mean that nothing waits.
 
-To go back to an older build there is nothing to remove or change: it opens neither `waiting.toml` nor `waiting.json`. A digest saved before the change is sent with the text it has.
+An item can be put off until an RFC 3339 time (with an offset or `Z`, at most 7 days ahead) and brought back earlier:
+
+```sh
+slimemold waiting snooze owner/project#12 --until 2026-12-26T08:00:00Z
+slimemold waiting unsnooze owner/project#12
+```
+
+Both commands accept `--as-clock`, `--config` and `--state-dir`, share `waiting.lock` with the poll (with a bounded wait), and print one JSON object on stdout with `event` (`waiting-snooze` or `waiting-unsnooze`), `status`, `key` (as the list spells it; pull request keys match without regard to case), and for a snooze `until` and `snoozed_at` in UTC ending in `Z`. `snooze` exits `0` with `status: "snoozed"` (also when replacing an earlier time), `1` with `status: "refused"` and `reason` (`unknown-key`, `until-past`, `until-too-far`, `list-unavailable`), `1` with `status: "error"` and `error` when the snooze file cannot be read or written, and `2` on wrong arguments (including a time without an offset). `unsnooze` exits `0` with `status: "unsnoozed"` or `"not-snoozed"`, `1` on `error`, and `2` on wrong arguments.
+
+Snoozes are stored in `waiting-snoozes.json` in the clock state directory, apart from `waiting.json`. Active snoozes move from `items` into `snoozed` (each entry carrying the item's fields plus `until` and `snoozed_at`), after tasks linked to a listed pull request have already been hidden. A snooze ends by itself when `until` has passed, when the item's `since` or `reason` has changed, or when the item has left the list; changes and departures are judged only on parts that were read in full, so a failed or cut read never ends a snooze. `slimemold poll --apply` clears ended snoozes from `waiting-snoozes.json`, while `work` and the digest only judge and never write. Each snooze, undo and automatic end (`expired`, `changed`, `left`) is recorded in run history. If `waiting-snoozes.json` cannot be read, `work --json` keeps all items in `items`, leaves `snoozed` empty, adds a problem and sets `complete` to `false`. Damaged JSON is treated as empty by `snooze`, `unsnooze` and the poll and replaced on the next write; a newer version or an unopenable file is left untouched and returns `error`.
+
+To go back to an older build there is nothing to remove or change: it opens none of `waiting.toml`, `waiting.json` or `waiting-snoozes.json`. A digest saved before the change is sent with the text it has.
 
 ## At the terminal
 
@@ -1782,6 +1798,8 @@ slimemold sessions --recorded --json  # every session whose ID Slime Mold record
 slimemold attach lead-a     # attach to that session's tmux session, starting the agent first if it is not running
 slimemold attach lead-a --fork  # attach to a copy of it, and leave the agent to its work
 slimemold attach            # pick one from a list that narrows as you type
+slimemold waiting snooze owner/project#12 --until 2026-12-26T08:00:00Z  # put off a waiting item
+slimemold waiting unsnooze owner/project#12  # bring back a snoozed waiting item
 ```
 
 `sessions` lists every configured agent in name order, then the other live sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.

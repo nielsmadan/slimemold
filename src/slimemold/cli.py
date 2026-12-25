@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -266,6 +266,38 @@ def add_poll(
         command.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
+def parse_rfc3339_offset(value: str) -> datetime:
+    parsed = work.updated_time(value)
+    if parsed is None:
+        raise argparse.ArgumentTypeError("expected an RFC 3339 time with an offset or Z")
+    return parsed
+
+
+def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
+    parser = commands.add_parser(
+        "waiting", help="put off or bring back items waiting for the maintainer"
+    )
+    actions = parser.add_subparsers(dest="waiting_command", required=True)
+    snooze = actions.add_parser(
+        "snooze", help="put off one item waiting for the maintainer until a time"
+    )
+    snooze.add_argument("key", help="item key from the waiting list")
+    snooze.add_argument(
+        "--until",
+        required=True,
+        type=parse_rfc3339_offset,
+        help="RFC 3339 time with an offset or Z (at most 7 days ahead)",
+    )
+    unsnooze = actions.add_parser("unsnooze", help="bring back a snoozed item")
+    unsnooze.add_argument("key", help="item key from the waiting list")
+    for command in (snooze, unsnooze):
+        command.add_argument(
+            "--as-clock", action="store_true", help="use the clock's own config and state"
+        )
+        command.add_argument("--config", type=Path, help="poll config (interactive only)")
+        command.add_argument("--state-dir", type=Path, help="clock state directory")
+
+
 def add_work(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     parser = commands.add_parser("work", help="list what every permanent agent has open")
     parser.add_argument("--json", action="store_true", help="print one JSON document (always on)")
@@ -468,6 +500,7 @@ def build_parser() -> argparse.ArgumentParser:
         module.add_parsers(commands)
     provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
+    add_waiting(commands)
     add_work(commands)
     policy = commands.add_parser("policy", help="inspect the installed clock policy")
     policy_commands = policy.add_subparsers(dest="policy_command", required=True)
@@ -3273,8 +3306,41 @@ def collect_waiting(config: Path, delivery: PollDelivery, sink: Sink, deadline: 
     )
     search = replace(search, items=waiting.owned(search.items, settings, pulls))
     tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
-    waiting.save(path, waiting.Stored(settings.maintainer, search, listed, tasks))
+    stored = waiting.Stored(settings.maintainer, search, listed, tasks)
+    waiting.save(path, stored)
+    clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)
     return bad
+
+
+def clean_waiting_snoozes(path: Path, stored: waiting.Stored, now: int, sink: Sink) -> None:
+    damaged = False
+    try:
+        before = waiting.load_snoozes(path)
+    except waiting.SnoozeDamaged as exc:
+        update_error(sink, "waiting-snooze-unread", exc)
+        before, damaged = (), True
+    except (OSError, waiting.SnoozeError) as exc:
+        update_error(sink, "waiting-snooze-unread", exc)
+        return
+    kept, ended = waiting.prune_snoozes(stored, before, now)
+    if damaged or kept != before:
+        try:
+            waiting.save_snoozes(path, kept)
+        except (OSError, ValueError) as exc:
+            update_error(sink, "waiting-snooze-error", exc)
+            return
+    for snooze, why in ended:
+        sink.write(
+            stamp(
+                {
+                    "event": "waiting-snooze",
+                    "status": "ended",
+                    "key": snooze.key,
+                    "reason": why,
+                },
+                now,
+            )
+        )
 
 
 def ordinary_round(
@@ -3567,6 +3633,133 @@ def run_pulls(args: argparse.Namespace) -> int:
 def work_waiting(poll_config: Path, state_dir: Path) -> dict[str, object]:
     found = waiting.current(poll_config, state_dir, int(time.time()))
     return waiting.incomplete(waiting.NOT_CONFIGURED) if found is None else found
+
+
+def note_waiting_history(state: Path, now: int, event: Mapping[str, object]) -> None:
+    try:
+        record_observation(state / NAME, now, event, FINISH_WAIT)
+    except STORE_ERRORS as exc:
+        to_stderr(json.dumps(error_event("waiting-snooze-history", exc)))
+
+
+def waiting_error(event_name: str, key: str, exc: BaseException, now: int) -> int:
+    STDOUT.write(
+        stamp({"event": event_name, "status": "error", "key": key, "error": printable(exc)}, now)
+    )
+    return 1
+
+
+def waiting_refused(key: str, reason: str, now: int) -> int:
+    STDOUT.write(
+        stamp({"event": "waiting-snooze", "status": "refused", "reason": reason, "key": key}, now)
+    )
+    return 1
+
+
+def snooze_time_problem(until_dt: datetime, now: int) -> str | None:
+    if int(until_dt.timestamp()) <= now:
+        return "until-past"
+    if until_dt > datetime.fromtimestamp(now + waiting.SNOOZE_MAX_SECONDS, UTC):
+        return "until-too-far"
+    return None
+
+
+def apply_waiting_snooze(
+    config: Path, state: Path, key: str, until_epoch: int, now: int
+) -> waiting.Snooze | str:
+    snooze_path = state / waiting.SNOOZES
+    with alerts_lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
+        try:
+            settings = load_poll(config)
+            stored = None if settings is None else waiting.load(state / waiting.NAME)
+        except (OSError, ValueError, RecursionError):
+            settings, stored = None, None
+        if settings is None or stored is None or stored.maintainer != settings.maintainer:
+            return "list-unavailable"
+        item = waiting.find_item(stored, key)
+        if item is None:
+            return "unknown-key"
+        try:
+            before = waiting.load_snoozes(snooze_path)
+        except waiting.SnoozeDamaged:
+            before = ()
+        entry = waiting.Snooze(
+            item.kind,
+            item.key,
+            waiting.moment(until_epoch),
+            waiting.moment(now),
+            item.since,
+            item.reason,
+        )
+        waiting.save_snoozes(snooze_path, waiting.with_snooze(before, entry))
+        return entry
+
+
+def run_waiting_snooze(args: argparse.Namespace) -> int:
+    now = int(time.time())
+    until_dt: datetime = args.until
+    if (problem := snooze_time_problem(until_dt, now)) is not None:
+        return waiting_refused(args.key, problem, now)
+    try:
+        paths = clock_paths(args)
+        state = paths.state_dir
+        config = args.config or paths.config_home / "slimemold/poll.toml"
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        outcome = apply_waiting_snooze(config, state, args.key, int(until_dt.timestamp()), now)
+    except (OSError, ValueError) as exc:
+        return waiting_error("waiting-snooze", args.key, exc, now)
+    if isinstance(outcome, str):
+        return waiting_refused(args.key, outcome, now)
+    event = stamp(
+        {
+            "event": "waiting-snooze",
+            "status": "snoozed",
+            "key": outcome.key,
+            "until": outcome.until,
+            "snoozed_at": outcome.snoozed_at,
+        },
+        now,
+    )
+    STDOUT.write(event)
+    note_waiting_history(state, now, event)
+    return 0
+
+
+def run_waiting_unsnooze(args: argparse.Namespace) -> int:
+    now = int(time.time())
+    try:
+        paths = clock_paths(args)
+        state = paths.state_dir
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except (OSError, ValueError) as exc:
+        return waiting_error("waiting-unsnooze", args.key, exc, now)
+    snooze_path = state / waiting.SNOOZES
+    damaged = False
+    try:
+        with alerts_lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
+            try:
+                before = waiting.load_snoozes(snooze_path)
+            except waiting.SnoozeDamaged:
+                before, damaged = (), True
+            after, removed = waiting.without_snooze(before, args.key)
+            if removed is not None or damaged:
+                waiting.save_snoozes(snooze_path, after)
+    except (OSError, ValueError) as exc:
+        return waiting_error("waiting-unsnooze", args.key, exc, now)
+    if removed is None:
+        STDOUT.write(
+            stamp({"event": "waiting-unsnooze", "status": "not-snoozed", "key": args.key}, now)
+        )
+        return 0
+    event = stamp({"event": "waiting-unsnooze", "status": "unsnoozed", "key": removed.key}, now)
+    STDOUT.write(event)
+    note_waiting_history(state, now, event)
+    return 0
+
+
+def run_waiting(args: argparse.Namespace) -> int:
+    commands = {"snooze": run_waiting_snooze, "unsnooze": run_waiting_unsnooze}
+    return commands[args.waiting_command](args)
 
 
 def run_work(args: argparse.Namespace) -> int:
@@ -4814,6 +5007,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("worker finish requires --summary; --retry requires --attempt")
         if args.attempt is not None and args.summary is not None:
             parser.error("finish --attempt observes the worker's report; do not pass --summary")
+    if args.command == "waiting":
+        if args.as_clock and (args.config or args.state_dir):
+            parser.error("--as-clock uses installed policy and fixed config/state locations")
+        if not args.key.strip():
+            parser.error("key must not be empty")
     if args.command == "exit":
         try:
             print(request_exit(os.environ))
@@ -4832,6 +5030,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "policy": run_start_check,
         "pr": lambda: run_pr(args),
         "pulls": lambda: run_pulls(args),
+        "waiting": lambda: run_waiting(args),
         "work": lambda: run_work(args),
         "dispatch": lambda: run_dispatch(args),
         "failure-preview": lambda: run_failure_preview(args),
