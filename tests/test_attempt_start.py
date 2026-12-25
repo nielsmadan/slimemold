@@ -21,6 +21,7 @@ from slimemold import (
     attempt_readiness,
     attempt_retire,
     attempt_start,
+    attempt_start_notice,
     leftover_sessions,
     service_policy,
 )
@@ -923,3 +924,15 @@ def test_verified_join_does_not_authorize_failed_codex_drain(
     exited = attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead)
     assert (exited.state, exited.queued_at) == ("exited", None)
     assert attempt_retire.retire(f.directory, first.attempt_id, lambda: REQUEST.lead) == exited
+
+
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude"])
+def test_pinned_start_records_profile_model_and_effort(fixture: Fixture, harness: str) -> None:
+    f = fixture
+    launcher = f.launcher(harness)
+    result = start(f.directory, f.receipt, launcher)
+    with transaction(f.directory, initialize=False, read_only=True) as db:
+        assert attempt_start_notice.stored_engine(db, result.attempt_id) == (
+            "vendor/model",
+            "medium",
+        )
