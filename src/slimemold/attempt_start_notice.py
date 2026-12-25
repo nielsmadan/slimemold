@@ -2,6 +2,7 @@ import contextlib
 import sqlite3
 import subprocess
 import time
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 
 from slimemold import (
@@ -107,25 +108,74 @@ def _send_native(
     return _valid_message(receipt, session, "antigravity", key)
 
 
-def _send_pinned(
-    directory: Path, attempt: str, session: str, call: Call
+class PinnedRejectedError(ValueError):
+    pass
+
+
+def send_pinned_message(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    session: str,
+    call: Call,
+    *,
+    key: str,
+    body: str,
+    phase: str = "start notice",
+    settled: bool = False,
+    harnesses: AbstractSet[str] | None = None,
+    sender: str | None = None,
+    timeout: float = SEND_TIMEOUT,
 ) -> tuple[bool, str | None]:
-    deadline = time.monotonic() + SEND_TIMEOUT
+    deadline = time.monotonic() + min(SEND_TIMEOUT, timeout)
     launch = recover_launch(directory, attempt)
     if launch is None:
         return False, None
-    live(launch, phase="start notice")
-    if time.monotonic() >= deadline or joined(call, launch, attempt, caller=False) != session:
+    if harnesses is not None and launch.key[1] not in harnesses:
+        return False, None
+    live(launch, phase=phase)
+    if (
+        time.monotonic() >= deadline
+        or joined(call, launch, attempt, caller=False, settled=settled) != session
+    ):
         return False, None
     if time.monotonic() >= deadline:
         return False, None
-    key = notice_key(attempt)
-    args = ("bellhop", "send", "--key", key, session, NOTICE_BODY, "--session-only", "--json")
+    sender_args = ("--from", sender) if sender is not None else ()
+    args = (
+        "bellhop",
+        "send",
+        "--key",
+        key,
+        *sender_args,
+        session,
+        body,
+        "--session-only",
+        "--json",
+    )
     response = call(args)
     if rejected_push(response):
-        return False, None
+        raise PinnedRejectedError("bellhop rejected push")
     envelope(response, args)
-    return _valid_message(response, session, launch.key[1], key)
+    valid, mid = _valid_message(response, session, launch.key[1], key)
+    if not valid and message_object(response).get("state") == "failed":
+        raise PinnedRejectedError("bellhop delivery failed")
+    return valid, mid
+
+
+def _send_pinned(
+    directory: Path, attempt: str, session: str, call: Call
+) -> tuple[bool, str | None]:
+    try:
+        return send_pinned_message(
+            directory,
+            attempt,
+            session,
+            call,
+            key=notice_key(attempt),
+            body=NOTICE_BODY,
+        )
+    except PinnedRejectedError:
+        return False, None
 
 
 def _ended(db: sqlite3.Connection, attempt: str) -> bool:

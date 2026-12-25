@@ -131,14 +131,15 @@ class Worker:
                 "sessions": self.routes,
                 "warnings": ["stopped checking routes after 5s; 1 skipped"],
             }
+        rest = args[4:] if args[4] != "--from" else args[6:]
         assert (
             args[:3] == ("bellhop", "send", "--key")
-            and args[4] == self.sid
-            and args[6:] == ("--session-only", "--json")
+            and rest[0] == self.sid
+            and rest[2:] == ("--session-only", "--json")
         )
         self.keys.append(args[3])
         if args[3].startswith("startup-"):
-            self.challenge = args[5].split()[-1].removesuffix(".")
+            self.challenge = rest[1].split()[-1].removesuffix(".")
         return {
             **ok,
             "message": {

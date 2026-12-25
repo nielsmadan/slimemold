@@ -445,6 +445,21 @@ def test_a_service_nudge_prunes_runs_older_than_the_retention(
     assert launch_prunes == [clock_home / "launches"]
 
 
+def test_a_service_nudge_delivers_close_nudges(
+    clock_home: Path,
+    policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    called: list[Path] = []
+    monkeypatch.setattr(
+        "slimemold.cli.deliver_close_nudges",
+        lambda paths: called.append(paths.state_dir),
+    )
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert called == [clock_home]
+
+
 @pytest.mark.parametrize(
     "args", [["tick", "--as-clock", "--apply"], ["nudge", "--apply"], ["nudge", "--as-clock"]]
 )

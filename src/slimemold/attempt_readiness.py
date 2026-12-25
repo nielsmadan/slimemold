@@ -3,7 +3,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -193,9 +193,17 @@ def rejected_push(reply: JSON) -> bool:
     )
 
 
-def session_command(args: tuple[str, ...]) -> JSON:
+def session_command(
+    args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float = 12
+) -> JSON:
     result = subprocess.run(
-        args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12, check=False
+        args,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
     )
     if result.returncode:
         if result.returncode == 1 and args[:2] == ("bellhop", "send"):
@@ -338,10 +346,14 @@ def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: boo
     return canonical
 
 
-def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> str | None:
+def joined(
+    call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool, settled: bool = False
+) -> str | None:
     agent, harness, _ = launch.key
     sid = joined_handle(call, launch, attempt, caller=caller)
-    if sid is None or not reports_generation(call, harness, sid, harness_process(launch)):
+    if sid is None or not reports_generation(
+        call, harness, sid, harness_process(launch), settled=settled
+    ):
         return None
     names = _rows(service(call, "bellhop", "agents"), "agents")
     if any(entry.get("agent") in (agent, sid) for entry in names):
