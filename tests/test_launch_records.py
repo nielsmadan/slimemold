@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import pytest
@@ -447,3 +448,48 @@ def test_watch_child_keeps_recorded_session_across_endings(tmp_path: Path, endin
         assert saved["ended_at"] is None
     else:
         assert saved["ended_at"] is not None
+
+
+def test_record_session_and_ended_do_not_overwrite_each_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = {
+        10: Process(1, datetime(2026, 1, 1, tzinfo=UTC), "host"),
+        20: Process(10, datetime(2026, 1, 1, tzinfo=UTC), "codex"),
+    }
+    monkeypatch.setattr(records, "processes", lambda: table)
+    env = metadata(tmp_path, "deadbeef")
+    launch = records.identity(env, records.Kind.CODEX_SERVER)
+    assert launch is not None
+    member = records.Member(records.Kind.CODEX_SERVER, UUID, 10, 20)
+    records.started(launch, member, table)
+    path = launch.file(member)
+
+    real_read = records.read_member
+    first_read = Event()
+    release_first = Event()
+    reads = 0
+
+    def overlapped_read(target: Path) -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        data = real_read(target)
+        if reads == 1:
+            first_read.set()
+            release_first.wait(timeout=2)
+        return data
+
+    monkeypatch.setattr(records, "read_member", overlapped_read)
+    updater = Thread(target=records.record_session, args=(launch, replace(member, session="s1")))
+    updater.start()
+    assert first_read.wait(timeout=2)
+    closer = Thread(target=records.ended, args=(launch, member, 987654))
+    closer.start()
+    time.sleep(0.05)
+    release_first.set()
+    updater.join(timeout=5)
+    closer.join(timeout=5)
+
+    saved = real_read(path)
+    assert saved["session_id"] == "s1"
+    assert saved["ended_at"] == 987654

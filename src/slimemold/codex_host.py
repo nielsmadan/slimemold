@@ -444,6 +444,7 @@ class Launch:
                 timeout = None
                 watching = (
                     self.dispatch is None
+                    and self.agent is not None
                     and self.on_session is not None
                     and self.recorded_session is None
                     and not self.closing

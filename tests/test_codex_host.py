@@ -8,7 +8,8 @@ import sqlite3
 import subprocess
 import sys
 import sysconfig
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
@@ -713,3 +714,74 @@ def test_poll_session_skips_ps_and_tmux_without_matching_live_binding(
     monkeypatch.setattr(host, "processes", pytest.fail)
     monkeypatch.setattr(host, "pane_root", pytest.fail)
     launch.poll_session()
+
+
+def wait_until(check: Callable[[], object], *, timeout: float = 5) -> object:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.02)
+    return check()
+
+
+def test_run_server_records_binding_inserted_after_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "bellhop/bellhop.sqlite"
+    db.parent.mkdir()
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE meta(key,value);INSERT INTO meta VALUES('schema_version','3');"
+            "CREATE TABLE bindings(agent,harness,state,session_id,pid,app_server_pid,app_server_socket,process_started_at,tmux_target,detail);"
+        )
+    server = tmp_path / "codex"
+    server.write_text("#!/bin/sh\nsleep 10\n")
+    server.chmod(0o755)
+    endpoint, channel = tmp_path / "codex.sock", tmp_path / "control.sock"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
+    monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
+    monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
+    monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
+
+    args = ["app-server", "--listen", f"unix://{endpoint}"]
+    launches = tmp_path / "slimemold/clock/launches"
+    observed: list[tuple[Path, str | None]] = []
+
+    def drive() -> None:
+        member_file = wait_until(
+            lambda: (
+                next(launches.glob("cedar.deadbeef.codex-server.*.json"), None)
+                if launches.exists()
+                else None
+            )
+        )
+        assert isinstance(member_file, Path)
+        started = json.loads(member_file.read_text())
+        child_pid = started["child"]["pid"]
+        child_stamp = datetime.fromtimestamp(started["child"]["started_at"], UTC).isoformat()
+        try:
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(
+                    "INSERT INTO bindings VALUES('cedar','codex','live','thread-e2e',NULL,?,?,?,'fixture',NULL)",
+                    (child_pid, str(endpoint), child_stamp),
+                )
+            wait_until(
+                lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
+            )
+            observed.append((member_file, json.loads(member_file.read_text()).get("session_id")))
+        finally:
+            os.kill(child_pid, signal.SIGTERM)
+
+    driver = Thread(target=drive)
+    driver.start()
+    code = host.run_server(str(server), args, endpoint, channel)
+    driver.join(timeout=5)
+
+    assert not driver.is_alive() and code == -signal.SIGTERM
+    assert len(observed) == 1 and observed[0][1] == "thread-e2e"
+    member_file = observed[0][0]
+    assert wait_until(lambda: json.loads(member_file.read_text()).get("ended_at") is not None)
+    final = json.loads(member_file.read_text())
+    assert (final["session_id"], final["ended_at"] is not None) == ("thread-e2e", True)

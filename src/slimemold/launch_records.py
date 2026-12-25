@@ -1,4 +1,5 @@
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -199,6 +200,18 @@ def owns_open_record(record: Mapping[str, object], launch: Launch, member: Membe
     )
 
 
+@contextmanager
+def launch_lock(directory: Path) -> Iterator[None]:
+    lock_path = directory.parent / "launch.lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def record_session(launch: Launch, member: Member) -> None:
     if (sid := session_id(member.session)) is None:
         return
@@ -207,25 +220,29 @@ def record_session(launch: Launch, member: Member) -> None:
     deadline = time.monotonic() + START_WAIT
     while True:
         try:
-            record = read_member(path)
-            break
+            with launch_lock(launch.directory):
+                record = read_member(path)
+                if not owns_open_record(record, launch, member) or (
+                    record.get("session_id") is not None
+                ):
+                    return
+                replace_file(path, json.dumps({**record, "session_id": sid}) + "\n")
+                return
         except FileNotFoundError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
-    if not owns_open_record(record, launch, member) or record.get("session_id") is not None:
-        return
-    replace_file(path, json.dumps({**record, "session_id": sid}) + "\n")
 
 
 def ended(launch: Launch, member: Member, at: int) -> None:
     check_directory(launch.directory)
     path = launch.file(member)
-    record = read_member(path)
-    if owns_open_record(record, launch, member):
-        session = record.get("session_id") or session_id(member.session)
-        closed = {**record, "session_id": session, "ended_at": at}
-        replace_file(path, json.dumps(closed) + "\n")
+    with launch_lock(launch.directory):
+        record = read_member(path)
+        if owns_open_record(record, launch, member):
+            session = record.get("session_id") or session_id(member.session)
+            closed = {**record, "session_id": session, "ended_at": at}
+            replace_file(path, json.dumps(closed) + "\n")
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
