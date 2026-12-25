@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from itertools import islice
 from pathlib import Path
 
-from slimemold.launch_records import dispatch_roles
+from slimemold.launch_records import Kind, dispatch_roles
 from slimemold.leftover_sessions import (
     MEMBER_LIMIT,
     FileVersion,
@@ -37,7 +37,8 @@ def expired(paths: Sequence[Path], before: int) -> frozenset[Generation] | None:
         members = [member(path) for path in paths]
     except (OSError, TypeError, ValueError, RecursionError):
         return None
-    expected = dispatch_roles(members[0].kind.harness)
+    harness = members[0].kind.harness
+    expected = {Kind.ANTIGRAVITY} if harness == "antigravity" else dispatch_roles(harness)
     if (
         len(members) != len(expected)
         or {item.kind for item in members} != expected
