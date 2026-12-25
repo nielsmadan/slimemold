@@ -31,6 +31,14 @@ HOOK_TABLE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def forbid_unexpected_signal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_kill(pid: int, sig: int) -> None:
+        pytest.fail(f"unexpected signal {sig} to PID {pid}")
+
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.os.kill", fail_kill)
+
+
 def make_binding_db(path: Path, pid: int = 2, sid: str = "conv-1", stamp: datetime = NOW) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as conn, conn:
