@@ -29,7 +29,11 @@ that interpreter is gone, or the worker cannot join Callboard, the hook tells th
 Prepare refuses a launch without `callboard` on `PATH`, because the worker would never get its role.
 
 A dispatched worker also gets a hint for joining Callboard: `SLIMEMOLD_SPORE_HANDLE` and
-`SLIMEMOLD_SPORE_SESSION` on Pi, `SLIMEMOLD_CODEX_SPORE_STARTUP=1` on the Codex server.
+`SLIMEMOLD_SPORE_SESSION` on Pi, `SLIMEMOLD_CODEX_SPORE_STARTUP=1` on the Codex server. The Pi
+adapter takes its two out of the environment and joins as that handle before the first turn of
+the original session, never after a resume, a fork or a reload. A failed join becomes a note to
+the worker. So does a missing `callboard`. A session without the two hints is left alone. What Codex does
+with its hint is up to a hook of the installation.
 
 The launcher starts new sessions only; it has no form for a resume or a fork. The stages pass the
 arguments on unread, and `plan_launch` in `launcher.py` alone turns them into a command, an identity

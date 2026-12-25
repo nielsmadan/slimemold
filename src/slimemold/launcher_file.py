@@ -100,11 +100,12 @@ def _private_bytes(path: Path) -> bytes:
         if not _protected(os.fstat(folder), owners):
             raise ValueError(f"{path.parent}: expected a folder {_PROTECTED}")
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        stream = os.fdopen(fd, "rb")
     except OSError as error:
         raise OSError(error.errno, error.strerror, str(path)) from None
     finally:
         os.close(folder)
-    with os.fdopen(fd, "rb") as stream:
+    with stream:
         info = os.fstat(fd)
         if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _protected(info, owners)):
             raise ValueError(f"{path}: expected a regular file with one hard link, {_PROTECTED}")

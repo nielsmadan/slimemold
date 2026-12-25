@@ -101,8 +101,8 @@ workflow call, covered by `tests/test_release.py`.
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
   and example config live beside it.
-- `tests/`: pytest per module; `pi-adapter.test.mjs` runs from `test_lifecycle_recovery.py` and
-  is skipped without Node 22.18+. `pty_driver.py` runs code on a pseudo-terminal and reads the
+- `tests/`: pytest per module; `pi-adapter.test.mjs` and `pi-join.test.mjs` run from
+  `test_lifecycle_recovery.py` and are skipped without Node 22.18+. `pty_driver.py` runs code on a pseudo-terminal and reads the
   screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas

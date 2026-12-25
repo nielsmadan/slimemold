@@ -733,7 +733,7 @@ def test_only_a_plain_file_is_read(tmp_path: Path, damage: str) -> None:
         path.hardlink_to(target)
     else:
         path.mkdir()
-    with pytest.raises((OSError, ValueError)):
+    with pytest.raises((OSError, ValueError), match=re.escape(str(path))):
         read_launcher_file(path, tmp_path)
 
 

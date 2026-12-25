@@ -201,10 +201,66 @@ export function registerSporeClose(
   });
 }
 
+type JoinReply = {
+  schema_version?: number;
+  status?: string;
+  participant?: { handle?: string; kind?: string; route?: string };
+  error?: { code?: string };
+};
+
+async function joinCallboard(pi: ExtensionAPI, handle: string, session: string) {
+  const failed = (reason: string) => `Automatic registration ${reason}. Tell the dispatcher.`;
+  let code: number;
+  let stdout: string;
+  try {
+    ({ code, stdout } = await pi.exec(
+      'callboard', ['join', handle, '--native-session', session, '--json'], { timeout: 8000 },
+    ));
+  } catch {
+    return failed('could not run Callboard');
+  }
+  let reply: JoinReply | null;
+  try { reply = JSON.parse(stdout); } catch {
+    return failed('failed (invalid or missing Callboard reply)');
+  }
+  const participant = reply?.participant;
+  if (code === 0 && reply?.schema_version === 1 && reply.status === 'ok' &&
+      participant?.handle === handle && participant.kind === 'agent' && participant.route === session) {
+    return `This session joined as \`${handle}\`. Wait for the startup challenge.`;
+  }
+  const error = reply?.schema_version === 1 && reply.status === 'error' ? reply.error?.code : undefined;
+  if (code === 2 && error === 'usage') {
+    return failed('failed because this Callboard CLI rejected --native-session');
+  }
+  const reason = typeof error === 'string' && /^[a-z0-9_]{1,64}$/.test(error) ? error : 'unverified Callboard reply';
+  return failed(`failed (${reason})`);
+}
+
+export function registerJoin(pi: ExtensionAPI) {
+  const { SLIMEMOLD_SPORE_HANDLE: handle, SLIMEMOLD_SPORE_SESSION: expected } = process.env;
+  delete process.env.SLIMEMOLD_SPORE_HANDLE;
+  delete process.env.SLIMEMOLD_SPORE_SESSION;
+  if (!handle) return;
+  let startup: boolean | undefined;
+  pi.on('session_start', event => {
+    startup = startup === undefined && event.reason === 'startup';
+  });
+  pi.on('before_agent_start', async (_event, ctx) => {
+    if (startup !== true) return;
+    startup = false;
+    const session = ctx.sessionManager.getSessionId();
+    const note = !expected || session !== expected || handle !== `spore-${expected.replaceAll('-', '')}`
+      ? 'Automatic registration could not match the assigned Pi session. Tell the dispatcher.'
+      : await joinCallboard(pi, handle, session);
+    return { message: { customType: 'callboard', content: `Callboard: ${note}`, display: true } };
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   const python = process.env.SLIMEMOLD_PYTHON || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../bin/python');
   if (!isAbsolute(python)) throw new Error('SLIMEMOLD_PYTHON must be absolute');
   registerLaunch(pi, python);
+  registerJoin(pi);
   register(pi, python, async () => {
     const { stdout } = await run(python, ['-I', '-m', 'slimemold.pi_confirm'], { timeout: 5000 });
     const binding = JSON.parse(stdout);
