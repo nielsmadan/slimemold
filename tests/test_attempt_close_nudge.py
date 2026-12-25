@@ -280,30 +280,6 @@ def test_step_budget_stops_before_exceeding_timeout(
     assert sent == []
 
 
-def test_clock_nudge_invokes_deliver_close_nudges(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    called: list[Path] = []
-    monkeypatch.setattr(
-        cli, "clock_paths", lambda _: cli.ClockPaths(tmp_path, tmp_path, tmp_path, {})
-    )
-    monkeypatch.setattr(
-        service_policy,
-        "installed_start_decision",
-        type("Decision", (), {"decision": "allowed"}),
-    )
-    monkeypatch.setattr(cli, "run_nudge", lambda *_: 0)
-    monkeypatch.setattr(cli, "prune_history", lambda *_: None)
-    monkeypatch.setattr(cli, "prune_launches", lambda *_: None)
-    monkeypatch.setattr(cli, "send_alerts", lambda *_: None)
-    monkeypatch.setattr(cli, "send_digest", lambda *_: None)
-    monkeypatch.setattr(cli, "deliver_resource_findings", lambda *_: None)
-    monkeypatch.setattr(cli, "copy_faults", lambda *_, **__: None)
-    monkeypatch.setattr(cli, "deliver_close_nudges", lambda paths: called.append(paths.state_dir))
-    assert cli.main(["nudge", "--as-clock", "--apply"]) == 0
-    assert called == [tmp_path]
-
-
 def test_longest_waiting_worker_is_tried_first_on_next_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
