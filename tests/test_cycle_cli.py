@@ -649,6 +649,114 @@ def test_two_runs_report_under_different_keys_and_a_finished_start_puts_the_reco
     assert (stopped.state / DONE).exists() and not (stopped.state / NAME).exists()
 
 
+def copies(installed: Installed) -> list[str]:
+    return [call[5] for call in stored(installed) if "--no-ping" not in call]
+
+
+def test_the_report_of_a_start_by_hand_is_copied_and_rings_only_agents_that_are_running(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(stopped, "alder", "birch")
+    stopped.wire.running("alder", "new-alder")
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert capsys.readouterr().err == ""
+    ((key, text),) = stopped.reports
+    copy = f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
+    assert [call[4:] for call in stored(stopped)] == [
+        ["alder", copy, "--json"],
+        ["birch", copy, "--no-ping", "--json"],
+    ]
+
+
+def name_for_copies(installed: Installed, *agents: str) -> None:
+    path = installed.home / ".config/slimemold/alert-copies.toml"
+    path.write_text(f"agents = {json.dumps(agents)}\n")
+
+
+def test_a_start_by_hand_copies_only_to_agents_the_policy_allows_and_says_so_in_words(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stopped.config('["alder", "birch", "dogwood"]')
+    name_for_copies(stopped, "dogwood")
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert capsys.readouterr().err == (
+        "slimemold cycle start: the copy for dogwood: recipient-removed\n"
+    )
+    assert (len(stopped.reports), stored(stopped)) == (1, [])
+
+
+def test_a_start_report_is_copied_without_a_ring_when_bellhop_does_not_answer(
+    stopped: Installed, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(stopped, "alder")
+    stopped.wire.running("alder", "new-alder")
+    report = cli.report_start
+
+    def then_bellhop_fails(*args: object) -> None:
+        report(*args)  # type: ignore[arg-type]
+        stopped.wire.before = fail
+
+    def fail(argv: list[str]) -> None:
+        if argv[0] == "bellhop":
+            raise subprocess.TimeoutExpired(argv, 4)
+
+    monkeypatch.setattr(cli, "report_start", then_bellhop_fails)
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert [call[6:] for call in stored(stopped)] == [["--no-ping", "--json"]]
+    assert "slimemold cycle start: the copies: bellhop-unavailable: " in capsys.readouterr().err
+
+
+def test_bellhop_is_asked_once_and_an_agent_it_does_not_know_keeps_nobody_else_from_a_ring(
+    stopped: Installed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    allowed = frozenset({"alder", "birch", "ghost"})
+    monkeypatch.setattr("slimemold.cli.recipient_list.ceiling", lambda config, policy: allowed)
+    stopped.config('["alder", "birch", "ghost"]')
+    name_for_copies(stopped, "ghost", "alder")
+    stopped.wire.running("alder", "new-alder")
+    looks: list[int] = []
+    report = cli.report_start
+
+    def then_count(*args: object) -> None:
+        report(*args)  # type: ignore[arg-type]
+        looks.append(len(stopped.wire.calls))
+
+    monkeypatch.setattr(cli, "report_start", then_count)
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    after = stopped.wire.calls[looks[0] :]
+    assert [call[:2] for call in after if call[0] == "bellhop"] == [
+        ["bellhop", "agents"],
+        ["bellhop", "sessions"],
+    ]
+    assert [(call[4], call[6:]) for call in stored(stopped)] == [
+        ("ghost", ["--no-ping", "--json"]),
+        ("alder", ["--json"]),
+    ]
+
+
+def test_without_a_room_a_start_report_is_not_copied(stopped: Installed) -> None:
+    name_for_copies(stopped, "alder")
+    (stopped.home / ".config/slimemold/alerts.toml").unlink()
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert (stopped.reports, stored(stopped)) == ([], [])
+
+
+def test_interrupting_the_copies_of_a_start_by_hand_keeps_its_result(
+    stopped: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(stopped, "alder")
+
+    def interrupt(argv: list[str]) -> None:
+        if "dm" in argv:
+            raise KeyboardInterrupt
+
+    stopped.wire.before = interrupt
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    assert capsys.readouterr().err == (
+        "slimemold cycle start: copying the report was interrupted\n"
+    )
+
+
 def start_refused(capsys: pytest.CaptureFixture[str], stopped: Installed, reason: str) -> None:
     assert main(["cycle", "start"]) == 2
     printed = capsys.readouterr()
@@ -1256,6 +1364,28 @@ def test_the_tick_after_the_pause_asks_the_agents_within_its_run_and_a_later_one
     assert start_events(events) == [] and len(requested.wire.launches) == 2
 
 
+def test_the_ticks_start_report_is_copied_to_the_named_agents(
+    requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(requested, "alder")
+    ticked(capsys)
+    assert copies(requested) == []
+    requested.wire.settle()
+    last_rows: list[str] = []
+
+    def before(argv: list[str]) -> None:
+        if "dm" in argv:
+            last_rows.append(read(requested.state / HISTORY).records[-1].entry.kind)
+
+    requested.wire.before = before
+    _, err = ticked(capsys)
+    assert last_rows == ["run-finish"]
+    ((key, text),) = [report for report in requested.reports if report[0] != "tick"]
+    assert err == "" and copies(requested) == [
+        f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
+    ]
+
+
 def test_a_tick_between_the_asking_and_the_agents_return_says_nothing_and_asks_nobody(
     requested: Installed, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1304,7 +1434,7 @@ def test_only_the_applied_service_tick_starts_after_a_request(
     argv: list[str], requested: Installed, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for name in ("run_nudge", "run_poll_job"):
-        monkeypatch.setattr(cli, name, lambda *args: 0)
+        monkeypatch.setattr(cli, name, lambda *args, **kwargs: 0)
     main(argv)
     assert requested.wire.launched() == []
     assert cycle_request_start.load(requested.state / NOTE) == cycle_request_start.Note(ID)

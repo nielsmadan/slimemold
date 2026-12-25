@@ -24,6 +24,7 @@ TO_ROOM = {
     "maintainer": "{ref} waits for your review: {url}",
     "unreachable": "The GitHub poll has not reached GitHub for an hour.",
 }
+ROOM_FAULTS = frozenset({"unreachable"})
 HEAD = "From the clock, about pull requests:"
 DONE, WAITING, FAILED = "done", "waiting", "failed"
 HANDED = ("sending", "sent", "confirmed", "read")

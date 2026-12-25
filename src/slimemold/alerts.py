@@ -5,6 +5,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 import tomllib
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -27,6 +28,7 @@ TEXT_LIMIT = 300
 UNSAVED_SHOWN = 3
 CYCLE = r"[0-9a-f]{32}"
 SESSION = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
+LOCK_PAUSE = 0.05
 RUNGS = ("confirmed", "unseen")
 LATEST = 2**32
 FORCED = {
@@ -221,10 +223,23 @@ class Retained(Exception):
         self.status = status
 
 
-def lock(path: Path) -> AbstractContextManager[IO[str]]:
+def acquire(descriptor: int, wait: float) -> None:
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(remaining, LOCK_PAUSE))
+
+
+def lock(path: Path, *, wait: float = 0) -> AbstractContextManager[IO[str]]:
     stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
     try:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire(stream.fileno(), wait)
     except BaseException:
         stream.close()
         raise

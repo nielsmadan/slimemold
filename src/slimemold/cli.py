@@ -18,6 +18,7 @@ from uuid import uuid4
 from slimemold import (
     __version__,
     accept_merges,
+    alert_copies,
     attach_start,
     attempt_accept,
     attempt_drop,
@@ -142,6 +143,7 @@ from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
     FAILED,
+    ROOM_FAULTS,
     TRIES,
     Letter,
     letters,
@@ -187,6 +189,8 @@ BUILD = build_of(__version__, ARCHIVED)
 CLOCK_ERRORS = (ValueError, OSError, TickExpired, ServiceError)
 POLL_SECONDS = 45
 POLL_SEND_SECONDS = 60
+LOOK_SECONDS = 4
+RESTART_WINDOW = "restart-window"
 WORKER_SHARE = 0.25
 
 
@@ -791,6 +795,11 @@ def report_pause(
             to_stderr(json.dumps(error_event("pause-history", exc)))
 
 
+type ClockCommand = Callable[
+    [argparse.Namespace, ClockPaths, service_policy.ClockPolicy | None, Sink], int
+]
+
+
 def run_clock(args: argparse.Namespace) -> int:
     paths = clock_paths(args)
     store = paths.state_dir / NAME
@@ -814,7 +823,13 @@ def run_clock(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             install_error = exc
 
-    command = {"tick": run_tick, "nudge": run_nudge, "poll": run_poll_job}[args.command]
+    faults: list[Alert] = []
+    commands: dict[str, ClockCommand] = {
+        "tick": run_tick,
+        "nudge": run_nudge,
+        "poll": partial(run_poll_job, faults=faults),
+    }
+    command = commands[args.command]
 
     def execute(sink: Sink) -> int:
         if policy_error is not None:
@@ -823,7 +838,7 @@ def run_clock(args: argparse.Namespace) -> int:
             raise install_error
         if args.apply and policy is not None:
             if args.command == "tick":
-                start_after_request(policy, paths, sink)
+                start_after_request(policy, paths, sink, faults)
             elif args.command == "nudge":
                 recover_direct_messages(paths, policy, sink)
         return command(args, paths, policy, sink)
@@ -836,10 +851,16 @@ def run_clock(args: argparse.Namespace) -> int:
         before = int(time.time()) - RETENTION
         prune_history(store, before)
         prune_launches(paths.state_dir / "launches", before)
-        send_alerts(paths, store)
+        send_alerts(paths, store, faults)
         if policy_error is None:
             send_digest(paths, datetime.now())
             deliver_resource_findings(paths)
+    copy_faults(
+        paths,
+        faults,
+        lambda row: to_stderr(render(row, time.time())),
+        as_clock=args.as_clock,
+    )
     return 1 if run.failure else run.exit
 
 
@@ -1057,10 +1078,10 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
     save_progress(state, Progress(today, reported))
 
 
-def send_alerts(paths: ClockPaths, store: Path) -> None:
+def send_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     try:
         with alerts_lock(paths.state_dir / "alerts.lock"):
-            deliver_alerts(paths, store)
+            deliver_alerts(paths, store, faults)
     except BlockingIOError:
         return
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
@@ -1079,7 +1100,7 @@ def deliver_one_alert(paths: ClockPaths, room: str, alert: Alert, *, timeout: fl
         to_stderr(render(kept, time.time()))
 
 
-def deliver_alerts(paths: ClockPaths, store: Path) -> None:
+def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     deadline = time.monotonic() + BATCH * (SEND_TIMEOUT + CLEANUP_TIMEOUT)
     position = paths.state_dir / "alerts.json"
     room = load_room(paths.config_home / "slimemold/alerts.toml")
@@ -1097,6 +1118,7 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
         (alert for alert in [*alerts(page, after), *forced] if alert.through <= top),
         key=lambda alert: alert.through,
     )
+    faults.extend(due)
     for alert in due[:BATCH]:
         timeout = alert_time_left(deadline)
         if timeout <= 0:
@@ -1110,10 +1132,12 @@ def deliver_alerts(paths: ClockPaths, store: Path) -> None:
     if len(due) <= BATCH and end > after:
         save_position(position, end)
     if len(due) < BATCH:
-        deliver_leftover_alerts(paths, room, BATCH - len(due), deadline)
+        deliver_leftover_alerts(paths, room, BATCH - len(due), deadline, faults)
 
 
-def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: float) -> None:
+def deliver_leftover_alerts(
+    paths: ClockPaths, room: str, slots: int, deadline: float, faults: list[Alert]
+) -> None:
     if not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_alerts.CONFIG):
         return
     if service_policy.installed_start_decision().decision != "allowed":
@@ -1133,12 +1157,16 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
         )
         report = {"status": "unavailable", "issues": [issue]}
         candidates = None
-    deliver_leftover_coverage(paths, room, report, deadline, complete=candidates is not None)
+    deliver_leftover_coverage(
+        paths, room, report, deadline, faults, complete=candidates is not None
+    )
     if candidates is None:
         return
     state = paths.state_dir / leftover_alerts.STATE
     handled = leftover_alerts.load_handled(state)
-    for alert in [candidate for candidate in candidates if candidate.key not in handled][:slots]:
+    new = [candidate for candidate in candidates if candidate.key not in handled]
+    faults.extend(new)
+    for alert in new[:slots]:
         if len(handled) >= leftover_alerts.MAX_KEYS:
             raise ValueError("leftover alert state is full; kept existing keys")
         if service_policy.installed_start_decision().decision != "allowed":
@@ -1151,8 +1179,14 @@ def deliver_leftover_alerts(paths: ClockPaths, room: str, slots: int, deadline: 
         leftover_alerts.save_handled(state, handled)
 
 
-def deliver_leftover_coverage(
-    paths: ClockPaths, room: str, report: object, deadline: float, *, complete: bool
+def deliver_leftover_coverage(  # noqa: PLR0913
+    paths: ClockPaths,
+    room: str,
+    report: object,
+    deadline: float,
+    faults: list[Alert],
+    *,
+    complete: bool,
 ) -> None:
     try:
         if not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_coverage.CONFIG):
@@ -1179,6 +1213,7 @@ def deliver_leftover_coverage(
         alert = leftover_coverage.due_alert(observed, observation)
         if alert is None or service_policy.installed_start_decision().decision != "allowed":
             return
+        faults.append(alert)
         timeout = alert_time_left(deadline)
         if timeout <= 0:
             return
@@ -1186,6 +1221,105 @@ def deliver_leftover_coverage(
         leftover_coverage.save(state, replace(observed, handled=True))
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
         to_stderr(json.dumps(error_event("leftover-coverage-alert", exc)))
+
+
+def restart_pending(journal: Journal, agent: str) -> bool:
+    try:
+        return next(journal.pending_restarts(agent), None) is not None
+    except (OSError, ValueError):
+        return True
+
+
+def unrung(
+    paths: ClockPaths,
+    services: Services,
+    agents: Sequence[str],
+    report: Callable[[dict[str, object]], None],
+) -> frozenset[str]:
+    # A ring can open a second session for an agent whose restart or start is still under way.
+    journal = Journal(paths.state_dir)
+    restarting = frozenset(agent for agent in agents if restart_pending(journal, agent))
+    if not (paths.state_dir / cycle_record.NAME).exists():
+        return restarting
+
+    try:
+        seen = {
+            kind: services.call("bellhop", kind, timeout=LOOK_SECONDS)
+            for kind in ("agents", "sessions")
+        }
+    except SEND_ERRORS as exc:
+        report({"event": alert_copies.EVENT, "status": "bellhop-unavailable", "error": str(exc)})
+        return frozenset(agents)
+
+    def running(agent: str) -> bool:
+        try:
+            return services.inspect(agent, observe=seen.__getitem__).live is not None
+        except (*SEND_ERRORS, KeyError, TypeError):
+            return False
+
+    return restarting | {agent for agent in agents if not running(agent)}
+
+
+def copy_faults(
+    paths: ClockPaths,
+    faults: Sequence[Alert],
+    report: Callable[[dict[str, object]], None],
+    *,
+    as_clock: bool,
+) -> None:
+    try:
+        if faults:
+            deliver_copies(paths, faults, report, as_clock=as_clock)
+    except Exception as exc:  # noqa: BLE001
+        report(error_event(alert_copies.EVENT, exc))
+
+
+def deliver_copies(
+    paths: ClockPaths,
+    faults: Sequence[Alert],
+    report: Callable[[dict[str, object]], None],
+    *,
+    as_clock: bool,
+) -> None:
+    agents = alert_copies.load_agents(paths.config_home / "slimemold" / alert_copies.CONFIG)
+    if not agents:
+        return
+    deadline = time.monotonic() + alert_copies.SECONDS
+    known = alert_copies.read_ledger(paths.state_dir, alert_copies.SECONDS)
+    copies = alert_copies.untold(faults, agents, known)
+    if not copies:
+        return
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    allowed = recipient_list.listed(config, settings)
+    services = Services(paths.env, allowed if as_clock else None)
+    try:
+        jobs = scheduled(settings.schedule_file)
+    except (OSError, ValueError) as exc:
+        report({"event": alert_copies.EVENT, "status": "schedule-unreadable", "error": str(exc)})
+        jobs, quiet = [], frozenset(agents)
+    else:
+        quiet = unrung(paths, services, [agent for agent in agents if agent in allowed], report)
+
+    def gate(agent: str) -> alert_copies.Reach:
+        current = recipient_list.listed(config, settings)
+        held = clock_send_gate(config, agent, current, jobs, as_clock=as_clock)
+        if held is not None and held != RESTART_WINDOW:
+            return alert_copies.Reach("hold", held)
+        return alert_copies.Reach("ring" if held is None and agent not in quiet else "store")
+
+    def post(agent: str, text: str, ring: bool) -> tuple[str | None, str]:
+        try:
+            return direct_message(services, agent, text, *(() if ring else ("--no-ping",)))
+        except OSError as exc:
+            raise alert_copies.Refused(str(exc)) from exc
+        except ServiceError as exc:
+            if isinstance(exc.payload.get("error"), dict):
+                raise alert_copies.Refused(str(exc)) from exc
+            raise
+
+    edges = alert_copies.Edges(gate, post, report, now=time.time, elapsed=time.monotonic)
+    alert_copies.deliver(copies, paths.state_dir, edges, deadline)
 
 
 def prune_history(store: Path, before: int) -> None:
@@ -1531,7 +1665,9 @@ def request_start_step(
         return cycle_request_start.gave_up(directory, "failed", exc)
 
 
-def start_after_request(policy: service_policy.ClockPolicy, paths: ClockPaths, sink: Sink) -> None:
+def start_after_request(
+    policy: service_policy.ClockPolicy, paths: ClockPaths, sink: Sink, faults: list[Alert]
+) -> None:
     found = request_start_step(policy, paths)
     if found is None:
         return
@@ -1539,7 +1675,8 @@ def start_after_request(policy: service_policy.ClockPolicy, paths: ClockPaths, s
     sink.write(stamp({"event": "cycle-start", **found.event}, now))
     if found.alert is None:
         return
-    problem = start_report_problem(paths, f"slimemold-cycle-start-{uuid4().hex}", found.alert)
+    report = Alert(f"slimemold-cycle-start-{uuid4().hex}", found.alert, 0)
+    problem = start_report_problem(paths, report, faults)
     if problem is not None:
         failed = {"event": "cycle-start-report", "status": "error", "error": problem}
         to_stderr(json.dumps(stamp(failed, now)))
@@ -1553,23 +1690,36 @@ def run_cycle_start(args: argparse.Namespace) -> int:
         status, verdict = cycle_start.start(
             clock.services, clock.paths.state_dir, cycle_console(args.wait), run
         )
-    report_start(clock.paths, f"slimemold-cycle-start-{run}", verdict)
+    faults: list[Alert] = []
+    report_start(clock.paths, Alert(f"slimemold-cycle-start-{run}", verdict, 0), faults)
+    try:
+        copy_faults(clock.paths, faults, say_copy_problem, as_clock=True)
+    except KeyboardInterrupt:
+        print("slimemold cycle start: copying the report was interrupted", file=sys.stderr)
     return status
 
 
-def start_report_problem(paths: ClockPaths, key: str, text: str) -> str | None:
+def say_copy_problem(row: Mapping[str, object]) -> None:
+    whom = f"the copy for {row['agent']}" if "agent" in row else "the copies"
+    detail = f": {cycle_record.plain(row['error'])}" if "error" in row else ""
+    waiting = f" ({row['waiting']} not sent)" if row["status"] == "out-of-time" else ""
+    print(f"slimemold cycle start: {whom}: {row['status']}{waiting}{detail}", file=sys.stderr)
+
+
+def start_report_problem(paths: ClockPaths, report: Alert, faults: list[Alert]) -> str | None:
     try:
         room = load_room(paths.config_home / "slimemold/alerts.toml")
         if room is not None:
-            send(room, Alert(key, text, 0), paths.env, command=paths.alert_command)
+            faults.append(report)
+            send(room, report, paths.env, command=paths.alert_command)
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError, Retained) as exc:
         return cycle_record.plain(exc)
     return None
 
 
-def report_start(paths: ClockPaths, key: str, text: str) -> None:
+def report_start(paths: ClockPaths, report: Alert, faults: list[Alert]) -> None:
     try:
-        problem = start_report_problem(paths, key, text)
+        problem = start_report_problem(paths, report, faults)
     except KeyboardInterrupt:
         problem = "interrupted"
     if problem is not None:
@@ -2314,6 +2464,7 @@ class PollDelivery:
     jobs: Sequence[Job]
     paths: ClockPaths
     as_clock: bool
+    faults: list[Alert]
     round_is_current: Callable[[], bool] = lambda: True
     recovered: frozenset[Notice] = frozenset()
 
@@ -2323,6 +2474,8 @@ def run_poll_job(
     paths: ClockPaths,
     policy: service_policy.ClockPolicy | None,
     sink: Sink,
+    *,
+    faults: list[Alert],
 ) -> int:
     config = args.config or paths.config_home / "slimemold/poll.toml"
     sync = paths.config_home / "slimemold/config.toml"
@@ -2340,7 +2493,9 @@ def run_poll_job(
         jobs = scheduled(loaded.schedule_file)
         if policy is not None:
             recipients = recipient_list.permitted(sync, loaded, policy)
-    delivery = PollDelivery(settings, Services(paths.env, recipients), jobs, paths, args.as_clock)
+    delivery = PollDelivery(
+        settings, Services(paths.env, recipients), jobs, paths, args.as_clock, faults
+    )
     deadline = time.monotonic() + POLL_SECONDS
     polled = ordinary_round(config, delivery, sink, deadline)
     if polled is None:
@@ -2727,32 +2882,35 @@ def recovered_notices(
 
 def post_letter(delivery: PollDelivery, letter: Letter) -> tuple[str | None, str]:
     if letter.to is None:
-        key = letter.key or ""
+        alert = Alert(letter.key or "", letter.text, 0)
         paths = delivery.paths
-        send(
-            delivery.settings.alerts_room,
-            Alert(key, letter.text, 0),
-            paths.env,
-            command=paths.alert_command,
-        )
+        if any(notice.kind in ROOM_FAULTS for notice in letter.notices):
+            delivery.faults.append(alert)
+        send(delivery.settings.alerts_room, alert, paths.env, command=paths.alert_command)
         return None, DONE
-    delivery.services.check_recipient(letter.to)
+    return direct_message(delivery.services, letter.to, letter.text)
+
+
+def direct_message(
+    services: Services, agent: str, text: str, *flags: str
+) -> tuple[str | None, str]:
+    services.check_recipient(agent)
     try:
-        reply = delivery.services.board("dm", letter.to, letter.text)
+        reply = services.board("dm", agent, text, *flags)
     except ServiceError as exc:
         if message := receipt(exc.payload):
             return message, FAILED
         raise
     written = reply.get("message")
     receipts = written.get("receipts") if isinstance(written, dict) else None
-    return receipt(reply), wake(receipts, letter.to)
+    return receipt(reply), wake(receipts, agent)
 
 
 def held(delivery: PollDelivery, agent: str | None) -> str | None:
     if delivery.as_clock and service_policy.installed_start_decision().decision != "allowed":
         return "paused"
     if agent is not None and restart_near(delivery.jobs, [agent], time.time()):
-        return "restart-window"
+        return RESTART_WINDOW
     return None
 
 
@@ -3249,7 +3407,7 @@ def clock_send_gate(
         allowed = allowed & recipient_list.ceiling(sync, policy)
     if target is None or target not in allowed:
         return "recipient-removed"
-    return "restart-window" if restart_near(jobs, [target], time.time()) else None
+    return RESTART_WINDOW if restart_near(jobs, [target], time.time()) else None
 
 
 def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
@@ -3294,7 +3452,7 @@ def send_idle(switch: Path, queue: IdleQueue, posting: Posting) -> None:
         posting.pending = queue.ledger.pending
         if notice not in still_due or posting.out_of_time():
             continue
-        if hold == "restart-window":
+        if hold == RESTART_WINDOW:
             posting.note(hold, target=notice.to)
             continue
         if not watch.current():
@@ -3696,6 +3854,7 @@ def task_preview(
             scheduled(sync.schedule_file),
             paths,
             recipients is not None,
+            [],
         )
         queue = task_queue(switch, delivery, deadline, apply=False)
         if queue:
@@ -3880,8 +4039,16 @@ def run_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def copy_notes(config: Path, settings: SyncSettings) -> list[str]:
+    try:
+        allowed = recipient_list.listed(config, settings)
+    except recipient_list.Damaged:
+        return []
+    return alert_copies.notes(config.absolute().parent / alert_copies.CONFIG, allowed)
+
+
 def warn_recipients(config: Path, settings: SyncSettings) -> None:
-    for note in recipient_list.notes(config, settings):
+    for note in [*recipient_list.notes(config, settings), *copy_notes(config, settings)]:
         print(f"slimemold sync: warning: {note}", file=sys.stderr)
 
 

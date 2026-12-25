@@ -1,10 +1,8 @@
 import errno
-import fcntl
 import json
 import os
 import sqlite3
 import stat
-import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -12,6 +10,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
+from slimemold.alerts import acquire
 from slimemold.launch_records import check_directory
 from slimemold.resource_lifetime import Lifetime
 from slimemold.resource_sample import Sample, read_process
@@ -162,16 +161,10 @@ def private_file(path: Path, *, create: bool = True) -> int:
 
 
 def acquire_lock(descriptor: int, wait: float) -> None:
-    deadline = time.monotonic() + wait
-    while True:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return
-        except BlockingIOError as exc:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise BusyError("resource case state is busy") from exc
-            time.sleep(min(remaining, 0.05))
+    try:
+        acquire(descriptor, wait)
+    except BlockingIOError as exc:
+        raise BusyError("resource case state is busy") from exc
 
 
 @contextmanager
