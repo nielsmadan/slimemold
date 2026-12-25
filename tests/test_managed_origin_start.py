@@ -711,3 +711,56 @@ def test_retire_reports_the_sent_quit_and_whether_the_worker_exited(
         "submitted": ("pending", True, "submitted"),
         "submitting": ("pending", False, "submitting"),
     }[outcome]
+
+
+def test_origin_wait_exits_unreadable_after_grace_and_recovers_on_retry(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    now = [float(int(time.time()))]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    # Run once without --wait to bind origin and send startup check (not yet answered).
+    assert cli.main(["spore", "start", receipt]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["state"] == "waiting"
+
+    with transaction(site.directory, initialize=False, read_only=True) as db:
+        origin = attempt_origin.stored(db, first["attempt"])
+    assert origin is not None
+
+    # Resume past deadline while Hooklinesinker is unreadable: uses UNREADABLE_GRACE, exits 3.
+    now[0] = float(origin.deadline + 10)
+    unreadable = True
+    original_call = site.call
+
+    def flaky_call(env: Mapping[str, str], args: tuple[str, ...], budget: float) -> JSON:
+        if unreadable and args == ("hooklinesinker", "sessions", "--json"):
+            raise TimeoutError("native session report timed out")
+        return original_call(env, args, budget)
+
+    monkeypatch.setattr(spore_start, "native_command", flaky_call)
+    sleeps = 0
+
+    def advance(_: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        assert sleeps == 1
+        now[0] += cli.UNREADABLE_GRACE
+
+    monkeypatch.setattr(time, "sleep", advance)
+    assert cli.main(["spore", "start", "--wait", receipt]) == cli.UNREADABLE
+    assert sleeps == 1
+    assert "same receipt" in capsys.readouterr().err
+
+    # Once Hooklinesinker recovers and the worker answers, the same receipt becomes ready.
+    unreadable = False
+    site.append_reply()
+    monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("unexpected poll after ready"))
+    assert cli.main(["spore", "start", "--wait", receipt]) == 0
+    ready = json.loads(capsys.readouterr().out)
+    assert ready["state"] == "ready" and ready["session"] == site.session

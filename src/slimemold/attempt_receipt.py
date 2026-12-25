@@ -7,7 +7,7 @@ from typing import Literal
 from uuid import uuid4
 
 from slimemold.attempt_origin import OriginStart, stored
-from slimemold.attempt_readiness import envelope, rejected_push
+from slimemold.attempt_readiness import UnreadableReport, envelope, rejected_push, require_clean
 from slimemold.clock_io import JSON, rows
 from slimemold.leftover_sessions import Generation
 
@@ -21,6 +21,12 @@ CREATE TABLE IF NOT EXISTS attempt_receipt_exchanges (
     answered INTEGER NOT NULL CHECK (answered IN (0,1)),
     failure TEXT,
     CHECK (delivered=0 OR (message_id IS NOT NULL AND pin='present'))
+) STRICT
+"""
+DEADLINE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_receipt_deadlines (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempt_receipt_exchanges(attempt_id),
+    deadline INTEGER NOT NULL CHECK (deadline > 0)
 ) STRICT
 """
 STAMP = re.compile(
@@ -58,6 +64,7 @@ class Exchange:
     delivered: bool = False
     answered: bool = False
     failure: Failure | None = None
+    deadline: int | None = None
 
     def terminal(self) -> bool:
         return self.failure is not None or (self.delivered and self.answered)
@@ -70,6 +77,18 @@ class Progress:
     session: str | None
     process: Generation | None
     exchange: Exchange
+
+
+def saved_deadline(db: sqlite3.Connection, attempt: str) -> int | None:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempt_receipt_deadlines'"
+    ).fetchone():
+        return None
+    row = db.execute(
+        "SELECT deadline FROM attempt_receipt_deadlines WHERE attempt_id=?",
+        (attempt,),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
 
 
 def find_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
@@ -89,16 +108,56 @@ def find_exchange(db: sqlite3.Connection, attempt: str) -> Exchange | None:
         bool(delivered),
         bool(answered),
         Failure(failure) if failure is not None else None,
+        saved_deadline(db, attempt),
     )
 
 
-def create_exchange(db: sqlite3.Connection, attempt: str) -> Exchange:
-    exchange = Exchange(uuid4().hex)
+def create_exchange(
+    db: sqlite3.Connection, attempt: str, *, deadline: int | None = None
+) -> Exchange:
+    db.execute(SCHEMA)
+    exchange = Exchange(uuid4().hex, deadline=deadline)
     db.execute(
         "INSERT INTO attempt_receipt_exchanges VALUES (?,?,NULL,'unknown',0,0,NULL)",
         (attempt, exchange.challenge),
     )
     return exchange
+
+
+def require_board(board: JSON | None) -> JSON:
+    if board is None:
+        raise UnreadableReport("callboard who returned no response")
+    data = envelope(board, ("callboard", "who"))
+    try:
+        rows(data, "participants")
+    except ValueError as exc:
+        raise UnreadableReport(str(exc)) from exc
+    return data
+
+
+def require_message(reply: JSON | None, *, sends: bool) -> JSON:
+    action = "send" if sends else "status"
+    if reply is None:
+        raise UnreadableReport(f"bellhop {action} returned no response")
+    if sends and rejected_push(reply):
+        warnings = reply.get("warnings", [])
+        if not isinstance(warnings, list):
+            raise UnreadableReport("incomplete bellhop send response")
+        require_clean("bellhop send", "warnings", warnings)
+    else:
+        envelope(reply, ("bellhop", action))
+    if sends:
+        msg = reply.get("message")
+        if not isinstance(msg, dict):
+            raise UnreadableReport("incomplete bellhop send response")
+        return msg
+    try:
+        messages = rows(reply, "messages")
+    except ValueError as exc:
+        raise UnreadableReport(str(exc)) from exc
+    if len(messages) != 1:
+        raise UnreadableReport("incomplete bellhop status response")
+    return messages[0]
 
 
 def joined(origin: OriginStart, board: JSON | None) -> bool:
@@ -247,6 +306,13 @@ def save(db: sqlite3.Connection, attempt: str, previous: Exchange, exchange: Exc
             attempt,
         ),
     )
+    if exchange.deadline is not None and exchange.deadline != previous.deadline:
+        db.execute(DEADLINE_SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_receipt_deadlines (attempt_id, deadline) VALUES (?,?) "
+            "ON CONFLICT(attempt_id) DO UPDATE SET deadline=excluded.deadline",
+            (attempt, exchange.deadline),
+        )
     return exchange
 
 
@@ -254,4 +320,5 @@ def progress(origin: OriginStart, exchange: Exchange) -> Progress:
     state: Literal["waiting", "ready", "failed"] = (
         "failed" if exchange.failure else "ready" if exchange.terminal() else "waiting"
     )
-    return Progress(state, origin.deadline, origin.session, origin.process, exchange)
+    deadline = exchange.deadline if exchange.deadline is not None else origin.deadline
+    return Progress(state, deadline, origin.session, origin.process, exchange)
