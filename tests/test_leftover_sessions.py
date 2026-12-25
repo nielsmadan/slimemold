@@ -1698,3 +1698,60 @@ def test_finished_worker_with_partial_processes_or_end_record_stays_an_issue(
         "findings": [],
     }
     assert leftover_alerts.complete_alerts(contradictory) is None
+
+
+def test_accepted_finished_worker_uses_acceptance_time_for_six_hour_grace(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = datetime.fromtimestamp(NOW - 10 * 3600, UTC)
+    worker = Worker(fleet.clock, "pi", monkeypatch, first_process=(20, started))
+    worker.deadline = NOW - 10 * 3600 + 60
+    fleet.table.update(worker.table)
+    receipt = finish_worker(worker, monkeypatch)
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS attempt_acceptances ("
+            "attempt_id TEXT PRIMARY KEY, lead TEXT NOT NULL, accepted_at INTEGER NOT NULL, "
+            "outcome TEXT NOT NULL, evidence TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO attempt_acceptances VALUES (?,?,?,?,?)",
+            (worker.attempt, "lead", NOW - 300, "accepted", "fixture"),
+        )
+    assert fleet.inspect(now=NOW) == {"status": "ok", "issues": [], "findings": []}
+
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_acceptances SET accepted_at=? WHERE attempt_id=?",
+            (NOW - 7 * 3600, worker.attempt),
+        )
+    after = fleet.inspect(now=NOW)
+    assert after["status"] == "ok"
+    assert after["issues"] == []
+    findings = after["findings"]
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    assert findings[0]["reason"] == "finished"
+    assert findings[0]["finish_receipt"] == receipt
+
+
+def test_finished_worker_without_acceptance_table_uses_fallback_grace(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    receipt = finish_worker(worker, monkeypatch)
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute("DROP TABLE IF EXISTS attempt_acceptances")
+    assert fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE - 1) == {
+        "status": "ok",
+        "issues": [],
+        "findings": [],
+    }
+    after = fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE)
+    assert after["status"] == "ok"
+    assert after["issues"] == []
+    findings = after["findings"]
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    assert findings[0]["reason"] == "finished"
+    assert findings[0]["finish_receipt"] == receipt

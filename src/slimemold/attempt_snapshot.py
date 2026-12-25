@@ -230,6 +230,16 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_finishes" in tables
         else {}
     )
+    acceptances = (
+        {
+            attempt: positive_int(accepted_at)
+            for attempt, accepted_at in db.execute(
+                "SELECT attempt_id,accepted_at FROM attempt_acceptances"
+            )
+        }
+        if "attempt_acceptances" in tables
+        else {}
+    )
     exits = (
         {r[0] for r in db.execute("SELECT finish_receipt FROM attempt_exits")}
         if "attempt_exits" in tables
@@ -272,7 +282,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             "lead": lead,
             "attempt": attempt,
             "state": state,
-            "state_at": None,
+            "state_at": acceptances.get(attempt) if state == "finish_requested" else None,
             "start_marked": start is not None,
             "start": start,
             "readiness": outcome,
