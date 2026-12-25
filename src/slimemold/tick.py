@@ -1,6 +1,6 @@
 import signal
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -24,6 +24,7 @@ from slimemold.schedule import (
 
 EXIT_WAIT = 270
 POLL_CAP = 12
+NOT_CONFIRMED = "fresh live session not confirmed"
 JOB_ERRORS = (ValueError, KeyError, OSError, RuntimeError)
 LocalTime = Callable[[float], datetime]
 
@@ -38,7 +39,7 @@ class Backend(Protocol):
     def post(
         self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]
     ) -> str: ...
-    def notify(self, old: str, key: str, message: str) -> None: ...
+    def notify(self, old: str, key: str, message: str) -> object: ...
     def launch(self, slot: Slot, intent: Intent) -> None: ...
 
 
@@ -46,13 +47,19 @@ class Teardown(Protocol):
     def gone(self, generation: CodexGeneration) -> bool: ...
 
 
+def not_gone(prior: Intent, teardown: Teardown, view: Snapshot) -> bool:
+    return (
+        prior.old in view.seen
+        or (prior.generation is not None and not teardown.gone(prior.generation))
+        or (view.codex and prior.lacks_generation)
+    )
+
+
 def unfinished_restart(
     journal: Journal, teardown: Teardown, agent: str, view: Snapshot, apart_from: Slot | None = None
 ) -> bool:
     return any(
-        prior.old in view.seen
-        or (prior.generation is not None and not teardown.gone(prior.generation))
-        or (view.codex and prior.lacks_generation)
+        not_gone(prior, teardown, view)
         for prior in journal.pending_restarts(agent, apart_from=apart_from)
     )
 
@@ -152,6 +159,18 @@ def choose(
     return slot
 
 
+def due_restarts(
+    agent: str, jobs: Sequence[Job], journal: Journal, now: float, localtime: LocalTime
+) -> list[Slot]:
+    return [
+        slot
+        for job in jobs
+        if job.agent == agent and job.action == "restart"
+        for slot in candidates(job, now, localtime)
+        if not journal.fired(slot)
+    ]
+
+
 def in_window(slot: Slot, now: float) -> bool:
     return (slot.minute - WINDOW) * 60 <= now < slot.expires
 
@@ -165,10 +184,15 @@ class Work:
 
 
 Observe = Callable[[Slot, dict[str, object], float | None], None]
+Asked = Callable[[float], Sequence[Slot]]
 
 
 def unobserved(slot: Slot, phase: dict[str, object], at: float | None) -> None:
     return None
+
+
+def nothing_asked(now: float) -> Sequence[Slot]:
+    return ()
 
 
 @dataclass(frozen=True)
@@ -177,6 +201,7 @@ class Dispatch:
     backend: Backend
     wait: Wait = Wait()
     observe: Observe = unobserved
+    asked: Asked = nothing_asked
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -279,7 +304,7 @@ class Dispatch:
             self.backend.launch(slot, intent)
             decision = classify(slot, intent, self.inspect(slot, intent))
             if decision.status == "start":
-                return Outcome("deferred", "fresh live session not confirmed")
+                return Outcome("deferred", NOT_CONFIRMED)
         if decision.session_id is not None:
             self.journal.finish(slot, decision.session_id)
         return decision
@@ -377,6 +402,21 @@ class TickClock:
     localtime: LocalTime = datetime.fromtimestamp
 
 
+def take(slot: Slot, dispatch: Dispatch, clock: TickClock, log: Log, *, apply: bool) -> Work | None:
+    log.due += 1
+    try:
+        dispatch.backend.check_recipient(slot.job.agent)
+        result = dispatch.begin(slot, clock.now) if apply else Outcome("preview")
+    except UncertainGeneration as exc:
+        result = Outcome("deferred", str(exc))
+    except JOB_ERRORS as exc:
+        result = Outcome("error", str(exc))
+    if isinstance(result, Work):
+        return result
+    log.slot(slot, result)
+    return None
+
+
 def plan_tick(
     jobs: list[Job],
     dispatch: Dispatch,
@@ -394,21 +434,40 @@ def plan_tick(
         except JOB_ERRORS as exc:
             log.problem("bad-slot", f"{job.agent}: {exc}")
             continue
-        if slot is None:
-            continue
-        log.due += 1
-        try:
-            dispatch.backend.check_recipient(job.agent)
-            result = dispatch.begin(slot, clock.now) if apply else Outcome("preview")
-        except UncertainGeneration as exc:
-            result = Outcome("deferred", str(exc))
-        except JOB_ERRORS as exc:
-            result = Outcome("error", str(exc))
-        if isinstance(result, Work):
-            work.append(result)
-        else:
-            log.slot(slot, result)
+        if slot is not None and (begun := take(slot, dispatch, clock, log, apply=apply)):
+            work.append(begun)
     return work
+
+
+def settle(work: Work, dispatch: Dispatch, clock: TickClock, log: Log) -> Outcome:
+    try:
+        result = dispatch.reconcile(work, clock.now)
+    except JOB_ERRORS as exc:
+        result = Outcome("error", str(exc))
+    log.slot(work.slot, result)
+    return result
+
+
+def settle_asked(
+    work: Work, jobs: Sequence[Job], dispatch: Dispatch, clock: TickClock, log: Log
+) -> None:
+    result = settle(work, dispatch, clock, log)
+    if result.session_id is None:
+        return
+    agent = work.slot.job.agent
+    for slot in due_restarts(agent, jobs, dispatch.journal, clock.now(), clock.localtime):
+        dispatch.journal.finish(slot, result.session_id)
+        log.slot(slot, Outcome("fired", f"done by {work.slot.key}", result.session_id))
+
+
+def asked_work(dispatch: Dispatch, clock: TickClock, log: Log, *, apply: bool) -> list[Work]:
+    try:
+        slots = dispatch.asked(clock.now())
+    except (OSError, ValueError) as exc:
+        log.write({"event": "restart-record", "status": "ignored", "reason": str(exc)})
+        return []
+    begun = [take(slot, dispatch, clock, log, apply=apply) for slot in slots]
+    return [work for work in begun if work is not None]
 
 
 def tick(
@@ -429,13 +488,16 @@ def tick(
                     log.problem("prune-error", problem)
             for problem in invalid:
                 log.problem("bad-row", problem)
-            work = plan_tick(jobs, dispatch, clock, log, apply=apply)
+            asked = asked_work(dispatch, clock, log, apply=apply)
+            for ready in (one for one in asked if one.deadline is None):
+                settle_asked(ready, jobs, dispatch, clock, log)
+            waiting = {one.slot.key: one for one in asked if one.deadline is not None}
+            work = [*waiting.values(), *plan_tick(jobs, dispatch, clock, log, apply=apply)]
             for pending in dispatch.wait_for_exits(work, log.slot, clock.now):
-                try:
-                    result = dispatch.reconcile(pending, clock.now)
-                except JOB_ERRORS as exc:
-                    result = Outcome("error", str(exc))
-                log.slot(pending.slot, result)
+                if pending.slot.key in waiting:
+                    settle_asked(pending, jobs, dispatch, clock, log)
+                else:
+                    settle(pending, dispatch, clock, log)
     except BusyError as exc:
         log.write(
             {

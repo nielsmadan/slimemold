@@ -79,6 +79,10 @@ workflow call, covered by `tests/test_release.py`.
   which it holds for the start and its wait. `cycle_force.py` is the only code that ends another
   session by force (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
   which `alerts.py` turns into a message.
+- Restart now: `restart.py` is `slimemold restart`, over the scheduled restart's own `tick.Dispatch` and the
+  forced end of `cycle_force.py`; it holds the cycle lock throughout and the tick lock for one group at a
+  time. `restart_record.py` is its record (`restart.json`), from which `tick.py` finishes a restart whose
+  command died; nothing goes into the journal's own files, so that earlier builds still read them.
 - Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
   completed turn into a new private directory, without touching the session, and returns the session
   ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry

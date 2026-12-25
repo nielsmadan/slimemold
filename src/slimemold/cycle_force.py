@@ -52,6 +52,24 @@ Table = Mapping[int, Process]
 Member = tuple[int, str]
 
 
+def unpaused(pause: StartDecision) -> str | None:
+    if pause.decision == "paused":
+        return None
+    if pause.decision == "unavailable":
+        return f"the pause could not be checked ({plain(pause.reason)}); run this again"
+    return "starts are no longer paused; set the pause again, then run this again"
+
+
+@dataclass(frozen=True)
+class Manner:
+    word: str
+    name: str
+    previous: str
+
+
+SHUTDOWN = Manner("shutdown", NAME, PREVIOUS)
+
+
 @dataclass(frozen=True)
 class Edges:
     look: Look
@@ -62,6 +80,7 @@ class Edges:
     unsaved: Callable[[], tuple[Sequence[str], Sequence[str]]]
     note: Callable[[Mapping[str, object]], None]
     own: int
+    barred: Callable[[StartDecision], str | None] = unpaused
 
 
 @dataclass(frozen=True)
@@ -70,6 +89,11 @@ class Forcing:
     directory: Path
     console: Console
     unseen: bool
+    manner: Manner = SHUTDOWN
+
+    @property
+    def path(self) -> Path:
+        return self.directory / self.manner.name
 
 
 @dataclass(frozen=True)
@@ -303,7 +327,7 @@ def stopped(record: Record) -> Record:
 
 
 def surviving(cycle_id: str, forcing: Forcing) -> tuple[dict[str, str], str | None]:
-    path = forcing.directory / NAME
+    path = forcing.path
     found = load(path)
     if found is None or found.id != cycle_id:
         return {}, None
@@ -322,18 +346,10 @@ def surviving(cycle_id: str, forcing: Forcing) -> tuple[dict[str, str], str | No
         for before, done in zip(earlier.entries, after.entries, strict=True):
             if before == done:
                 continue
-            unwritten = noted(forcing.edges, forced_event(cycle_id, after, done))
+            unwritten = noted(forcing.edges, forced_event(cycle_id, after, done, forcing.manner))
             if unwritten is not None:
                 return said, f"{UNNOTED}: {unwritten}"
     return said, None
-
-
-def unpaused(pause: StartDecision) -> str | None:
-    if pause.decision == "paused":
-        return None
-    if pause.decision == "unavailable":
-        return f"the pause could not be checked ({plain(pause.reason)}); run this again"
-    return "starts are no longer paused; set the pause again, then run this again"
 
 
 def refusal(item: Asked, binding: Binding, table: Table) -> str | None:
@@ -403,7 +419,7 @@ def placed(
 
 
 def bound(item: Asked, edges: Edges) -> Bound | Left | Gone:
-    if problem := unpaused(edges.pause()):
+    if problem := edges.barred(edges.pause()):
         return Left(problem)
     bindings, table = edges.look()
     if seen(item, table) == "ended":
@@ -614,12 +630,15 @@ def kept(path: Path, record: Record, current: Run, added: Entry | None = None) -
     save(path, replace(record, runs=(*record.runs, last)))
 
 
-def begun(path: Path, cycle_id: str, console: Console) -> Record:
+def begun(forcing: Forcing, cycle_id: str) -> Record:
+    path, manner = forcing.path, forcing.manner
     found = load(path)
     if found is None or found.id == cycle_id:
         return found or Record(cycle_id)
-    path.replace(path.with_name(PREVIOUS))
-    console.say(f"The record of forced ends of shutdown {found.id[:8]} is now {PREVIOUS}.")
+    path.replace(path.with_name(manner.previous))
+    forcing.console.say(
+        f"The record of forced ends of {manner.word} {found.id[:8]} is now {manner.previous}."
+    )
     return Record(cycle_id)
 
 
@@ -627,7 +646,9 @@ def rung_of(shown_for: int | None) -> Literal["confirmed", "unseen"]:
     return "confirmed" if shown_for is not None and shown_for >= FORCE_AFTER else "unseen"
 
 
-def forced_event(cycle_id: str, current: Run, done: Entry) -> dict[str, object]:
+def forced_event(
+    cycle_id: str, current: Run, done: Entry, manner: Manner = SHUTDOWN
+) -> dict[str, object]:
     return {
         "event": CYCLE_FORCED,
         "cycle": cycle_id,
@@ -641,6 +662,7 @@ def forced_event(cycle_id: str, current: Run, done: Entry) -> dict[str, object]:
         "closed": done.closed,
         "unsaved": list(current.unsaved),
         "unread_places": len(current.unread),
+        **({} if manner == SHUTDOWN else {"during": manner.word}),
     }
 
 
@@ -655,10 +677,10 @@ def noted(edges: Edges, event: Mapping[str, object]) -> str | None:
 def force_all(
     cycle_id: str, staying: Sequence[Staying], unanswered: str | None, forcing: Forcing
 ) -> frozenset[str]:
-    edges, console, path = forcing.edges, forcing.console, forcing.directory / NAME
+    edges, console, path = forcing.edges, forcing.console, forcing.path
     try:
         held, unread = edges.unsaved()
-        record = begun(path, cycle_id, console)
+        record = begun(forcing, cycle_id)
         current = Run(int(console.now()), forcing.unseen, tuple(held), tuple(unread))
         kept(path, record, current)
     except LOOK_ERRORS as exc:
@@ -684,7 +706,7 @@ def force_all(
         except (OSError, ValueError) as exc:
             console.say(f"{label(one.item)}: this outcome could not be recorded ({plain(exc)})")
         if done.outcome in ATTEMPTED:
-            unwritten = noted(edges, forced_event(cycle_id, current, done))
+            unwritten = noted(edges, forced_event(cycle_id, current, done, forcing.manner))
             if unwritten is not None:
                 console.say(
                     f"{label(one.item)}: this forced end could not be written to the run history "

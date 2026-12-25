@@ -30,6 +30,7 @@ CYCLE = r"[0-9a-f]{32}"
 SESSION = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}"
 LOCK_PAUSE = 0.05
 RUNGS = ("confirmed", "unseen")
+DURING = ("shutdown", "restart")
 LATEST = 2**32
 FORCED = {
     ("ended", True): "was ended by force: its pane was closed and its processes are gone",
@@ -160,7 +161,7 @@ def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
     cycle, agent, session = body.get("cycle"), body.get("agent"), body.get("session")
     shown, lines, unread = body.get("shown_for"), body.get("unsaved"), body.get("unread_places")
     status, closed, began = body.get("status"), body.get("closed"), body.get("began")
-    rung = body.get("rung")
+    rung, during = body.get("rung"), body.get("during", "shutdown")
     if not (
         isinstance(cycle, str)
         and re.fullmatch(CYCLE, cycle)
@@ -173,6 +174,7 @@ def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
         and (status, closed) in FORCED
         and isinstance(rung, str)
         and rung in RUNGS
+        and during in DURING
         and type(began) is int
         and 0 <= began < LATEST
         and type(unread) is int
@@ -189,7 +191,7 @@ def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
     )
     when = datetime.fromtimestamp(began, UTC)
     text = (
-        f"{agent} ({session[:8]}) {FORCED[status, closed]} (shutdown {cycle[:8]}, "
+        f"{agent} ({session[:8]}) {FORCED[status, closed]} ({during} {cycle[:8]}, "
         f"{when:%Y-%m-%d %H:%M} UTC). Rung: {rung}; {notice}. {unsaved_words(lines, unread)} "
         "Find out why it did not leave."
     )

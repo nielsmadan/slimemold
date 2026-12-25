@@ -185,6 +185,9 @@ class Journal:
             json.dumps({"session_id": sid, "target_minute": slot.minute}) + "\n",
             durable=True,
         )
+        self.withdraw(slot)
+
+    def withdraw(self, slot: Slot) -> None:
         self.file("pending", slot).unlink(missing_ok=True)
         self.file(HARNESS, slot).unlink(missing_ok=True)
 
