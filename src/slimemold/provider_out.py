@@ -8,6 +8,7 @@ from slimemold.files import read_file, replace_file
 from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengths
 from slimemold.placement import Seat, place
 from slimemold.provider_record import Outage, Record, load, lock, outages, save, spoken
+from slimemold.provider_return import keep
 from slimemold.sync import Settings, load_settings, render
 
 SYNCED = "provider-out.synced"
@@ -151,10 +152,11 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             # Until the entries are written, an agent on either list may be without a command.
             both = {**after.waiting, **before.waiting}
             moved = {**before.moved, **after.moved}
-            save(directory, Record(after.out, moved, both, after.returned))
+            save(directory, Record(after.out, moved, both, after.returned, unfinished=True))
         if deliberate:
             replace_file(directory / SYNCED, found + "\n")
         rendering.write()
+        keep(directory, settings, agents)
         if before != after or after.empty:
             save(directory, after)
         return Synced(agents, before, after)

@@ -963,8 +963,9 @@ def test_status_says_that_a_provider_is_back_but_its_agents_are_not_yet(
     waits(staffed.installed.home / ".config/slimemold", "birch", until=2000)
     assert provider(staffed, "status") == 0
     ended = datetime.fromtimestamp(2000).strftime("%Y-%m-%d %H:%M")
+    puts_back = "the clock's next run or `slimemold sync` puts its agents back."
     assert capsys.readouterr().out.splitlines() == [
-        f"openai was out until {ended}; the next `slimemold sync` puts its agents back.",
+        f"openai was out until {ended}; {puts_back}",
         "birch (running on claude): cannot start, waits for openai",
     ]
 

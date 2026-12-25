@@ -347,8 +347,8 @@ agents, not only the first. Without the file, all agents of the provider wait.
   of them, give or take one.
 - If no provider of the table is left, it waits.
 
-Whenever a provider goes out or comes back, the shares are made even again, and as many agents as
-possible keep their place. With three providers of which two are out, everybody runs on the third. When
+Whenever a provider goes out or comes back, the shares are made even again, and agents keep their place
+as far as the shares allow. With three providers of which two are out, everybody runs on the third. When
 one of the two returns, it gets its own agents back and half of those of the other. As long as the same
 providers are out, nobody changes: a new agent goes where fewest of its row are.
 
@@ -377,7 +377,9 @@ Pi serves several providers. If an agent has two of them on Pi and one is out, a
 than the outage may be on either: it is named with the command that restarts it, and not asked. An agent
 that was just starting on a provider that is out is named too; run the command again for it.
 
-An agent that waited for another provider whose time is over by now is started as with `back`.
+An agent that waited for another provider whose time is over by now is started as with `back`. Both
+commands also start an agent that is down because an earlier run, or a `restart`, was interrupted after
+its session had exited, whichever provider it is on.
 
 If a moved agent does not come back, the groups after it are left alone, since its new place may not
 work at all.
@@ -432,9 +434,34 @@ is out:
 - `slimemold dispatch` and `slimemold spore start` refuse a profile on that provider and name the
   profiles that can be used. A worker that is already running goes on.
 
-Once the time is over, profiles can be used again at once. An agent can start again after the next
-`slimemold sync` or `slimemold provider back`, which put its entry back and remove the file when nothing
-is out any more.
+**When the time is over,** everybody goes back without a command. Profiles can be used again at once, and
+the clock's next `tick --apply` puts the entries of the agents back. It interrupts nobody:
+
+- An agent on another provider changes when it starts next, such as at its daily restart.
+- An agent that waited is started right away if messages wait for it in Bellhop. Otherwise it starts at
+  its next time in the schedule. If Bellhop does not say how many messages wait, an agent without a
+  time in the schedule is started right away too.
+- A start that Bellhop refuses is tried again at each run. One that was accepted and then failed is
+  tried again within half an hour: until then Bellhop answers the repeated request with the first one.
+- If another provider is still out, its agents are shared out again, as after `provider back`.
+
+The clock reads no definitions for this. It uses `provider-out.sides.json`, beside the record, in which
+each `sync`, `out` and `back` keeps the row of every agent and its entry for each provider. So a
+definition or a table that has changed since then, or is broken, keeps nobody on the wrong provider and
+is not put into effect unseen: the agent goes back on the definition of the last sync. If that file is
+missing or damaged, the agents stay where they are and the run fails with what helps, `slimemold sync`.
+A failure that lasts is recorded at every run, but fails only one run in half an hour, so that it does
+not send an [alert](#alerts) every minute.
+
+The clock also finishes a `sync`, `out` or `back` that was cut short before it had written the entries,
+from the same file, so with the definitions of the last `sync` that was completed. It asks no session to
+exit: run `out` again for that.
+
+While the clock is [paused](#service-pause), the return waits too. `slimemold log` shows it as
+`provider-return` events. A `sync` or `provider back` run after the time does the same for the entries.
+
+While a provider is out, the daily digest has a line with its name, the time and the agents that moved
+or wait, and [`slimemold work --json`](#open-work) has them under `providers`.
 
 While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
@@ -449,7 +476,9 @@ can write the file or run a harness itself.
 An older build ignores `strengths.toml`, so every agent of a provider that is out waits there, and it
 refuses a definition that has `strength`. Before you roll back past this build, run
 `slimemold provider back` for every provider that is out, take `strength` out of the definitions, run
-`slimemold sync`, and remove `provider-out.json` if it is still there. If the clock's
+`slimemold sync`, and remove `provider-out.json` if it is still there. A build that knows
+`strengths.toml` but not `provider-out.sides.json` needs none of this, but returns nobody by itself:
+run `slimemold sync` there after the time. If the clock's
 state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older
 build does not read it.
 
@@ -1540,6 +1569,8 @@ slimemold work --json
 ```
 
 Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
+
+`providers` says which [providers are out](#when-a-provider-runs-out): `out` lists each with `provider`, `until`, `since` and `by`, and `moved` and `waiting` name the agents on their alternative and those that cannot start. Its `status` is `ok`, or `unreadable` with `null` for the rest.
 
 ### Sources
 

@@ -38,6 +38,8 @@ class Record:
     moved: Mapping[str, str] = field(default_factory=dict)
     waiting: Mapping[str, Sequence[str]] = field(default_factory=dict)
     returned: Sequence[str] = ()
+    unfinished: bool = False
+    failed_in: int = 0
 
     @property
     def empty(self) -> bool:
@@ -80,13 +82,16 @@ def decode(text: str) -> Record:
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise ValueError("written by another version of this command")
     out, moved, waiting = (table(data, key) for key in ("out", "moved", "waiting"))
-    returned = data.get("returned", [])
+    returned, unfinished = data.get("returned", []), data.get("unfinished", False)
+    failed_in = data.get("failed_in", 0)
     waits = {name: value for name, value in waiting.items() if isinstance(value, list) and value}
     named = [*out, *moved.values(), *(provider for value in waits.values() for provider in value)]
     if (
         waits.keys() != waiting.keys()
         or not all(map(valid_provider, named))
         or not isinstance(returned, list)
+        or type(unfinished) is not bool
+        or type(failed_in) is not int
         or not all(map(valid_name, (*moved, *waiting, *returned)))
     ):
         raise ValueError("unexpected contents")
@@ -95,6 +100,8 @@ def decode(text: str) -> Record:
         {name: str(provider) for name, provider in moved.items()},
         waits,
         tuple(returned),
+        unfinished,
+        failed_in,
     )
 
 
@@ -121,14 +128,18 @@ def save(directory: Path, record: Record) -> None:
         replace_file(directory / NAME, encode(record), durable=True)
 
 
+class Busy(ValueError):
+    pass
+
+
 @contextmanager
-def lock(directory: Path) -> Iterator[None]:
+def lock(directory: Path, wait: float | None = None) -> Iterator[None]:
     fd = os.open(directory / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            acquire_lock(fd, LOCK_SECONDS)
+            acquire_lock(fd, LOCK_SECONDS if wait is None else wait)
         except BlockingIOError:
-            raise ValueError(f"another command is rendering from {directory}") from None
+            raise Busy(f"another command is rendering from {directory}") from None
         except OSError as exc:
             if exc.errno != errno.ENOTSUP:
                 raise
@@ -152,5 +163,8 @@ def hold(directory: Path, agent: str, now: float) -> str | None:
         return None
     active = record.active(now)
     if any(name not in active for name in providers):
-        return "its provider is back, but it can start only after the next `slimemold sync`"
+        return (
+            "its provider is back, and it can start once the clock has put it back; "
+            "`slimemold sync` does that at once"
+        )
     return f"it waits for its provider: {outages(providers, active)}"

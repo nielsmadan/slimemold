@@ -109,6 +109,7 @@ class Sources:
     recovery_notices: tuple[str, ...] = ()
     recovery_seen: tuple[str, ...] = ()
     waiting: Mapping[str, Any] | None = None
+    outage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -465,6 +466,9 @@ def stalled_lines(rows: Sequence[Overdue] | None, room: int) -> list[str]:
     return shown
 
 
+OUTAGE_ROOM = 400
+
+
 def progress_part(sources: Sources, now: datetime, scale: float = 1.0) -> list[str]:
     pulls, tasks = sources.standing, sources.stalled
     pull_part = pulls is None or bool(pulls)
@@ -566,6 +570,7 @@ def fitted_messages(
             ),
         )
         return [
+            [] if sources.outage is None else [cut(sources.outage, OUTAGE_ROOM)],
             *board,
             following,
             updates_part(updates, now, share(UPDATES_ROOM)),
