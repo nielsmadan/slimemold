@@ -370,16 +370,22 @@ def test_concurrent_record_session_under_launch_lock_is_not_clobbered(
 
     lock_acquired = Event()
     release_lock = Event()
+    record_scanned = Event()
     real_read = launch_records.read_member
 
     def slow_read(path: Path) -> dict[str, object]:
         data = real_read(path)
         lock_acquired.set()
-        release_lock.wait(timeout=2)
+        release_lock.wait(timeout=10)
         return data
 
     monkeypatch.setattr(launch_records, "read_member", slow_read)
-    monkeypatch.setattr(antigravity_ends, "processes", lambda: {os.getpid(): proc()})
+
+    def processes_after_scan() -> dict[int, Process]:
+        record_scanned.set()
+        return {os.getpid(): proc()}
+
+    monkeypatch.setattr(antigravity_ends, "processes", processes_after_scan)
 
     # Hold launch_lock in a background thread while record_session adds session_id.
     updater = Thread(
@@ -394,6 +400,7 @@ def test_concurrent_record_session_under_launch_lock_is_not_clobbered(
         target=lambda: results.append(antigravity_ends.reconcile(launches_dir, app_home, OBSERVED))
     )
     reconciler.start()
+    assert record_scanned.wait(timeout=5)
     release_lock.set()
     updater.join(timeout=5)
     reconciler.join(timeout=5)
