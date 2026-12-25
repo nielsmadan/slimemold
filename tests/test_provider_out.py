@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from cycle_wire import Fleet
-from provider_fixture import NOT_BACK, SHOWN, UNTIL, WAITS, outages, record, waits
+from provider_fixture import NOT_BACK, SHOWN, UNTIL, WAITS, outages, record, strengths, waits
 from slimemold import (
     attach_start,
     cli,
@@ -26,9 +26,9 @@ from slimemold.cycle_start import DONE, WAITING, start
 from slimemold.files import acquire_lock
 from slimemold.layout import Engine, parse_agent
 from slimemold.nudge import NudgeSettings, State, decide
-from slimemold.provider_out import Waiting, choice, refusal, sync_available
+from slimemold.provider_out import refusal, sync_available
 from slimemold.provider_record import NAME, Record, hold, load
-from slimemold.provider_switch import RUNS_ON, on_own_side
+from slimemold.provider_switch import RUNS_ON, on_blocked
 from slimemold.queries import outcome_class
 from slimemold.spore_start import valid_profiles
 from slimemold.store import NAME as HISTORY
@@ -44,49 +44,17 @@ from test_tick import EMPTY, LIVE, TickCase, case
 __all__ = ["board", "case", "config", "desk", "fleet"]
 
 OWN = 'harness = "codex"\nmodel = "gpt"\neffort = "high"\n'
-CLAUDE = '[alternative]\nharness = "claude"\nmodel = "opus"\neffort = "max"\n'
-PI = '[alternative]\nharness = "pi"\nmodel = "router/vendor/opus"\neffort = "low"\n'
+BARE = OWN.replace('"gpt"', '"plain"')
+ROWLESS = (
+    "No single row of strengths.toml fits: birch, cedar. They wait when their provider is out; "
+    "name a row with `strength` in agent.toml."
+)
+STRONG = "openai gpt high, anthropic opus max"
 PROFILES = {
     "small": Engine("codex", "mini", "low"),
     "large": Engine("claude", "opus", "high"),
     "native": Engine("antigravity", "pro", "high"),
 }
-
-
-@pytest.mark.parametrize(
-    ("alternative", "out", "expected"),
-    [
-        (CLAUDE, (), Engine("codex", "gpt", "high")),
-        (CLAUDE, ("anthropic",), Engine("codex", "gpt", "high")),
-        (CLAUDE, ("openai",), Engine("claude", "opus", "max")),
-        (PI, ("openai", "vendor"), Engine("pi", "router/vendor/opus", "low")),
-        ("", ("openai",), Waiting(("openai",))),
-        (PI, ("openai", "router"), Waiting(("openai", "router"))),
-    ],
-)
-def test_an_agent_runs_on_the_first_side_whose_provider_is_not_out(
-    alternative: str, out: tuple[str, ...], expected: Engine | Waiting
-) -> None:
-    assert choice(parse_agent("alder", OWN + alternative, []), out) == expected
-
-
-@pytest.mark.parametrize(
-    ("alternative", "error"),
-    [
-        ('alternative = "claude"\n', "expected a table of harness, model and effort"),
-        (CLAUDE.replace('effort = "max"\n', ""), "expected a table of harness, model and effort"),
-        (CLAUDE + 'cwd = "/srv"\n', "expected a table of harness, model and effort"),
-        (CLAUDE.replace('"claude"', '"other"'), "alternative: unknown harness: 'other'"),
-        (PI.replace("router/vendor/opus", "opus"), "alternative: Pi model must include"),
-        (CLAUDE.replace('"claude"', '"codex"'), "is on the agent's own provider, openai"),
-        (PI.replace("router/", "openai/"), "is on the agent's own provider, openai"),
-    ],
-)
-def test_an_alternative_is_one_complete_side_on_another_provider(
-    alternative: str, error: str
-) -> None:
-    with pytest.raises(ValueError, match=error):
-        parse_agent("alder", OWN + alternative, [])
 
 
 def synced(config: Path) -> dict[str, dict[str, object]]:
@@ -100,8 +68,9 @@ def test_sync_renders_the_side_in_use_and_puts_everybody_back_afterwards(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = config.parent
-    save(base / "agents/alder/agent.toml", OWN + CLAUDE)
-    save(base / "agents/birch/agent.toml", OWN)
+    save(base / "agents/alder/agent.toml", OWN)
+    strengths(base / "agents", strong=STRONG)
+    save(base / "agents/birch/agent.toml", BARE)
     save(base / "agents/cedar/agent.toml", OWN.replace("codex", "claude"))
     homes = {
         "CODEX_HOME": str(base / "harness/codex"),
@@ -135,22 +104,24 @@ def test_sync_renders_the_side_in_use_and_puts_everybody_back_afterwards(
     assert load(base) == Record(outages("openai"), {"alder": "anthropic"}, {"birch": ["openai"]})
     assert capsys.readouterr().out.splitlines() == [
         "Synced 3 agents: alder, birch, cedar",
-        "On their alternative while a provider is out: alder",
+        "On another provider while their own is out: alder (anthropic)",
         "Cannot start while a provider is out: birch",
+        ROWLESS,
     ]
 
     record(base, "openai", until=2000, moved={"alder": "anthropic"}, waiting={"birch": ["openai"]})
     capsys.readouterr()
     assert synced(config) == before
     assert not (base / NAME).exists()
-    assert capsys.readouterr().out.splitlines()[1:] == ["Back on their own provider: alder, birch"]
+    assert capsys.readouterr().out.splitlines()[1] == "Back on their own provider: alder, birch"
 
 
 def test_a_sync_refused_before_it_writes_leaves_the_record_as_it_was(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = config.parent
-    save(base / "agents/alder/agent.toml", OWN + CLAUDE)
+    save(base / "agents/alder/agent.toml", OWN)
+    strengths(base / "agents", strong=STRONG)
     synced(config)
     record(base, "openai")
     config.write_text(
@@ -221,12 +192,10 @@ def test_a_deleted_agent_is_not_reported_as_back(
     assert capsys.readouterr().out.splitlines()[1:] == ["Back on their own provider: alder"]
 
 
-def test_an_alternative_on_codex_gets_its_server_command_and_home(config: Path) -> None:
+def test_a_place_on_codex_gets_its_server_command_and_home(config: Path) -> None:
     base = config.parent
-    save(
-        base / "agents/alder/agent.toml",
-        OWN.replace("codex", "claude") + CLAUDE.replace("claude", "codex"),
-    )
+    save(base / "agents/alder/agent.toml", OWN.replace("codex", "claude"))
+    strengths(base / "agents", strong="openai opus max, anthropic gpt high")
     record(base, "anthropic")
     entry = synced(config)["alder"]
     assert entry["harness"] == "codex"
@@ -239,10 +208,11 @@ def test_an_alternative_on_codex_gets_its_server_command_and_home(config: Path) 
     ]
 
 
-def test_an_alternative_needs_the_home_of_its_harness(
+def test_every_harness_of_a_row_needs_its_home(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    save(config.parent / "agents/alder/agent.toml", OWN + CLAUDE)
+    save(config.parent / "agents/alder/agent.toml", OWN)
+    strengths(config.parent / "agents", strong=STRONG)
     config.write_text(
         "\n".join(line for line in config.read_text().splitlines() if "claude" not in line)
     )
@@ -499,9 +469,9 @@ def home() -> Path:
     return Path.home() / ".config/slimemold"
 
 
-def codex_agent(desk: Desk, more: str = "") -> Path:
+def codex_agent(desk: Desk) -> Path:
     directory = desk.installed.home / ".config/slimemold"
-    (directory / "agents/alder/agent.toml").write_text(OWN + more)
+    (directory / "agents/alder/agent.toml").write_text(OWN)
     return directory
 
 
@@ -619,8 +589,9 @@ def test_an_unreadable_record_is_removed_and_a_sync_puts_everybody_back(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     base = config.parent
-    save(base / "agents/alder/agent.toml", OWN + CLAUDE)
-    save(base / "agents/birch/agent.toml", OWN)
+    save(base / "agents/alder/agent.toml", OWN)
+    strengths(base / "agents", strong=STRONG)
+    save(base / "agents/birch/agent.toml", BARE)
     before = synced(config)
     record(base, "openai")
     synced(config)
@@ -841,8 +812,9 @@ def provider(desk: Desk, *args: str) -> int:
 
 @pytest.fixture
 def staffed(desk: Desk) -> Desk:
-    directory = codex_agent(desk, CLAUDE)
-    save(directory / "agents/birch/agent.toml", OWN)
+    directory = codex_agent(desk)
+    strengths(directory / "agents", strong=STRONG)
+    save(directory / "agents/birch/agent.toml", BARE)
     save(directory / "agents/cedar/agent.toml", OWN.replace("codex", "claude"))
     save(directory / "agents/spores/profiles.toml", profile_table(PROFILES))
     return desk
@@ -865,7 +837,7 @@ def test_status_without_a_record_says_that_nothing_is_out(
 
 RAN = {"harness": "claude", "verified": True}
 MOVED = {
-    "state": "alternative",
+    "state": "moved",
     "provider": "anthropic",
     "harness": "claude",
     "model": "opus",
@@ -886,7 +858,7 @@ def test_status_names_what_each_affected_agent_starts_on_and_which_profiles_are_
     assert provider(staffed, "status") == 0
     assert capsys.readouterr().out.splitlines() == [
         f"openai is out until {SHOWN} (since {SINCE}, recorded by alder).",
-        "alder (not running): starts on its alternative, claude opus max",
+        "alder (not running): starts on claude opus max",
         "birch (running on claude): cannot start, waits for openai",
         "New workers are refused on: small. Profiles that can be used: large, native.",
     ]
@@ -922,22 +894,23 @@ def test_the_preview_starts_from_what_was_rendered_last(
     assert provider(staffed, "out", "openai", "--until", SHOWN) == 0
     assert capsys.readouterr().out.splitlines()[1] == "No agent would change."
     assert provider(staffed, "out", "anthropic", "--until", SHOWN) == 0
-    assert capsys.readouterr().out.splitlines()[1:6] == [
+    assert capsys.readouterr().out.splitlines()[1:7] == [
+        "Would be asked to save and exit now, and started again:",
+        "  birch (running on claude): waiting -> codex plain high",
         "Would change at their next start:",
         "  alder (not running): claude opus max -> codex gpt high",
-        "  birch (running on claude): waiting -> codex gpt high",
         "Could not start until a provider is back:",
-        "  cedar (not running): has no alternative",
+        "  cedar (not running): has no row in strengths.toml",
     ]
 
 
-def test_the_preview_says_when_the_alternative_is_out_too(
+def test_the_preview_says_when_every_provider_of_the_row_is_out(
     staffed: Desk, capsys: pytest.CaptureFixture[str]
 ) -> None:
     record(staffed.installed.home / ".config/slimemold", "openai", moved={"alder": "anthropic"})
     assert provider(staffed, "out", "anthropic", "--until", SHOWN) == 0
     assert (
-        "  alder (not running): the provider of its alternative is out too"
+        "  alder (not running): every provider of its row is out"
         in capsys.readouterr().out.splitlines()
     )
 
@@ -957,16 +930,31 @@ def test_status_does_not_call_a_session_running_that_it_cannot_verify(
     assert "birch (not running): cannot start" in capsys.readouterr().out
 
 
+def side(harness: str, model: str) -> Engine:
+    return Engine(harness, model, "low")
+
+
 @pytest.mark.parametrize(
-    ("started", "own"), [(None, True), (999.0, True), (1000.0, True), (1001.0, False)]
+    ("harness", "started", "out", "blocked"),
+    [
+        ("codex", None, ("openai",), True),
+        ("codex", 1001.0, ("openai",), True),
+        ("codex", None, ("router", "anthropic"), False),
+        ("claude", 999.0, ("openai",), False),
+        ("pi", None, ("router",), None),
+        ("pi", 1000.0, ("router",), None),
+        ("pi", 1001.0, ("router",), False),
+        ("pi", 1001.0, ("router", "second"), True),
+        ("pi", 999.0, ("openai",), False),
+    ],
 )
-def test_with_one_harness_for_both_sides_the_start_tells_which_one_a_session_is_on(
-    started: float | None, own: bool
+def test_a_session_is_on_a_blocked_provider_only_if_that_is_certain(
+    harness: str, started: float | None, out: tuple[str, ...], blocked: bool | None
 ) -> None:
-    text = 'harness = "pi"\nmodel = "vendor/m"\neffort = "low"\n' + PI
-    agent = parse_agent("alder", text, [])
-    found = provider_plan.Fleet([agent], {}, {"alder": provider_plan.Session("pi", True, started)})
-    assert on_own_side(agent, found, Record(outages("vendor"), {"alder": "router"})) is own
+    others = (side("pi", "router/m"), side("pi", "second/m"))
+    agent = replace(parse_agent("alder", OWN, []), strength="strong", others=others)
+    session = provider_plan.Session(harness, True, started)
+    assert on_blocked(agent, session, outages(*out)) is blocked
 
 
 def test_status_says_that_a_provider_is_back_but_its_agents_are_not_yet(
@@ -990,7 +978,7 @@ def test_the_preview_shows_who_would_move_or_wait_and_changes_nothing(
         "Would change at their next start:",
         "  alder (not running): codex gpt high -> claude opus max",
         "Could not start until a provider is back:",
-        "  birch (running on claude): has no alternative; its session is left alone",
+        "  birch (running on claude): has no row in strengths.toml; its session is left alone",
         "New workers would be refused on: small. Profiles that can be used: large, native.",
         f"--yes would be refused now: {NO_SYNC}.",
         "This is a preview; nothing was done. Add --yes to do it.",

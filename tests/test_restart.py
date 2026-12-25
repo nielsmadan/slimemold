@@ -130,7 +130,7 @@ class Town:
                 "live",
                 f"-S {SOCKET} {agent}:%{pid}",
                 pid,
-                None,
+                pid if self.harness.get(agent) == "codex" else None,
                 STARTED,
             )
             for agent, (sid, pid) in self.agents.items()

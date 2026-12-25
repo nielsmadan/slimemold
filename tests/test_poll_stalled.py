@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from dispatch_fixture import Worker, ready_worker
+from provider_fixture import strengths
 from rules_fixture import install_list
 from slimemold import cli, poll_stalled, service_policy, stalled_probe, terminal
 from slimemold.clock_io import JSON, ServiceError, Services
@@ -178,13 +179,13 @@ def test_session_age_reaches_the_full_quiet_time(clock: Clock) -> None:
     assert len(clock.dms) == 1
 
 
-@pytest.mark.parametrize(("alternative", "count"), [("claude", 1), ("pi", 0)])
-def test_a_session_counts_on_either_harness_of_its_agent(
-    clock: Clock, alternative: str, count: int
-) -> None:
+@pytest.mark.parametrize(("other", "count"), [("anthropic", 1), ("router", 0)])
+def test_a_session_counts_on_any_harness_of_its_agent(clock: Clock, other: str, count: int) -> None:
     (clock.sync.parent / "agents/lead/agent.toml").write_text(
-        'harness="codex"\nmodel="example"\neffort="low"\n[alternative]\n'
-        f'harness="{alternative}"\nmodel="vendor/example"\neffort="low"\n'
+        'harness="codex"\nmodel="example"\neffort="low"\n'
+    )
+    strengths(
+        clock.sync.parent / "agents", light=f"openai example low, {other} {other}/example low"
     )
     assert clock.run() == 0
     assert len(clock.dms) == count

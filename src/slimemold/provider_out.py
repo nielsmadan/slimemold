@@ -5,7 +5,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from slimemold.files import read_file, replace_file
-from slimemold.layout import Agent, Engine, load_agents
+from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengths
+from slimemold.placement import Seat, place
 from slimemold.provider_record import Outage, Record, load, lock, outages, save, spoken
 from slimemold.sync import Settings, load_settings, render
 
@@ -28,15 +29,26 @@ class Synced:
     after: Record
 
 
-def choice(agent: Agent, out: Collection[str]) -> Choice:
-    for engine in agent.engines:
-        if engine.provider not in out:
-            return engine
-    return Waiting(tuple(engine.provider for engine in agent.engines))
+def providers(agent: Agent) -> tuple[str, ...]:
+    return tuple(engine.provider for engine in agent.engines)
 
 
-def rendered(agents: Sequence[Agent], out: Mapping[str, Outage]) -> Record:
-    chosen = {agent.name: (agent.own, choice(agent, out)) for agent in agents}
+def choices(agents: Sequence[Agent], before: Record, out: Collection[str]) -> dict[str, Choice]:
+    seats = [
+        Seat(agent.name, agent.own.provider, agent.strength, providers(agent)) for agent in agents
+    ]
+    places = place(seats, out, before.moved, changed=set(out) != set(before.out))
+    return {
+        agent.name: agent.on(places.get(agent.name, agent.own.provider))
+        or Waiting(providers(agent))
+        for agent in agents
+    }
+
+
+def rendered(
+    agents: Sequence[Agent], found: Mapping[str, Choice], out: Mapping[str, Outage]
+) -> Record:
+    chosen = {agent.name: (agent.own, found[agent.name]) for agent in agents}
     return Record(
         out,
         {
@@ -71,6 +83,11 @@ def digest(config: Path, settings: Settings, agents: Sequence[Agent]) -> str:
             for path in manifests
         },
         "prompts": {agent.name: agent.prompt for agent in agents},
+        "strengths": (
+            path.read_text(encoding="utf-8")
+            if (path := settings.agents_dir / STRENGTHS).exists()
+            else None
+        ),
     }
     return hashlib.sha256(json.dumps(read, sort_keys=True).encode()).hexdigest()
 
@@ -110,9 +127,7 @@ class Source:
     account_home: Path | None = None
 
 
-def rendered_with(
-    source: Source, change: Change, *, deliberate: bool = False, starts: bool = False
-) -> Synced:
+def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -> Synced:
     config = source.config
     directory = config.absolute().parent
     with lock(directory):
@@ -123,12 +138,13 @@ def rendered_with(
         found = digest(config, settings, agents)
         if not deliberate:
             unchanged(directory, found)
-        after = rendered(agents, out)
-        after = replace(after, returned=returned(agents, before, after, starts=starts))
+        chosen = choices(agents, before, out)
+        after = rendered(agents, chosen, out)
+        after = replace(after, returned=returned(agents, before, after, starts=not deliberate))
 
         def engine(agent: Agent) -> Engine | None:
-            chosen = choice(agent, out)
-            return chosen if isinstance(chosen, Engine) else None
+            side = chosen[agent.name]
+            return side if isinstance(side, Engine) else None
 
         rendering = render(settings, agents, engine)
         if before != after:
@@ -142,6 +158,12 @@ def rendered_with(
         if before != after or after.empty:
             save(directory, after)
         return Synced(agents, before, after)
+
+
+def rowless(agents_dir: Path, agents: Sequence[Agent]) -> list[str]:
+    if not load_strengths(agents_dir):
+        return []
+    return [agent.name for agent in agents if agent.strength is None]
 
 
 def sync_available(config: Path, clock: Callable[[], float]) -> Synced:
@@ -163,7 +185,7 @@ def bring_back(source: Source, provider: str) -> Synced:
     def change(record: Record, now: float) -> Mapping[str, Outage]:
         return {name: outage for name, outage in record.active(now).items() if name != provider}
 
-    return rendered_with(source, change, starts=True)
+    return rendered_with(source, change)
 
 
 def note_started(directory: Path, agents: Collection[str]) -> None:

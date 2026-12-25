@@ -36,7 +36,7 @@ pi = "~/example/harness/pi"
 
 Paths in this config can also be relative to its directory. Use a private directory for generated prompts. Point `bellhop_config` at the config the intended bellhop instance reads.
 
-A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `keepalive` (boolean, default `false`), `wake` (daily, local 24-hour `HH:MM`), `wake_days` (limits `wake` to these days), and an [`[alternative]`](#when-a-provider-runs-out) on another provider. Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt. If `agents_dir` itself holds `APPROVAL.md`, it is a layer directly after that directory's `AGENTS.md`, for every agent and every dispatched worker, so that the rules on approval can be a file with its own owner. It must be a regular file: a symlink or a directory of that name is refused. A file of that name anywhere else, including a repository root above `agents_dir`, is not read. A Slime Mold build without this support renders every prompt without the file and says nothing, so check the prompts after rolling back to an earlier one.
+A directory containing `agent.toml` defines one agent. Its basename must be unique. Set `harness`, `model` (including the provider for Pi), and `effort`. Optional fields are `cwd`, `restart` (daily, local 24-hour `HH:MM`), `keepalive` (boolean, default `false`), `wake` (daily, local 24-hour `HH:MM`), `wake_days` (limits `wake` to these days), and [`strength`](#when-a-provider-runs-out), a row of `strengths.toml`. Each `AGENTS.md` from the checkout root down to that directory contributes a layer to the prompt. If `agents_dir` itself holds `APPROVAL.md`, it is a layer directly after that directory's `AGENTS.md`, for every agent and every dispatched worker, so that the rules on approval can be a file with its own owner. It must be a regular file: a symlink or a directory of that name is refused. A file of that name anywhere else, including a repository root above `agents_dir`, is not read. A Slime Mold build without this support renders every prompt without the file and says nothing, so check the prompts after rolling back to an earlier one.
 
 Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper_dir`. For Codex's server command an additional `app-server` argument follows the prompt file. Supply these wrappers and prepare the working directories separately. Resync replaces only the marked block of bellhop entries; keep hand-written entries outside it. Removing a definition removes its entry but leaves its old prompt file on disk. Sync refuses output destinations that address the same directory entry before writing any output. Different mounts of the same remote export may not be recognized as aliases; use one mount for all sync outputs. If the check cannot compare destinations, sync reports their paths and stops.
 
@@ -262,23 +262,42 @@ Before enabling the switch, confirm the upgrade and rollback order with the admi
 
 ## When a provider runs out
 
-An agent definition may name one alternative on another provider, for the time its own provider's
-allowance is used up:
+While a provider's allowance is used up, its agents can run on the other providers. For that,
+`strengths.toml` in `agents_dir` says which models are about equally strong, one row for each strength:
 
 ```toml
-harness = "codex"
-model = "gpt-example"
-effort = "high"
+[light]
+openai = { harness = "codex", model = "mini-example", effort = "low" }
+anthropic = { harness = "claude", model = "haiku-example", effort = "medium" }
 
-[alternative]
-harness = "claude"
-model = "opus-example"
-effort = "high"
+[strong]
+openai = { harness = "codex", model = "gpt-example", effort = "high" }
+anthropic = { harness = "claude", model = "opus-example", effort = "high" }
 ```
 
-All three keys are required. The provider follows from the harness: `anthropic` for `claude`,
-`openai` for `codex`, `google` for `antigravity`, and for `pi` the part of
-the model's name before the first `/`. An alternative on the agent's own provider is refused.
+Every row has to name the same providers, and `sync` refuses the table otherwise. The provider follows
+from the harness: `anthropic` for `claude`, `openai` for `codex`, `google` for `antigravity`, and for
+`pi` the part of the model's name before the first `/`. The names of the rows are yours, and their order
+means nothing.
+
+An agent belongs to the row that has the `model` of its definition on the agent's own provider, whichever
+harness either of them uses: `openai/gpt-example` on Pi is the same model as `gpt-example` on Codex. The
+effort counts only if several rows have that model. `strength = "strong"` in an `agent.toml` names the
+row instead. **An agent that fits no row waits when its provider is out,** and every `sync` names such
+agents, not only the first. Without the file, all agents of the provider wait.
+
+**Where an agent runs** follows from the table and from which providers are out:
+
+- While its own provider is there, it runs on the engine of its definition.
+- Otherwise it runs on the engine its row has for one of the providers that are left. Only agents away
+  from their own provider are shared out: in each row and in all, every provider gets the same number
+  of them, give or take one.
+- If no provider of the table is left, it waits.
+
+Whenever a provider goes out or comes back, the shares are made even again, and as many agents as
+possible keep their place. With three providers of which two are out, everybody runs on the third. When
+one of the two returns, it gets its own agents back and half of those of the other. As long as the same
+providers are out, nobody changes: a new agent goes where fewest of its row are.
 
 ```console
 $ slimemold provider out openai --until "2027-01-28 10:20"        # preview: what would happen
@@ -290,24 +309,32 @@ $ slimemold provider status
 **`provider out --yes`** records the outage and renders every agent's entry for it. `--until` is local
 time and has to lie ahead. Then, a few at a time as [`restart --all`](#restarting-an-agent-now) does:
 
-- A running agent that moves to its alternative is asked to save and exit, and is started again
-  there. One that does not run changes when it starts next.
+- A session that runs on a provider that is out is asked to save and exit, and its agent is started
+  again in its new place. Every other agent whose place changed changes when it starts next.
 - A session that still runs after 270 seconds is left alone, and its line names the command that
-  would end it. If it exits within the next half hour, the clock starts it on its alternative.
+  would end it. If it exits within the next half hour, the clock starts the agent in its new place.
 - **A running session of an agent that has to wait is left alone.** It can use what is left of the
   allowance until its turn ends. Once that session has ended, the agent cannot start until its
   provider is back. `restart` leaves it alone too; only a shutdown of the fleet asks it to exit.
 - The session that gave the command, and an agent that is not on the
   [recipient list](#the-recipient-list), is named and not asked. It changes when it starts next.
 
-If a moved agent does not come back, the groups after it are left alone, since the alternative may
-not work at all.
+Which provider a session runs on follows from its harness, whatever its agent's place is by now. Only
+Pi serves several providers. If an agent has two of them on Pi and one is out, a session that is older
+than the outage may be on either: it is named with the command that restarts it, and not asked. An agent
+that was just starting on a provider that is out is named too; run the command again for it.
+
+An agent that waited for another provider whose time is over by now is started as with `back`.
+
+If a moved agent does not come back, the groups after it are left alone, since its new place may not
+work at all.
 
 A group with a session that does not answer takes about five minutes, so an agent should run the
 command in the background.
 
 **`provider back --yes`** renders the entries for the provider again and starts the agents that waited
-for it and do not run. An agent on its alternative goes on working and changes when it starts next.
+for it and do not run. An agent on another provider goes on working and changes when it starts next,
+unless its session is still on a provider that is out: then it is asked as above.
 One that could not be started is kept on record, shown by `status`, and tried again when you repeat
 the command.
 
@@ -328,7 +355,7 @@ are left.
 
 All take `--json`; with `--yes`, progress then goes to stderr. Times (`until`, `since`) are Unix seconds.
 An agent's `session` is `null`, or its harness and whether its process was `verified`. What an agent
-starts on has a `state`: `own` and `alternative` come with `provider`, `harness`, `model` and `effort`,
+starts on has a `state`: `own` and `moved` come with `provider`, `harness`, `model` and `effort`,
 and `waiting` with the `providers` it waits for. A provider whose time is over is `passed` until a sync
 has put its agents back, and `not_started_yet` lists agents that are back and could not be started. A
 preview gives `before` and `after` for each agent that would change, `starts` for those that would be
@@ -337,12 +364,13 @@ restarted or started now, `left_alone` with the reasons, `refused` when `--yes` 
 the `moved` and `waiting` agents, one result per agent as in `restart --json`, and `finished`.
 
 What is out stands in `provider-out.json` beside the sync config, private to your account, with the
-two times and who recorded it, and which agents moved, wait, or are still to be started. The file
-never holds a model: an agent only ever runs on what its reviewed definition names. While a provider
+two times and who recorded it, and which agents moved where, wait, or are still to be started. The file
+never holds a model: an agent only ever runs on what its reviewed definition or the reviewed table
+names. While a provider
 is out:
 
-- `slimemold sync` renders the alternative of each agent on it and touches no session.
-- An agent without an alternative, or whose alternative is out too, waits for its provider. `sync`
+- `slimemold sync` renders each of its agents in its place and touches no session.
+- An agent that fits no row, or for which no provider is left, waits for its provider. `sync`
   renders its entry without a command, so that Bellhop cannot start it either; Bellhop keeps the
   messages to it. The clock defers its slots with the reason, and asks no such agent to exit for a
   restart; [`slimemold restart`](#restarting-an-agent-now) leaves it alone too, also with `--force`. A [shutdown](#bringing-the-fleet-down) of the whole fleet still asks it. The nudge, the poll's messages, the resource findings and the recovery of unreached
@@ -359,17 +387,16 @@ While `provider-out.json` is unreadable, `sync` changes nothing and no agent or 
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
 and run `slimemold sync` right away: that puts every agent back on its own provider.
 
-An agent with an alternative on another harness gets both harness homes in its Bellhop entry, so
-that Bellhop can still reach a session started on the other side. Both need a `[homes]` entry.
+An agent with a row gets the homes of all its harnesses in its Bellhop entry, so that Bellhop can still
+reach a session started on another provider. Each needs a `[homes]` entry.
 
 This protects nobody against an agent that wants to cheat. Every agent runs under your account and
 can write the file or run a harness itself.
 
-An older build refuses a definition that has an `[alternative]`, and does not know the file. Install
-this build before you add the first alternative. Before you roll back past it, run
-`slimemold provider back` for every provider that is out, take the `[alternative]` tables out of the
-definitions, run `slimemold sync`, and remove `provider-out.json` if it is still there. A build that has
-`provider status` but no `--yes` reads the same file and needs none of this. If the clock's
+An older build ignores `strengths.toml`, so every agent of a provider that is out waits there, and it
+refuses a definition that has `strength`. Before you roll back past this build, run
+`slimemold provider back` for every provider that is out, take `strength` out of the definitions, run
+`slimemold sync`, and remove `provider-out.json` if it is still there. If the clock's
 state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older
 build does not read it.
 
@@ -888,7 +915,7 @@ Stale ones come first, then parked ones, each oldest first. A line is cut at 80 
 
 #### Going back
 
-Rolling back to `4d81f6c` or `a8bc52b` needs nothing removed, except for [an `[alternative]` in a definition](#when-a-provider-runs-out), [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml), [`digest.toml`](#rolling-back-past-an-installed-digesttoml) or [`recipients.toml`](#rolling-back-past-an-installed-recipientstoml). Both ignore `poll-stale.json` and `stale.lock`, and send a saved digest unchanged. They also ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` and `poll-stale.json` alone, except that a message already stored is followed until its receipt is settled.
+Rolling back to `4d81f6c` or `a8bc52b` needs nothing removed, except for [`strength` in a definition](#when-a-provider-runs-out), [an installed `tasks.toml`](#rolling-back-past-an-installed-taskstoml), [`digest.toml`](#rolling-back-past-an-installed-digesttoml) or [`recipients.toml`](#rolling-back-past-an-installed-recipientstoml). Both ignore `poll-stale.json` and `stale.lock`, and send a saved digest unchanged. They also ignore `stale-pulls.toml`, `parked.json` and its lock, and they read `pulls.json`, which this build writes as before. Neither can install rules while `stale-pulls.toml` is among them: it refuses a commit that holds the file (`refused rules entry`) and a manifest that lists it (`unknown managed files in manifest`), and changes nothing. To keep rules installable there, remove the file from the repository and beside the sync config and sync once with this build, which reports it `forgotten`. Removing the file later switches the feature off and leaves `parked.json` and `poll-stale.json` alone, except that a message already stored is followed until its receipt is settled.
 
 ### Dependency updates
 

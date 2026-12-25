@@ -10,6 +10,26 @@ WAITS = f"it waits for its provider: openai is out until {SHOWN}"
 NOT_BACK = "its provider is back, but it can start only after the next `slimemold sync`"
 
 
+def strengths(agents: Path, **rows: str) -> None:
+    sides = {
+        "openai": "codex",
+        "anthropic": "claude",
+        "router": "pi",
+        "second": "pi",
+    }
+    lines = []
+    for row, text in rows.items():
+        lines.append(f"[{row}]")
+        for part in text.split(", "):
+            provider, model, effort = part.split(" ")
+            lines.append(
+                f'{provider} = {{ harness = "{sides[provider]}", model = "{model}", '
+                f'effort = "{effort}" }}'
+            )
+    agents.mkdir(parents=True, exist_ok=True)
+    (agents / "strengths.toml").write_text("\n".join(lines) + "\n")
+
+
 def outages(*providers: str, until: int = UNTIL) -> dict[str, Outage]:
     return {name: Outage(until, 1000, "alder") for name in providers}
 

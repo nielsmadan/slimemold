@@ -84,8 +84,9 @@ workflow call, covered by `tests/test_release.py`.
   time. `restart_record.py` is its record (`restart.json`), from which `tick.py` finishes a restart whose
   command died; nothing goes into the journal's own files, so that earlier builds still read them.
 - Providers that are out: `provider_record.py` is `provider-out.json`: what is out, and which agents
-  the last render moved or left without a command. `provider_out.py` decides from a definition what
-  an agent runs on and renders it under the record's lock; `provider_plan.py` words `provider status`;
+  the last render moved or left without a command. `placement.py` shares the
+  agents whose own provider is out among the others and takes plain values only; `provider_out.py`
+  renders the places under the record's lock; `provider_plan.py` words `provider status`;
   `provider_switch.py` decides whom `provider out` and `back` restart or start, and `restart.py`
   carries that out. `Services.provider_hold` is the one check whether an agent waits, and it raises when
   the record is unreadable. `Services.request_start` makes it for every start that goes through it.

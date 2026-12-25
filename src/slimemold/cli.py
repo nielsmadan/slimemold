@@ -2118,7 +2118,9 @@ def run_restart(args: argparse.Namespace) -> int:
 
 def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Fleet:
     table = processes()
-    bound = cycle_shutdown.listed(terminal.bound_sessions(bindings))[0]
+    found = terminal.binding_snapshot(bindings, include_starting=True)[1]
+    live = terminal.bound_sessions(bindings)
+    bound = cycle_shutdown.listed(live)[0]
     profiles = settings.agents_dir / "spores/profiles.toml"
     return provider_plan.Fleet(
         load_agents(settings.agents_dir),
@@ -2131,6 +2133,11 @@ def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Flee
             )
             for item in bound
             if (seen := cycle_shutdown.seen(item, table)) != "ended"
+        },
+        {
+            name: provider_plan.Session(binding.harness, verified=False)
+            for name, binding in found.items()
+            if name not in live
         },
     )
 
@@ -2200,14 +2207,15 @@ def apply_provider(args: argparse.Namespace) -> int:
         source = provider_out.Source(view.config, console.now, paths.home)
         if until is None:
             synced = provider_out.bring_back(source, args.provider)
-            scope = provider_switch.back_scope(view.fleet, synced.after, caller)
         else:
             by = caller.agent or service_policy.service_user()
             synced = provider_out.take_out(source, args.provider, until, by)
-            scope = provider_switch.out_scope(view.fleet, synced.after, caller)
-        for line in provider_switch.outcome_lines(view.fleet, synced, args.provider):
+        # Whoever started before the entries were written may be on the old provider.
+        fleet = provider_fleet(view.settings, binding_store(paths.env))
+        scope = provider_switch.scope_of(fleet, synced.after, caller)
+        for line in provider_switch.outcome_lines(fleet, synced, args.provider):
             console.say(line)
-        known = restart.Known(view.fleet.agents, caller.allowed, frozenset(view.fleet.sessions))
+        known = restart.Known(fleet.agents, caller.allowed, frozenset(fleet.sessions))
         joins = restart_record.continues(caller.earlier, console.now(), everyone=False)
         scope = replace(scope, earlier=caller.earlier if joins else None)
         request = {
@@ -2222,16 +2230,14 @@ def apply_provider(args: argparse.Namespace) -> int:
         done = restart_round(round_view, console, None, request)
         provider_out.note_started(
             view.config.parent,
-            provider_switch.dealt_with(view.fleet, synced.after, caller, done.results),
+            provider_switch.dealt_with(fleet, synced.after, caller, done.results),
         )
     if scope.names:
         console.say(restart.verdict(done.results))
     if args.json:
         print(
             json.dumps(
-                provider_switch.outcome_document(
-                    view.fleet, synced, args.provider, until, done.results
-                )
+                provider_switch.outcome_document(fleet, synced, args.provider, until, done.results)
             )
         )
     return done.status
@@ -4484,6 +4490,11 @@ def run_sync(args: argparse.Namespace) -> int:
     print(f"Synced {len(names)} agents: {', '.join(names)}")
     for line in provider_plan.sync_lines(synced.agents, synced.before, synced.after):
         print(line)
+    if rowless := provider_out.rowless(settings.agents_dir, synced.agents):
+        print(
+            f"No single row of strengths.toml fits: {', '.join(rowless)}. They wait when their "
+            "provider is out; name a row with `strength` in agent.toml."
+        )
     warn_recipients(args.config, settings)
     return 0
 
