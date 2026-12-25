@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, nullcontext
@@ -738,46 +739,51 @@ def test_run_server_records_binding_inserted_after_start(
     server = tmp_path / "codex"
     server.write_text("#!/bin/sh\nsleep 10\n")
     server.chmod(0o755)
-    endpoint, channel = tmp_path / "codex.sock", tmp_path / "control.sock"
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
     monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
     monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
 
-    args = ["app-server", "--listen", f"unix://{endpoint}"]
     launches = tmp_path / "slimemold/clock/launches"
     observed: list[tuple[Path, str | None]] = []
 
-    def drive() -> None:
-        member_file = wait_until(
-            lambda: (
-                next(launches.glob("cedar.deadbeef.codex-server.*.json"), None)
-                if launches.exists()
-                else None
-            )
-        )
-        assert isinstance(member_file, Path)
-        started = json.loads(member_file.read_text())
-        child_pid = started["child"]["pid"]
-        child_stamp = datetime.fromtimestamp(started["child"]["started_at"], UTC).isoformat()
-        try:
-            with closing(sqlite3.connect(db)) as conn, conn:
-                conn.execute(
-                    "INSERT INTO bindings VALUES('cedar','codex','live','thread-e2e',NULL,?,?,?,'fixture',NULL)",
-                    (child_pid, str(endpoint), child_stamp),
-                )
-            wait_until(
-                lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
-            )
-            observed.append((member_file, json.loads(member_file.read_text()).get("session_id")))
-        finally:
-            os.kill(child_pid, signal.SIGTERM)
+    with tempfile.TemporaryDirectory(prefix="codex-host-", dir="/tmp") as socket_dir:
+        sockets = Path(socket_dir)
+        endpoint, channel = sockets / "codex.sock", sockets / "control.sock"
+        args = ["app-server", "--listen", f"unix://{endpoint}"]
 
-    driver = Thread(target=drive)
-    driver.start()
-    code = host.run_server(str(server), args, endpoint, channel)
-    driver.join(timeout=5)
+        def drive() -> None:
+            member_file = wait_until(
+                lambda: (
+                    next(launches.glob("cedar.deadbeef.codex-server.*.json"), None)
+                    if launches.exists()
+                    else None
+                )
+            )
+            assert isinstance(member_file, Path)
+            started = json.loads(member_file.read_text())
+            child_pid = started["child"]["pid"]
+            child_stamp = datetime.fromtimestamp(started["child"]["started_at"], UTC).isoformat()
+            try:
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute(
+                        "INSERT INTO bindings VALUES('cedar','codex','live','thread-e2e',NULL,?,?,?,'fixture',NULL)",
+                        (child_pid, str(endpoint), child_stamp),
+                    )
+                wait_until(
+                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
+                )
+                observed.append(
+                    (member_file, json.loads(member_file.read_text()).get("session_id"))
+                )
+            finally:
+                os.kill(child_pid, signal.SIGTERM)
+
+        driver = Thread(target=drive)
+        driver.start()
+        code = host.run_server(str(server), args, endpoint, channel)
+        driver.join(timeout=5)
 
     assert not driver.is_alive() and code == -signal.SIGTERM
     assert len(observed) == 1 and observed[0][1] == "thread-e2e"
