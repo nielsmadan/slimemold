@@ -222,7 +222,7 @@ def mismatch(
 def origin_for(db: sqlite3.Connection, attempt: str) -> OriginStart:
     origin = stored(db, attempt)
     if origin is None or origin.key[1] != "antigravity":
-        raise ValueError("receipt replay requires an Antigravity origin reservation")
+        raise ValueError("missing Antigravity origin reservation")
     return origin
 
 

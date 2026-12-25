@@ -353,7 +353,6 @@ class Launch:
                     observes,
                     request_close,
                     owner=pair.owner,
-                    include_retirements=True,
                 )
             except RouteMismatch:
                 self.log_shutdown("withheld: native session does not match the pinned server")

@@ -53,13 +53,7 @@ def claude_fleet() -> Iterator[Fleet]:
         bindings.touch(mode=0o600)
         host_entry = path / "fixture-host.py"
         host_entry.write_text(
-            "import sys\nfrom pathlib import Path\nfrom slimemold import claude_host, attempt_shutdown\n"
-            "if Path('legacy-host').exists():\n"
-            "    def legacy(directory, observes, close, **kwargs):\n"
-            "        Path('legacy-poll').touch()\n"
-            "        kwargs.pop('include_retirements', None)\n"
-            "        return attempt_shutdown.accept_pinned_shutdown(directory, observes, close, **kwargs)\n"
-            "    claude_host.accept_pinned_shutdown = legacy\n"
+            "import sys\nfrom slimemold import claude_host\n"
             "raise SystemExit(claude_host.launch(sys.argv[1:]))\n"
         )
         fixture = Path(__file__).with_name("claude_spore_fixture.py").resolve()
@@ -358,28 +352,17 @@ def test_claude_joined_unanswered_timeout_retires_after_idle(claude_fleet: Fleet
     assert f.controller(*retire) == exited
 
 
-@pytest.mark.parametrize("obstacle", ["legacy-host", "replacement"])
-def test_claude_retirement_leaves_old_host_or_replacement_untouched(
-    claude_fleet: Fleet, obstacle: str
-) -> None:
+def test_claude_retirement_leaves_replacement_untouched(claude_fleet: Fleet) -> None:
     f = claude_fleet
-    if obstacle == "legacy-host":
-        (f.path / "legacy-host").touch()
     attempt, sid, pid = ready(f, "claude-high", "claude-opus-5-5", "high")
     wait_until((f.path / "ready-idle").exists)
-    if obstacle == "replacement":
-        replacement = str(uuid4())
-        assert replacement != sid
-        (f.path / "switch").write_text(replacement)
-        wait_until(lambda: f.json("native.json")["session"] == replacement)
+    replacement = str(uuid4())
+    assert replacement != sid
+    (f.path / "switch").write_text(replacement)
+    wait_until(lambda: f.json("native.json")["session"] == replacement)
     retire = ("spore", "retire", attempt)
     requested = f.controller(*retire)
     assert requested["state"] == "requested" and requested["queued"] is False
-    if obstacle == "legacy-host":
-        marker = f.path / "legacy-poll"
-        wait_until(marker.exists)
-        previous = marker.stat().st_mtime_ns
-        wait_until(lambda: marker.stat().st_mtime_ns > previous)
     assert f.controller(*retire) == requested
     assert pid in processes()
     assert not (f.path / "shutdowns").exists()

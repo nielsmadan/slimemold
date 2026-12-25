@@ -57,7 +57,7 @@ def collect(names: Sequence[str], env: Mapping[str, str]) -> tuple[str, ...]:
             check=False,
         )
 
-    reported, problems = terminal.reported_sessions(run, strict=True)
+    reported, problems = terminal.reported_sessions(run)
     if problems:
         raise ValueError("unavailable session reporter")
     table = processes()

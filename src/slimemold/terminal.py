@@ -308,9 +308,7 @@ def envelope_lists(printed: str) -> tuple[list[object], list[object]]:
     return listed, problems
 
 
-def decoded(
-    printed: str, *, strict: bool = False
-) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
+def decoded(printed: str) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
     try:
         listed, problems = envelope_lists(printed)
     except (TypeError, ValueError) as exc:
@@ -327,7 +325,7 @@ def decoded(
         else:
             invalid = True
     noted = [said(problem) for problem in problems]
-    if strict and invalid:
+    if invalid:
         noted.append("the reporter returned an invalid session")
     return found, noted
 
@@ -341,7 +339,7 @@ def answered(result: "subprocess.CompletedProcess[str]") -> bool:
 
 
 def reporter_answer(
-    run: Run, *, strict: bool = False
+    run: Run,
 ) -> tuple[dict[tuple[str, str], list[Record]], list[str], bool]:
     try:
         result = run(["hooklinesinker", "sessions", "--json"])
@@ -349,16 +347,16 @@ def reporter_answer(
         return {}, ["the session reporter's output could not be decoded"], False
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, [f"session states unavailable: {exc}"], False
-    found, problems = decoded(result.stdout, strict=strict)
+    found, problems = decoded(result.stdout)
     if result.returncode != 0:
         problems.append(f"the session reporter exited {result.returncode}")
     return found, problems, answered(result)
 
 
 def reported_sessions(
-    run: Run, *, strict: bool = False
+    run: Run,
 ) -> tuple[dict[tuple[str, str], list[Record]], list[str]]:
-    found, problems, _ = reporter_answer(run, strict=strict)
+    found, problems, _ = reporter_answer(run)
     return found, problems
 
 
@@ -478,11 +476,8 @@ def live_rows(
         with closing(sqlite3.connect(uri, uri=True, timeout=wait)) as db:
             db.execute("PRAGMA query_only = ON")
             require_binding_schema(db)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(bindings)")}
-            query = LIVE_OR_STARTING if include_starting else LIVE
-            found = db.execute(
-                LIVE_WITH_CAUSE if cause and "cause" in columns else query
-            ).fetchall()
+            query = LIVE_WITH_CAUSE if cause else (LIVE_OR_STARTING if include_starting else LIVE)
+            found = db.execute(query).fetchall()
         if store_version(store) != source:
             raise ValueError("Bellhop database changed while it was read")
     names = [line[0] for line in found]
@@ -515,7 +510,7 @@ def bound_with_cause(store: Path, name: str, wait: float) -> tuple[Binding, str 
     line = next((line for line in found if line[0] == name), None)
     if line is None:
         return None
-    cause = line[CAUSE_COLUMN] if len(line) > CAUSE_COLUMN else None
+    cause = line[CAUSE_COLUMN]
     return binding_of(line), cause if isinstance(cause, str) else None
 
 
@@ -610,7 +605,7 @@ def observed(
     agents: Sequence[Agent], env: Mapping[str, str], run: Run, *, probe_panes: bool = True
 ) -> Inventory:
     seen, problems = looked(env, run, probe_panes=probe_panes)
-    reported, noted, usable = reporter_answer(run, strict=True)
+    reported, noted, usable = reporter_answer(run)
     problems.extend(noted)
     native = native_sessions(reported, socket.gethostname())
     bound = seen.bound
@@ -772,7 +767,7 @@ def run_recorded(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     if root is None:
         print("slimemold sessions: the state home must be an absolute path", file=sys.stderr)
         return 1
-    reporter = partial(reporter_answer, command, strict=True)
+    reporter = partial(reporter_answer, command)
     print(json.dumps(recorded_sessions.document(clock_directory(root), reporter)))
     return 0
 
@@ -1104,7 +1099,7 @@ def unmanaged_row(
 def reported_binding(
     name: str, route: str, run: Run, *, rechecking: bool = False
 ) -> Binding | None:
-    reported, problems = reported_sessions(run, strict=True)
+    reported, problems = reported_sessions(run)
     if problems:
         problem = shown(problems[0][:DIAGNOSTIC_CHARS])
         raise ValueError(

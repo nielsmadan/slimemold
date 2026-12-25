@@ -135,7 +135,6 @@ class Site:
             Path(sys.executable),
             self.agy,
             self.app,
-            alias_in_bootstrap=True,
         )
 
         def observe(

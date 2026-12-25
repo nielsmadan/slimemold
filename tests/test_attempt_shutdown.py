@@ -34,7 +34,6 @@ def accept(
         lambda request: session() == request.session,
         lambda request: close(request.receipt),
         owner=owner,
-        include_retirements=True,
     )
 
 

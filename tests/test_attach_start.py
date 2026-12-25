@@ -48,7 +48,6 @@ class Desk:
         self.while_waiting: Callable[[], None] = lambda: None
         self.timeouts: list[float] = []
         self.causes: dict[str, str] = {"birch": "launch"}
-        self.cause_column = True
         self.probe_takes = 0.0
         installed.table.update(
             {
@@ -61,13 +60,12 @@ class Desk:
     def write(self) -> None:
         self.path.unlink(missing_ok=True)
         store(self.path, *self.bound)
-        if self.cause_column:
-            with closing(sqlite3.connect(self.path)) as db, db:
-                db.execute("ALTER TABLE bindings ADD COLUMN cause TEXT")
-                db.executemany(
-                    "UPDATE bindings SET cause = ? WHERE agent = ?",
-                    [(cause, agent) for agent, cause in self.causes.items()],
-                )
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("ALTER TABLE bindings ADD COLUMN cause TEXT")
+            db.executemany(
+                "UPDATE bindings SET cause = ? WHERE agent = ?",
+                [(cause, agent) for agent, cause in self.causes.items()],
+            )
 
     def tmux(
         self, argv: Sequence[str], timeout: float = terminal.STATE_TIMEOUT
@@ -710,20 +708,6 @@ def test_the_record_comes_from_the_read_that_verified_the_pane_attached_to(
     assert desk.execs == opened(desk, "$1")
     assert noted(desk)[-1] == ("alder", "found-running")
     assert records(desk)[-1]["found_cause"] == "scheduled fixture wake"
-
-
-def test_a_bellhop_store_without_causes_records_the_attach_without_one(desk: Desk) -> None:
-    desk.cause_column = False
-    desk.write()
-    attach(desk, "alder")
-    assert desk.execs == opened(desk, "$1")
-    assert records(desk)[-1] == {
-        "event": "attach-start",
-        "target": "alder",
-        "cause": records(desk)[0]["cause"],
-        "status": "found-running",
-        "at": records(desk)[-1]["at"],
-    }
 
 
 def test_every_read_gets_only_the_time_left_and_none_starts_without_any(

@@ -89,7 +89,7 @@ def live_session(agent: str, env: Mapping[str, str], run: terminal.Run) -> Live:
         raise Refused(Reason.NOT_RUNNING)
     if binding.harness != "claude":
         raise Refused(Reason.NOT_CLAUDE)
-    found, problems, answered = terminal.reporter_answer(run, strict=True)
+    found, problems, answered = terminal.reporter_answer(run)
     try:
         table = processes()
     except (OSError, ValueError, subprocess.SubprocessError):
