@@ -155,6 +155,11 @@ def test_launcher_for_resolves_tilde_against_account_home_when_home_is_foreign(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(account / ".config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(service_policy, "service_home", lambda: account)
+    monkeypatch.setattr(
+        service_policy,
+        "installed_start_decision",
+        lambda: service_policy.StartDecision("allowed", "fixture"),
+    )
     monkeypatch.setattr(cli, "calling_agent", lambda: REQUEST.lead)
     config = account / ".config/slimemold"
     (account / "agents/spores").mkdir(parents=True)
