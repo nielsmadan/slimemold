@@ -381,6 +381,7 @@ def test_the_whole_document_with_all_four_sources(
             "complete": False,
             "problems": ["Nothing has been collected yet."],
             "items": [],
+            "snoozed": [],
         },
         "providers": {"status": "ok", "out": [], "moved": {}, "waiting": []},
     }

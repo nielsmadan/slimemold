@@ -178,6 +178,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "reason": None,
             },
         ],
+        "snoozed": [],
     }
     assert waits.asked == [("keeper", "secret")]
 
@@ -272,7 +273,7 @@ def test_without_names_nothing_waits_on_a_hold_reason(
 
     waits.poll()
 
-    assert waits.shown(capsys) == {"complete": True, "problems": [], "items": []}
+    assert waits.shown(capsys) == {"complete": True, "problems": [], "items": [], "snoozed": []}
 
 
 def test_a_name_past_the_shown_part_of_a_hold_reason_counts(
@@ -299,6 +300,7 @@ def test_a_failed_search_is_not_an_empty_list(
         "complete": False,
         "problems": [waiting.SEARCH_FAILED],
         "items": [],
+        "snoozed": [],
     }
     text = digest_of(waits)
     assert f"Waiting for you:\nThis may not be the whole list: {waiting.SEARCH_FAILED}" in text

@@ -16,11 +16,17 @@ FAILING_CHECKS = "checks fail; nobody is assigned"
 
 CONFIG = "waiting.toml"
 NAME = "waiting.json"
+SNOOZES = "waiting-snoozes.json"
 LOCK = "waiting.lock"
 VERSION = 1
+SNOOZE_VERSION = 1
 LIMIT = 4 * 1024 * 1024
+SNOOZE_LIMIT = 1024 * 1024
 STALE_AFTER = 4 * INTERVAL
 HOUR = 3600
+SNOOZE_MAX_DAYS = 7
+SNOOZE_MAX_SECONDS = SNOOZE_MAX_DAYS * 24 * HOUR
+LOCK_WAIT = 5.0
 PULL, TASK, WAIT = "pull", "task", "wait"
 PULL_LINK = re.compile(
     r"https://github\.com/([^/\s]+/[^/\s]+)/pull/([0-9]+)(?:[/?#]\S*)?", re.IGNORECASE
@@ -37,6 +43,7 @@ PULLS_UNREAD = "The pull request list could not be read."
 PULLS_PARTIAL = "Some repositories of the pull request list have not been read lately or in full."
 TASKS_UNREAD = "The task list could not be read."
 NAMES_UNREAD = "The maintainer's names could not be read, so waits may be out of date."
+SNOOZES_UNREAD = "The snoozed list could not be read."
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,16 @@ class Stored:
     search: Part = Part()
     listed: Part = Part()
     tasks: Part = Part()
+
+
+@dataclass(frozen=True)
+class Snooze:
+    kind: str
+    key: str
+    until: str
+    snoozed_at: str
+    since: str | None = None
+    reason: str | None = None
 
 
 def names(path: Path) -> tuple[str, ...]:
@@ -347,11 +364,103 @@ def outdated(part: Part, what: str, now: int) -> tuple[str, ...]:
     return (f"{what} were last read {passed} ago.",)
 
 
-def listing(complete: bool, problems: Sequence[str], items: Sequence[Item]) -> dict[str, object]:
+def canonical_key(kind: str, key: str) -> str:
+    return key.lower() if kind == PULL else key
+
+
+def key_matches(kind: str, item_key: str, given: str) -> bool:
+    return item_key.lower() == given.lower() if kind == PULL else item_key == given
+
+
+def all_items(stored: Stored) -> list[Item]:
+    pulls = merged((*stored.search.items, *stored.listed.items))
+    listed = {item.key.lower() for item in pulls}
+    tasks = {item.key: item for item in stored.tasks.items if linked_pull(item.url) not in listed}
+    return ordered([*pulls, *tasks.values()])
+
+
+def find_item(stored: Stored, given: str) -> Item | None:
+    return next(
+        (item for item in all_items(stored) if key_matches(item.kind, item.key, given)), None
+    )
+
+
+def pulls_complete(stored: Stored) -> bool:
+    return (
+        stored.search.read_at is not None
+        and not stored.search.problems
+        and not stored.listed.problems
+    )
+
+
+def tasks_complete(stored: Stored) -> bool:
+    return stored.tasks.read_at is not None and not stored.tasks.problems
+
+
+def end_reason(snooze: Snooze, stored: Stored, by_key: Mapping[str, Item], now: int) -> str | None:
+    until = work.timestamp(snooze.until)
+    if until is None or now >= until:
+        return "expired"
+    complete = pulls_complete(stored) if snooze.kind == PULL else tasks_complete(stored)
+    if not complete:
+        return None
+    item = by_key.get(canonical_key(snooze.kind, snooze.key))
+    if item is None:
+        return "left"
+    if item.since != snooze.since or item.reason != snooze.reason:
+        return "changed"
+    return None
+
+
+def prune_snoozes(
+    stored: Stored, snoozes: Sequence[Snooze], now: int
+) -> tuple[tuple[Snooze, ...], list[tuple[Snooze, str]]]:
+    by_key = {canonical_key(item.kind, item.key): item for item in all_items(stored)}
+    kept: list[Snooze] = []
+    ended: list[tuple[Snooze, str]] = []
+    for snooze in snoozes:
+        why = end_reason(snooze, stored, by_key, now)
+        if why is None:
+            kept.append(snooze)
+        else:
+            ended.append((snooze, why))
+    return tuple(kept), ended
+
+
+def with_snooze(snoozes: Sequence[Snooze], entry: Snooze) -> tuple[Snooze, ...]:
+    target = canonical_key(entry.kind, entry.key)
+    kept = [s for s in snoozes if canonical_key(s.kind, s.key) != target]
+    return tuple(sorted([*kept, entry], key=lambda s: (s.until, s.key)))
+
+
+def without_snooze(
+    snoozes: Sequence[Snooze], given: str
+) -> tuple[tuple[Snooze, ...], Snooze | None]:
+    removed: Snooze | None = None
+    kept: list[Snooze] = []
+    for snooze in snoozes:
+        if removed is None and key_matches(snooze.kind, snooze.key, given):
+            removed = snooze
+        else:
+            kept.append(snooze)
+    return tuple(kept), removed
+
+
+def snoozed_entry(item: Item, snooze: Snooze) -> dict[str, object]:
+    return {**asdict(item), "until": snooze.until, "snoozed_at": snooze.snoozed_at}
+
+
+def listing(
+    complete: bool,
+    problems: Sequence[str],
+    items: Sequence[Item],
+    snoozed: Sequence[Mapping[str, object]] = (),
+) -> dict[str, object]:
     return {
         "complete": complete,
         "problems": list(problems),
         "items": [asdict(item) for item in items],
+        "snoozed": [dict(entry) for entry in snoozed],
     }
 
 
@@ -359,10 +468,8 @@ def incomplete(problem: str) -> dict[str, object]:
     return listing(False, [problem], [])
 
 
-def document(stored: Stored, now: int) -> dict[str, object]:
-    pulls = merged((*stored.search.items, *stored.listed.items))
-    listed = {item.key.lower() for item in pulls}
-    tasks = {item.key: item for item in stored.tasks.items if linked_pull(item.url) not in listed}
+def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) -> dict[str, object]:
+    items = all_items(stored)
     old_search = outdated(stored.search, "Review requests", now)
     old_listed = (
         () if stored.listed.read_at is None else outdated(stored.listed, "Pull requests", now)
@@ -374,7 +481,26 @@ def document(stored: Stored, now: int) -> dict[str, object]:
         *stored.tasks.problems,
         *outdated(stored.tasks, "Tasks", now),
     ]
-    return listing(not problems, problems, ordered([*pulls, *tasks.values()]))
+    if snoozes is None:
+        problems.append(SNOOZES_UNREAD)
+        return listing(False, problems, items, ())
+    by_key = {canonical_key(item.kind, item.key): item for item in items}
+    active = {
+        canonical_key(s.kind, s.key): s
+        for s in snoozes
+        if end_reason(s, stored, by_key, now) is None
+    }
+    shown = [item for item in items if canonical_key(item.kind, item.key) not in active]
+    snoozed_pairs = sorted(
+        (
+            (active[key], item)
+            for item in items
+            if (key := canonical_key(item.kind, item.key)) in active
+        ),
+        key=lambda pair: (pair[0].until, pair[1].key),
+    )
+    snoozed_rows = [snoozed_entry(item, snooze) for snooze, item in snoozed_pairs]
+    return listing(not problems, problems, shown, snoozed_rows)
 
 
 def part_from(data: object) -> Part:
@@ -422,6 +548,87 @@ def save(path: Path, stored: Stored) -> None:
     replace_file(path, json.dumps({"version": VERSION, **asdict(stored)}) + "\n", durable=True)
 
 
+def utc_stamp(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value == value.upper()
+        and value.endswith("Z")
+        and work.updated_time(value) is not None
+    )
+
+
+def snooze_from(data: object) -> Snooze:
+    keys = {"kind", "key", "until", "snoozed_at", "since", "reason"}
+    if not isinstance(data, dict) or data.keys() != keys:
+        raise ValueError("invalid snooze")
+    kind, key = data["kind"], data["key"]
+    until, snoozed_at = data["until"], data["snoozed_at"]
+    since, reason = data["since"], data["reason"]
+    if (
+        kind not in (PULL, TASK, WAIT)
+        or not isinstance(key, str)
+        or not key
+        or not utc_stamp(until)
+        or not utc_stamp(snoozed_at)
+        or not (
+            since is None
+            or (isinstance(since, str) and since == since.upper() and work.updated_time(since))
+        )
+        or not (reason is None or isinstance(reason, str))
+    ):
+        raise ValueError("invalid snooze")
+    return Snooze(kind, key, until, snoozed_at, since, reason)
+
+
+class SnoozeError(ValueError):
+    pass
+
+
+class SnoozeDamaged(SnoozeError):
+    pass
+
+
+def load_snoozes(path: Path) -> tuple[Snooze, ...]:
+    try:
+        raw = read_file(path, SNOOZE_LIMIT)
+    except (OSError, ValueError) as exc:
+        raise SnoozeError(f"{path}: {exc}") from None
+    if raw is None:
+        return ()
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise SnoozeDamaged(f"{path}: unreadable snoozed list") from None
+    if (
+        isinstance(data, dict)
+        and "version" in data
+        and (type(data["version"]) is not int or data["version"] != SNOOZE_VERSION)
+    ):
+        raise SnoozeError(f"{path}: unsupported snoozed list version")
+    try:
+        if (
+            not isinstance(data, dict)
+            or data.keys() != {"version", "snoozes"}
+            or not isinstance(data["snoozes"], list)
+        ):
+            raise ValueError
+        entries = tuple(snooze_from(entry) for entry in data["snoozes"])
+        seen = {canonical_key(entry.kind, entry.key) for entry in entries}
+        if len(seen) != len(entries):
+            raise ValueError
+        return entries
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise SnoozeDamaged(f"{path}: unreadable snoozed list") from None
+
+
+def save_snoozes(path: Path, snoozes: Sequence[Snooze]) -> None:
+    if not snoozes:
+        path.unlink(missing_ok=True)
+        return
+    payload = {"version": SNOOZE_VERSION, "snoozes": [asdict(entry) for entry in snoozes]}
+    replace_file(path, json.dumps(payload) + "\n", durable=True)
+
+
 def current(poll_config: Path, state: Path, now: int) -> dict[str, object] | None:
     try:
         settings = load_settings(poll_config)
@@ -435,4 +642,8 @@ def current(poll_config: Path, state: Path, now: int) -> dict[str, object] | Non
         return incomplete(UNREADABLE)
     if stored is None or stored.maintainer != settings.maintainer:
         return incomplete(NOT_COLLECTED)
-    return document(stored, now)
+    try:
+        snoozes: tuple[Snooze, ...] | None = load_snoozes(state / SNOOZES)
+    except (OSError, ValueError):
+        snoozes = None
+    return document(stored, now, snoozes)
