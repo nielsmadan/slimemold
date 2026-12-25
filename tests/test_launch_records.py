@@ -3,6 +3,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -357,3 +358,96 @@ def test_a_record_that_keeps_being_replaced_is_reported(
     replaced_under(monkeypatch, path, records.REOPENS, {"ended_at": 7})
     with pytest.raises(ValueError, match="replaced while it was read"):
         records.read_member(path)
+
+
+def test_record_session_updates_open_record_and_preserves_on_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = {
+        10: Process(1, datetime(2026, 1, 1, tzinfo=UTC), "host"),
+        20: Process(10, datetime(2026, 1, 1, tzinfo=UTC), "codex"),
+    }
+    monkeypatch.setattr(records, "processes", lambda: table)
+    env = metadata(tmp_path, "deadbeef")
+    launch = records.identity(env, records.Kind.CODEX_SERVER)
+    assert launch is not None
+    member = records.Member(records.Kind.CODEX_SERVER, UUID, 10, 20)
+    records.started(launch, member, table)
+    path = launch.file(member)
+    assert records.read_member(path)["session_id"] is None
+
+    records.record_session(launch, replace(member, session="thread-1"))
+    assert records.read_member(path)["session_id"] == "thread-1"
+    assert records.read_member(path)["sessions"] == ["thread-1"]
+
+    records.record_session(launch, replace(member, session="thread-2"))
+    assert records.read_member(path)["session_id"] == "thread-2"
+    assert records.read_member(path)["sessions"] == ["thread-1", "thread-2"]
+
+    records.ended(launch, member, 123456)
+    closed = records.read_member(path)
+    assert closed["session_id"] == "thread-2"
+    assert closed["sessions"] == ["thread-1", "thread-2"]
+    assert closed["ended_at"] == 123456
+
+    records.record_session(launch, replace(member, session="thread-3"))
+    assert records.read_member(path)["sessions"] == ["thread-1", "thread-2"]
+
+
+@pytest.mark.parametrize("ending", ["exit_tool", "forced_end", "crash", "reboot"])
+def test_watch_child_keeps_recorded_session_across_endings(tmp_path: Path, ending: str) -> None:
+    env = metadata(tmp_path, "deadbeef")
+    launch = records.identity(env, records.Kind.CODEX_SERVER)
+    assert launch is not None
+    expected = f"thread-{ending}"
+
+    with (
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"]) as child,
+        records.watch_child(
+            records.Kind.CODEX_SERVER,
+            child,
+            env,
+            session_at_end=(lambda: expected) if ending == "exit_tool" else (lambda: None),
+        ) as update_session,
+    ):
+        member_file = next((launch.directory).glob("test-agent.deadbeef.codex-server.*.json"), None)
+        deadline = time.monotonic() + 5
+        while member_file is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+            if launch.directory.exists():
+                member_file = next(
+                    launch.directory.glob("test-agent.deadbeef.codex-server.*.json"), None
+                )
+        assert member_file is not None
+        update_session(expected)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if records.read_member(member_file).get("session_id") == expected:
+                break
+            time.sleep(0.02)
+        assert records.read_member(member_file)["session_id"] == expected
+
+        if ending in ("exit_tool", "forced_end"):
+            child.terminate()
+            child.wait(timeout=5)
+        elif ending == "crash":
+            child.kill()
+            child.wait(timeout=5)
+        else:
+            child.kill()
+            child.wait(timeout=5)
+            child.returncode = None
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        saved = records.read_member(member_file)
+        if ending == "reboot" or saved.get("ended_at") is not None:
+            break
+        time.sleep(0.02)
+    saved = records.read_member(member_file)
+    assert saved["session_id"] == expected
+    assert saved["sessions"] == [expected]
+    if ending == "reboot":
+        assert saved["ended_at"] is None
+    else:
+        assert saved["ended_at"] is not None

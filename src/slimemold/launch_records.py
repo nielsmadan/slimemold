@@ -131,11 +131,13 @@ def document(launch: Launch, member: Member, table: Mapping[int, Process]) -> di
             raise ValueError("Pi launch must name its own process")
     elif member.child == member.owner or table[member.child].parent != member.owner:
         raise ValueError("launch child is not owned by its host")
+    sid = session_id(member.session)
     return {
         **member_identity(launch, member),
         "owner": process(member.owner, table),
         "child": process(member.child, table) if member.child != member.owner else None,
-        "session_id": session_id(member.session),
+        "session_id": sid,
+        "sessions": [sid] if sid is not None else [],
         "home": launch.home,
         "ended_at": None,
     }
@@ -182,26 +184,76 @@ def read_member(path: Path) -> dict[str, object]:
     return record
 
 
-def ended(launch: Launch, member: Member, at: int) -> None:
-    check_directory(launch.directory)
-    path = launch.file(member)
-    record = read_member(path)
+def owns_open_record(record: Mapping[str, object], launch: Launch, member: Member) -> bool:
     owner, child = record.get("owner"), record.get("child")
-    owns_record = isinstance(owner, dict) and owner.get("pid") == member.owner
+    owns = isinstance(owner, dict) and owner.get("pid") == member.owner
     child_matches = (
         child is None
         if member.kind == Kind.PI
         else isinstance(child, dict) and child.get("pid") == member.child
     )
-    if (
-        owns_record
+    return (
+        owns
         and child_matches
         and all(record.get(key) == value for key, value in member_identity(launch, member).items())
         and record.get("ended_at") is None
-    ):
-        session = record.get("session_id") or session_id(member.session)
-        closed = {**record, "session_id": session, "ended_at": at}
-        replace_file(path, json.dumps(closed) + "\n")
+    )
+
+
+def merged_sessions(record: Mapping[str, object], extra: str | None) -> list[str]:
+    raw = record.get("sessions")
+    items = raw if isinstance(raw, list) else []
+    seen: list[str] = []
+    for candidate in (*items, record.get("session_id"), extra):
+        if (
+            isinstance(candidate, str)
+            and (valid := session_id(candidate)) is not None
+            and valid not in seen
+        ):
+            seen.append(valid)
+    return seen
+
+
+def record_session(launch: Launch, member: Member) -> None:
+    if (sid := session_id(member.session)) is None:
+        return
+    check_directory(launch.directory)
+    path = launch.file(member)
+    for attempt in range(REOPENS):
+        try:
+            record = read_member(path)
+            break
+        except FileNotFoundError:
+            if attempt == REOPENS - 1:
+                raise
+            time.sleep(0.05)
+    if not owns_open_record(record, launch, member):
+        return
+    sessions = merged_sessions(record, sid)
+    if record.get("session_id") == sid and record.get("sessions") == sessions:
+        return
+    updated = {**record, "session_id": sid, "sessions": sessions}
+    payload = json.dumps(updated) + "\n"
+    if len(payload.encode()) > MAX_RECORD:
+        return
+    replace_file(path, payload)
+
+
+def ended(launch: Launch, member: Member, at: int) -> None:
+    check_directory(launch.directory)
+    path = launch.file(member)
+    record = read_member(path)
+    if owns_open_record(record, launch, member):
+        sid = session_id(member.session)
+        existing = record.get("session_id")
+        session = existing if isinstance(existing, str) and session_id(existing) else sid
+        sessions = merged_sessions(record, sid)
+        closed = {**record, "session_id": session, "sessions": sessions, "ended_at": at}
+        payload = json.dumps(closed) + "\n"
+        if len(payload.encode()) > MAX_RECORD:
+            closed = {**record, "session_id": session, "ended_at": at}
+            payload = json.dumps(closed) + "\n"
+        replace_file(path, payload)
 
 
 def reap(worker: subprocess.Popen[bytes]) -> None:
@@ -249,14 +301,19 @@ def watch_child(
     session: str | None = None,
     *,
     session_at_end: Callable[[], str | None] = lambda: None,
-) -> Iterator[None]:
+) -> Iterator[Callable[[str], None]]:
     member = None
     with suppress(OSError, RuntimeError):
         if identity(env, kind) is not None:
             member = Member(kind, uuid4().hex, os.getpid(), child.pid, session)
             notify("start", member, env)
+
+    def update_session(found: str) -> None:
+        if member is not None and child.poll() is None and (valid := session_id(found)) is not None:
+            notify("session", replace(member, session=valid), env)
+
     try:
-        yield
+        yield update_session
     finally:
         if member is not None and child.returncode is not None:
             notify("end", replace(member, session=session or session_at_end()), env)
@@ -264,7 +321,7 @@ def watch_child(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("start", "end"))
+    parser.add_argument("action", choices=("start", "session", "end"))
     parser.add_argument("kind", type=Kind, choices=list(Kind))
     parser.add_argument("member_id")
     parser.add_argument("owner", type=int)
@@ -279,6 +336,8 @@ def main(argv: list[str] | None = None) -> None:
             return
         if args.action == "end":
             ended(launch, member, int(time.time()))
+        elif args.action == "session":
+            record_session(launch, member)
         elif os.getppid() == member.owner:
             started(launch, member, processes())
 

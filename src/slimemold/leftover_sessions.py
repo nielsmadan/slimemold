@@ -72,6 +72,7 @@ class Member:
     session: str | None
     ended_at: int | None
     home: str | None = None
+    sessions: tuple[str, ...] = ()
 
     @property
     def generations(self) -> frozenset[Generation]:
@@ -185,15 +186,27 @@ def member(path: Path) -> Member:
     ended = None if row.get("ended_at") is None else positive_int(row["ended_at"])
     if ended is not None and ended < runtime.started_at:
         raise ValueError("launch end precedes its start")
+    session = native_session(row.get("session_id"))
+    raw_sessions = row.get("sessions")
+    if raw_sessions is not None:
+        if not isinstance(raw_sessions, list):
+            raise TypeError("invalid launch sessions list")
+        parsed = [value for item in raw_sessions if (value := native_session(item)) is not None]
+        if session is not None and session not in parsed:
+            parsed.insert(0, session)
+        sessions = tuple(dict.fromkeys(parsed))
+    else:
+        sessions = (session,) if session is not None else ()
     return Member(
         (agent, kind.harness, launch_id),
         kind,
         member_id,
         owner,
         runtime,
-        native_session(row.get("session_id")),
+        session,
         ended,
         native_home(row.get("home")),
+        sessions,
     )
 
 

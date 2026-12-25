@@ -620,3 +620,84 @@ def test_terminal_owner_acts_on_paired_clean_exit_only(
         child.terminate.assert_called_once_with()
     else:
         child.terminate.assert_not_called()
+
+
+def test_poll_session_records_verified_permanent_threads_once_each(launch: host.Launch) -> None:
+    seen: list[str] = []
+    launch.agent = "a"
+    launch.on_session = seen.append
+    launch.poll_session()
+    launch.poll_session()
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        db.execute("UPDATE bindings SET session_id='second-thread' WHERE agent='a'")
+    launch.poll_session()
+    assert seen == ["root", "second-thread"]
+
+
+@pytest.mark.parametrize(
+    "breach",
+    [
+        "wrong_agent",
+        "wrong_harness",
+        "starting",
+        "failed",
+        "wrong_socket",
+        "wrong_pid",
+        "wrong_start",
+        "wrong_parent",
+        "duplicate_session_id",
+        "foreign_pane",
+        "missing_pane",
+        "dispatched",
+        "invalid_session_id",
+    ],
+)
+def test_poll_session_refuses_unverified_or_foreign_bindings(
+    launch: host.Launch, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, breach: str
+) -> None:
+    seen: list[str] = []
+    launch.agent = "a"
+    launch.on_session = seen.append
+    with closing(sqlite3.connect(launch.db)) as db, db:
+        if breach == "wrong_agent":
+            db.execute("UPDATE bindings SET agent='other' WHERE agent='a'")
+        elif breach == "wrong_harness":
+            db.execute("UPDATE bindings SET harness='claude' WHERE agent='a'")
+        elif breach in ("starting", "failed"):
+            db.execute("UPDATE bindings SET state=? WHERE agent='a'", (breach,))
+        elif breach == "wrong_socket":
+            db.execute("UPDATE bindings SET app_server_socket='/other.sock' WHERE agent='a'")
+        elif breach == "wrong_pid":
+            db.execute("UPDATE bindings SET app_server_pid=60 WHERE agent='a'")
+        elif breach == "wrong_start":
+            db.execute(
+                "UPDATE bindings SET process_started_at='2025-01-01T00:00:00+00:00' WHERE agent='a'"
+            )
+        elif breach == "duplicate_session_id":
+            db.execute(
+                "INSERT INTO bindings VALUES('b','codex','live','root',NULL,99,'/b.sock',?,?,NULL)",
+                (STAMP.isoformat(), TARGET),
+            )
+        elif breach == "invalid_session_id":
+            db.execute("UPDATE bindings SET session_id='../bad' WHERE agent='a'")
+    if breach == "wrong_parent":
+        monkeypatch.setattr(
+            host,
+            "processes",
+            lambda: {
+                1: Process(0, STAMP, "init"),
+                10: Process(1, STAMP, "pane"),
+                os.getpid(): Process(10, STAMP, "server host"),
+                42: Process(60, STAMP, "codex"),
+                60: Process(1, STAMP, "other host"),
+            },
+        )
+    elif breach == "foreign_pane":
+        monkeypatch.setattr(host, "pane_root", lambda *_: 60)
+    elif breach == "missing_pane":
+        monkeypatch.setattr(host, "pane_root", lambda *_: None)
+    elif breach == "dispatched":
+        launch.dispatch = DispatchHost(tmp_path / "clock", ("a", "codex", "00000042"))
+
+    launch.poll_session()
+    assert seen == []

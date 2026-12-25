@@ -10,7 +10,8 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from slimemold.attempt_readiness import RouteMismatch, harness_process
@@ -27,7 +28,7 @@ from slimemold.codex_transport import (
     parent_pid,
     tool_command,
 )
-from slimemold.launch_records import Kind, harness_env, watch_child
+from slimemold.launch_records import Kind, harness_env, identity, session_id, watch_child
 from slimemold.self_exit import (
     Owner,
     Process,
@@ -163,6 +164,9 @@ class Launch:
     dispatched: bool = False
     unconfirmed: tuple[DispatchPair, PendingClose] | None = None
     shutdown_problem: str | None = None
+    agent: str | None = None
+    on_session: Callable[[str], None] | None = None
+    recorded_sessions: set[str] = field(default_factory=set)
 
     def stop(self) -> None:
         if not self.closing:
@@ -222,6 +226,52 @@ class Launch:
 
     def verified_session(self) -> str | None:
         return self.draining.session if self.draining is not None else None
+
+    def bound_session(self) -> str | None:
+        if self.dispatch is not None or self.agent is None or self.child.poll() is not None:
+            return None
+        table = processes()
+        child_proc = table.get(self.child.pid)
+        if child_proc is None or child_proc.parent != os.getpid():
+            return None
+        with binding_db(self.db) as conn:
+            rows = conn.execute(
+                "SELECT agent, harness, session_id, app_server_pid, "
+                "process_started_at, app_server_socket, tmux_target "
+                "FROM bindings WHERE state='live'"
+            ).fetchall()
+        matching = [row for row in rows if row[1] == "codex" and row[5] == str(self.endpoint)]
+        if len(matching) != 1:
+            return None
+        agent, _, sid, pid, stamp, _, target = matching[0]
+        valid = (
+            agent == self.agent
+            and pid == self.child.pid
+            and isinstance(stamp, str)
+            and datetime.fromisoformat(stamp) == child_proc.start
+            and isinstance(sid, str)
+            and session_id(sid) is not None
+            and sum(row[2] == sid for row in rows) == 1
+        )
+        root = pane_root(target or "", self.env) if valid else None
+        if (
+            root is None
+            or root not in ancestors(os.getpid(), table)
+            or self.child.poll() is not None
+        ):
+            return None
+        return str(sid)
+
+    def poll_session(self) -> None:
+        if self.dispatch is not None or self.on_session is None or self.closing:
+            return
+        try:
+            sid = self.bound_session()
+        except (*IO_ERRORS, TypeError):
+            return
+        if sid is not None and sid not in self.recorded_sessions:
+            self.recorded_sessions.add(sid)
+            self.on_session(sid)
 
     def log_shutdown(self, problem: str | None) -> None:
         if problem is not None and self.shutdown_problem != problem:
@@ -343,6 +393,9 @@ class Launch:
             self.draining = bound
         elif self.draining != bound:
             raise ValueError("another generation is draining")
+        if self.on_session is not None and self.draining.session not in self.recorded_sessions:
+            self.recorded_sessions.add(self.draining.session)
+            self.on_session(self.draining.session)
         # A failed acknowledgment must not turn a delivered drain into a reported refusal.
         with suppress(OSError):
             conn.sendall(b'{"status":"requested"}\n')
@@ -384,11 +437,17 @@ class Launch:
                     self.terminal = None
                     dispatch_stream = None
                 timeout = None
-                if self.unconfirmed is not None or (
-                    dispatch_stream is not None and not self.closing
+                watching = (
+                    self.dispatch is None and self.on_session is not None and not self.closing
+                )
+                if (
+                    self.unconfirmed is not None
+                    or (dispatch_stream is not None and not self.closing)
+                    or watching
                 ):
                     if time.monotonic() >= next_poll:
                         self.poll_shutdown()
+                        self.poll_session()
                         next_poll = time.monotonic() + SHUTDOWN_POLL
                     if self.unconfirmed is not None or not self.closing:
                         timeout = max(0.0, next_poll - time.monotonic())
@@ -434,12 +493,15 @@ def run_server(binary: str, args: Sequence[str], path: Path, channel: Path) -> i
         subprocess.Popen(server_args(args, channel), executable=binary, env=env) as child,
     ):
         launch = Launch(child, path, binding_store(env), env, dispatch_host(path, os.environ))
+        launch_identity = identity(os.environ, Kind.CODEX_SERVER)
         with (
             forward_stop(launch.stop),
             watch_child(
                 Kind.CODEX_SERVER, child, os.environ, session_at_end=launch.verified_session
-            ),
+            ) as record_session,
         ):
+            launch.agent = launch_identity.agent if launch_identity is not None else None
+            launch.on_session = record_session
             return launch.serve(listener)
 
 

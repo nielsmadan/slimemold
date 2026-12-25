@@ -270,18 +270,20 @@ def launch_claims(
         if attempt is None and handle is not None:
             problems.append(f"{where}: its dispatch attempt could not be read")
             continue
-        session = item.session
+        item_sessions = item.sessions or ((item.session,) if item.session is not None else ())
         if attempt is not None:
             codex = harness == "codex"
             assigned = attempt.session if codex else str(UUID(attempt.spore.attempt))
             other_launch = attempt.launch is not None and attempt.launch != item.key
-            other_session = session != assigned and not (codex and None in (session, assigned))
+            other_session = item.session != assigned and not (
+                codex and None in (item.session, assigned)
+            )
             other_process = attempt.launch is not None and not item.generations <= attempt.pins
             if other_launch or other_session or other_process:
                 doubtful |= {
                     (name, value)
                     for name in (harness, attempt.harness)
-                    for value in (session, assigned)
+                    for value in (item.session, assigned)
                     if name is not None and value is not None
                 }
                 what = "launch" if other_launch else "session" if other_session else "process"
@@ -289,23 +291,24 @@ def launch_claims(
                 continue
             if assigned is None:
                 continue
-            session = assigned
-        if session is None:
+            item_sessions = (assigned,)
+        if not item_sessions:
             unnamed[harness] += 1
             continue
         owner = attempt.spore if attempt is not None else agent
-        claims.append(
-            Claim(
-                harness,
-                session,
-                owner,
-                item.key,
-                pins[item.key],
-                item.home,
-                item.ended_at,
-                whole_launch=False,
+        for session in item_sessions:
+            claims.append(
+                Claim(
+                    harness,
+                    session,
+                    owner,
+                    item.key,
+                    pins[item.key],
+                    item.home,
+                    item.ended_at,
+                    whole_launch=False,
+                )
             )
-        )
     return claims, doubtful, [*problems, *missing(unnamed, "permanent agents")]
 
 
