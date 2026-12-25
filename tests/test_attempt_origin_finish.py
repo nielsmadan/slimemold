@@ -193,6 +193,26 @@ def test_original_report_needs_independent_lead_acceptance_and_then_recovers_off
     assert json.loads(report)["summary"] == "Counted distinct labels."
 
 
+def test_a_worker_with_a_long_transcript_finishes_and_a_changed_prefix_does_not(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    work: JSON = {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE"}
+    origin.tail(*(work | {"content": "x" * 1024 * 1024} for _ in range(12)))
+    origin.step()
+    origin.tail(*origin.report())
+    assert origin.step().detail == "missing completion evidence for this task attempt"
+    origin.accept()
+    intact = origin.path.read_bytes()
+    with origin.path.open("r+b") as stream:
+        stream.seek(10 * 1024 * 1024)
+        stream.write(b"y")
+    assert origin.step().detail == "original transcript boundary is not verified"
+    with origin.path.open("r+b") as stream:
+        stream.write(intact)
+    assert origin.step().state == "finished"
+
+
 def test_mismatched_lead_result_does_not_finish(origin: FinishedOrigin) -> None:
     origin.enter()
     origin.accept([("distinct", "3", "fixture://count-all")])
