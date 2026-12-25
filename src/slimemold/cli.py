@@ -388,10 +388,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {BUILD.version}")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
-    rollback = commands.add_parser(
-        "prepare-rollback", help="verify pending Codex teardown before downgrading the clock"
-    )
-    rollback.add_argument("--state-dir", type=Path, required=True, help="clock journal directory")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     add_sync(commands, config_home)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
@@ -4011,16 +4007,6 @@ def run_start_check() -> int:
     return {"allowed": 0, "paused": 75, "unavailable": 69}[decision.decision]
 
 
-def prepare_rollback(directory: Path) -> int:
-    try:
-        count = Journal(directory).prepare_rollback(os.environ)
-    except (ValueError, OSError, RuntimeError) as exc:
-        print(f"slimemold prepare-rollback: {exc}", file=sys.stderr)
-        return 1
-    print(f"Prepared {count} Codex pending records for rollback")
-    return 0
-
-
 def run_sync(args: argparse.Namespace) -> int:
     try:
         settings = load_settings(args.config)
@@ -4069,8 +4055,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("worker finish requires --summary; --retry requires --attempt")
         if args.attempt is not None and args.summary is not None:
             parser.error("finish --attempt observes the worker's report; do not pass --summary")
-    if args.command == "prepare-rollback":
-        return prepare_rollback(args.state_dir)
     if args.command == "exit":
         try:
             print(request_exit(os.environ))
