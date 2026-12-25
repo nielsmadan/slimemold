@@ -115,7 +115,6 @@ def native_observer(
             config.python_image,
             config.native_image,
             home,
-            alias_in_bootstrap=True,
         ),
     )
 

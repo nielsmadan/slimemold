@@ -32,10 +32,6 @@ EXIT_STEP = (
     "in Codex call the no-argument slimemold.exit tool; otherwise run `slimemold exit` "
     "as a standalone Bash tool call. If unavailable or refused, defer."
 )
-PREVIOUS_STEPS = (
-    "exit this session.",
-    "run `slimemold exit` as a standalone Bash tool call. If unavailable or refused, defer.",
-)
 
 
 def child_environment(parent: Mapping[str, str]) -> dict[str, str]:
@@ -324,11 +320,10 @@ class Services:
             )
         except NoConversation:
             return None
-        prior_bodies = {body, *(body.replace(EXIT_STEP, step) for step in PREVIOUS_STEPS)}
         for m in messages:
             if m.get("sender") == sender and not isinstance(m.get("body"), str):
                 raise ServiceError("invalid Callboard message body")
-            if m.get("sender") == sender and m.get("body") in prior_bodies:
+            if m.get("sender") == sender and m.get("body") == body:
                 return message_id(m.get("id"))
         if len(messages) >= HISTORY_LIMIT:
             raise ServiceError("prior save request not confirmed; refusing to duplicate it")

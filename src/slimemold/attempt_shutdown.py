@@ -185,19 +185,16 @@ def accept_pinned_shutdown(
     request_close: Callable[[PendingClose], None],
     *,
     owner: Generation,
-    include_retirements: bool = False,
 ) -> str | None:
     if owner.pid != getpid():
         return None
     try:
         with transaction(directory, initialize=False, read_only=True, timeout=0) as db:
-            waiting = pending(
-                db, owner.pid, owner.started_at, include_retirements=include_retirements
-            )
+            waiting = pending(db, owner.pid, owner.started_at, include_retirements=True)
         if len(waiting) != 1 or not observes(request := waiting[0]):
             return None
         with transaction(directory, initialize=False, exclusive=True, timeout=0) as db:
-            if not still_pending(db, request, include_retirements=include_retirements):
+            if not still_pending(db, request, include_retirements=True):
                 return None
             request_close(request)
             record_queued(db, request)

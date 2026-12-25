@@ -290,7 +290,12 @@ def test_records_in_another_protocol_or_shape_are_skipped_and_problems_are_kept(
     )
     reported, problems = decoded(printed)
     assert list(reported) == [("claude", "s1")]
-    assert problems == ["a hook is missing", "a record is stale", '{"n": 1}']
+    assert problems == [
+        "a hook is missing",
+        "a record is stale",
+        '{"n": 1}',
+        "the reporter returned an invalid session",
+    ]
 
 
 def test_a_reporter_that_fails_or_is_missing_is_reported_not_raised() -> None:

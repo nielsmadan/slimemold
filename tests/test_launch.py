@@ -187,7 +187,6 @@ def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> N
                 Path(sys.executable),
                 Path("/bin/sleep"),
                 site.app,
-                alias_in_bootstrap=True,
             ),
         )
         site.file("injected.json", json.dumps(site.injected))

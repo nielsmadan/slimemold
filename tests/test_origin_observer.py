@@ -214,9 +214,9 @@ def test_unsupported_platform_refuses_before_terminal_probe(
 
 PRODUCER = """import datetime, json, os, subprocess, sys, time
 from pathlib import Path
-if sys.argv[1] == 'fleet-antigravity':
+if sys.argv[1] != '--fleet-injected':
     launch = [sys.executable, '-I', '-S', __file__, '--fleet-injected', 'antigravity',
-              *[''] * 9, *sys.argv[2:]]
+              *[''] * 9, *sys.argv[1:]]
     os.execv(sys.executable, launch)
 path = Path(os.environ['SLIMEMOLD_ORIGIN_FILE'])
 stamp = subprocess.check_output(['/bin/ps', '-o', 'lstart=', '-p', str(os.getpid())],

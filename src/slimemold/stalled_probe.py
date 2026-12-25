@@ -154,7 +154,7 @@ def observe(
         ):
             return None
         reported, problems, usable = terminal.reporter_answer(
-            partial(terminal.command, timeout=REPORT_SECONDS, env=env), strict=True
+            partial(terminal.command, timeout=REPORT_SECONDS, env=env)
         )
         if not usable or problems or deadline - time.monotonic() < terminal.PROCESS_TIMEOUT:
             return None

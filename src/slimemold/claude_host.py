@@ -213,10 +213,7 @@ class DispatchClose:
             self.queued = request
 
         self.acknowledged = (
-            accept_pinned_shutdown(
-                directory, observes, close, owner=self.owner, include_retirements=True
-            )
-            is not None
+            accept_pinned_shutdown(directory, observes, close, owner=self.owner) is not None
         )
 
 

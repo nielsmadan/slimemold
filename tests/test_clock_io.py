@@ -254,17 +254,6 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Wire:
     return result
 
 
-def test_recover_notice_posted_by_previous_version(wire: Wire) -> None:
-    body = (
-        f"Scheduled restart {SLOT.key} for session old. Verify pending/{SLOT.key}.json under your configured scheduler state directory. "
-        f"Do not act if the record is missing, names a different session, or Unix time has reached {SLOT.expires}. "
-        "At a safe stopping point save memory.md and state/current.md, then exit this session. "
-        "If busy, defer. Do not launch a replacement."
-    )
-    wire.history = [{"id": MSG, "body": body, "sender": "operator"}]
-    assert Services({}).post(SLOT, "old", True, lambda: pytest.fail("duplicate notice")) == MSG
-
-
 def test_invalid_history_body_does_not_authorize_another_notice(wire: Wire) -> None:
     wire.history = [{"sender": "operator", "body": []}]
     with pytest.raises(ServiceError, match="message body"):

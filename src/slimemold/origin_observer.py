@@ -239,7 +239,6 @@ class OriginProgram:
     python: Path
     native: Path
     app_home: Path
-    alias_in_bootstrap: bool = False
 
 
 class OriginObserver(PrivateTerminalSpawner):
@@ -271,7 +270,6 @@ class OriginObserver(PrivateTerminalSpawner):
         self.socket = socket
         self.launcher = program.launcher.resolve(strict=True)
         self.bootstrap = (self._fleet, *program.bootstrap[1:])
-        self.alias_in_bootstrap: bool = program.alias_in_bootstrap
         self.python = str(program.python.resolve(strict=True))
         self.native = str(program.native.resolve(strict=True))
         self.app_home = program.app_home
@@ -300,7 +298,7 @@ class OriginObserver(PrivateTerminalSpawner):
                     f"{ORIGIN_DEADLINE}={deadline}",
                     f"ANTIGRAVITY_HOME={self.app_home}",
                     *self.bootstrap,
-                    *argv[int(self.alias_in_bootstrap) : 4],
+                    *argv[1:4],
                     ACK_FLAG,
                     *argv[4:],
                 )
