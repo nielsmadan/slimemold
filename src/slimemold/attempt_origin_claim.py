@@ -94,8 +94,8 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
     def body(self, original: Ready, challenge: str) -> str:
         attempt = original.task.attempt_id
         return (
-            f"Claim check for {original.origin.key[0]}. Name every pull request you opened for "
-            "this task that is open now. Do not call tools in this reply. "
+            f"Claim check for {original.origin.key[0]}. Name every open or merged pull request "
+            "you opened for this task. Do not call tools in this reply. "
             f"Return one plain-text line: CLAIM_REPORT {attempt} {challenge} "
             "followed by a space and a JSON object with one field, pulls, holding an array of "
             "the full URL of each pull request."
@@ -155,7 +155,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
             or current.rejection is not None
         ):
             return result
-        return self._advance(current)
+        return super()._advance(current)
 
     def _advance(self, state: State) -> Result:
         # Rows committed by an interrupted call finish claims.json without the worker.
@@ -176,9 +176,11 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
     def _writer(self, state: State) -> Iterator[sqlite3.Connection]:
         with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
             current = self._current(db, state)
-            if (current.exchange.challenge, current.report) != (
-                state.exchange.challenge,
-                state.report,
+            if (
+                (current.exchange.challenge, current.report)
+                != (state.exchange.challenge, state.report)
+                or current.rejection is not None
+                or current.settled is not None
             ):
                 raise Unavailable("claim exchange changed; retry")
             yield db
@@ -192,6 +194,16 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
         process = state.ready.origin.process
         if process is None:
             raise ValueError("the original process is unavailable")
+        settled = False
+
+        def mark_recorded(db: sqlite3.Connection) -> None:
+            nonlocal settled
+            db.execute(
+                "UPDATE attempt_origin_claim_exchanges SET recorded=? WHERE attempt_id=?",
+                (int(self.clock()), task.attempt_id),
+            )
+            settled = True
+
         try:
             claim_pulls(
                 self.directory,
@@ -202,18 +214,20 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
                 config_current=self.config_current,
                 started=lambda *_: process.started_at,
                 refusal=claim_refusal,
-                open_only=True,
+                check_state=True,
+                on_settled=mark_recorded,
             )
         except Unavailable as exc:
             return Result("waiting", str(exc), urls)
         except ValueError as exc:
             return self._reject(state, str(exc))
-        with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
-            current = self._current(db, state)
-            if current.exchange.challenge != state.exchange.challenge:
-                return Result("waiting", "claim challenge was replaced; retry", urls)
-            db.execute(
-                "UPDATE attempt_origin_claim_exchanges SET recorded=? WHERE attempt_id=?",
-                (int(self.clock()), task.attempt_id),
-            )
+        if not settled:
+            with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
+                current = self._current(db, state)
+                if current.exchange.challenge != state.exchange.challenge:
+                    return Result("waiting", "claim challenge was replaced; retry", urls)
+                db.execute(
+                    "UPDATE attempt_origin_claim_exchanges SET recorded=? WHERE attempt_id=?",
+                    (int(self.clock()), task.attempt_id),
+                )
         return self.succeeded(state)

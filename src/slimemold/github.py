@@ -740,7 +740,7 @@ def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
     return _ask_pull(slug, number, token, CLAIM_QUERY, _claimed)
 
 
-def open_claim_evidence(slug: str, number: int, token: str) -> tuple[str, str, str]:
+def claim_state_evidence(slug: str, number: int, token: str) -> tuple[str, str, str]:
     def read(found: Mapping[str, object]) -> tuple[str, str, str]:
         author, created = _claimed(found)
         pull = found["pullRequest"]

@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import claims, cli
+from slimemold import attempt_pulls, claims, cli
 from slimemold.cli import main
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.poll import (
     Known,
     Pull,
@@ -247,3 +248,40 @@ def test_a_poll_that_is_off_does_not_read_claims(
     (state / claims.NAME).write_text("{")
     assert main(["poll", "--config", str(tmp_path / "poll.toml"), "--state-dir", str(state)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "disabled"
+
+
+def test_pr_claim_refuses_pull_held_by_dispatch_attempt_or_unreadable_dispatch_store(
+    config: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    receipt = record_request(state, Request("shared", "work", "enki", "native", "Synthetic"))
+    attempt = begin_attempt(state, receipt).id
+    with transaction(state, initialize=False) as db:
+        db.execute(attempt_pulls.SCHEMA)
+        db.execute("INSERT INTO attempt_pulls VALUES ('o/shared', 7, ?)", (attempt,))
+
+    for caller_name in ("brigid", "enki"):
+        calling(monkeypatch, caller_name)
+        assert run(config, state, URL) == 1
+        out = capsys.readouterr()
+        assert out.out == ""
+        assert "o/shared#7 is already claimed by the attempt for task work" in out.err
+        assert not (state / claims.NAME).exists()
+
+    claims.save(state / claims.NAME, {"o/shared": {7: "enki"}})
+    calling(monkeypatch, "enki")
+    assert run(config, state, URL) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "already-claimed"
+
+    (state / "dispatch.sqlite3").write_text("not a sqlite database")
+    before = (state / claims.NAME).read_text()
+    calling(monkeypatch, "brigid")
+    assert run(config, state, "https://github.com/o/shared/pull/8") == 1
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert "cannot check dispatched pull request claims" in out.err
+    assert (state / claims.NAME).read_text() == before

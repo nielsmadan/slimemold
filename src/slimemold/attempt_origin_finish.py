@@ -27,7 +27,7 @@ from slimemold.attempt_finish import (
 )
 from slimemold.attempt_origin_acceptance import prior_acceptance, save_acceptance
 from slimemold.attempt_origin_exchange import ObservedReport, Ready, State
-from slimemold.attempt_pulls import closed
+from slimemold.attempt_pulls import DROPPED, closed
 from slimemold.dispatch import checked_id, transaction
 
 SCHEMA = """
@@ -85,13 +85,22 @@ def accepting(db: sqlite3.Connection, attempt: str, lead: str) -> Task:
 MERGES = Store(accepting, prior_acceptance, save_acceptance)
 
 
+def _require_open_for_finish(db: sqlite3.Connection, task: Task) -> None:
+    reason = closed(db, task)
+    if reason is None:
+        return
+    if reason == DROPPED:
+        raise ValueError(
+            f"this attempt {reason}; end the worker with slimemold spore retire {task.attempt_id}"
+        )
+    raise ValueError(f"this attempt {reason}")
+
+
 def completion(db: sqlite3.Connection, task: Task, outcome: str) -> Completion | None:
     if outcome == "dropped":
         return read_drop(db, task)
-    if outcome == "merged":
-        if reason := closed(db, task):
-            raise ValueError(f"this attempt {reason}")
-    else:
+    _require_open_for_finish(db, task)
+    if outcome != "merged":
         require_diagnosis(db, task)
     accepted = prior_acceptance(db, task)
     if accepted is None or accepted[0] != outcome:

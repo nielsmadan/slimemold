@@ -916,7 +916,7 @@ In a repository with `owners`, the agent that opened a pull request says so, sin
 slimemold pr claim https://github.com/owner/slimemold/pull/12
 ```
 
-The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent or a dispatched attempt holds it, when the repository is not in `poll.toml`, and when `claims.json` or an existing `dispatch.sqlite3` cannot be read (an unreadable `claims.json` also stops `poll`). A claim routes findings; it approves nothing.
 
 A worker that a listed owner dispatched uses [`slimemold spore claim`](#claiming-pull-requests) to record both its attempt and its dispatching owner. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
 
@@ -1588,7 +1588,7 @@ the set again inside its own write, because a claim can arrive while it looks up
 The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
 no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
 
-An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and requires each new pull request to be open; see the [configured code task](docs/origin-handoff.md#configured-code-task).
+An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and accepts each new pull request that is open or already merged (refusing merely closed ones, and leaving already-merged ones out of `claims.json` so a shared repository's poll sends no notices about them); see the [configured code task](docs/origin-handoff.md#configured-code-task).
 
 `slimemold pr claim <url>` does the same for a repository that has a `lead`, so a worker and an
 agent use one command for "this pull request is mine". There its `--config` only decides that
