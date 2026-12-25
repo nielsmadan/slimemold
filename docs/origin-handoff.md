@@ -102,7 +102,7 @@ If GitHub is unreachable or `poll.toml` changed during the check, the report sta
 
 ### Transcript size
 
-Claim and finish both read the original transcript and stop at 8 MiB. A long code task can pass that limit, after which neither exchange can complete and `--retry` does not help; the lead can only drop or retire the attempt. Keep these tasks small until the limit is raised.
+Claim and finish both read the original transcript and stop at 64 MiB. Past that limit neither exchange can complete and `--retry` does not help; the lead can only drop or retire the attempt. The longest worker transcripts seen so far were just under 4 MiB after one evening of work.
 
 ## Ending a configured worker
 
@@ -128,7 +128,7 @@ Both commands use the same evidence.
 - **The input line is empty.** The screen shows a rule, a bare `>` and another rule, with the cursor directly behind the `>`. The footer and model name are not read, because a configured status line replaces them. A busy worker shows the same empty line, so this protects a draft and says nothing about idleness.
 - **The terminal is the original one.** The socket, server, session, pane, process births and native image match the saved witness. No client is attached and the pane is not in copy mode. tmux checks the session, pane, client, mode and cursor again in the same command that types the keys.
 
-The transcript check compares the file's modification time with `observedAt`, which has whole seconds, and does not read the file, so the 8 MiB limit does not apply. On agy 1.6.2 the last write came 33 to 189 ms before the `Stop` hook in 93 native turns (30 plain replies, 30 with a tool call and 33 failed model calls), so there is no extra margin.
+The transcript check compares the file's modification time with `observedAt`, which has whole seconds, and does not read the file, so the 64 MiB limit does not apply. On agy 1.6.2 the last write came 33 to 189 ms before the `Stop` hook in 93 native turns (30 plain replies, 30 with a tool call and 33 failed model calls), so there is no extra margin.
 
 ### When it stays pending
 
@@ -237,7 +237,7 @@ In a Bellhop send or status envelope, receipt target kind, native UUID, harness 
 
 The controller queries Callboard and Hooklinesinker, requiring the exact handle and the unique local running root at the saved native UUID and independently observed PID/start second. It opens only that root's canonical `transcript_full.jsonl` under the saved transcript home, which must be the path Hooklinesinker reports. It does not infer a root from the latest event or a process from the Bellhop receipt.
 
-Bellhop's public send/status JSON does not expose its transcript cursor. Before sending, the controller commits its own cursor: canonical path, device/inode, length and SHA-256 of the entire newline-terminated prefix. It only accepts a stable regular file of at most 8 MiB. It commits the exact prompt and expected reply with the challenge; neither is regenerated on recovery.
+Bellhop's public send/status JSON does not expose its transcript cursor. Before sending, the controller commits its own cursor: canonical path, device/inode, length and SHA-256 of the entire newline-terminated prefix. It only accepts a stable regular file of at most 64 MiB. It commits the exact prompt and expected reply with the challenge; neither is regenerated on recovery.
 
 The controller asks for one plain-text line (`STARTUP_ANSWER <handle> <challenge>`). The original turn can finish after the cursor: completed non-user rows and the observed native failed-tool record (`GENERIC` / `MODEL` / `ERROR`) can precede the startup input. Native `CANCELED` semantics are unverified and not accepted. The suffix must end with the only explicit user input, with the controller's Bellhop ID, sender and exact prompt, immediately followed by one completed model planner response whose entire content is that line. Tool calls within that exchange, including native `tool_calls` on a planner response, errors, echoes, partial rows and competing turns do not count.
 
@@ -261,4 +261,4 @@ A missing or mismatched acceptance cannot issue a receipt. Another plain `finish
 
 Use `tests/test_attempt_origin_finish.py` for synthetic cases including unconfirmed delivery, deadline races, explicit retry, dropped and merged reports and retirement during observation.
 
-This path still stops at the 8 MiB native transcript limit, including when a staged report awaits lead evidence. Long-running tasks can hit that limit; retry does not fix it. Resolve this before enabling any production finish.
+This path stops at the 64 MiB native transcript limit, including when a staged report awaits lead evidence; retry does not fix it.

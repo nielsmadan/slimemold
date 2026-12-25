@@ -10,7 +10,7 @@ from pathlib import Path
 from slimemold.attempt_origin import unique_fields
 from slimemold.clock_io import JSON
 
-MAX_BYTES = 8 * 1024 * 1024
+MAX_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
