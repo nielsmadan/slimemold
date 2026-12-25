@@ -1,12 +1,15 @@
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Never
+from uuid import uuid4
 
 from slimemold.antigravity_origin import (
     ACK_FLAG,
@@ -25,7 +28,37 @@ from slimemold.antigravity_startup import (
     read_role,
 )
 from slimemold.attempt_origin import unique_fields
+from slimemold.files import replace_file
+from slimemold.launch_records import (
+    AGENT,
+    LAUNCH,
+    METADATA,
+    Kind,
+    Launch,
+    Member,
+    clock_directory,
+    ended,
+    started,
+)
 from slimemold.launcher import check_start, runtime_python
+from slimemold.layout import valid_name
+from slimemold.self_exit import processes
+
+EFFORT_LEVELS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+PERMANENT_AGENT_TOOLS = (
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "search_web",
+    "schedule",
+    "send_message",
+    "manage_task",
+    "generate_image",
+    "define_subagent",
+    "invoke_subagent",
+    "manage_subagents",
+)
 
 
 @dataclass(frozen=True)
@@ -33,16 +66,23 @@ class Invocation:
     model: str
     effort: str
     role: Path
-    message: str
+    message: str | None
     ack: bool
+    dispatched: bool = True
+    tail: tuple[str, ...] = ()
+
+
+def _prompt_interactive_message(tail: tuple[str, ...]) -> str | None:
+    for index, arg in enumerate(tail):
+        if arg == "--prompt-interactive" and index + 1 < len(tail):
+            return tail[index + 1]
+    return None
 
 
 def invocation(args: Sequence[str]) -> Invocation:
     match args:
-        case (model, effort, role, "--", message):
-            ack = False
-        case (model, effort, role, flag, "--", message) if flag == ACK_FLAG:
-            ack = True
+        case (model, effort, role, *tail_list):
+            tail = tuple(tail_list)
         case _:
             raise ValueError("expected a dispatched Antigravity role and one initial message")
     if any(
@@ -50,15 +90,35 @@ def invocation(args: Sequence[str]) -> Invocation:
         for value in (model, effort)
     ):
         raise ValueError("invalid model or effort")
+    _, sep, suffix = model.rpartition("-")
+    if sep and suffix in EFFORT_LEVELS and suffix != effort:
+        raise ValueError(f"effort {effort!r} does not match model {model!r}")
     prompt = path_field(role)
-    if (
-        prompt.parent.parent.name != "spores"
-        or re.fullmatch(r"spore-[a-f0-9]{32}", prompt.stem) is None
-        or not message.strip()
-        or "\0" in message
-    ):
-        raise ValueError("expected a dispatched Antigravity role and one initial message")
-    return Invocation(model, effort, prompt, message, ack)
+    if prompt.parent.parent.name == "spores":
+        match tail:
+            case ("--", message):
+                ack = False
+            case (flag, "--", message) if flag == ACK_FLAG:
+                ack = True
+            case _:
+                raise ValueError("expected a dispatched Antigravity role and one initial message")
+        if (
+            re.fullmatch(r"spore-[a-f0-9]{32}", prompt.stem) is None
+            or not message.strip()
+            or "\0" in message
+        ):
+            raise ValueError("expected a dispatched Antigravity role and one initial message")
+        return Invocation(model, effort, prompt, message, ack, True, tail)
+    if ACK_FLAG in tail or not valid_name(prompt.stem):
+        raise ValueError(
+            "expected a valid permanent Antigravity agent role without acknowledgement"
+        )
+    if any("\0" in arg for arg in tail):
+        raise ValueError("invalid NUL byte in Antigravity launch arguments")
+    prompt_message = _prompt_interactive_message(tail)
+    if prompt_message is not None and not prompt_message.strip():
+        raise ValueError("empty Antigravity initial prompt")
+    return Invocation(model, effort, prompt, prompt_message, False, False, tail)
 
 
 def app_directory(account: Path, app: Path) -> tuple[int, int]:
@@ -82,6 +142,7 @@ def prepare_antigravity(  # noqa: PLR0913
     fleet_root: Path,
     hooklinesinker: Path,
     origin_env: Mapping[str, str],
+    permanent_settings: Mapping[str, object] | None = None,
 ) -> str:
     python = runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
     check_start(python, account_home)
@@ -94,6 +155,7 @@ def prepare_antigravity(  # noqa: PLR0913
         fleet_root=fleet_root,
         hooklinesinker=hooklinesinker,
         origin_env=origin_env,
+        permanent_settings=permanent_settings,
     )
 
 
@@ -107,6 +169,7 @@ def origin_handoff(  # noqa: PLR0913
     fleet_root: Path,
     hooklinesinker: Path,
     origin_env: Mapping[str, str],
+    permanent_settings: Mapping[str, object] | None = None,
 ) -> str:
     launch = invocation(args)
     if not all(path.is_absolute() for path in (app_home, state_home, fleet_root, hooklinesinker)):
@@ -115,16 +178,25 @@ def origin_handoff(  # noqa: PLR0913
     if not hooklinesinker.is_file() or not os.access(hooklinesinker, os.X_OK):
         raise ValueError("expected an explicit executable Hooklinesinker path")
     read_role(launch.role)
-    assignment = {key: origin_env[key] for key in ORIGIN_KEYS if key in origin_env}
-    target = capture_origin(assignment, launch.role, state_home)
-    raw_deadline = origin_env.get(ORIGIN_DEADLINE)
-    if launch.ack != (raw_deadline is not None) or (launch.ack and target is None):
-        raise ValueError(
-            "Antigravity origin acknowledgement requires its assigned origin and deadline"
-        )
-    deadline = None if raw_deadline is None else OriginDeadline.until(raw_deadline)
-    if deadline is not None:
-        deadline.remaining_ns()
+    if not launch.dispatched:
+        if any(key in origin_env for key in (*ORIGIN_KEYS, ORIGIN_DEADLINE)):
+            raise ValueError("permanent Antigravity agent cannot take a dispatch origin")
+        assignment: dict[str, str] = {}
+        target = None
+        deadline = None
+    else:
+        if permanent_settings is not None:
+            raise ValueError("permanent settings cannot be used for a dispatched worker")
+        assignment = {key: origin_env[key] for key in ORIGIN_KEYS if key in origin_env}
+        target = capture_origin(assignment, launch.role, state_home)
+        raw_deadline = origin_env.get(ORIGIN_DEADLINE)
+        if launch.ack != (raw_deadline is not None) or (launch.ack and target is None):
+            raise ValueError(
+                "Antigravity origin acknowledgement requires its assigned origin and deadline"
+            )
+        deadline = None if raw_deadline is None else OriginDeadline.until(raw_deadline)
+        if deadline is not None:
+            deadline.remaining_ns()
     return json.dumps(
         {
             "python": str(python),
@@ -139,6 +211,9 @@ def origin_handoff(  # noqa: PLR0913
             "origin_id": list(target.directory_id) if target is not None else None,
             "deadline": [deadline.unix_seconds, deadline.monotonic_limit_ns]
             if deadline is not None
+            else None,
+            "permanent_settings": dict(permanent_settings)
+            if permanent_settings is not None
             else None,
         }
     )
@@ -156,6 +231,74 @@ def decode_deadline(raw: object, *, required: bool) -> OriginDeadline | None:
             return deadline
         case _:
             raise ValueError("invalid Antigravity origin acknowledgement handoff")
+
+
+def _prepare_permanent_launch(
+    launch: Invocation,
+    app: Path,
+    state: Path,
+    env: Mapping[str, str],
+) -> tuple[Launch | None, Member | None, dict[str, str] | None]:
+    role_text = read_role(launch.role)
+    tools = ", ".join(PERMANENT_AGENT_TOOLS)
+    agent_markdown = (
+        f"---\n"
+        f"name: {json.dumps(launch.role.stem)}\n"
+        f"description: Fleet agent {launch.role.stem}\n"
+        f"subagent: false\n"
+        f"tools: [{tools}]\n"
+        f"---\n\n"
+        f"{role_text.lstrip()}"
+    )
+    replace_file(app / ".gemini/config/agents" / f"{launch.role.stem}.md", agent_markdown)
+    agent_env, launch_id_env = env.get(AGENT, ""), env.get(LAUNCH, "")
+    agent_name = agent_env if valid_name(agent_env) else launch.role.stem
+    launch_id = launch_id_env if re.fullmatch(r"[0-9a-f]{32}", launch_id_env) else uuid4().hex
+    pid = os.getpid()
+    launch_rec = Launch(agent_name, launch_id, clock_directory(state) / "launches", str(app))
+    member_rec = Member(Kind.ANTIGRAVITY, uuid4().hex, pid, pid)
+    try:
+        started(launch_rec, member_rec, processes())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"slimemold launch antigravity: could not record launch: {error}", file=sys.stderr)
+        return None, None, None
+    payload = {
+        "agent": agent_name,
+        "launch_id": launch_id,
+        "member_id": member_rec.id,
+        "state_home": str(state),
+    }
+    return launch_rec, member_rec, payload
+
+
+def _antigravity_argv(
+    launch: Invocation,
+    initial: str | None,
+    permanent_settings: Mapping[str, object] | None,
+) -> tuple[str, ...]:
+    if launch.dispatched:
+        if initial is None:
+            raise ValueError("dispatched Antigravity worker requires an initial message")
+        return (
+            "agy",
+            "--model",
+            launch.model,
+            "--effort",
+            launch.effort,
+            "--prompt-interactive",
+            initial,
+        )
+    return (
+        "agy",
+        "--agent",
+        launch.role.stem,
+        "--model",
+        launch.model,
+        "--effort",
+        launch.effort,
+        *(("--settings", json.dumps(permanent_settings)) if permanent_settings is not None else ()),
+        *launch.tail,
+    )
 
 
 def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str]) -> Never:
@@ -184,23 +327,37 @@ def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str
     if (list(target.directory_id) if target is not None else None) != data.get("origin_id"):
         raise ValueError("the Antigravity origin directory changed during injection")
     deadline = decode_deadline(data.get("deadline"), required=launch.ack)
+    permanent_settings = data.get("permanent_settings")
+    if permanent_settings is not None and (
+        launch.dispatched or not isinstance(permanent_settings, dict)
+    ):
+        raise ValueError("invalid Antigravity permanent settings handoff")
     paths = StartupPaths(
         launch.role, app, path_field(data.get("fleet_root")), path_field(data.get("hooklinesinker"))
     )
-    initial, slot = prepare_startup(paths, launch.message, target, deadline=deadline)
-    omit = {*ORIGIN_KEYS, ORIGIN_DEADLINE, "ANTIGRAVITY_CONVERSATION_ID"}
+    launch_rec: Launch | None = None
+    member_rec: Member | None = None
+    launch_record_payload: dict[str, str] | None = None
+    if not launch.dispatched:
+        launch_rec, member_rec, launch_record_payload = _prepare_permanent_launch(
+            launch, app, state, env
+        )
+    initial, slot = prepare_startup(
+        paths,
+        launch.message,
+        target,
+        deadline=deadline,
+        dispatched=launch.dispatched,
+        launch_record=launch_record_payload,
+    )
+    omit = {*ORIGIN_KEYS, ORIGIN_DEADLINE, "ANTIGRAVITY_CONVERSATION_ID", *METADATA}
     child = {key: value for key, value in env.items() if key not in omit}
     child.update(HOME=str(app), XDG_STATE_HOME=str(state))
+    if not launch.dispatched:
+        child.setdefault("XDG_CONFIG_HOME", str(account / ".config"))
+        child.setdefault("XDG_DATA_HOME", str(account / ".local/share"))
     child[STARTUP_FILE] = str(slot)
-    argv = (
-        "agy",
-        "--model",
-        launch.model,
-        "--effort",
-        launch.effort,
-        "--prompt-interactive",
-        initial,
-    )
+    argv = _antigravity_argv(launch, initial, permanent_settings)
     try:
         if deadline is not None:
             deadline.remaining_ns()
@@ -208,4 +365,7 @@ def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str
     except (OSError, ValueError):
         with suppress(OSError):
             slot.unlink(missing_ok=True)
+        if launch_rec is not None and member_rec is not None:
+            with suppress(OSError, ValueError, RuntimeError):
+                ended(launch_rec, member_rec, int(time.time()))
         raise

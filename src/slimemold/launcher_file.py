@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import stat
@@ -66,6 +67,7 @@ class AntigravityProfile:
     hooklinesinker: Path
     startup_hook: str
     required_settings: Table
+    permanent_settings: Table | None = None
 
 
 @dataclass(frozen=True)
@@ -269,7 +271,13 @@ def _injector(table: Table, home: Path) -> Injector:
 def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
     allowed = {"home", "required_secrets", "optional_secrets", "env"}
     if name == "antigravity":
-        allowed |= {"fleet_root", "hooklinesinker", "startup_hook", "required_settings"}
+        allowed |= {
+            "fleet_root",
+            "hooklinesinker",
+            "startup_hook",
+            "required_settings",
+            "permanent_settings",
+        }
     _known(table, allowed, name)
     required, optional = (_names(table, key) for key in ("required_secrets", "optional_secrets"))
     if any(secret.startswith("LC_") for secret in (*required, *optional)):
@@ -287,9 +295,16 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
 def _antigravity(table: Table, home: Path) -> AntigravityProfile:
     if "required_settings" not in table:
         raise ValueError("antigravity.required_settings: expected a table, empty to require none")
+    permanent = _table(table, "permanent_settings") if "permanent_settings" in table else None
+    if permanent is not None:
+        try:
+            json.dumps(permanent)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"antigravity.permanent_settings: {error}") from None
     return AntigravityProfile(
         _path(table.get("fleet_root"), "antigravity.fleet_root", home),
         _path(table.get("hooklinesinker"), "antigravity.hooklinesinker", home),
         _text(table.get("startup_hook"), "antigravity.startup_hook"),
         _table(table, "required_settings"),
+        permanent,
     )

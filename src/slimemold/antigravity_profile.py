@@ -4,8 +4,13 @@ from pathlib import Path
 
 from slimemold.launcher_file import AntigravityProfile
 
+EXIT_HOOK_EVENTS = ("PreInvocation", "PreToolUse", "Stop")
+EXIT_HOOK_MODULE = "slimemold.antigravity_exit_hook"
 
-def require_antigravity_profile(home: Path, profile: AntigravityProfile) -> None:
+
+def require_antigravity_profile(
+    home: Path, profile: AntigravityProfile, *, permanent: bool = False
+) -> None:
     config = home / ".gemini/config"
     settings = home / ".gemini/antigravity-cli/settings.json"
     for path in (config, settings):
@@ -15,7 +20,7 @@ def require_antigravity_profile(home: Path, profile: AntigravityProfile) -> None
         if any((Path(directory) / entry).is_symlink() for entry in (*folders, *files)):
             raise ValueError(f"the Antigravity configuration must not hold links: {directory}")
     _require_settings(_json_object(settings), profile)
-    _require_hooks(_json_object(config / "hooks.json"), profile)
+    _require_hooks(_json_object(config / "hooks.json"), profile, permanent=permanent)
 
 
 def _raise(error: OSError) -> None:
@@ -46,13 +51,50 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, default=repr)
 
 
-def _require_hooks(hooks: dict[str, object], profile: AntigravityProfile) -> None:
+def _require_hooks(
+    hooks: dict[str, object], profile: AntigravityProfile, *, permanent: bool = False
+) -> None:
     ingest = f"{profile.hooklinesinker} ingest --agent antigravity --event SessionStart"
     ingest_group = _group_running(hooks, ingest, "Hooklinesinker ingestion")
     startup_group = _group_running(hooks, profile.startup_hook, "startup")
     # Antigravity runs the groups of an event in name order.
     if startup_group <= ingest_group:
         raise ValueError("the Antigravity startup hook must run after Hooklinesinker ingestion")
+    if permanent:
+        for event_name in EXIT_HOOK_EVENTS:
+            if not _has_exit_hook(hooks, event_name):
+                raise ValueError(f"missing Antigravity {event_name} hook for {EXIT_HOOK_MODULE}")
+
+
+def _is_exit_command(handler: object) -> bool:
+    return (
+        isinstance(handler, dict)
+        and handler.get("type") == "command"
+        and isinstance(command := handler.get("command"), str)
+        and EXIT_HOOK_MODULE in command.split()
+    )
+
+
+def _has_exit_hook(hooks: dict[str, object], event_name: str) -> bool:
+    for group in hooks.values():
+        if (
+            not isinstance(group, dict)
+            or group.get("enabled") is False
+            or not isinstance(entries := group.get(event_name), list)
+        ):
+            continue
+        if event_name == "PreToolUse":
+            if any(
+                isinstance(entry, dict)
+                and entry.get("matcher") in (None, "", "*", ".*")
+                and isinstance(nested := entry.get("hooks"), list)
+                and any(_is_exit_command(handler) for handler in nested)
+                for entry in entries
+            ):
+                return True
+        elif any(_is_exit_command(handler) for handler in entries):
+            return True
+    return False
 
 
 def _group_running(hooks: dict[str, object], command: str, label: str) -> str:

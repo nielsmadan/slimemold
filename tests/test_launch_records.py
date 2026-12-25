@@ -493,3 +493,27 @@ def test_record_session_and_ended_do_not_overwrite_each_other(
     saved = real_read(path)
     assert saved["session_id"] == "s1"
     assert saved["ended_at"] == 987654
+
+
+def test_antigravity_single_process_launch_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = {20: Process(1, STAMP, "agy"), 21: Process(20, STAMP, "agy")}
+    monkeypatch.setattr(records, "processes", lambda: table)
+    env = {
+        records.AGENT: "lead-a",
+        records.LAUNCH: UUID,
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "ANTIGRAVITY_HOME": str(tmp_path / "antigravity"),
+    }
+    launch = records.identity(env, records.Kind.ANTIGRAVITY)
+    assert launch is not None
+    member = records.Member(records.Kind.ANTIGRAVITY, UUID, 20, 20)
+    records.started(launch, member, table)
+    saved = records.read_member(launch.file(member))
+    assert saved["harness"] == "antigravity"
+    assert saved["member"] == "antigravity"
+    assert saved["child"] is None
+    assert saved["home"] == str(tmp_path / "antigravity")
+    with pytest.raises(ValueError, match="Antigravity launch must name its own process"):
+        records.started(launch, records.Member(records.Kind.ANTIGRAVITY, UUID, 20, 21), table)

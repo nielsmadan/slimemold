@@ -4,7 +4,12 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-HOME_KEYS = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}
+HOME_KEYS = {
+    "claude": "CLAUDE_CONFIG_DIR",
+    "codex": "CODEX_HOME",
+    "pi": "PI_CODING_AGENT_DIR",
+    "antigravity": "ANTIGRAVITY_HOME",
+}
 HARNESS_PROVIDERS = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 APPROVAL = Path("APPROVAL.md")
 STRENGTHS = Path("strengths.toml")

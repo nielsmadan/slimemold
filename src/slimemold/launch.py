@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Never
 
-from slimemold.antigravity_launch import args_digest, exec_antigravity, origin_handoff
+from slimemold.antigravity_launch import args_digest, exec_antigravity, invocation, origin_handoff
 from slimemold.antigravity_profile import require_antigravity_profile
 from slimemold.antigravity_startup import HOOK_PYTHON
 from slimemold.attempt_origin import unique_fields
@@ -292,6 +292,7 @@ def antigravity_origin(
     profile = launch.file.antigravity
     if profile is None:
         raise ValueError("the launcher file has no [antigravity] table")
+    permanent = not invocation(args).dispatched
     handoff = origin_handoff(
         launch.python,
         args,
@@ -301,8 +302,9 @@ def antigravity_origin(
         fleet_root=profile.fleet_root,
         hooklinesinker=profile.hooklinesinker,
         origin_env=env,
+        permanent_settings=profile.permanent_settings if permanent else None,
     )
-    require_antigravity_profile(paths.app_home, profile)
+    require_antigravity_profile(paths.app_home, profile, permanent=permanent)
     return handoff
 
 

@@ -9,9 +9,12 @@ from pathlib import Path
 from slimemold.antigravity_startup import (
     HOLD,
     HOOK_PYTHON,
+    NAME_WAIT_SECONDS,
+    PERMANENT_HOLD,
     STARTUP_ERRORS,
     STARTUP_FILE,
     consume_slot,
+    is_permanent_slot,
     root_startup_event,
     startup_message,
 )
@@ -21,6 +24,7 @@ from slimemold.dispatch_observation import REPORT_LIMIT, read_report
 from slimemold.launcher import StartHeld, runtime_python
 
 REPORT_SECONDS = 5
+HOOK_SECONDS = 14.0
 
 
 def main() -> None:
@@ -59,8 +63,9 @@ def run(slot: Path, env: Mapping[str, str], *, usable: bool = True) -> str | Non
     event = read_event()
     if not root_startup_event(event):
         return None
+    hold = PERMANENT_HOLD if is_permanent_slot(slot) else HOLD
     if not (home_value := env.get("HOME")):
-        return HOLD
+        return hold
     home = Path(home_value)
     try:
         runtime_python(
@@ -69,11 +74,22 @@ def run(slot: Path, env: Mapping[str, str], *, usable: bool = True) -> str | Non
     except StartHeld:
         with suppress(*STARTUP_ERRORS):
             consume_slot(home, slot)
-        return HOLD
+        return hold
+
+    hook_deadline = time.monotonic() + HOOK_SECONDS
+    whoami_deadline: float | None = None
 
     def report(args: tuple[str, ...], overrides: Mapping[str, str]) -> JSON:
-        deadline = time.monotonic() + REPORT_SECONDS
-        return read_report(args, {**env, **overrides}, lambda: max(0, deadline - time.monotonic()))
+        nonlocal whoami_deadline
+        now = time.monotonic()
+        deadline = min(now + REPORT_SECONDS, hook_deadline)
+        if args[:2] == ("bellhop", "whoami"):
+            if whoami_deadline is None:
+                whoami_deadline = now + NAME_WAIT_SECONDS
+            deadline = min(deadline, whoami_deadline)
+        return read_report(
+            args, {**env, **overrides}, lambda: max(0.0, deadline - time.monotonic())
+        )
 
     return startup_message(event, home=home, slot=slot, report=report)
 

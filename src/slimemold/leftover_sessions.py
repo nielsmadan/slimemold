@@ -189,9 +189,9 @@ def member(path: Path) -> Member:
         raise ValueError("invalid launch record identity")
     owner = generation(row.get("owner"))
     child = row.get("child")
-    if kind is Kind.PI:
+    if kind in (Kind.PI, Kind.ANTIGRAVITY):
         if child is not None:
-            raise ValueError("Pi launch has a child")
+            raise ValueError(f"{kind.value} launch has a child")
         runtime = owner
     else:
         runtime = generation(child)
@@ -615,7 +615,7 @@ def can_report_lone_server(
 def session_start_times(launches: Iterable[Launch]) -> dict[tuple[str, str, str | None], int]:
     latest: dict[tuple[str, str, str | None], int] = {}
     for launch in launches:
-        if launch.primary.kind in (Kind.PI, Kind.CLAUDE):
+        if launch.primary.kind in (Kind.PI, Kind.CLAUDE, Kind.ANTIGRAVITY):
             key = launch.key[0], launch.key[1], launch.primary.session
             latest[key] = max(latest.get(key, 0), launch.latest_start)
     return latest

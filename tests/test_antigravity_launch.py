@@ -188,3 +188,185 @@ def test_account_home_cannot_be_the_native_home(
     site.app = site.base
     with pytest.raises(ValueError, match="separate from the account home"):
         site.prepare(site.arguments, site.assignment)
+
+
+@pytest.mark.parametrize("with_message", [False, True])
+@pytest.mark.parametrize("with_settings", [False, True])
+def test_permanent_agent_prepares_agent_file_settings_and_launch_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_message: bool,
+    with_settings: bool,
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    role = site.base / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True)
+    role.write_text("Permanent agent role\n", encoding="utf-8")
+    args = (
+        (MODEL, EFFORT, str(role), "--prompt-interactive", MESSAGE)
+        if with_message
+        else (MODEL, EFFORT, str(role))
+    )
+    settings = {"enableTerminalSandbox": False} if with_settings else None
+    handoff = launcher.prepare_antigravity(
+        args,
+        account_home=site.base,
+        app_home=site.app,
+        state_home=site.state,
+        fleet_root=site.base / "catalog",
+        hooklinesinker=site.hls,
+        origin_env={},
+        permanent_settings=settings,
+    )
+
+    def exec_native(program: str, argv: tuple[str, ...], env: Mapping[str, str]) -> Never:
+        assert program == "agy"
+        expected = ["agy", "--agent", "lead-a", "--model", MODEL, "--effort", EFFORT]
+        if with_settings:
+            expected.extend(["--settings", json.dumps(settings)])
+        if with_message:
+            expected.extend(["--prompt-interactive", MESSAGE])
+        assert list(argv) == expected
+        agent_md = site.app / ".gemini/config/agents/lead-a.md"
+        assert agent_md.is_file()
+        assert agent_md.read_text() == (
+            "---\n"
+            'name: "lead-a"\n'
+            "description: Fleet agent lead-a\n"
+            "subagent: false\n"
+            "tools: [read_file, edit_file, write_file, run_command, search_web, schedule, "
+            "send_message, manage_task, generate_image, define_subagent, invoke_subagent, "
+            "manage_subagents]\n"
+            "---\n\n"
+            "Permanent agent role\n"
+        )
+        record = json.loads(Path(env[startup.STARTUP_FILE]).read_bytes())
+        assert record["dispatched"] is False
+        assert record["origin"] is None
+        assert (record["initial_digest"] is not None) == with_message
+        launches = list(
+            (site.state / "slimemold/clock/launches").glob("lead-a.*.antigravity.*.json")
+        )
+        assert len(launches) == 1
+        assert env["XDG_CONFIG_HOME"] == str(site.base / ".config")
+        assert env["XDG_DATA_HOME"] == str(site.base / ".local/share")
+        raise OSError("fixture exec failed")
+
+    monkeypatch.setattr(os, "execvpe", exec_native)
+    with pytest.raises(OSError, match="fixture exec failed"):
+        launcher.exec_antigravity(handoff, args, env={})
+    launches = list((site.state / "slimemold/clock/launches").glob("lead-a.*.antigravity.*.json"))
+    assert len(launches) == 1
+    assert json.loads(launches[0].read_text())["ended_at"] is not None
+
+
+def test_permanent_agent_rejects_origin_and_worker_refuses_permanent_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    role = site.base / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True)
+    role.write_text("Permanent agent role\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot take a dispatch origin"):
+        launcher.prepare_antigravity(
+            (MODEL, EFFORT, str(role)),
+            account_home=site.base,
+            app_home=site.app,
+            state_home=site.state,
+            fleet_root=site.base / "catalog",
+            hooklinesinker=site.hls,
+            origin_env=site.assignment,
+        )
+    with pytest.raises(ValueError, match="cannot be used for a dispatched worker"):
+        launcher.prepare_antigravity(
+            site.arguments,
+            account_home=site.base,
+            app_home=site.app,
+            state_home=site.state,
+            fleet_root=site.base / "catalog",
+            hooklinesinker=site.hls,
+            origin_env=site.assignment,
+            permanent_settings={"enableTerminalSandbox": False},
+        )
+    with pytest.raises(
+        ValueError, match="effort 'low' does not match model 'gemini-4-hydrogen-medium'"
+    ):
+        launcher.prepare_antigravity(
+            ("gemini-4-hydrogen-medium", "low", str(role)),
+            account_home=site.base,
+            app_home=site.app,
+            state_home=site.state,
+            fleet_root=site.base / "catalog",
+            hooklinesinker=site.hls,
+            origin_env={},
+        )
+    with pytest.raises(ValueError, match="without acknowledgement"):
+        launcher.prepare_antigravity(
+            (MODEL, EFFORT, str(role), ACK_FLAG),
+            account_home=site.base,
+            app_home=site.app,
+            state_home=site.state,
+            fleet_root=site.base / "catalog",
+            hooklinesinker=site.hls,
+            origin_env={},
+        )
+    bad_role = site.base / "prompts/_bad.md"
+    bad_role.write_text("Bad name\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="valid permanent Antigravity agent role"):
+        launcher.prepare_antigravity(
+            (MODEL, EFFORT, str(bad_role)),
+            account_home=site.base,
+            app_home=site.app,
+            state_home=site.state,
+            fleet_root=site.base / "catalog",
+            hooklinesinker=site.hls,
+            origin_env={},
+        )
+
+
+def test_permanent_agent_starts_when_launch_record_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    role = site.base / "prompts/lead-a.md"
+    role.parent.mkdir(parents=True)
+    role.write_text("Permanent agent role\n", encoding="utf-8")
+    args = (MODEL, EFFORT, str(role))
+    handoff = launcher.prepare_antigravity(
+        args,
+        account_home=site.base,
+        app_home=site.app,
+        state_home=site.state,
+        fleet_root=site.base / "catalog",
+        hooklinesinker=site.hls,
+        origin_env={},
+    )
+    monkeypatch.setattr(launcher, "started", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(os, "execvpe", Mock(side_effect=OSError("fixture exec failed")))
+    with pytest.raises(OSError, match="fixture exec failed"):
+        launcher.exec_antigravity(handoff, args, env={})
+    assert "could not record launch: disk full" in capsys.readouterr().err
+
+
+def test_permanent_agent_quotes_numeric_name_in_agent_header(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    role = site.base / "prompts/123.md"
+    role.parent.mkdir(parents=True)
+    role.write_text("Numeric role\n", encoding="utf-8")
+    args = (MODEL, EFFORT, str(role))
+    handoff = launcher.prepare_antigravity(
+        args,
+        account_home=site.base,
+        app_home=site.app,
+        state_home=site.state,
+        fleet_root=site.base / "catalog",
+        hooklinesinker=site.hls,
+        origin_env={},
+    )
+    monkeypatch.setattr(os, "execvpe", Mock(side_effect=OSError("fixture exec failed")))
+    with pytest.raises(OSError, match="fixture exec failed"):
+        launcher.exec_antigravity(handoff, args, env={})
+    text = (site.app / ".gemini/config/agents/123.md").read_text()
+    assert text.startswith('---\nname: "123"\n')
