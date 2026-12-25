@@ -385,9 +385,11 @@ is out:
 the clock's next `tick --apply` puts the entries of the agents back. It interrupts nobody:
 
 - An agent on another provider changes when it starts next, such as at its daily restart.
-- An agent that waited starts at its next time in the schedule. One that has none is started right away
-  if messages wait for it in Bellhop, or if Bellhop does not say how many do. A start that fails is
-  reported as a failed run and tried again every half hour.
+- An agent that waited is started right away if messages wait for it in Bellhop. Otherwise it starts at
+  its next time in the schedule. If Bellhop does not say how many messages wait, an agent without a
+  time in the schedule is started right away too.
+- A start that Bellhop refuses is tried again at each run. One that was accepted and then failed is
+  tried again within half an hour: until then Bellhop answers the repeated request with the first one.
 - If another provider is still out, its agents are shared out again, as after `provider back`.
 
 The clock reads no definitions for this. It uses `provider-out.sides.json`, beside the record, in which
@@ -395,6 +397,13 @@ each `sync`, `out` and `back` keeps the row of every agent and its entry for eac
 definition or a table that has changed since then, or is broken, keeps nobody on the wrong provider and
 is not put into effect unseen: the agent goes back on the definition of the last sync. If that file is
 missing or damaged, the agents stay where they are and the run fails with what helps, `slimemold sync`.
+A failure that lasts is recorded at every run, but fails only one run in half an hour, so that it does
+not send an [alert](#alerts) every minute.
+
+The clock also finishes a `sync`, `out` or `back` that was cut short before it had written the entries,
+from the same file, so with the definitions of the last `sync` that was completed. It asks no session to
+exit: run `out` again for that.
+
 While the clock is [paused](#service-pause), the return waits too. `slimemold log` shows it as
 `provider-return` events. A `sync` or `provider back` run after the time does the same for the entries.
 

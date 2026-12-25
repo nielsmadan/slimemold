@@ -1,6 +1,6 @@
 import json
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from slimemold.files import read_file, replace_file
@@ -37,6 +37,9 @@ class Sides:
 
     def on(self, provider: str | None) -> Side | None:
         return next((side for side in self.sides if side.provider == provider), None)
+
+
+type Counted = Callable[[Sequence[str]], Mapping[str, int]]
 
 
 @dataclass(frozen=True)
@@ -113,7 +116,7 @@ def kept(directory: Path) -> tuple[Sides, ...]:
 
 
 def after_return(
-    record: Record, fleet: Sequence[Sides], now: float, wanted: Callable[[Sequence[str]], set[str]]
+    record: Record, fleet: Sequence[Sides], now: float, messages: Counted
 ) -> tuple[Record, list[str]]:
     out = record.active(now)
     places = place([found.seat for found in fleet], out, record.moved, changed=True)
@@ -125,12 +128,15 @@ def after_return(
         for found in fleet
         if chosen[found.agent] is None
     }
-    freed = [
-        found.agent
+    freed = {
+        found.agent: found.scheduled
         for found in fleet
-        if found.agent in record.waiting and found.agent not in waiting and not found.scheduled
-    ]
-    due = {*record.returned, *(wanted(freed) if freed else ())} - waiting.keys()
+        if found.agent in record.waiting and found.agent not in waiting
+    }
+    counts = messages(list(freed)) if freed else {}
+    # A count Bellhop does not give starts only an agent that nothing else would start.
+    wanted = {name for name, scheduled in freed.items() if counts.get(name, not scheduled)}
+    due = {*record.returned, *wanted} - waiting.keys()
     after = Record(
         out,
         {name: provider for name, provider in places.items() if provider is not None},
@@ -143,24 +149,31 @@ def after_return(
     return after, entries
 
 
-def expired(record: Record, now: float) -> bool:
-    return record.active(now).keys() != record.out.keys()
+def to_do(record: Record, now: float) -> bool:
+    return record.unfinished or record.active(now).keys() != record.out.keys()
+
+
+def first_failure(directory: Path, now: float) -> bool:
+    current = int(now) // TRY_EVERY
+    with lock(directory, LOCK_SECONDS):
+        record = load(directory)
+        if record.failed_in == current:
+            return False
+        save(directory, replace(record, failed_in=current))
+        return True
 
 
 def put_back(
-    directory: Path,
-    bellhop: Path,
-    clock: Callable[[], float],
-    wanted: Callable[[Sequence[str]], set[str]],
+    directory: Path, bellhop: Path, clock: Callable[[], float], messages: Counted
 ) -> Returned | None:
-    if not expired(load(directory), clock()):
+    if not to_do(load(directory), clock()):
         return None
     with lock(directory, LOCK_SECONDS):
         before = load(directory)
-        if not expired(before, clock()):
+        if not to_do(before, clock()):
             return None
         fleet = kept(directory)
-        after, entries = after_return(before, fleet, clock(), wanted)
+        after, entries = after_return(before, fleet, clock(), messages)
         if bellhop.is_symlink():
             raise ValueError(f"refusing to replace symlink: {bellhop}")
         existing = bellhop.read_bytes().decode("utf-8")

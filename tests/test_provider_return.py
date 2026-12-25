@@ -16,7 +16,8 @@ from slimemold.clock_io import ServiceError, Services
 from slimemold.provider_plan import outage_object, outage_summary
 from slimemold.provider_record import NAME, Record, load, save
 from slimemold.provider_return import Side, Sides, after_return
-from test_provider_command import OUT, OWN, Switch, switch
+from slimemold.sync import Rendering
+from test_provider_command import BACK, OUT, OWN, Switch, switch
 from test_restart import Town, this_minute, town
 
 __all__ = ["switch", "this_minute", "town"]
@@ -46,6 +47,18 @@ def away(switch: Switch, capsys: pytest.CaptureFixture[str]) -> Switch:
     switch.started.clear()
     capsys.readouterr()
     return switch
+
+
+def waiting_messages(monkeypatch: pytest.MonkeyPatch, town: Town, messages: int | None) -> None:
+    inventory = town.wire.inventory
+
+    def counted(argv: list[str]) -> "subprocess.CompletedProcess[str]":
+        found = json.loads(inventory(argv).stdout)
+        for row in found.get("agents", ()) if messages is not None else ():
+            row["waiting"] = messages
+        return answer(argv, found)
+
+    monkeypatch.setattr(town.wire, "inventory", counted)
 
 
 def events(town: Town) -> list[tuple[object, object]]:
@@ -98,15 +111,7 @@ def test_an_agent_the_schedule_never_starts_is_started_when_messages_wait(
 ) -> None:
     town = away.town
     town.down("cedar")
-    inventory = town.wire.inventory
-
-    def counted(argv: list[str]) -> "subprocess.CompletedProcess[str]":
-        found = json.loads(inventory(argv).stdout)
-        for row in found.get("agents", ()) if messages is not None else ():
-            row["waiting"] = messages
-        return answer(argv, found)
-
-    monkeypatch.setattr(town.wire, "inventory", counted)
+    waiting_messages(monkeypatch, town, messages)
     time_is_over(away, "anthropic")
     assert main(TICK) == 0
     assert away.started == ({"cedar": "claude"} if starts else {})
@@ -118,8 +123,9 @@ def test_an_agent_the_schedule_never_starts_is_started_when_messages_wait(
     assert not (away.directory / NAME).exists()
 
 
-def test_an_agent_with_a_time_in_the_schedule_starts_at_that_time(
-    switch: Switch,
+@pytest.mark.parametrize(("messages", "starts"), [(3, True), (None, False), (0, False)])
+def test_an_agent_with_a_time_in_the_schedule_starts_before_it_only_for_messages(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch, messages: int | None, starts: bool
 ) -> None:
     later = datetime.now() + timedelta(hours=2)
     switch.write("stewards/cedar", f'{OWN.replace("big", "m")}restart = "{later:%H:%M}"\n')
@@ -127,9 +133,11 @@ def test_an_agent_with_a_time_in_the_schedule_starts_at_that_time(
     assert main([*OUT, "--yes"]) == 0
     switch.town.down("cedar")
     switch.started.clear()
+    waiting_messages(monkeypatch, switch.town, messages)
     time_is_over(switch, "anthropic")
     assert main(TICK) == 0
-    assert switch.started == {} and "command" in switch.entry("cedar")
+    assert switch.started == ({"cedar": "claude"} if starts else {})
+    assert "command" in switch.entry("cedar")
 
 
 def test_an_agent_that_could_not_be_started_stays_on_record_and_fails_the_run(
@@ -286,7 +294,7 @@ def test_on_return_an_agent_keeps_its_place_and_who_was_still_to_start_stays_on_
     out = {**outages("anthropic"), **outages("second", until=2000)}
     before = Record(out, {"alder": "router", "birch": "openai"}, {}, ("birch",))
     fleet = [side_file("alder"), side_file("birch")]
-    after, entries = after_return(before, fleet, 3000, lambda names: set())
+    after, entries = after_return(before, fleet, 3000, lambda names: {})
     assert (after.moved, after.returned) == (before.moved, ("birch",))
     assert entries == ["router", "openai"]
 
@@ -312,11 +320,77 @@ def test_a_time_that_is_put_off_at_the_last_moment_is_respected(
 def test_an_agent_is_started_when_bellhop_cannot_be_asked_for_its_messages(
     away: Switch, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def silent(services: Services, names: object) -> set[str]:
+    def silent(services: Services, names: object) -> dict[str, int]:
         raise ServiceError("no answer")
 
-    monkeypatch.setattr(Services, "with_messages", silent)
+    monkeypatch.setattr(Services, "messages_waiting", silent)
     away.town.down("cedar")
     time_is_over(away, "anthropic")
     assert main(TICK) == 0
     assert away.started == {"cedar": "claude"}
+
+
+@pytest.mark.parametrize("command", ["sync", "back", "out"])
+def test_a_command_cut_short_before_it_wrote_the_entries_is_finished_by_the_next_tick(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    scheduled(switch)
+    if command != "out":
+        assert main([*OUT, "--yes"]) == 0
+    if command == "sync":
+        time_is_over(switch, "anthropic")
+    old = switch.entry("alder")["harness"]
+
+    def stop(rendering: Rendering) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Rendering, "write", stop)
+        if command == "sync":
+            with pytest.raises(KeyboardInterrupt):
+                switch.sync()
+        else:
+            assert main([*(OUT if command == "out" else BACK), "--yes"]) == 130
+    assert switch.entry("alder")["harness"] == old and load(switch.directory).unfinished
+    assert main(TICK) == 0
+    assert events(switch.town)[0] == ("finished", None)
+    assert switch.entry("alder")["harness"] == ("pi" if command == "out" else "claude")
+    assert ("command" in switch.entry("cedar")) == (command != "out")
+    assert not load(switch.directory).unfinished
+
+
+def test_a_failure_that_lasts_fails_one_run_in_half_an_hour_and_is_tried_in_each(
+    away: Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(*args: object, **kwargs: object) -> None:
+        raise ServiceError("no such directory")
+
+    monkeypatch.setattr(provider_return, "TRY_EVERY", 10**8)
+    monkeypatch.setattr(Services, "request_start", refused)
+    away.town.down("cedar")
+    time_is_over(away, "anthropic")
+    assert [main(TICK) for _ in range(3)] == [1, 0, 0]
+    assert events(away.town).count(("error", "cedar")) == 3
+    monkeypatch.setattr(provider_return, "TRY_EVERY", 10**7)
+    assert main(TICK) == 1
+
+
+def test_a_sync_cut_short_is_finished_with_the_definitions_of_the_last_completed_one(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduled(switch)
+    before = switch.entry("alder")
+    assert main([*OUT, "--yes"]) == 0
+    time_is_over(switch, "anthropic")
+    switch.write("leads/alder", OWN.replace('"high"', '"low"'))
+
+    def stop(rendering: Rendering) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Rendering, "write", stop)
+        assert switch.sync() == 1
+    assert main(TICK) == 0
+    assert switch.entry("alder") == before
+    assert switch.sync() == 0
+    assert switch.entry("alder") != before

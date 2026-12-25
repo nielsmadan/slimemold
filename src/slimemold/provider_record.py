@@ -38,6 +38,8 @@ class Record:
     moved: Mapping[str, str] = field(default_factory=dict)
     waiting: Mapping[str, Sequence[str]] = field(default_factory=dict)
     returned: Sequence[str] = ()
+    unfinished: bool = False
+    failed_in: int = 0
 
     @property
     def empty(self) -> bool:
@@ -80,13 +82,16 @@ def decode(text: str) -> Record:
     if not isinstance(data, dict) or data.get("version") != VERSION:
         raise ValueError("written by another version of this command")
     out, moved, waiting = (table(data, key) for key in ("out", "moved", "waiting"))
-    returned = data.get("returned", [])
+    returned, unfinished = data.get("returned", []), data.get("unfinished", False)
+    failed_in = data.get("failed_in", 0)
     waits = {name: value for name, value in waiting.items() if isinstance(value, list) and value}
     named = [*out, *moved.values(), *(provider for value in waits.values() for provider in value)]
     if (
         waits.keys() != waiting.keys()
         or not all(map(valid_provider, named))
         or not isinstance(returned, list)
+        or type(unfinished) is not bool
+        or type(failed_in) is not int
         or not all(map(valid_name, (*moved, *waiting, *returned)))
     ):
         raise ValueError("unexpected contents")
@@ -95,6 +100,8 @@ def decode(text: str) -> Record:
         {name: str(provider) for name, provider in moved.items()},
         waits,
         tuple(returned),
+        unfinished,
+        failed_in,
     )
 
 

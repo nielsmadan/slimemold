@@ -564,26 +564,35 @@ def return_from_outage(
     def note(status: str, **more: object) -> None:
         sink.write(stamp({"event": "provider-return", "status": status, **more}, time.time()))
 
-    def wanted(names: Sequence[str]) -> set[str]:
+    def messages(names: Sequence[str]) -> dict[str, int]:
         try:
-            return services.with_messages(names)
+            return services.messages_waiting(names)
         except (ServiceError, ValueError, OSError):
-            return set(names)
+            return {}
 
     try:
-        found = provider_return.put_back(directory, settings.bellhop_config, time.time, wanted)
+        found = provider_return.put_back(directory, settings.bellhop_config, time.time, messages)
         if found is not None:
             left = found.after.moved.keys() | found.after.waiting.keys()
             before = found.before.moved.keys() | found.before.waiting.keys()
             providers = sorted(found.before.out.keys() - found.after.out.keys())
-            note("back", providers=providers, agents=sorted(before - left))
+            status = "back" if providers else "finished"
+            note(status, providers=providers, agents=sorted(before - left))
         due = provider_record.load(directory).returned
-        return start_returned(paths, services, directory, due, note) if due else 0
+        failed = bool(due) and start_returned(paths, services, directory, due, note)
+        return counted_failure(directory) if failed else 0
     except (provider_record.Busy, CycleBusy) as exc:
         note("busy", reason=str(exc))
         return 0
     except (ServiceError, ValueError, OSError) as exc:
         note("error", error=printable(exc))
+        return counted_failure(directory)
+
+
+def counted_failure(directory: Path) -> int:
+    try:
+        return int(provider_return.first_failure(directory, time.time()))
+    except (ValueError, OSError):
         return 1
 
 
@@ -593,15 +602,15 @@ def start_returned(
     directory: Path,
     due: Sequence[str],
     note: Callable[..., None],
-) -> int:
+) -> bool:
     allowed = services.clock_recipients
     settled = {name for name in due if allowed is not None and name not in allowed}
-    failed = 0
+    failed = False
     with cycle_lock(paths):
         for name, view in services.views([name for name in due if name not in settled]).items():
             if isinstance(view, str):
                 note("error", target=name, error=view)
-                failed = 1
+                failed = True
             elif view.live is not None:
                 settled.add(name)
             else:
@@ -613,7 +622,7 @@ def start_returned(
                     note("starting", target=name)
                 except (ServiceError, ValueError, OSError) as exc:
                     note("error", target=name, error=printable(exc))
-                    failed = 1
+                    failed = True
     if settled:
         provider_out.note_started(directory, settled)
     return failed
