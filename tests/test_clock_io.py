@@ -186,6 +186,8 @@ def test_partial_inventory_is_not_proof_of_exit(monkeypatch: pytest.MonkeyPatch)
 def test_child_env_keeps_service_routes_and_omits_injected_credentials_and_caller_claims() -> None:
     env = child_environment(
         {
+            "HOME": "/harness/antigravity",
+            "ANTIGRAVITY_HOME": "/harness/antigravity",
             "PATH": "/bin",
             "BELLHOP_RUNTIME_DIR": "/private/runtime",
             "GH_TOKEN": "fixture",
@@ -197,7 +199,12 @@ def test_child_env_keeps_service_routes_and_omits_injected_credentials_and_calle
             "CALLBOARD_AS": "other",
         }
     )
-    assert env == {"PATH": "/bin", "BELLHOP_RUNTIME_DIR": "/private/runtime"}
+    assert env == {
+        "HOME": "/harness/antigravity",
+        "ANTIGRAVITY_HOME": "/harness/antigravity",
+        "PATH": "/bin",
+        "BELLHOP_RUNTIME_DIR": "/private/runtime",
+    }
 
 
 def test_request_requires_json_flag_and_rejects_bad_envelopes_or_timeout() -> None:

@@ -37,6 +37,7 @@ EXIT_STEP = (
 def child_environment(parent: Mapping[str, str]) -> dict[str, str]:
     keys = {
         "HOME",
+        "ANTIGRAVITY_HOME",
         "USER",
         "LOGNAME",
         "SHELL",
