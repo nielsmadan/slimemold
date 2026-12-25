@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from dispatch_fixture import Worker
+from dispatch_fixture import Worker, finish_worker
 from slimemold import launch_records, resource_owners
 from slimemold.attempt_snapshot import Snapshot, read_snapshot
 from slimemold.dispatch import Request, record_request
@@ -320,3 +320,30 @@ def test_launch_record_removed_during_attribution_is_withheld(
     monkeypatch.setattr(resource_owners, "snapshot_bindings", snapshot)
 
     assert fleet.owners() == ({}, ("inventory_changed",))
+
+
+@pytest.mark.parametrize("phase", ["live", "finish_requested"])
+def test_settled_attempt_with_all_processes_gone_has_no_owner_and_no_issue(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    worker = Worker(fleet.clock, "codex", monkeypatch)
+    if phase == "finish_requested":
+        finish_worker(worker, monkeypatch)
+    else:
+        assert worker.check().state == "waiting"
+        assert worker.answer().state == "ready"
+    assert fleet.owners() == ({}, ())
+
+
+def test_attempt_with_partial_surviving_processes_keeps_dispatch_live_unverified(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = Worker(fleet.clock, "codex", monkeypatch)
+    assert worker.check().state == "waiting"
+    assert worker.answer().state == "ready"
+    for pid in (20, 21):
+        row = worker.table[pid]
+        fleet.process(pid, row.parent, row.executable, start=pid)
+    owners, issues = fleet.owners()
+    assert owners == {}
+    assert "dispatch_live_unverified" in issues
