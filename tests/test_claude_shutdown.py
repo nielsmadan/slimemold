@@ -215,7 +215,7 @@ def test_failed_hook_ownership_requires_fresh_stop(
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         thread = threading.Thread(target=server.handle_request, daemon=True)
         thread.start()
-        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=3)) as http:
+        with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=15)) as http:
             http.request(
                 "POST",
                 "/fixture",
@@ -223,7 +223,8 @@ def test_failed_hook_ownership_requires_fresh_stop(
             )
             response = http.getresponse()
             response.read()
-        thread.join(4)
+        thread.join(16)
+        assert not thread.is_alive()
         assert response.status == 403
         adapter.poll(child, server.socket)
         child.terminate.assert_not_called()

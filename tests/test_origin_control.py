@@ -92,9 +92,16 @@ class Fixture:
         return self.command("display-message", "-t", self.pane, "-p", expression)
 
     def quit(self, busy: str | None, claim: Callable[[], str | None]) -> str | None:
-        return request_quit(
-            self.witness, self.env, time.monotonic() + 3, busy=lambda: busy, claim=claim
-        )
+        try:
+            return request_quit(
+                self.witness, self.env, time.monotonic() + 3, busy=lambda: busy, claim=claim
+            )
+        except OSError as exc:
+            pytest.fail(
+                f"request_quit raised {type(exc).__name__}: {exc} "
+                f"(errno={exc.errno}, root_poll={self.root.poll()}, "
+                f"socket_exists={self.witness.socket.exists()})"
+            )
 
     @contextmanager
     def attached(self, clients: bytes) -> Iterator[None]:
