@@ -29,6 +29,7 @@ from slimemold.tick import (
     Log,
     Outcome,
     TickExpired,
+    Wait,
     Work,
     due_restarts,
     in_window,
@@ -46,6 +47,7 @@ START_TRIES = 3
 START_WITHIN = 150
 RETRY = 10
 LOOKS = 3
+LOOK_WITHIN = 10
 EXIT_UNFINISHED = 3
 FORCED = Manner("restart", "restart.forced.json", "restart.forced.previous.json")
 Result = Literal[
@@ -128,7 +130,7 @@ class Desk:
     forcing: Forcing
     ends: bool
     barred: Callable[[], str | None]
-    clock_work: Callable[[Sequence[Job]], None]
+    clock_work: Callable[[Sequence[Job], Sequence[Slot]], None]
     sink: Sink
     localtime: Callable[[float], datetime] = datetime.fromtimestamp
 
@@ -211,14 +213,16 @@ def scope_of_all(
     known: Known, earlier: Round | None, journal: Journal, *, continuing: bool
 ) -> Scope:
     begun = {} if earlier is None else earlier.begun
-    done = {agent for agent, minute in begun.items() if journal.fired(slot_at(agent, minute))}
+    done = {
+        agent for agent in begun if earlier and restart_record.restarted(earlier, agent, journal)
+    }
     fresh = done if continuing else frozenset()
 
     def left_down(agent: str) -> bool:
         return (
             earlier is not None
-            and restart_record.owed(earlier, agent, journal)
-            and not started_after(agent, earlier.begun[agent], journal)
+            and bool(restart_record.unanswered(earlier, agent, journal))
+            and not started_after(agent, max(earlier.begun[agent]), journal)
         )
 
     settled = []
@@ -295,8 +299,14 @@ def open_restarts(
     ]
 
 
+class Paused(Exception):
+    pass
+
+
 @contextmanager
-def clock_held(journal: Journal, console: Console) -> Iterator[None]:
+def clock_held(
+    journal: Journal, console: Console, barred: Callable[[], str | None]
+) -> Iterator[None]:
     until = console.elapsed() + LOCK_WAIT
     said = False
     with ExitStack() as held:
@@ -311,6 +321,8 @@ def clock_held(journal: Journal, console: Console) -> Iterator[None]:
                 console.say(f"The clock is at work; waiting up to {LOCK_WAIT} seconds for it.")
                 said = True
             console.sleep(LOCK_POLL)
+            if reason := barred():
+                raise Paused(reason)
         yield
 
 
@@ -337,6 +349,7 @@ class Group:
         self.items: dict[str, Asked] = {}
         self.up: frozenset[str] = frozenset()
         self.forced: set[str] = set()
+        self.paused: str | None = None
 
     def finish(
         self, agent: str, result: Result, detail: str | None, sid: str | None = None
@@ -366,15 +379,35 @@ class Group:
         staying: list[Work] = []
         for left in self.exits(work, staying):
             self.settle(left)
-        if not self.desk.ends:
-            for remaining in staying:
-                self.leave(remaining)
+        if self.paused or not self.desk.ends:
+            self.leave_all(staying)
             return
         still: list[Work] = []
         for left in self.exits(self.with_their_minute(staying), still):
             self.settle(left)
-        if still:
+        if self.paused:
+            self.leave_all(still)
+        elif still:
             self.end(still)
+
+    def leave_all(self, staying: Sequence[Work]) -> None:
+        gone = self.gone_since(staying)
+        for work in staying:
+            (self.settle if work in gone else self.leave)(work)
+
+    def nap(self, seconds: float) -> None:
+        self.dispatch.wait.sleep(seconds)
+        if reason := self.desk.barred():
+            raise Paused(reason)
+
+    def gone_since(self, staying: Sequence[Work]) -> list[Work]:
+        if not staying:
+            return []
+        try:
+            listed_now = self.dispatch.backend.listed(LOOK_WITHIN)
+        except JOB_ERRORS:
+            return []
+        return [work for work in staying if work.intent.old not in listed_now]
 
     def with_their_minute(self, staying: Sequence[Work]) -> list[Work]:
         now = self.dispatch.wait.clock()
@@ -395,7 +428,7 @@ class Group:
             self.finish(agent, "already restarted", "the clock did it since this command began")
             return None
         ended = agent not in self.up | self.waking
-        if ended and not restart_record.owed(self.current, agent, desk.journal):
+        if ended and not restart_record.unanswered(self.current, agent, desk.journal):
             self.finish(agent, "not running", "it ended before its turn; name it to start it")
             return None
         joined = self.joined(agent)
@@ -403,7 +436,7 @@ class Group:
         if slot is None:
             self.finish(agent, "not restarted", "it was restarted just now; try again in a while")
             return None
-        self.current = restart_record.with_begun(self.current, agent, slot.minute, console.now())
+        self.current = restart_record.with_begun(self.current, slot, desk.journal, console.now())
         try:
             restart_record.save(desk.journal.root, self.current)
             found = self.settled_notice(slot)
@@ -483,7 +516,16 @@ class Group:
                 else:
                     broken.append((by_key[slot.key], outcome.reason or outcome.status))
 
-            yield from self.dispatch.wait_for_exits(pending, report, self.desk.console.now)
+            waiting = replace(self.dispatch, wait=Wait(self.dispatch.wait.clock, self.nap))
+            left = dict(by_key)
+            try:
+                for one in waiting.wait_for_exits(pending, report, self.desk.console.now):
+                    del left[one.slot.key]
+                    yield one
+            except Paused as exc:
+                self.paused = str(exc)
+                staying.extend(one for one in left.values() if one not in staying)
+                return
             pending = []
             for one, reason in broken:
                 if one.deadline is None or self.dispatch.wait.clock() >= one.deadline:
@@ -501,7 +543,8 @@ class Group:
     def settle(self, work: Work) -> None:
         agent, console = work.slot.job.agent, self.desk.console
         if self.same_process(work):
-            self.desk.journal.withdraw(work.slot)
+            for slot in restart_record.slots_of(self.current, agent):
+                self.desk.journal.withdraw(slot)
             self.current = restart_record.without(self.current, agent)
             restart_record.save(self.desk.journal.root, self.current)
             detail = "its session changed inside the same process; run this again"
@@ -589,6 +632,11 @@ class Group:
 
     def leave(self, work: Work) -> None:
         agent = work.slot.job.agent
+        if self.paused:
+            self.log.slot(work.slot, Outcome("deferred", self.paused))
+            detail = f"{self.paused}; it was asked and still runs, so it was left alone"
+            self.finish(agent, "not restarted", detail)
+            return
         self.still_runs(work)
         self.finish(
             agent,
@@ -638,11 +686,9 @@ class Group:
         for left in self.exits(closed, listed_still):
             self.settle(left)
         for work in listed_still:
-            self.finish(
-                work.slot.job.agent,
-                "not back",
-                f"Bellhop still lists its old session {SETTLED_WITHIN} seconds after its end",
-            )
+            lists = f"Bellhop still lists its old session {SETTLED_WITHIN} seconds after its end"
+            detail = f"{self.paused}; its old session was ended" if self.paused else lists
+            self.finish(work.slot.job.agent, "not back", detail)
 
     def entries(self) -> dict[str, cycle_force.Entry]:
         try:
@@ -691,7 +737,8 @@ def carry_out(desk: Desk, scope: Scope, current: Round) -> tuple[Done, ...]:
     for number, names in enumerate(scope.groups):
         stop = stop or desk.barred()
         if stop is None and number:
-            desk.clock_work(desk.jobs())
+            desk.clock_work(desk.jobs(), exited_since(desk, current))
+            results.update(taken_over(desk, current, results))
             stop = desk.barred()
         group = Group(desk, current, fired_before, waking=scope.waking)
         if stop is not None:
@@ -706,6 +753,31 @@ def carry_out(desk: Desk, scope: Scope, current: Round) -> tuple[Done, ...]:
     return tuple(results.values())
 
 
+def exited_since(desk: Desk, current: Round) -> list[Slot]:
+    slots = restart_record.unfinished(current, desk.journal, desk.console.now())
+    if not slots:
+        return []
+    try:
+        listed_now = desk.services.listed(LOOK_WITHIN)
+        old = {slot: desk.journal.pending(slot) for slot in slots}
+    except JOB_ERRORS:
+        return []
+    return [slot for slot, intent in old.items() if intent and intent.old not in listed_now]
+
+
+def taken_over(desk: Desk, current: Round, results: Mapping[str, Done]) -> dict[str, Done]:
+    found = {}
+    for agent, done in results.items():
+        if done.result == "not restarted" and restart_record.restarted(
+            current, agent, desk.journal
+        ):
+            detail = "it exited after it was left alone, and the clock started it"
+            found[agent] = replace(done, result="already restarted", detail=detail)
+            desk.console.say(words(found[agent]))
+            record_result(desk, current.id, found[agent])
+    return found
+
+
 def not_reached(group: Group, names: Sequence[str], stop: str) -> str:
     for agent in names:
         group.finish(agent, "not reached", stop)
@@ -716,12 +788,14 @@ def attempted(group: Group, names: Sequence[str]) -> str | None:
     desk = group.desk
     try:
         with (
-            clock_held(desk.journal, desk.console),
+            clock_held(desk.journal, desk.console, desk.barred),
             watchdog(GROUP_LIMIT, f"it took longer than {GROUP_LIMIT // 60} minutes"),
         ):
             if stop := desk.barred():
                 return not_reached(group, names, stop)
             group.run(names)
+    except Paused as exc:
+        return not_reached(group, names, str(exc))
     except BusyError:
         return not_reached(group, names, f"the clock was still at work after {LOCK_WAIT} seconds")
     except TickExpired as exc:
@@ -738,10 +812,7 @@ def finished(desk: Desk, current: Round, results: Sequence[Done], *, everyone: b
     return (
         (everyone or not current.everyone)
         and not any(done.result in OPEN for done in results)
-        and all(
-            desk.journal.fired(slot_at(agent, minute, desk.localtime))
-            for agent, minute in current.begun.items()
-        )
+        and all(restart_record.restarted(current, agent, desk.journal) for agent in current.begun)
     )
 
 

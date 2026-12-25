@@ -500,7 +500,7 @@ def test_a_nudge_waits_while_a_member_is_restarted_on_demand(
     asked = Intent("restart", "old", True, "cb_0123456789ab")
     Journal(tmp_path).save(restart_record.slot_at("brigid", minute), asked)
     restart_record.save(
-        tmp_path, restart_record.Round("a" * 32, minute * 60, False, {"brigid": minute})
+        tmp_path, restart_record.Round("a" * 32, minute * 60, False, {"brigid": (minute,)})
     )
     args = ["nudge", "--config", str(board), "--state-dir", str(tmp_path), "--apply"]
     assert main(args) == 0

@@ -158,7 +158,7 @@ from slimemold.poll_delivery import batch as notice_batch
 from slimemold.poll_memory import Memory, Notice, Reader, advance, told
 from slimemold.restart_health import HOLD_LOOKBACK, read_restart_evidence
 from slimemold.rules import skipped_rules, synchronize_rules
-from slimemold.schedule import Job, parse_schedule
+from slimemold.schedule import Job, Slot, parse_schedule
 from slimemold.self_exit import Process, ancestors, caller, processes, request_exit
 from slimemold.selfcheck import attempt, config_parses, jobs_loaded, store_opens
 from slimemold.selfcheck import document as selfcheck_document
@@ -1953,13 +1953,15 @@ def restart_desk(
         asked=partial(restart_record.open_slots, directory),
     )
 
-    def clock_work(jobs: Sequence[Job]) -> None:
+    def clock_work(jobs: Sequence[Job], exited: Sequence[Slot]) -> None:
         schedule = view.settings.schedule_file
         try:
-            if schedule is None or not clock_work_due(jobs, view.known.allowed, dispatch.journal):
+            if schedule is None:
                 return
-            console.say("The clock has scheduled work due; doing that first.")
-            tick(schedule, dispatch, apply=True, sink=sink)
+            if not exited and not clock_work_due(jobs, view.known.allowed, dispatch.journal):
+                return
+            console.say("The clock has work due; doing that first.")
+            tick(schedule, replace(dispatch, asked=lambda now: exited), apply=True, sink=sink)
         except (*JOB_ERRORS, TickExpired) as exc:
             console.say(f"the clock's scheduled work was not all done: {cycle_record.plain(exc)}")
 

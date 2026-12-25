@@ -830,7 +830,8 @@ def test_an_unfinished_restart_of_the_agent_holds_the_start(
     asked = Intent("restart", "0a0a-old", True, "cb_0123456789ab")
     Journal(desk.installed.state).save(restart_record.slot_at("alder", minute), asked)
     restart_record.save(
-        desk.installed.state, restart_record.Round("a" * 32, minute * 60, False, {"alder": minute})
+        desk.installed.state,
+        restart_record.Round("a" * 32, minute * 60, False, {"alder": (minute,)}),
     )
     assert attach(desk, "alder") == attach_start.REFUSED
     assert "an interrupted `slimemold restart` of it is not finished" in capsys.readouterr().err

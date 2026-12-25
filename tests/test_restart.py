@@ -13,7 +13,7 @@ import pytest
 
 from cycle_wire import CLOCK, SOCKET, Reply, Wire, answer
 from rules_fixture import install_list
-from slimemold import cli, cycle_force, restart_record, service_policy, terminal
+from slimemold import cli, cycle_force, restart, restart_record, service_policy, terminal
 from slimemold.alerts import forced_alerts, lock
 from slimemold.cli import main
 from slimemold.clock_io import Services
@@ -611,7 +611,7 @@ def test_never_more_than_half_and_never_more_than_three_at_once(count: int, size
 
 def test_a_record_an_hour_old_begins_a_new_restart(tmp_path: Path) -> None:
     journal = Journal(tmp_path)
-    old = Round("a" * 32, 1000, True, {"alder": 10})
+    old = Round("a" * 32, 1000, True, {"alder": (10,)})
     assert (
         restart_record.joined(old, journal, 1000 + CONTINUES_FOR - 1, "b" * 32, everyone=True)
         == old
@@ -637,7 +637,7 @@ def test_an_expired_or_unbegun_slot_is_not_continued(tmp_path: Path) -> None:
     asked = Intent("restart", "old", True, "cb_0123456789ab")
     for name, minute in (("late", NOW - 40), ("recent", NOW - 20)):
         journal.save(slot_at(name, minute), asked)
-    begun = {"late": NOW - 40, "recent": NOW - 20, "unbegun": NOW}
+    begun = {"late": (NOW - 40,), "recent": (NOW - 20,), "unbegun": (NOW,)}
     found = restart_record.unfinished(Round("a" * 32, 0, True, begun), journal, now)
     assert [slot.job.agent for slot in found] == ["recent"]
 
@@ -716,7 +716,7 @@ def test_the_tick_that_finishes_a_restart_counts_the_daily_one_as_done(town: Tow
     town.schedule(("alder", "restart", 2))
     slot = slot_at("alder", NOW)
     town.journal.save(slot, Intent("restart", "older", True, "cb_0123456789ab"))
-    restart_record.save(town.state, Round("a" * 32, NOW * 60, False, {"alder": NOW}))
+    restart_record.save(town.state, Round("a" * 32, NOW * 60, False, {"alder": (NOW,)}))
     assert main(["tick", "--as-clock", "--apply"]) == 0
     assert town.journal.fired(slot) and town.journal.fired(town.daily("alder", 2))
     assert town.wire.launched() == [] and town.agents["alder"][0] == "old-alder"
@@ -725,7 +725,7 @@ def test_the_tick_that_finishes_a_restart_counts_the_daily_one_as_done(town: Tow
 def test_the_clock_sends_nothing_to_an_agent_under_restart(tmp_path: Path) -> None:
     journal = Journal(tmp_path)
     journal.save(slot_at("alder", NOW), Intent("restart", "old", True, "cb_0123456789ab"))
-    restart_record.save(tmp_path, Round("a" * 32, NOW * 60, False, {"alder": NOW}))
+    restart_record.save(tmp_path, Round("a" * 32, NOW * 60, False, {"alder": (NOW,)}))
     assert restart_record.under_way(tmp_path, "alder", NOW * 60)
     assert not restart_record.under_way(tmp_path, "birch", NOW * 60)
     assert not restart_record.under_way(tmp_path, "alder", (NOW + 40) * 60)
@@ -737,7 +737,7 @@ def test_all_brings_back_an_agent_an_old_restart_left_down(town: Town) -> None:
     town.journal.save(
         slot_at("alder", minute), Intent("restart", "old-alder", True, "cb_0123456789ab")
     )
-    restart_record.save(town.state, Round("a" * 32, minute * 60, False, {"alder": minute}))
+    restart_record.save(town.state, Round("a" * 32, minute * 60, False, {"alder": (minute,)}))
     assert main(["restart", "--all", "--apply"]) == 0
     assert town.agents["alder"][0] == "new-alder" and len(town.agents) == 3
 
@@ -800,7 +800,7 @@ def test_an_agent_started_since_an_old_restart_and_stopped_again_is_left_alone(t
     asked = Intent("restart", "older", True, "cb_0123456789ab")
     town.journal.save(slot_at("alder", minute), asked)
     town.journal.finish(slot_at("alder", minute + 60), "old-alder")
-    restart_record.save(town.state, Round("a" * 32, minute * 60, True, {"alder": minute}))
+    restart_record.save(town.state, Round("a" * 32, minute * 60, True, {"alder": (minute,)}))
     assert main(["restart", "--all", "--apply"]) == 0
     assert town.results()["alder"] == "not-running" and "alder" not in town.agents
 
@@ -889,7 +889,7 @@ def test_a_history_that_cannot_be_written_is_a_failure(town: Town) -> None:
 def test_a_named_restart_does_not_end_an_unfinished_all(town: Town) -> None:
     minute = NOW - 1
     town.journal.finish(slot_at("birch", minute), "old-birch")
-    restart_record.save(town.state, Round("a" * 32, NOW * 60, True, {"birch": minute}))
+    restart_record.save(town.state, Round("a" * 32, NOW * 60, True, {"birch": (minute,)}))
     assert main(["restart", "alder", "--apply"]) == 0
     assert (town.state / restart_record.NAME).exists()
     assert main(["restart", "--all", "--apply"]) == 0
@@ -986,3 +986,149 @@ def test_a_binding_that_stays_unclear_is_reported(
     assert main(["restart", "alder", "--apply"]) == 3
     assert "alder: not restarted: live binding not confirmed" in capsys.readouterr().out
     assert town.wire.history == {} and town.passed == 20
+
+
+@pytest.mark.parametrize("lost", ["bellhop", "callboard"])
+def test_the_first_notice_still_counts_when_a_second_cannot_be_sent(town: Town, lost: str) -> None:
+    town.schedule(("birch", "restart", 60))
+    town.stubborn.add("alder")
+    assert main(["restart", "alder", "--apply"]) == 3
+    if lost == "bellhop":
+        town.wire.unreachable.add("alder")
+        assert main(["restart", "alder", "--apply", "--force"]) == 3
+        town.wire.unreachable.clear()
+    else:
+        route = town.wire.joined.pop("alder")
+        assert main(["restart", "alder", "--apply", "--force"]) == 3
+        town.wire.joined["alder"] = route
+    assert town.agents["alder"][0] == "old-alder"
+    town.down("alder")
+    assert main(["tick", "--as-clock", "--apply"]) == 0
+    assert town.agents["alder"][0] == "new-alder" and town.wire.launched() == ["alder"]
+
+
+def test_all_brings_back_an_agent_that_obeyed_an_earlier_notice(town: Town) -> None:
+    town.stubborn.add("alder")
+    assert main(["restart", "alder", "--apply"]) == 3
+    town.wire.unreachable.add("alder")
+    assert main(["restart", "alder", "--apply", "--force"]) == 3
+    town.wire.unreachable.clear()
+    town.down("alder")
+    assert main(["restart", "--all", "--apply"]) == 0
+    assert town.agents["alder"][0] == "new-alder"
+
+
+def test_an_agent_left_alone_that_exits_is_replaced_before_the_next_group(
+    town: Town, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town.schedule(("dusk", "restart", 60))
+    town.stubborn.update(("alder", "cedar"))
+    up_when_birch_was_asked: list[bool] = []
+
+    def sleeping() -> None:
+        if town.passed > 300 and town.agents.get("alder", ("",))[0] == "old-alder":
+            town.down("alder")
+
+    def asked(argv: list[str]) -> None:
+        if argv[:3] == ["bellhop", "send", "old-birch"]:
+            up_when_birch_was_asked.append("alder" in town.agents)
+        town.rung(argv)
+
+    town.sleeping, town.wire.before = sleeping, asked
+    assert main(["restart", "--all", "--apply"]) == 3
+    printed = capsys.readouterr().out
+    assert up_when_birch_was_asked == [True] and town.agents["alder"][0] == "new-alder"
+    assert "alder: already restarted: it exited after it was left alone" in printed
+    assert printed.splitlines()[-1].startswith(
+        "2 of 3 agents have a fresh session. Not finished: cedar"
+    )
+
+
+def test_an_agent_that_leaves_while_another_is_started_is_not_called_running(
+    town: Town, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(restart, "at_once", lambda count: 2)
+    town.stubborn.add("cedar")
+    town.wire.before = lambda argv: (
+        town.down("cedar")
+        if town.passed >= 270
+        and argv[:2] == ["bellhop", "sessions"]
+        and town.agents.get("cedar", ("",))[0] == "old-cedar"
+        else town.rung(argv)
+    )
+    assert main(["restart", "--all", "--apply"]) == 0
+    assert town.results()["cedar"] == "restarted"
+
+
+def test_a_tick_asks_nobody_because_of_the_record(town: Town) -> None:
+    town.schedule(("birch", "restart", 60))
+    town.journal.save(slot_at("alder", NOW), Intent("restart", "old-alder"))
+    restart_record.save(town.state, Round("a" * 32, NOW * 60, False, {"alder": (NOW,)}))
+    assert main(["tick", "--as-clock", "--apply"]) == 0
+    assert town.wire.history == {} and town.agents["alder"][0] == "old-alder"
+
+
+@pytest.mark.parametrize("words", [[], ["--force"]])
+def test_a_pause_ends_the_wait_for_sessions(
+    town: Town, capsys: pytest.CaptureFixture[str], words: list[str]
+) -> None:
+    town.stubborn.add("alder")
+
+    def pause() -> None:
+        if town.passed > 30:
+            town.installed.marker.write_text("held")
+
+    town.sleeping = pause
+    assert main(["restart", "alder", "--apply", *words]) == 3
+    assert town.passed < 60 and town.closed == []
+    assert (
+        "alder: not restarted: starts are paused (pause marker present); it was asked and still "
+        "runs, so it was left alone" in capsys.readouterr().out
+    )
+
+
+def test_a_pause_ends_the_wait_before_a_forced_end(
+    town: Town, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town.stubborn.add("alder")
+
+    def pause() -> None:
+        if town.passed >= 250:
+            town.wire.seen.add("old-alder")
+        if town.passed > 275:
+            town.installed.marker.write_text("held")
+
+    town.sleeping = pause
+    assert main(["restart", "alder", "--apply", "--force"]) == 3
+    assert 275 < town.passed < 300 and town.closed == []
+    assert "it was asked and still runs, so it was left alone" in capsys.readouterr().out
+
+
+def test_a_pause_ends_the_wait_for_the_clock(
+    town: Town, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def pause() -> None:
+        town.installed.marker.write_text("held")
+
+    town.sleeping = pause
+    with tick_lock(town.state):
+        assert main(["restart", "alder", "--apply"]) == 3
+    assert town.passed < 30 and town.wire.history == {}
+    assert "alder: not reached: starts are paused" in capsys.readouterr().out
+
+
+def test_a_session_that_exits_as_the_pause_comes_is_started_after_it(town: Town) -> None:
+    town.schedule(("birch", "restart", 60))
+    town.stubborn.add("alder")
+
+    def pause() -> None:
+        if town.passed > 30 and "alder" in town.agents:
+            town.down("alder")
+            town.installed.marker.write_text("held")
+
+    town.sleeping = pause
+    assert main(["restart", "alder", "--apply"]) == 3
+    assert town.results() == {"alder": "not-back"} and town.wire.launched() == []
+    town.installed.marker.unlink()
+    assert main(["tick", "--as-clock", "--apply"]) == 0
+    assert town.agents["alder"][0] == "new-alder" and town.wire.launched() == ["alder"]

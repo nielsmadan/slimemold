@@ -1582,7 +1582,7 @@ def under_restart(world: World) -> None:
     asked = Intent("restart", "old", True, "cb_0123456789ab")
     Journal(world.state).save(restart_record.slot_at("enki", minute), asked)
     restart_record.save(
-        world.state, restart_record.Round("a" * 32, minute * 60, False, {"enki": minute})
+        world.state, restart_record.Round("a" * 32, minute * 60, False, {"enki": (minute,)})
     )
 
 
