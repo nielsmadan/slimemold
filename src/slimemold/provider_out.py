@@ -4,6 +4,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from slimemold.bellhop_reason import reasons
 from slimemold.files import read_file, replace_file
 from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengths
 from slimemold.placement import Seat, place
@@ -149,17 +150,17 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             return side if isinstance(side, Engine) else None
 
         places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
-        rendering = render(settings, agents, engine)
+        rendering = render(settings, agents, engine, reasons(after))
         if before != after:
             # Until the entries are written, an agent on either list may be without a command.
             both = {**after.waiting, **before.waiting}
             moved = {**before.moved, **after.moved}
             save(directory, Record(after.out, moved, both, after.returned, unfinished=True))
-        if deliberate:
-            replace_file(directory / SYNCED, found + "\n")
         with changing(directory, places, source.clock):
             rendering.write()
         keep(directory, settings, agents)
+        if deliberate:
+            replace_file(directory / SYNCED, found + "\n")
         if before != after or after.empty:
             save(directory, after)
         return Synced(agents, before, after)

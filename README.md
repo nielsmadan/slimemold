@@ -418,10 +418,12 @@ beside the sync config, keeps since when the Bellhop entry of each agent has nam
 the start of the session says which one it was launched on. If that is not certain, the session is named
 with the command that restarts it, and not asked, unless every provider that could be meant is open. That
 holds for a session from before this record, so for each Pi session from the first `slimemold sync` of a
-build that writes it until its next start, and for one launched within ten seconds after a change.
+build that writes it until its next start, and for one launched within ten seconds after a change. If you
+switch the model inside a running Pi session or change its entry by hand, the record does not see it, and
+the session may be asked although it runs on another provider; that costs one restart.
 
-The command settles whom to ask when it begins. If another session of an agent has come up by the time
-its turn comes, it looks at that one again: on a provider that is open, the agent is done, and nobody is
+The command settles whom to ask when it begins, and looks again when an agent's turn comes. If the time
+of the provider is over by then, or another session of the agent has come up on an open provider, nobody is
 asked. An agent that was just starting on a provider that is out is named too; run the command again for
 it.
 
@@ -516,6 +518,14 @@ or wait, and [`slimemold work --json`](#open-work) has them under `providers`.
 While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
 and run `slimemold sync` right away: that puts every agent back on its own provider.
+
+The entry of an agent that waits also gets `unavailable`, the reason with the provider and the time, which
+Bellhop tells whoever tries to start or wake it. It goes when the command comes back. Bellhop knows this
+key from 0.6.0 on, and an older one refuses its whole config because of it. So before each render with a
+waiting agent, the installed Bellhop is asked with a small config of its own in a temporary directory, and
+the key is left out unless Bellhop answers with its text. **If you go back to an older Bellhop** while
+an agent waits, run `slimemold sync` right after installing it, which takes the key out. Until then
+Bellhop delivers to nobody; to avoid even that, delete the `unavailable` lines by hand before.
 
 An agent with a row gets the homes of all its harnesses in its Bellhop entry, so that Bellhop can still
 reach a session started on another provider. Each needs a `[homes]` entry.

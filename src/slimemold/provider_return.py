@@ -1,16 +1,19 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from slimemold.bellhop_reason import reasons
 from slimemold.files import read_file, replace_file
 from slimemold.layout import Agent, valid_name
 from slimemold.placement import Seat, place
 from slimemold.provider_record import Record, load, lock, save, valid_provider
 from slimemold.provider_started import changing
-from slimemold.sync import Settings, merge_config, render_agent, schedule_rows
+from slimemold.sync import Settings, merge_config, render_agent, schedule_rows, with_reason
 
 NAME = "provider-out.sides.json"
+FAILED = "provider-out.failed"
+FAILED_LIMIT = 64
 VERSION = 1
 LIMIT = 4 * 1024 * 1024
 LOCK_SECONDS = 2
@@ -144,8 +147,12 @@ def after_return(
         waiting,
         tuple(sorted(due & chosen.keys())),
     )
+    said = reasons(after)
     entries = [
-        found.held if (side := chosen[found.agent]) is None else side.entry for found in fleet
+        with_reason(found.held, said.get(found.agent))
+        if (side := chosen[found.agent]) is None
+        else side.entry
+        for found in fleet
     ]
     return after, entries
 
@@ -155,13 +162,12 @@ def to_do(record: Record, now: float) -> bool:
 
 
 def first_failure(directory: Path, now: float) -> bool:
-    current = int(now) // TRY_EVERY
-    with lock(directory, LOCK_SECONDS):
-        record = load(directory)
-        if record.failed_in == current:
-            return False
-        save(directory, replace(record, failed_in=current))
-        return True
+    path = directory / FAILED
+    current = str(int(now) // TRY_EVERY).encode()
+    if read_file(path, FAILED_LIMIT, private=True) == current:
+        return False
+    replace_file(path, current.decode())
+    return True
 
 
 def put_back(

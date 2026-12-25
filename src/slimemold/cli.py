@@ -2368,7 +2368,7 @@ def apply_provider(args: argparse.Namespace) -> int:
             synced = provider_out.take_out(source, args.provider, until, by)
         # Whoever started before the entries were written may be on the old provider.
         fleet = provider_fleet(view.settings, binding_store(paths.env), view.config.parent)
-        scope = provider_switch.scope_of(fleet, synced.after, caller)
+        scope = provider_switch.scope_of(fleet, synced.after, caller, console.now)
         for line in provider_switch.outcome_lines(fleet, synced, args.provider):
             console.say(line)
         known = restart.Known(fleet.agents, caller.allowed, frozenset(fleet.sessions))

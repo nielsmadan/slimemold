@@ -2,7 +2,7 @@ import json
 import os
 import tomllib
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -163,6 +163,10 @@ def render_agent(agent: Agent, settings: Settings, engine: Engine | None) -> str
             f"env = {{ {home_variables(agent, settings)} }}",
         ]
     )
+
+
+def with_reason(entry: str, reason: str | None) -> str:
+    return entry if reason is None else f"{entry}\nunavailable = {quoted(reason)}"
 
 
 def merge_config(existing: str, entries: list[str]) -> str:
@@ -427,7 +431,10 @@ class Rendering:
 
 
 def render(
-    settings: Settings, agents: Sequence[Agent], engine: Callable[[Agent], Engine | None]
+    settings: Settings,
+    agents: Sequence[Agent],
+    engine: Callable[[Agent], Engine | None],
+    reasons: Mapping[str, str],
 ) -> Rendering:
     path = settings.bellhop_config
     outputs = [("bellhop config", path)]
@@ -442,7 +449,10 @@ def render(
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise ValueError(f"expected a regular bellhop config: {path}")
     existing = path.read_bytes().decode("utf-8") if path.exists() else ""
-    merged = merge_config(existing, [render_agent(a, settings, engine(a)) for a in agents])
+    entries = [
+        with_reason(render_agent(a, settings, engine(a)), reasons.get(a.name)) for a in agents
+    ]
+    merged = merge_config(existing, entries)
     schedule = settings.schedule_file
     if schedule is not None and (
         schedule.is_symlink()
