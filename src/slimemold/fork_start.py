@@ -9,9 +9,10 @@ import subprocess
 import sys
 import time
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 from uuid import UUID
@@ -37,6 +38,7 @@ NAME_CHARS = 40
 LOCK_SECONDS = 30.0
 TMUX_SECONDS = 15.0
 START_SECONDS = 30.0
+SETTLE_SECONDS = 3.0
 POLL = 0.2
 # Claude runs an unknown level at its default and says nothing.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -460,27 +462,40 @@ def write_record(directory: Path, receipt: Receipt, options: Options, server: Se
 def failed_start() -> Refused:
     return Refused(
         "start_failed",
-        "the fork ended before Claude ran; if its tmux session is still there, it shows why. "
+        "the fork ended while it was starting; if its tmux session is still there, it shows why. "
         "This fork cannot be started again, so make a new one",
     )
 
 
-def claude_runs(root: int) -> bool:
+def claudes(root: int) -> dict[tuple[int, datetime], timedelta]:
     table = processes()
-    return any(
-        Path(process.executable).name == "claude" and root in ancestors(pid, table)
+    now = datetime.now(UTC)
+    return {
+        (pid, process.start): now - process.start
         for pid, process in table.items()
-    )
+        if Path(process.executable).name == "claude" and root in ancestors(pid, table)
+    }
 
 
 def await_claude(
     server: Server, record: ForkRecord, pane: ForkPane, sleep: Callable[[float], None]
 ) -> None:
-    deadline = time.monotonic() + START_SECONDS
-    while not claude_runs(pane.root):
+    since = time.monotonic()
+    deadline = since + START_SECONDS
+    seen: Collection[tuple[int, datetime]] = ()
+    while True:
+        found = claudes(pane.root)
         only_pane(server, record, failed_start())
-        if time.monotonic() >= deadline:
-            raise ValueError("Claude was not seen in the fork's pane")
+        now = time.monotonic()
+        stayed = any(claude in found for claude in seen)
+        if any(age.total_seconds() >= START_SECONDS for age in found.values()):
+            return
+        if stayed and now - since >= SETTLE_SECONDS:
+            return
+        if not stayed:
+            if now >= deadline:
+                raise ValueError("Claude did not stay in the fork's pane")
+            seen, since = found, now
         sleep(POLL)
 
 

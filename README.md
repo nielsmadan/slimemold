@@ -285,7 +285,7 @@ A refusal is `{"version": 1, "status": "refused", "error": {"code", "message"}}`
 | `tmux_unavailable` | 1 | no tmux server answers at that socket |
 | `state_unusable` | 1 | the record of the start cannot be kept |
 | `busy` | 1 | another fork is being started |
-| `start_failed` | 1 | the fork ended before Claude ran; its pane stays open and shows why |
+| `start_failed` | 1 | the fork ended before Claude had run for three seconds; its pane stays open and shows why |
 | `fork_gone` | 1 | the fork was started before, and its pane has ended or never opened |
 | `receipt_changed` | 1 | the operation or the session was started with another receipt |
 | `other_server` | 1 | the fork was started on another tmux server, or that server has ended |
