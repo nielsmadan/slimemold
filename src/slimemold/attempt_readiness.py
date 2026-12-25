@@ -92,6 +92,7 @@ def update(
     *,
     deadline: int | None = None,
     change: Callable[[Exchange], Exchange] | None = None,
+    expire: bool = True,
 ) -> Exchange:
     checked_id(attempt, "attempt ID")
     with transaction(directory, initialize=False) as db:
@@ -99,7 +100,7 @@ def update(
         exchange = load_exchange(db, attempt, deadline)
         if exchange.result().state != "waiting":
             return exchange
-        if time.time() >= exchange.deadline:
+        if expire and time.time() >= exchange.deadline:
             detail = (
                 "startup reply timed out" if exchange.session else "no verified join by deadline"
             )
@@ -111,9 +112,16 @@ def update(
         else:
             return exchange
         db.execute(
-            "UPDATE attempt_readiness SET session=?, delivered=?, answered=?, failure=? "
-            "WHERE attempt_id=?",
-            (updated.session, updated.delivered, updated.answered, updated.failure, attempt),
+            "UPDATE attempt_readiness SET deadline=?, session=?, delivered=?, answered=?, "
+            "failure=? WHERE attempt_id=?",
+            (
+                updated.deadline,
+                updated.session,
+                updated.delivered,
+                updated.answered,
+                updated.failure,
+                attempt,
+            ),
         )
         return updated
 
@@ -143,10 +151,14 @@ class RouteMismatch(ValueError):
     pass
 
 
+class UnreadableReport(ValueError):
+    pass
+
+
 def require_clean(command: str, field: str, notes: list[object]) -> None:
     if notes:
         first = notes[0].get("message") if isinstance(notes[0], dict) else notes[0]
-        raise ValueError(
+        raise UnreadableReport(
             f"{command} answered with {field}, so this check cannot rely on it; "
             f"try again once the {field} clear. First: {printable(first)[:NOTE_CHARS]}"
         )
@@ -161,7 +173,7 @@ def envelope(data: JSON, args: tuple[str, ...]) -> JSON:
         or data.get("status") != "ok"
         or not isinstance(warnings, list)
     ):
-        raise ValueError(f"incomplete {command} response")
+        raise UnreadableReport(f"incomplete {command} response")
     require_clean(command, "warnings", warnings)
     return data
 
@@ -192,9 +204,12 @@ def session_command(args: tuple[str, ...]) -> JSON:
                 if isinstance(reply, dict) and rejected_push(reply):
                     return reply
         result.check_returncode()
-    reply = json.loads(result.stdout)
+    try:
+        reply = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise UnreadableReport(f"{args[0]} {args[1]} returned invalid JSON") from exc
     if not isinstance(reply, dict):
-        raise TypeError(f"{args[0]} {args[1]} returned an invalid response")
+        raise UnreadableReport(f"{args[0]} {args[1]} returned an invalid response")
     return reply
 
 
@@ -224,14 +239,21 @@ def report_problems(report: JSON) -> list[object]:
         or report["protocol"] != 1
         or not isinstance(problems, list)
     ):
-        raise ValueError("incomplete native session report")
+        raise UnreadableReport("incomplete native session report")
     return problems
+
+
+def _rows(obj: JSON, key: str) -> list[JSON]:
+    try:
+        return rows(obj, key)
+    except ValueError as exc:
+        raise UnreadableReport(str(exc)) from exc
 
 
 def local_rows(report: JSON, harness: str) -> list[JSON]:
     return [
         row
-        for row in rows(report, "sessions")
+        for row in _rows(report, "sessions")
         if row.get("agent") == harness and row.get("running") is True and row["remoteHost"] is None
     ]
 
@@ -284,7 +306,7 @@ def reports_generation(
 def joined_handle(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> str | None:
     agent, harness, _ = launch.key
     board = service(call, "callboard", "who")
-    people = rows(board, "participants")
+    people = _rows(board, "participants")
     handles = [p for p in people if p.get("handle") == agent]
     if not handles:
         return None
@@ -321,7 +343,7 @@ def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> s
     sid = joined_handle(call, launch, attempt, caller=caller)
     if sid is None or not reports_generation(call, harness, sid, harness_process(launch)):
         return None
-    names = rows(service(call, "bellhop", "agents"), "agents")
+    names = _rows(service(call, "bellhop", "agents"), "agents")
     if any(entry.get("agent") in (agent, sid) for entry in names):
         raise RouteMismatch("a named Bellhop agent overlaps the task handle or native route")
     routes = [
@@ -342,10 +364,31 @@ def joined(call: Call, launch: PinnedLaunch, attempt: str, *, caller: bool) -> s
     return sid
 
 
-def bind_session(exchange: Exchange, sid: str) -> Exchange:
+LATE_RECOVERY_GRACE = 60
+
+
+def _with_late_grace(exchange: Exchange, late_grace: int) -> int:
+    if late_grace > 0 and time.time() >= exchange.deadline:
+        return int(time.time()) + late_grace
+    return exchange.deadline
+
+
+def bind_session(exchange: Exchange, sid: str, *, late_grace: int = 0) -> Exchange:
     if exchange.session not in (None, sid):
         return replace(exchange, failure="task handle changed its native session")
-    return replace(exchange, session=sid)
+    deadline = (
+        _with_late_grace(exchange, late_grace) if exchange.session is None else exchange.deadline
+    )
+    return replace(exchange, session=sid, deadline=deadline)
+
+
+def confirm_delivery(exchange: Exchange, *, late_grace: int = 0) -> Exchange:
+    deadline = (
+        _with_late_grace(exchange, late_grace)
+        if not exchange.delivered and not exchange.answered
+        else exchange.deadline
+    )
+    return replace(exchange, delivered=True, deadline=deadline)
 
 
 def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge: str) -> bool:
@@ -378,32 +421,48 @@ def deliver(attempt: str, call: Call, launch: PinnedLaunch, sid: str, challenge:
             raise RouteMismatch("task handle changed during startup delivery")
         return True
     if msg.get("state") not in ("pending", "sending", "sent"):
-        raise ValueError("unexpected startup message state")
+        raise UnreadableReport("unexpected startup message state")
     return False
 
 
+def _advance_pinned(directory: Path, attempt: str, launch: PinnedLaunch, call: Call) -> Readiness:
+    live(launch)
+    sid = joined(call, launch, attempt, caller=False)
+    if sid is None:
+        return update(directory, attempt, expire=True).result()
+    exchange = update(
+        directory,
+        attempt,
+        expire=False,
+        change=lambda e: bind_session(e, sid, late_grace=LATE_RECOVERY_GRACE),
+    )
+    if exchange.result().state != "waiting" or exchange.delivered:
+        return update(directory, attempt, expire=True).result()
+    confirmed = deliver(attempt, call, launch, sid, exchange.challenge)
+    if confirmed:
+        return update(
+            directory,
+            attempt,
+            expire=False,
+            change=lambda e: confirm_delivery(e, late_grace=LATE_RECOVERY_GRACE),
+        ).result()
+    return update(directory, attempt, expire=True).result()
+
+
 def check_readiness(directory: Path, attempt: str, deadline: int, call: Call) -> Readiness:
-    exchange = update(directory, attempt, deadline=deadline)
+    exchange = update(directory, attempt, deadline=deadline, expire=False)
     if exchange.result().state != "waiting":
         return exchange.result()
     launch = recover_launch(directory, attempt)
     if launch is None:
-        return update(directory, attempt).result()
+        return update(directory, attempt, expire=True).result()
     try:
-        live(launch)
-        sid = joined(call, launch, attempt, caller=False)
-        if sid is None:
-            return update(directory, attempt).result()
-        exchange = update(directory, attempt, change=lambda e: bind_session(e, sid))
-        if exchange.result().state != "waiting" or exchange.delivered:
-            return exchange.result()
-        confirmed = deliver(attempt, call, launch, sid, exchange.challenge)
-        return update(
-            directory, attempt, change=lambda e: replace(e, delivered=e.delivered or confirmed)
-        ).result()
+        return _advance_pinned(directory, attempt, launch, call)
     except RouteMismatch as exc:
         reason = str(exc)
-        return update(directory, attempt, change=lambda e: replace(e, failure=reason)).result()
+        return update(
+            directory, attempt, expire=False, change=lambda e: replace(e, failure=reason)
+        ).result()
 
 
 def verify_process_caller(launch: PinnedLaunch, *, phase: str = "readiness") -> None:
@@ -418,7 +477,7 @@ def verify_caller_session(call: Call, launch: PinnedLaunch, attempt: str, sessio
 
 
 def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) -> Readiness:
-    exchange = update(directory, attempt)
+    exchange = update(directory, attempt, expire=False)
     if challenge != exchange.challenge or exchange.session is None:
         raise ValueError("no matching startup challenge")
     if exchange.failure:
@@ -428,4 +487,6 @@ def answer_startup(directory: Path, attempt: str, challenge: str, call: Call) ->
         raise ValueError("startup reply has no pinned launch")
     verify_caller_session(call, launch, attempt, exchange.session)
     verify_process_caller(launch)
-    return update(directory, attempt, change=lambda e: replace(e, answered=True)).result()
+    return update(
+        directory, attempt, expire=False, change=lambda e: replace(e, answered=True)
+    ).result()

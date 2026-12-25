@@ -165,6 +165,10 @@ It does not spawn another process for native startup. With no origin assignment 
 is written; if the supervisor selects acknowledgment, the whole assignment and original deadline
 are required. See [the v1 wire protocol](origin-handoff.md) for the ready, ack and receipt records.
 
+On macOS, `sandbox-exec` cannot be nested inside a profile that denies anything: the inner call fails with `sandbox_apply: Operation not permitted`. With Antigravity 1.6.2's own sandbox on and the CLI also wrapped in an outer profile, its command tool exits 71 before the command starts, so the wrapper, not Antigravity, can be the cause.
+
+With Antigravity 1.6.2, two sessions running at once in one app home, from separate working directories, each kept their own messages and completion, and closing one left the other working. This was observed with a local stand-in model and no tool calls, so it says nothing about sign-in or rate limits with a real subscription. In the same setup, `agy` processes that start within the same second write to one log file and overwrite each other's lines. Routing is unaffected, but startup diagnostics can be lost, so start them at least a second apart when the log matters.
+
 Register a `SessionStart` hook **after** Hooklinesinker ingestion. It must run the same pinned
 runtime's absolute Python (shell-quote the path as needed):
 

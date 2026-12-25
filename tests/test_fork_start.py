@@ -11,7 +11,10 @@ import time
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -20,6 +23,7 @@ from slimemold import fork_start
 from slimemold.files import acquire_lock
 from slimemold.fork_pane import pane_environment, read_record
 from slimemold.fork_start import Refused, project_folder, read_options, read_receipt, start_lock
+from slimemold.self_exit import Process
 
 TMUX = shutil.which("tmux")
 OPERATION = "0123456789abcdef0123456789abcdef"
@@ -56,7 +60,15 @@ with (home / "claude-runs").open("a") as runs:
 if (home / "claude-fails").exists():
     sys.exit(5)
 wait = "import time; time.sleep(600)"
+if (home / "claude-gives-up").exists():
+    wait = "import sys, time; time.sleep(0.5); sys.exit('no such conversation')"
 os.execv(home / "native/claude", ["claude", "-I", "-S", "-c", wait])
+"""
+COMMAND = """
+import sys
+from slimemold import cli, fork_start
+fork_start.SETTLE_SECONDS = {}
+sys.exit(cli.main())
 """
 
 Document = dict[str, object]
@@ -78,6 +90,7 @@ class Forks:
         (site.home / "native").mkdir()
         (site.home / "native/claude").symlink_to(Path(sys.executable).resolve())
         self.socket = self.serve("main")
+        self.settle = 0.2
 
     def serve(self, name: str, **more: str) -> Path:
         socket = self.sockets / name
@@ -140,7 +153,7 @@ class Forks:
         python = str(self.site.current / "bin/python")
         named = ("--original", "enki", "--effort", effort, "--socket", str(socket or self.socket))
         process = subprocess.Popen(
-            (python, "-m", "slimemold", "fork", "start", *named, *options),
+            (python, "-c", COMMAND.format(self.settle), "fork", "start", *named, *options),
             env={
                 "HOME": str(self.site.home),
                 "PATH": path or os.environ["PATH"],
@@ -502,6 +515,7 @@ def test_an_unavailable_clock_policy_starts_no_fork(forks: Forks) -> None:
 
 def test_a_fork_that_ends_before_claude_runs_shows_why(forks: Forks) -> None:
     forks.site.file("claude-fails", "")
+    forks.settle = fork_start.SETTLE_SECONDS
 
     assert forks.refused()[0] == "start_failed"
     [pane] = forks.panes()
@@ -509,6 +523,101 @@ def test_a_fork_that_ends_before_claude_runs_shows_why(forks: Forks) -> None:
     assert dead == "5\n"
     assert forks.refused()[0] == "fork_gone"
     assert len(forks.runs()) == 1
+
+
+def test_a_claude_that_gives_up_at_once_is_no_start_and_shows_why(forks: Forks) -> None:
+    forks.site.file("claude-gives-up", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+
+    assert forks.refused()[0] == "start_failed"
+
+    [pane] = forks.panes()
+    shown = forks.tmux("capture-pane", "-p", "-S", "-", "-t", pane.split()[0])
+    assert "no such conversation" in shown
+    assert forks.refused()[0] == "fork_gone"
+    assert len(forks.runs()) == 1
+
+
+ROOT = 50
+BEGAN = datetime(2026, 12, 20, 9, 30, tzinfo=UTC)
+CLAUDE_RUNS = {ROOT: Process(0, BEGAN, "/bins/claude")}
+SAME_PID = {ROOT: Process(0, BEGAN + timedelta(seconds=1), "/bins/claude")}
+LAUNCHER_RUNS = {ROOT: Process(0, BEGAN, "/bins/python")}
+OLD = {ROOT: Process(0, BEGAN - timedelta(minutes=5), "/bins/claude")}
+
+
+class Waiting:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *tables: dict[int, Process]) -> None:
+        self.now = 0.0
+        self.tables = list(tables)
+        self.ends = False
+        monkeypatch.setattr(fork_start, "time", SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(fork_start, "datetime", SimpleNamespace(now=self.wall_time))
+        monkeypatch.setattr(fork_start, "processes", self.processes)
+        monkeypatch.setattr(fork_start, "only_pane", self.only_pane)
+
+    def wall_time(self, zone: object) -> datetime:
+        return BEGAN + timedelta(seconds=self.now)
+
+    def processes(self) -> dict[int, Process]:
+        return self.tables.pop(0) if len(self.tables) > 1 else self.tables[0]
+
+    def only_pane(self, server: object, record: object, missing: Refused) -> None:
+        if self.ends and len(self.tables) == 1:
+            raise missing
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def run(self) -> float:
+        pane = fork_start.ForkPane("%5", ROOT, "fork")
+        fork_start.await_claude(cast("Any", None), cast("Any", None), pane, self.sleep)
+        return self.now
+
+
+def test_a_claude_counts_once_it_has_stayed(monkeypatch: pytest.MonkeyPatch) -> None:
+    waited = Waiting(monkeypatch, LAUNCHER_RUNS, CLAUDE_RUNS).run()
+
+    seen = fork_start.POLL
+    assert seen + fork_start.SETTLE_SECONDS <= waited < seen + fork_start.SETTLE_SECONDS + 1
+
+
+def test_a_claude_whose_pane_ends_before_that_is_a_failed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting = Waiting(monkeypatch, CLAUDE_RUNS, CLAUDE_RUNS, {})
+    waiting.ends = True
+
+    with pytest.raises(Refused) as caught:
+        waiting.run()
+
+    assert caught.value.code == "start_failed"
+
+
+def test_another_process_with_the_same_pid_is_waited_for_anew(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = [CLAUDE_RUNS] * 10
+
+    waited = Waiting(monkeypatch, *first, SAME_PID).run()
+
+    assert waited >= 10 * fork_start.POLL + fork_start.SETTLE_SECONDS - 0.01
+
+
+def test_a_claude_that_never_stays_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    each = [
+        {ROOT: Process(0, BEGAN + timedelta(seconds=n * fork_start.POLL), "/bins/claude")}
+        for n in range(200)
+    ]
+
+    with pytest.raises(ValueError, match="did not stay"):
+        Waiting(monkeypatch, *each).run()
+
+
+def test_a_fork_that_has_long_been_running_is_returned_without_a_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Waiting(monkeypatch, OLD).run() == 0
 
 
 def test_a_home_the_launcher_does_not_use_is_refused_before_the_start(forks: Forks) -> None:

@@ -1640,3 +1640,118 @@ def test_damaged_dispatch_snapshot_is_partial_in_both_consumers(
     assert report == expected
     assert leftover_alerts.complete_alerts(report) is None
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("harness", ["pi", "claude", "codex"])
+def test_finished_worker_with_all_live_processes_alerts_only_after_grace(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, harness)
+    receipt = finish_worker(worker, monkeypatch)
+    within_grace = fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE - 1)
+    assert within_grace == {"status": "ok", "issues": [], "findings": []}
+    assert leftover_alerts.complete_alerts(within_grace) == []
+
+    after_grace = fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE)
+    assert after_grace["status"] == "ok"
+    assert after_grace["issues"] == []
+    findings = after_grace["findings"]
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["agent"] == "worker"
+    assert finding["harness"] == harness
+    assert finding["reason"] == "finished"
+    assert finding["task"] == f"project/{harness}"
+    assert finding["lead"] == "lead"
+    assert finding["finish_receipt"] == receipt
+    alerts = leftover_alerts.complete_alerts(after_grace)
+    assert alerts is not None and len(alerts) == 1
+    text = alerts[0].text
+    assert "worker" in text
+    assert f"project/{harness}" in text
+    assert "lead" in text
+    assert f"slimemold spore close {receipt}" in text
+
+
+def test_finished_worker_with_partial_processes_or_end_record_stays_an_issue(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "codex")
+    finish_worker(worker, monkeypatch)
+    saved = fleet.table.pop(111)
+    after = worker.deadline + leftover_sessions.FINISH_GRACE
+    partial = fleet.inspect(now=after)
+    assert partial == {"status": "partial", "issues": ["dispatch_exit_unverified"], "findings": []}
+    assert leftover_alerts.complete_alerts(partial) is None
+
+    fleet.table[111] = saved
+    (path,) = fleet.directory.glob("worker.*.codex-terminal.*.json")
+    row = leftover_sessions.member(path)
+    launch = launch_records.Launch("worker", row.key[2], fleet.directory)
+    record = launch_records.Member(Kind.CODEX_TERMINAL, row.nonce, 110, 111, None)
+    launch_records.ended(launch, record, after - 10)
+    contradictory = fleet.inspect(now=after)
+    assert contradictory == {
+        "status": "partial",
+        "issues": ["dispatch_exit_unverified"],
+        "findings": [],
+    }
+    assert leftover_alerts.complete_alerts(contradictory) is None
+
+
+def test_accepted_finished_worker_uses_acceptance_time_for_six_hour_grace(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = datetime.fromtimestamp(NOW - 10 * 3600, UTC)
+    worker = Worker(fleet.clock, "pi", monkeypatch, first_process=(20, started))
+    worker.deadline = NOW - 10 * 3600 + 60
+    fleet.table.update(worker.table)
+    receipt = finish_worker(worker, monkeypatch)
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS attempt_acceptances ("
+            "attempt_id TEXT PRIMARY KEY, lead TEXT NOT NULL, accepted_at INTEGER NOT NULL, "
+            "outcome TEXT NOT NULL, evidence TEXT NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO attempt_acceptances VALUES (?,?,?,?,?)",
+            (worker.attempt, "lead", NOW - 300, "accepted", "fixture"),
+        )
+    assert fleet.inspect(now=NOW) == {"status": "ok", "issues": [], "findings": []}
+
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_acceptances SET accepted_at=? WHERE attempt_id=?",
+            (NOW - 7 * 3600, worker.attempt),
+        )
+    after = fleet.inspect(now=NOW)
+    assert after["status"] == "ok"
+    assert after["issues"] == []
+    findings = after["findings"]
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    assert findings[0]["reason"] == "finished"
+    assert findings[0]["finish_receipt"] == receipt
+
+
+def test_finished_worker_without_acceptance_table_uses_fallback_grace(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = dispatch_worker(fleet, monkeypatch, "pi")
+    receipt = finish_worker(worker, monkeypatch)
+    with dispatch.transaction(fleet.clock, initialize=False) as db:
+        db.execute("DROP TABLE IF EXISTS attempt_acceptances")
+    assert fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE - 1) == {
+        "status": "ok",
+        "issues": [],
+        "findings": [],
+    }
+    after = fleet.inspect(now=worker.deadline + leftover_sessions.FINISH_GRACE)
+    assert after["status"] == "ok"
+    assert after["issues"] == []
+    findings = after["findings"]
+    assert isinstance(findings, list)
+    assert len(findings) == 1
+    assert findings[0]["reason"] == "finished"
+    assert findings[0]["finish_receipt"] == receipt

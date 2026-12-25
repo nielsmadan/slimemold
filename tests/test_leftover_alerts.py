@@ -51,3 +51,23 @@ def test_timing_out_the_worker_removes_its_private_snapshot(
     assert failure.value.issue == "observation_timeout"
     assert list(tmp_path.iterdir()) == [launches]
     assert record.read_text() == "fixture"
+
+
+def test_finished_finding_alert_omits_receipt_when_absent() -> None:
+    finding: dict[str, object] = {
+        "id": "worker.pi." + "a" * 32,
+        "agent": "worker",
+        "harness": "pi",
+        "launch_id": "b" * 32,
+        "session_id": None,
+        "reason": "finished",
+        "processes": [{"pid": 10, "started_at": 1_800_000_000}],
+        "task": "project/work",
+        "lead": "lead",
+    }
+    alerts = leftover_alerts.complete_alerts({"status": "ok", "issues": [], "findings": [finding]})
+    assert alerts is not None and len(alerts) == 1
+    assert "worker" in alerts[0].text
+    assert "project/work" in alerts[0].text
+    assert "lead" in alerts[0].text
+    assert "slimemold spore close." in alerts[0].text

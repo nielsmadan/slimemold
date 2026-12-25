@@ -118,11 +118,15 @@ def test_lifecycle_and_exact_member_evidence(
         directory, report, worker.call, lambda t: Completion(t, Dropped(t.lead, "fixture"))
     )
     finish = snapshot(directory)
-    assert finish["attempts"] == [live["attempts"][0] | {"state": "finish_requested"}]
+    assert finish["attempts"] == [
+        live["attempts"][0] | {"state": "finish_requested", "finish_receipt": receipt}
+    ]
     monkeypatch.setattr(attempt_exit, "processes", lambda: {os.getpid(): worker.table[os.getpid()]})
     assert verify_exit(directory, receipt).exited
     exited = snapshot(directory)
-    assert exited["attempts"] == [live["attempts"][0] | {"state": "verified_exit"}]
+    assert exited["attempts"] == [
+        live["attempts"][0] | {"state": "verified_exit", "finish_receipt": receipt}
+    ]
     assert len({tuple(s["version"].items()) for s in (pinned, live, finish, exited)}) == 4
 
 

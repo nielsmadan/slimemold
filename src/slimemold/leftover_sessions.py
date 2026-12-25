@@ -31,6 +31,7 @@ FINDING_LIMIT = 100
 STORE_LIMIT = 64 * 1024 * 1024
 COPY_CHUNK = 1024 * 1024
 STARTUP_GRACE = 120
+FINISH_GRACE = 6 * 3600
 EXIT_GRACE = 5
 HARNESSES = frozenset(kind.harness for kind in Kind)
 
@@ -38,7 +39,7 @@ HARNESSES = frozenset(kind.harness for kind in Kind)
 type LaunchKey = tuple[str, str, str]
 type StoreVersion = tuple[FileVersion, FileVersion | None, FileVersion | None]
 type Status = Literal["ok", "partial", "unavailable"]
-type Reason = Literal["duplicate", "unbound", "ended"]
+type Reason = Literal["duplicate", "unbound", "ended", "finished"]
 
 
 class FileVersion(NamedTuple):
@@ -110,9 +111,16 @@ class Launch:
             and self.primary.harness_process not in self.live
         )
 
-    def finding(self, reason: Reason) -> dict[str, object]:
+    def finding(
+        self,
+        reason: Reason,
+        *,
+        task: str | None = None,
+        lead: str | None = None,
+        finish_receipt: str | None = None,
+    ) -> dict[str, object]:
         agent, harness, launch_id = self.key
-        return {
+        item: dict[str, object] = {
             "id": f"{agent}.{harness}.{self.primary.nonce}",
             "agent": agent,
             "harness": harness,
@@ -121,6 +129,13 @@ class Launch:
             "reason": reason,
             "processes": [generation.wire() for generation in self.live],
         }
+        if task is not None:
+            item["task"] = task
+        if lead is not None:
+            item["lead"] = lead
+        if finish_receipt is not None:
+            item["finish_receipt"] = finish_receipt
+        return item
 
 
 def positive_int(value: object) -> int:
@@ -443,6 +458,10 @@ class DispatchAttempt:
     start: DispatchStart | None
     readiness: str
     readiness_deadline: int | None
+    task: str | None = None
+    lead: str | None = None
+    state_at: int | None = None
+    finish_receipt: str | None = None
 
     @property
     def generations(self) -> frozenset[Generation]:
@@ -495,6 +514,18 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
     start = dispatch_start(row["start"])
     deadline = row["readiness_deadline"]
     readiness_deadline = None if deadline is None else positive_int(deadline)
+    raw_task, raw_lead, raw_state_at, raw_receipt = (
+        row.get(field) for field in ("task", "lead", "state_at", "finish_receipt")
+    )
+    if raw_task is not None and (not isinstance(raw_task, str) or not raw_task.strip()):
+        raise ValueError("invalid dispatch task")
+    if raw_lead is not None and (not isinstance(raw_lead, str) or not valid_name(raw_lead)):
+        raise ValueError("invalid dispatch lead")
+    state_at = None if raw_state_at is None else positive_int(raw_state_at)
+    if raw_receipt is not None and (
+        not isinstance(raw_receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", raw_receipt)
+    ):
+        raise ValueError("invalid dispatch finish receipt")
     if (
         not isinstance(state, str)
         or state not in {"unknown", "live", "finish_requested", "verified_exit"}
@@ -535,6 +566,10 @@ def dispatch_attempt(row: Mapping[str, object]) -> DispatchAttempt:
         start,
         readiness,
         readiness_deadline,
+        raw_task,
+        raw_lead,
+        state_at,
+        raw_receipt,
     )
 
 
@@ -627,13 +662,25 @@ def unready_dispatch_issue(attempt: DispatchAttempt, launch: Launch | None, now:
     return None
 
 
+def _finish_ready(attempt: DispatchAttempt, launch: Launch, now: int) -> bool:
+    if attempt.state != "finish_requested":
+        return False
+    # attempt_finishes stores no timestamp; fall back to the latest recorded time on the attempt/launch.
+    finished_at = (
+        attempt.state_at
+        if attempt.state_at is not None
+        else max(launch.latest_start, attempt.readiness_deadline or 0)
+    )
+    return now - finished_at >= FINISH_GRACE
+
+
 def dispatch_coverage(
     rows: Sequence[Mapping[str, object]],
     launches: Sequence[Launch],
     bound_launches: Mapping[LaunchKey, Binding],
     table: Mapping[int, Process],
     now: int,
-) -> tuple[set[LaunchKey], set[LaunchKey], set[str]]:
+) -> tuple[set[LaunchKey], set[LaunchKey], set[str], dict[LaunchKey, DispatchAttempt]]:
     attempts = [dispatch_attempt(row) for row in rows]
     launch_keys = [attempt.key for attempt in attempts if attempt.key is not None]
     all_pins = [pin for attempt in attempts for pin in attempt.generations]
@@ -645,6 +692,7 @@ def dispatch_coverage(
     ]
     settled_servers, issues = unpinned_start_coverage(starts, by_key, table, now)
     accounted: set[LaunchKey] = set()
+    finished: dict[LaunchKey, DispatchAttempt] = {}
     for attempt in attempts:
         key = attempt.key
         if key is None:
@@ -667,10 +715,17 @@ def dispatch_coverage(
             continue
         if launch.ended():
             continue
-        if attempt.state != "live" or live != pins or launch.latest_end is not None:
-            issues.add("dispatch_exit_unverified")
         accounted.add(key)
-    return accounted, settled_servers, issues
+        if (
+            live != pins
+            or launch.latest_end is not None
+            or attempt.state not in ("live", "finish_requested")
+        ):
+            issues.add("dispatch_exit_unverified")
+            continue
+        if _finish_ready(attempt, launch, now):
+            finished[key] = attempt
+    return accounted, settled_servers, issues, finished
 
 
 def report(
@@ -694,7 +749,7 @@ def classify(
     if incomplete:
         issues.add("incomplete_codex_launch")
     try:
-        accounted, settled_servers, dispatch_issues = dispatch_coverage(
+        accounted, settled_servers, dispatch_issues, finished = dispatch_coverage(
             attempts, launches, bound_launches, table, now
         )
     except (KeyError, TypeError, ValueError):
@@ -704,6 +759,16 @@ def classify(
     issues.update(dispatch_issues)
     findings = []
     for launch in launches:
+        if settled := finished.get(launch.key):
+            findings.append(
+                launch.finding(
+                    "finished",
+                    task=settled.task,
+                    lead=settled.lead,
+                    finish_receipt=settled.finish_receipt,
+                )
+            )
+            continue
         if launch.key in accounted:
             continue
         agent = launch.key[0]
