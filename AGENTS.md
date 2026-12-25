@@ -97,6 +97,10 @@ workflow call, covered by `tests/test_release.py`.
   transcript content, and no command calls it yet. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
   the copy.
+- Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
+  notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
+  option. The record is written before the pane, under one lock, so a crash leads to a refusal and
+  never to a second session. `fork_pane.py` is what the pane runs first.
 - Launcher: `launch.py` is the one route that starts a harness ([docs](docs/launcher.md));
   `launcher_file.py` reads its TOML file, `launcher.py` holds the start check and the arguments of
   Claude, Codex and Pi, `antigravity_profile.py` checks the Antigravity home. `launch_stages.py`
