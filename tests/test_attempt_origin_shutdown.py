@@ -107,11 +107,18 @@ def test_only_lead_can_close_accepted_finish_without_legacy_readiness(
     monkeypatch.setattr(close, "observe", lambda _: close.Processes("gone", "gone", "gone"))
     for actor, action, message in (
         ("other", close.Action(attempt, "close", finish), "only the dispatching lead"),
+        ("other", close.Action(attempt, "retire"), "only the dispatching lead"),
         ("lead", close.Action(attempt, "close", uuid4().hex), "accepted finish receipt"),
-        ("lead", close.Action(attempt, "retire"), "already finished"),
+        (
+            "lead",
+            close.Action(attempt, "retire"),
+            f"attempt already finished; close with its finish receipt {finish}",
+        ),
     ):
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as exc_info:
             close.shutdown(tmp_path, action, lambda: actor, NATIVE_INPUT)  # noqa: B023
+        if actor == "other":
+            assert finish not in str(exc_info.value)
     result = close.shutdown(
         tmp_path,
         close.Action(attempt, "close", finish),

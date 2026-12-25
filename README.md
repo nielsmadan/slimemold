@@ -1194,9 +1194,11 @@ controller verified that every original pinned process generation is gone. The c
 returns after one check. Retry with the same finish receipt while pending or after a restart.
 The current bound session of the same lead can recover the saved result.
 
-The Codex host can close a worker only while HooklineSinker reports the worker's session. While a
-Codex request is `requested`, `spore close` and `spore retire` read that report once and print one
-line on stderr if it has no record of the session, has problems or cannot be read.
+The Codex and Claude hosts rely on HooklineSinker's session report to close a worker. While a
+request is `requested`, `spore close` and `spore retire` read that report once and print one line
+on stderr if it has no record of the session, has problems or cannot be read (for Codex and
+Claude), or for Claude and Pi what the report shows it is waiting on (an active turn, running
+subagents or an idle wait).
 
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
 pinned process and native session before requesting its own graceful shutdown. A dispatched
@@ -1233,7 +1235,8 @@ native session, and requests its own graceful shutdown once the current turn has
 The Claude host uses the same positively settled Stop, subsequent idle notification, native
 session and pinned generation checks as finish closure. A busy Claude worker remains
 requested until its own work settles and the idle notification arrives. The command never
-escalates to a forced stop.
+escalates to a forced stop. If the attempt has already finished, `spore retire` refuses and names
+its finish receipt for `spore close`.
 
 A dispatching lead can also retire a pinned attempt after a terminal startup failure.
 This requires a launch started with failed-start retirement support. The Pi and Claude

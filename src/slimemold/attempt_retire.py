@@ -138,11 +138,14 @@ def request(
 ) -> Retirement:
     if previous := load(db, attempt, target):
         return previous
-    if (
-        attempt_pulls.exists(db, "attempt_finishes")
-        and db.execute("SELECT 1 FROM attempt_finishes WHERE attempt_id=?", (attempt,)).fetchone()
+    if attempt_pulls.exists(db, "attempt_finishes") and (
+        finished := db.execute(
+            "SELECT receipt FROM attempt_finishes WHERE attempt_id=?", (attempt,)
+        ).fetchone()
     ):
-        raise ValueError("attempt already finished; use spore close with its finish receipt")
+        raise ValueError(
+            f"attempt already finished; use spore close with its finish receipt {finished[0]}"
+        )
     guard_retired_attempt(db, target)
     receipt = uuid4().hex
     values = (attempt, receipt, target.session, int(time.time()))

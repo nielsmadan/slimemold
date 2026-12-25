@@ -1,6 +1,7 @@
 import sqlite3
+import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from os import getpid
 from pathlib import Path
@@ -10,7 +11,10 @@ from slimemold import failed_start, retirement_record
 from slimemold.attempt_exit import verify_exit
 from slimemold.attempt_members import PinnedLaunch, stored
 from slimemold.attempt_pulls import exists
+from slimemold.attempt_readiness import local_rows, report_problems
+from slimemold.clock_io import JSON
 from slimemold.dispatch import checked_id, transaction
+from slimemold.dispatch_observation import read_report, report_environment
 from slimemold.leftover_sessions import Generation
 
 SCHEMA = """
@@ -203,3 +207,82 @@ def accept_pinned_shutdown(
             raise
         return None
     return request.receipt
+
+
+REPORT_SECONDS = 5.0
+
+
+def session_gap(row: JSON, harness: str) -> str | None:
+    if harness not in ("claude", "pi"):
+        return None
+    phase = row.get("phase")
+    if phase == "working":
+        return "HooklineSinker reports the worker's turn is still running"
+    activity = row.get("activity")
+    subagents = activity.get("subagents") if isinstance(activity, dict) else None
+    if phase != "idle" or type(subagents) is not int or subagents < 0:
+        return None
+    if subagents > 0:
+        return "HooklineSinker reports the worker has subagents running"
+    if harness == "claude":
+        return (
+            "HooklineSinker reports the worker is idle; its host closes it after Claude's idle "
+            "notice, about 60 seconds after the last turn ended, and not while background tasks "
+            "or scheduled wakeups are left"
+        )
+    return (
+        "HooklineSinker reports the worker is idle and its adapter has not taken the request yet; "
+        "retry the same command"
+    )
+
+
+def report_gap(report: JSON, session: str, harness: str = "codex") -> str | None:
+    if report_problems(report):
+        return (
+            None
+            if harness == "pi"
+            else "HooklineSinker's session report has problems, "
+            "and the worker's host cannot close until it is clean"
+        )
+    matches = [row for row in local_rows(report, harness) if row["session"]["id"] == session]
+    if not matches:
+        return (
+            None
+            if harness == "pi"
+            else "HooklineSinker has no record of the worker's session, "
+            "and the worker's host cannot close without one"
+        )
+    return session_gap(matches[0], harness)
+
+
+def close_gap(directory: Path, reference: str, env: Mapping[str, str]) -> str | None:
+    # `reference` is an attempt ID or its finish receipt.
+    try:
+        with transaction(directory, initialize=False, read_only=True) as db:
+            row = db.execute(
+                "SELECT r.session, l.harness "
+                "FROM attempt_readiness r JOIN attempt_launches l USING(attempt_id) "
+                "LEFT JOIN attempt_finishes f USING(attempt_id) "
+                "WHERE l.harness IN ('codex', 'claude', 'pi') AND ? IN (r.attempt_id, f.receipt)",
+                (reference,),
+            ).fetchone()
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+    if row is None or not isinstance(row[0], str) or not isinstance(row[1], str):
+        return None
+    session, harness = row
+    deadline = time.monotonic() + REPORT_SECONDS
+    try:
+        report = read_report(
+            ("hooklinesinker", "sessions", "--json"),
+            report_environment(env),
+            lambda: max(0.0, deadline - time.monotonic()),
+        )
+        return report_gap(report, session, harness)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        return (
+            None
+            if harness == "pi"
+            else "HooklineSinker's session report cannot be read, "
+            "and the worker's host cannot close without it"
+        )
