@@ -673,6 +673,14 @@ def name_for_copies(installed: Installed, *agents: str) -> None:
     path.write_text(f"agents = {json.dumps(agents)}\n")
 
 
+def test_a_start_by_hand_that_brings_every_agent_back_is_not_copied(stopped: Installed) -> None:
+    name_for_copies(stopped, "alder")
+    stopped.wire.running("alder", "new-alder")
+    stopped.wire.running("birch", "new-birch")
+    assert main(["cycle", "start", "--wait", "5"]) == 0
+    assert (len(stopped.reports), stored(stopped)) == (1, [])
+
+
 def test_a_start_by_hand_copies_only_to_agents_the_policy_allows_and_says_so_in_words(
     stopped: Installed, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -692,8 +700,8 @@ def test_a_start_report_is_copied_without_a_ring_when_bellhop_does_not_answer(
     stopped.wire.running("alder", "new-alder")
     report = cli.report_start
 
-    def then_bellhop_fails(*args: object) -> None:
-        report(*args)  # type: ignore[arg-type]
+    def then_bellhop_fails(*args: object, **kwargs: object) -> None:
+        report(*args, **kwargs)  # type: ignore[arg-type]
         stopped.wire.before = fail
 
     def fail(argv: list[str]) -> None:
@@ -717,8 +725,8 @@ def test_bellhop_is_asked_once_and_an_agent_it_does_not_know_keeps_nobody_else_f
     looks: list[int] = []
     report = cli.report_start
 
-    def then_count(*args: object) -> None:
-        report(*args)  # type: ignore[arg-type]
+    def then_count(*args: object, **kwargs: object) -> None:
+        report(*args, **kwargs)  # type: ignore[arg-type]
         looks.append(len(stopped.wire.calls))
 
     monkeypatch.setattr(cli, "report_start", then_count)
@@ -1364,13 +1372,27 @@ def test_the_tick_after_the_pause_asks_the_agents_within_its_run_and_a_later_one
     assert start_events(events) == [] and len(requested.wire.launches) == 2
 
 
-def test_the_ticks_start_report_is_copied_to_the_named_agents(
+def test_a_requested_start_that_brings_every_agent_back_is_not_copied(
     requested: Installed, capsys: pytest.CaptureFixture[str]
 ) -> None:
     name_for_copies(requested, "alder")
     ticked(capsys)
-    assert copies(requested) == []
     requested.wire.settle()
+    events, err = ticked(capsys)
+    assert start_events(events)[0]["status"] == "back"
+    assert len([key for key, _ in requested.reports if key != "tick"]) == 1
+    assert (err, stored(requested)) == ("", [])
+
+
+@pytest.mark.parametrize("status", ["overdue", "failed"])
+def test_a_requested_start_that_did_not_succeed_is_copied_after_the_run_is_recorded(
+    status: str, requested: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    name_for_copies(requested, "alder")
+    if status == "failed":
+        (requested.state / NAME).write_text("{")
+    else:
+        cycle_request_start.save(requested.state / NOTE, cycle_request_start.Note(ID, 1))
     last_rows: list[str] = []
 
     def before(argv: list[str]) -> None:
@@ -1378,12 +1400,12 @@ def test_the_ticks_start_report_is_copied_to_the_named_agents(
             last_rows.append(read(requested.state / HISTORY).records[-1].entry.kind)
 
     requested.wire.before = before
-    _, err = ticked(capsys)
+    events, err = ticked(capsys)
+    assert start_events(events)[0]["status"] == status
     assert last_rows == ["run-finish"]
     ((key, text),) = [report for report in requested.reports if report[0] != "tick"]
-    assert err == "" and copies(requested) == [
-        f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
-    ]
+    copy = f"From the clock, a copy of an alert to the room:\n{text}\nAlert key: {key}"
+    assert (err, [call[4:6] for call in stored(requested)]) == ("", [["alder", copy]])
 
 
 def test_a_tick_between_the_asking_and_the_agents_return_says_nothing_and_asks_nobody(

@@ -1676,7 +1676,9 @@ def start_after_request(
     if found.alert is None:
         return
     report = Alert(f"slimemold-cycle-start-{uuid4().hex}", found.alert, 0)
-    problem = start_report_problem(paths, report, faults)
+    problem = start_report_problem(
+        paths, report, faults, failed=found.event["status"] != cycle_request_start.BACK
+    )
     if problem is not None:
         failed = {"event": "cycle-start-report", "status": "error", "error": problem}
         to_stderr(json.dumps(stamp(failed, now)))
@@ -1691,7 +1693,8 @@ def run_cycle_start(args: argparse.Namespace) -> int:
             clock.services, clock.paths.state_dir, cycle_console(args.wait), run
         )
     faults: list[Alert] = []
-    report_start(clock.paths, Alert(f"slimemold-cycle-start-{run}", verdict, 0), faults)
+    report = Alert(f"slimemold-cycle-start-{run}", verdict, 0)
+    report_start(clock.paths, report, faults, failed=status != 0)
     try:
         copy_faults(clock.paths, faults, say_copy_problem, as_clock=True)
     except KeyboardInterrupt:
@@ -1706,20 +1709,23 @@ def say_copy_problem(row: Mapping[str, object]) -> None:
     print(f"slimemold cycle start: {whom}: {row['status']}{waiting}{detail}", file=sys.stderr)
 
 
-def start_report_problem(paths: ClockPaths, report: Alert, faults: list[Alert]) -> str | None:
+def start_report_problem(
+    paths: ClockPaths, report: Alert, faults: list[Alert], *, failed: bool
+) -> str | None:
     try:
         room = load_room(paths.config_home / "slimemold/alerts.toml")
         if room is not None:
-            faults.append(report)
+            if failed:
+                faults.append(report)
             send(room, report, paths.env, command=paths.alert_command)
     except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError, Retained) as exc:
         return cycle_record.plain(exc)
     return None
 
 
-def report_start(paths: ClockPaths, report: Alert, faults: list[Alert]) -> None:
+def report_start(paths: ClockPaths, report: Alert, faults: list[Alert], *, failed: bool) -> None:
     try:
-        problem = start_report_problem(paths, report, faults)
+        problem = start_report_problem(paths, report, faults, failed=failed)
     except KeyboardInterrupt:
         problem = "interrupted"
     if problem is not None:

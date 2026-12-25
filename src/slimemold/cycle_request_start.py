@@ -16,6 +16,7 @@ NAME = "cycle.requested.json"
 VERSION = 1
 LIMIT = 1024
 ASKS_WITHIN = 120
+BACK = "back"
 BACK_WITHIN = 300
 BY_HAND = "Run `slimemold cycle start`"
 
@@ -107,7 +108,7 @@ def gave_up(directory: Path, status: str, exc: Exception) -> Step:
 def concluded(note: Note, status: int, verdict: str, now: int) -> Step | None:
     if status == 0:
         return Step(
-            {"cycle": note.cycle, "status": "back", "reason": verdict},
+            {"cycle": note.cycle, "status": BACK, "reason": verdict},
             f"The clock's start after the requested shutdown is complete. {verdict}",
         )
     if note.asked_at is not None and 0 <= now - note.asked_at < BACK_WITHIN:
