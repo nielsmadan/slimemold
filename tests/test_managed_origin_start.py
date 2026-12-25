@@ -220,7 +220,7 @@ class Site:
                 assert args[2] == self.receipt_id
             case _:
                 raise AssertionError(args)
-        (sent,) = self.sends
+        sent = self.sends[-1]
         assert sent[4] == self.session and sent[6:] == (
             "--from",
             "slimemold",
@@ -246,7 +246,7 @@ class Site:
         return envelope | ({"message": message} if args[1] == "send" else {"messages": [message]})
 
     def append_reply(self, report: JSON | None = None) -> None:
-        (sent,) = self.sends
+        sent = self.sends[-1]
         body = sent[5]
         if report is None:
             reply = body[body.index("STARTUP_ANSWER ") :]
@@ -406,7 +406,7 @@ def test_original_reply_only_credits_the_configured_origin(
         "session": site.session,
         "detail": "original session answered the startup check",
     }
-    assert len(site.sends) == 1
+    assert len(site.sends) == 2
     assert site.launches == [(attempt, deadline, witness)]
     with transaction(site.directory, initialize=False, read_only=True) as db:
         origin = attempt_origin.stored(db, attempt)

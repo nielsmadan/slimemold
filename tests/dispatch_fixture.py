@@ -137,7 +137,8 @@ class Worker:
             and args[6:] == ("--session-only", "--json")
         )
         self.keys.append(args[3])
-        self.challenge = args[5].split()[-1].removesuffix(".")
+        if args[3].startswith("startup-"):
+            self.challenge = args[5].split()[-1].removesuffix(".")
         return {
             **ok,
             "message": {

@@ -12,6 +12,7 @@ from uuid import UUID
 from slimemold import (
     attempt_observed,
     attempt_origin,
+    attempt_start_notice,
     codex_start_failure,
     failed_start,
     retirement_record,
@@ -261,6 +262,7 @@ def reconcile(
 class StartupProgress:
     attempt_id: str
     status: service_policy.StartDecision | Readiness
+    notice_failed: bool = False
 
 
 def saved_deadline(directory: Path, receipt: str) -> int | None:
@@ -297,7 +299,17 @@ def advance_startup(  # noqa: PLR0913
         status = observed_readiness(directory, start.attempt_id, start.origin, origin_call)
     else:
         status = check_readiness(directory, start.attempt_id, deadline, call)
-    return StartupProgress(start.attempt_id, status)
+    notice_failed = False
+    if status.state == "ready" and status.session is not None:
+        notice_failed = not attempt_start_notice.send_start_notice(
+            directory,
+            start.attempt_id,
+            status.session,
+            origin=start.origin is not None,
+            call=call,
+            origin_call=origin_call,
+        )
+    return StartupProgress(start.attempt_id, status, notice_failed=notice_failed)
 
 
 def observed_readiness(

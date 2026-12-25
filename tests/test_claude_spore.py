@@ -107,6 +107,9 @@ def ready(f: Fleet, profile: str, model: str, effort: str) -> tuple[str, str, in
     assert f.controller("spore", "start", request)["state"] == "ready"
     assert f.json("delivery.json") == delivery
     assert f.controller("spore", "start", request)["session"] == sid
+    sends = [json.loads(line) for line in (f.path / "delivery-log").read_text().splitlines()]
+    assert [entry[2] for entry in sends] == [delivery["key"], delivery["key"], f"start-{attempt}"]
+    assert all(entry[3] == sid for entry in sends)
     assert (f.path / "launches").read_text() == "launched\n"
     launch = recover_launch(f.state, attempt)
     assert launch is not None

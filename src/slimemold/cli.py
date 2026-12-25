@@ -2418,6 +2418,18 @@ def run_provider(args: argparse.Namespace) -> int:
         return 1
 
 
+def _spore_start_output(progress: attempt_start.StartupProgress) -> tuple[str, str, str | None]:
+    status = progress.status
+    state: str
+    if isinstance(status, service_policy.StartDecision):
+        state, detail, session = status.decision, status.reason, None
+    else:
+        state, detail, session = status.state, status.detail, status.session
+    if progress.notice_failed:
+        detail = f"{detail}; worker was not told to begin, write to it"
+    return state, detail, session
+
+
 def run_spore_start(args: argparse.Namespace) -> int:
     directory = clock_state_dir(None)
     unreadable_errors = (
@@ -2478,12 +2490,7 @@ def run_spore_start(args: argparse.Namespace) -> int:
     except (*STORE_ERRORS, KeyError, TypeError) as exc:
         print(f"slimemold spore start: {printable(exc)}", file=sys.stderr)
         return 1
-    status = progress.status
-    state: str
-    if isinstance(status, service_policy.StartDecision):
-        state, detail, session = status.decision, status.reason, None
-    else:
-        state, detail, session = status.state, status.detail, status.session
+    state, detail, session = _spore_start_output(progress)
     print(
         json.dumps(
             {"attempt": progress.attempt_id, "state": state, "detail": detail, "session": session}
