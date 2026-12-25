@@ -63,6 +63,7 @@ from slimemold import (
     provider_out,
     provider_plan,
     provider_record,
+    provider_return,
     provider_switch,
     pull_list,
     queries,
@@ -522,6 +523,7 @@ def run_tick(
 ) -> int:
     config = args.config or paths.config_home / "slimemold/config.toml"
     schedule: Path | None = args.schedule
+    returned = 0
     recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
         settings = load_settings(config, account_home=paths.home)
@@ -538,12 +540,83 @@ def run_tick(
             != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
+        if args.apply:
+            services = Services(paths.env, recipients, config.absolute().parent)
+            returned = return_from_outage(paths, settings, services, config.absolute().parent, sink)
     dispatch = Dispatch(
         Journal(paths.state_dir),
         Services(paths.env, recipients, config.absolute().parent),
         asked=partial(restart_record.open_slots, paths.state_dir),
     )
-    return tick(schedule, dispatch, apply=args.apply, sink=sink)
+    return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
+
+
+BACK_PROMPT = (
+    "Your provider is back after an outage. You were not running because it was out. Consult your "
+    "standing instructions, read your memory.md and state/current.md, and read the messages that "
+    "waited for you. No new task is assigned by this notification."
+)
+
+
+def return_from_outage(
+    paths: ClockPaths, settings: SyncSettings, services: Services, directory: Path, sink: Sink
+) -> int:
+    def note(status: str, **more: object) -> None:
+        sink.write(stamp({"event": "provider-return", "status": status, **more}, time.time()))
+
+    def wanted(names: Sequence[str]) -> set[str]:
+        try:
+            return services.with_messages(names)
+        except (ServiceError, ValueError, OSError):
+            return set(names)
+
+    try:
+        found = provider_return.put_back(directory, settings.bellhop_config, time.time, wanted)
+        if found is not None:
+            left = found.after.moved.keys() | found.after.waiting.keys()
+            before = found.before.moved.keys() | found.before.waiting.keys()
+            providers = sorted(found.before.out.keys() - found.after.out.keys())
+            note("back", providers=providers, agents=sorted(before - left))
+        due = provider_record.load(directory).returned
+        return start_returned(paths, services, directory, due, note) if due else 0
+    except (provider_record.Busy, CycleBusy) as exc:
+        note("busy", reason=str(exc))
+        return 0
+    except (ServiceError, ValueError, OSError) as exc:
+        note("error", error=printable(exc))
+        return 1
+
+
+def start_returned(
+    paths: ClockPaths,
+    services: Services,
+    directory: Path,
+    due: Sequence[str],
+    note: Callable[..., None],
+) -> int:
+    allowed = services.clock_recipients
+    settled = {name for name in due if allowed is not None and name not in allowed}
+    failed = 0
+    with cycle_lock(paths):
+        for name, view in services.views([name for name in due if name not in settled]).items():
+            if isinstance(view, str):
+                note("error", target=name, error=view)
+                failed = 1
+            elif view.live is not None:
+                settled.add(name)
+            else:
+                key = f"provider-back:{name}:{int(time.time()) // provider_return.TRY_EVERY}"
+                try:
+                    services.request_start(
+                        name, cause="provider back", key=key, prompt=BACK_PROMPT, within=30
+                    )
+                    note("starting", target=name)
+                except (ServiceError, ValueError, OSError) as exc:
+                    note("error", target=name, error=printable(exc))
+                    failed = 1
+    if settled:
+        provider_out.note_started(directory, settled)
+    return failed
 
 
 def run_query(args: argparse.Namespace) -> int:
@@ -997,6 +1070,14 @@ def listed_waiting(paths: ClockPaths, now: datetime) -> dict[str, object] | None
     return waiting.current(config, paths.state_dir, int(now.timestamp()))
 
 
+def outage_line(paths: ClockPaths, now: datetime) -> str | None:
+    try:
+        record = provider_record.load(paths.config_home / "slimemold")
+    except ValueError:
+        return "provider-out.json is unreadable, so no agent can start."
+    return provider_plan.outage_summary(record, now.timestamp())
+
+
 def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) -> None:
     if settings.ignored_keys:
         ignored_keys = {
@@ -1069,6 +1150,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
                 ),
                 standing=listed_standing(paths) if building else (),
                 waiting=listed_waiting(paths, now) if building else None,
+                outage=outage_line(paths, now) if building else None,
                 recovery_notices=recovery_notices,
                 recovery_seen=recovery_seen,
                 stalled=(

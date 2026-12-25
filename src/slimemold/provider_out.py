@@ -8,6 +8,7 @@ from slimemold.files import read_file, replace_file
 from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengths
 from slimemold.placement import Seat, place
 from slimemold.provider_record import Outage, Record, load, lock, outages, save, spoken
+from slimemold.provider_return import keep
 from slimemold.sync import Settings, load_settings, render
 
 SYNCED = "provider-out.synced"
@@ -154,6 +155,7 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             save(directory, Record(after.out, moved, both, after.returned))
         if deliberate:
             replace_file(directory / SYNCED, found + "\n")
+        keep(directory, settings, agents)
         rendering.write()
         if before != after or after.empty:
             save(directory, after)

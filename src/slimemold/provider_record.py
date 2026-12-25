@@ -121,14 +121,18 @@ def save(directory: Path, record: Record) -> None:
         replace_file(directory / NAME, encode(record), durable=True)
 
 
+class Busy(ValueError):
+    pass
+
+
 @contextmanager
-def lock(directory: Path) -> Iterator[None]:
+def lock(directory: Path, wait: float | None = None) -> Iterator[None]:
     fd = os.open(directory / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
-            acquire_lock(fd, LOCK_SECONDS)
+            acquire_lock(fd, LOCK_SECONDS if wait is None else wait)
         except BlockingIOError:
-            raise ValueError(f"another command is rendering from {directory}") from None
+            raise Busy(f"another command is rendering from {directory}") from None
         except OSError as exc:
             if exc.errno != errno.ENOTSUP:
                 raise
@@ -152,5 +156,8 @@ def hold(directory: Path, agent: str, now: float) -> str | None:
         return None
     active = record.active(now)
     if any(name not in active for name in providers):
-        return "its provider is back, but it can start only after the next `slimemold sync`"
+        return (
+            "its provider is back, and it can start once the clock has put it back; "
+            "`slimemold sync` does that at once"
+        )
     return f"it waits for its provider: {outages(providers, active)}"

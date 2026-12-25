@@ -88,7 +88,8 @@ workflow call, covered by `tests/test_release.py`.
   agents whose own provider is out among the others and takes plain values only; `provider_out.py`
   renders the places under the record's lock; `provider_plan.py` words `provider status`;
   `provider_switch.py` decides whom `provider out` and `back` restart or start, and `restart.py`
-  carries that out. `Services.provider_hold` is the one check whether an agent waits, and it raises when
+  carries that out. `provider_return.py` lets the clock put agents back at the given time from the
+  entries of the last render; it must never read the definitions. `Services.provider_hold` is the one check whether an agent waits, and it raises when
   the record is unreadable. `Services.request_start` makes it for every start that goes through it.
   The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
   are the only ones, and so is the one before a restart notice in `tick.py`.

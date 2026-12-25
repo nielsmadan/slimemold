@@ -7,7 +7,10 @@ from slimemold.provider_record import Outage, Record, save
 UNTIL = int(datetime(2099, 12, 28, 10, 20).timestamp())
 SHOWN = "2099-12-28 10:20"
 WAITS = f"it waits for its provider: openai is out until {SHOWN}"
-NOT_BACK = "its provider is back, but it can start only after the next `slimemold sync`"
+NOT_BACK = (
+    "its provider is back, and it can start once the clock has put it back; "
+    "`slimemold sync` does that at once"
+)
 
 
 def strengths(agents: Path, **rows: str) -> None:

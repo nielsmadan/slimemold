@@ -6,7 +6,7 @@ from pathlib import Path
 
 from slimemold.layout import STRENGTHS, Agent, Engine
 from slimemold.provider_out import Choice, Waiting, choices, split_profiles
-from slimemold.provider_record import UNTIL, Outage, Record, spoken
+from slimemold.provider_record import UNTIL, Outage, Record, load, spoken
 
 SCHEMA = 1
 
@@ -169,6 +169,35 @@ def affected(fleet: Fleet, record: Record) -> list[tuple[Agent, Choice]]:
     ]
 
 
+def outage_summary(record: Record, now: float) -> str | None:
+    active = record.active(now)
+    if not active:
+        return None
+    out = " and ".join(
+        f"{name} is out until {spoken(outage.until)}" for name, outage in active.items()
+    )
+    moved = [f"{name} ({provider})" for name, provider in sorted(record.moved.items())]
+    names = (("on another provider", moved), ("waiting", sorted(record.waiting)))
+    agents = "; ".join(f"{what}: {', '.join(who)}" for what, who in names if who)
+    return f"{out}." + (f" Agents {agents}." if agents else "")
+
+
+def outage_object(directory: Path, now: float) -> dict[str, object]:
+    try:
+        record = load(directory)
+    except ValueError:
+        return {"status": "unreadable", "out": None, "moved": None, "waiting": None}
+    return {
+        "status": "ok",
+        "out": [
+            {"provider": name, "until": outage.until, "since": outage.since, "by": outage.by}
+            for name, outage in record.active(now).items()
+        ],
+        "moved": dict(record.moved),
+        "waiting": sorted(record.waiting),
+    }
+
+
 def not_started(fleet: Fleet, record: Record) -> list[str]:
     return [name for name in record.returned if name not in fleet.sessions]
 
@@ -208,7 +237,7 @@ def outage_line(name: str, outage: Outage, *, active: bool) -> str:
         )
     return (
         f"{name} was out until {spoken(outage.until)}; "
-        "the next `slimemold sync` puts its agents back."
+        "the clock's next run or `slimemold sync` puts its agents back."
     )
 
 

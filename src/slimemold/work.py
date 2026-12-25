@@ -14,6 +14,7 @@ from slimemold.clock_io import JSON
 from slimemold.files import read_file
 from slimemold.layout import Agent, required_string, valid_name
 from slimemold.leftover_sessions import DispatchAttempt, dispatch_attempt
+from slimemold.provider_plan import outage_object
 from slimemold.pull_list import plain
 from slimemold.self_exit import Process, processes
 
@@ -579,4 +580,8 @@ def report(  # noqa: PLR0913
     )
     skipped = [name for name in configured if name in agent_names]
     days = config.stale_after_days if config else None
-    return {**document(owners, sources, skipped, days, now), "waiting_for_maintainer": waiting()}
+    return {
+        **document(owners, sources, skipped, days, now),
+        "waiting_for_maintainer": waiting(),
+        "providers": outage_object(config_dir, now),
+    }
