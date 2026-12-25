@@ -163,9 +163,9 @@ def merge_config(existing: str, entries: list[str]) -> str:
     return result
 
 
-def daily(time: str) -> str:
+def daily(time: str, days: tuple[int, ...] = ()) -> str:
     hour, minute = map(int, time.split(":"))
-    return f"{minute} {hour} * * *"
+    return f"{minute} {hour} * * {','.join(map(str, days)) or '*'}"
 
 
 def schedule_rows(agent: Agent) -> list[str]:
@@ -175,7 +175,9 @@ def schedule_rows(agent: Agent) -> list[str]:
     if agent.keepalive:
         rows.append({"agent": agent.name, "action": "launch", "cron": "*/30 * * * *"})
     if agent.wake is not None:
-        rows.append({"agent": agent.name, "action": "launch", "cron": daily(agent.wake)})
+        rows.append(
+            {"agent": agent.name, "action": "launch", "cron": daily(agent.wake, agent.wake_days)}
+        )
     return [json.dumps(row) + "\n" for row in rows]
 
 
