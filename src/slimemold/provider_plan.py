@@ -4,11 +4,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from slimemold.cycle_force import FORCE_AFTER
 from slimemold.cycle_record import Asked
 from slimemold.layout import STRENGTHS, Agent, Engine
 from slimemold.provider_out import Choice, Waiting, choices, split_profiles
 from slimemold.provider_record import UNTIL, Outage, Record, load, spoken
 from slimemold.provider_started import History
+from slimemold.tick import EXIT_WAIT
 
 SCHEMA = 1
 
@@ -58,7 +60,8 @@ def add_parsers(
         description="Agents of this provider are shared among the providers that are left, each on "
         "a model of the same row of strengths.toml; those without a row cannot start until it is "
         "back. With --yes the sessions that run on it are asked to save and exit and are started "
-        "again. Without --yes nothing is done.",
+        "again; one that does not exit is left alone, or with --force ended by closing its tmux "
+        "pane. Without --yes nothing is done.",
         allow_abbrev=False,
     )
     back = actions.add_parser(
@@ -72,6 +75,19 @@ def add_parsers(
     for parser in (out, back):
         parser.add_argument("provider", help="the provider, such as openai")
         parser.add_argument("--yes", action="store_true", help="do it; default is a preview")
+        parser.add_argument(
+            "--force",
+            action="store_true",
+            help=f"after {EXIT_WAIT} seconds, close the tmux pane of a session that was "
+            f"asked to exit, still runs and has had its notice for at least {FORCE_AFTER} seconds; "
+            "cannot be undone",
+        )
+        parser.add_argument(
+            "--no-session",
+            action="store_true",
+            help="with --force, when this is not called from an agent's session: if none is found, "
+            "go on, and spare nobody, not even the session that calls",
+        )
     out.add_argument(
         "--until", required=True, metavar="'YYYY-MM-DD HH:MM'", help="local time of the return"
     )

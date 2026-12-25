@@ -4,7 +4,7 @@ import sqlite3
 import sys
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -13,10 +13,19 @@ from types import SimpleNamespace
 import pytest
 
 from provider_fixture import SHOWN, UNTIL, strengths
-from slimemold import provider_out, provider_plan, provider_started, provider_switch, restart
+from slimemold import (
+    cycle_force,
+    provider_out,
+    provider_plan,
+    provider_started,
+    provider_switch,
+    restart,
+)
 from slimemold.cli import main
+from slimemold.cycle_record import Asked
 from slimemold.provider_record import NAME, load, save
 from slimemold.self_exit import Process
+from slimemold.tick import Work
 from test_restart import Town, this_minute, town
 from test_terminal import BEGAN
 
@@ -24,6 +33,7 @@ __all__ = ["this_minute", "town"]
 
 OWN = 'harness = "claude"\nmodel = "big"\neffort = "high"\n'
 OUT = ("provider", "out", "anthropic", "--until", SHOWN)
+FORCE = ("--force", "--no-session")
 BACK = ("provider", "back", "anthropic")
 ALONE = (
     "still running, left alone; it can use what is left of the allowance until its turn ends, "
@@ -530,6 +540,77 @@ def test_an_agent_left_down_by_an_interrupted_restart_is_started_as_well(
     assert switch.started == {"alder": "claude"}
 
 
+def test_with_force_out_ends_a_session_that_does_not_answer_and_starts_its_agent(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town = switch.town
+    town.stubborn |= {"alder", "cedar"}
+    town.wire.seen |= {"old-alder", "old-cedar"}
+    assert main([*OUT, "--yes", *FORCE]) == 0
+    assert town.closed == ["alder"] and town.passed >= 270
+    assert switch.started == {"alder": "pi", "birch": "pi"}
+    assert town.agents["cedar"][0] == "old-cedar"
+    assert (
+        "alder: restarted (session new-alde), its old session was ended by force"
+        in capsys.readouterr().out
+    )
+    [request] = town.events("provider-request")
+    [forced] = town.events("cycle-forced")
+    assert request["ending"] == "force"
+    assert (forced["agent"], forced["rung"], forced["during"]) == ("alder", "confirmed", "restart")
+
+
+def test_with_force_back_ends_a_session_that_does_not_answer(switch: Switch) -> None:
+    town = switch.town
+    assert main(["provider", "out", "router", "--until", SHOWN, "--yes"]) == 0
+    assert main([*OUT, "--yes", *FORCE]) == 0
+    assert town.closed == []
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    assert main(["provider", "back", "router", "--yes", *FORCE]) == 0
+    assert town.closed == ["alder"] and switch.started == {"alder": "pi", "birch": "pi"}
+
+
+def test_force_leaves_a_session_that_may_not_have_seen_its_notice_and_names_the_next_step(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    switch.town.stubborn.add("alder")
+    assert main([*OUT, "--yes", *FORCE]) == 3
+    assert switch.town.closed == []
+    printed = capsys.readouterr().out
+    assert "run: slimemold restart alder --apply --force-unseen" in printed
+
+
+def test_a_preview_with_force_names_the_sessions_it_could_end_and_ends_nobody(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    switch.town.stubborn.add("alder")
+    switch.town.wire.seen.add("old-alder")
+    switch.town.down("birch")
+    assert main([*OUT, *FORCE, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["could_end"] == ["alder"]
+    assert main([*OUT, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["could_end"] == []
+    assert main([*OUT, *FORCE]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    [head] = [number for number, line in enumerate(printed) if line.startswith("With --force")]
+    assert "cannot be undone" in printed[head]
+    assert printed[head + 1].startswith("  alder ") and not printed[head + 2].startswith("  ")
+    assert switch.town.closed == [] and switch.town.wire.launched() == []
+    assert not (switch.directory / NAME).exists()
+
+
+def test_a_preview_does_not_say_that_an_agent_it_only_starts_could_be_ended(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    switch.town.down("cedar")
+    assert main([*OUT, "--yes"]) == 0
+    capsys.readouterr()
+    assert main([*BACK, *FORCE, "--json"]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert "cedar" in found["starts"] and found["could_end"] == []
+
+
 def once(town: Town, tool: str, act: Callable[[str], None]) -> None:
     before, done = town.wire.before, [False]
 
@@ -542,8 +623,9 @@ def once(town: Town, tool: str, act: Callable[[str], None]) -> None:
     town.wire.before = hooked
 
 
+@pytest.mark.parametrize("ending", [(), FORCE])
 def test_a_session_that_came_up_meanwhile_on_an_open_provider_is_not_asked(
-    switch: Switch, capsys: pytest.CaptureFixture[str]
+    switch: Switch, capsys: pytest.CaptureFixture[str], ending: tuple[str, ...]
 ) -> None:
     town = switch.town
 
@@ -556,14 +638,15 @@ def test_a_session_that_came_up_meanwhile_on_an_open_provider_is_not_asked(
         town.up(other, "came-up")
 
     once(town, "launch", swap)
-    assert main([*OUT, "--yes"]) == 0
-    assert len(switch.started) == 1
+    assert main([*OUT, "--yes", *ending]) == 0
+    assert town.closed == [] and len(switch.started) == 1
     assert "already restarted: another session of it came up" in capsys.readouterr().out
     assert "came-up" in {session for session, *_ in town.agents.values()}
 
 
+@pytest.mark.parametrize("ending", [(), FORCE])
 def test_an_agent_to_be_started_that_came_up_by_itself_is_not_asked(
-    switch: Switch, capsys: pytest.CaptureFixture[str]
+    switch: Switch, capsys: pytest.CaptureFixture[str], ending: tuple[str, ...]
 ) -> None:
     town = switch.town
     strengths(switch.directory / "agents", none="router router/z low, second second/z low")
@@ -580,9 +663,35 @@ def test_an_agent_to_be_started_that_came_up_by_itself_is_not_asked(
 
     once(town, "launch", others_up)
     capsys.readouterr()
-    assert main([*BACK, "--yes"]) == 0
+    assert main([*BACK, "--yes", *ending]) == 0
+    assert town.closed == []
     assert capsys.readouterr().out.count(": started: another session of it came up") == 2
     assert not (switch.directory / NAME).exists()
+
+
+def test_force_is_refused_when_no_calling_session_is_found_unless_nobody_is_to_be_spared(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town = switch.town
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    assert main([*OUT, "--yes", "--force"]) == 2
+    refused = capsys.readouterr().err
+    assert "without detaching it" in refused and "--no-session" not in refused
+    assert not (switch.directory / NAME).exists() and town.closed == []
+    assert main([*OUT, "--force"]) == 0
+    assert "--yes would be refused now: no agent's session was found" in capsys.readouterr().out
+    assert main([*OUT, "--yes", *FORCE]) == 0
+    assert town.closed == ["alder"]
+
+
+def test_force_spares_the_session_that_calls_whatever_else_is_said(switch: Switch) -> None:
+    town = switch.town
+    town.stubborn |= {"alder", "birch"}
+    town.wire.seen |= {"old-alder", "old-birch"}
+    town.installed.table[os.getpid()] = Process(town.agents["birch"][1], BEGAN, "python")
+    assert main([*OUT, "--yes", *FORCE]) == 0
+    assert town.closed == ["alder"]
 
 
 PI = 'harness = "pi"\nmodel = "{}/m"\neffort = "low"\n'
@@ -599,8 +708,12 @@ PI = 'harness = "pi"\nmodel = "{}/m"\neffort = "low"\n'
         ([], False),
     ],
 )
-def test_a_pi_session_is_asked_only_if_it_was_started_on_the_provider(
-    switch: Switch, monkeypatch: pytest.MonkeyPatch, changes: list[object], asked: bool
+def test_a_pi_session_is_asked_only_if_it_was_started_on_the_provider_and_never_ended(
+    switch: Switch,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    changes: list[object],
+    asked: bool,
 ) -> None:
     town = switch.town
     strengths(switch.directory / "agents", strong="anthropic big high, router router/m low")
@@ -612,11 +725,19 @@ def test_a_pi_session_is_asked_only_if_it_was_started_on_the_provider(
         monkeypatch.setattr(module, "started", lambda text: 5000.0)
     (switch.directory / provider_started.NAME).write_text(json.dumps({"alder": changes}))
     (switch.directory / provider_started.NAME).chmod(0o600)
-    assert main(["provider", "out", "router", "--until", SHOWN, "--yes"]) == 0
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    command = ["provider", "out", "router", "--until", SHOWN, *FORCE]
+    capsys.readouterr()
+    assert main(command) == 0
+    assert ("Asked, but not ended even with --force" in capsys.readouterr().out) == asked
+    assert main([*command, "--yes"]) == (3 if asked else 0)
+    assert town.closed == []
     assert ("alder" in town.wire.history) == asked
+    assert ("since pi serves several providers" in capsys.readouterr().out) == asked
 
 
-def test_a_late_session_on_the_provider_that_is_out_is_asked_too(
+def test_a_late_session_on_the_provider_that_is_out_is_asked_but_never_ended(
     switch: Switch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     town = switch.town
@@ -626,10 +747,13 @@ def test_a_late_session_on_the_provider_that_is_out_is_asked_too(
         other = {"alder": "birch", "birch": "alder"}[agent]
         swapped.append(other)
         town.down(other)
+        town.stubborn.add(other)
+        town.wire.seen.add("came-up")
         town.up(other, "came-up")
 
     once(town, "launch", swap)
-    assert main([*OUT, "--yes"]) == 0
+    assert main([*OUT, "--yes", *FORCE]) == 3
+    assert town.closed == []
     assert f"{swapped[0]} (came-up): asked to save and exit" in capsys.readouterr().out
 
 
@@ -646,3 +770,61 @@ def test_nobody_is_asked_once_the_time_of_the_provider_is_over(
     [other] = {"alder", "birch"} - {first}
     assert switch.town.wire.history.keys() == {first}
     assert f"{other}: left out: the time of its provider was over" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ends", [200, 300])
+def test_nobody_is_ended_once_the_time_of_the_provider_is_over(
+    switch: Switch, capsys: pytest.CaptureFixture[str], ends: int
+) -> None:
+    town = switch.town
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    minute = time.time() // 60 * 60 + 120
+    town.passed = minute - ends - time.time()
+    until = datetime.fromtimestamp(minute).strftime("%Y-%m-%d %H:%M")
+    begun = town.passed
+    assert main(["provider", "out", "anthropic", "--until", until, "--yes", *FORCE]) == (
+        3 if ends < 270 else 0
+    )
+    assert town.passed - begun >= 270
+    assert town.closed == ([] if ends < 270 else ["alder"])
+    assert ("since the time of its provider is over" in capsys.readouterr().out) == (ends < 270)
+
+
+def test_the_time_is_looked_at_again_right_before_the_end(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town = switch.town
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    established = cycle_force.established
+
+    def slow(item: Asked, edges: cycle_force.Edges) -> object:
+        found = established(item, edges)
+        town.passed += 3600
+        return found
+
+    monkeypatch.setattr(cycle_force, "established", slow)
+    until = datetime.fromtimestamp(time.time() + 1800).strftime("%Y-%m-%d %H:%M")
+    assert main(["provider", "out", "anthropic", "--until", until, "--yes", *FORCE]) == 3
+    assert town.closed == []
+    assert "it still runs: the time of its provider is over" in capsys.readouterr().out
+
+
+def test_a_session_is_accounted_for_when_the_time_ends_while_others_are_left_alone(
+    switch: Switch, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    town = switch.town
+    town.stubborn.add("alder")
+    town.wire.seen.add("old-alder")
+    leave_all = restart.Group.leave_all
+
+    def slow(group: restart.Group, staying: Sequence[Work]) -> None:
+        leave_all(group, staying)
+        town.passed += 3600
+
+    monkeypatch.setattr(restart.Group, "leave_all", slow)
+    until = datetime.fromtimestamp(time.time() + 1800).strftime("%Y-%m-%d %H:%M")
+    assert main(["provider", "out", "anthropic", "--until", until, "--yes", *FORCE]) == 3
+    assert town.closed == []
+    assert "alder: not restarted" in capsys.readouterr().out

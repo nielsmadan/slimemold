@@ -405,7 +405,7 @@ time and has to lie ahead. Then, a few at a time as [`restart --all`](#restartin
 - A session that runs on a provider that is out is asked to save and exit, and its agent is started
   again in its new place. Every other agent whose place changed changes when it starts next.
 - A session that still runs after 270 seconds is left alone, and its line names the command that
-  would end it. If it exits within the next half hour, the clock starts the agent in its new place.
+  would end it; [`--force`](#ending-sessions-that-do-not-answer) ends it. If it exits within the next half hour, the clock starts the agent in its new place.
 - **A running session of an agent that has to wait is left alone.** It can use what is left of the
   allowance until its turn ends. Once that session has ended, the agent cannot start until its
   provider is back. `restart` leaves it alone too; only a shutdown of the fleet asks it to exit.
@@ -445,6 +445,35 @@ unless its session is still on a provider that is out: then it is asked as above
 One that could not be started is kept on record, shown by `status`, and tried again when you repeat
 the command.
 
+#### Ending sessions that do not answer
+
+`provider out --yes` and `provider back --yes` end no session themselves unless `--force` is given. A
+session whose allowance is used up may no longer be able to act on the request to exit. With `--force`,
+one that was asked in this run and still runs after 270 seconds is ended by closing its tmux pane, and its
+agent is started again in its place. **That cannot be undone, and work the session has not saved is
+lost.** The rules, the record and the alert are those of [`restart --force`](#restarting-an-agent-now): the
+session must have had its notice for at least 60 seconds, and its pane is checked again right before.
+A session whose notice was never found in its transcript is left alone, and its line names the command
+that ends it anyway. Right before, the command also looks again whether the agent still has a provider
+that is open, and leaves its session alone if not, since the agent could not be started again. A preview
+with `--force` names the sessions that could be ended.
+
+`--force` ends only a Claude Code, Codex or Antigravity session, since each of these runs on one provider,
+and only one that the command found when it began and that was asked to exit. A session that came up since
+may be asked, but is never ended. A Pi session can change its provider while it runs, so it is asked and
+named, but never ended. A session that an interrupted restart has asked before gets no second message, and
+is ended under the same rules. Right before each end the command looks whether the provider is still out,
+and ends nobody once its time is over. `--force` also leaves alone an agent that has to wait, the session
+that gave the command, and an agent that is not on the recipient list. The return at the given time never
+ends a session.
+
+To spare the session that gave the command, `--force` has to know it, and is refused if it finds none.
+That is so in your own shell, and also when an agent has detached the command or runs it in a new tmux
+window. `--no-session` goes on without: **then nobody is spared, not even the session that calls.** Use it
+only from a shell that no agent works in.
+
+#### Repeating, refusals and output
+
 Both can be repeated at any time. That finishes an interrupted run and asks nobody twice; `out` with
 another `--until` changes the time. While starts are [paused](#service-pause), the entries are rendered
 and nobody is asked or started. Both refuse when a definition, a prompt or the sync config has changed
@@ -453,7 +482,8 @@ run `sync` first. They use the clock's own sync config.
 
 They ask no terminal of their caller, so that an agent can run them for you. `slimemold log` shows a
 `provider-request` event with the account, the programs the command was started through and, where
-Bellhop knows it, the agent, followed by the events of a restart. Exit status is 0 when everything is
+Bellhop knows it, the agent, and as `ending` whether `--force` was given, followed by the events of a
+restart. Exit status is 0 when everything is
 done, 3 when an agent has not moved or started yet, 2 for a refusal and 1 for an error.
 
 `provider status` names the providers that are out, until when and since when, who recorded it, what
@@ -466,7 +496,7 @@ starts on has a `state`: `own` and `moved` come with `provider`, `harness`, `mod
 and `waiting` with the `providers` it waits for. A provider whose time is over is `passed` until a sync
 has put its agents back, and `not_started_yet` lists agents that are back and could not be started. A
 preview gives `before` and `after` for each agent that would change, `starts` for those that would be
-restarted or started now, `left_alone` with the reasons, `refused` when `--yes` would be refused, and
+restarted or started now, `could_end` for the sessions `--force` could end, `left_alone` with the reasons, `refused` when `--yes` would be refused, and
 `already_out_until`, the time on record when the provider is out already. With `--yes` the document has
 the `moved` and `waiting` agents, one result per agent as in `restart --json`, and `finished`.
 

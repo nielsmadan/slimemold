@@ -79,6 +79,7 @@ class Console:
 class Staying:
     item: Asked
     shown_elapsed: float | None
+    spared: Callable[[], str | None] = lambda: None
 
 
 @dataclass(frozen=True)

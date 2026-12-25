@@ -65,6 +65,7 @@ class Manner:
     word: str
     name: str
     previous: str
+    next_rung: str = NEXT_RUNG
 
 
 SHUTDOWN = Manner("shutdown", NAME, PREVIOUS)
@@ -515,18 +516,16 @@ def closed_and_seen(
     return replace(watched, outcome=result, detail="; ".join(said) or None, closed=bool(closed))
 
 
-def unshown(shown_for: int | None, unseen: bool, unanswered: str | None) -> str | None:
-    if unseen:
-        return None
+def unshown(shown_for: int | None, next_rung: str, unanswered: str | None) -> str | None:
     if shown_for is None and unanswered is not None:
         return (
             f"Bellhop could not say whether its notice was seen ({plain(unanswered)}); "
-            f"run this again, {NEXT_RUNG}"
+            f"run this again, {next_rung}"
         )
     if shown_for is None:
         return (
             "Bellhop has not found its notice in its transcript, so it may never have seen it; "
-            f"run this again later, {NEXT_RUNG}"
+            f"run this again later, {next_rung}"
         )
     if shown_for < FORCE_AFTER:
         return (
@@ -561,7 +560,8 @@ def forced(
         shown_for=shown_for,
         outcome="left alone",
     )
-    if reason := unshown(shown_for, forcing.unseen, unanswered):
+    next_rung = forcing.manner.next_rung.format(agent=item.agent)
+    if not forcing.unseen and (reason := unshown(shown_for, next_rung, unanswered)):
         return replace(alone, detail=reason)
     found: Plan | Left | Gone
     try:
@@ -570,6 +570,8 @@ def forced(
         found = Left(f"it could not be checked ({plain(exc)}); run this again")
     if not isinstance(found, Plan):
         return entered(alone, found)
+    if reason := staying.spared():
+        return replace(alone, detail=reason)
     ending = replace(
         alone, outcome="ending", socket=found.socket, pane=found.pane, members=found.members
     )

@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
+from functools import partial
 from itertools import batched
 from typing import Literal
 
@@ -15,7 +16,7 @@ from slimemold.cycle_record import Asked, plain
 from slimemold.cycle_shutdown import LOOK_ERRORS, Console, Look, Staying, listed, seen
 from slimemold.events import Sink, stamp
 from slimemold.journal import STAMP, BusyError, Intent, Journal, issued, tick_lock
-from slimemold.layout import Agent
+from slimemold.layout import HARNESS_PROVIDERS, Agent
 from slimemold.restart_health import due_time
 from slimemold.restart_record import Round, slot_at
 from slimemold.schedule import WINDOW, Job, Slot, recovery_deadline
@@ -406,6 +407,9 @@ class Group:
         if self.paused or not self.desk.ends:
             self.leave_all(staying)
             return
+        spared = [work for work in staying if self.spared(work)]
+        self.leave_all(spared)
+        staying = [work for work in staying if work not in spared]
         still: list[Work] = []
         for left in self.exits(self.with_their_minute(staying), still):
             self.settle(left)
@@ -453,6 +457,18 @@ class Group:
             return None
         item = self.items[agent]
         return self.looked.judge(item, self.looked.saw(item))
+
+    def spared(self, work: Work) -> str | None:
+        item = self.items.get(work.slot.job.agent)
+        if self.looked is None:
+            return None
+        if item is None or item.session_id != work.intent.old or not self.looked.saw(item):
+            return "it came up after this command had looked"
+        if item.harness not in HARNESS_PROVIDERS:
+            return f"{item.harness} serves several providers, so which one it uses is not certain"
+        if self.looked.judge(item, True) is not None:
+            return "the time of its provider is over"
+        return None
 
     def begin(self, agent: str) -> Work | None:
         desk, console = self.desk, self.desk.console
@@ -673,10 +689,12 @@ class Group:
             self.finish(agent, "not restarted", detail)
             return
         self.still_runs(work)
+        why = self.spared(work) if self.desk.ends else None
+        left = "so it was left alone" if why is None else f"and was left alone, since {why}"
         self.finish(
             agent,
             "not restarted",
-            f"it was asked and still runs after {EXIT_WAIT} seconds, so it was left alone; to end "
+            f"it was asked and still runs after {EXIT_WAIT} seconds, {left}; to end "
             f"it, which cannot be undone, run: slimemold restart {agent} --apply --force",
         )
 
@@ -708,7 +726,8 @@ class Group:
                     "yourself",
                 )
             else:
-                ending.append((work, Staying(item, desk.services.shown.get(old))))
+                shown = desk.services.shown.get(old)
+                ending.append((work, Staying(item, shown, partial(self.spared, work))))
         if not ending:
             return
         ended = cycle_force.force_all(

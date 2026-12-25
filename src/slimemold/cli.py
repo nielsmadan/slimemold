@@ -2052,6 +2052,7 @@ class RestartView:
     known: restart.Known
     earlier: restart_record.Round | None
     scope: restart.Scope
+    manner: cycle_force.Manner = restart.FORCED
 
 
 def restart_view(args: argparse.Namespace) -> RestartView:
@@ -2156,7 +2157,7 @@ def restart_desk(
         partial(clock_jobs, view.settings),
         console,
         fleet_look(clock),
-        cycle_force.Forcing(edges, directory, console, ending == "force-unseen", restart.FORCED),
+        cycle_force.Forcing(edges, directory, console, ending == "force-unseen", view.manner),
         ending is not None,
         lambda: restart.barred(service_policy.pause_decision(clock.marker)),
         clock_work,
@@ -2337,6 +2338,15 @@ def provider_view(args: argparse.Namespace) -> ProviderView:
     return ProviderView(paths, policy, config, settings, fleet, caller)
 
 
+def force_refused(args: argparse.Namespace, caller: provider_switch.Caller) -> str | None:
+    if not args.force or args.no_session or caller.agent is not None:
+        return None
+    return (
+        "no agent's session was found that this command was called from, so --force could end the "
+        "very one that called it; run it inside that session, without detaching it"
+    )
+
+
 def show_provider_plan(args: argparse.Namespace) -> int:
     now = time.time()
     until = provider_plan.until_time(args.until, now) if args.provider_action == "out" else None
@@ -2344,7 +2354,10 @@ def show_provider_plan(args: argparse.Namespace) -> int:
     directory = view.config.parent
     record = provider_record.load(directory)
     plan = provider_switch.planned(view.fleet, record, view.caller, (args.provider, until), now)
-    refused = provider_out.moved_on(view.config, view.settings, view.fleet.agents)
+    plan = replace(plan, force=args.force)
+    refused = force_refused(args, view.caller) or provider_out.moved_on(
+        view.config, view.settings, view.fleet.agents
+    )
     if args.json:
         print(json.dumps(provider_switch.plan_document(view.fleet, plan, refused)))
     else:
@@ -2356,9 +2369,12 @@ def apply_provider(args: argparse.Namespace) -> int:
     console = replace(cycle_console(0), say=to_stderr if args.json else say_now)
     out = args.provider_action == "out"
     until = provider_plan.until_time(args.until, console.now()) if out else None
+    ending = "force" if args.force else None
     with restart_turn(service_clock_paths()):
         view = provider_view(args)
         paths, caller = view.paths, view.caller
+        if reason := force_refused(args, caller):
+            raise Refused(reason)
         clock_for(paths, view.policy, view.settings, caller.allowed)
         source = provider_out.Source(view.config, console.now, paths.home)
         if until is None:
@@ -2380,10 +2396,19 @@ def apply_provider(args: argparse.Namespace) -> int:
             "provider": args.provider,
             "until": until,
             "agents": list(scope.names),
+            "ending": ending,
             "asked_by": {**asked_by(processes()), "agent": caller.agent},
         }
-        round_view = RestartView(paths, view.policy, view.settings, known, caller.earlier, scope)
-        done = restart_round(round_view, console, None, request)
+        round_view = RestartView(
+            paths,
+            view.policy,
+            view.settings,
+            known,
+            caller.earlier,
+            scope,
+            provider_switch.FORCED,
+        )
+        done = restart_round(round_view, console, ending, request)
         provider_out.note_started(
             view.config.parent,
             provider_switch.dealt_with(fleet, synced.after, caller, done.results),

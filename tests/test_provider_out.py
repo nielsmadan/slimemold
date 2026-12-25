@@ -1004,6 +1004,7 @@ def test_the_preview_counts_a_provider_that_is_already_out(
         "apply": False,
         "refused": NO_SYNC,
         "starts": [],
+        "could_end": [],
         "left_alone": [{"agent": "birch", "reason": RUNS_ON}],
         "provider": "anthropic",
         "until": UNTIL,
