@@ -46,6 +46,39 @@ def make_binding_db(path: Path, pid: int = 2, sid: str = "conv-1", stamp: dateti
     return path
 
 
+def _stop_event(
+    conversation: str = "conv-1",
+    *,
+    root: str | None = None,
+    reason: str = "NO_TOOL_CALL",
+    fully_idle: bool = True,
+    last_user_input: str = "exit now",
+) -> dict[str, object]:
+    return {
+        "hookEventName": "Stop",
+        "conversationId": conversation,
+        "rootConversationId": root or conversation,
+        "terminationReason": reason,
+        "fullyIdle": fully_idle,
+        "lastUserInput": last_user_input,
+    }
+
+
+def _pre_invocation(
+    conversation: str = "conv-1",
+    *,
+    invocation_num: int = 1,
+    last_user_input: str = "exit now",
+) -> dict[str, object]:
+    return {
+        "hookEventName": "PreInvocation",
+        "conversationId": conversation,
+        "rootConversationId": conversation,
+        "invocationNum": invocation_num,
+        "lastUserInput": last_user_input,
+    }
+
+
 def test_antigravity_exit_refuses_in_terminal_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -77,18 +110,24 @@ def test_antigravity_exit_writes_request_and_honors_once_at_stop(
     req_file = antigravity_request_dir(env) / "conv-1.json"
     assert req_file.is_file()
     assert (req_file.lstat().st_mode & 0o777) == 0o600
+    assert "exit now" not in req_file.read_text(encoding="utf-8")
 
-    stop_event = {
-        "hookEventName": "Stop",
-        "conversationId": "conv-1",
-        "rootConversationId": "conv-1",
-    }
+    # Post-request model call (PreInvocation invocationNum=1) keeps the request and records digest.
+    assert (
+        antigravity_exit_hook.handle_event(
+            _pre_invocation(), env=env, pid=5, table=HOOK_TABLE, now=1010.0
+        )
+        is None
+    )
+    assert req_file.exists()
+    assert json.loads(req_file.read_text(encoding="utf-8"))["input_digest"] is not None
+
+    stop_event = _stop_event()
     assert (
         antigravity_exit_hook.handle_event(stop_event, env=env, pid=5, table=HOOK_TABLE, now=1050.0)
         == 2
     )
     assert not req_file.exists()
-    # Second Stop in the same session does not fire again.
     assert (
         antigravity_exit_hook.handle_event(stop_event, env=env, pid=5, table=HOOK_TABLE, now=1051.0)
         is None
@@ -107,11 +146,7 @@ def _request_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dic
 
 def test_stop_ignores_other_conversation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env, req_file = _request_setup(tmp_path, monkeypatch)
-    event = {
-        "hookEventName": "Stop",
-        "conversationId": "conv-other",
-        "rootConversationId": "conv-other",
-    }
+    event = _stop_event("conv-other")
     assert (
         antigravity_exit_hook.handle_event(event, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
         is None
@@ -121,11 +156,7 @@ def test_stop_ignores_other_conversation(tmp_path: Path, monkeypatch: pytest.Mon
 
 def test_stop_ignores_subagent_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env, req_file = _request_setup(tmp_path, monkeypatch)
-    event = {
-        "hookEventName": "Stop",
-        "conversationId": "conv-1",
-        "rootConversationId": "root-parent",
-    }
+    event = _stop_event("conv-1", root="root-parent")
     assert (
         antigravity_exit_hook.handle_event(event, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
         is None
@@ -141,7 +172,7 @@ def test_stop_ignores_reused_pid_with_different_start_time(
         **HOOK_TABLE,
         2: Process(1, NOW + timedelta(seconds=10), "/opt/bin/agy"),
     }
-    event = {"hookEventName": "Stop", "conversationId": "conv-1", "rootConversationId": "conv-1"}
+    event = _stop_event()
     assert (
         antigravity_exit_hook.handle_event(event, env=env, pid=5, table=reused_table, now=1010.0)
         is None
@@ -151,7 +182,7 @@ def test_stop_ignores_reused_pid_with_different_start_time(
 
 def test_stop_ignores_expired_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env, req_file = _request_setup(tmp_path, monkeypatch)
-    event = {"hookEventName": "Stop", "conversationId": "conv-1", "rootConversationId": "conv-1"}
+    event = _stop_event()
     assert (
         antigravity_exit_hook.handle_event(event, env=env, pid=5, table=HOOK_TABLE, now=1120.0)
         is None
@@ -159,25 +190,78 @@ def test_stop_ignores_expired_request(tmp_path: Path, monkeypatch: pytest.Monkey
     assert req_file.exists()
 
 
-@pytest.mark.parametrize("cancel_event", ["PreInvocation", "UserPromptSubmit"])
-def test_new_input_cancels_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_event: str
+@pytest.mark.parametrize(
+    "bad_stop",
+    [
+        _stop_event(reason="USER_CANCELED"),
+        _stop_event(reason="ERROR"),
+        _stop_event(fully_idle=False),
+    ],
+)
+def test_stop_requires_normal_idle_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_stop: dict[str, object]
 ) -> None:
     env, req_file = _request_setup(tmp_path, monkeypatch)
-    prompt_event = {"hookEventName": cancel_event, "conversationId": "conv-1"}
+    assert (
+        antigravity_exit_hook.handle_event(bad_stop, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
+        is None
+    )
+    assert req_file.exists()
+
+
+@pytest.mark.parametrize(
+    "canceller",
+    [
+        {"hookEventName": "PreToolUse", "conversationId": "conv-1", "toolName": "Bash"},
+        {"hookEventName": "UserPromptSubmit", "conversationId": "conv-1"},
+        _pre_invocation(invocation_num=0, last_user_input="exit now"),
+        _pre_invocation(invocation_num=1, last_user_input="do something else"),
+    ],
+)
+def test_new_input_or_tool_call_cancels_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, canceller: dict[str, object]
+) -> None:
+    env, req_file = _request_setup(tmp_path, monkeypatch)
     assert (
         antigravity_exit_hook.handle_event(
-            prompt_event, env=env, pid=5, table=HOOK_TABLE, now=1010.0
+            _pre_invocation(), env=env, pid=5, table=HOOK_TABLE, now=1005.0
         )
+        is None
+    )
+    assert req_file.exists()
+
+    assert (
+        antigravity_exit_hook.handle_event(canceller, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
         is None
     )
     assert not req_file.exists()
 
-    stop_event = {"hookEventName": "Stop", "conversationId": "conv-1"}
     assert (
-        antigravity_exit_hook.handle_event(stop_event, env=env, pid=5, table=HOOK_TABLE, now=1011.0)
+        antigravity_exit_hook.handle_event(
+            _stop_event(), env=env, pid=5, table=HOOK_TABLE, now=1011.0
+        )
         is None
     )
+
+
+def test_stop_with_changed_input_cancels_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, req_file = _request_setup(tmp_path, monkeypatch)
+    antigravity_exit_hook.handle_event(
+        _pre_invocation(), env=env, pid=5, table=HOOK_TABLE, now=1005.0
+    )
+    assert (
+        antigravity_exit_hook.handle_event(
+            _stop_event(last_user_input="changed"),
+            env=env,
+            pid=5,
+            table=HOOK_TABLE,
+            now=1010.0,
+        )
+        is None
+    )
+    assert not req_file.exists()
 
 
 @pytest.mark.parametrize(
@@ -234,6 +318,17 @@ def test_new_input_cancels_request(
                 "expires_at": float("nan"),
             }
         ),
+        json.dumps(
+            {
+                "version": 1,
+                "session": "conv-1",
+                "pid": 2,
+                "process_started_at": NOW.isoformat(),
+                "receipt": "0" * 32,
+                "expires_at": 1120.0,
+                "input_digest": "short",
+            }
+        ),
     ],
 )
 def test_stop_ignores_damaged_request(
@@ -241,9 +336,10 @@ def test_stop_ignores_damaged_request(
 ) -> None:
     env, req_file = _request_setup(tmp_path, monkeypatch)
     req_file.write_text(corrupt, encoding="utf-8")
-    stop_event = {"hookEventName": "Stop", "conversationId": "conv-1"}
     assert (
-        antigravity_exit_hook.handle_event(stop_event, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
+        antigravity_exit_hook.handle_event(
+            _stop_event(), env=env, pid=5, table=HOOK_TABLE, now=1010.0
+        )
         is None
     )
 
@@ -262,7 +358,7 @@ def test_hook_main_signals_and_stays_silent(
         "slimemold.antigravity_exit_hook.os.kill",
         lambda pid, sig: killed.append((pid, sig)),
     )
-    payload = json.dumps({"hookEventName": "Stop", "conversationId": "conv-1"}).encode("utf-8")
+    payload = json.dumps(_stop_event()).encode("utf-8")
     monkeypatch.setattr(
         "slimemold.antigravity_exit_hook.sys.stdin", SimpleNamespace(buffer=BytesIO(payload))
     )
@@ -302,7 +398,7 @@ def test_hook_main_ignores_ps_failure_silently(
         "slimemold.antigravity_exit_hook.processes",
         lambda: (_ for _ in ()).throw(subprocess.SubprocessError("ps failed")),
     )
-    payload = json.dumps({"hookEventName": "Stop", "conversationId": "conv-1"}).encode("utf-8")
+    payload = json.dumps(_stop_event()).encode("utf-8")
     monkeypatch.setattr(
         "slimemold.antigravity_exit_hook.sys.stdin", SimpleNamespace(buffer=BytesIO(payload))
     )
@@ -326,20 +422,17 @@ def test_exit_after_clear_honors_current_conversation_and_ignores_stale(
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("UPDATE bindings SET session_id='conv-2' WHERE agent='lead'")
 
-    # A Stop for conv-2 must not honor the stale conv-1 request.
-    stop_conv2 = {
-        "hookEventName": "Stop",
-        "conversationId": "conv-2",
-        "rootConversationId": "conv-2",
-    }
+    stop_conv2 = _stop_event("conv-2")
     assert (
         antigravity_exit_hook.handle_event(stop_conv2, env=env, pid=5, table=HOOK_TABLE, now=1010.0)
         is None
     )
     assert (antigravity_request_dir(env) / "conv-1.json").exists()
 
-    # Requesting exit in conv-2 honors conv-2's Stop.
     request_exit(env)
+    antigravity_exit_hook.handle_event(
+        _pre_invocation("conv-2"), env=env, pid=5, table=HOOK_TABLE, now=1015.0
+    )
     assert (
         antigravity_exit_hook.handle_event(stop_conv2, env=env, pid=5, table=HOOK_TABLE, now=1020.0)
         == 2

@@ -110,6 +110,20 @@ def check_private_dir(directory: Path) -> None:
         raise ValueError("antigravity exit directory permissions are unsafe")
 
 
+def store_antigravity_request(target: Path, payload: Mapping[str, object]) -> None:
+    directory = target.parent
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{target.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def write_antigravity_request(
     owner: Owner, env: Mapping[str, str], *, now: float | None = None
 ) -> str:
@@ -126,18 +140,9 @@ def write_antigravity_request(
         "process_started_at": owner.start.isoformat(),
         "receipt": receipt,
         "expires_at": (time.time() if now is None else now) + EXIT_TTL_SECONDS,
+        "input_digest": None,
     }
-    target = directory / f"{owner.session}.json"
-    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{owner.session}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle)
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    store_antigravity_request(directory / f"{owner.session}.json", payload)
     return receipt
 
 

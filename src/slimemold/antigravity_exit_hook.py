@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -22,10 +23,11 @@ from slimemold.self_exit import (
     antigravity_request_dir,
     check_private_dir,
     processes,
+    store_antigravity_request,
 )
 
 MAX_REQUEST_BYTES = 4096
-CANCEL_EVENTS = ("PreInvocation", "UserPromptSubmit")
+CANCEL_EVENTS = ("PreToolUse", "UserPromptSubmit")
 
 
 def read_event() -> JSON | None:
@@ -75,13 +77,21 @@ def read_request(path: Path) -> JSON | None:
     return data if isinstance(data, dict) else None
 
 
+def input_digest(event: JSON) -> str | None:
+    text = event.get("lastUserInput")
+    if not isinstance(text, str):
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def matching_request(
     data: JSON, *, conversation: str, agy_pid: int, agy_start: datetime
-) -> float | None:
+) -> tuple[float, str | None] | None:
     pid = data.get("pid")
     stamp = data.get("process_started_at")
     receipt = data.get("receipt")
     expires_at = data.get("expires_at")
+    recorded_digest = data.get("input_digest")
     if (
         data.get("version") != 1
         or data.get("session") != conversation
@@ -93,18 +103,25 @@ def matching_request(
         or isinstance(expires_at, bool)
         or not isinstance(expires_at, (int, float))
         or not math.isfinite(expires_at)
+        or (
+            recorded_digest is not None
+            and (
+                not isinstance(recorded_digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", recorded_digest)
+            )
+        )
     ):
         return None
     try:
         started = datetime.fromisoformat(stamp)
     except ValueError:
         return None
-    return float(expires_at) if started == agy_start else None
+    return (float(expires_at), recorded_digest) if started == agy_start else None
 
 
 def _load_matching_request(
     request_path: Path, *, conversation: str, agy_pid: int, agy_start: datetime
-) -> float | None:
+) -> tuple[JSON, float, str | None] | None:
     try:
         check_private_dir(request_path.parent)
     except (OSError, ValueError):
@@ -112,7 +129,50 @@ def _load_matching_request(
     data = read_request(request_path)
     if data is None:
         return None
-    return matching_request(data, conversation=conversation, agy_pid=agy_pid, agy_start=agy_start)
+    matched = matching_request(
+        data, conversation=conversation, agy_pid=agy_pid, agy_start=agy_start
+    )
+    if matched is None:
+        return None
+    expires_at, recorded_digest = matched
+    return data, expires_at, recorded_digest
+
+
+def _handle_pre_invocation(event: JSON, request_path: Path, data: JSON, *, now: float) -> None:
+    if event.get("invocationNum") == 0:
+        with suppress(OSError):
+            request_path.unlink()
+        return
+    digest = input_digest(event)
+    recorded_digest = data.get("input_digest")
+    expires_at = float(data["expires_at"])
+    if recorded_digest is None:
+        if digest is not None and now < expires_at:
+            with suppress(OSError):
+                store_antigravity_request(request_path, {**data, "input_digest": digest})
+        return
+    if digest != recorded_digest:
+        with suppress(OSError):
+            request_path.unlink()
+
+
+def _handle_stop(
+    event: JSON, request_path: Path, data: JSON, *, agy_pid: int, now: float
+) -> int | None:
+    if event.get("terminationReason") != "NO_TOOL_CALL" or event.get("fullyIdle") is not True:
+        return None
+    recorded_digest = data.get("input_digest")
+    if recorded_digest is not None and input_digest(event) != recorded_digest:
+        with suppress(OSError):
+            request_path.unlink()
+        return None
+    if now >= float(data["expires_at"]):
+        return None
+    try:
+        request_path.unlink()
+    except OSError:
+        return None
+    return agy_pid
 
 
 def handle_event(
@@ -124,28 +184,27 @@ def handle_event(
     now: float,
 ) -> int | None:
     kind = event.get("hookEventName")
-    conversation = root_conversation(event) if kind == "Stop" or kind in CANCEL_EVENTS else None
+    handled = kind in ("Stop", "PreInvocation", *CANCEL_EVENTS)
+    conversation = root_conversation(event) if handled else None
     agy = ancestor_agy(pid, table) if conversation is not None else None
     if agy is None or conversation is None:
         return None
     agy_pid, agy_start = agy
     request_path = antigravity_request_dir(env) / f"{conversation}.json"
-    expires_at = _load_matching_request(
+    loaded = _load_matching_request(
         request_path, conversation=conversation, agy_pid=agy_pid, agy_start=agy_start
     )
-    if expires_at is None:
+    if loaded is None:
         return None
+    data, _, _ = loaded
     if kind in CANCEL_EVENTS:
         with suppress(OSError):
             request_path.unlink()
         return None
-    if now < expires_at:
-        try:
-            request_path.unlink()
-        except OSError:
-            return None
-        return agy_pid
-    return None
+    if kind == "PreInvocation":
+        _handle_pre_invocation(event, request_path, data, now=now)
+        return None
+    return _handle_stop(event, request_path, data, agy_pid=agy_pid, now=now)
 
 
 def main() -> None:
