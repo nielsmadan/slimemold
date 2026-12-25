@@ -321,3 +321,46 @@ def test_native_collector_observes_an_owned_live_process_and_its_sockets() -> No
 
     assert with_sockets.open_fds >= reading.open_fds + 2
     assert with_sockets.sockets >= reading.sockets + 2
+
+
+def test_vanished_local_pid_keeps_local_inventory_complete(native: Mock) -> None:
+    uid, pid = os.geteuid(), os.getpid()
+    own = sampling.ProcessReading(pid, 1, 200, 300, 400, "worker", uid)
+    native.pids.side_effect = [
+        sampling._PidList((pid, pid + 1), True),
+        sampling._PidList((pid, pid + 1), True),
+    ]
+    native.process.side_effect = [own, ProcessLookupError(errno.ESRCH, "exited")]
+    native.counter.side_effect = [100, 55, 200, 1]
+
+    sample = sampling.collect()
+
+    assert sample.processes == (own,)
+    assert sample.complete_uid == uid
+    assert "local_inventory_partial" not in sample.issues
+
+
+def test_timeout_or_uid_change_keeps_local_inventory_partial(
+    native: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid, pid = os.geteuid(), os.getpid()
+    own = sampling.ProcessReading(pid, 1, 200, 300, 400, "worker", uid)
+    native.pids.return_value = sampling._PidList((pid, pid + 1), True)
+    native.process.side_effect = [
+        own,
+        sampling.ProcessReading(pid + 1, 1, 200, 0, 0, "other", uid + 1),
+    ]
+    native.counter.side_effect = [100, 55, 200, 1]
+
+    reassigned = sampling.collect()
+    assert reassigned.complete_uid is None
+    assert "local_inventory_partial" in reassigned.issues
+
+    ticks = iter([0.0, 0.0, float(sampling._PROCESS_BUDGET_SECONDS)])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    native.process.side_effect = [own]
+    native.counter.side_effect = [100, 55, 200, 1]
+
+    timed_out = sampling.collect()
+    assert timed_out.complete_uid is None
+    assert "local_inventory_partial" in timed_out.issues
