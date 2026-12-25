@@ -1,9 +1,13 @@
 import json
 import os
 import re
+import secrets
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +32,8 @@ class Owner:
     start: datetime
 
 
+EXIT_TTL_SECONDS = 120
+SESSION_PATTERN = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
 SHELLS = {"/bin/bash", "/bin/zsh", "/bin/sh"}
 
 
@@ -90,13 +96,70 @@ def peer_pid(sock: socket.socket) -> int:
     return sock.getsockopt(0, 2)  # Darwin SOL_LOCAL, LOCAL_PEERPID
 
 
+def antigravity_request_dir(env: Mapping[str, str]) -> Path:
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    state = Path(env.get("XDG_STATE_HOME") or home / ".local/state")
+    return state / "slimemold" / "antigravity-exit"
+
+
+def check_private_dir(directory: Path) -> None:
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("antigravity exit directory must be a real directory")
+    st = directory.lstat()
+    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise ValueError("antigravity exit directory permissions are unsafe")
+
+
+def store_antigravity_request(target: Path, payload: Mapping[str, object]) -> None:
+    directory = target.parent
+    fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f".{target.stem}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def write_antigravity_request(
+    owner: Owner, env: Mapping[str, str], *, now: float | None = None
+) -> str:
+    if not re.fullmatch(SESSION_PATTERN, owner.session):
+        raise ValueError("invalid bound session identity")
+    directory = antigravity_request_dir(env)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    check_private_dir(directory)
+    receipt = secrets.token_hex(16)
+    payload = {
+        "version": 1,
+        "session": owner.session,
+        "pid": owner.pid,
+        "process_started_at": owner.start.isoformat(),
+        "receipt": receipt,
+        "expires_at": (time.time() if now is None else now) + EXIT_TTL_SECONDS,
+        "input_digest": None,
+    }
+    store_antigravity_request(directory / f"{owner.session}.json", payload)
+    return receipt
+
+
 def request_exit(env: Mapping[str, str]) -> str:
     db = binding_store(env)
     pid = os.getpid()
-    table = processes()
+    try:
+        table = processes()
+    except PermissionError as exc:
+        raise ValueError(
+            "process list is blocked by the terminal sandbox; disable the sandbox for permanent agents"
+        ) from exc
     owner = caller(db, pid, table)
     if owner.harness == "codex":
         raise ValueError("use the launcher's no-argument slimemold.exit tool in Codex")
+    if owner.harness == "antigravity":
+        return f"slimemold exit: requested {write_antigravity_request(owner, env)}"
     endpoint = env.get("SLIMEMOLD_EXIT_ADAPTER")
     if not endpoint or owner.harness not in {"pi", "claude"}:
         raise ValueError("no supported self-exit adapter for this tool call")

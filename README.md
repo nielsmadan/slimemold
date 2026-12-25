@@ -143,7 +143,7 @@ A build from before `tasks.toml` or `digest.toml` could be installed refuses tho
 
 ## Self-exit on macOS
 
-In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi and Claude Code sessions, run `slimemold exit` as a standalone Bash tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
+In a named session, save your work before calling the no-argument **`slimemold.exit` tool in Codex**. In named Pi, Claude Code and Antigravity sessions, run `slimemold exit` as a standalone shell tool call. A [dispatched Codex worker](#ending-a-dispatched-task) reports completion and waits for the controller to close its launch. `requested` means the session's adapter has a shutdown request, not that the process is gone. If the command refuses, defer; don't send signals or type into a pane. The clock never runs this command for another session.
 
 The caller must descend directly from a single live Bellhop binding (schema 3 or 4), optionally through system shells. The process start time must match. Inherited session IDs are ignored; the adapter socket is a discovery hint, not proof of ownership. Slime Mold checks its kernel-reported peer PID and matches the current native session ID. Missing adapters, stale or ambiguous bindings, and unknown schemas are refusals.
 
@@ -152,6 +152,38 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 - **Pi:** load the wheel's `slimemold/adapters/pi.ts` with `pi -e PATH`. Find it with `python -c 'from importlib.resources import files; print(files("slimemold") / "adapters/pi.ts")'` in the Slime Mold environment. Use the wheel's extension in place, or set `SLIMEMOLD_PYTHON` to the absolute Slime Mold interpreter at Pi startup if loading a source checkout or a copy. The extension independently checks the live binding with that interpreter before the call and again before `ctx.shutdown()`; it does not trust the shell's choice of executable.
 - **Claude Code:** in the Slime Mold environment use `python -I -m slimemold.claude_host` in place of `claude`, followed by the usual arguments. It starts `claude` from the launcher's PATH and supplies its own `--settings` overlay. The supervisor receives native HTTP hook events on loopback and checks that the connecting socket belongs to the owned Claude process. The Bash tool's Unix socket only supplies receipts. A matching Bash result followed by a top-level `Stop` permits one `SIGTERM` to the owned child; if native hooks cannot connect, the request fails closed. Set other hooks in normal Claude settings, not a second `--settings` argument.
 - **Codex:** use the Slime Mold environment's `python -I -m slimemold.codex_host` for **both** final Codex invocations: the app-server and its matching remote terminal. Preserve Bellhop's arguments. The server registers the native `slimemold.exit` tool for that launch. It drains its own server, then the paired terminal owner closes its own child. Other steward launches are untouched. See [setup, tool approval and verification](docs/codex-restart.md).
+- **Antigravity:** `slimemold exit` checks the caller's live Bellhop binding and writes a private 120-second request (`session`, `agy` PID, process start time, and receipt) under `$XDG_STATE_HOME/slimemold/antigravity-exit`. It refuses if Antigravity's terminal sandbox hides the process list, so permanent agents must run with the terminal sandbox off. Register `slimemold.antigravity_exit_hook` in `.gemini/config/hooks.json` for `PreInvocation` (records the `lastUserInput` digest on the post-request model call and cancels on `invocationNum == 0` or a changed input digest), `PreToolUse` (cancels if another tool call starts after `slimemold exit`), and `Stop` (honors a matching, unexpired root-conversation request once when `terminationReason == "NO_TOOL_CALL"` and `fullyIdle` is `true` by removing it and sending `SIGTERM` to that exact `agy` process):
+
+  ```json
+  "slimemold-exit": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/path/to/slimemold/current/bin/python -I -m slimemold.antigravity_exit_hook",
+        "timeout": 5
+      }
+    ]
+  }
+  ```
 
 When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and, when known, a native session ID and the harness home. For a permanent agent, Codex's server records its first verified thread ID from Bellhop's live binding while it runs, or when the launch ends through the `slimemold.exit` tool. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
