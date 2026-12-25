@@ -418,10 +418,12 @@ beside the sync config, keeps since when the Bellhop entry of each agent has nam
 the start of the session says which one it was launched on. If that is not certain, the session is named
 with the command that restarts it, and not asked, unless every provider that could be meant is open. That
 holds for a session from before this record, so for each Pi session from the first `slimemold sync` of a
-build that writes it until its next start, and for one launched within ten seconds after a change.
+build that writes it until its next start, and for one launched within ten seconds after a change. If you
+switch the model inside a running Pi session or change its entry by hand, the record does not see it, and
+the session may be asked although it runs on another provider; that costs one restart.
 
-The command settles whom to ask when it begins. If another session of an agent has come up by the time
-its turn comes, it looks at that one again: on a provider that is open, the agent is done, and nobody is
+The command settles whom to ask when it begins, and looks again when an agent's turn comes. If the time
+of the provider is over by then, or another session of the agent has come up on an open provider, nobody is
 asked. An agent that was just starting on a provider that is out is named too; run the command again for
 it.
 

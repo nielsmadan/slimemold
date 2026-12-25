@@ -107,7 +107,7 @@ def identity(item: Asked) -> tuple[str, str, int | None, str | None]:
 @dataclass(frozen=True)
 class Looked:
     chosen: Mapping[str, Asked]
-    came_up: Callable[[Asked], tuple[Result, str] | None]
+    judge: Callable[[Asked, bool], tuple[Result, str] | None]
 
     def saw(self, item: Asked | None) -> bool:
         chosen = None if item is None else self.chosen.get(item.agent)
@@ -452,7 +452,7 @@ class Group:
         if self.looked is None or agent not in self.up:
             return None
         item = self.items[agent]
-        return None if self.looked.saw(item) else self.looked.came_up(item)
+        return self.looked.judge(item, self.looked.saw(item))
 
     def begin(self, agent: str) -> Work | None:
         desk, console = self.desk, self.desk.console

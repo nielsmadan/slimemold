@@ -608,7 +608,8 @@ def test_a_pi_session_is_asked_only_if_it_was_started_on_the_provider(
     assert switch.sync() == 0
     town.harness["alder"] = "pi"
     town.write()
-    monkeypatch.setattr(provider_plan, "started", lambda text: 5000.0)
+    for module in (provider_plan, provider_switch):
+        monkeypatch.setattr(module, "started", lambda text: 5000.0)
     (switch.directory / provider_started.NAME).write_text(json.dumps({"alder": changes}))
     (switch.directory / provider_started.NAME).chmod(0o600)
     assert main(["provider", "out", "router", "--until", SHOWN, "--yes"]) == 0
@@ -630,3 +631,18 @@ def test_a_late_session_on_the_provider_that_is_out_is_asked_too(
     once(town, "launch", swap)
     assert main([*OUT, "--yes"]) == 0
     assert f"{swapped[0]} (came-up): asked to save and exit" in capsys.readouterr().out
+
+
+def test_nobody_is_asked_once_the_time_of_the_provider_is_over(
+    switch: Switch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def an_hour_passes(agent: str) -> None:
+        switch.town.passed += 3600
+
+    once(switch.town, "launch", an_hour_passes)
+    until = datetime.fromtimestamp(time.time() + 1800).strftime("%Y-%m-%d %H:%M")
+    assert main(["provider", "out", "anthropic", "--until", until, "--yes"]) == 0
+    [first] = switch.started
+    [other] = {"alder", "birch"} - {first}
+    assert switch.town.wire.history.keys() == {first}
+    assert f"{other}: left out: the time of its provider was over" in capsys.readouterr().out

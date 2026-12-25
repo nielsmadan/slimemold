@@ -68,6 +68,7 @@ def changing(
 
 def provider_at(changes: Sequence[Change], started: float) -> str | None:
     earlier = [change for change in changes if change[0] <= started]
-    if not earlier or started <= earlier[-1][0] + SETTLED:
+    times = [since for since, _ in changes]
+    if times != sorted(times) or not earlier or started <= earlier[-1][0] + SETTLED:
         return None
     return earlier[-1][1]

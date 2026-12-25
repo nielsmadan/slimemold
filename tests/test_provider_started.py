@@ -54,3 +54,8 @@ def test_an_unreadable_history_says_nothing(tmp_path: Path, text: str) -> None:
     (tmp_path / NAME).write_text(text)
     (tmp_path / NAME).chmod(0o600)
     assert load(tmp_path) == {}
+
+
+def test_a_history_out_of_order_says_nothing() -> None:
+    changes = [(500, None), (505, "openai"), (100, None), (105, "router")]
+    assert provider_at(changes, 300) is None

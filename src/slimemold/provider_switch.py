@@ -1,4 +1,4 @@
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 
 from slimemold.cycle_record import Asked
@@ -44,6 +44,7 @@ UNKNOWN = (
     "its session may run on a provider that is out, but its harness serves several providers and "
     "does not say which; to start it again in its place, run: slimemold restart {} --apply"
 )
+OVER = "the time of its provider was over before its turn, so it was not asked to exit"
 CAME_UP = "another session of it came up since this command looked"
 STARTING = "it was just starting on a provider that is out; run the same command again"
 RUNS_ON = (
@@ -90,7 +91,7 @@ def running(agent: Agent, blocked: bool | None, record: Record, caller: Caller) 
     return None
 
 
-def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
+def scope_of(fleet: Fleet, record: Record, caller: Caller, clock: Callable[[], float]) -> Scope:
     settled: list[Done] = []
     chosen: list[Agent] = []
     for agent in fleet.agents:
@@ -124,12 +125,14 @@ def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
     waking = frozenset(agent.name for agent in chosen if agent.name not in asked)
     agents = {agent.name: agent for agent in chosen}
 
-    def came_up(item: Asked) -> tuple[Result, str] | None:
+    def judge(item: Asked, seen: bool) -> tuple[Result, str] | None:
         session = Session(item.harness, verified=True, started=started(item.process_started_at))
-        history = fleet.history.get(item.agent, ())
-        match on_blocked(agents[item.agent], session, record.out, history):
+        history, out = fleet.history.get(item.agent, ()), record.active(clock())
+        match on_blocked(agents[item.agent], session, out, history):
             case True:
                 return None
+            case False if seen:
+                return "left out", OVER
             case False:
                 return "started" if item.agent in waking else "already restarted", CAME_UP
             case None:
@@ -137,7 +140,7 @@ def scope_of(fleet: Fleet, record: Record, caller: Caller) -> Scope:
 
     looked = Looked(
         {name: session.asked for name, session in asked.items() if session.asked is not None},
-        came_up,
+        judge,
     )
     return Scope(grouped(chosen), tuple(settled), False, None, waking, looked)
 
@@ -175,7 +178,7 @@ def planned(
         out[provider] = Outage(until, since, "preview")
     after = rendered(fleet.agents, choices(fleet.agents, record, out), out)
     due = returned(fleet.agents, record, after, starts=True)
-    scope = scope_of(fleet, replace(after, returned=due), caller)
+    scope = scope_of(fleet, replace(after, returned=due), caller, lambda: now)
     return Plan(provider, until, already, changes(fleet.agents, record, out), out, scope)
 
 
