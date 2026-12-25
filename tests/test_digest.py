@@ -526,7 +526,7 @@ def test_digest_splits_when_report_would_shrink_below_sixty_percent() -> None:
             "since": "2026-12-20T08:00:00Z",
             "reason": None,
         }
-        for n in range(1, 26)
+        for n in range(1, 16)
     ]
     sources = Sources(
         {f"agent-{n}": "## Next\n" + "ship feature " * 25 for n in range(1, 10)},
