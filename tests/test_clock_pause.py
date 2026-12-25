@@ -460,6 +460,25 @@ def test_a_service_nudge_delivers_close_nudges(
     assert called == [clock_home]
 
 
+def test_a_service_nudge_reconciles_antigravity_ends(
+    clock_home: Path,
+    policy: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_nudges(clock_home)
+    order: list[tuple[str, Path]] = []
+    monkeypatch.setattr(
+        "slimemold.cli.reconcile_antigravity_ends",
+        lambda paths, config, now: order.append(("reconcile", paths.state_dir)),
+    )
+    monkeypatch.setattr(
+        "slimemold.cli.prune_launches",
+        lambda directory, before: order.append(("prune", directory)),
+    )
+    assert main(["nudge", "--as-clock", "--apply"]) == 0
+    assert order == [("reconcile", clock_home), ("prune", clock_home / "launches")]
+
+
 @pytest.mark.parametrize(
     "args", [["tick", "--as-clock", "--apply"], ["nudge", "--apply"], ["nudge", "--as-clock"]]
 )

@@ -738,3 +738,97 @@ def test_cli_names_unreadable_history_rows_and_still_judges_the_rest(
     warnings = result["warnings"]
     assert isinstance(warnings, list)
     assert (code, warnings[0]) == (0, "history row 5: body is not JSON")
+
+
+def write_antigravity_launcher(config_home: Path, app_home: Path, fleet_root: Path) -> Path:
+    launcher = config_home / "slimemold/launcher.toml"
+    launcher.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    launcher.write_text(
+        "[antigravity]\n"
+        f'home = "{app_home}"\n'
+        f'fleet_root = "{fleet_root}"\n'
+        'hooklinesinker = "/fixture/bin/hooklinesinker"\n'
+        'startup_hook = "/fixture/bin/python -I -m slimemold.antigravity_hook"\n'
+        "required_settings = {}\n",
+        encoding="utf-8",
+    )
+    return launcher
+
+
+@pytest.mark.parametrize(
+    ("place_state", "expected_fragment"),
+    [
+        ("right_link", None),
+        ("missing", None),
+        ("folder", "blocked by a directory"),
+        ("file", "blocked by something else"),
+        ("broken_link", "is broken"),
+        ("other_link", "points to"),
+    ],
+)
+def test_health_warns_when_antigravity_fleet_root_link_is_blocked_or_wrong(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    place_state: str,
+    expected_fragment: str | None,
+) -> None:
+    root = tmp_path.resolve()
+    config_home = root / "config"
+    state_dir = root / "state"
+    state_dir.mkdir(parents=True)
+    app_home = root / "antigravity"
+    app_home.mkdir(mode=0o700)
+    fleet_root = root / "catalog"
+    fleet_root.mkdir()
+    other = root / "other"
+    other.mkdir()
+    write_antigravity_launcher(config_home, app_home, fleet_root)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    place = app_home / fleet_root.name
+    if place_state == "right_link":
+        place.symlink_to(fleet_root, target_is_directory=True)
+    elif place_state == "folder":
+        place.mkdir()
+    elif place_state == "file":
+        place.write_text("occupied", encoding="utf-8")
+    elif place_state == "broken_link":
+        place.symlink_to(root / "gone")
+    elif place_state == "other_link":
+        place.symlink_to(other, target_is_directory=True)
+
+    record_service_runs(state_dir / NAME)
+    code, result = health(state_dir, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert code == 0
+    link_warnings = [w for w in warnings if "Antigravity fleet root link" in w]
+    if expected_fragment is None:
+        assert link_warnings == []
+    else:
+        assert len(link_warnings) == 1
+        assert expected_fragment in link_warnings[0]
+        assert str(place) in link_warnings[0]
+
+
+def test_health_warns_when_launcher_file_for_antigravity_link_is_unreadable(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve()
+    config_home = root / "config"
+    state_dir = root / "state"
+    state_dir.mkdir(parents=True)
+    bad_launcher = config_home / "slimemold/launcher.toml"
+    bad_launcher.parent.mkdir(mode=0o700, parents=True)
+    bad_launcher.write_text("not valid toml = [", encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    record_service_runs(state_dir / NAME)
+    code, result = health(state_dir, capsys)
+    warnings = result["warnings"]
+    assert isinstance(warnings, list)
+    assert code == 0
+    assert any(w.startswith("Antigravity fleet root link not checked:") for w in warnings)

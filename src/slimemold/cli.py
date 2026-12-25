@@ -19,6 +19,7 @@ from slimemold import (
     __version__,
     accept_merges,
     alert_copies,
+    antigravity_ends,
     attach_start,
     attempt_accept,
     attempt_close_nudge,
@@ -700,7 +701,11 @@ def run_health(args: argparse.Namespace) -> int:
         noted = [f"history row {p.seq}: {p.message}" for p in page.problems[:PROBLEM_LIMIT]]
         if len(page.problems) > PROBLEM_LIMIT:
             noted.append(f"{len(page.problems) - PROBLEM_LIMIT} more unreadable history rows")
-    launchd = launchd_evidence(args.launchd_label, Path.home(), os.getuid())
+    home = Path.home()
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    if link_warning := antigravity_ends.health_warning(config_home, home):
+        noted.append(link_warning)
+    launchd = launchd_evidence(args.launchd_label, home, os.getuid())
     restarts = read_restart_evidence(path.parent, now)
     decision = service_policy.installed_start_decision() if restarts.misses else None
     report = document(Observations(page.records, launchd, noted, restarts, decision), now, BUILD)
@@ -963,7 +968,9 @@ def run_clock(args: argparse.Namespace) -> int:
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
     if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
-        before = int(time.time()) - RETENTION
+        now = int(time.time())
+        before = now - RETENTION
+        reconcile_antigravity_ends(paths, args.config, now)
         prune_history(store, before)
         prune_launches(paths.state_dir / "launches", before)
         send_alerts(paths, store, faults)
@@ -1507,6 +1514,19 @@ def prune_history(store: Path, before: int) -> None:
     except STORE_ERRORS as exc:
         if not contended(exc):
             to_stderr(json.dumps(error_event("prune-history", exc)))
+
+
+def reconcile_antigravity_ends(paths: ClockPaths, config: Path | None, now: int) -> None:
+    try:
+        antigravity_home, _ = antigravity_ends.configured_antigravity(
+            paths.config_home, paths.home, config=config
+        )
+        result = antigravity_ends.reconcile(paths.state_dir / "launches", antigravity_home, now)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        to_stderr(json.dumps(error_event("antigravity-ends", exc)))
+    else:
+        for problem in result.errors:
+            to_stderr(json.dumps(error_event("antigravity-ends", ValueError(problem))))
 
 
 def prune_launches(directory: Path, before: int) -> None:

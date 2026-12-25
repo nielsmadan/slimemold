@@ -34,7 +34,7 @@ def record(
     launch_id: str | None = None,
 ) -> Path:
     owner = fixture_pid(number)
-    child = owner if kind is Kind.PI else owner + 1
+    child = owner if kind in (Kind.PI, Kind.ANTIGRAVITY) else owner + 1
     ids = {owner: process()}
     if child != owner:
         ids[child] = process(parent=owner)
@@ -266,3 +266,18 @@ def test_bounded_passes_restore_an_over_limit_inventory(
     launch_retention.prune(directory, BEFORE)
     assert set(leftover_sessions.member_files(directory)) == {active}
     assert evidence(directory) == kept
+
+
+def test_expired_permanent_antigravity_launch_is_pruned_and_live_or_open_is_kept(
+    directory: Path, table: dict[int, Process]
+) -> None:
+    record(directory, 1, Kind.ANTIGRAVITY, ended=OLD)
+    protected = [
+        record(directory, 2, Kind.ANTIGRAVITY, ended=None),
+        record(directory, 3, Kind.ANTIGRAVITY, ended=BEFORE),
+        record(directory, 4, Kind.ANTIGRAVITY, ended=OLD),
+    ]
+    table[fixture_pid(4)] = process()
+    remaining = original(protected)
+    launch_retention.prune(directory, BEFORE)
+    assert evidence(directory) == remaining
