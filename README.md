@@ -597,6 +597,8 @@ enabled = true
 
 This uses the same room and three-message budget. Failed-run and history alerts go first. After the service nudge, the clock gives the inventory reader up to five seconds within the alert step's time budget. It rechecks the pause policy before each leftover send and sends nothing for a partial or unavailable inventory. An alert identifies the launch and why it was flagged; it never stops a process or changes health.
 
+The leftover-session scan runs in the alert pass, after the nudge's run-finish record is written, and a failure of that pass is only logged. A nudge that exited 0 is therefore no evidence that a scan happened; check the alert errors and the coverage state.
+
 An existing finding can be reported when enabled. Each launch has one key even if its reason changes or it remains listed for days. Confirmed sends and permanent outcomes are kept in `leftover-alerts.json`, separate from the failed-run cursor. If a send fails without a permanent outcome, or the local index is lost, a still-verified launch can be retried under the same key for the sender to deduplicate. A damaged or full leftover index withholds new leftover alerts and leaves the index alone; failed-run alerts still go out. Removing the opt-in file stops these alerts without forgetting keys. Older builds ignore both new files.
 
 ### Leftover-session coverage
@@ -1483,6 +1485,8 @@ diagnosis or a permission to start one.
 ### Reading dispatch attempts for health
 
 Call `slimemold.attempt_snapshot.read_snapshot(clock_dir)` before observing launch files and processes. It reads a consistent inventory from `dispatch.sqlite3` and returns `version` and `attempts`. A cleanly absent store returns an empty inventory with the version `{"incarnation":"absent","revision":0}`. An initialized empty store has a version of its own. An unreadable, inconsistent, changing or unsupported store returns `None`. A sidecar without its database also makes the evidence unavailable.
+
+The dispatch store uses SQLite's default rollback journal. A writer that opens with `BEGIN IMMEDIATE` can take its lock and still fail at `COMMIT` with `SQLITE_BUSY` while a reader holds the database. A write that must land, such as recording a finish, opens with `BEGIN EXCLUSIVE` and retries within a time limit.
 
 Each row names the task as `project/task`, the attempt ID, the launch key (agent, harness, launch ID), and the pinned members by role. Each member carries its nonce and the PID and start time for its owner and child. Pi uses a null child. Before pinning, the launch key is null and the members map is empty. `start_marked` records a durable launcher start intent. `state_at` is null for the start and finish projection. A retirement adds a separate `retirement` field (`requested`, `accepted`, or `exited`) without changing that projection or making the attempt eligible for workload cleanup through finished-dispatch evidence.
 
