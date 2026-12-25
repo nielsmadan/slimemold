@@ -8,7 +8,7 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +28,7 @@ from slimemold.self_exit import (
 
 MAX_REQUEST_BYTES = 4096
 CANCEL_EVENTS = ("PreToolUse", "UserPromptSubmit")
+EXIT_DELAY_SECONDS = 1.0
 
 
 def read_event() -> JSON | None:
@@ -158,7 +159,7 @@ def _handle_pre_invocation(event: JSON, request_path: Path, data: JSON, *, now: 
 
 def _handle_stop(
     event: JSON, request_path: Path, data: JSON, *, agy_pid: int, now: float
-) -> int | None:
+) -> tuple[str, int, str] | None:
     if event.get("terminationReason") != "NO_TOOL_CALL" or event.get("fullyIdle") is not True:
         return None
     recorded_digest = data.get("input_digest")
@@ -168,11 +169,7 @@ def _handle_stop(
         return None
     if now >= float(data["expires_at"]):
         return None
-    try:
-        request_path.unlink()
-    except OSError:
-        return None
-    return agy_pid
+    return str(data["session"]), agy_pid, str(data["receipt"])
 
 
 def handle_event(
@@ -182,7 +179,7 @@ def handle_event(
     pid: int,
     table: Mapping[int, Process],
     now: float,
-) -> int | None:
+) -> tuple[str, int, str] | None:
     kind = event.get("hookEventName")
     handled = kind in ("Stop", "PreInvocation", *CANCEL_EVENTS)
     conversation = root_conversation(event) if handled else None
@@ -207,7 +204,78 @@ def handle_event(
     return _handle_stop(event, request_path, data, agy_pid=agy_pid, now=now)
 
 
-def main() -> None:
+def wait_and_signal(
+    conversation: str,
+    agy_pid: int,
+    receipt: str,
+    *,
+    env: Mapping[str, str],
+    now: Callable[[], float] = time.time,
+) -> bool:
+    if (
+        not re.fullmatch(SESSION_PATTERN, conversation)
+        or agy_pid <= 0
+        or not re.fullmatch(r"[0-9a-f]{32}", receipt)
+    ):
+        return False
+    time.sleep(EXIT_DELAY_SECONDS)
+    try:
+        table = processes()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    proc = table.get(agy_pid)
+    request_path = antigravity_request_dir(env) / f"{conversation}.json"
+    loaded = (
+        _load_matching_request(
+            request_path, conversation=conversation, agy_pid=agy_pid, agy_start=proc.start
+        )
+        if proc is not None and Path(proc.executable).name == "agy"
+        else None
+    )
+    if loaded is None or loaded[0].get("receipt") != receipt or now() >= loaded[1]:
+        return False
+    try:
+        request_path.unlink()
+    except OSError:
+        return False
+    with suppress(ProcessLookupError):
+        os.kill(agy_pid, signal.SIGTERM)
+    return True
+
+
+def spawn_waiter(conversation: str, agy_pid: int, receipt: str, env: Mapping[str, str]) -> None:
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "slimemold.antigravity_exit_hook",
+            "--wait",
+            conversation,
+            str(agy_pid),
+            receipt,
+        ],
+        env=dict(env),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else list(argv)
+    match args:
+        case ["--wait", conversation, raw_pid, receipt]:
+            try:
+                agy_pid = int(raw_pid)
+            except ValueError:
+                return
+            wait_and_signal(conversation, agy_pid, receipt, env=child_environment(os.environ))
+            return
+        case _:
+            pass
     event = read_event()
     if event is None:
         return
@@ -215,16 +283,17 @@ def main() -> None:
         table = processes()
     except (OSError, ValueError, subprocess.SubprocessError):
         return
+    env = child_environment(os.environ)
     target = handle_event(
         event,
-        env=child_environment(os.environ),
+        env=env,
         pid=os.getpid(),
         table=table,
         now=time.time(),
     )
     if target is not None:
-        with suppress(ProcessLookupError):
-            os.kill(target, signal.SIGTERM)
+        conversation, agy_pid, receipt = target
+        spawn_waiter(conversation, agy_pid, receipt, env)
 
 
 if __name__ == "__main__":
