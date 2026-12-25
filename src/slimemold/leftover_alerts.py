@@ -134,10 +134,6 @@ def complete_alerts(report: object) -> list[Alert] | None:
     return alerts
 
 
-def candidates(report: object, handled: AbstractSet[str]) -> list[Alert]:
-    return [alert for alert in complete_alerts(report) or () if alert.key not in handled]
-
-
 class ScanUnavailable(RuntimeError):
     def __init__(self, issue: str, message: str):
         super().__init__(message)

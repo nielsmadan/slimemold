@@ -979,8 +979,8 @@ def test_verified_dispatch_accounts_for_all_harnesses_and_only_their_launches(
 ) -> None:
     fleet.member(PI, Kind.PI, 20)
     baseline = fleet.inspect()
-    alerts = leftover_alerts.candidates(baseline, set())
-    assert len(alerts) == 1
+    alerts = leftover_alerts.complete_alerts(baseline)
+    assert len(alerts or ()) == 1
     assert baseline["findings"] == [
         {
             "id": finding_id("pi", 20),
@@ -1002,7 +1002,7 @@ def test_verified_dispatch_accounts_for_all_harnesses_and_only_their_launches(
     )
     report = fleet.inspect()
     assert report == baseline
-    assert leftover_alerts.candidates(report, set()) == alerts
+    assert leftover_alerts.complete_alerts(report) == alerts
     assert (
         (fleet.clock / dispatch.NAME).read_bytes(),
         files(fleet.database.parent),
@@ -1018,7 +1018,7 @@ def test_a_shared_handle_does_not_make_another_launch_part_of_dispatch(
     fleet.table[20] = process(20, START)
     launch_records.started(launch, launch_records.Member(Kind.PI, PI, 20, 20), fleet.table)
     baseline = fleet.inspect()
-    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    assert len(leftover_alerts.complete_alerts(baseline) or ()) == 1
     ready(dispatch_worker(fleet, monkeypatch, "pi"))
     assert fleet.inspect() == baseline
 
@@ -1073,7 +1073,7 @@ def test_dispatch_does_not_cover_conflicting_launch_evidence(
     path.rename(path.with_name(name)).write_text(json.dumps(row))
     report = fleet.inspect()
     assert (report["status"], report["issues"]) == ("partial", ["dispatch_identity_conflict"])
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 @pytest.mark.parametrize(
@@ -1136,7 +1136,7 @@ def test_an_invalid_dispatch_projection_withholds_leftover_alerts(
     monkeypatch.setattr(leftover_inventory, "read_snapshot", lambda *_args, **_kwargs: broken)
     result = fleet.inspect()
     assert result == {"status": "partial", "issues": ["dispatch_snapshot_invalid"], "findings": []}
-    assert leftover_alerts.candidates(result, set()) == []
+    assert leftover_alerts.complete_alerts(result) is None
 
 
 def test_a_pinned_worker_is_unresolved_until_readiness_is_answered(
@@ -1145,7 +1145,7 @@ def test_a_pinned_worker_is_unresolved_until_readiness_is_answered(
     worker = dispatch_worker(fleet, monkeypatch, "pi")
     report = fleet.inspect(now=worker.deadline + 1)
     assert (report["status"], report["issues"]) == ("partial", ["dispatch_start_unverified"])
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
     assert worker.check().state == "waiting"
     assert fleet.inspect() == report
     assert worker.answer().state == "ready"
@@ -1177,7 +1177,7 @@ def test_a_lost_start_without_live_evidence_leaves_unrelated_alerts_eligible(fle
     assert fleet.inspect() == baseline
     mark_start(fleet, attempt, "pi")
     assert fleet.inspect() == baseline
-    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    assert len(leftover_alerts.complete_alerts(baseline) or ()) == 1
 
 
 def test_another_codex_launch_is_not_claimed_by_a_start_marker(fleet: Fleet) -> None:
@@ -1189,7 +1189,7 @@ def test_another_codex_launch_is_not_claimed_by_a_start_marker(fleet: Fleet) -> 
     assert fleet.inspect(now=START + 119) == settling
     report = fleet.inspect()
     assert report == baseline
-    assert len(leftover_alerts.candidates(report, set())) == 1
+    assert len(leftover_alerts.complete_alerts(report) or ()) == 1
 
 
 @pytest.mark.parametrize("native", ["matched", "unknown"])
@@ -1212,8 +1212,8 @@ def test_possible_session_start_withholds_only_during_startup_grace(
         "partial",
         ["dispatch_start_unverified", "launch_settling"],
     )
-    assert leftover_alerts.candidates(report, set()) == []
-    assert len(leftover_alerts.candidates(fleet.inspect(now=NOW + 1), set())) == 2
+    assert leftover_alerts.complete_alerts(report) is None
+    assert len(leftover_alerts.complete_alerts(fleet.inspect(now=NOW + 1)) or ()) == 2
     fleet.table.pop(40)
     if kind is Kind.CLAUDE:
         fleet.table.pop(41)
@@ -1260,7 +1260,7 @@ def test_a_lone_codex_server_from_an_unpinned_start_alerts_after_grace(
         "status": "partial",
         "issues": ["dispatch_start_unverified", "incomplete_codex_launch", "launch_settling"],
     }
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
     fleet.table.pop(40)
     assert fleet.inspect() == report
     settled = fleet.inspect(now=NOW + 1)
@@ -1277,7 +1277,7 @@ def test_a_lone_codex_server_from_an_unpinned_start_alerts_after_grace(
         "processes": identities(41, started=NOW - 119),
     }
     assert findings[1:] == baseline["findings"]
-    assert len(leftover_alerts.candidates(settled, set())) == 2
+    assert len(leftover_alerts.complete_alerts(settled) or ()) == 2
     fleet.table.pop(41)
     assert fleet.inspect() == baseline
 
@@ -1298,7 +1298,7 @@ def test_a_later_terminal_extends_unpinned_startup_grace(fleet: Fleet) -> None:
     assert [finding["processes"] for finding in findings] == [
         identities(40, 41, started=NOW - 140) + identities(50, 51, started=NOW - 119)
     ]
-    assert len(leftover_alerts.candidates(mature, set())) == 1
+    assert len(leftover_alerts.complete_alerts(mature) or ()) == 1
 
 
 def test_a_settled_lone_server_uses_ordinary_binding_rules(fleet: Fleet) -> None:
@@ -1321,7 +1321,7 @@ def test_a_settled_lone_server_still_observes_normal_exit_grace(fleet: Fleet) ->
     assert [(entry["reason"], entry["processes"]) for entry in findings] == [
         ("ended", identities(40)),
     ]
-    assert len(leftover_alerts.candidates(report, set())) == 1
+    assert len(leftover_alerts.complete_alerts(report) or ()) == 1
 
 
 def test_a_settled_start_does_not_clear_another_incomplete_codex_cohort(fleet: Fleet) -> None:
@@ -1331,10 +1331,10 @@ def test_a_settled_start_does_not_clear_another_incomplete_codex_cohort(fleet: F
     fleet.member(other, Kind.CODEX_SERVER, 50)
     report = fleet.inspect()
     assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
     fleet.table.pop(50)
     fleet.table.pop(51)
-    assert len(leftover_alerts.candidates(fleet.inspect(), set())) == 1
+    assert len(leftover_alerts.complete_alerts(fleet.inspect()) or ()) == 1
 
 
 def test_a_settled_marker_does_not_explain_a_terminal_only_record(fleet: Fleet) -> None:
@@ -1342,7 +1342,7 @@ def test_a_settled_marker_does_not_explain_a_terminal_only_record(fleet: Fleet) 
     fleet.member(token, Kind.CODEX_TERMINAL, 40)
     report = fleet.inspect()
     assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 def test_a_settled_marker_does_not_explain_two_server_records_with_one_key(fleet: Fleet) -> None:
@@ -1351,7 +1351,7 @@ def test_a_settled_marker_does_not_explain_two_server_records_with_one_key(fleet
     fleet.member(token, Kind.CODEX_SERVER, 50)
     report = fleet.inspect()
     assert report == {"status": "partial", "issues": ["ambiguous_launch"], "findings": []}
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 @pytest.mark.parametrize(
@@ -1379,11 +1379,11 @@ def test_a_lone_server_needs_consistent_live_root_evidence(fleet: Fleet, root: s
     if root == "unreadable-tree":
         fleet.table[40] = process(40, START, 42)
     if root == "server-ancestor":
-        assert len(leftover_alerts.candidates(fleet.inspect(), set())) == 1
+        assert len(leftover_alerts.complete_alerts(fleet.inspect()) or ()) == 1
     else:
         report = fleet.inspect()
         assert (report["status"], report["issues"]) == ("partial", ["incomplete_codex_launch"])
-        assert leftover_alerts.candidates(report, set()) == []
+        assert leftover_alerts.complete_alerts(report) is None
 
 
 def test_expired_unpinned_start_still_checks_the_root_generation(
@@ -1403,7 +1403,7 @@ def test_expired_unpinned_start_still_checks_the_root_generation(
         "issues": ["dispatch_start_unverified"],
     }
     assert fleet.inspect(now=NOW + 1) == baseline
-    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    assert len(leftover_alerts.complete_alerts(baseline) or ()) == 1
     fleet.table[40] = process(40, NOW - 118)
     assert fleet.inspect() == baseline
 
@@ -1418,7 +1418,7 @@ def test_abandoned_readiness_leaves_exact_processes_alertable(
     assert worker.check().state == "waiting"
     pending = fleet.inspect(now=worker.deadline - 1)
     assert (pending["status"], pending["issues"]) == ("partial", ["dispatch_start_unverified"])
-    assert leftover_alerts.candidates(pending, set()) == []
+    assert leftover_alerts.complete_alerts(pending) is None
     if outcome == "failed":
         worker.people[0]["route"] = "not-a-uuid"
         assert worker.check().state == "failed"
@@ -1433,7 +1433,7 @@ def test_abandoned_readiness_leaves_exact_processes_alertable(
         (AGENT, "unbound", identities(20)),
         ("worker", "unbound", identities(*pids)),
     ]
-    assert len(leftover_alerts.candidates(report, set())) == 2
+    assert len(leftover_alerts.complete_alerts(report) or ()) == 2
     assert read_snapshot(fleet.clock) == before
 
 
@@ -1454,7 +1454,7 @@ def test_expired_readiness_with_unmatched_pins_withholds_alerts(
         path.rename(path.with_name(name)).write_text(json.dumps(row))
     report = fleet.inspect(now=worker.deadline)
     assert (report["status"], report["issues"]) == ("partial", ["dispatch_identity_conflict"])
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 def test_a_ready_codex_attempt_with_a_missing_terminal_child_is_partial(
@@ -1466,7 +1466,7 @@ def test_a_ready_codex_attempt_with_a_missing_terminal_child_is_partial(
     fleet.table.pop(111)
     report = fleet.inspect()
     assert report == {**original, "status": "partial", "issues": ["dispatch_exit_unverified"]}
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 @pytest.mark.parametrize("phase", ["finished", "expired"])
@@ -1522,7 +1522,7 @@ def test_cleared_codex_server_leaves_exact_terminal_pins_reportable_after_record
             }
         ],
     }
-    assert len(leftover_alerts.candidates(result, set())) == 1
+    assert len(leftover_alerts.complete_alerts(result) or ()) == 1
 
 
 def test_finished_attempt_with_no_live_pins_leaves_an_unrelated_alert_eligible(
@@ -1534,7 +1534,7 @@ def test_finished_attempt_with_no_live_pins_leaves_an_unrelated_alert_eligible(
     finish_worker(worker, monkeypatch)
     fleet.table.pop(worker.native)
     assert fleet.inspect() == baseline
-    assert len(leftover_alerts.candidates(baseline, set())) == 1
+    assert len(leftover_alerts.complete_alerts(baseline) or ()) == 1
 
 
 def test_an_end_record_and_a_still_live_ready_attempt_disagree(
@@ -1549,7 +1549,7 @@ def test_an_end_record_and_a_still_live_ready_attempt_disagree(
     launch_records.ended(launch, record, NOW - 10)
     result = fleet.inspect()
     assert result == {"status": "partial", "issues": ["dispatch_exit_unverified"], "findings": []}
-    assert leftover_alerts.candidates(result, set()) == []
+    assert leftover_alerts.complete_alerts(result) is None
 
 
 def test_verified_exit_requires_no_matching_live_pin(
@@ -1567,7 +1567,7 @@ def test_verified_exit_requires_no_matching_live_pin(
     fleet.table[111] = survivor
     result = fleet.inspect()
     assert (result["status"], result["issues"]) == ("partial", ["dispatch_exit_conflict"])
-    assert leftover_alerts.candidates(result, set()) == []
+    assert leftover_alerts.complete_alerts(result) is None
 
 
 def test_dispatch_appearing_mid_scan_withholds_alerts(
@@ -1584,7 +1584,7 @@ def test_dispatch_appearing_mid_scan_withholds_alerts(
     monkeypatch.setattr(leftover_inventory, "processes", start_store)
     result = fleet.inspect()
     assert result == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
-    assert leftover_alerts.candidates(result, set()) == []
+    assert leftover_alerts.complete_alerts(result) is None
 
 
 @pytest.mark.parametrize("change", ["revision", "incarnation", "unavailable"])
@@ -1604,7 +1604,7 @@ def test_final_dispatch_version_remains_opaque(
     monkeypatch.setattr(leftover_inventory, "read_version", lambda path: later)
     report = fleet.inspect()
     assert report == {"status": "partial", "issues": ["inventory_changed"], "findings": []}
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
 
 
 def test_damaged_dispatch_snapshot_is_partial_in_both_consumers(
@@ -1638,5 +1638,5 @@ def test_damaged_dispatch_snapshot_is_partial_in_both_consumers(
         fleet.directory, fleet.database, {"HOME": str(fleet.root), "PATH": "/usr/bin:/bin"}, 5
     )
     assert report == expected
-    assert leftover_alerts.candidates(report, set()) == []
+    assert leftover_alerts.complete_alerts(report) is None
     assert path.read_bytes() == before

@@ -22,6 +22,7 @@ from slimemold.alert_copies import (
     load,
     load_agents,
     notes,
+    read_ledger,
     save,
     untold,
 )
@@ -260,6 +261,15 @@ def test_a_ledger_another_run_holds_is_waited_for_only_until_the_deadline(tmp_pa
         claim(tmp_path, "fault", "alder", lambda: NOW, 0.3)
     assert 0.3 <= time.monotonic() - began < 5
     assert claim(tmp_path, "fault", "alder", lambda: NOW, 0) == Claim("new")
+
+
+def test_the_ledger_is_read_only_while_no_other_run_can_replace_it(tmp_path: Path) -> None:
+    claim(tmp_path, "fault", "alder", lambda: NOW, 0)
+    began = time.monotonic()
+    with lock(tmp_path / LOCK), pytest.raises(BlockingIOError):
+        read_ledger(tmp_path, 0.3)
+    assert 0.3 <= time.monotonic() - began < 5
+    assert read_ledger(tmp_path, 0) == (Copy("fault", "alder", NOW),)
 
 
 def test_copies_are_forgotten_after_the_time_they_are_remembered(tmp_path: Path) -> None:
