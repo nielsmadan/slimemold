@@ -12,9 +12,9 @@ from slimemold.cli import main
 from slimemold.clock_io import Services
 from slimemold.digest import (
     MESSAGE_LIMIT,
-    Backlog,
-    Progress,
     Sources,
+    TaskBoard,
+    done_part,
     draft,
     load_settings,
     waiting_part,
@@ -107,7 +107,7 @@ def digest_of(waits: Waits, sources: Sources | None = None) -> str:
     assert settings is not None
     now = datetime.fromtimestamp(waits.clock)
     listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
-    progress = draft(settings, None, sources or Sources({}, None, {}, waiting=listed), now)
+    progress = draft(settings, None, sources or Sources({}, waiting=listed), now)
     assert progress.pending is not None
     return progress.pending.text
 
@@ -420,8 +420,6 @@ def test_a_list_too_long_for_the_message_is_cut_and_counted(waits: Waits) -> Non
     backlog = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
     updates = {"o/project": Entry(NOW, (Leftover("o/project", 99, "major"),))}
     crowded = Sources(
-        {f"/watched/{n}": ["new.md"] for n in range(9)},
-        None,
         {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(9)},
         updates=updates,
         waiting=backlog,
@@ -445,31 +443,10 @@ def test_a_short_list_leaves_the_other_parts_whole(waits: Waits) -> None:
     notes = {"sample": "## Next\n" + "work " * 80}
     listed = waiting.current(waits.fleet.root / "poll.toml", waits.fleet.state, waits.clock)
 
-    with_list = digest_of(waits, Sources({}, None, notes, waiting=listed))
-    without = digest_of(waits, Sources({}, None, notes))
+    with_list = digest_of(waits, Sources(notes, waiting=listed))
+    without = digest_of(waits, Sources(notes))
 
     assert with_list.split("\n\n")[2] == without.split("\n\n")[1]
-
-
-def test_finished_tasks_the_list_pushes_out_are_held_for_the_next_digest(waits: Waits) -> None:
-    waits.answer = Requests(tuple(requested(n) for n in range(1, 31)))
-    waits.poll()
-    root = waits.fleet.root
-    source = str(root / "backlog.md")
-    (root / "digest.toml").write_text(f'room = "digest"\nat = "00:00"\nbacklog = "{source}"\n')
-    settings = load_settings(root / "digest.toml", root)
-    assert settings is not None
-    done = tuple(f"Finished {n:02} {'x' * 90}" for n in range(30))
-    listed = waiting.current(root / "poll.toml", waits.fleet.state, waits.clock)
-    sources = Sources({}, Backlog(done, ()), {}, waiting=listed)
-    progress = Progress(None, {source: []})
-
-    pending = draft(settings, progress, sources, datetime.fromtimestamp(waits.clock)).pending
-
-    assert pending is not None
-    shown = [title for title in done if title in pending.text]
-    assert 0 < len(shown) < len(done)
-    assert pending.seen[source] == shown
 
 
 def test_a_list_collected_for_another_maintainer_is_not_shown(waits: Waits) -> None:
@@ -494,7 +471,7 @@ def test_an_update_in_the_list_is_not_repeated_under_updates(waits: Waits) -> No
         )
     }
 
-    text = digest_of(waits, Sources({}, None, {}, updates=updates, waiting=listed))
+    text = digest_of(waits, Sources({}, updates=updates, waiting=listed))
 
     assert "Dependency updates waiting for you:\nproject: #98 (major version)" in text
 
@@ -606,11 +583,12 @@ def test_wake_problems_stay_whole_beside_any_list(waits: Waits, count: int) -> N
         waiting.Item("pull", f"o/project#{n}", "Change " * 9, since=utc(NOW)) for n in range(count)
     ]
     notices = tuple(f"Wake of agent-{n} failed. {'x' * 85}" for n in range(2))
-    backlog = Backlog(tuple(f"Done {n}" for n in range(30)), tuple(["1. Open task"] * 40))
+    tasks = TaskBoard(
+        done_part(tuple(f"Done {n}" for n in range(30)))[0], tuple(["1. Open task"] * 40)
+    )
     sources = Sources(
-        {},
-        backlog,
         {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(6)},
+        tasks=tasks,
         recovery_notices=notices,
         waiting=waiting.listing(True, [], items),
     )

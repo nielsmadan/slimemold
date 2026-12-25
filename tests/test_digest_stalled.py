@@ -241,10 +241,10 @@ def test_a_key_that_became_ambiguous_is_not_shown(
 def test_unencodable_task_uid_does_not_hide_unrelated_digest_sections(daily: DigestClock) -> None:
     assert daily.run() == 0
     daily.tasks(daily.item(1), daily.item(2, uid="\ud800"))
-    backlog = daily.config.with_name("backlog.md")
-    backlog.write_text("## Done\n\n## Open\n1. **Other work**\n")
+    notes = daily.config.with_name("notes.md")
+    notes.write_text("## Next\n\nOther work\n")
     with daily.digest_config.open("a") as config:
-        config.write(f"backlog = {json.dumps(str(backlog))}\n")
+        config.write(f"[next]\nsample = {json.dumps(str(notes))}\n")
     daily.now += DAY
     delivered = daily.nudge()
     assert "Stalled tasks could not be read." in delivered
