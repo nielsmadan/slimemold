@@ -155,7 +155,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
             or current.rejection is not None
         ):
             return result
-        return super()._advance(current)
+        return self._advance(current)
 
     def _advance(self, state: State) -> Result:
         # Rows committed by an interrupted call finish claims.json without the worker.

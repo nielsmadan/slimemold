@@ -945,3 +945,41 @@ def test_paused_retry_repeating_already_merged_shared_pull_never_writes_claims_f
 
     assert task.claim()["state"] == "claimed"
     assert not path.exists()
+
+
+@pytest.mark.parametrize("concurrent_change", ["rejected", "settled"])
+def test_concurrent_rejection_or_settlement_during_github_check_refuses_to_write(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch, concurrent_change: str
+) -> None:
+    task.merge(PULL)
+    task.ask()
+    task.worker(task.line(PULL))
+    real = github.post
+
+    def mutate_exchange(body: bytes, token: str) -> bytes:
+        answer = real(body, token)
+        with transaction(task.directory, initialize=False) as db:
+            if concurrent_change == "rejected":
+                db.execute(
+                    "UPDATE attempt_origin_claim_exchanges SET rejection=? WHERE attempt_id=?",
+                    ("rejected concurrently", task.attempt),
+                )
+            else:
+                db.execute(
+                    "UPDATE attempt_origin_claim_exchanges SET recorded=1 WHERE attempt_id=?",
+                    (task.attempt,),
+                )
+        return answer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(github, "post", mutate_exchange)
+        waiting = task.claim()
+    assert (waiting["state"], waiting["detail"]) == ("waiting", "claim exchange changed; retry")
+    assert task.held() == {}
+    with transaction(task.directory, initialize=False, read_only=True) as db:
+        row = db.execute(
+            "SELECT rejection, recorded FROM attempt_origin_claim_exchanges WHERE attempt_id=?",
+            (task.attempt,),
+        ).fetchone()
+    expected = ("rejected concurrently", None) if concurrent_change == "rejected" else (None, 1)
+    assert row == expected
