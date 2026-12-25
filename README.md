@@ -1447,6 +1447,16 @@ on stderr if it has no record of the session, has problems or cannot be read (fo
 Claude), or for Claude and Pi what the report shows it is waiting on (an active turn, running
 subagents or an idle wait).
 
+For a finished Claude worker whose close has stayed `requested` across clock runs for ten
+minutes (`attempt_close_nudges.first_seen_at`), `clock-nudge` checks that the pinned processes,
+callboard handle, and HooklineSinker session are still alive and idle with no running subagents,
+then sends one session-only Bellhop message (`--from slimemold-clock`) asking it to do nothing
+and end its turn so the host receives a fresh `Stop` and `idle_prompt`. It runs after alerts
+and the digest within a bounded per-run budget, sends at most once per finish receipt, keeps
+the same key (`close-<finish_receipt>`) when the send outcome is unknown, rotates the key after
+a definite rejection up to three attempts before giving up, and leaves existing dispatch tables
+unchanged so older builds still read the store.
+
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
 pinned process and native session before requesting its own graceful shutdown. A dispatched
 Pi spore stays in its original native session. Pi declines in-process switches and forks for

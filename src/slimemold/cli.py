@@ -21,6 +21,7 @@ from slimemold import (
     alert_copies,
     attach_start,
     attempt_accept,
+    attempt_close_nudge,
     attempt_drop,
     attempt_finish,
     attempt_origin,
@@ -107,7 +108,14 @@ from slimemold.alerts import (
 from slimemold.alerts import lock as alerts_lock
 from slimemold.attempt_snapshot import read_snapshot, read_version
 from slimemold.bindings import BINDINGS_FILE, binding_store
-from slimemold.clock_io import BOARD_SECONDS, ServiceError, Services, child_environment, inventory
+from slimemold.clock_io import (
+    BOARD_SECONDS,
+    JSON,
+    ServiceError,
+    Services,
+    child_environment,
+    inventory,
+)
 from slimemold.digest import (
     DigestSettings,
     Pending,
@@ -962,6 +970,7 @@ def run_clock(args: argparse.Namespace) -> int:
         if policy_error is None:
             send_digest(paths, datetime.now())
             deliver_resource_findings(paths)
+        deliver_close_nudges(paths)
     copy_faults(
         paths,
         faults,
@@ -1221,6 +1230,29 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         to_stderr(json.dumps({"event": "digest", "status": "task-memory-unreadable", "key": key}))
     reported = pending.seen if delivered else progress.seen
     save_progress(state, Progress(today, reported))
+
+
+def deliver_close_nudges(paths: ClockPaths) -> None:
+    if service_policy.installed_start_decision().decision != "allowed":
+        return
+    deadline = time.monotonic() + attempt_close_nudge.STEP_TIMEOUT
+
+    def call(args: tuple[str, ...]) -> JSON:
+        remaining = max(0.1, min(12.0, deadline - time.monotonic()))
+        return attempt_readiness.session_command(args, env=paths.env, timeout=remaining)
+
+    def log(message: str) -> None:
+        to_stderr(json.dumps({"event": "close-nudge", "status": "error", "error": message}))
+
+    try:
+        attempt_close_nudge.nudge_pending_closes(
+            paths.state_dir,
+            call,
+            timeout=attempt_close_nudge.STEP_TIMEOUT,
+            log=log,
+        )
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        to_stderr(json.dumps(error_event("close-nudge", exc)))
 
 
 def send_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
