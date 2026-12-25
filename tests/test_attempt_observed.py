@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -7,7 +8,8 @@ import pytest
 
 from origin_seed import PROCESS, SESSION, seed
 from slimemold import agy_transcript
-from slimemold.attempt_observed import Controller
+from slimemold.attempt_observed import Controller, load_state
+from slimemold.attempt_readiness import LATE_RECOVERY_GRACE, UnreadableReport
 from slimemold.attempt_receipt import Failure, Progress
 from slimemold.clock_io import JSON
 from slimemold.dispatch import Request, begin_attempt, record_request, transaction
@@ -45,7 +47,7 @@ class Case:
         self.problems: list[str] = []
         self.checked_status = False
         self.path_on_status: str | None = None
-        self.join_row = {"kind": "agent", "handle": self.handle, "route": SESSION}
+        self.join_row: JSON = {"kind": "agent", "handle": self.handle, "route": SESSION}
         self.session = {"id": SESSION, "transcriptPath": str(self.path)}
         self.process: JSON = {"pid": PROCESS.pid, "startedAt": PROCESS_START}
         self.report_row = {
@@ -417,6 +419,10 @@ def test_original_report_is_required_at_credit(case: Case, variant: str) -> None
             case.report_row["remoteHost"] = "remote"
         case "late-path":
             case.path_on_status = str(case.path.with_suffix(".old"))
+    if variant == "problems":
+        with pytest.raises(UnreadableReport):
+            case.run()
+        return
     result = case.run()
     assert (result.state, result.exchange.answered) == ("waiting", False)
 
@@ -433,7 +439,8 @@ def test_fresh_confirmed_receipt_for_exact_id(case: Case) -> None:
     assert case.run().exchange.delivered
     case.tail(*case.turn(sent.exchange.challenge))
     case.receipt_warning = True
-    assert case.run().state == "waiting"
+    with pytest.raises(UnreadableReport):
+        case.run()
     case.receipt_warning = False
     case.status = "sent"
     assert case.run().state == "waiting"
@@ -452,7 +459,12 @@ def test_observation_leaves_dispatch_writable_and_discards_stale_results(case: C
         if cmd[:2] == ("bellhop", "status"):
             paused.set()
             assert release.wait(5)
-            return None
+            return {
+                "schema_version": 1,
+                "status": "ok",
+                "warnings": [],
+                "messages": [case.message(MID, "sent")],
+            }
         return case.call(cmd, budget)
 
     def other_attempt() -> bool:
@@ -477,15 +489,80 @@ def test_observation_leaves_dispatch_writable_and_discards_stale_results(case: C
 
 
 def test_send_returning_after_deadline_retains_id_without_answering(case: Case) -> None:
+    case.status = "sent"
     case.expire_on_send = True
+    waiting = case.run()
+    grace_end = case.deadline + LATE_RECOVERY_GRACE
+    assert (
+        waiting.state,
+        waiting.exchange.failure,
+        waiting.exchange.message_id,
+        waiting.deadline,
+    ) == (
+        "waiting",
+        None,
+        MID,
+        grace_end,
+    )
+    assert (waiting.exchange.delivered, waiting.exchange.answered) == (False, False)
+    case.now = grace_end
     result = case.run()
     assert (result.state, result.exchange.failure, result.exchange.message_id) == (
         "failed",
         Failure.DEADLINE,
         MID,
     )
-    assert (result.exchange.delivered, result.exchange.answered) == (False, False)
     assert case.run() == result
+
+
+@pytest.mark.parametrize("kind", ["error", "none", "warnings"])
+def test_unreadable_send_across_deadline_retries_and_recovers_as_ready(
+    case: Case, kind: str
+) -> None:
+    unreadable = True
+
+    def call(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        if unreadable and cmd[:2] == ("bellhop", "send"):
+            if kind == "error":
+                raise TimeoutError("bellhop send timed out")
+            if kind == "none":
+                return None
+            data = case.call(cmd, budget)
+            assert data is not None
+            return data | {"warnings": ["transient warning"]}
+        return case.call(cmd, budget)
+
+    controller = Controller(case.directory, case.app, call, lambda: case.now)
+    case.now = case.deadline - 2
+    if kind == "none":
+        first = controller.step(case.attempt)
+        assert first.state == "waiting" and first.exchange.message_id is None
+    else:
+        with pytest.raises(UnreadableReport):
+            controller.step(case.attempt)
+    case.now = case.deadline + 3
+    with pytest.raises(UnreadableReport):
+        controller.step(case.attempt)
+
+    unreadable = False
+    sent = controller.step(case.attempt)
+    assert (sent.state, sent.exchange.message_id) == ("waiting", MID)
+    case.tail(*case.turn(sent.exchange.challenge))
+    assert controller.step(case.attempt).state == "ready"
+
+
+def test_controller_cut_off_after_pinning_cursor_recovers_past_deadline(case: Case) -> None:
+    controller = Controller(case.directory, case.app, case.call, lambda: case.now)
+    with transaction(case.directory, initialize=False) as db:
+        before = load_state(db, case.attempt)
+    current, send = controller.reconcile(before, controller.observe(before))
+    assert send is not None and current.prompt.cursor is not None
+
+    case.now = case.deadline + 5
+    sent = case.run()
+    assert (sent.state, sent.exchange.message_id) == ("waiting", MID)
+    case.tail(*case.turn(sent.exchange.challenge))
+    assert case.run().state == "ready"
 
 
 def test_failed_origin_cannot_start_an_exchange(case: Case) -> None:
@@ -500,12 +577,260 @@ def test_failed_origin_cannot_start_an_exchange(case: Case) -> None:
 
 
 def test_deadline_is_checked_again_after_evidence(case: Case) -> None:
-    case.tail(*case.turn(case.run().exchange.challenge))
-    case.expire_on_recheck = True
-    result = case.run()
+    case.status = "sent"
+    case.run()
+
+    def expire_on_status(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        result = case.call(cmd, budget)
+        if cmd[:2] == ("bellhop", "status"):
+            case.now = case.deadline
+        return result
+
+    controller = Controller(case.directory, case.app, expire_on_status, lambda: case.now)
+    result = controller.step(case.attempt)
     assert (result.state, result.exchange.failure, result.deadline) == (
         "failed",
         Failure.DEADLINE,
         DEADLINE,
     )
-    assert case.run() == result
+    assert controller.step(case.attempt) == result
+
+
+def test_already_failed_attempt_stays_failed_with_unreadable_report(case: Case) -> None:
+    case.join_row["route"] = None
+    case.now = case.deadline + 5
+    failed = case.run()
+    assert (failed.state, failed.exchange.failure) == ("failed", Failure.DEADLINE)
+
+    def unreadable(_cmd: tuple[str, ...], _budget: float) -> JSON | None:
+        raise TimeoutError("timed out")
+
+    controller = Controller(case.directory, case.app, unreadable, lambda: case.now)
+    assert controller.step(case.attempt) == failed
+
+
+def test_running_late_grace_window_is_not_extended(case: Case) -> None:
+    case.report_row["running"] = False
+    assert case.run().state == "waiting"
+
+    case.now = case.deadline + 5
+    case.report_row["running"] = True
+    case.status = "sent"
+    joined_late = case.run()
+    grace_end = int(case.now) + LATE_RECOVERY_GRACE
+    assert (joined_late.state, joined_late.deadline) == ("waiting", grace_end)
+
+    case.now = grace_end - 10
+    case.status = "confirmed"
+    confirmed = case.run()
+    assert (confirmed.state, confirmed.exchange.delivered, confirmed.deadline) == (
+        "waiting",
+        True,
+        grace_end,
+    )
+
+    case.now = grace_end
+    failed = case.run()
+    assert (failed.state, failed.exchange.failure, failed.deadline) == (
+        "failed",
+        Failure.DEADLINE,
+        grace_end,
+    )
+
+
+def _unreadable_call(
+    case: Case, service: str, failure_kind: str, active: list[bool]
+) -> Callable[[tuple[str, ...], float], JSON | None]:
+    def call(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        if active[0] and cmd[0] == service:
+            if failure_kind == "none":
+                return None
+            data = case.call(cmd, budget)
+            assert data is not None
+            if failure_kind == "warnings":
+                return data | {"warnings": ["transient warning"]}
+            return data | {"problems": ["unrelated session problem"]}
+        return case.call(cmd, budget)
+
+    return call
+
+
+def _step_unreadable_past_deadline(controller: Controller, case: Case, active: list[bool]) -> None:
+    case.now = case.deadline + 5
+    active[0] = True
+    with pytest.raises(UnreadableReport):
+        controller.step(case.attempt)
+    active[0] = False
+
+
+def _run_unreadable_joined_after(
+    controller: Controller, case: Case, service: str, active: list[bool]
+) -> None:
+    saved_join = case.join_row.copy()
+    if service == "hooklinesinker":
+        case.report_row["running"] = False
+    else:
+        case.join_row["route"] = None
+    assert controller.step(case.attempt).state == "waiting"
+    if service != "bellhop":
+        _step_unreadable_past_deadline(controller, case, active)
+    else:
+        case.now = case.deadline + 5
+    case.join_row.update(saved_join)
+    case.report_row["running"] = True
+    if service == "bellhop":
+        _step_unreadable_past_deadline(controller, case, active)
+    sent = controller.step(case.attempt)
+    assert sent.state == "waiting" and sent.exchange.message_id == MID
+    case.tail(*case.turn(sent.exchange.challenge))
+    assert controller.step(case.attempt).state == "ready"
+
+
+@pytest.mark.parametrize(
+    ("service", "failure_kind"),
+    [
+        ("callboard", "warnings"),
+        ("callboard", "none"),
+        ("hooklinesinker", "problems"),
+        ("hooklinesinker", "none"),
+        ("bellhop", "warnings"),
+        ("bellhop", "none"),
+    ],
+)
+@pytest.mark.parametrize(
+    "phase",
+    ["joined-before", "joined-after", "confirmed-after", "answered-after"],
+)
+def test_unreadable_report_across_deadline_recovers_as_ready(
+    case: Case, service: str, failure_kind: str, phase: str
+) -> None:
+    active = [False]
+    controller = Controller(
+        case.directory,
+        case.app,
+        _unreadable_call(case, service, failure_kind, active),
+        lambda: case.now,
+    )
+
+    if phase == "joined-after":
+        _run_unreadable_joined_after(controller, case, service, active)
+        return
+
+    if phase == "joined-before":
+        case.status = "sent"
+        sent = controller.step(case.attempt)
+        assert sent.state == "waiting" and sent.exchange.message_id == MID
+        _step_unreadable_past_deadline(controller, case, active)
+        case.status = "confirmed"
+    elif phase == "confirmed-after":
+        case.status = "sent"
+        sent = controller.step(case.attempt)
+        assert sent.state == "waiting" and not sent.exchange.delivered
+        _step_unreadable_past_deadline(controller, case, active)
+        case.status = "confirmed"
+        confirmed = controller.step(case.attempt)
+        assert (confirmed.state, confirmed.exchange.delivered) == ("waiting", True)
+    else:
+        sent = controller.step(case.attempt)
+        assert controller.step(case.attempt).exchange.delivered
+        _step_unreadable_past_deadline(controller, case, active)
+
+    case.tail(*case.turn(sent.exchange.challenge))
+    assert controller.step(case.attempt).state == "ready"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["not-joined", "route-mismatch", "receipt-mismatch", "dead-process"],
+)
+def test_reliable_failure_after_deadline_fails_at_once(case: Case, variant: str) -> None:
+    if variant in ("not-joined", "route-mismatch"):
+        if variant == "not-joined":
+            case.join_row["route"] = None
+        else:
+            case.join_row["route"] = "other"
+        case.now = case.deadline + 5
+        result = case.run()
+        expected = Failure.DEADLINE if variant == "not-joined" else Failure.JOIN
+        assert (result.state, result.exchange.failure) == ("failed", expected)
+    elif variant == "receipt-mismatch":
+        case.status = "sent"
+        case.run()
+        case.now = case.deadline + 5
+        case.status = "confirmed"
+        case.status_id = "bh_aaaaaaaaaaaa"
+        result = case.run()
+        assert (result.state, result.exchange.failure) == ("failed", Failure.ID)
+    else:
+        case.report_row["running"] = False
+        case.now = case.deadline + 5
+        result = case.run()
+        assert (result.state, result.exchange.failure) == ("failed", Failure.DEADLINE)
+
+
+def test_longest_chain_ends_in_failure(case: Case) -> None:
+    unreadable = False
+
+    def call(cmd: tuple[str, ...], budget: float) -> JSON | None:
+        if unreadable and cmd == ("hooklinesinker", "sessions", "--json"):
+            return None
+        return case.call(cmd, budget)
+
+    controller = Controller(case.directory, case.app, call, lambda: case.now)
+    case.report_row["running"] = False
+    assert controller.step(case.attempt).state == "waiting"
+
+    case.now = case.deadline + 5
+    unreadable = True
+    with pytest.raises(UnreadableReport):
+        controller.step(case.attempt)
+
+    unreadable = False
+    case.report_row["running"] = True
+    case.status = "sent"
+    joined_late = controller.step(case.attempt)
+    assert joined_late.state == "waiting"
+    first_grace_end = int(case.now) + LATE_RECOVERY_GRACE
+
+    case.now = first_grace_end - 1
+    assert controller.step(case.attempt).state == "waiting"
+
+    case.now = first_grace_end + 5
+    unreadable = True
+    with pytest.raises(UnreadableReport):
+        controller.step(case.attempt)
+
+    unreadable = False
+    case.status = "confirmed"
+    confirmed_late = controller.step(case.attempt)
+    assert (confirmed_late.state, confirmed_late.exchange.delivered) == ("waiting", True)
+    second_grace_end = int(case.now) + LATE_RECOVERY_GRACE
+
+    case.now = second_grace_end - 1
+    assert controller.step(case.attempt).state == "waiting"
+
+    case.now = second_grace_end
+    failed = controller.step(case.attempt)
+    assert (failed.state, failed.exchange.failure) == ("failed", Failure.DEADLINE)
+
+
+def test_old_insert_without_column_names_still_succeeds_after_grace(case: Case) -> None:
+    case.report_row["running"] = False
+    assert case.run().state == "waiting"
+    case.now = case.deadline + 5
+    case.report_row["running"] = True
+    case.status = "sent"
+    assert case.run().deadline == int(case.now) + LATE_RECOVERY_GRACE
+
+    receipt = record_request(case.directory, Request("fixture", "other", "lead", "native", "Other"))
+    other = begin_attempt(case.directory, receipt).id
+    with transaction(case.directory, initialize=False) as db:
+        db.execute(
+            "INSERT INTO attempt_origin_starts(attempt_id,agent,harness,launch_id,deadline) "
+            "VALUES (?,?,?,?,?)",
+            (other, f"spore-{other}", "antigravity", other, case.deadline + 100),
+        )
+        db.execute(
+            "INSERT INTO attempt_receipt_exchanges VALUES (?,?,NULL,'unknown',0,0,NULL)",
+            (other, "a" * 32),
+        )

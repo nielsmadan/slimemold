@@ -38,6 +38,8 @@ Once `spore start RECEIPT --wait` reports ready, Slime Mold sends the worker one
 
 If `spore start --wait` reports a native observation timeout, retry with the same dispatch receipt. The retry checks the existing attempt; it does not relaunch the worker, extend its original deadline, or resend a startup check whose Bellhop message ID was saved.
 
+When Callboard, Bellhop, or HooklineSinker cannot be relied on (warnings, problems, an error, or no answer), no failure is recorded even if the deadline has passed: without `--wait` `spore start` exits `1`, and `--wait` keeps retrying for a short grace window past the deadline before exiting `3` with a message naming what could not be read. In both cases the attempt stays `waiting`, so retry `spore start` with the same dispatch receipt once the service clears; a late reliable join or late delivery confirmation grants a short window to answer. A reliable mismatch or dead process past the deadline still fails immediately with exit `1`.
+
 Before rolling back to a build that predates configured Antigravity startup, remove `[antigravity_spore]` from `slimemold/config.toml`. Older builds reject the section and cannot resume a configured Antigravity attempt.
 
 ## Configured diagnosis and exit

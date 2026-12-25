@@ -10,12 +10,13 @@ from uuid import uuid4
 import pytest
 
 from origin_seed import PROCESS, SESSION
-from slimemold import agy_transcript
+from slimemold import agy_transcript, attempt_origin_exchange
 from slimemold import attempt_origin_finish as finish
 from slimemold import attempt_origin_shutdown as shutdown
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_drop import record_drop
 from slimemold.attempt_finish import origin_finish_receipt
+from slimemold.attempt_observed import send_command
 from slimemold.attempt_origin_exchange import EXCHANGE_SECONDS, ObservedReport, State
 from slimemold.attempt_receipt import Exchange
 from slimemold.clock_io import JSON
@@ -616,3 +617,22 @@ def test_in_flight_report_cannot_replace_the_first_receipt(
         else:
             assert in_flight.result(timeout=4) == result
     assert origin.receipt() == result.receipt
+
+
+def test_finish_sends_nothing_when_deadline_passes_before_send(
+    origin: FinishedOrigin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin.enter()
+    origin.accept()
+    build_send = send_command
+
+    def cross_deadline(key: str, session: str, body: str) -> tuple[str, ...]:
+        origin.now += EXCHANGE_SECONDS
+        return build_send(key, session, body)
+
+    monkeypatch.setattr(attempt_origin_exchange, "send_command", cross_deadline)
+    result = origin.step()
+    assert (result.state, result.detail) == ("failed", "finish exchange deadline expired")
+    assert not any(
+        cmd[:2] == ("bellhop", "send") and cmd[3].startswith("finish-") for cmd in origin.commands
+    )

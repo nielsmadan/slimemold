@@ -275,8 +275,19 @@ def saved_deadline(directory: Path, receipt: str) -> int | None:
         row = db.execute("SELECT attempt_id FROM attempts WHERE receipt=?", (receipt,)).fetchone()
         if row is None:
             return None
-        exchange = saved_exchange(db, row[0])
-        return exchange.deadline if exchange is not None else None
+        attempt_id = row[0]
+        exchange = saved_exchange(db, attempt_id)
+        if exchange is not None:
+            return exchange.deadline
+        if table_exists(db, "attempt_receipt_deadlines"):
+            found = db.execute(
+                "SELECT deadline FROM attempt_receipt_deadlines WHERE attempt_id=?",
+                (attempt_id,),
+            ).fetchone()
+            if found is not None:
+                return int(found[0])
+        origin = attempt_origin.stored(db, attempt_id)
+        return origin.deadline if origin is not None else None
     return None
 
 

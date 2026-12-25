@@ -7,6 +7,7 @@ from pathlib import Path
 from slimemold import agy_transcript
 from slimemold.agy_transcript import Cursor
 from slimemold.attempt_origin import OriginStart
+from slimemold.attempt_readiness import LATE_RECOVERY_GRACE, UnreadableReport, require_clean
 from slimemold.attempt_receipt import (
     Exchange,
     Failure,
@@ -21,6 +22,8 @@ from slimemold.attempt_receipt import (
     message,
     origin_for,
     progress,
+    require_board,
+    require_message,
     save,
 )
 from slimemold.clock_io import JSON, rows
@@ -81,8 +84,10 @@ def load_prompt(db: sqlite3.Connection, origin: OriginStart) -> tuple[Exchange, 
     if row is not None and exchange is not None:
         body, reply, path, device, inode, length, digest = row
         cursor = Cursor(Path(path), device, inode, length, digest) if path is not None else None
+        if exchange.deadline is None:
+            exchange = replace(exchange, deadline=origin.deadline)
         return exchange, Prompt(body, reply, cursor)
-    exchange = create_exchange(db, origin.attempt)
+    exchange = create_exchange(db, origin.attempt, deadline=origin.deadline)
     reply = f"STARTUP_ANSWER {origin.key[0]} {exchange.challenge}"
     body = (
         f"Startup check for {origin.key[0]}. "
@@ -184,10 +189,34 @@ def original_row(
     return row if matched else None
 
 
-def expired(origin: OriginStart, now: float) -> Failure | None:
+def require_hooklinesinker(report: JSON | None) -> JSON:
+    if report is None:
+        raise UnreadableReport("hooklinesinker sessions returned no response")
+    if type(report.get("protocol")) is not int or report["protocol"] != 1:
+        raise UnreadableReport("hooklinesinker sessions: unsupported protocol")
+    problems = report.get("problems")
+    if not isinstance(problems, list):
+        raise UnreadableReport("hooklinesinker sessions: no problem list")
+    require_clean("hooklinesinker sessions", "problems", problems)
+    try:
+        rows(report, "sessions")
+    except ValueError as exc:
+        raise UnreadableReport(str(exc)) from exc
+    return report
+
+
+def effective_deadline(origin: OriginStart, exchange: Exchange) -> int:
+    return exchange.deadline if exchange.deadline is not None else origin.deadline
+
+
+def with_late_grace(deadline: int, now: float) -> int:
+    return int(now) + LATE_RECOVERY_GRACE if now >= deadline else deadline
+
+
+def expired(origin: OriginStart, exchange: Exchange, now: float) -> Failure | None:
     if origin.failure is not None:
         return Failure.ORIGIN
-    return Failure.DEADLINE if now >= origin.deadline else None
+    return Failure.DEADLINE if now >= effective_deadline(origin, exchange) else None
 
 
 def observed_receipt(
@@ -212,40 +241,66 @@ class Controller:
         remaining = deadline - self.clock()
         return self.call(args, min(4, remaining)) if remaining > 0 else None
 
+    def request_startup(self, deadline: int, args: tuple[str, ...]) -> JSON | None:
+        remaining = deadline - self.clock()
+        budget = min(4.0, remaining) if remaining > 0 else 4.0
+        try:
+            return self.call(args, budget)
+        except UnreadableReport:
+            raise
+        except (OSError, TypeError, ValueError) as exc:
+            raise UnreadableReport(str(exc)) from exc
+
     def bound(self, origin: OriginStart, path: Path, *, finish_deadline: int | None = None) -> bool:
-        deadline = origin.deadline if finish_deadline is None else finish_deadline
-        board = self.request(deadline, ("callboard", "who", "--json"))
+        if finish_deadline is not None:
+            board = self.request(finish_deadline, ("callboard", "who", "--json"))
+            if not joined(origin, board):
+                return False
+            report = self.request(finish_deadline, ("hooklinesinker", "sessions", "--json"))
+            return (
+                report is not None
+                and original_row(origin, report, path, unique_pid=True) is not None
+            )
+        board = self.request_startup(origin.deadline, ("callboard", "who", "--json"))
+        require_board(board)
         if not joined(origin, board):
             return False
-        report = self.request(deadline, ("hooklinesinker", "sessions", "--json"))
+        report = self.request_startup(origin.deadline, ("hooklinesinker", "sessions", "--json"))
+        require_hooklinesinker(report)
         return (
-            report is not None
-            and original_row(origin, report, path, unique_pid=finish_deadline is not None)
-            is not None
+            report is not None and original_row(origin, report, path, unique_pid=False) is not None
         )
 
     def inspect(self, origin: OriginStart, exchange: Exchange, prompt: Prompt) -> Exchange:
         mid, cursor = exchange.message_id, prompt.cursor
         if mid is None or cursor is None:
             return exchange
-        receipt = self.request(origin.deadline, ("bellhop", "status", mid, "--json"))
+        deadline = effective_deadline(origin, exchange)
+        receipt = self.request_startup(deadline, ("bellhop", "status", mid, "--json"))
+        msg = require_message(receipt, sends=False)
+        if msg.get("state") not in ("pending", "sending", "sent", "confirmed", "failed"):
+            raise UnreadableReport("unexpected startup message state")
         fresh = observed_receipt(origin, replace(exchange, delivered=False), receipt)
-        if not fresh.delivered:
+        if fresh.failure is not None or not fresh.delivered:
             return fresh
+        if not exchange.delivered and not exchange.answered:
+            fresh = replace(fresh, deadline=with_late_grace(deadline, self.clock()))
         current = agy_transcript.snapshot(cursor.path)
         envelope = f"[bellhop {mid} from {SENDER}] {prompt.body}"
         if current is None or not agy_transcript.answered(
             current.suffix(cursor), envelope, prompt.reply
         ):
             return fresh
-        if not self.bound(origin, cursor.path) or agy_transcript.snapshot(cursor.path) != current:
+        if not self.bound(origin, cursor.path):
+            return replace(fresh, deadline=deadline)
+        if agy_transcript.snapshot(cursor.path) != current:
             return fresh
         return replace(fresh, answered=True)
 
     def observe(self, state: State) -> Observation:
         origin, exchange, prompt = state.origin, state.exchange, state.prompt
         session = origin.session
-        if session is None or origin.process is None or expired(origin, self.clock()):
+        if session is None or origin.process is None or origin.failure is not None:
             return Observation(exchange)
         path = agy_transcript.transcript_path(self.app_home, session)
         try:
@@ -262,7 +317,12 @@ class Controller:
             prompt.cursor is not None and baseline.suffix(prompt.cursor) is None
         ):
             return Observation(exchange)
-        cursor = baseline.cursor() if prompt.cursor is None else None
+        deadline = effective_deadline(origin, exchange)
+        if prompt.cursor is None:
+            exchange = replace(exchange, deadline=with_late_grace(deadline, self.clock()))
+            cursor: Cursor | None = baseline.cursor()
+        else:
+            cursor = None
         return Observation(exchange, prompt.send_command(origin, exchange, session), cursor)
 
     def reconcile(
@@ -274,11 +334,18 @@ class Controller:
             if current.exchange.terminal():
                 return current, None
             prompt = current.prompt
-            if failure := expired(current.origin, self.clock()):
-                updated = replace(current.exchange, failure=failure)
+            if current.origin.failure is not None:
+                updated = replace(current.exchange, failure=Failure.ORIGIN)
                 send = None
             elif current != before:
                 return current, None
+            elif observed.exchange.terminal():
+                updated, send = observed.exchange, None
+            elif observed.send is None and (
+                failure := expired(current.origin, observed.exchange, self.clock())
+            ):
+                updated = replace(current.exchange, failure=failure)
+                send = None
             else:
                 updated, send = observed.exchange, observed.send
                 if observed.cursor is not None:
@@ -289,6 +356,10 @@ class Controller:
 
     def record_send(self, before: State, receipt: JSON | None) -> Progress:
         attempt = before.origin.attempt
+        if receipt is not None or self.clock() >= min(
+            before.origin.deadline, effective_deadline(before.origin, before.exchange)
+        ):
+            require_message(receipt, sends=True)
         with transaction(self.directory, initialize=False) as db:
             current = load_state(db, attempt)
             origin, exchange = current.origin, current.exchange
@@ -301,7 +372,16 @@ class Controller:
             ):
                 return current.progress()
             updated = observed_receipt(origin, exchange, receipt)
-            if failure := expired(origin, self.clock()) or exchange.failure:
+            if updated.message_id is not None and not updated.answered:
+                updated = replace(
+                    updated,
+                    deadline=with_late_grace(effective_deadline(origin, updated), self.clock()),
+                )
+            if (
+                updated.failure is None
+                and not (updated.delivered and updated.answered)
+                and (failure := expired(origin, updated, self.clock()) or exchange.failure)
+            ):
                 updated = replace(updated, failure=failure, delivered=exchange.delivered)
             return progress(origin, save(db, attempt, exchange, updated))
 
@@ -315,4 +395,5 @@ class Controller:
         if send is None:
             return current.progress()
         # Commit the cursor before Bellhop can receive the first keyed send.
-        return self.record_send(current, self.request(current.origin.deadline, send))
+        deadline = effective_deadline(current.origin, current.exchange)
+        return self.record_send(current, self.request_startup(deadline, send))
