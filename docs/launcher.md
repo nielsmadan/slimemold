@@ -165,6 +165,8 @@ It does not spawn another process for native startup. With no origin assignment 
 is written; if the supervisor selects acknowledgment, the whole assignment and original deadline
 are required. See [the v1 wire protocol](origin-handoff.md) for the ready, ack and receipt records.
 
+On macOS, `sandbox-exec` cannot be nested inside a profile that denies anything: the inner call fails with `sandbox_apply: Operation not permitted`. With Antigravity 1.6.2's own sandbox on and the CLI also wrapped in an outer profile, its command tool exits 71 before the command starts, so the wrapper, not Antigravity, can be the cause.
+
 Register a `SessionStart` hook **after** Hooklinesinker ingestion. It must run the same pinned
 runtime's absolute Python (shell-quote the path as needed):
 
