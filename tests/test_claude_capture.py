@@ -214,6 +214,15 @@ def test_the_copy_ends_at_the_newline_of_the_last_completed_turn(fleet: Fleet) -
     assert fleet.transcript.read_bytes() == FINISHED + after
 
 
+def test_the_capture_says_when_its_last_turn_was_completed(fleet: Fleet) -> None:
+    at = "2026-12-20T09:30:00.000Z"
+    last = {**said("m2"), "timestamp": at}
+    later = {**calls("m3", "t3"), "timestamp": "2026-12-20T09:45:00.000Z"}
+    fleet.write(lines(PROMPT, {**said("m1"), "timestamp": "2026-12-20T09:00:00.000Z"}, last, later))
+
+    assert fleet.capture().through == at
+
+
 def test_the_copy_is_private_and_read_only(fleet: Fleet) -> None:
     captured = fleet.capture()
 

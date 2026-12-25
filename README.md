@@ -203,6 +203,14 @@ pause_marker = "/etc/slimemold/paused"
 
 **The file** is `~/.config/slimemold/launcher.toml`. [The commented example](docs/launcher.example.toml) shows every key. It names the harness homes, the directories that go first on `PATH`, the command that injects secrets and the store it must read, the names of the required and optional secrets per harness, and fixed variables. It never holds a secret value. It must be a regular file with one hard link, and an unknown key is an error. The file and its folder must belong to you, to root or to the owner of the installed Slime Mold, and nobody else may write to them. To keep the agents of your account from changing how they start, let one of the other two own both, in a place your account cannot rename, and name the file with `--config`. Without an `[injector]` table the named secrets come from the caller's environment, so an installation without a secrets store works too.
 
+A launcher file kept elsewhere is named in the sync config, at its top level, for [the commands that start a fork](#fork-a-session). The wrappers do not read this key; they keep their `--config`.
+
+```toml
+launcher_file = "/opt/example/launcher.toml"
+```
+
+A build from before this key refuses the whole sync config with it, and with a [`[fork]` table](#attaching-to-a-copy-of-an-agent). So add either after deploying a build that knows it, and take both out before a rollback.
+
 **The wrappers** are the `fleet-claude`, `fleet-codex`, `fleet-pi` and `fleet-antigravity` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
 
 ```sh
@@ -242,7 +250,7 @@ The injector's own failures keep their exit status. If `current` leads nowhere, 
 
 ## Fork a session
 
-`slimemold fork start` starts a Claude Code session that was forked from another one, in a tmux pane of its own. You can then talk to a copy of a busy agent while the original keeps working. It takes on standard input the receipt that [Ringleader](https://github.com/nielsmadan/ringleader) prints for the fork, starts exactly that session and prints where it runs:
+`slimemold fork start` starts a Claude Code session that was forked from another one, in a tmux pane of its own. You can then talk to a copy of a busy agent while the original keeps working. For an agent of your sync config, [`slimemold attach NAME --fork`](#attaching-to-a-copy-of-an-agent) does the whole of it in one command. `fork start` takes on standard input the receipt that [Ringleader](https://github.com/nielsmadan/ringleader) prints for the fork, starts exactly that session and prints where it runs:
 
 ```sh
 rl session fork-checkpoint ... > receipt.json
@@ -263,7 +271,7 @@ slimemold fork start --original alder --effort high < receipt.json
 | `--effort LEVEL` | Claude's effort level: `low`, `medium`, `high`, `xhigh` or `max` |
 | `--notice-file FILE` | text to put before the notice; UTF-8, at most 256 KiB. The copied history does not hold the original's system prompt, so name its role file here if the fork should keep that role |
 | `--socket PATH` | the tmux server to use, by default the one you call from |
-| `--config FILE` | the launcher file, by default `~/.config/slimemold/launcher.toml` |
+| `--config FILE` | the launcher file, by default the one [`launcher_file`](#the-launcher) names, else `~/.config/slimemold/launcher.toml` |
 
 **What the fork is told.** A notice at the end of its system prompt, which takes precedence over the text before it, says that it is a fork and of whom, that it must never join, answer or send as the original's handle, that the original goes on with its own work, and that decisions have to be written down where the original will find them. The notice is in every request, also after a compaction. The first message says the same briefly, so the fork makes one request as soon as it starts.
 
@@ -282,7 +290,7 @@ A refusal is `{"version": 1, "status": "refused", "error": {"code", "message"}}`
 | `paused` | 75 | the clock is [paused](#service-pause), and no fork starts while it is |
 | `start_unavailable` | 69 | the clock policy or the installed runtime cannot be used |
 | `launcher_unusable` | 1 | the launcher file, the Claude home, `claude` or a secret is missing or wrong |
-| `tmux_unavailable` | 1 | no tmux server answers at that socket |
+| `tmux_unavailable` | 1 | no tmux server answers at that socket, or `tmux` was not found |
 | `state_unusable` | 1 | the record of the start cannot be kept |
 | `busy` | 1 | another fork is being started |
 | `start_failed` | 1 | the fork ended before Claude had run for three seconds; its pane stays open and shows why |
@@ -1706,6 +1714,7 @@ slimemold sessions          # configured agents, dispatched spores, and other lo
 slimemold sessions --json   # the same as one JSON document
 slimemold sessions --recorded --json  # every session whose ID Slime Mold recorded, ended ones included
 slimemold attach lead-a     # attach to that session's tmux session, starting the agent first if it is not running
+slimemold attach lead-a --fork  # attach to a copy of it, and leave the agent to its work
 slimemold attach            # pick one from a list that narrows as you type
 ```
 
@@ -1831,6 +1840,29 @@ A start that was requested and then interrupted, timed out or was killed before 
 - [`cycle shutdown`](#bringing-the-fleet-down) is asked for by a person and is not held.
 
 A client counts as attached when tmux, on the socket Bellhop recorded, lists the bound pane in a tmux session with a client attached. When tmux cannot be asked, the session counts as not attached.
+
+### Attaching to a copy of an agent
+
+`attach NAME --fork` opens a copy of a running agent's conversation and attaches you to it, also while the agent is in the middle of a turn. The agent notices nothing: its session, its transcript and its process are left alone.
+
+```text
+slimemold attach: copying the conversation of lead-a
+Fork of lead-a. The copy ends with the turn completed at 2026-12-20 09:30, 4 min ago.
+```
+
+The copy goes up to the last turn the agent completed, and the second line, which tmux also shows for eight seconds, says when that was. The session has the agent's own prompt file, model and effort, and [the notice of a fork](#fork-a-session) after the prompt, with two more points: a person sits at this terminal and is to be asked directly, and the agent's workers, reminders and messages are not the fork's. It runs on the agent's tmux server in a session of its own, named `fork-NAME-` and an ID. A background task or scheduled reminder of the agent stays with the agent, as tested with Claude Code 2.1.355.
+
+**Coming back.** While a fork of that agent opened this way still runs, the same command returns to it and says when it was made; `--fork --new` makes another one, and the command then returns to the newest that runs. Closing the terminal leaves the fork running. When Claude exits, its pane and tmux session are gone. Nothing starts it again. `sessions` lists a fork among the other sessions, and neither the clock nor Bellhop takes it for the agent.
+
+**You need** what [`fork start`](#fork-a-session) needs, the agent on Claude Code, started by Bellhop, and [Ringleader](https://github.com/nielsmadan/ringleader), which writes the copy and does so only for a Claude Code version it has verified on this machine: run `rl doctor --verify-conversion claude` after every Claude Code update. `rl` is taken from your `PATH` or the clock's, and its record of verified versions from Ringleader's default place. Name others in the sync config:
+
+```toml
+[fork]
+ringleader = "~/example/bin/rl"
+verified = "~/example/verified-targets.json"
+```
+
+**When it refuses.** The line says why and what to do. No new fork is made where `attach` would not [start an agent](#starting-an-agent-to-attach-to-it) either: without a terminal, from inside an agent's session, or while starts are paused. You can still return to a running one. It also refuses an agent that is not running, has completed no turn yet, runs on another harness or has a conversation over 128 MiB, and when Ringleader is missing or has not verified the installed Claude Code. The exit statuses are those of `attach`; 3 means that the fork may have been started, so repeat the command before you use `--new`.
 
 ### Restarting an agent now
 

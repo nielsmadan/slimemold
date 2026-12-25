@@ -442,7 +442,7 @@ def test_a_daily_restart_later_in_the_day_still_runs(town: Town) -> None:
     town.schedule(("alder", "restart", 60))
     assert main(["restart", "alder", "--apply"]) == 0
     assert not town.journal.fired(town.daily("alder", 60))
-    town.schedule(("alder", "restart", 1))
+    town.schedule(("alder", "restart", 4))
     town.wire.becoming.clear()
     assert main(["tick", "--as-clock", "--apply"]) == 0
     assert town.wire.launched() == ["alder", "alder"]

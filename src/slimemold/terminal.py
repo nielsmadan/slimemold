@@ -141,6 +141,17 @@ StartAgent = Callable[[str, Ready], Place | int]
 
 
 @dataclass(frozen=True)
+class Opened:
+    place: Place
+    line: str
+    tmux: str
+
+
+ForkAgent = Callable[[str, bool], Opened | int]
+LINE_MILLISECONDS = "8000"
+
+
+@dataclass(frozen=True)
 class Inventory:
     seen: Seen
     managed: list[Row]
@@ -746,6 +757,14 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "name", nargs="?", help="agent name or Callboard handle; without it, pick from a menu"
     )
     attach.add_argument("--config", type=Path, help="sync config to load")
+    attach.add_argument(
+        "--fork",
+        action="store_true",
+        help="attach to a copy of the named agent instead, making it if none is open",
+    )
+    attach.add_argument(
+        "--new", action="store_true", help="with --fork, make another copy even if one is open"
+    )
 
 
 def config_path(args: argparse.Namespace, env: Mapping[str, str]) -> Path:
@@ -1271,7 +1290,21 @@ def verified_start(
     return Verified((place.socket, session), cause) if reach and session else None
 
 
-def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
+def attach_fork(args: argparse.Namespace, fork: ForkAgent) -> int:
+    if not args.fork or args.name is None or args.config is not None:
+        reason = "--fork needs an agent's name and takes no --config; --new needs --fork"
+        print(f"slimemold attach: {reason}", file=sys.stderr)
+        return 2
+    opened = fork(args.name, args.new)
+    if isinstance(opened, int):
+        return opened
+    print(opened.line, flush=True)
+    return attach_to(opened.place, opened.tmux, saying(opened.line))
+
+
+def run_attach(args: argparse.Namespace, start: StartAgent, fork: ForkAgent) -> int:
+    if args.fork or args.new:
+        return attach_fork(args, fork)
     try:
         chosen = attachment(args, os.environ, command)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1285,9 +1318,17 @@ def run_attach(args: argparse.Namespace, start: StartAgent) -> int:
         if isinstance(outcome, int):
             return outcome
         chosen = outcome
-    socket, session = chosen
+    return attach_to(chosen)
+
+
+def saying(line: str) -> tuple[str, ...]:
+    return (";", "display-message", "-d", LINE_MILLISECONDS, line)
+
+
+def attach_to(place: Place, program: str = "tmux", then: Sequence[str] = ()) -> int:
+    socket, session = place
     try:
-        os.execvp("tmux", ["tmux", "-S", socket, "attach-session", "-t", session])  # noqa: S606
+        os.execvp(program, ["tmux", "-S", socket, "attach-session", "-t", session, *then])  # noqa: S606
     except OSError as exc:
         print(f"slimemold attach: tmux did not start: {exc}", file=sys.stderr)
     return 1

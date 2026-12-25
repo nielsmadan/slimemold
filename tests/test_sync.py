@@ -16,6 +16,7 @@ from slimemold.sync import (
     BEGIN,
     ProbeContents,
     check_output_collisions,
+    load_settings,
     merge_config,
     probe_output_entries,
 )
@@ -130,6 +131,27 @@ def test_unknown_key_does_not_partially_sync(config: Path) -> None:
     assert main(["sync", "--config", str(config)]) == 1
     assert not (config.parent / "prompt files").exists()
     assert not (config.parent / "bellhop.toml").exists()
+
+
+def test_fork_settings_are_read_as_paths(config: Path) -> None:
+    save(
+        config,
+        'launcher_file = "launcher.toml"\n'
+        + config.read_text()
+        + '\n[fork]\nringleader = "~/rl"\n',
+    )
+
+    settings = load_settings(config, account_home=Path("/account"))
+
+    assert settings.launcher_file == config.parent / "launcher.toml"
+    assert (settings.fork.ringleader, settings.fork.verified) == (Path("/account/rl"), None)
+
+
+def test_an_unknown_fork_setting_is_refused(config: Path) -> None:
+    save(config, config.read_text() + '\n[fork]\nother = "x"\n')
+
+    with pytest.raises(ValueError, match="fork: expected a table with ringleader and verified"):
+        load_settings(config)
 
 
 def test_refuses_manual_name_collision(config: Path) -> None:

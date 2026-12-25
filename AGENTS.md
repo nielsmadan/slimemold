@@ -96,13 +96,17 @@ workflow call, covered by `tests/test_release.py`.
 - Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
   completed turn into a new private directory, without touching the session, and returns the session
   ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry
-  transcript content, and no command calls it yet. The caller passes every harness home,
+  transcript content. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
   the copy.
 - Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
   notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
   option. The record is written before the pane, under one lock, so a crash leads to a refusal and
   never to a second session. `fork_pane.py` is what the pane runs first.
+- Fork attach: `fork_attach.py` is `slimemold attach NAME --fork`: capture, Ringleader's copy, fork
+  start and attach in one call under one lock. A `.source` file beside the fork's record says which
+  agent it came from; it is how the same command finds a running fork again, and it goes when the
+  fork has ended.
 - Launcher: `launch.py` is the one route that starts a harness ([docs](docs/launcher.md));
   `launcher_file.py` reads its TOML file, `launcher.py` holds the start check and the arguments of
   Claude, Codex and Pi, `antigravity_profile.py` checks the Antigravity home. `launch_stages.py`

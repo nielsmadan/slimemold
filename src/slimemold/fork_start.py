@@ -10,7 +10,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,12 +25,19 @@ from slimemold.files import acquire_lock, read_file, replace_file
 from slimemold.fork_pane import ForkRecord, PaneStart, allowed, pane_environment, read_record
 from slimemold.launch_records import check_directory, clock_directory
 from slimemold.launcher import StartHeld, check_start, fork_arguments, runtime_python
-from slimemold.launcher_file import CALLER_VARIABLES, TERMINAL_VARIABLES, read_launcher_file
+from slimemold.launcher_file import (
+    CALLER_VARIABLES,
+    TERMINAL_VARIABLES,
+    LauncherFile,
+    read_launcher_file,
+)
 from slimemold.private_terminal import TerminalClient, binary, socket_id, tmux_client
 from slimemold.self_exit import ancestors, processes
 from slimemold.service_policy import service_home
+from slimemold.sync import load_settings
 
 DIRECTORY = "fork-starts"
+SYNC_CONFIG = ".config/slimemold/config.toml"
 RECEIPT_BYTES = 1024 * 1024
 NOTICE_BYTES = 256 * 1024
 ORIGINAL_CHARS = 100
@@ -105,6 +112,7 @@ class Options:
     notice: str
     config: Path
     socket: Path
+    message: str
 
 
 @dataclass(frozen=True)
@@ -133,7 +141,11 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     start.add_argument(
         "--socket", type=Path, help="socket of a running tmux server (default: the caller's)"
     )
-    start.add_argument("--config", type=Path, help=f"launcher file (default: ~/{launch.CONFIG})")
+    start.add_argument(
+        "--config",
+        type=Path,
+        help=f"launcher file (default: launcher_file in the sync config, else ~/{launch.CONFIG})",
+    )
 
 
 def canonical(value: object) -> Path:
@@ -200,7 +212,7 @@ def read_options(args: argparse.Namespace, env: Mapping[str, str], account: Path
     notice = NOTICE.format(original=original)
     if args.notice_file is not None:
         notice = f"{standing_text(args.notice_file).rstrip()}\n\n{notice}"
-    config = args.config or account / launch.CONFIG
+    config = args.config or launcher_path(account)
     if not config.is_absolute():
         raise Refused("invalid_request", "--config: expected an absolute path", 2)
     inherited = env.get("TMUX", "").rsplit(",", 2)[0]
@@ -212,7 +224,33 @@ def read_options(args: argparse.Namespace, env: Mapping[str, str], account: Path
             "--socket",
             2,
         )
-    return Options(original, args.effort, notice, config, socket.resolve())
+    message = MESSAGE.format(original=original)
+    return Options(original, args.effort, notice, config, socket.resolve(), message)
+
+
+def launcher_path(account: Path) -> Path:
+    config = account / SYNC_CONFIG
+    try:
+        named = load_settings(config, account_home=account).launcher_file
+    except FileNotFoundError:
+        named = None
+    except (OSError, ValueError) as error:
+        raise Refused(
+            "launcher_unusable", f"the sync config {config} cannot be read: {error}"
+        ) from None
+    return named or account / launch.CONFIG
+
+
+def launcher_file(path: Path, account: Path) -> LauncherFile:
+    try:
+        return read_launcher_file(path, account)
+    except FileNotFoundError:
+        reason = (
+            f"there is no launcher file at {path}; name yours as launcher_file in ~/{SYNC_CONFIG}"
+        )
+    except LAUNCHER_ERRORS as error:
+        raise unusable_launcher(error) from None
+    raise Refused("launcher_unusable", reason)
 
 
 def standing_text(path: Path) -> str:
@@ -257,10 +295,7 @@ def with_tmux(env: Mapping[str, str], config: Path) -> Mapping[str, str]:
     path = env.get("PATH", os.defpath)
     if shutil.which("tmux", path=path):
         return env
-    try:
-        file = read_launcher_file(config, service_home())
-    except LAUNCHER_ERRORS as error:
-        raise unusable_launcher(error) from None
+    file = launcher_file(config, service_home())
     search = os.pathsep.join((path, *map(str, (*file.path_first, *file.path_last))))
     if shutil.which("tmux", path=search) is None:
         raise Refused(
@@ -295,13 +330,17 @@ def running_server(socket: Path, env: Mapping[str, str]) -> Server | None:
 
 
 @contextmanager
-def start_lock(directory: Path) -> Iterator[None]:
-    fd = os.open(directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def file_lock(path: Path, wait: float) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        acquire_lock(fd, LOCK_SECONDS)
+        acquire_lock(fd, wait)
         yield
     finally:
         os.close(fd)
+
+
+def start_lock(directory: Path) -> AbstractContextManager[None]:
+    return file_lock(directory / "lock", LOCK_SECONDS)
 
 
 def private_directory(account: Path) -> Path:
@@ -400,8 +439,8 @@ def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) 
         check_start(python, account)
     except StartHeld as error:
         raise held(error) from None
+    file = launcher_file(options.config, account)
     try:
-        file = read_launcher_file(options.config, account)
         started = launch.Launch(python, account, options.config, file, "claude")
         profile = started.profile
         secret_names = (*profile.required_secrets, *profile.optional_secrets)
@@ -417,8 +456,9 @@ def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) 
             launch.secrets(started, "claude", env)
     except LAUNCHER_ERRORS as error:
         raise unusable_launcher(error) from None
-    message = MESSAGE.format(original=options.original)
-    arguments = fork_arguments(receipt.session, receipt.model, options.effort, notice, message)
+    arguments = fork_arguments(
+        receipt.session, receipt.model, options.effort, notice, options.message
+    )
     launcher = (str(python), "-I", "-m", "slimemold.launch", "--config", str(options.config))
     return PaneStart(str(receipt.home), str(receipt.cwd), (*launcher, "claude", *arguments), names)
 
@@ -516,12 +556,23 @@ def placed(
     return "started", server, record, only_pane(server, record, failed_start())
 
 
+def running_pane(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
+    server = running_server(Path(record.socket), env)
+    if server is None or (record.socket_file, record.server) != (server.file, server.identity):
+        return None
+    panes = server.fork_panes(record.mark)
+    if len(panes) > 1:
+        raise ValueError("more than one pane carries the fork's mark")
+    return panes[0] if panes else None
+
+
 def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[str, object]:
     directory = private_directory(service_home())
     try:
         with start_lock(directory):
             status, server, record, pane = placed(directory, receipt, options, env)
         await_claude(server, record, pane, time.sleep)
+        server.ask("set-option", "-p", "-t", pane.pane, "remain-on-exit", "off")
     except BlockingIOError:
         raise Refused("busy", "another fork is being started; try again") from None
     except (*RECORD_ERRORS, subprocess.SubprocessError):

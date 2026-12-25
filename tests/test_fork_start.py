@@ -620,6 +620,47 @@ def test_a_fork_that_has_long_been_running_is_returned_without_a_wait(
     assert Waiting(monkeypatch, OLD).run() == 0
 
 
+def test_a_fork_that_fails_after_claude_ran_leaves_no_pane(forks: Forks) -> None:
+    pane = str(forks.start()["tmux_pane"])
+
+    forks.tmux("respawn-pane", "-k", "-t", pane, "exit 7")
+
+    deadline = time.monotonic() + 5
+    while forks.panes() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert forks.panes() == []
+
+
+def test_the_sync_config_names_the_launcher_file(forks: Forks) -> None:
+    moved = forks.site.config.rename(forks.site.home / "deployed.toml")
+    folder = forks.site.config.parent
+    settings = "".join(
+        f'{key} = "{folder}"\n'
+        for key in ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
+    )
+    config = folder / "config.toml"
+    config.write_text(f"{settings}[homes]\n")
+    code, message = forks.refused()
+    assert (code, "launcher_file in ~/.config/slimemold/config.toml" in message) == (
+        "launcher_unusable",
+        True,
+    )
+
+    config.write_text(f'launcher_file = "~/deployed.toml"\n{settings}[homes]\n')
+    forks.start()
+
+    record = read_record(forks.record)
+    assert record is not None
+    assert str(moved) in record.pane.command
+
+
+def test_an_option_names_the_launcher_file_before_the_sync_config(forks: Forks) -> None:
+    (forks.site.config.parent / "config.toml").write_text("damaged")
+    assert forks.refused()[0] == "launcher_unusable"
+
+    assert forks.start("--config", str(forks.site.config))["status"] == "started"
+
+
 def test_a_home_the_launcher_does_not_use_is_refused_before_the_start(forks: Forks) -> None:
     other = forks.site.home / "homes/other"
     folder = other / "projects" / project_folder(forks.cwd)

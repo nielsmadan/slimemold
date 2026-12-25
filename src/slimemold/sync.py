@@ -26,6 +26,12 @@ class AntigravitySpore:
 
 
 @dataclass(frozen=True)
+class ForkTools:
+    ringleader: Path | None = None
+    verified: Path | None = None
+
+
+@dataclass(frozen=True)
 class Settings:
     agents_dir: Path
     prompt_dir: Path
@@ -37,6 +43,8 @@ class Settings:
     config_recipients: frozenset[str] = frozenset()
     nudge: NudgeSettings | None = None
     antigravity_spore: AntigravitySpore | None = None
+    launcher_file: Path | None = None
+    fork: ForkTools = ForkTools()
 
 
 def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
@@ -46,7 +54,15 @@ def load_settings(path: Path, *, account_home: Path | None = None) -> Settings:
 def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -> Settings:
     data = tomllib.loads(text)
     fields = ("agents_dir", "prompt_dir", "wrapper_dir", "bellhop_config", "default_cwd")
-    optional = {"homes", "schedule_file", "clock_recipients", "nudge", "antigravity_spore"}
+    optional = {
+        "homes",
+        "schedule_file",
+        "clock_recipients",
+        "nudge",
+        "antigravity_spore",
+        "launcher_file",
+        "fork",
+    }
     if unknown := data.keys() - {*fields, *optional}:
         raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
     homes = data.get("homes")
@@ -88,7 +104,13 @@ def parse_settings(path: Path, text: str, *, account_home: Path | None = None) -
             if "launcher_source" in entry
             else None,
         )
+    fork = data.get("fork", {})
+    if not isinstance(fork, dict) or fork.keys() - {"ringleader", "verified"}:
+        raise ValueError("fork: expected a table with ringleader and verified")
+    launcher = "launcher_file"
     return Settings(
+        launcher_file=resolve(required_string(data, launcher)) if launcher in data else None,
+        fork=ForkTools(**{key: resolve(required_string(fork, key)) for key in fork}),
         homes=resolved_homes,
         schedule_file=schedule,
         config_recipients=frozenset(recipients),
