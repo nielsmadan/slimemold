@@ -6,7 +6,7 @@ Run a fleet of coding agents on one machine: long-lived agents with their own me
 
 Slime Mold is the code that wires separate tools into a working fleet. Each of those tools does one job and is usable on its own; this repo connects them and adds what a fleet needs on top: rendering agent definitions into launch entries, a scheduler clock that restarts long-lived agents, and a deploy watchdog with a kill switch.
 
-**Long-term goal:** someone can install Slime Mold on their own machine and have a working fleet within a few hours. It isn't there yet. It runs on one Mac, version 0.x, and parts still assume that machine: the watchdog's example config and install steps, and the launchers, LaunchAgent and deploy tooling it relies on, which live outside this repo.
+**Long-term goal:** someone can install Slime Mold on their own machine and have a working fleet within a few hours. It isn't there yet. It runs on one Mac, version 0.x, and parts still assume that machine: the watchdog's example config and install steps, and the LaunchAgent and deploy tooling it relies on, which live outside this repo.
 
 **In this repo:** the `slimemold` CLI (sync and the scheduler), the watchdog in [`watchdog/`](watchdog/), and the [health contract](docs/health-contract.md) between them.
 
@@ -14,7 +14,7 @@ Slime Mold is the code that wires separate tools into a working fleet. Each of t
 
 - **Your agents.** What each agent is (instructions, model, schedule) and what the long-lived agents remember belong in your own repos, kept private if they say anything about you or your work. `sync` reads a local checkout of the definitions.
 - **The tools it builds on:** the harness CLIs (Claude Code, Codex, Pi), [bellhop](https://github.com/nielsmadan/bellhop) to start agents and deliver messages into their sessions, and [callboard](https://github.com/nielsmadan/callboard) for messages between agents.
-- **Machine setup:** users, the wrappers that start each harness, and deployment. The sections below say what each command expects you to supply.
+- **Machine setup:** users, the small wrappers that call [the launcher](#the-launcher), and deployment. The sections below say what each command expects you to supply.
 - **Anything private.** No hostnames, personal paths, account names or client details; examples use made-up names.
 
 ## Sync agent definitions
@@ -155,7 +155,58 @@ Adapters are opt-in at harness launch, not installed by `sync`:
 
 When the fleet launcher supplies `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, these adapters also write best-effort launch records in the clock state's `launches/` directory. Codex's server and terminal write separate files with the same launch ID. Each file holds the recorded member's PID and start time, its direct harness child if any, and, when known, a native session ID and the harness home. Codex's server adds its session ID when the launch ends through the `slimemold.exit` tool. A recorded end refers to that member, not the whole launch. A missing file or end marker proves nothing. Older launchers work without the metadata. These records don't authorize named-session self-exit or affect scheduler decisions.
 
-Installation wrappers can opt in to the [packaged launcher core](docs/launcher.md) for the start check, harness arguments and launch identity. Installing the core does not select or replace a wrapper.
+[The launcher](#the-launcher) selects these adapters and supplies the launch identity.
+
+## The launcher
+
+One launcher starts a permanent agent or a dispatched worker on Claude Code, Codex, Pi or Antigravity. It asks the [clock policy](#service-pause) whether a start is allowed, has your secrets injected, builds the environment from named variables only, and executes the harness with its adapter. You supply one TOML file and, per harness, a wrapper that only passes on its arguments.
+
+**Before the first start** you need two things. Install Slime Mold as a regular package in an environment of its own; an editable install, such as `uv sync` makes in a checkout, does not start anything. And have the administrator create the root-owned `/etc/slimemold/clock.toml` that [service ticks](#scheduler) use too, because the launcher asks it whether the clock is paused. This line is enough; its directory must exist, be owned by root and not be writable by others:
+
+```toml
+pause_marker = "/etc/slimemold/paused"
+```
+
+`slimemold policy start-check` tells you what the launcher will get as an answer.
+
+**The file** is `~/.config/slimemold/launcher.toml`. [The commented example](docs/launcher.example.toml) shows every key. It names the harness homes, the directories that go first on `PATH`, the command that injects secrets and the store it must read, the names of the required and optional secrets per harness, and fixed variables. It never holds a secret value. It must be a regular file of yours with one hard link that nobody else can write, and an unknown key is an error. Without an `[injector]` table the named secrets come from the caller's environment, so an installation without a secrets store works too.
+
+**The wrappers** are the `fleet-claude`, `fleet-codex`, `fleet-pi` and `fleet-antigravity` programs in the sync config's `wrapper_dir`. Each passes on the arguments it gets:
+
+```sh
+#!/bin/sh
+exec /path/to/slimemold/current/bin/python -I -m slimemold.launch claude "$@"
+```
+
+Put `--config FILE` before the harness name to use another file. `fleet-antigravity` must be a Python file, because the dispatcher runs it with `bootstrap_python`; name that same file as `launcher_source` in the [Antigravity settings](docs/origin-handoff.md):
+
+```python
+#!/usr/bin/env python3
+import os, sys
+
+command = ("/path/to/slimemold/current/bin/python", "-I", "-m", "slimemold.launch", "antigravity")
+os.execv(command[0], (*command, *sys.argv[1:]))
+```
+
+`current` may be a link that a deploy moves. The launcher resolves it once, and every later step of that start uses the version found then.
+
+**What the harness gets:** the caller variables that the example lists, the ones you add under `pass`, your fixed variables, the harness homes, the launch identity, and the secrets named for that harness. `SSH_AUTH_SOCK` never passes, and the remote Codex UI gets no secret. An injector cannot replace `HOME`, `PATH`, the XDG directories, the terminal or the Bellhop directory. A secret value never appears in an argument, a message or the hold log.
+
+**When it does not start:**
+
+| Exit | Reason | Where it shows |
+| --- | --- | --- |
+| 75 | the clock is paused | one line in the hold log |
+| 69 | the policy, the installed runtime or the launcher file cannot be used | one line in the hold log |
+| 1 | wrong arguments, a wrong or missing home, a harness that is not on `PATH`, a missing required secret, a store that is forbidden, unsafe or changed during injection | standard error |
+
+The injector's own failures keep their exit status. If `current` leads nowhere, the wrapper itself fails before the launcher runs: no hold is recorded, and the shell wrapper exits 126 or 127. An Antigravity worker also needs `callboard` on `PATH`, because its startup hook delivers the role while it joins. The hold log is `hold_log` in the file, by default `~/.local/state/slimemold/launch-holds.log`. A hold from before the launcher file is read, or caused by the file itself, is always recorded in the default place.
+
+**Moving to it** goes one harness at a time: write the file, then replace that harness's wrapper. The other wrappers can stay as they are. For Antigravity, also register the startup hook that the file names in the home's `.gemini/config/hooks.json`, in a group whose name sorts after the Hooklinesinker group, and point `launcher_source` at the new wrapper.
+
+**Rolling back.** To return to an older wrapper, put it back; the launcher file can stay. Before you roll Slime Mold back to a build without `slimemold.launch`, first restore the older wrappers, and for Antigravity also the older `launcher_source` and startup hook, then move `current`. With the new wrappers on such a build nothing starts. Keep a runtime on disk while a session started from it still runs.
+
+[How the launcher works](docs/launcher.md) covers the steps and the Python API for wrappers that need their own code.
 
 ## Scheduler
 

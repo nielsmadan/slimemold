@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-CONSUMERS = ("antigravity_consumer.py", "antigravity_stages_consumer.py")
+CONSUMER = "antigravity_consumer.py"
 ATTEMPT = "a" * 32
 SID = "37eb86ad-5d06-423f-9ffa-33fc26925d64"
 MODEL, EFFORT = "fixture-native", "medium"
@@ -29,7 +29,6 @@ block = len(command).to_bytes(4, sys.byteorder) + b'python\\0' + b''.join(os.fse
 role = ROOT / 'spores/revision' / f'spore-{ATTEMPT}.md'
 launch = ('fleet-antigravity', MODEL, EFFORT, str(role), '--', MESSAGE)
 assert matches_injected_stage(injected_arguments(block), ROOT / 'consumer.py', launch)
-(ROOT / 'vector.json').write_text(json.dumps([*command[:14], *command[15:]]))
 child = {**os.environ, 'HOME': '/injected', 'XDG_STATE_HOME': '/injected',
          'FIXTURE_CREDENTIAL': 'must-not-reach-native'}
 os.execve(sys.argv[1], sys.argv[1:], child)
@@ -136,7 +135,7 @@ def install(root: Path, archive: Path) -> Path:
     return python
 
 
-def configure(root: Path, consumer: str, mode: str) -> tuple[Path, Path, Path]:
+def configure(root: Path, mode: str) -> tuple[Path, Path, Path]:
     for directory in (
         "app",
         "bin",
@@ -152,7 +151,7 @@ def configure(root: Path, consumer: str, mode: str) -> tuple[Path, Path, Path]:
     (root / "policy").write_text("paused" if mode == "hold" else "allowed")
     (root / "events").write_text("")
     source = root / "consumer.py"
-    shutil.copyfile(Path(__file__).with_name(consumer), source)
+    shutil.copyfile(Path(__file__).with_name(CONSUMER), source)
     wrapper = root / "bin/fleet-antigravity"
     if not wrapper.is_symlink():
         wrapper.symlink_to(source)
@@ -183,8 +182,8 @@ def configure(root: Path, consumer: str, mode: str) -> tuple[Path, Path, Path]:
     return role, destination, wrapper
 
 
-def run(root: Path, python: Path, consumer: str, mode: str) -> None:
-    role, destination, wrapper = configure(root, consumer, mode)
+def run(root: Path, python: Path, mode: str) -> None:
+    role, destination, wrapper = configure(root, mode)
     ready, ack = (destination.with_suffix(suffix) for suffix in (".ready.json", ".ack.json"))
     deadline = int(time.time()) + 8
     env = {
@@ -265,7 +264,7 @@ def run(root: Path, python: Path, consumer: str, mode: str) -> None:
     files = {path.name for path in destination.parent.iterdir()}
     expected_files = set() if mode == "hold" else {ready.name, ack.name}
     assert files == (expected_files | {destination.name} if mode == "original" else expected_files)
-    print(f"Antigravity installed replay: {consumer}: {mode} passed", flush=True)
+    print(f"Antigravity installed replay: {mode} passed", flush=True)
     if mode == "original":
         retry = subprocess.run(
             command,
@@ -289,15 +288,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="agy-installed-") as temporary:
         root = Path(temporary).resolve()
         python = install(root, archive)
-        vectors = []
-        for consumer in CONSUMERS:
-            for mode in ("hold", "invalid-ack", "replacement", "wrong-runtime", "original"):
-                run(root, python, consumer, mode)
-                for path in (root / "state/slimemold/clock/attempt-origins").iterdir():
-                    path.unlink()
-            vectors.append(json.loads((root / "vector.json").read_bytes()))
-        assert vectors[0] == vectors[1], vectors
-        print("Antigravity installed replay: both consumers inject the same vector", flush=True)
+        for mode in ("hold", "invalid-ack", "replacement", "wrong-runtime", "original"):
+            run(root, python, mode)
+            for path in (root / "state/slimemold/clock/attempt-origins").iterdir():
+                path.unlink()
 
 
 if __name__ == "__main__":

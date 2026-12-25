@@ -1,0 +1,288 @@
+import hashlib
+import os
+import re
+import stat
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+HOME_VARIABLES = {
+    "claude": "CLAUDE_CONFIG_DIR",
+    "codex": "CODEX_HOME",
+    "pi": "PI_CODING_AGENT_DIR",
+    "antigravity": "ANTIGRAVITY_HOME",
+}
+TERMINAL_VARIABLES = ("TMUX", "TMUX_PANE")
+CALLER_VARIABLES = (
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "BELLHOP_RUNTIME_DIR",
+    "BELLHOP_HOOKLINESINKER",
+)
+RESERVED = {
+    "HOME",
+    "PATH",
+    "SSH_AUTH_SOCK",
+    *HOME_VARIABLES.values(),
+    *TERMINAL_VARIABLES,
+    *CALLER_VARIABLES,
+}
+SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+type Table = Mapping[str, object]
+
+
+@dataclass(frozen=True)
+class Injector:
+    command: tuple[str, ...]
+    env: Mapping[str, str]
+    store: Path | None
+    store_variable: str | None
+    forbidden_stores: tuple[Path, ...]
+    forbid_caller_store: bool
+
+
+@dataclass(frozen=True)
+class HarnessProfile:
+    home: Path
+    required_secrets: tuple[str, ...]
+    optional_secrets: tuple[str, ...]
+    env: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class AntigravityProfile:
+    fleet_root: Path
+    hooklinesinker: Path
+    startup_hook: str
+    required_settings: Table
+
+
+@dataclass(frozen=True)
+class LauncherFile:
+    digest: str
+    hold_log: Path | None
+    path_first: tuple[Path, ...]
+    path_last: tuple[Path, ...]
+    passed: tuple[str, ...]
+    env: Mapping[str, str]
+    injector: Injector | None
+    harnesses: Mapping[str, HarnessProfile]
+    antigravity: AntigravityProfile | None
+
+
+def read_launcher_file(path: Path, home: Path) -> LauncherFile:
+    raw = _private_bytes(path)
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ValueError(f"{path}: invalid TOML") from None
+    try:
+        return parse_launcher_file(data, home, hashlib.sha256(raw).hexdigest())
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
+
+
+def _private_bytes(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o022
+            or info.st_nlink != 1
+        ):
+            raise ValueError(
+                f"{path}: expected a regular file of this user with one hard link, "
+                "writable only by its owner"
+            )
+        return stream.read()
+
+
+def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
+    _known(
+        data,
+        {"hold_log", "path_first", "path_last", "pass", "env", "injector", *HOME_VARIABLES},
+        "launcher file",
+    )
+    injector = _injector(_table(data, "injector"), home) if "injector" in data else None
+    tables = {name: _table(data, name) for name in HOME_VARIABLES if name in data}
+    file = LauncherFile(
+        digest=digest,
+        hold_log=_path(data["hold_log"], "hold_log", home) if "hold_log" in data else None,
+        path_first=_search(data, "path_first", (), home),
+        path_last=_search(data, "path_last", SYSTEM_PATH, home),
+        passed=_names(data, "pass"),
+        env=_fixed(data, "env", home),
+        injector=injector,
+        harnesses={name: _harness(name, table, home) for name, table in tables.items()},
+        antigravity=(
+            _antigravity(tables["antigravity"], home) if "antigravity" in tables else None
+        ),
+    )
+    _separate(file)
+    return file
+
+
+def _separate(file: LauncherFile) -> None:
+    injector = file.injector
+    store_variable = injector.store_variable if injector else None
+    fixed = {
+        *file.env,
+        *(name for profile in file.harnesses.values() for name in profile.env),
+    }
+    secrets = {
+        name
+        for profile in file.harnesses.values()
+        for name in (*profile.required_secrets, *profile.optional_secrets)
+    }
+    groups = (set(file.passed), fixed, secrets, {store_variable} if store_variable else set())
+    injected = set(injector.env) if injector else set()
+    repeated = {
+        name
+        for index, group in enumerate(groups)
+        for other in groups[index + 1 :]
+        for name in group & other
+    } | (injected & (groups[0] | secrets | groups[3]))
+    if repeated:
+        raise ValueError(f"variables with more than one source: {', '.join(sorted(repeated))}")
+
+
+def _known(table: Table, allowed: set[str], where: str) -> None:
+    if unknown := table.keys() - allowed:
+        raise ValueError(f"unknown keys in {where}: {', '.join(sorted(map(repr, unknown)))}")
+
+
+def _table(data: Table, key: str) -> dict[str, object]:
+    value = data.get(key, {})
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"{key}: expected a table")
+
+
+def _text(value: object, key: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{key}: expected a non-empty printable string")
+    return value
+
+
+def expand_home(text: str, home: Path) -> Path:
+    return home / text[2:] if text.startswith("~/") else Path(text)
+
+
+def _path(value: object, key: str, home: Path) -> Path:
+    path = expand_home(_text(value, key), home)
+    if not path.is_absolute():
+        raise ValueError(f"{key}: expected an absolute path or one that starts with ~/")
+    return path
+
+
+def _strings(table: Table, key: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    values = table.get(key, list(default))
+    if isinstance(values, list):
+        return tuple(_text(value, key) for value in values)
+    raise ValueError(f"{key}: expected a list of strings")
+
+
+def _search(data: Table, key: str, default: tuple[str, ...], home: Path) -> tuple[Path, ...]:
+    paths = tuple(_path(value, key, home) for value in _strings(data, key, default))
+    if any(os.pathsep in str(path) for path in paths):
+        raise ValueError(f"{key}: expected one directory per entry")
+    return paths
+
+
+def _variable(name: str, key: str) -> str:
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+        raise ValueError(f"{key}: invalid variable name")
+    if name in RESERVED or name.startswith("SLIMEMOLD_"):
+        raise ValueError(f"{key}: {name} is not configurable")
+    return name
+
+
+def _names(table: Table, key: str) -> tuple[str, ...]:
+    return tuple(_variable(name, key) for name in _strings(table, key))
+
+
+def _fixed(table: Table, key: str, home: Path) -> dict[str, str]:
+    fixed = {}
+    for name, value in _table(table, key).items():
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"{key}.{name}: expected a string")
+        fixed[_variable(name, key)] = str(home / value[2:]) if value.startswith("~/") else value
+    return fixed
+
+
+def _flag(table: Table, key: str) -> bool:
+    value = table.get(key, False)
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{key}: expected true or false")
+
+
+def _injector(table: Table, home: Path) -> Injector:
+    _known(
+        table,
+        {"command", "env", "store", "store_variable", "forbidden_stores", "forbid_caller_store"},
+        "injector",
+    )
+    command = _strings(table, "command")
+    if not command or not Path(command[0]).is_absolute():
+        raise ValueError("injector.command: expected a command with an absolute program")
+    forbid_caller = _flag(table, "forbid_caller_store")
+    if ("store" in table) != ("store_variable" in table):
+        raise ValueError("injector: store and store_variable belong together")
+    if "store" not in table and (forbid_caller or "forbidden_stores" in table):
+        raise ValueError("injector: forbidden stores need a store")
+    return Injector(
+        command=command,
+        env=_fixed(table, "env", home),
+        store=_path(table["store"], "injector.store", home) if "store" in table else None,
+        store_variable=(
+            _variable(_text(table["store_variable"], "store_variable"), "store_variable")
+            if "store_variable" in table
+            else None
+        ),
+        forbidden_stores=tuple(
+            _path(value, "forbidden_stores", home) for value in _strings(table, "forbidden_stores")
+        ),
+        forbid_caller_store=forbid_caller,
+    )
+
+
+def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
+    allowed = {"home", "required_secrets", "optional_secrets", "env"}
+    if name == "antigravity":
+        allowed |= {"fleet_root", "hooklinesinker", "startup_hook", "required_settings"}
+    _known(table, allowed, name)
+    required, optional = (_names(table, key) for key in ("required_secrets", "optional_secrets"))
+    if any(secret.startswith("LC_") for secret in (*required, *optional)):
+        raise ValueError(f"{name}: a variable that starts with LC_ always passes")
+    if both := set(required) & set(optional):
+        raise ValueError(f"{name}: both required and optional: {', '.join(sorted(both))}")
+    return HarnessProfile(
+        _path(table.get("home"), f"{name}.home", home),
+        required,
+        optional,
+        _fixed(table, "env", home),
+    )
+
+
+def _antigravity(table: Table, home: Path) -> AntigravityProfile:
+    if "required_settings" not in table:
+        raise ValueError("antigravity.required_settings: expected a table, empty to require none")
+    return AntigravityProfile(
+        _path(table.get("fleet_root"), "antigravity.fleet_root", home),
+        _path(table.get("hooklinesinker"), "antigravity.hooklinesinker", home),
+        _text(table.get("startup_hook"), "antigravity.startup_hook"),
+        _table(table, "required_settings"),
+    )

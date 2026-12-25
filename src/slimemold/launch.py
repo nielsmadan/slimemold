@@ -1,0 +1,401 @@
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Never
+
+from slimemold.antigravity_launch import args_digest, exec_antigravity, origin_handoff
+from slimemold.antigravity_profile import require_antigravity_profile
+from slimemold.antigravity_startup import HOOK_PYTHON
+from slimemold.attempt_origin import unique_fields
+from slimemold.launch_stages import (
+    INJECTED_MARKER,
+    PREPARE_MARKER,
+    InjectedStage,
+    StagePaths,
+    injected_command,
+    parse_injected,
+)
+from slimemold.launcher import LaunchPlan, StartHeld, check_start, plan_launch, runtime_python
+from slimemold.launcher_file import (
+    CALLER_VARIABLES,
+    HOME_VARIABLES,
+    HarnessProfile,
+    Injector,
+    LauncherFile,
+    expand_home,
+    read_launcher_file,
+)
+from slimemold.service_policy import service_home
+
+USAGE = (
+    "usage: python -I -m slimemold.launch [--config FILE] {claude,codex,pi,antigravity} "
+    "MODEL EFFORT PROMPT_FILE [harness arguments]"
+)
+CONFIG = ".config/slimemold/launcher.toml"
+HOLD_LOG = "slimemold/launch-holds.log"
+XDG_DEFAULTS = {
+    "XDG_CONFIG_HOME": ".config",
+    "XDG_DATA_HOME": ".local/share",
+    "XDG_STATE_HOME": ".local/state",
+}
+PROGRAMS = {
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "pi": ("pi",),
+    # Only the Callboard startup hook gives an Antigravity worker its role.
+    "antigravity": ("agy", "callboard"),
+}
+SPORE_HANDLE = "SLIMEMOLD_SPORE_HANDLE"
+SPORE_SESSION = "SLIMEMOLD_SPORE_SESSION"
+CODEX_SPORE_STARTUP = "SLIMEMOLD_CODEX_SPORE_STARTUP"
+
+
+@dataclass(frozen=True)
+class Handoff:
+    config: Path
+    digest: str
+    args: str
+    process: Mapping[str, str]
+    origin: str | None
+
+    def encode(self) -> str:
+        return json.dumps({**asdict(self), "config": str(self.config)})
+
+    @classmethod
+    def decode(cls, text: str) -> "Handoff":
+        try:
+            data = json.loads(text, object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError):
+            data = None
+        match data:
+            case {
+                "config": str(config),
+                "digest": str(digest),
+                "args": str(args),
+                "process": dict(process),
+                "origin": str() | None as origin,
+            } if len(data) == len(fields(cls)) and all(
+                isinstance(value, str) for value in process.values()
+            ):
+                return cls(Path(config), digest, args, process, origin)
+            case _:
+                raise ValueError("invalid launch handoff")
+
+
+@dataclass(frozen=True)
+class Launch:
+    python: Path
+    account: Path
+    config: Path
+    file: LauncherFile
+    harness: str
+
+    @property
+    def profile(self) -> HarnessProfile:
+        try:
+            return self.file.harnesses[self.harness]
+        except KeyError:
+            raise ValueError(f"the launcher file has no [{self.harness}] table") from None
+
+
+def main(argv: Sequence[str], env: Mapping[str, str], account: Path) -> Never:
+    match argv:
+        case (marker, harness, home, config, *args) if marker == PREPARE_MARKER:
+            prepare(admit(harness, Path(home), Path(config), env, check=True), args, env)
+        case (marker, harness, *_) if marker == INJECTED_MARKER and harness in HOME_VARIABLES:
+            finish(harness, argv[1:], env)
+        case ("--config", config, harness, *args) if harness in HOME_VARIABLES:
+            start(harness, account, Path(config), args, env)
+        case (harness, *args) if harness in HOME_VARIABLES:
+            start(harness, account, account / CONFIG, args, env)
+        case _:
+            raise ValueError(USAGE)
+
+
+def start(
+    harness: str, account: Path, config: Path, args: Sequence[str], env: Mapping[str, str]
+) -> Never:
+    if not config.is_absolute():
+        raise ValueError("--config: expected an absolute path")
+    try:
+        prefix = Path(sys.prefix)
+        # One resolution of the runtime: a deploy may move its link before the next stage.
+        runtime = prefix.resolve(strict=True)
+        source = runtime / Path(__file__).relative_to(prefix)
+        command = (
+            str(runtime / "bin/python"),
+            "-I",
+            "-B",
+            str(source),
+            PREPARE_MARKER,
+            harness,
+            str(account),
+            str(config),
+            *args,
+        )
+        os.execve(command[0], command, env)  # noqa: S606
+    except (OSError, ValueError) as error:
+        held = StartHeld("unavailable", f"cannot start the installed Slime Mold runtime: {error}")
+        stop_held(default_hold_log(env, account), harness, held)
+
+
+def admit(
+    harness: str, account: Path, config: Path, env: Mapping[str, str], *, check: bool
+) -> Launch:
+    if not account.is_absolute():
+        raise ValueError("expected an absolute account home")
+    log = default_hold_log(env, account)
+    try:
+        python = runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
+        try:
+            file = read_launcher_file(config, account)
+        except (OSError, ValueError) as error:
+            raise StartHeld("unavailable", f"cannot use the launcher file: {error}") from None
+        log = file.hold_log or log
+        if check:
+            check_start(python, account)
+    except StartHeld as held:
+        stop_held(log, harness, held)
+    return Launch(python, account, config, file, harness)
+
+
+def prepare(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> Never:
+    process = process_environment(launch, env)
+    require_programs(launch.harness, process["PATH"])
+    paths = StagePaths(
+        launch.account,
+        harness_home(launch, env),
+        *(Path(process.get(key) or launch.account / path) for key, path in XDG_DEFAULTS.items()),
+    )
+    if not all(path.is_absolute() for path in paths):
+        raise ValueError("expected absolute XDG directories")
+    if launch.harness == "antigravity":
+        role, origin = "antigravity", antigravity_origin(launch, paths, args, env)
+        # The harness runs with another HOME, which moves the XDG defaults.
+        process |= dict(zip(XDG_DEFAULTS, map(str, paths[2:]), strict=True))
+    else:
+        role, origin = harness_plan(launch, args, env).role, None
+    handoff = Handoff(launch.config, launch.file.digest, args_digest(args), process, origin)
+    prefix, stage_env = injection(launch, {**process, **passed(launch, env)}, env, role)
+    command = (
+        *prefix,
+        *injected_command(
+            launch.python,
+            Path(__file__),
+            launch.harness,
+            paths=paths,
+            env=env,
+            handoff=handoff.encode(),
+            args=args,
+        ),
+    )
+    os.execve(command[0], command, stage_env)  # noqa: S606
+
+
+def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never:
+    python = Path(sys.prefix) / "bin/python"
+    stage = parse_injected(python, harness, params)
+    args, handoff = stage.args, Handoff.decode(stage.handoff)
+    launch = admit(harness, stage.account_home, handoff.config, handoff.process, check=False)
+    if handoff.digest != launch.file.digest:
+        raise ValueError("the launcher file changed during injection")
+    if handoff.args != args_digest(args):
+        raise ValueError("the injector changed the launch arguments")
+    if handoff.origin is not None:
+        child = child_environment(launch, stage, handoff, env, "antigravity")
+        exec_antigravity(handoff.origin, args, env={**child, HOOK_PYTHON: str(launch.python)})
+    plan = harness_plan(launch, args, handoff.process)
+    child = {
+        **child_environment(launch, stage, handoff, env, plan.role),
+        **plan.identity_env,
+        **join_hints(plan),
+    }
+    os.execvpe(plan.argv[0], plan.argv, child)  # noqa: S606
+
+
+def child_environment(
+    launch: Launch, stage: InjectedStage, handoff: Handoff, env: Mapping[str, str], role: str
+) -> dict[str, str]:
+    homes = {
+        HOME_VARIABLES[name]: str(profile.home)
+        for name, profile in launch.file.harnesses.items()
+        if name != "antigravity"
+    }
+    return {
+        **handoff.process,
+        **passed(launch, env),
+        **homes,
+        **verified_store(launch, env),
+        **launch.file.env,
+        **launch.profile.env,
+        **stage.terminal_env,
+        **secrets(launch, role, env),
+    }
+
+
+def process_environment(launch: Launch, env: Mapping[str, str]) -> dict[str, str]:
+    inherited = (
+        entry for entry in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(entry)
+    )
+    search = (*map(str, launch.file.path_first), *inherited, *map(str, launch.file.path_last))
+    return {
+        **{key: env[key] for key in CALLER_VARIABLES if key in env},
+        "HOME": str(launch.account),
+        "PATH": os.pathsep.join(dict.fromkeys(search)),
+    }
+
+
+def require_programs(harness: str, search: str) -> None:
+    missing = [name for name in PROGRAMS[harness] if shutil.which(name, path=search) is None]
+    if missing:
+        raise ValueError(f"not on the PATH of the launch: {', '.join(missing)}")
+
+
+def passed(launch: Launch, env: Mapping[str, str]) -> dict[str, str]:
+    return {
+        key: value
+        for key, value in env.items()
+        if key in launch.file.passed or key.startswith("LC_")
+    }
+
+
+def harness_home(launch: Launch, env: Mapping[str, str]) -> Path:
+    home = launch.profile.home
+    if not home.is_dir():
+        raise ValueError(f"{launch.harness}.home must name an existing directory")
+    variable = HOME_VARIABLES[launch.harness]
+    if (named := env.get(variable)) and Path(named).resolve() != home.resolve():
+        raise ValueError(f"{variable} names another home than the launcher file")
+    return home
+
+
+def harness_plan(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> LaunchPlan:
+    runtime_dir = env.get("BELLHOP_RUNTIME_DIR")
+    return plan_launch(
+        launch.python,
+        launch.harness,
+        args,
+        runtime_dir=Path(runtime_dir) if runtime_dir else None,
+    )
+
+
+def antigravity_origin(
+    launch: Launch, paths: StagePaths, args: Sequence[str], env: Mapping[str, str]
+) -> str:
+    profile = launch.file.antigravity
+    if profile is None:
+        raise ValueError("the launcher file has no [antigravity] table")
+    handoff = origin_handoff(
+        launch.python,
+        args,
+        account_home=paths.account_home,
+        app_home=paths.app_home,
+        state_home=paths.state_home,
+        fleet_root=profile.fleet_root,
+        hooklinesinker=profile.hooklinesinker,
+        origin_env=env,
+    )
+    require_antigravity_profile(paths.app_home, profile)
+    return handoff
+
+
+def secrets(launch: Launch, role: str, env: Mapping[str, str]) -> dict[str, str]:
+    if role == "codex-ui":
+        return {}
+    required, optional = launch.profile.required_secrets, launch.profile.optional_secrets
+    if missing := [name for name in required if not env.get(name)]:
+        raise ValueError(f"missing required secrets: {', '.join(missing)}")
+    return {name: env[name] for name in (*required, *optional) if env.get(name)}
+
+
+def injection(
+    launch: Launch, base: Mapping[str, str], env: Mapping[str, str], role: str
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    injector = launch.file.injector
+    if injector is None:
+        return (), {**base, **secrets(launch, role, env)}
+    store = store_environment(launch, injector, env)
+    if role == "codex-ui":
+        return (), {**base, **store}
+    return injector.command, {**base, **injector.env, **store}
+
+
+def verified_store(launch: Launch, env: Mapping[str, str]) -> dict[str, str]:
+    if (injector := launch.file.injector) is None:
+        return {}
+    store = store_environment(launch, injector, {})
+    if any(env.get(name) != value for name, value in store.items()):
+        raise ValueError(f"{injector.store_variable} does not name the configured store")
+    return store
+
+
+def store_environment(
+    launch: Launch, injector: Injector, caller: Mapping[str, str]
+) -> dict[str, str]:
+    if injector.store is None or injector.store_variable is None:
+        return {}
+    if injector.store.is_symlink():
+        raise ValueError("injector.store must not be a symlink")
+    store = injector.store.resolve(strict=True)
+    info = store.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+        raise ValueError("injector.store must be a regular file only its owner can write")
+    inherited = caller.get(injector.store_variable) if injector.forbid_caller_store else None
+    callers = [expand_home(inherited, launch.account)] if inherited else []
+    if not all(path.is_absolute() for path in callers):
+        raise ValueError(f"{injector.store_variable} of the caller must be an absolute path")
+    forbidden = (*injector.forbidden_stores, *callers)
+    if any(same_file(info, path) for path in forbidden):
+        raise ValueError("injector.store is a store this launcher must not use")
+    return {injector.store_variable: str(store)}
+
+
+def same_file(info: os.stat_result, path: Path) -> bool:
+    try:
+        return os.path.samestat(info, path.stat())
+    except FileNotFoundError:
+        return False
+
+
+def join_hints(plan: LaunchPlan) -> dict[str, str]:
+    if plan.dispatch_handle is None:
+        return {}
+    if plan.role == "codex-server":
+        return {CODEX_SPORE_STARTUP: "1"}
+    return {SPORE_HANDLE: plan.dispatch_handle, SPORE_SESSION: str(plan.native_session_id)}
+
+
+def default_hold_log(env: Mapping[str, str], account: Path) -> Path:
+    state = Path(env.get("XDG_STATE_HOME") or "")
+    return (state if state.is_absolute() else account / XDG_DEFAULTS["XDG_STATE_HOME"]) / HOLD_LOG
+
+
+def stop_held(log: Path, harness: str, held: StartHeld) -> Never:
+    line = {
+        "at": int(time.time()),
+        "harness": harness,
+        "decision": held.decision,
+        "reason": held.reason,
+    }
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(line) + "\n")
+    except OSError as error:
+        print(f"slimemold launch: could not record the hold: {error}", file=sys.stderr)
+    print(f"slimemold launch {harness}: {held}", file=sys.stderr)
+    sys.exit(held.exit_code)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:], os.environ, service_home())
+    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as error:
+        sys.exit(f"slimemold launch: {error}")

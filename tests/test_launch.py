@@ -1,0 +1,738 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from launch_fixture import HANDLE, MESSAGE, SECRETS, SESSION, Installation, build_runtime
+from slimemold import launch as launcher
+from slimemold.attempt_origin import OriginStart
+from slimemold.launcher_file import CALLER_VARIABLES, parse_launcher_file, read_launcher_file
+from slimemold.leftover_sessions import Generation
+from slimemold.origin_observer import OriginObserver, OriginProgram
+from slimemold.private_terminal import OwnedTerminal
+
+ROOT = Path(__file__).resolve().parents[1]
+LAUNCHES = ("claude", "codex-server", "codex-ui", "pi", "antigravity")
+
+
+@pytest.fixture(scope="module")
+def runtime(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return build_runtime(tmp_path_factory.mktemp("runtimes").resolve() / "v1")
+
+
+@pytest.fixture
+def site(tmp_path: Path, runtime: Path) -> Installation:
+    return Installation(tmp_path, runtime)
+
+
+def shared_env(site: Installation) -> dict[str, str]:
+    return {
+        "HOME": str(site.home),
+        "PATH": f"{site.home}/bin:/fixture/caller:/usr/bin:/bin",
+        "USER": "fixture",
+        "BELLHOP_RUNTIME_DIR": str(site.socket_dir),
+        "XDG_STATE_HOME": str(site.home / "state"),
+        "TMUX": "/fixture/tmux 'with space',1,0",
+        "TMUX_PANE": "%7",
+        "LC_ALL": "C.UTF-8",
+        "FIXTURE_PASSED": "named under pass",
+        "CLAUDE_CONFIG_DIR": str(site.home / "homes/claude"),
+        "CODEX_HOME": str(site.home / "homes/codex"),
+        "PI_CODING_AGENT_DIR": str(site.home / "homes/pi/agent"),
+        "FIXTURE_STORE": str(site.store),
+        "FIXTURE_FIXED": "every harness",
+        "FIXTURE_GITCONFIG": str(site.home / "gitconfig"),
+    }
+
+
+def host(site: Installation, harness: str) -> list[str]:
+    return [str(site.runtime / "bin/python"), "-I", "-m", f"slimemold.{harness}_host"]
+
+
+def secrets(*names: str) -> dict[str, str]:
+    return {name: SECRETS[name] for name in names}
+
+
+def test_claude_gets_its_command_and_environment(site: Installation) -> None:
+    result = site.launch("claude")
+    assert result.argv == [
+        *host(site, "claude"),
+        *("--model", "model", "--effort", "high"),
+        *("--append-system-prompt-file", str(site.prompt)),
+        *("--session-id", SESSION, "--mcp-config", str(site.relay), "--", MESSAGE),
+    ]
+    launch_id = result.env.pop("SLIMEMOLD_LAUNCH_ID")
+    assert re.fullmatch(r"[0-9a-f]{32}", launch_id)
+    assert result.env == {
+        **shared_env(site),
+        **SECRETS,
+        "SLIMEMOLD_LAUNCH_AGENT": "tester",
+    }
+
+
+def test_codex_server_gets_the_prompt_and_its_secrets(site: Installation) -> None:
+    result = site.launch("codex-server")
+    prompt = json.dumps(site.prompt.read_text(), ensure_ascii=False)
+    assert result.argv == [
+        *host(site, "codex"),
+        *("-c", f"developer_instructions={prompt}"),
+        *("-c", 'model="model"', "-c", 'model_reasoning_effort="high"'),
+        *("app-server", "--listen", site.socket),
+    ]
+    assert result.env == {
+        **shared_env(site),
+        **secrets("FIXTURE_GIT_TOKEN"),
+        "SLIMEMOLD_LAUNCH_AGENT": "tester",
+        "SLIMEMOLD_LAUNCH_ID": "0123abcd",
+    }
+
+
+def test_codex_ui_gets_no_secret_and_needs_no_injection(site: Installation) -> None:
+    result = site.launch("codex-ui")
+    assert result.argv == [
+        *host(site, "codex"),
+        "--dangerously-bypass-hook-trust",
+        *("--remote", site.socket, MESSAGE),
+    ]
+    assert result.env == {
+        **shared_env(site),
+        "SLIMEMOLD_LAUNCH_AGENT": "tester",
+        "SLIMEMOLD_LAUNCH_ID": "0123abcd",
+    }
+    assert not site.was_injected
+
+
+def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Installation) -> None:
+    result = site.launch("pi")
+    adapter = next(site.runtime.glob("lib/python3.*/site-packages/slimemold/adapters/pi.ts"))
+    assert result.argv[-11:] == [
+        *("-e", str(adapter), "--model", "provider/model", "--thinking", "high"),
+        *("--append-system-prompt", str(site.prompt), "--session-id", SESSION, MESSAGE),
+    ]
+    result.env.pop("SLIMEMOLD_LAUNCH_ID")
+    assert result.env == {
+        **shared_env(site),
+        **secrets("FIXTURE_GIT_TOKEN"),
+        "FIXTURE_FIXED": "pi only",
+        "SLIMEMOLD_LAUNCH_AGENT": "tester",
+    }
+
+
+def test_antigravity_runs_in_its_own_home_with_the_pinned_hook_interpreter(
+    site: Installation,
+) -> None:
+    result = site.launch("antigravity")
+    *options, initial = result.argv[-6:]
+    assert options == ["--model", "model", "--effort", "high", "--prompt-interactive"]
+    assert initial.startswith("[Fleet startup ") and initial.endswith(MESSAGE)
+    slot = Path(result.env.pop("SLIMEMOLD_ANTIGRAVITY_STARTUP"))
+    assert slot.parent == site.app
+    assert result.env == {
+        **shared_env(site),
+        **secrets("FIXTURE_GIT_TOKEN"),
+        "HOME": str(site.app),
+        "XDG_CONFIG_HOME": str(site.home / ".config"),
+        "XDG_DATA_HOME": str(site.home / ".local/share"),
+        "AGENT_HARNESS": "antigravity",
+        "SLIMEMOLD_HOOK_PYTHON": str(site.runtime / "bin/python"),
+    }
+
+
+class ObserverWithItsTerminal(OriginObserver):
+    terminal: OwnedTerminal | None = None
+
+    def _owned_terminal(
+        self, argv: tuple[str, ...], sock: Path, name: str, deadline: float | None = None
+    ) -> OwnedTerminal:
+        self.terminal = super()._owned_terminal(argv, sock, name, deadline)
+        return self.terminal
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin kqueue process observation")
+def test_the_origin_observer_witnesses_an_antigravity_worker(runtime: Path) -> None:
+    if (tmux := shutil.which("tmux")) is None:
+        pytest.skip("private tmux unavailable")
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+        site = Installation(Path(temp), runtime)
+        site.program("agy", "import os\nos.execv('/bin/sleep', ['sleep', '8'])\n")
+        python = site.current / "bin/python"
+        wrapper = site.file(
+            "bin/fleet-antigravity",
+            "import os, sys\n"
+            f"command = ({str(python)!r}, '-I', '-m', 'slimemold.launch', 'antigravity')\n"
+            "os.execv(command[0], (*command, *sys.argv[1:]))\n",
+        )
+        clock = site.home / "state/slimemold/clock"
+        clock.parent.mkdir(parents=True)
+        socket = site.home / "o.sock"
+        caller = site.caller() | {"PATH": f"{Path(tmux).parent}:{os.defpath}"}
+        observer = ObserverWithItsTerminal(
+            clock,
+            site.home,
+            caller,
+            socket,
+            OriginProgram(
+                wrapper,
+                (str(python), "-I", str(wrapper)),
+                Path(sys.executable),
+                Path("/bin/sleep"),
+                site.app,
+                alias_in_bootstrap=True,
+            ),
+        )
+        site.file("injected.json", json.dumps(site.injected))
+        attempt = UUID(SESSION).hex
+        deadline = int(time.time()) + 15
+        start = OriginStart(attempt, (HANDLE, "antigravity", attempt), deadline)
+        start.path(clock).parent.mkdir(parents=True, mode=0o700)
+        try:
+            witness = observer(
+                ("fleet-antigravity", "model", "high", str(site.role), "--", MESSAGE),
+                start.environment(clock),
+                deadline,
+            )
+            assert witness is not None
+            ack = json.loads(start.path(clock).with_suffix(".ack.json").read_bytes())
+            assert witness.native.generation() == Generation(**ack["process"])
+        finally:
+            if (terminal := observer.terminal) is not None and terminal.root.poll() is None:
+                terminal.root.terminate()
+                terminal.root.wait(timeout=10)
+
+
+def test_the_startup_hook_registered_through_the_runtime_link_joins(
+    site: Installation,
+) -> None:
+    conversation = "37eb86ad-5d06-423f-9ffa-33fc26925d64"
+    site.program("hooklinesinker", "import sys\nprint(open(sys.argv[0] + '.json').read())\n")
+    reply = {
+        "schema_version": 1,
+        "status": "ok",
+        "displaced": [],
+        "participant": {"handle": HANDLE, "kind": "agent", "route": conversation},
+    }
+    site.program("callboard", f"print({json.dumps(json.dumps(reply))})\n")
+    logs = site.app / f".gemini/antigravity-cli/brain/{conversation}/.system_generated/logs"
+    site.program(
+        "agy",
+        f"""
+import json, os, subprocess, sys
+from datetime import UTC, datetime
+from pathlib import Path
+startup = json.loads(Path(os.environ["SLIMEMOLD_ANTIGRAVITY_STARTUP"]).read_text())
+transcript = {str(logs / "transcript.jsonl")!r}
+started = datetime.fromtimestamp(startup["process"]["started_at"], UTC)
+root = {{
+    "running": True, "protocol": 1, "agent": "antigravity", "event": "SessionStart",
+    "remoteHost": None, "session": {{"id": {conversation!r}, "transcriptPath": transcript}},
+    "process": {{"pid": os.getpid(), "startedAt": started.isoformat().replace("+00:00", "Z")}},
+}}
+Path({str(site.hls)!r} + ".json").write_text(
+    json.dumps({{"protocol": 1, "problems": [], "sessions": [root]}})
+)
+event = {{
+    "hookEventName": "SessionStart", "conversationId": {conversation!r},
+    "rootConversationId": {conversation!r}, "lastUserInput": sys.argv[-1],
+    "transcriptPath": transcript,
+}}
+command = ({str(site.current / "bin/python")!r}, "-I", "-m", "slimemold.antigravity_hook")
+hook = subprocess.run(command, input=json.dumps(event), text=True, capture_output=True)
+print(hook.stdout, hook.stderr)
+""",
+    )
+    done = site.run(*site.args("antigravity"))
+    assert done.returncode == 0, done.stderr
+    [step] = json.loads(done.stdout)["injectSteps"]
+    note = step["systemMessage"]["systemMessage"]
+    assert note.startswith("Worker role") and f"{HANDLE} joined" in note
+
+
+def test_dispatched_workers_get_their_join_hints(site: Installation) -> None:
+    pi = site.launch("pi", dispatched=True).env
+    assert (pi["SLIMEMOLD_SPORE_HANDLE"], pi["SLIMEMOLD_SPORE_SESSION"]) == (HANDLE, SESSION)
+    assert "SLIMEMOLD_CODEX_SPORE_STARTUP" not in pi
+    codex = site.launch("codex-server", dispatched=True).env
+    assert codex["SLIMEMOLD_CODEX_SPORE_STARTUP"] == "1"
+    ui = site.launch("codex-ui", dispatched=True).env
+    assert not {name for name in ui if "SPORE" in name}
+
+
+@pytest.mark.parametrize("launch", LAUNCHES)
+def test_the_agent_socket_never_reaches_a_harness_or_the_injector(
+    site: Installation, launch: str
+) -> None:
+    site.injected["SSH_AUTH_SOCK"] = "/fixture/injected.sock"
+    site.injected["FIXTURE_UNNAMED"] = "injected"
+    env = site.launch(launch).env
+    assert not {"SSH_AUTH_SOCK", "FIXTURE_UNNAMED"} & env.keys()
+    if site.was_injected:
+        assert not {"SSH_AUTH_SOCK", "FIXTURE_UNNAMED"} & site.injector_call.env.keys()
+
+
+def test_the_injector_gets_its_variables_and_no_secret(site: Installation) -> None:
+    site.launch("claude")
+    call = site.injector_call
+    assert call.env["FIXTURE_STORE"] == str(site.store)
+    assert call.env["FIXTURE_REQUIRE"] == "1"
+    assert not SECRETS.keys() & call.env.keys()
+    assert not any(value in "\0".join(call.argv) for value in SECRETS.values())
+
+
+@pytest.mark.parametrize("launch", ["claude", "codex-server"])
+def test_the_injector_cannot_replace_launch_metadata(site: Installation, launch: str) -> None:
+    caller = {name: str(site.home / name) for name in CALLER_VARIABLES} | {
+        "TMPDIR": str(site.home),
+        "BELLHOP_RUNTIME_DIR": str(site.socket_dir),
+    }
+    expected = {**shared_env(site), **caller}
+    replaced = (*CALLER_VARIABLES, "HOME", "PATH", "TMUX", "TMUX_PANE")
+    site.file(
+        "during.py",
+        f"import os\nfor name in {replaced!r}: os.environ[name] = '/fixture/injected'\n",
+    )
+    env = site.launch(launch, env=caller).env
+    assert {name: env[name] for name in replaced} == {name: expected[name] for name in replaced}
+
+
+def test_the_injector_wins_for_a_variable_under_pass(site: Installation) -> None:
+    site.injected["FIXTURE_PASSED"] = "from the injector"
+    assert site.launch("claude").env["FIXTURE_PASSED"] == "from the injector"
+
+
+def test_one_part_of_a_terminal_pair_is_dropped(site: Installation) -> None:
+    env = site.launch("claude", env={"TMUX": ""}).env
+    assert not {"TMUX", "TMUX_PANE"} & env.keys()
+
+
+@pytest.mark.parametrize("launch", LAUNCHES)
+def test_without_an_injector_the_caller_supplies_the_named_secrets(
+    site: Installation, launch: str
+) -> None:
+    site.write(site.toml(injector=""))
+    env = site.launch(launch, env=SECRETS).env
+    named = {
+        "claude": tuple(SECRETS),
+        "codex-ui": (),
+    }.get(launch, ("FIXTURE_GIT_TOKEN",))
+    assert {name: env[name] for name in SECRETS if name in env} == secrets(*named)
+    assert not {"FIXTURE_STORE", "FIXTURE_UNNAMED", "SSH_AUTH_SOCK"} & env.keys()
+    assert not site.was_injected
+
+
+def test_every_stage_uses_the_runtime_resolved_first(site: Installation) -> None:
+    elsewhere = site.home / "v2"
+    elsewhere.mkdir()
+    site.file(
+        "during.py",
+        f"from pathlib import Path\ncurrent = Path({str(site.current)!r})\n"
+        f"current.unlink()\ncurrent.symlink_to({str(elsewhere)!r})\n",
+    )
+    assert site.launch("claude").argv[0] == str(site.runtime / "bin/python")
+    assert (site.home / "checks").read_text().splitlines() == [str(site.runtime)]
+
+
+@pytest.mark.parametrize("launch", LAUNCHES)
+def test_a_paused_clock_holds_every_harness_before_the_injection(
+    site: Installation, launch: str
+) -> None:
+    site.file("decision", "paused")
+    done = site.run(*site.args(launch))
+    assert done.returncode == 75
+    [line] = site.holds()
+    assert isinstance(line.pop("at"), int)
+    harness = launch.partition("-")[0]
+    assert line == {"harness": harness, "decision": "paused", "reason": "fixture policy"}
+    assert not site.was_injected
+
+
+def test_an_unavailable_policy_exits_69(site: Installation) -> None:
+    site.file("decision", "unavailable")
+    assert site.run(*site.args("claude")).returncode == 69
+    assert site.holds()[0]["decision"] == "unavailable"
+
+
+def damaged_hold(site: Installation) -> str:
+    done = site.run(*site.args("claude"))
+    assert done.returncode == 69, done.stderr
+    log = site.home / "state/slimemold/launch-holds.log"
+    [line] = map(json.loads, log.read_text().splitlines())
+    assert line["decision"] == "unavailable"
+    assert not (site.home / "checks").exists() and not site.was_injected
+    return str(line["reason"])
+
+
+def test_a_file_others_can_write_holds_the_start(site: Installation) -> None:
+    site.config.chmod(0o620)
+    assert "writable only by its owner" in damaged_hold(site)
+
+
+def test_an_unknown_key_holds_the_start(site: Installation) -> None:
+    site.write(site.toml(top='shell = "/bin/sh"'))
+    assert "unknown keys in launcher file: 'shell'" in damaged_hold(site)
+
+
+def test_a_deeply_nested_file_holds_the_start(site: Installation) -> None:
+    site.write("pass = " + "[" * 100_000)
+    assert "invalid TOML" in damaged_hold(site)
+
+
+def test_a_missing_file_holds_the_start(site: Installation) -> None:
+    site.config.unlink()
+    assert "No such file" in damaged_hold(site)
+
+
+def test_a_file_of_another_user_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "launcher.toml"
+    path.touch(mode=0o600)
+    owner = os.getuid()
+    monkeypatch.setattr(os, "getuid", lambda: owner + 1)
+    with pytest.raises(ValueError, match="regular file of this user"):
+        read_launcher_file(path, tmp_path)
+
+
+def test_a_package_outside_its_environment_holds_the_start_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "prefix", str(tmp_path.resolve()))
+    with pytest.raises(SystemExit) as stopped:
+        launcher.main(("claude", "model", "high"), {}, tmp_path)
+    assert stopped.value.code == 69
+    assert "cannot start the installed Slime Mold runtime" in capsys.readouterr().err
+    line = json.loads((tmp_path / ".local/state/slimemold/launch-holds.log").read_text())
+    assert line["decision"] == "unavailable"
+    assert str(launcher.__file__) in line["reason"]
+
+
+def test_a_stage_outside_isolated_mode_holds_the_start(site: Installation) -> None:
+    source = next(site.runtime.glob("lib/python3.*/site-packages/slimemold/launch.py"))
+    harness, *rest = site.args("claude")
+    stage = ("--fleet-core-prepare", harness, str(site.home), str(site.config), *rest)
+    done = subprocess.run(
+        (str(site.runtime / "bin/python"), "-P", str(source), *stage),
+        env={**site.caller(), "PYTHONPATH": str(source.parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 69, done.stderr
+    assert "isolated Slime Mold package" in done.stderr
+    assert not site.was_injected
+
+
+def test_a_file_damaged_during_the_injection_is_logged_in_the_callers_state(
+    site: Installation,
+) -> None:
+    site.file(
+        "during.py",
+        f"import os\nos.chmod({str(site.config)!r}, 0o666)\n"
+        "os.environ['XDG_STATE_HOME'] = os.environ['HOME'] + '/injected-state'\n",
+    )
+    assert site.run(*site.args("claude")).returncode == 69
+    log = site.home / "state/slimemold/launch-holds.log"
+    assert "writable only by its owner" in json.loads(log.read_text())["reason"]
+
+
+@pytest.mark.parametrize(
+    ("launch", "program"),
+    [
+        ("claude", "claude"),
+        ("codex-ui", "codex"),
+        ("pi", "pi"),
+        ("antigravity", "agy"),
+        ("antigravity", "callboard"),
+    ],
+)
+def test_a_program_the_harness_needs_is_missed_before_the_injection(
+    site: Installation, launch: str, program: str
+) -> None:
+    site.write(site.toml().replace('path_last = ["/usr/bin", "/bin"]', "path_last = []"))
+    (site.bins / program).unlink()
+    assert f"not on the PATH of the launch: {program}\n" in site.refused(launch)
+    assert not site.was_injected
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_missing_required_secret_is_refused_by_name(
+    site: Installation, value: str | None
+) -> None:
+    del site.injected["FIXTURE_MODEL_TOKEN"]
+    if value is not None:
+        site.injected["FIXTURE_MODEL_TOKEN"] = value
+    error = site.refused()
+    assert "missing required secrets: FIXTURE_MODEL_TOKEN\n" in error
+    assert not any(secret in error for secret in SECRETS.values())
+
+
+def test_a_forbidden_store_is_refused_under_another_name(site: Installation) -> None:
+    site.store.unlink()
+    site.store.hardlink_to(site.other_store)
+    assert "must not use" in site.refused()
+    assert not site.was_injected
+
+
+def test_the_callers_own_store_is_refused_when_the_file_says_so(site: Installation) -> None:
+    caller = {"FIXTURE_STORE": str(site.store)}
+    assert site.launch("claude", env=caller).env["FIXTURE_STORE"] == str(site.store)
+    (site.home / "injector.json").unlink()
+    site.write(site.toml().replace("[injector]\n", "[injector]\nforbid_caller_store = true\n"))
+    for named in (str(site.store), "~/store.enc"):
+        assert "must not use" in site.refused(env={"FIXTURE_STORE": named})
+    assert "must be an absolute path" in site.refused(env={"FIXTURE_STORE": "store.enc"})
+    assert not site.was_injected
+
+
+def test_a_store_replaced_during_the_injection_by_a_forbidden_one_is_refused(
+    site: Installation,
+) -> None:
+    site.file(
+        "during.py",
+        f"import os\nos.unlink({str(site.store)!r})\n"
+        f"os.link({str(site.other_store)!r}, {str(site.store)!r})\n",
+    )
+    assert "must not use" in site.refused()
+
+
+@pytest.mark.parametrize("damage", ["link", "writable"])
+def test_an_unsafe_store_is_refused(site: Installation, damage: str) -> None:
+    if damage == "link":
+        site.store.rename(site.home / "moved.enc")
+        site.store.symlink_to(site.home / "moved.enc")
+    else:
+        site.store.chmod(0o660)
+    assert "injector.store must" in site.refused()
+
+
+def test_a_store_changed_by_the_injector_stops_the_start(site: Installation) -> None:
+    site.injected["FIXTURE_STORE"] = str(site.other_store)
+    assert "FIXTURE_STORE does not name the configured store" in site.refused()
+
+
+def test_a_launcher_file_changed_during_the_injection_stops_the_start(
+    site: Installation,
+) -> None:
+    site.file("during.py", f"open({str(site.config)!r}, 'a').write('# later')\n")
+    assert "launcher file changed" in site.refused()
+
+
+def test_arguments_changed_by_the_injector_stop_the_start(site: Installation) -> None:
+    site.file("during.py", "import sys\nsys.argv[-1] = 'another message'\n")
+    assert "changed the launch arguments" in site.refused()
+
+
+@pytest.mark.parametrize(
+    ("launch", "variable"),
+    [
+        ("claude", "CLAUDE_CONFIG_DIR"),
+        ("codex-server", "CODEX_HOME"),
+        ("pi", "PI_CODING_AGENT_DIR"),
+        ("antigravity", "ANTIGRAVITY_HOME"),
+    ],
+)
+def test_a_wrong_home_is_refused(site: Installation, launch: str, variable: str) -> None:
+    error = site.refused(launch, env={variable: str(site.home)})
+    assert f"{variable} names another home" in error
+    assert not site.was_injected
+
+
+def test_an_empty_home_variable_names_no_home(site: Installation) -> None:
+    env = site.launch("claude", env={"CLAUDE_CONFIG_DIR": ""}).env
+    assert env["CLAUDE_CONFIG_DIR"] == str(site.home / "homes/claude")
+
+
+def test_a_harness_without_a_table_or_a_home_is_refused(site: Installation) -> None:
+    (site.home / "homes/claude").rmdir()
+    assert "claude.home must name an existing directory" in site.refused()
+    text = site.toml()
+    table = text[text.index("[claude]") : text.index("[codex]")]
+    site.write(text.replace(table, ""))
+    assert "no [claude] table" in site.refused()
+
+
+def test_a_wrapper_can_name_the_file(site: Installation) -> None:
+    other = site.config.rename(site.home / "elsewhere.toml")
+    done = site.run("--config", str(other), *site.args("claude"))
+    assert done.returncode == 0, done.stderr
+    done = site.run("--config", "elsewhere.toml", *site.args("claude"))
+    assert done.returncode == 1
+    assert "--config: expected an absolute path" in done.stderr
+
+
+@pytest.mark.parametrize(("language", "launch"), [("sh", "claude"), ("python", "antigravity")])
+def test_the_wrappers_in_the_readme_start_their_harness(
+    tmp_path: Path, runtime: Path, language: str, launch: str
+) -> None:
+    site = Installation(tmp_path, runtime)
+    blocks = re.findall(rf"```{language}\n(.*?)```", (ROOT / "README.md").read_text(), re.DOTALL)
+    [text] = [block for block in blocks if "slimemold.launch" in block]
+    link = tmp_path / "current"
+    link.symlink_to(runtime)
+    wrapper = site.file("wrapper", text.replace("/path/to/slimemold/current", str(link)))
+    site.file("injected.json", json.dumps(site.injected))
+    interpreter = {"sh": ("/bin/sh",), "python": (sys.executable, "-I")}[language]
+    done = subprocess.run(
+        (*interpreter, str(wrapper), *site.args(launch)[1:]),
+        env=site.caller(),
+        cwd=site.home,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["env"]["FIXTURE_FIXED"] == "every harness"
+
+
+@pytest.mark.parametrize("marker", ["--fleet-core-prepare", "--fleet-core-injected"])
+def test_a_wrapper_argument_cannot_select_another_stage(site: Installation, marker: str) -> None:
+    harness, *rest = site.args("claude")
+    done = site.run(harness, marker, *rest)
+    assert done.returncode == 1
+    assert "invalid model or effort" in done.stderr
+    assert not site.was_injected
+    assert "usage:" in site.run("unknown", *rest).stderr
+
+
+def test_a_hold_that_cannot_be_logged_still_holds(site: Installation) -> None:
+    site.file("decision", "paused")
+    site.file("logs", "a file where the directory belongs")
+    done = site.run(*site.args("claude"))
+    assert done.returncode == 75
+    assert "could not record the hold" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("hooks", "message"),
+    [
+        ({"a": "INGEST"}, "SessionStart hook for startup"),
+        ({"b": "HOOK"}, "SessionStart hook for Hooklinesinker"),
+        ({"a": "HOOK", "b": "INGEST"}, "after Hooklinesinker"),
+    ],
+)
+def test_antigravity_needs_both_hooks_in_order(
+    site: Installation, hooks: dict[str, str], message: str
+) -> None:
+    commands = {"INGEST": site.ingest, "HOOK": site.hook}
+    site.hooks({name: commands[command] for name, command in hooks.items()})
+    assert message in site.refused("antigravity")
+    assert not site.was_injected
+
+
+def test_a_disabled_hook_group_does_not_count(site: Installation) -> None:
+    path = site.app / ".gemini/config/hooks.json"
+    groups = json.loads(path.read_text())
+    groups["b-startup"]["enabled"] = False
+    path.write_text(json.dumps(groups))
+    assert "SessionStart hook for startup" in site.refused("antigravity")
+
+
+@pytest.mark.parametrize("linked", ["config", "antigravity-cli/settings.json"])
+def test_antigravity_configuration_must_not_be_a_link(site: Installation, linked: str) -> None:
+    path = site.app / ".gemini" / linked
+    path.symlink_to(path.rename(site.home / "elsewhere"))
+    assert "must stay in the Antigravity home" in site.refused("antigravity")
+
+
+def test_a_nested_required_setting_must_have_the_same_type(site: Installation) -> None:
+    required = "[antigravity.required_settings.nested]\non = true\n"
+    site.write(site.toml() + required)
+    name = "homes/antigravity/.gemini/antigravity-cli/settings.json"
+    site.file(name, '{"sandbox": true, "nested": {"on": true}}')
+    assert site.launch("antigravity").env["AGENT_HARNESS"] == "antigravity"
+    site.file(name, '{"sandbox": true, "nested": {"on": 1}}')
+    assert "without the required value: nested" in site.refused("antigravity")
+
+
+def test_antigravity_needs_the_required_settings(site: Installation) -> None:
+    site.file("homes/antigravity/.gemini/antigravity-cli/settings.json", '{"sandbox": 1}')
+    assert "without the required value: sandbox" in site.refused("antigravity")
+
+
+def test_antigravity_configuration_must_not_hold_links(site: Installation) -> None:
+    (site.app / ".gemini/config/linked").symlink_to(site.prompt)
+    assert "must not hold links" in site.refused("antigravity")
+
+
+def test_the_example_file_is_valid(tmp_path: Path) -> None:
+    example = tmp_path / "launcher.toml"
+    example.write_text((ROOT / "docs/launcher.example.toml").read_text())
+    file = read_launcher_file(example, tmp_path)
+    assert file.harnesses.keys() == {"claude", "codex", "pi", "antigravity"}
+
+
+@pytest.mark.parametrize("damage", ["link", "hard link", "directory"])
+def test_only_a_plain_file_is_read(tmp_path: Path, damage: str) -> None:
+    target, path = tmp_path / "target", tmp_path / "launcher.toml"
+    target.touch(mode=0o600)
+    if damage == "link":
+        path.symlink_to(target)
+    elif damage == "hard link":
+        path.hardlink_to(target)
+    else:
+        path.mkdir()
+    with pytest.raises((OSError, ValueError)):
+        read_launcher_file(path, tmp_path)
+
+
+HOME = {"claude": {"home": "/fixture"}}
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        ({"claude": {"home": "relative"}}, "claude.home: expected an absolute path"),
+        ({"claude": {}}, "claude.home: expected a non-empty"),
+        ({"claude": {"home": "/fixture", "model": "x"}}, "unknown keys in claude: 'model'"),
+        ({"pass": ["SSH_AUTH_SOCK"]}, "SSH_AUTH_SOCK is not configurable"),
+        ({"env": {"SLIMEMOLD_LAUNCH_ID": "x"}}, "not configurable"),
+        ({"env": {"PATH": "/fixture"}}, "PATH is not configurable"),
+        ({"env": {"NUMBER": 1}}, "env.NUMBER: expected a string"),
+        ({"claude": {"home": "/f", "required_secrets": ["LC_KEY"]}}, "always passes"),
+        ({"pass": "NAME"}, "pass: expected a list"),
+        ({"pass": ["A-B"]}, "invalid variable name"),
+        ({"path_first": ["/one:/two"]}, "one directory per entry"),
+        ({"injector": {}}, "absolute program"),
+        ({"injector": {"command": ["inject"]}}, "absolute program"),
+        ({"injector": {"command": ["/inject"], "store": "/s"}}, "belong together"),
+        ({"injector": {"command": ["/inject"], "forbidden_stores": ["/s"]}}, "need a store"),
+        ({"injector": {"command": ["/i"], "forbid_caller_store": 1}}, "true or false"),
+        ({"injector": []}, "injector: expected a table"),
+        ({"antigravity": {"home": "/fixture"}}, "antigravity.required_settings"),
+        (
+            {"antigravity": {"home": "/fixture", "required_settings": {}}},
+            "antigravity.fleet_root",
+        ),
+        (
+            {"claude": {"home": "/f", "required_secrets": ["A"], "optional_secrets": ["A"]}},
+            "both required and optional: A",
+        ),
+        (
+            {"pass": ["A"], "claude": {"home": "/f", "required_secrets": ["A"]}},
+            "more than one source: A",
+        ),
+        (
+            {
+                "claude": {"home": "/f", "required_secrets": ["A"]},
+                "pi": {"home": "/f", "env": {"A": ""}},
+            },
+            "more than one source: A",
+        ),
+        (
+            {"pass": ["A"], "injector": {"command": ["/i"], "env": {"A": "x"}}},
+            "more than one source: A",
+        ),
+    ],
+)
+def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        parse_launcher_file({**HOME, **data}, Path("/account"), "digest")

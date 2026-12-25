@@ -18,7 +18,6 @@ from threading import Thread
 from uuid import uuid4
 
 from slimemold.antigravity_origin import ACK_FLAG, ACK_MAX, ORIGIN_DEADLINE
-from slimemold.antigravity_stages import INJECTED_HARNESS, INJECTED_MARKER
 from slimemold.attempt_origin import (
     RECORD_MODE,
     OriginStart,
@@ -26,6 +25,7 @@ from slimemold.attempt_origin import (
     unique_fields,
 )
 from slimemold.codex_transport import executable_image
+from slimemold.launch_stages import INJECTED_MARKER
 from slimemold.leftover_sessions import Generation
 from slimemold.origin_terminal import Identity, Pane, TerminalWitness, identity, read_pane
 from slimemold.private_terminal import (
@@ -101,6 +101,11 @@ def injected_stage(pid: int, launcher: Path, launch: tuple[str, ...]) -> bool:
     return matches_injected_stage(fields, launcher, launch)
 
 
+def packaged_launcher(path: bytes, runtime: bytes) -> bool:
+    package = rb"/lib/python3\.[0-9]+/site-packages/slimemold/launch\.py"
+    return re.fullmatch(re.escape(runtime) + package, path) is not None
+
+
 def matches_injected_stage(
     fields: tuple[bytes, ...], launcher: Path, launch: tuple[str, ...]
 ) -> bool:
@@ -108,14 +113,14 @@ def matches_injected_stage(
     if fields[15:] != suffix:
         return False
     source = os.fsencode(launcher)
-    core = (os.fsencode(INJECTED_MARKER), os.fsencode(INJECTED_HARNESS))
+    core = (os.fsencode(INJECTED_MARKER), b"antigravity")
     match fields[1:6]:
         case (b"-I", b"-S", path, b"--fleet-injected", b"antigravity"):
             return path == source
         case (b"-I", b"-B", path, marker, harness) if (marker, harness) == core:
             runtime = fields[6]
             return (
-                path == source
+                (path == source or packaged_launcher(path, runtime))
                 and os.path.isabs(runtime)
                 and fields[0] == os.path.join(runtime, b"bin/python")
             )

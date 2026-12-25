@@ -8,7 +8,8 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 - [README](../README.md): what Slime Mold is and the user-facing contract of every command.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
   interface between the two parts.
-- [Launcher core](launcher.md): how an installation wrapper prepares and executes a managed launch.
+- [Launcher](launcher.md): the stages of a start, and the API for wrappers with code of their own;
+  [the launcher file](launcher.example.toml) with every key.
 - [Codex restart isolation](codex-restart.md): how a Codex steward launch is set up, approved and
   restarted.
 - [Original native session handoff](origin-handoff.md): how a wrapper's first native
