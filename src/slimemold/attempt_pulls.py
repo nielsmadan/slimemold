@@ -50,6 +50,22 @@ def pull_holder(db: sqlite3.Connection, slug: str, number: int) -> Task | None:
     return None if row is None else Task(*row)
 
 
+def require_unclaimed(directory: Path, slug: str, number: int, agent: str) -> None:
+    try:
+        with transaction(directory, initialize=False, read_only=True) as db:
+            holder = pull_holder(db, slug, number)
+    except FileNotFoundError:
+        return
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise ValueError(
+            f"cannot check dispatched pull request claims ({exc}); nothing changed"
+        ) from None
+    if holder is not None and holder.lead != agent:
+        raise ValueError(
+            f"{slug}#{number} is already claimed by the attempt for task {holder.task}"
+        )
+
+
 def check_scope(settings: Settings, slug: str, task: Task) -> Repo:
     repo = watched(settings, slug)
     if not repo.owned_by(task.lead) or repo.slug.partition("/")[2].lower() != task.project:
@@ -62,6 +78,9 @@ def check_scope(settings: Settings, slug: str, task: Task) -> Repo:
 
 class Unavailable(ValueError):
     pass
+
+
+DROPPED = "was dropped by its lead"
 
 
 def closed(db: sqlite3.Connection, task: Task) -> str | None:
@@ -77,7 +96,7 @@ def closed(db: sqlite3.Connection, task: Task) -> str | None:
         exists(db, "attempt_drops")
         and db.execute("SELECT 1 FROM attempt_drops WHERE attempt_id=?", attempt).fetchone()
     ):
-        return "was dropped by its lead"
+        return DROPPED
     return None
 
 
@@ -97,14 +116,18 @@ def start_time(db: sqlite3.Connection, task: Task) -> int:
     return int(row[0])
 
 
-def verify_github(
-    slug: str, number: int, settings: Settings, started: int, *, open_only: bool = False
-) -> None:
+def _has_claim(current: claims.Claims, slug: str, number: int) -> bool:
+    return any(name.lower() == slug.lower() and number in held for name, held in current.items())
+
+
+def _github_evidence(
+    slug: str, number: int, *, check_state: bool
+) -> tuple[str, datetime, str | None]:
     token = github.token_for(slug, os.environ)
-    state = "OPEN"
+    state: str | None = None
     try:
-        if open_only:
-            author, created, state = github.open_claim_evidence(slug, number, token)
+        if check_state:
+            author, created, state = github.claim_state_evidence(slug, number, token)
         else:
             author, created = github.claim_evidence(slug, number, token)
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", created) is None:
@@ -120,12 +143,50 @@ def verify_github(
         raise Unavailable("GitHub returned an incomplete answer; try again") from None
     except (TypeError, OverflowError):
         raise Unavailable("GitHub returned an incomplete answer; try again") from None
+    return author, stamp, state
+
+
+def verify_github(
+    slug: str, number: int, settings: Settings, started: int, *, check_state: bool = False
+) -> str | None:
+    author, stamp, state = _github_evidence(slug, number, check_state=check_state)
     if author != settings.dev:
         raise ValueError("pull request was not opened by the configured dev account")
     if stamp.timestamp() < started:
         raise ValueError("pull request was created before this attempt started")
-    if state != "OPEN":
-        raise ValueError(f"{slug}#{number} is not open; claim a pull request before it merges")
+    if check_state and state not in ("OPEN", "MERGED"):
+        raise ValueError(
+            f"{slug}#{number} is closed without merging; only open or merged pull requests can be claimed"
+        )
+    return state
+
+
+def _routed_claims(
+    shared: Sequence[Pull],
+    current: claims.Claims,
+    states: dict[Pull, str | None],
+    *,
+    check_state: bool,
+) -> list[Pull]:
+    if not check_state:
+        return list(shared)
+    unrouted = [pull for pull in shared if not _has_claim(current, *pull)]
+    if any(pull not in states for pull in unrouted):
+        raise Unavailable("claim changed during verification; try again")
+    return [pull for pull in unrouted if states[pull] == "OPEN"]
+
+
+def _missing_shared_states(
+    held_shared: Sequence[Pull], claims_path: Path
+) -> dict[Pull, str | None]:
+    if not held_shared:
+        return {}
+    existing = claims.load(claims_path)
+    return {
+        (slug, number): _github_evidence(slug, number, check_state=True)[2]
+        for slug, number in held_shared
+        if not _has_claim(existing, slug, number)
+    }
 
 
 def claim_pulls(  # noqa: PLR0913
@@ -138,16 +199,24 @@ def claim_pulls(  # noqa: PLR0913
     config_current: Callable[[], bool],
     started: Started = start_time,
     refusal: Refusal = closed,
-    open_only: bool = False,
+    check_state: bool = False,
+    on_settled: Callable[[sqlite3.Connection], None] | None = None,
 ) -> frozenset[Pull]:
     repos = {pull: check_scope(settings, pull[0], task) for pull in pulls}
     with transaction(directory, initialize=False, read_only=True) as db:
-        unheld = [pull for pull in pulls if pull_holder(db, *pull) is None]
+        initial_holders = {pull: pull_holder(db, *pull) for pull in pulls}
+        unheld = [pull for pull, held in initial_holders.items() if held is None]
         if unheld:
             require_claimable(db, task, refusal)
         since = started(db, task) if unheld else 0
-    for slug, number in unheld:
-        verify_github(slug, number, settings, since, open_only=open_only)
+    shared = [pull for pull in pulls if repos[pull].owners]
+    held_shared = [pull for pull in shared if initial_holders[pull] == task]
+    states = {
+        (slug, number): verify_github(slug, number, settings, since, check_state=check_state)
+        for slug, number in unheld
+    }
+    if check_state:
+        states.update(_missing_shared_states(held_shared, directory / claims.NAME))
 
     def record(db: sqlite3.Connection, current: claims.Claims | None) -> frozenset[Pull]:
         holders = {pull: pull_holder(db, *pull) for pull in pulls}
@@ -164,11 +233,7 @@ def claim_pulls(  # noqa: PLR0913
         if not set(new) <= set(unheld):
             raise Unavailable("claim changed during verification; try again")
         require_claimable(db, task, refusal)
-        if current is not None and any(
-            name.lower() == slug.lower() and number in held
-            for slug, number in new
-            for name, held in current.items()
-        ):
+        if current is not None and any(_has_claim(current, slug, number) for slug, number in new):
             raise ValueError("pull request is already claimed by an agent")
         db.execute(SCHEMA)
         db.executemany(
@@ -177,10 +242,12 @@ def claim_pulls(  # noqa: PLR0913
         )
         return frozenset(new)
 
-    shared = [pull for pull in pulls if repos[pull].owners]
     if not shared:
         with writer() as db:
-            return record(db, None)
+            new = record(db, None)
+            if on_settled is not None:
+                on_settled(db)
+            return new
     with ExitStack() as locks:
         with writer() as db:
             locks.enter_context(claims.locked(directory, wait=False))
@@ -196,12 +263,14 @@ def claim_pulls(  # noqa: PLR0913
                 raise ValueError("another agent holds the pull request and gets its findings")
             new = record(db, current)
             after: claims.Claims = current
-            for slug, number in shared:
+            for slug, number in _routed_claims(shared, current, states, check_state=check_state):
                 after = claims.claimed(settings, after, repos[slug, number].slug, number, task.lead)
             if after != current and not config_current():
                 raise Unavailable(
                     "the poll configuration changed during claim verification; try again"
                 )
+            if after == current and on_settled is not None:
+                on_settled(db)
         if after != current:
             claims.save(path, after)
         return new

@@ -3018,7 +3018,9 @@ def run_claim(args: argparse.Namespace) -> int:
         with pull_claims.locked(directory):
             held = pull_claims.load(directory / pull_claims.NAME)
             after = pull_claims.claimed(settings, held, slug, number, agent)
-            pull_claims.save(directory / pull_claims.NAME, after)
+            if after != held:
+                attempt_pulls.require_unclaimed(directory, slug, number, agent)
+                pull_claims.save(directory / pull_claims.NAME, after)
     except (ValueError, OSError) as exc:
         print(f"slimemold pr claim: {exc}", file=sys.stderr)
         return 1

@@ -214,7 +214,9 @@ def test_drop_supersedes_diagnosis_during_finish(origin: FinishedOrigin) -> None
     origin.status_hook = lambda: record_drop(
         origin.directory, origin.attempt, "task no longer needed", lambda: LEAD
     )
-    assert origin.step().detail == "this attempt was dropped by its lead"
+    assert origin.step().detail == (
+        f"this attempt was dropped by its lead; end the worker with slimemold spore retire {origin.attempt}"
+    )
     assert origin.receipt() is None
 
 

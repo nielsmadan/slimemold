@@ -916,7 +916,7 @@ In a repository with `owners`, the agent that opened a pull request says so, sin
 slimemold pr claim https://github.com/owner/slimemold/pull/12
 ```
 
-The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent holds it, when the repository is not in `poll.toml`, and when `claims.json` cannot be read, which also stops `poll`. A claim routes findings; it approves nothing.
+The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent or another agent's dispatched attempt holds it, when the repository is not in `poll.toml`, and when `claims.json` or an existing `dispatch.sqlite3` cannot be read (an unreadable `claims.json` also stops `poll`). A claim routes findings; it approves nothing.
 
 A worker that a listed owner dispatched uses [`slimemold spore claim`](#claiming-pull-requests) to record both its attempt and its dispatching owner. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
 
@@ -1578,9 +1578,11 @@ the claim is refused with `GitHub found no pull request owner/widgets#12`. A sha
 by any agent is refused. This check cannot distinguish a lead’s own
 pull request or another worker’s pull request opened after the attempt started, so a worker can
 still claim one by mistake.
-If interrupted while recording a shared claim, the same ready worker can retry to complete it.
-If another owner claims it during that interruption, the retry is refused and that owner receives
-the findings. A claim interrupted under an older build may need the manual correction below.
+If interrupted while recording a shared claim, the same ready worker can retry to complete it, or its
+dispatching owner can record it with `slimemold pr claim`. Other owners are refused by `pr claim`
+while the attempt holds it; if `claims.json` already names another owner (for example from an older
+build), the retry is refused and that owner receives the findings. A claim interrupted under an older
+build may need the manual correction below.
 Claiming again answers `already-claimed`. A pull request another attempt holds is refused, and so is a new one once the attempt has finished or its lead has
 dropped it. `slimemold.attempt_pulls.claimed_pulls(db, task)` returns the claimed URLs and
 `pull_holder(db, repo, number)` the task that holds one; a finish check that uses them reads
@@ -1588,7 +1590,7 @@ the set again inside its own write, because a claim can arrive while it looks up
 The URLs have the form `https://github.com/owner/widgets/pull/12`, lower-case repository and
 no trailing slash, whatever spelling the worker or `poll.toml` used; compare against that form.
 
-An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and requires each new pull request to be open; see the [configured code task](docs/origin-handoff.md#configured-code-task).
+An Antigravity worker cannot run this command. Its lead runs `slimemold spore claim --attempt ATTEMPT`, which asks the original conversation and accepts each new pull request that is open or already merged (refusing merely closed ones, and leaving already-merged ones out of `claims.json` so a shared repository's poll sends no notices about them); see the [configured code task](docs/origin-handoff.md#configured-code-task).
 
 `slimemold pr claim <url>` does the same for a repository that has a `lead`, so a worker and an
 agent use one command for "this pull request is mine". There its `--config` only decides that
