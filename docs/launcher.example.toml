@@ -1,6 +1,7 @@
 # The launcher file of one installation: ~/.config/slimemold/launcher.toml, or the file the wrapper
-# names with --config. It must be a regular file of yours, with one hard link, that nobody else can
-# write. An unknown key is an error. It holds names and paths, never a secret value.
+# names with --config. It must be a regular file with one hard link. The file and its folder
+# must belong to you, to root or to the owner of the installed Slime Mold, and nobody else may write
+# to them. An unknown key is an error. The file holds names and paths, never a secret value.
 #
 # A path is absolute or starts with ~/, which means the account's home for every harness.
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
 
@@ -13,6 +14,7 @@ import pytest
 
 from launch_fixture import HANDLE, MESSAGE, SECRETS, SESSION, Installation, build_runtime
 from slimemold import launch as launcher
+from slimemold import launcher_file
 from slimemold.attempt_origin import OriginStart
 from slimemold.launcher_file import CALLER_VARIABLES, parse_launcher_file, read_launcher_file
 from slimemold.leftover_sessions import Generation
@@ -386,18 +388,69 @@ def test_a_deeply_nested_file_holds_the_start(site: Installation) -> None:
 
 def test_a_missing_file_holds_the_start(site: Installation) -> None:
     site.config.unlink()
-    assert "No such file" in damaged_hold(site)
+    reason = damaged_hold(site)
+    assert "No such file" in reason and str(site.config) in reason
 
 
-def test_a_file_of_another_user_is_not_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def fake_owners(monkeypatch: pytest.MonkeyPatch, owners: dict[Path, int]) -> None:
+    faked = {
+        (info.st_dev, info.st_ino): uid for path, uid in owners.items() if (info := path.stat())
+    }
+
+    def with_owner(real: Callable[..., os.stat_result]) -> Callable[..., os.stat_result]:
+        def call(*args: object, **kwargs: object) -> os.stat_result:
+            info = real(*args, **kwargs)
+            uid = faked.get((info.st_dev, info.st_ino), info.st_uid)
+            return os.stat_result((*info[:4], uid, *info[5:10]))
+
+        return call
+
+    for name in ("stat", "fstat"):
+        monkeypatch.setattr(os, name, with_owner(getattr(os, name)))
+
+
+PACKAGE_OWNER, FOREIGN = 4242, 4343
+
+
+@pytest.mark.parametrize(
+    ("file_owner", "folder_owner", "refused"),
+    [
+        (None, None, None),
+        (0, 0, None),
+        (PACKAGE_OWNER, PACKAGE_OWNER, None),
+        (0, None, None),
+        (FOREIGN, 0, "expected a regular file"),
+        (0, FOREIGN, "expected a folder"),
+    ],
+)
+def test_the_file_and_its_folder_need_a_trusted_owner(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file_owner: int | None,
+    folder_owner: int | None,
+    refused: str | None,
 ) -> None:
     path = tmp_path / "launcher.toml"
     path.touch(mode=0o600)
-    owner = os.getuid()
-    monkeypatch.setattr(os, "getuid", lambda: owner + 1)
-    with pytest.raises(ValueError, match="regular file of this user"):
-        read_launcher_file(path, tmp_path)
+    named = {path: file_owner, tmp_path: folder_owner}
+    fake_owners(
+        monkeypatch,
+        {
+            Path(launcher_file.__file__): PACKAGE_OWNER,
+            **{place: uid for place, uid in named.items() if uid is not None},
+        },
+    )
+    if refused is None:
+        assert read_launcher_file(path, tmp_path).harnesses == {}
+    else:
+        with pytest.raises(ValueError, match=refused):
+            read_launcher_file(path, tmp_path)
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707])
+def test_a_folder_others_can_write_holds_the_start(site: Installation, mode: int) -> None:
+    site.config.parent.chmod(mode)
+    assert f"{site.config.parent}: expected a folder" in damaged_hold(site)
 
 
 def test_a_package_outside_its_environment_holds_the_start_and_says_so(

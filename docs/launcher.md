@@ -13,6 +13,9 @@ replacing the one before, and the code is the same for every harness:
 3. **Finish** checks that the runtime, the launcher file, the arguments and the store variable are
    what they were before the injection, then builds the environment and executes the harness.
 
+The launcher opens the file's folder first and reads the file through it, so the folder it checked is
+the one it reads from. It does not check the folders above.
+
 What the injector must not replace travels in the private arguments of the third stage: the
 caller's process variables, the terminal pair, the paths, and digests of the launcher file and of
 the launch arguments. Secrets, and the variables under `pass`, travel only in the environment.

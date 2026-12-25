@@ -36,6 +36,7 @@ RESERVED = {
     *TERMINAL_VARIABLES,
     *CALLER_VARIABLES,
 }
+_PROTECTED = "of this user, root or the owner of this Slime Mold, writable only by its owner"
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 type Table = Mapping[str, object]
@@ -93,20 +94,25 @@ def read_launcher_file(path: Path, home: Path) -> LauncherFile:
 
 
 def _private_bytes(path: Path) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    owners = {os.getuid(), 0, Path(__file__).stat().st_uid}
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not _protected(os.fstat(folder), owners):
+            raise ValueError(f"{path.parent}: expected a folder {_PROTECTED}")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError as error:
+        raise OSError(error.errno, error.strerror, str(path)) from None
+    finally:
+        os.close(folder)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
-            or info.st_nlink != 1
-        ):
-            raise ValueError(
-                f"{path}: expected a regular file of this user with one hard link, "
-                "writable only by its owner"
-            )
+        if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _protected(info, owners)):
+            raise ValueError(f"{path}: expected a regular file with one hard link, {_PROTECTED}")
         return stream.read()
+
+
+def _protected(info: os.stat_result, owners: set[int]) -> bool:
+    return info.st_uid in owners and not info.st_mode & 0o022
 
 
 def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
