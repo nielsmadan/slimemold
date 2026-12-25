@@ -9,6 +9,7 @@ from slimemold.layout import valid_name
 
 FAILED = ("FAILURE", "ERROR")
 WITHHELD = "WITHHELD"
+CANCELLED = "CANCELLED"
 PASSED = ("SUCCESS", "NEUTRAL", "SKIPPED")
 UNFINISHED = ("PENDING", "EXPECTED", "IN_PROGRESS", "QUEUED", "WAITING")
 APPROVED, CHANGES = "APPROVED", "CHANGES_REQUESTED"
@@ -33,18 +34,25 @@ class Checks:
     suite_running: bool = False
 
 
-def judged_without(ignored: CommitStatus, failed: str, checks: Checks) -> str | None:
-    """What a commit whose overall state is `failed` would show without the `ignored` status."""
-    if not any(status == ignored and state in FAILED for status, state in checks.statuses):
-        return failed
+def judged_without(ignored: CommitStatus | None, failed: str, checks: Checks) -> str | None:
+    """What a commit whose overall state is `failed` would show without the `ignored` status
+    or when only cancelled checks are unsuccessful."""
+    left_out = ignored is not None and any(
+        status == ignored and state in FAILED for status, state in checks.statuses
+    )
     rest = [
-        *(state for status, state in checks.statuses if status != ignored),
+        *(state for status, state in checks.statuses if not left_out or status != ignored),
         *(state for state, count in checks.runs.items() if count),
     ]
-    if any(state not in (*PASSED, *UNFINISHED) for state in rest):
+    if any(state not in (*PASSED, *UNFINISHED, CANCELLED) for state in rest):
+        return failed
+    has_cancelled = CANCELLED in rest
+    if not left_out and not has_cancelled:
         return failed
     if checks.suite_running or any(state in UNFINISHED for state in rest):
         return "PENDING"
+    if has_cancelled:
+        return CANCELLED
     return "SUCCESS" if rest else None
 
 
@@ -289,6 +297,22 @@ class Snapshot:
         return len({commit for commit, state in commits if state == WITHHELD})
 
 
+def resolve_cancelled(
+    snapshot: Snapshot, remembered: frozenset[str]
+) -> tuple[Snapshot, frozenset[str]]:
+    cancelled_now: set[str] = set()
+
+    def resolved(oid: str, checks: str | None) -> str | None:
+        if checks != CANCELLED:
+            return checks
+        cancelled_now.add(oid)
+        return "FAILURE" if oid in remembered else "PENDING"
+
+    main_checks = resolved(snapshot.main, snapshot.main_checks)
+    pulls = tuple(replace(p, checks=resolved(p.head, p.checks)) for p in snapshot.pulls)
+    return replace(snapshot, main_checks=main_checks, pulls=pulls), frozenset(cancelled_now)
+
+
 @dataclass(frozen=True)
 class Seen:
     agent: str | None = None
@@ -319,6 +343,7 @@ class RepoMemory:
     red_main_told: tuple[str, ...] = ()
     red_main_assigned: tuple[str, ...] = ()
     finding_targets: Mapping[int, str] | None = field(default_factory=dict)
+    cancelled: frozenset[str] = frozenset()
 
     def pull_state(self, number: int) -> PullState:
         return PullState(self.pulls.get(number, Seen()), (self.finding_targets or {}).get(number))
@@ -522,6 +547,7 @@ def observe(
     snapshot: Snapshot,
 ) -> Outcome:
     known = memory or RepoMemory()
+    snapshot, cancelled = resolve_cancelled(snapshot, known.cancelled)
     events: list[Event] = []
     pulls: dict[int, Seen] = dict(known.pulls) if snapshot.truncated else {}
     mine = [pull for pull in snapshot.pulls if pull.author == settings.dev]
@@ -552,7 +578,9 @@ def observe(
             events.append(Event("red-main", repo.slug, None, snapshot.main, due))
         red_main = snapshot.main
         told = main_recipients(repo, known, snapshot) if memory is None else told
-    remembered = RepoMemory(red_main, max([known.merged_at, *(m.at for m in whole)]), pulls, told)
+    remembered = RepoMemory(
+        red_main, max([known.merged_at, *(m.at for m in whole)]), pulls, told, cancelled=cancelled
+    )
     return Outcome(() if memory is None else tuple(events), remembered, turns, unread)
 
 
@@ -676,6 +704,7 @@ class Known:
     turns: Mapping[str, int] = field(default_factory=dict)
     resume: str | None = None
     finding_targets: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    cancelled: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
 
 def in_turn(settings: Settings, resume: str | None) -> list[Repo]:
@@ -715,6 +744,7 @@ def survey(
                 merged_at=merged,
                 pulls=known.pulls.get(repo.slug, {}),
                 finding_targets=known.finding_targets.get(repo.slug, {}),
+                cancelled=known.cancelled.get(repo.slug, frozenset()),
             ),
             known.claims.get(repo.slug, {}),
         )

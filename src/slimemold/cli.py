@@ -148,7 +148,14 @@ from slimemold.nudge import (
 )
 from slimemold.poll import Repo as PollRepo
 from slimemold.poll import Settings as PollSettings
-from slimemold.poll import Snapshot, describe, status_unread_line, survey, watched
+from slimemold.poll import (
+    Snapshot,
+    describe,
+    resolve_cancelled,
+    status_unread_line,
+    survey,
+    watched,
+)
 from slimemold.poll import load_settings as load_poll
 from slimemold.poll_delivery import (
     DONE,
@@ -3026,11 +3033,15 @@ def judging(repo: PollRepo, read: Callable[..., Snapshot]) -> Callable[..., Snap
     return partial(read, ignored=ignored) if ignored else read
 
 
-def read_updates(repo: PollRepo, token: str, bots: updates.Settings) -> Snapshot:
+def read_updates(
+    repo: PollRepo,
+    token: str,
+    bots: updates.Settings,
+    remembered: frozenset[str] = frozenset(),
+) -> Snapshot:
     read = judging(repo, fetch_with_updates)
-    if bots.notify:
-        return read(repo.slug, token, notify=True)
-    return read(repo.slug, token)
+    snapshot = read(repo.slug, token, notify=True) if bots.notify else read(repo.slug, token)
+    return resolve_cancelled(snapshot, remembered)[0]
 
 
 def poll_claim_inputs(
@@ -3072,8 +3083,15 @@ def run_poll(config: Path, paths: ClockPaths, recipients: frozenset[str] | None)
 
     def reading(repo: PollRepo) -> Snapshot:
         token = token_for(repo.slug, os.environ)
+        remembered = (
+            memory.repos[repo.slug].cancelled
+            if memory and repo.slug in memory.repos
+            else frozenset()
+        )
         read[repo.slug] = (
-            read_updates(repo, token, bots) if bots else judging(repo, fetch)(repo.slug, token)
+            read_updates(repo, token, bots, remembered)
+            if bots
+            else judging(repo, fetch)(repo.slug, token)
         )
         return read[repo.slug]
 
@@ -3234,6 +3252,9 @@ def ordinary_round(
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
+                before_cancelled = poll_memory.load_cancelled(
+                    paths.state_dir / poll_memory.CANCELLED_NAME
+                )
                 code, snapshots, listed = poll_once(
                     delivery, sink, config.with_name(reviewed_merges.CONFIG)
                 )
@@ -3256,19 +3277,23 @@ def ordinary_round(
             updates_delivery = replace(
                 delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
             )
-            failed = update_round(config, updates_delivery, snapshots, sink, deadline)
+            failed = update_round(
+                config, updates_delivery, snapshots, sink, deadline, cancelled=before_cancelled
+            )
         except (OSError, ValueError) as exc:
             update_error(sink, "update-notices-error", exc)
             failed = True
     return int(bool(code) or failed), listed
 
 
-def refresh_updates(
+def refresh_updates(  # noqa: PLR0913
     config: Path,
     delivery: PollDelivery,
     bots: updates.Settings | None,
     sink: Sink,
     deadline: float,
+    *,
+    cancelled: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[str, Snapshot | None] | None:
     settings = delivery.settings
     path = delivery.paths.state_dir / updates.LIST
@@ -3280,7 +3305,8 @@ def refresh_updates(
     repo = updates.due(listing, settings.repos, now)
     if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
         return None
-    read = partial(read_updates, bots=bots)
+    remembered = (cancelled or {}).get(repo.slug, frozenset())
+    read = partial(read_updates, bots=bots, remembered=remembered)
     found, line, snapshot = updates.entry(
         bots, settings.maintainer, repo, lambda r: read(r, token_for(r.slug, os.environ)), now
     )
@@ -3306,12 +3332,14 @@ def update_error(sink: Sink, status: str, error: Exception) -> None:
     sink.write(stamp({"event": "poll", "status": status, "error": str(error)}, time.time()))
 
 
-def update_round(
+def update_round(  # noqa: PLR0913
     poll_config: Path,
     delivery: PollDelivery,
     snapshots: Mapping[str, Snapshot],
     sink: Sink,
     deadline: float,
+    *,
+    cancelled: Mapping[str, frozenset[str]] | None = None,
 ) -> bool:
     config = poll_config.with_name(updates.NAME)
     path = delivery.paths.state_dir / poll_updates.NAME
@@ -3327,7 +3355,7 @@ def update_round(
             else False
         )
     try:
-        refreshed = refresh_updates(config, delivery, bots, sink, deadline)
+        refreshed = refresh_updates(config, delivery, bots, sink, deadline, cancelled=cancelled)
     except (ValueError, OSError) as exc:
         update_error(sink, "updates-unread", exc)
     if not (bots and bots.notify) and not path.exists():

@@ -1,5 +1,6 @@
 import json
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -19,6 +20,7 @@ from slimemold.poll import (
     in_turn,
     main_recipients,
     observe,
+    resolve_cancelled,
     routed,
     stands,
     status_unread_line,
@@ -28,6 +30,7 @@ from slimemold.poll import (
 )
 
 NAME = "poll.json"
+CANCELLED_NAME = "poll-cancelled.json"
 VERSION = 1
 OUTAGE = 3600
 TEXT, FLAG, COUNT = (str,), (bool,), (int,)
@@ -306,9 +309,10 @@ def surveyed(
             red_main_assigned=assigned(known.pending, repo, snapshot),
             finding_targets=None if finding_targets is None else finding_targets.get(repo.slug, {}),
         )
+        resolved_snapshot, _ = resolve_cancelled(snapshot, held.cancelled)
         outcome = observe(settings, repo, held, done.turns, snapshot)
         done.repos[repo.slug], done.turns = outcome.memory, outcome.turns
-        done.views[repo.slug] = (repo, snapshot, held, outcome.memory)
+        done.views[repo.slug] = (repo, resolved_snapshot, held, outcome.memory)
         reasons = ((CUT, snapshot.merges_cut), (WITHHELD_FAULT, snapshot.withheld_commits))
         faults = [text for text, found in reasons if found]
         done.fault(repo, "; ".join(faults) or None)
@@ -487,7 +491,29 @@ def known(
         }
         for slug, repo in memory.repos.items()
     }
-    return Known(claims, pulls, memory.turns, memory.resume, finding_targets or {})
+    cancelled = {slug: repo.cancelled for slug, repo in memory.repos.items() if repo.cancelled}
+    return Known(claims, pulls, memory.turns, memory.resume, finding_targets or {}, cancelled)
+
+
+def load_cancelled(path: Path) -> dict[str, frozenset[str]]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != VERSION:
+        return {}
+    repos = data.get("repos")
+    if not isinstance(repos, dict):
+        return {}
+    result: dict[str, frozenset[str]] = {}
+    for slug, commits in repos.items():
+        if (
+            isinstance(slug, str)
+            and isinstance(commits, list)
+            and all(isinstance(c, str) for c in commits)
+        ):
+            result[slug] = frozenset(commits)
+    return result
 
 
 def load(path: Path) -> Memory | None:
@@ -496,12 +522,32 @@ def load(path: Path) -> Memory | None:
     except FileNotFoundError:
         return None
     try:
-        return decode(json.loads(text))
+        memory = decode(json.loads(text))
     except (ValueError, TypeError):
         raise ValueError(
             f"{path}: unreadable poll memory; nothing sent and the file left alone"
         ) from None
+    cancelled = load_cancelled(path.with_name(CANCELLED_NAME))
+    if not cancelled:
+        return memory
+    repos = {
+        slug: replace(repo, cancelled=cancelled.get(slug, frozenset()))
+        for slug, repo in memory.repos.items()
+    }
+    return replace(memory, repos=repos)
 
 
 def save(path: Path, memory: Memory) -> None:
     replace_file(path, json.dumps(encode(memory), sort_keys=True) + "\n")
+    cancelled = {
+        slug: sorted(repo.cancelled) for slug, repo in memory.repos.items() if repo.cancelled
+    }
+    cancelled_path = path.with_name(CANCELLED_NAME)
+    with suppress(OSError):
+        if cancelled:
+            replace_file(
+                cancelled_path,
+                json.dumps({"version": VERSION, "repos": cancelled}, sort_keys=True) + "\n",
+            )
+        elif cancelled_path.exists():
+            cancelled_path.unlink()

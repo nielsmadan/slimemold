@@ -276,7 +276,7 @@ def commit_checks(commit: Mapping[str, object], oid: str, red: Red) -> Checks:
 
 def leave_out(
     found: Snapshot,
-    ignored: CommitStatus,
+    ignored: CommitStatus | None,
     red: Mapping[str, Red],
     ask: "Ask",
     expired: Callable[[], bool] = lambda: False,
@@ -655,10 +655,9 @@ def fetch(  # noqa: PLR0913
     (found, oldest, cursor), red = page(
         QUERY,
         {},
-        lambda level, data: (first_page(data, level=level), red_commits(data) if ignored else {}),
+        lambda level, data: (first_page(data, level=level), red_commits(data)),
     )
-    if ignored:
-        found = leave_out(found, ignored, red, ask, expired)
+    found = leave_out(found, ignored, red, ask, expired)
     merges = found.merges
     for _ in range(PAGES):
         if since is None or cursor is None or oldest <= since or expired():
@@ -695,10 +694,10 @@ def fetch_with_updates(
         ask(NOTIFY_QUERY if notify else UPDATES_QUERY, {}),
         lambda data: (
             first_page(data, updates=True, notify=notify)[0],
-            red_commits(data) if ignored else {},
+            red_commits(data),
         ),
     )
-    return leave_out(found, ignored, red, ask) if ignored else found
+    return leave_out(found, ignored, red, ask)
 
 
 CLAIM_QUERY = """

@@ -100,7 +100,7 @@ def judged(
         (Commit(runs={"SUCCESS": 2, "SKIPPED": 1, "NEUTRAL": 1, "FAILURE": 0}), "SUCCESS"),
         (Commit(((HELD, "ERROR"), (CommitStatus("lint", "ok"), "SUCCESS"))), "SUCCESS"),
         (Commit(runs={"SUCCESS": 1, "FAILURE": 1}), "FAILURE"),
-        (Commit(runs={"CANCELLED": 1}), "FAILURE"),
+        (Commit(runs={"CANCELLED": 1}), "CANCELLED"),
         (Commit(runs={"SOMETHING_NEW": 1}), "FAILURE"),
         (Commit(((HELD, "FAILURE"), (CommitStatus("lint", "no"), "ERROR"))), "FAILURE"),
         (Commit(runs={"SUCCESS": 1, "IN_PROGRESS": 1}), "PENDING"),
@@ -203,12 +203,12 @@ def test_a_read_past_the_deadline_is_not_started() -> None:
 @pytest.mark.parametrize(
     ("reply", "ignored", "expected"),
     [
-        (red_both(), None, "FAILURE"),
+        (answer(NEW, "SUCCESS", (Open(7, OLD),)), None, "SUCCESS"),
         (answer(NEW, "SUCCESS", (Open(7, OLD),)), HELD, "SUCCESS"),
         (answer(NEW, "PENDING", (Open(7, OLD, "PENDING"),)), HELD, "PENDING"),
     ],
 )
-def test_no_second_request_without_the_setting_or_without_a_failure(
+def test_no_second_request_without_a_failure(
     reply: dict[str, Any], ignored: CommitStatus | None, expected: str
 ) -> None:
     remote = Remote(reply, {})
