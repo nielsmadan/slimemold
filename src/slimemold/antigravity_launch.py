@@ -271,6 +271,21 @@ def _prepare_permanent_launch(
     return launch_rec, member_rec, payload
 
 
+def link_fleet_root(app: Path, fleet_root: Path) -> None:
+    link = app / fleet_root.name
+    try:
+        with suppress(FileExistsError):
+            link.symlink_to(fleet_root, target_is_directory=True)
+        if link.resolve() == fleet_root.resolve():
+            return
+        problem = "something else is in its place"
+    except (OSError, RuntimeError) as error:
+        problem = str(error)
+    print(
+        f"slimemold launch antigravity: no link {link} to {fleet_root}: {problem}", file=sys.stderr
+    )
+
+
 def _antigravity_argv(
     launch: Invocation,
     initial: str | None,
@@ -335,6 +350,7 @@ def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str
     paths = StartupPaths(
         launch.role, app, path_field(data.get("fleet_root")), path_field(data.get("hooklinesinker"))
     )
+    link_fleet_root(app, paths.fleet_root)
     launch_rec: Launch | None = None
     member_rec: Member | None = None
     launch_record_payload: dict[str, str] | None = None

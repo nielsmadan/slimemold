@@ -96,7 +96,7 @@ def test_prepare_and_exec_isolate_original_inputs(
     with pytest.raises(OSError, match="fixture exec failed"):
         launcher.exec_antigravity(handoff, site.arguments, env=injected)
     assert site.policy.call_count == 1
-    assert list(site.app.iterdir()) == []
+    assert list(site.app.iterdir()) == [site.app / "catalog"]
 
 
 @pytest.mark.parametrize("case", ["runtime", "args", "directory", "home", "expired"])
@@ -370,3 +370,58 @@ def test_permanent_agent_quotes_numeric_name_in_agent_header(
         launcher.exec_antigravity(handoff, args, env={})
     text = (site.app / ".gemini/config/agents/123.md").read_text()
     assert text.startswith('---\nname: "123"\n')
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+def test_paths_below_the_fleet_root_work_from_the_antigravity_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, permanent: bool
+) -> None:
+    site = Site(tmp_path, monkeypatch)
+    notes = site.base / "catalog/state/notes.md"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("fixture notes")
+    if permanent:
+        role = site.base / "prompts/lead-a.md"
+        role.parent.mkdir()
+        role.write_text("Permanent agent role")
+        args: tuple[str, ...] = (MODEL, EFFORT, str(role))
+    else:
+        args = site.arguments
+    shell = Mock(side_effect=OSError("fixture exec failed"))
+    monkeypatch.setattr(os, "execvpe", shell)
+    for _ in range(2):
+        handoff = site.prepare(args, {} if permanent else site.assignment)
+        with pytest.raises(OSError, match="fixture exec failed"):
+            launcher.exec_antigravity(handoff, args, env={})
+        home = Path(shell.call_args.args[2]["HOME"])
+        assert (home / "catalog/state/notes.md").read_text() == "fixture notes"
+
+
+@pytest.mark.parametrize("taken", ["folder", "file", "other link", "broken link"])
+def test_whatever_is_in_the_place_of_the_link_stays(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], taken: str
+) -> None:
+    root, app, other = tmp_path / "catalog", tmp_path / "native", tmp_path / "other"
+    for folder in (root, app, other):
+        folder.mkdir()
+    place = app / "catalog"
+    match taken:
+        case "folder":
+            place.mkdir()
+        case "file":
+            place.write_text("kept")
+        case "other link":
+            place.symlink_to(other)
+        case _:
+            place.symlink_to(tmp_path / "gone")
+    before = place.lstat()
+    launcher.link_fleet_root(app, root)
+    assert place.lstat() == before
+    assert f"no link {place} to {root}: something else is in its place" in capsys.readouterr().err
+
+
+def test_a_home_that_takes_no_link_is_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    launcher.link_fleet_root(tmp_path / "missing", tmp_path / "catalog")
+    assert "No such file or directory" in capsys.readouterr().err

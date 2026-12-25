@@ -142,7 +142,11 @@ records the origin assignment and returns an opaque handoff. Its paths are absol
 the canonical, private (0700) native home, separate from the account home. `state_home` is the
 shared XDG state root, not its `slimemold/clock` descendant. `fleet_root` is the installation's base
 for `~/<name>` paths in the fleet role text; its last folder name must match `<name>` so the hook
-can tell the worker which absolute path to use. `hooklinesinker` is the absolute executable to
+can tell the agent which absolute path to use. `HOME` is the native home there, so `exec_antigravity`
+also puts a link `<name>` to `fleet_root` into it, and `~/<name>/…` works in a shell command as it
+is written. It leaves whatever is already in that place alone, says so on stderr and starts the agent
+anyway. If the native home is below `fleet_root`, the link leads back up: a tool told to follow links
+(`find -L`, `grep -R`, `rg -L`) must not search there. `hooklinesinker` is the absolute executable to
 query, after its configured ingestion hook runs. `origin_env` is the original caller's environment.
 
 For a supervised launch the injector must execute this vector exactly (one value per placeholder,
