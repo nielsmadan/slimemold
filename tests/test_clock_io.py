@@ -300,6 +300,8 @@ def test_restart_posts_a_fixed_dm_and_only_rings_old_session(wire: Wire) -> None
         f"Scheduled restart notice; read: callboard read {MSG}",
         "--key",
         key,
+        "--urgency",
+        "now",
     ]
     cause = launch_cause(SLOT, intent)
     assert wire.commands[-1] == [

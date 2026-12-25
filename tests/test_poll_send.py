@@ -927,8 +927,11 @@ def test_a_wake_still_with_bellhop_waits_without_counting(
     world.pulls = (pull(checks="FAILURE"),)
     world.wake = "pending"
     world.handed = "bh_0123456789ab"
-    assert world.run() == 0
     capsys.readouterr()
+    assert world.run() == 0
+    assert [(r["status"], r["target"], r["message"]) for r in lines(capsys)] == [
+        ("waiting", "lead", "cb_0123456789ab")
+    ]
     for _ in range(TRIES):
         assert world.run() == 0
     assert lines(capsys) == []
