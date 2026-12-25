@@ -1,10 +1,16 @@
+import hashlib
+import json
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from slimemold.files import read_file, replace_file
 from slimemold.layout import Agent, Engine, load_agents
-from slimemold.provider_record import Outage, Record, load, lock, outages, save
-from slimemold.sync import Settings, render
+from slimemold.provider_record import Outage, Record, load, lock, outages, save, spoken
+from slimemold.sync import Settings, load_settings, render
+
+SYNCED = "provider-out.synced"
+DIGEST_LIMIT = 256
 
 
 @dataclass(frozen=True)
@@ -46,29 +52,126 @@ def rendered(agents: Sequence[Agent], out: Mapping[str, Outage]) -> Record:
     )
 
 
-def sync_available(
-    directory: Path, load_settings: Callable[[], Settings], clock: Callable[[], float]
+def returned(
+    agents: Sequence[Agent], before: Record, after: Record, *, starts: bool
+) -> tuple[str, ...]:
+    due = {*before.returned, *(before.waiting if starts else ())} - after.waiting.keys()
+    return tuple(sorted(due & {agent.name for agent in agents}))
+
+
+type Change = Callable[[Record, float], Mapping[str, Outage]]
+
+
+def digest(config: Path, settings: Settings, agents: Sequence[Agent]) -> str:
+    manifests = sorted(settings.agents_dir.rglob("agent.toml"))
+    read = {
+        "config": config.read_text(encoding="utf-8"),
+        "definitions": {
+            path.relative_to(settings.agents_dir).as_posix(): path.read_text(encoding="utf-8")
+            for path in manifests
+        },
+        "prompts": {agent.name: agent.prompt for agent in agents},
+    }
+    return hashlib.sha256(json.dumps(read, sort_keys=True).encode()).hexdigest()
+
+
+def last_synced(directory: Path) -> str | None:
+    raw = read_file(directory / SYNCED, DIGEST_LIMIT)
+    return None if raw is None else raw.decode("utf-8", errors="replace").strip()
+
+
+class Moved(ValueError):
+    pass
+
+
+def unchanged(directory: Path, found: str) -> None:
+    last = last_synced(directory)
+    if last is None:
+        raise Moved("no sync of this build is on record; run `slimemold sync` first")
+    if last != found:
+        raise Moved(
+            "the agent definitions or the sync config changed since the last `slimemold sync`; "
+            "look at them and run it first"
+        )
+
+
+def moved_on(config: Path, settings: Settings, agents: Sequence[Agent]) -> str | None:
+    try:
+        unchanged(config.absolute().parent, digest(config, settings, agents))
+    except Moved as exc:
+        return str(exc)
+    return None
+
+
+@dataclass(frozen=True)
+class Source:
+    config: Path
+    clock: Callable[[], float]
+    account_home: Path | None = None
+
+
+def rendered_with(
+    source: Source, change: Change, *, deliberate: bool = False, starts: bool = False
 ) -> Synced:
+    config = source.config
+    directory = config.absolute().parent
     with lock(directory):
-        settings = load_settings()
+        settings = load_settings(config, account_home=source.account_home)
         before = load(directory)
-        out = before.active(clock())
+        out = change(before, source.clock())
         agents = load_agents(settings.agents_dir)
+        found = digest(config, settings, agents)
+        if not deliberate:
+            unchanged(directory, found)
         after = rendered(agents, out)
+        after = replace(after, returned=returned(agents, before, after, starts=starts))
 
         def engine(agent: Agent) -> Engine | None:
-            found = choice(agent, out)
-            return found if isinstance(found, Engine) else None
+            chosen = choice(agent, out)
+            return chosen if isinstance(chosen, Engine) else None
 
         rendering = render(settings, agents, engine)
         if before != after:
             # Until the entries are written, an agent on either list may be without a command.
             both = {**after.waiting, **before.waiting}
-            save(directory, Record(before.out, {**before.moved, **after.moved}, both))
+            moved = {**before.moved, **after.moved}
+            save(directory, Record(after.out, moved, both, after.returned))
+        if deliberate:
+            replace_file(directory / SYNCED, found + "\n")
         rendering.write()
         if before != after or after.empty:
             save(directory, after)
         return Synced(agents, before, after)
+
+
+def sync_available(config: Path, clock: Callable[[], float]) -> Synced:
+    return rendered_with(Source(config, clock), Record.active, deliberate=True)
+
+
+def take_out(source: Source, provider: str, until: int, by: str) -> Synced:
+    def change(record: Record, now: float) -> Mapping[str, Outage]:
+        if until <= now:
+            raise ValueError(f"{spoken(until)} has passed")
+        active = record.active(now)
+        since = active[provider].since if provider in active else int(now)
+        return {**active, provider: Outage(until, since, by)}
+
+    return rendered_with(source, change)
+
+
+def bring_back(source: Source, provider: str) -> Synced:
+    def change(record: Record, now: float) -> Mapping[str, Outage]:
+        return {name: outage for name, outage in record.active(now).items() if name != provider}
+
+    return rendered_with(source, change, starts=True)
+
+
+def note_started(directory: Path, agents: Collection[str]) -> None:
+    with lock(directory):
+        record = load(directory)
+        left = tuple(name for name in record.returned if name not in agents)
+        if left != tuple(record.returned):
+            save(directory, replace(record, returned=left))
 
 
 def split_profiles(

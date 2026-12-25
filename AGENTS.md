@@ -85,8 +85,9 @@ workflow call, covered by `tests/test_release.py`.
   command died; nothing goes into the journal's own files, so that earlier builds still read them.
 - Providers that are out: `provider_record.py` is `provider-out.json`: what is out, and which agents
   the last render moved or left without a command. `provider_out.py` decides from a definition what
-  an agent runs on and renders it under the record's lock; `provider_plan.py` words `slimemold
-  provider`. `Services.provider_hold` is the one check whether an agent waits, and it raises when
+  an agent runs on and renders it under the record's lock; `provider_plan.py` words `provider status`;
+  `provider_switch.py` decides whom `provider out` and `back` restart or start, and `restart.py`
+  carries that out. `Services.provider_hold` is the one check whether an agent waits, and it raises when
   the record is unreadable. `Services.request_start` makes it for every start that goes through it.
   The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
   are the only ones, and so is the one before a restart notice in `tick.py`.

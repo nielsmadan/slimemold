@@ -277,33 +277,71 @@ effort = "high"
 ```
 
 All three keys are required. The provider follows from the harness: `anthropic` for `claude`,
-`openai` for `codex`, `google` for `antigravity`, which only workers use, and for `pi` the part of
+`openai` for `codex`, `google` for `antigravity`, and for `pi` the part of
 the model's name before the first `/`. An alternative on the agent's own provider is refused.
 
 ```console
+$ slimemold provider out openai --until "2027-01-28 10:20"        # preview: what would happen
+$ slimemold provider out openai --until "2027-01-28 10:20" --yes  # do it
+$ slimemold provider back openai --yes                            # end it early
 $ slimemold provider status
-$ slimemold provider out openai --until "2027-01-28 10:20"
 ```
+
+**`provider out --yes`** records the outage and renders every agent's entry for it. `--until` is local
+time and has to lie ahead. Then, a few at a time as [`restart --all`](#restarting-an-agent-now) does:
+
+- A running agent that moves to its alternative is asked to save and exit, and is started again
+  there. One that does not run changes when it starts next.
+- A session that still runs after 270 seconds is left alone, and its line names the command that
+  would end it. If it exits within the next half hour, the clock starts it on its alternative.
+- **A running session of an agent that has to wait is left alone.** It can use what is left of the
+  allowance until its turn ends. Once that session has ended, the agent cannot start until its
+  provider is back. `restart` leaves it alone too; only a shutdown of the fleet asks it to exit.
+- The session that gave the command, and an agent that is not on the
+  [recipient list](#the-recipient-list), is named and not asked. It changes when it starts next.
+
+If a moved agent does not come back, the groups after it are left alone, since the alternative may
+not work at all.
+
+A group with a session that does not answer takes about five minutes, so an agent should run the
+command in the background.
+
+**`provider back --yes`** renders the entries for the provider again and starts the agents that waited
+for it and do not run. An agent on its alternative goes on working and changes when it starts next.
+One that could not be started is kept on record, shown by `status`, and tried again when you repeat
+the command.
+
+Both can be repeated at any time. That finishes an interrupted run and asks nobody twice; `out` with
+another `--until` changes the time. While starts are [paused](#service-pause), the entries are rendered
+and nobody is asked or started. Both refuse when a definition, a prompt or the sync config has changed
+since the last `slimemold sync`, so that they never put a change into effect that nobody has looked at:
+run `sync` first. They use the clock's own sync config.
+
+They ask no terminal of their caller, so that an agent can run them for you. `slimemold log` shows a
+`provider-request` event with the account, the programs the command was started through and, where
+Bellhop knows it, the agent, followed by the events of a restart. Exit status is 0 when everything is
+done, 3 when an agent has not moved or started yet, 2 for a refusal and 1 for an error.
 
 `provider status` names the providers that are out, until when and since when, who recorded it, what
 each affected agent starts on next and whether it has a session now, and the worker profiles that
-are left. `provider out` shows what would change for each agent and profile and does nothing.
-`--until` is local time and has to lie ahead.
+are left.
 
-Both take `--json`. Times (`until`, `since`) are Unix seconds. An agent's `session` is `null`, or its
-harness and whether its process was `verified`. What an agent starts on has a `state`: `own` and
-`alternative` come with `provider`, `harness`, `model` and `effort`, and `waiting` with the
-`providers` it waits for. A provider whose time is over is `passed` until a sync has put its agents
-back. The preview gives `before` and `after` for each agent that would change, and
-`already_out_until`, the time on record when the provider is out already.
+All take `--json`; with `--yes`, progress then goes to stderr. Times (`until`, `since`) are Unix seconds.
+An agent's `session` is `null`, or its harness and whether its process was `verified`. What an agent
+starts on has a `state`: `own` and `alternative` come with `provider`, `harness`, `model` and `effort`,
+and `waiting` with the `providers` it waits for. A provider whose time is over is `passed` until a sync
+has put its agents back, and `not_started_yet` lists agents that are back and could not be started. A
+preview gives `before` and `after` for each agent that would change, `starts` for those that would be
+restarted or started now, `left_alone` with the reasons, `refused` when `--yes` would be refused, and
+`already_out_until`, the time on record when the provider is out already. With `--yes` the document has
+the `moved` and `waiting` agents, one result per agent as in `restart --json`, and `finished`.
 
 What is out stands in `provider-out.json` beside the sync config, private to your account, with the
-two times and who recorded it. `slimemold sync` adds which agents it moved or left waiting. The file
+two times and who recorded it, and which agents moved, wait, or are still to be started. The file
 never holds a model: an agent only ever runs on what its reviewed definition names. While a provider
 is out:
 
-- `slimemold sync` renders the alternative of each agent on it. A session that is already running
-  is not touched and changes at its next start.
+- `slimemold sync` renders the alternative of each agent on it and touches no session.
 - An agent without an alternative, or whose alternative is out too, waits for its provider. `sync`
   renders its entry without a command, so that Bellhop cannot start it either; Bellhop keeps the
   messages to it. The clock defers its slots with the reason, and asks no such agent to exit for a
@@ -314,7 +352,8 @@ is out:
   profiles that can be used. A worker that is already running goes on.
 
 Once the time is over, profiles can be used again at once. An agent can start again after the next
-`slimemold sync`, which puts its entry back and removes the file when nothing is out any more.
+`slimemold sync` or `slimemold provider back`, which put its entry back and remove the file when nothing
+is out any more.
 
 While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
@@ -327,9 +366,10 @@ This protects nobody against an agent that wants to cheat. Every agent runs unde
 can write the file or run a harness itself.
 
 An older build refuses a definition that has an `[alternative]`, and does not know the file. Install
-this build before you add the first alternative. Before you roll back past it, take the
-`[alternative]` tables out of the definitions, remove `provider-out.json` if it is there, and run
-`slimemold sync` right away, which puts every entry back. If the clock's
+this build before you add the first alternative. Before you roll back past it, run
+`slimemold provider back` for every provider that is out, take the `[alternative]` tables out of the
+definitions, run `slimemold sync`, and remove `provider-out.json` if it is still there. A build that has
+`provider status` but no `--yes` reads the same file and needs none of this. If the clock's
 state directory holds a `cycle.waiting.json`, run `slimemold cycle start` as well, because an older
 build does not read it.
 

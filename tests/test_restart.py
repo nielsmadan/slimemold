@@ -78,6 +78,7 @@ class Town:
         self.wire = Bellhop(self, "alder", "birch", "cedar", "dusk")
         self.wire.before = self.rung
         self.next_pid = 1000
+        self.harness: dict[str, str] = {}
 
     def define(self, *paths: str) -> None:
         root = self.installed.home / ".config/slimemold"
@@ -122,7 +123,16 @@ class Town:
         db = self.installed.home / ".local/state/bellhop/bellhop.sqlite"
         db.unlink(missing_ok=True)
         rows: list[Bound] = [
-            (agent, "claude", sid, "live", f"-S {SOCKET} {agent}:%{pid}", pid, None, STARTED)
+            (
+                agent,
+                self.harness.get(agent, "claude"),
+                sid,
+                "live",
+                f"-S {SOCKET} {agent}:%{pid}",
+                pid,
+                None,
+                STARTED,
+            )
             for agent, (sid, pid) in self.agents.items()
         ]
         store(db, *rows)

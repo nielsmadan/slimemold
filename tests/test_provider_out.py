@@ -12,7 +12,14 @@ import pytest
 
 from cycle_wire import Fleet
 from provider_fixture import NOT_BACK, SHOWN, UNTIL, WAITS, outages, record, waits
-from slimemold import attach_start, cli, cycle_record, cycle_request_start, provider_record
+from slimemold import (
+    attach_start,
+    cli,
+    cycle_record,
+    cycle_request_start,
+    provider_plan,
+    provider_record,
+)
 from slimemold.cli import main
 from slimemold.clock_io import ServiceError, Services, Snapshot
 from slimemold.cycle_start import DONE, WAITING, start
@@ -21,11 +28,11 @@ from slimemold.layout import Engine, parse_agent
 from slimemold.nudge import NudgeSettings, State, decide
 from slimemold.provider_out import Waiting, choice, refusal, sync_available
 from slimemold.provider_record import NAME, Record, hold, load
+from slimemold.provider_switch import RUNS_ON, on_own_side
 from slimemold.queries import outcome_class
 from slimemold.spore_start import valid_profiles
 from slimemold.store import NAME as HISTORY
 from slimemold.store import read
-from slimemold.sync import load_settings
 from test_attach_start import BIRCH, Desk, attach, desk
 from test_cycle_request_start import stepped
 from test_cycle_start import ALL_BACK, GONE, fleet, run
@@ -305,6 +312,8 @@ def unreadable(directory: Path, contents: str = "{") -> None:
         '{"version": 1, "out": {}, "moved": {"birch": ""}, "waiting": {}}',
         '{"version": 1, "out": {}, "moved": {}, "waiting": {"birch": []}}',
         '{"version": 1, "out": {}, "moved": {}, "waiting": {"birch": "openai"}}',
+        '{"version": 1, "out": {}, "moved": {}, "waiting": {}, "returned": "birch"}',
+        '{"version": 1, "out": {}, "moved": {}, "waiting": {}, "returned": ["../birch"]}',
         '{"version": 1, "out": {}, "moved": {}, "waiting": {"../birch": ["openai"]}}',
         *(
             f'{{"version": 1, "out": {{{entry}}}, "moved": {{}}, "waiting": {{}}}}'
@@ -360,7 +369,7 @@ def test_a_sync_that_waited_renders_what_the_other_command_wrote(config: Path) -
     with pytest.MonkeyPatch.context() as patch:
         waiting = threading.Thread(
             target=sync_available,
-            args=(base, lambda: load_settings(config), lambda: at[0]),
+            args=(config, lambda: at[0]),
         )
         with provider_record.lock(base):
             patch.setattr(provider_record, "acquire_lock", acquire)
@@ -777,6 +786,9 @@ def test_a_refused_profile_names_those_that_can_be_used(
     assert refusal("small", PROFILES, outages(*out)) == expected
 
 
+NO_SYNC = "no sync of this build is on record; run `slimemold sync` first"
+
+
 def profile_table(profiles: dict[str, Engine]) -> str:
     return "".join(
         f'[{name}]\nharness = "{engine.harness}"\nmodel = "{engine.model}"\neffort = "{engine.effort}"\n'
@@ -823,7 +835,8 @@ def test_dispatch_refuses_a_profile_that_is_out_and_records_nothing(
 
 def provider(desk: Desk, *args: str) -> int:
     config = desk.installed.home / ".config/slimemold/config.toml"
-    return main(["provider", *args, "--config", str(config)])
+    status = ["--config", str(config)] if args[0] == "status" else []
+    return main(["provider", *args, *status])
 
 
 @pytest.fixture
@@ -844,6 +857,7 @@ def test_status_without_a_record_says_that_nothing_is_out(
     assert json.loads(capsys.readouterr().out) == {
         "schema_version": 1,
         "out": [],
+        "not_started_yet": [],
         "affected_agents": [],
         "profiles": {"refused": [], "usable": ["small", "large", "native"]},
     }
@@ -871,7 +885,7 @@ def test_status_names_what_each_affected_agent_starts_on_and_which_profiles_are_
     )
     assert provider(staffed, "status") == 0
     assert capsys.readouterr().out.splitlines() == [
-        f"openai is out until {SHOWN}, recorded {SINCE} by alder.",
+        f"openai is out until {SHOWN} (since {SINCE}, recorded by alder).",
         "alder (not running): starts on its alternative, claude opus max",
         "birch (running on claude): cannot start, waits for openai",
         "New workers are refused on: small. Profiles that can be used: large, native.",
@@ -882,6 +896,7 @@ def test_status_names_what_each_affected_agent_starts_on_and_which_profiles_are_
         "out": [
             {"provider": "openai", "until": UNTIL, "since": 1000, "by": "alder", "passed": False}
         ],
+        "not_started_yet": [],
         "affected_agents": [
             {"agent": "alder", "session": None, "next_start": MOVED},
             {
@@ -908,7 +923,7 @@ def test_the_preview_starts_from_what_was_rendered_last(
     assert capsys.readouterr().out.splitlines()[1] == "No agent would change."
     assert provider(staffed, "out", "anthropic", "--until", SHOWN) == 0
     assert capsys.readouterr().out.splitlines()[1:6] == [
-        "Would move at their next start:",
+        "Would change at their next start:",
         "  alder (not running): claude opus max -> codex gpt high",
         "  birch (running on claude): waiting -> codex gpt high",
         "Could not start until a provider is back:",
@@ -942,6 +957,18 @@ def test_status_does_not_call_a_session_running_that_it_cannot_verify(
     assert "birch (not running): cannot start" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("started", "own"), [(None, True), (999.0, True), (1000.0, True), (1001.0, False)]
+)
+def test_with_one_harness_for_both_sides_the_start_tells_which_one_a_session_is_on(
+    started: float | None, own: bool
+) -> None:
+    text = 'harness = "pi"\nmodel = "vendor/m"\neffort = "low"\n' + PI
+    agent = parse_agent("alder", text, [])
+    found = provider_plan.Fleet([agent], {}, {"alder": provider_plan.Session("pi", True, started)})
+    assert on_own_side(agent, found, Record(outages("vendor"), {"alder": "router"})) is own
+
+
 def test_status_says_that_a_provider_is_back_but_its_agents_are_not_yet(
     staffed: Desk, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -960,12 +987,13 @@ def test_the_preview_shows_who_would_move_or_wait_and_changes_nothing(
     assert provider(staffed, "out", "openai", "--until", SHOWN) == 0
     assert capsys.readouterr().out.splitlines() == [
         f"With openai out until {SHOWN}:",
-        "Would move at their next start:",
+        "Would change at their next start:",
         "  alder (not running): codex gpt high -> claude opus max",
         "Could not start until a provider is back:",
-        "  birch (running on claude): has no alternative",
+        "  birch (running on claude): has no alternative; its session is left alone",
         "New workers would be refused on: small. Profiles that can be used: large, native.",
-        "This is a preview; nothing was done.",
+        f"--yes would be refused now: {NO_SYNC}.",
+        "This is a preview; nothing was done. Add --yes to do it.",
     ]
     assert not (staffed.installed.home / ".config/slimemold" / NAME).exists()
     assert staffed.installed.wire.calls == []
@@ -985,6 +1013,9 @@ def test_the_preview_counts_a_provider_that_is_already_out(
     assert json.loads(capsys.readouterr().out) == {
         "schema_version": 1,
         "apply": False,
+        "refused": NO_SYNC,
+        "starts": [],
+        "left_alone": [{"agent": "birch", "reason": RUNS_ON}],
         "provider": "anthropic",
         "until": UNTIL,
         "already_out_until": None,

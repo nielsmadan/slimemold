@@ -63,6 +63,7 @@ from slimemold import (
     provider_out,
     provider_plan,
     provider_record,
+    provider_switch,
     pull_list,
     queries,
     recipient_list,
@@ -2030,39 +2031,61 @@ def apply_restart(args: argparse.Namespace) -> int:
         raise Refused(reason)
     console = replace(cycle_console(0), say=to_stderr if args.json else say_now)
     ending = "force" if args.force else "force-unseen" if args.force_unseen else None
+    with restart_turn(paths):
+        view = restart_view(args)
+        if view.scope.earlier is not None and view.scope.everyone:
+            console.say("Continuing the restart that was begun and not finished.")
+        request = {
+            "event": "restart-request",
+            "all": view.scope.everyone,
+            "agents": list(view.scope.names),
+            "ending": ending,
+            "asked_by": asked_by(processes()),
+        }
+        done = restart_round(view, console, ending, request)
+    console.say(restart.verdict(done.results))
+    if args.json:
+        print(json.dumps(restart.document(view.scope, done.results, restart_id=done.id, held=None)))
+    return done.status
+
+
+@contextmanager
+def restart_turn(paths: ClockPaths) -> Iterator[None]:
     with cycle_lock(paths):
         if cycle_request_start.pending(paths.state_dir):
             raise Refused("the clock is starting the fleet after a shutdown on request")
-        view = restart_view(args)
-        clock = clock_for(paths, view.policy, view.settings, view.known.allowed)
-        current = restart_record.joined(
-            view.earlier,
-            Journal(paths.state_dir),
-            console.now(),
-            uuid4().hex,
-            everyone=view.scope.everyone,
-        )
-        with recorded(paths.state_dir / NAME, "restart", service=False) as run:
-            sink = Sink(unspoken, run.record)
-            request = {
-                "event": "restart-request",
-                "restart": current.id,
-                "all": view.scope.everyone,
-                "agents": list(view.scope.names),
-                "ending": ending,
-                "asked_by": asked_by(processes()),
-            }
-            sink.write(stamp(request, console.now()))
-            if view.scope.earlier is not None and view.scope.everyone:
-                console.say("Continuing the restart that was begun and not finished.")
-            desk = restart_desk(view, clock, console, sink, ending)
-            results = restart.carry_out(desk, view.scope, current)
-            run.exit = restart.exit_code(results)
-    status = run.exit or int(run.failure is not None)
-    console.say(restart.verdict(results))
-    if args.json:
-        print(json.dumps(restart.document(view.scope, results, restart_id=current.id, held=None)))
-    return status
+        yield
+
+
+@dataclass(frozen=True)
+class RoundDone:
+    id: str
+    results: tuple[restart.Done, ...]
+    status: int
+
+
+def restart_round(
+    view: RestartView,
+    console: cycle_shutdown.Console,
+    ending: str | None,
+    request: Mapping[str, object],
+) -> RoundDone:
+    paths = view.paths
+    clock = clock_for(paths, view.policy, view.settings, view.known.allowed)
+    current = restart_record.joined(
+        view.earlier,
+        Journal(paths.state_dir),
+        console.now(),
+        uuid4().hex,
+        everyone=view.scope.everyone,
+    )
+    with recorded(paths.state_dir / NAME, "restart", service=False) as run:
+        sink = Sink(unspoken, run.record)
+        sink.write(stamp({**request, "restart": current.id}, console.now()))
+        desk = restart_desk(view, clock, console, sink, ending)
+        results = restart.carry_out(desk, view.scope, current)
+        run.exit = restart.exit_code(results)
+    return RoundDone(current.id, results, run.exit or int(run.failure is not None))
 
 
 def say_now(text: str) -> None:
@@ -2093,10 +2116,9 @@ def run_restart(args: argparse.Namespace) -> int:
         return 1
 
 
-def provider_fleet(settings: SyncSettings) -> provider_plan.Fleet:
+def provider_fleet(settings: SyncSettings, bindings: Path) -> provider_plan.Fleet:
     table = processes()
-    bound = cycle_shutdown.listed(terminal.bound_sessions(binding_store(os.environ)))[0]
-    found = {item.agent: (item.harness, cycle_shutdown.seen(item, table)) for item in bound}
+    bound = cycle_shutdown.listed(terminal.bound_sessions(bindings))[0]
     profiles = settings.agents_dir / "spores/profiles.toml"
     return provider_plan.Fleet(
         load_agents(settings.agents_dir),
@@ -2104,35 +2126,139 @@ def provider_fleet(settings: SyncSettings) -> provider_plan.Fleet:
         if profiles.exists()
         else {},
         {
-            agent: provider_plan.Session(harness, seen == "running")
-            for agent, (harness, seen) in found.items()
-            if seen != "ended"
+            item.agent: provider_plan.Session(
+                item.harness, seen == "running", provider_plan.started(item.process_started_at)
+            )
+            for item in bound
+            if (seen := cycle_shutdown.seen(item, table)) != "ended"
         },
     )
 
 
-def show_provider(args: argparse.Namespace) -> int:
+def show_provider_status(args: argparse.Namespace) -> int:
     now = time.time()
-    until = None if args.provider_action == "status" else provider_plan.until_time(args.until, now)
     record = provider_record.load(args.config.absolute().parent)
-    fleet = provider_fleet(load_settings(args.config))
-    if until is None:
-        found = provider_plan.document(fleet, record, now)
-        lines = provider_plan.status_lines(fleet, record, now)
+    fleet = provider_fleet(load_settings(args.config), binding_store(os.environ))
+    if args.json:
+        print(json.dumps(provider_plan.document(fleet, record, now)))
     else:
-        provider_plan.check_provider(args.provider, fleet)
-        plan = provider_plan.planned(fleet, record, now, args.provider, until)
-        found = provider_plan.preview_document(fleet, plan)
-        lines = provider_plan.preview_lines(fleet, plan)
-    print(json.dumps(found) if args.json else "\n".join(lines))
+        print("\n".join(provider_plan.status_lines(fleet, record, now)))
     return 0
 
 
+@dataclass(frozen=True)
+class ProviderView:
+    paths: ClockPaths
+    policy: service_policy.ClockPolicy
+    config: Path
+    settings: SyncSettings
+    fleet: provider_plan.Fleet
+    caller: provider_switch.Caller
+
+
+def provider_view(args: argparse.Namespace) -> ProviderView:
+    paths = service_clock_paths()
+    policy = service_policy.installed_policy()
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    allowed = recipient_list.permitted(config, settings, policy)
+    bindings = binding_store(paths.env)
+    fleet = provider_fleet(settings, bindings)
+    provider_plan.check_provider(args.provider, fleet, provider_record.load(config.parent))
+    caller = provider_switch.Caller(
+        cycle_caller(bindings),
+        allowed,
+        restart_record.load(paths.state_dir),
+        Journal(paths.state_dir),
+    )
+    return ProviderView(paths, policy, config, settings, fleet, caller)
+
+
+def show_provider_plan(args: argparse.Namespace) -> int:
+    now = time.time()
+    until = provider_plan.until_time(args.until, now) if args.provider_action == "out" else None
+    view = provider_view(args)
+    directory = view.config.parent
+    record = provider_record.load(directory)
+    plan = provider_switch.planned(view.fleet, record, view.caller, (args.provider, until), now)
+    refused = provider_out.moved_on(view.config, view.settings, view.fleet.agents)
+    if args.json:
+        print(json.dumps(provider_switch.plan_document(view.fleet, plan, refused)))
+    else:
+        print("\n".join(provider_switch.plan_lines(view.fleet, plan, refused)))
+    return 0
+
+
+def apply_provider(args: argparse.Namespace) -> int:
+    console = replace(cycle_console(0), say=to_stderr if args.json else say_now)
+    out = args.provider_action == "out"
+    until = provider_plan.until_time(args.until, console.now()) if out else None
+    with restart_turn(service_clock_paths()):
+        view = provider_view(args)
+        paths, caller = view.paths, view.caller
+        clock_for(paths, view.policy, view.settings, caller.allowed)
+        source = provider_out.Source(view.config, console.now, paths.home)
+        if until is None:
+            synced = provider_out.bring_back(source, args.provider)
+            scope = provider_switch.back_scope(view.fleet, synced.after, caller)
+        else:
+            by = caller.agent or service_policy.service_user()
+            synced = provider_out.take_out(source, args.provider, until, by)
+            scope = provider_switch.out_scope(view.fleet, synced.after, caller)
+        for line in provider_switch.outcome_lines(view.fleet, synced, args.provider):
+            console.say(line)
+        known = restart.Known(view.fleet.agents, caller.allowed, frozenset(view.fleet.sessions))
+        joins = restart_record.continues(caller.earlier, console.now(), everyone=False)
+        scope = replace(scope, earlier=caller.earlier if joins else None)
+        request = {
+            "event": "provider-request",
+            "action": args.provider_action,
+            "provider": args.provider,
+            "until": until,
+            "agents": list(scope.names),
+            "asked_by": {**asked_by(processes()), "agent": caller.agent},
+        }
+        round_view = RestartView(paths, view.policy, view.settings, known, caller.earlier, scope)
+        done = restart_round(round_view, console, None, request)
+        provider_out.note_started(
+            view.config.parent,
+            provider_switch.dealt_with(view.fleet, synced.after, caller, done.results),
+        )
+    if scope.names:
+        console.say(restart.verdict(done.results))
+    if args.json:
+        print(
+            json.dumps(
+                provider_switch.outcome_document(
+                    view.fleet, synced, args.provider, until, done.results
+                )
+            )
+        )
+    return done.status
+
+
 def run_provider(args: argparse.Namespace) -> int:
+    name = f"slimemold provider {args.provider_action}"
     try:
-        return show_provider(args)
+        if args.provider_action == "status":
+            return show_provider_status(args)
+        return apply_provider(args) if args.yes else show_provider_plan(args)
+    except CycleBusy:
+        reason = "a cycle command, an attach start or a restart is running"
+        print(f"{name}: refused: {reason}; try again in a moment", file=sys.stderr)
+        return REFUSED
+    except (Refused, provider_out.Moved) as exc:
+        print(f"{name}: refused: {exc}", file=sys.stderr)
+        return REFUSED
+    except KeyboardInterrupt:
+        print(
+            f"{name}: interrupted. The lines above say how far it got. Run the same command again "
+            "to finish it.",
+            file=sys.stderr,
+        )
+        return INTERRUPTED
     except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
-        print(f"slimemold provider {args.provider_action}: {printable(exc)}", file=sys.stderr)
+        print(f"{name}: {printable(exc)}", file=sys.stderr)
         return 1
 
 
@@ -4348,9 +4474,7 @@ def run_sync(args: argparse.Namespace) -> int:
         if args.overwrite_rules:
             raise ValueError("--overwrite-rules requires --rules-commit")
         notice = skipped_rules(settings, args.config)
-        synced = provider_out.sync_available(
-            args.config.absolute().parent, partial(load_settings, args.config), time.time
-        )
+        synced = provider_out.sync_available(args.config, time.time)
     except (ValueError, OSError) as exc:
         print(f"slimemold sync: {exc}", file=sys.stderr)
         return 1
