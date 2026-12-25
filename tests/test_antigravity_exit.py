@@ -123,9 +123,17 @@ def test_antigravity_exit_writes_request_and_honors_once_at_stop(
     assert json.loads(req_file.read_text(encoding="utf-8"))["input_digest"] is not None
 
     stop_event = _stop_event()
-    assert (
-        antigravity_exit_hook.handle_event(stop_event, env=env, pid=5, table=HOOK_TABLE, now=1050.0)
-        == 2
+    assert antigravity_exit_hook.handle_event(
+        stop_event, env=env, pid=5, table=HOOK_TABLE, now=1050.0
+    ) == ("conv-1", 2)
+    assert req_file.exists()
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
+    assert antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1051.0,
+        sleep=lambda _: None,
     )
     assert not req_file.exists()
     assert (
@@ -344,30 +352,119 @@ def test_stop_ignores_damaged_request(
     )
 
 
-def test_hook_main_signals_and_stays_silent(
+def test_hook_main_spawns_waiter_and_stays_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env, _ = _request_setup(tmp_path, monkeypatch)
-    killed: list[tuple[int, int]] = []
+    spawned: list[tuple[str, int]] = []
     monkeypatch.setenv("HOME", env["HOME"])
     monkeypatch.setenv("XDG_STATE_HOME", env["XDG_STATE_HOME"])
     monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
     monkeypatch.setattr("slimemold.antigravity_exit_hook.os.getpid", lambda: 5)
     monkeypatch.setattr("slimemold.antigravity_exit_hook.time.time", lambda: 1050.0)
     monkeypatch.setattr(
-        "slimemold.antigravity_exit_hook.os.kill",
-        lambda pid, sig: killed.append((pid, sig)),
+        "slimemold.antigravity_exit_hook.spawn_waiter",
+        lambda conv, pid, _env: spawned.append((conv, pid)),
     )
     payload = json.dumps(_stop_event()).encode("utf-8")
     monkeypatch.setattr(
         "slimemold.antigravity_exit_hook.sys.stdin", SimpleNamespace(buffer=BytesIO(payload))
     )
 
-    antigravity_exit_hook.main()
+    antigravity_exit_hook.main([])
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+    assert spawned == [("conv-1", 2)]
+
+
+def test_waiter_cancels_when_new_turn_arrives_during_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, req_file = _request_setup(tmp_path, monkeypatch)
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "slimemold.antigravity_exit_hook.os.kill",
+        lambda pid, sig: killed.append((pid, sig)),
+    )
+
+    def cancel_during_sleep(_: float) -> None:
+        antigravity_exit_hook.handle_event(
+            _pre_invocation(invocation_num=0),
+            env=env,
+            pid=5,
+            table=HOOK_TABLE,
+            now=1010.5,
+        )
+
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
+    assert not antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1011.0,
+        sleep=cancel_during_sleep,
+    )
+    assert not req_file.exists()
+    assert killed == []
+
+
+def test_waiter_rechecks_process_start_time_and_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, req_file = _request_setup(tmp_path, monkeypatch)
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        "slimemold.antigravity_exit_hook.os.kill",
+        lambda pid, sig: killed.append((pid, sig)),
+    )
+    reused = {**HOOK_TABLE, 2: Process(1, NOW + timedelta(seconds=10), "/opt/bin/agy")}
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: reused)
+    assert not antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1011.0,
+        sleep=lambda _: None,
+    )
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
+    assert not antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1121.0,
+        sleep=lambda _: None,
+    )
+    assert req_file.exists()
+    assert antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1011.0,
+        sleep=lambda _: None,
+    )
     assert killed == [(2, signal.SIGTERM)]
+
+
+def test_stop_ignores_world_readable_request_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env, req_file = _request_setup(tmp_path, monkeypatch)
+    req_file.chmod(0o644)
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
+    assert (
+        antigravity_exit_hook.handle_event(
+            _stop_event(), env=env, pid=5, table=HOOK_TABLE, now=1010.0
+        )
+        is None
+    )
+    assert not antigravity_exit_hook.wait_and_signal(
+        "conv-1",
+        2,
+        env=env,
+        now=lambda: 1010.0,
+        sleep=lambda _: None,
+    )
 
 
 def test_hook_main_ignores_other_events_silently(
@@ -433,9 +530,16 @@ def test_exit_after_clear_honors_current_conversation_and_ignores_stale(
     antigravity_exit_hook.handle_event(
         _pre_invocation("conv-2"), env=env, pid=5, table=HOOK_TABLE, now=1015.0
     )
-    assert (
-        antigravity_exit_hook.handle_event(stop_conv2, env=env, pid=5, table=HOOK_TABLE, now=1020.0)
-        == 2
+    assert antigravity_exit_hook.handle_event(
+        stop_conv2, env=env, pid=5, table=HOOK_TABLE, now=1020.0
+    ) == ("conv-2", 2)
+    monkeypatch.setattr("slimemold.antigravity_exit_hook.processes", lambda: HOOK_TABLE)
+    assert antigravity_exit_hook.wait_and_signal(
+        "conv-2",
+        2,
+        env=env,
+        now=lambda: 1021.0,
+        sleep=lambda _: None,
     )
     assert not (antigravity_request_dir(env) / "conv-2.json").exists()
 
