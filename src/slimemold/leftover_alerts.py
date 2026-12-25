@@ -26,6 +26,7 @@ REASONS = {
     "duplicate": "another launch is bound",
     "unbound": "no live binding",
     "ended": "processes remain after the recorded end",
+    "finished": "finish requested; still running",
 }
 
 
@@ -90,10 +91,31 @@ def finding_alert(finding: dict[str, object]) -> Alert:
     for item in live:
         generation(item)
     key = hashlib.sha256(identifier.encode()).hexdigest()
-    text = (
-        f"{agent}: leftover {harness} launch {launch} ({REASONS[reason]}). "
-        "See slimemold health --json."
-    )
+    if reason == "finished":
+        task, lead, receipt = (finding.get(field) for field in ("task", "lead", "finish_receipt"))
+        if (
+            not isinstance(task, str)
+            or not task.strip()
+            or not isinstance(lead, str)
+            or not valid_name(lead)
+            or (
+                receipt is not None
+                and (not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}", receipt))
+            )
+        ):
+            raise ValueError("invalid leftover finding")
+        close = (
+            f"slimemold spore close {receipt}" if receipt is not None else "slimemold spore close"
+        )
+        text = (
+            f"{agent}: leftover {harness} launch {launch} ({REASONS[reason]}; "
+            f"task {task}, lead {lead}). Lead closes it with {close}. See slimemold health --json."
+        )
+    else:
+        text = (
+            f"{agent}: leftover {harness} launch {launch} ({REASONS[reason]}). "
+            "See slimemold health --json."
+        )
     return Alert(f"{KEY_PREFIX}{key}", text, 0)
 
 

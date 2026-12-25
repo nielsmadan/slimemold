@@ -282,6 +282,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             "members": members(launch) if launch else {},
             "pulls": pulls.get(attempt, []),
             "dropped": attempt in drops,
+            **({"finish_receipt": finish} if finish is not None else {}),
             **failed_projection(db, attempt, launch, failed.get(attempt)),
             **retirement_projection(retirements.get(attempt), state, launch, sid),
         }
