@@ -131,7 +131,7 @@ def completed_reply(
         and "tool_calls" not in model
         and isinstance(reply, str)
     ):
-        return reply
+        return reply.rstrip("\r\n")
     return None
 
 

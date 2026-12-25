@@ -236,6 +236,15 @@ def test_worker_drop_report_needs_the_records_exact_decision(
     assert (result.receipt is not None) == correct_decision
 
 
+def test_a_finish_report_may_end_in_a_line_break(origin: FinishedOrigin) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    user, model = origin.report()
+    origin.tail(user, model | {"content": f"{model['content']}\n"})
+    assert origin.step().state == "finished"
+
+
 def test_merged_report_waits_for_the_leads_verified_acceptance(origin: FinishedOrigin) -> None:
     origin.enter()
     origin.step()
