@@ -25,11 +25,51 @@ CREATE TABLE IF NOT EXISTS attempt_start_notices (
     message_id TEXT
 ) STRICT
 """
+ENGINE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_start_engines (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL
+) STRICT
+"""
 NOTICE_BODY = (
     "The startup check is done. Send your plan to your lead and begin with the brief in this "
     "turn; if you have begun already, just go on."
 )
 SEND_TIMEOUT = 10
+
+
+def record_engine(db: sqlite3.Connection, attempt: str, model: str, effort: str) -> None:
+    with contextlib.suppress(sqlite3.Error):
+        db.execute(ENGINE_SCHEMA)
+        db.execute(
+            "INSERT OR IGNORE INTO attempt_start_engines VALUES (?,?,?)",
+            (attempt, model, effort),
+        )
+
+
+def stored_engine(db: sqlite3.Connection, attempt: str) -> tuple[str, str] | None:
+    try:
+        if not table_exists(db, "attempt_start_engines"):
+            return None
+        row = db.execute(
+            "SELECT model, effort FROM attempt_start_engines WHERE attempt_id=?",
+            (attempt,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or not row[0] or not row[1]:
+        return None
+    return (row[0], row[1])
+
+
+def notice_body(engine: tuple[str, str] | None = None) -> str:
+    if engine is None:
+        return NOTICE_BODY
+    model, effort = engine
+    if not model or not effort:
+        return NOTICE_BODY
+    return f"{NOTICE_BODY} You were started with model {model} and reasoning effort {effort}."
 
 
 def notice_key(attempt: str) -> str:
@@ -72,7 +112,7 @@ def _valid_message(response: JSON, session: str, harness: str, key: str) -> tupl
 
 
 def _send_native(
-    directory: Path, attempt: str, session: str, call: attempt_observed.Call
+    directory: Path, attempt: str, session: str, body: str, call: attempt_observed.Call
 ) -> tuple[bool, str | None]:
     with transaction(directory, initialize=False, read_only=True) as db:
         origin = attempt_origin.stored(db, attempt)
@@ -92,7 +132,7 @@ def _send_native(
     if not controller.bound(origin, path, finish_deadline=deadline):
         return False, None
     key = notice_key(attempt)
-    args = attempt_observed.send_command(key, session, NOTICE_BODY)
+    args = attempt_observed.send_command(key, session, body)
     receipt = controller.request(deadline, args)
     if receipt is None or rejected_push(receipt):
         return False, None
@@ -163,7 +203,7 @@ def send_pinned_message(  # noqa: PLR0913
 
 
 def _send_pinned(
-    directory: Path, attempt: str, session: str, call: Call
+    directory: Path, attempt: str, session: str, body: str, call: Call
 ) -> tuple[bool, str | None]:
     try:
         return send_pinned_message(
@@ -172,7 +212,7 @@ def _send_pinned(
             session,
             call,
             key=notice_key(attempt),
-            body=NOTICE_BODY,
+            body=body,
         )
     except PinnedRejectedError:
         return False, None
@@ -203,10 +243,11 @@ def send_start_notice(  # noqa: PLR0913
         with transaction(directory, initialize=False, read_only=True) as db:
             if notice_sent(db, attempt) or _ended(db, attempt):
                 return True
+            body = notice_body(stored_engine(db, attempt))
         sent, mid = (
-            _send_native(directory, attempt, session, origin_call)
+            _send_native(directory, attempt, session, body, origin_call)
             if origin
-            else _send_pinned(directory, attempt, session, call)
+            else _send_pinned(directory, attempt, session, body, call)
         )
     except (
         OSError,
