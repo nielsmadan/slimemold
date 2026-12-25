@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -410,3 +411,194 @@ def test_wait_returns_policy_hold_without_polling(
     monkeypatch.setattr(time, "sleep", lambda _: pytest.fail("poll after hold"))
     assert cli.main(["spore", "start", "--wait", receipt]) == exit_code
     assert json.loads(capsys.readouterr().out)["state"] == decision
+
+
+def test_start_without_wait_past_deadline_and_unreadable_report_keeps_waiting(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    capsys.readouterr()
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+    monkeypatch.setattr(time, "time", lambda: exchange.deadline + 10)
+
+    def troubled(args: tuple[str, ...]) -> dict[str, object]:
+        data = worker.call(args)
+        if args == ("hooklinesinker", "sessions", "--json"):
+            return {**data, "problems": [{"message": "other session problem"}]}
+        return data
+
+    monkeypatch.setattr(attempt_readiness, "session_command", troubled)
+    assert cli.main(["spore", "start", worker.receipt]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "hooklinesinker sessions" in output.err
+    assert "same receipt" in output.err
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        after = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert after is not None and after.failure is None and after.result().state == "waiting"
+
+
+def test_wait_recovers_after_deadline_when_unreadable_report_clears(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    people = list(worker.people)
+    worker.people.clear()
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    capsys.readouterr()
+    worker.people.extend(people)
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+
+    now = [exchange.deadline - 1]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    healthy = False
+
+    def call(args: tuple[str, ...]) -> dict[str, object]:
+        data = worker.call(args)
+        if not healthy and args == ("hooklinesinker", "sessions", "--json"):
+            return {**data, "problems": [{"message": "other session problem"}]}
+        return data
+
+    monkeypatch.setattr(attempt_readiness, "session_command", call)
+    sleeps = 0
+
+    def sleep(_: float) -> None:
+        nonlocal sleeps, healthy
+        sleeps += 1
+        if sleeps == 1:
+            now[0] = exchange.deadline + 5
+        elif sleeps == 2:
+            healthy = True
+        elif sleeps == 3:
+            monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+            assert worker.answer().state == "ready"
+        else:
+            pytest.fail("unexpected extra poll")
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "ready" and result["session"] == worker.sid
+
+
+def test_wait_fails_after_deadline_when_unreadable_report_clears_without_join(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    worker.people.clear()
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    capsys.readouterr()
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+
+    now = [exchange.deadline + 5]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    healthy = False
+
+    def call(args: tuple[str, ...]) -> dict[str, object]:
+        data = worker.call(args)
+        if not healthy and args == ("callboard", "who", "--json"):
+            return {**data, "warnings": ["transient warning"]}
+        return data
+
+    monkeypatch.setattr(attempt_readiness, "session_command", call)
+
+    def sleep(_: float) -> None:
+        nonlocal healthy
+        healthy = True
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "attempt": worker.attempt,
+        "state": "failed",
+        "detail": "no verified join by deadline",
+        "session": None,
+    }
+
+
+def test_wait_ends_when_reports_never_become_readable(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    capsys.readouterr()
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+
+    now = [exchange.deadline]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def timed_out(args: tuple[str, ...]) -> dict[str, object]:
+        if args == ("hooklinesinker", "sessions", "--json"):
+            raise subprocess.TimeoutExpired(args, 12)
+        return worker.call(args)
+
+    monkeypatch.setattr(attempt_readiness, "session_command", timed_out)
+
+    def advance(_: float) -> None:
+        now[0] += cli.UNREADABLE_GRACE
+
+    monkeypatch.setattr(time, "sleep", advance)
+    exit_code = cli.main(["spore", "start", "--wait", worker.receipt])
+    assert exit_code == cli.UNREADABLE
+    assert exit_code not in (0, 1)
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "hooklinesinker" in output.err
+    assert "same receipt" in output.err
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        after = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert after is not None and after.failure is None and after.result().state == "waiting"
+
+
+def test_wait_resume_after_saved_deadline_uses_short_grace_not_new_five_minutes(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prepare_waiting_worker(worker, monkeypatch)
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr(attempt_readiness, "session_command", worker.call)
+    assert cli.main(["spore", "start", worker.receipt]) == 0
+    capsys.readouterr()
+    with transaction(worker.directory, initialize=False) as db:
+        exchange = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert exchange is not None
+
+    now = [exchange.deadline + 10]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def troubled(args: tuple[str, ...]) -> dict[str, object]:
+        data = worker.call(args)
+        if args == ("hooklinesinker", "sessions", "--json"):
+            return {**data, "problems": [{"message": "other session problem"}]}
+        return data
+
+    monkeypatch.setattr(attempt_readiness, "session_command", troubled)
+    sleeps = 0
+
+    def advance(_: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        assert sleeps == 1
+        now[0] += cli.UNREADABLE_GRACE
+
+    monkeypatch.setattr(time, "sleep", advance)
+    assert cli.main(["spore", "start", "--wait", worker.receipt]) == cli.UNREADABLE
+    assert sleeps == 1
+    assert "same receipt" in capsys.readouterr().err

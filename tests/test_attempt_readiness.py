@@ -14,7 +14,7 @@ from slimemold import attempt_readiness, attempt_start
 from slimemold.attempt_members import recover_launch
 from slimemold.attempt_readiness import Readiness, answer_startup, check_readiness
 from slimemold.clock_io import JSON
-from slimemold.dispatch import transaction
+from slimemold.dispatch import Request, begin_attempt, record_request, transaction
 from slimemold.self_exit import Process
 
 
@@ -496,6 +496,9 @@ def test_unrecognized_delivery_state_cannot_confirm_an_answer(
         worker.check()
     assert worker.answer() == Readiness("waiting", "waiting for delivery confirmation", worker.sid)
     monkeypatch.setattr(time, "time", lambda: worker.deadline)
+    with pytest.raises(ValueError, match="unexpected startup message state"):
+        worker.check()
+    worker.confirmation = "sent"
     assert worker.check() == Readiness(
         "failed", "startup delivery was not confirmed by deadline", worker.sid
     )
@@ -527,3 +530,157 @@ def test_claude_report_cannot_name_the_launcher_host(
         "failed", "native session does not uniquely match the pinned harness process", None
     )
     assert worker.keys == []
+
+
+def test_joined_worker_with_unreadable_report_past_deadline_recovers_as_ready(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def troubled(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        if args == ("hooklinesinker", "sessions", "--json"):
+            return {**data, "problems": [{"message": "unrelated session problem"}]}
+        return data
+
+    with pytest.raises(ValueError, match=r"hooklinesinker sessions answered with problems"):
+        check_readiness(worker.directory, worker.attempt, worker.deadline, troubled)
+
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 10)
+    try:
+        unreadable = check_readiness(worker.directory, worker.attempt, worker.deadline, troubled)
+    except ValueError:
+        pass
+    else:
+        assert unreadable.state == "waiting"
+
+    started = worker.check()
+    assert started == Readiness("waiting", "waiting for startup reply", worker.sid)
+    assert worker.answer() == Readiness("ready", "startup reply verified", worker.sid)
+
+
+@pytest.mark.parametrize("worker", ["pi"], indirect=True)
+@pytest.mark.parametrize(
+    ("service_name", "failure_kind"),
+    [
+        ("hooklinesinker", "problems"),
+        ("callboard", "warnings"),
+        ("bellhop", "error"),
+        ("hooklinesinker", "timeout"),
+    ],
+)
+def test_unreadable_report_past_deadline_keeps_waiting_until_clean_check(
+    worker: Worker,
+    monkeypatch: pytest.MonkeyPatch,
+    service_name: str,
+    failure_kind: str,
+) -> None:
+    def failing(args: tuple[str, ...]) -> JSON:
+        data = worker.call(args)
+        if args[0] != service_name:
+            return data
+        if failure_kind == "problems":
+            return {**data, "problems": [{"message": "unrelated session problem"}]}
+        if failure_kind == "warnings":
+            return {**data, "warnings": ["transient warning"]}
+        if failure_kind == "error":
+            raise subprocess.CalledProcessError(1, args)
+        raise subprocess.TimeoutExpired(args, 12)
+
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 10)
+    with pytest.raises((ValueError, subprocess.SubprocessError)):
+        check_readiness(worker.directory, worker.attempt, worker.deadline, failing)
+
+    with transaction(worker.directory, initialize=False, read_only=True) as db:
+        saved = attempt_readiness.saved_exchange(db, worker.attempt)
+    assert saved is not None and saved.failure is None and saved.result().state == "waiting"
+
+    worker.people.clear()
+    assert worker.check() == Readiness("failed", "no verified join by deadline", None)
+
+
+@pytest.mark.parametrize("worker", ["codex"], indirect=True)
+def test_route_mismatch_past_deadline_fails_at_once(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.people[0]["route"] = str(uuid4())
+    worker.report["session"]["id"] = str(uuid4())
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 10)
+    failed = worker.check()
+    assert failed.state == "failed"
+    assert "does not uniquely match" in failed.detail
+
+
+@pytest.mark.parametrize("worker", ["pi"], indirect=True)
+def test_already_failed_attempt_stays_failed_with_unreadable_report(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.people.clear()
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 10)
+    assert worker.check() == Readiness("failed", "no verified join by deadline", None)
+
+    def unreadable(args: tuple[str, ...]) -> JSON:
+        raise subprocess.TimeoutExpired(args, 12)
+
+    assert check_readiness(worker.directory, worker.attempt, worker.deadline, unreadable) == (
+        Readiness("failed", "no verified join by deadline", None)
+    )
+
+
+@pytest.mark.parametrize("worker", ["claude"], indirect=True)
+@pytest.mark.parametrize("answered", [True, False])
+def test_late_delivery_confirmation_grants_answer_window_once(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, answered: bool
+) -> None:
+    worker.routes[0]["route"] = "claude-socket"
+    worker.confirmation = "sent"
+    assert worker.check() == Readiness("waiting", "waiting for startup reply", worker.sid)
+
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 10)
+    worker.confirmation = "confirmed"
+    assert worker.check() == Readiness("waiting", "waiting for startup reply", worker.sid)
+    if answered:
+        assert worker.answer() == Readiness("ready", "startup reply verified", worker.sid)
+    else:
+        monkeypatch.setattr(
+            time, "time", lambda: worker.deadline + 10 + attempt_readiness.LATE_RECOVERY_GRACE
+        )
+        assert worker.check() == Readiness("failed", "startup reply timed out", worker.sid)
+
+
+def test_unpinned_launch_still_fails_at_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = record_request(tmp_path, Request("project", "work", "lead", "profile", "Fixture"))
+    attempt = begin_attempt(tmp_path, receipt).id
+    deadline = int(time.time()) + 60
+    assert check_readiness(tmp_path, attempt, deadline, lambda _: {}) == Readiness(
+        "waiting", "waiting for joined session", None
+    )
+    monkeypatch.setattr(time, "time", lambda: deadline)
+    assert check_readiness(tmp_path, attempt, deadline, lambda _: {}) == Readiness(
+        "failed", "no verified join by deadline", None
+    )
+
+
+@pytest.mark.parametrize("worker", ["pi", "codex", "claude"], indirect=True)
+@pytest.mark.parametrize("service_name", ["hooklinesinker", "bellhop", "callboard"])
+def test_late_answer_while_reports_unreadable_across_deadline_still_recovers(
+    worker: Worker, monkeypatch: pytest.MonkeyPatch, service_name: str
+) -> None:
+    worker.confirmation = "sent"
+    assert worker.check() == Readiness("waiting", "waiting for startup reply", worker.sid)
+
+    def timed_out(args: tuple[str, ...]) -> JSON:
+        if args[0] == service_name:
+            raise subprocess.TimeoutExpired(args, 12)
+        return worker.call(args)
+
+    monkeypatch.setattr(time, "time", lambda: worker.deadline + 5)
+    with pytest.raises(subprocess.TimeoutExpired):
+        check_readiness(worker.directory, worker.attempt, worker.deadline, timed_out)
+
+    with pytest.raises(ValueError, match="no matching startup challenge"):
+        answer_startup(worker.directory, worker.attempt, "wrong-challenge", worker.call)
+
+    assert worker.answer() == Readiness("waiting", "waiting for delivery confirmation", worker.sid)
+    worker.confirmation = "confirmed"
+    assert worker.check() == Readiness("ready", "startup reply verified", worker.sid)
