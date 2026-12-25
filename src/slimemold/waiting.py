@@ -180,6 +180,41 @@ def request_item(found: github.Requested, watched: frozenset[str] = frozenset())
     )
 
 
+def check_rank(state: str | None) -> int:
+    if state in poll.FAILED:
+        return 4
+    if state in pull_list.RUNNING:
+        return 3
+    if state == "SUCCESS":
+        return 2
+    return 0 if state == poll.WITHHELD else 1
+
+
+def combined_requests(answers: Sequence[github.Requests]) -> tuple[github.Requested, ...]:
+    merged_reqs: dict[tuple[str, int], github.Requested] = {}
+    for answer in answers:
+        for found in answer.found:
+            key = (found.repo.lower(), found.number)
+            prev = merged_reqs.get(key)
+            if prev is None:
+                merged_reqs[key] = found
+                continue
+            checks = (
+                found.checks if check_rank(found.checks) > check_rank(prev.checks) else prev.checks
+            )
+            requested_at = max(
+                (t for t in (prev.requested_at, found.requested_at) if t is not None),
+                default=None,
+            )
+            merged_reqs[key] = replace(
+                prev,
+                draft=prev.draft or found.draft,
+                checks=checks,
+                requested_at=requested_at,
+            )
+    return tuple(merged_reqs.values())
+
+
 def search_part(
     answers: Sequence[github.Requests],
     *,
@@ -191,8 +226,7 @@ def search_part(
     watched_repos = frozenset(slug.lower() for slug in watched)
     items = tuple(
         item
-        for answer in answers
-        for found in answer.found
+        for found in combined_requests(answers)
         if (item := request_item(found, watched_repos)) is not None
     )
     problems = (

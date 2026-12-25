@@ -1119,7 +1119,7 @@ def deliver_digest(paths: ClockPaths, now: datetime) -> None:
         )
         save_progress(state, Progress(progress.sent, progress.seen, follow_up))
         key = f"slimemold-digest-{pending.date}-report"
-        delivered = send_digest_part(paths, pending.room, key, pending.follow_up) and delivered
+        delivered = send_digest_part(paths, pending.room, key, pending.follow_up)
     if pending.task_batch and not digest_tasks.settle(
         memory, pending.task_batch, delivered=delivered
     ):

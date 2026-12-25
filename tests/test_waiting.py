@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -837,3 +838,53 @@ def test_maintainer_tag_task_and_linked_pull_dedup(
     )
     waits.poll()
     assert keys(waits.shown(capsys)) == ["o/project#10", "P-2"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_search_part_combines_multiple_tokens_order_independently(reverse: bool) -> None:
+    first = Requests(
+        (
+            requested(1, repo="o/project", checks=poll.WITHHELD),
+            requested(2, repo="o/project", checks="SUCCESS"),
+            requested(3, repo="o/project", draft=False, checks="SUCCESS"),
+            requested(4, repo="o/unwatched", checks=poll.WITHHELD),
+        )
+    )
+    second = Requests(
+        (
+            requested(1, repo="O/Project", checks="FAILURE"),
+            requested(2, repo="o/project", checks="PENDING"),
+            requested(3, repo="o/project", draft=True, checks="SUCCESS"),
+            requested(4, repo="o/unwatched", checks="FAILURE"),
+        )
+    )
+    answers = (second, first) if reverse else (first, second)
+    part = waiting.search_part(
+        answers,
+        failed=False,
+        before=waiting.Part(),
+        now=NOW,
+        watched=("o/project",),
+    )
+    assert [(item.key, item.reason) for item in part.items] == [
+        ("o/unwatched#4", waiting.FAILING_CHECKS)
+    ]
+
+
+def test_listed_items_excludes_drafts_and_failing_or_running_checks(waits: Waits) -> None:
+    settings = load_poll(waits.fleet.root / "poll.toml")
+    assert settings is not None
+    maint = pull_list.Waiting("maintainer", settings.maintainer)
+    stored = {
+        "o/project": pull_list.Entry(
+            NOW,
+            True,
+            (
+                replace(pull(1, "One", state="draft", checks="passing"), waiting_for=maint),
+                replace(pull(2, "Two", state="open", checks="failing"), waiting_for=maint),
+                replace(pull(3, "Three", state="open", checks="running"), waiting_for=maint),
+                replace(pull(4, "Four", state="open", checks="passing"), waiting_for=maint),
+            ),
+        )
+    }
+    assert [item.key for item in waiting.listed_items(settings, stored)] == ["o/project#4"]

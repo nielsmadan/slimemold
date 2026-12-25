@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from slimemold import cli, reviewed_merges
-from slimemold.alerts import Alert
+from slimemold.alerts import Alert, Retained
 from slimemold.digest import (
     DigestSettings,
     Pending,
@@ -513,3 +513,66 @@ def test_two_message_digest_retries_only_follow_up_after_first_succeeds(
     ]
     done = load_progress(state / "digest.json")
     assert done is not None and done.pending is None and done.sent == "2027-01-15"
+
+
+def test_digest_splits_when_report_would_shrink_below_sixty_percent() -> None:
+    items = [
+        {
+            "kind": "pull",
+            "key": f"owner/project-{n}#1",
+            "title": f"Update dependency {n} " + "x" * 60,
+            "url": f"https://github.com/owner/project-{n}/pull/1",
+            "owner": "lead-a",
+            "since": "2026-12-20T08:00:00Z",
+            "reason": None,
+        }
+        for n in range(1, 26)
+    ]
+    sources = Sources(
+        {f"agent-{n}": "## Next\n" + "ship feature " * 25 for n in range(1, 10)},
+        updates={f"o/repo-{n}": Entry(AT, waiting(f"o/repo-{n}", 1, 2)) for n in range(1, 5)},
+        tasks=TaskBoard(
+            ["Tasks closed since the last digest:", "- P-1 Ship it"],
+            [f"P-{n} Open task " + "x" * 100 for n in range(2, 20)],
+        ),
+        waiting={"complete": True, "problems": [], "items": items},
+    )
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
+    assert pending is not None
+    assert pending.follow_up is not None
+
+
+def test_two_message_digest_settles_report_when_only_first_message_is_undeliverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    config = tmp_path / "config"
+    (config / "slimemold").mkdir(parents=True)
+    state.mkdir()
+    (config / "slimemold" / "digest.toml").write_text('room = "digest"\nat = "08:00"\n')
+    seen_data = {"reviewed_merges": ["o/r#1"]}
+    save_progress(
+        state / "digest.json",
+        Progress(
+            None,
+            {},
+            Pending("2027-01-15", "digest", "first", seen_data, follow_up="second"),
+        ),
+    )
+
+    def fake_send(room: str, alert: Alert, env: object, *, command: object = None) -> None:
+        if not alert.key.endswith("-report"):
+            raise Retained("undeliverable", "too long")
+
+    monkeypatch.setattr(cli, "send", fake_send)
+    paths = cli.ClockPaths(
+        config_home=config,
+        state_dir=state,
+        home=tmp_path,
+        env={},
+        alert_command=("stagedoor", "send"),
+    )
+    cli.deliver_digest(paths, NOW)
+    done = load_progress(state / "digest.json")
+    assert done is not None and done.pending is None
+    assert done.seen == seen_data
