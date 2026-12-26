@@ -166,6 +166,7 @@ class CopiedPart:
     read: int
     copied: int
     sha256: str
+    prefix_only: bool = False
 
 
 class SessionHarness(Protocol):
@@ -455,7 +456,9 @@ def _copy_older_part(  # noqa: PLR0913
         total_digest.update(line)
         part_digest.update(line)
         tracker.follow(row, size, total_digest.hexdigest)
-    return size, CopiedPart(part.path, part.opened, limit, limit, part_digest.hexdigest())
+    return size, CopiedPart(
+        part.path, part.opened, limit, limit, part_digest.hexdigest(), prefix_only=True
+    )
 
 
 def _copy_final_part(  # noqa: PLR0913
@@ -545,11 +548,12 @@ def still_holds(item: CopiedPart, *, exact: bool = False) -> bool:
                 left -= len(chunk)
     except OSError:
         return False
-    size_ok = (
-        now.st_size == item.opened.st_size and now.st_mtime_ns == item.opened.st_mtime_ns
-        if exact
-        else now.st_size >= max(item.read, item.opened.st_size)
-    )
+    if item.prefix_only:
+        size_ok = now.st_size >= item.copied
+    elif exact:
+        size_ok = now.st_size == item.opened.st_size and now.st_mtime_ns == item.opened.st_mtime_ns
+    else:
+        size_ok = now.st_size >= max(item.read, item.opened.st_size)
     return (
         left == 0
         and (now.st_dev, now.st_ino) == (item.opened.st_dev, item.opened.st_ino)

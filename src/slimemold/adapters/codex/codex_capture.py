@@ -602,14 +602,15 @@ def _find_ended_tip(
     db_rollout_id: str | None,
     ctx: _EndedContext,
 ) -> tuple[Path, RolloutName, dict[str, tuple[Part, terminal.Record]]]:
+    if db_rollout_id is not None:
+        for path, name in entries:
+            if name.rollout_id == db_rollout_id:
+                return path, name, {}
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     if not entries:
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     if len(entries) == 1:
         return entries[0][0], entries[0][1], {}
-    if db_rollout_id is not None:
-        matched = [item for item in entries if item[1].rollout_id == db_rollout_id]
-        if len(matched) == 1:
-            return matched[0][0], matched[0][1], {}
     preopened: dict[str, tuple[Part, terminal.Record]] = {}
     referenced: set[str] = set()
     for path, name in entries:
@@ -644,14 +645,14 @@ def _resolve_ended_start(
         else:
             db_provider = provider
             parsed_raw = parse_rollout_name(Path(raw).name)
-            db_rollout_id = parsed_raw.rollout_id if parsed_raw is not None else None
+            if parsed_raw is None or parsed_raw.thread_id != ctx.ended.session_id:
+                raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+            db_rollout_id = parsed_raw.rollout_id
             try:
                 current_path, name = _locate_in_home(raw, ctx.home_real)
             except Refused:
                 pass
             else:
-                if name.thread_id != ctx.ended.session_id:
-                    raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
                 return current_path, name, db_provider, True, {}, {}
     located = ctx.locate("codex", ctx.ended.session_id, ctx.ended.home)
     if located is None:

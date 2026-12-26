@@ -1089,6 +1089,35 @@ def test_ended_capture_finds_project_transcript_without_locate_and_checks_allow_
     assert events[:2] == [("allow", (SID, fleet.transcript)), ("open", fleet.transcript)]
 
 
+def test_ended_capture_follows_projects_symlink_within_home(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    fleet.write(FINISHED)
+    home = fleet.homes["claude"]
+    projects = home / "projects"
+    moved = projects.rename(home / "stored-projects")
+    projects.symlink_to(moved, target_is_directory=True)
+    checked: list[tuple[str, Path]] = []
+
+    captured = capture_ended(
+        Ended(SID, home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: checked.append((sid, path)),
+        locate=_no_locate,
+    )
+    try:
+        holds(captured, FINISHED)
+        assert checked == [(SID, fleet.transcript.resolve())]
+    finally:
+        discard(captured)
+
+
 def test_ended_capture_refuses_ambiguous_project_matches(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
