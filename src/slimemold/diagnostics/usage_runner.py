@@ -7,12 +7,13 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold.diagnostics.usage_config import Settings
 
 READ_CHUNK = 64 * 1024
+STDERR_PREFIX_BYTES = 4096
+ARGPARSE_ERROR_EXIT = 2
 KILL_GRACE_SECONDS = 2.0
 
 
@@ -49,8 +50,13 @@ class RingleaderMalformed(RunnerError):
         super().__init__("ringleader_malformed")
 
 
+class RingleaderTotalsUnsupported(RunnerError):
+    def __init__(self) -> None:
+        super().__init__("ringleader_totals_unsupported")
+
+
 def build_argv(executable: str, settings: Settings, day: str) -> list[str]:
-    argv = [executable, "usage", "daily", "--zone", settings.zone, "--day", day]
+    argv = [executable, "usage", "daily", "--zone", settings.zone, "--day", day, "--totals"]
     for harness in settings.harnesses:
         for root in settings.roots[harness]:
             argv.extend(("--source", harness, "exclusive", str(root)))
@@ -87,37 +93,6 @@ def _reject_constant(value: str) -> object:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-@dataclass(frozen=True)
-class _ReadBounds:
-    max_bytes: int
-    deadline: float
-    clock: Callable[[], float]
-
-
-def _read_available(
-    fd: int,
-    proc: subprocess.Popen[bytes],
-    chunks: list[bytes],
-    total: int,
-    bounds: _ReadBounds,
-) -> tuple[int, bool]:
-    while True:
-        if bounds.clock() >= bounds.deadline:
-            _stop_process(proc)
-            raise RingleaderTimeout
-        try:
-            chunk = os.read(fd, READ_CHUNK)
-        except BlockingIOError:
-            return total, False
-        if not chunk:
-            return total, True
-        total += len(chunk)
-        if total > bounds.max_bytes:
-            _stop_process(proc)
-            raise RingleaderOutputLimit
-        chunks.append(chunk)
-
-
 def _wait_exit(proc: subprocess.Popen[bytes], deadline: float, clock: Callable[[], float]) -> int:
     remaining = deadline - clock()
     if remaining <= 0 and proc.poll() is None:
@@ -135,32 +110,35 @@ def _read_bounded(
     max_bytes: int,
     timeout_seconds: float,
     clock: Callable[[], float],
-) -> tuple[int, bytes]:
-    if proc.stdout is None:
+) -> tuple[int, bytes, bytes]:
+    if proc.stdout is None or proc.stderr is None:
         raise RingleaderFailed
-    fd = proc.stdout.fileno()
-    os.set_blocking(fd, False)
+    stdout_fd, stderr_fd = proc.stdout.fileno(), proc.stderr.fileno()
     deadline = clock() + timeout_seconds
-    bounds = _ReadBounds(max_bytes, deadline, clock)
-    chunks: list[bytes] = []
-    total = 0
+    stdout = bytearray()
+    stderr = bytearray()
     with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while True:
+        for fd in (stdout_fd, stderr_fd):
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ)
+        while selector.get_map():
             remaining = deadline - clock()
             if remaining <= 0:
-                _stop_process(proc)
                 raise RingleaderTimeout
-            events = selector.select(timeout=min(remaining, 0.25))
-            if not events:
-                if proc.poll() is not None:
-                    _read_available(fd, proc, chunks, total, bounds)
-                    break
-                continue
-            total, eof = _read_available(fd, proc, chunks, total, bounds)
-            if eof:
-                break
-    return _wait_exit(proc, deadline, clock), b"".join(chunks)
+            for key, _ in selector.select(timeout=remaining):
+                try:
+                    chunk = os.read(key.fd, READ_CHUNK)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(key.fd)
+                elif key.fd == stdout_fd:
+                    if len(stdout) + len(chunk) > max_bytes:
+                        raise RingleaderOutputLimit
+                    stdout.extend(chunk)
+                else:
+                    stderr.extend(chunk[: STDERR_PREFIX_BYTES - len(stderr)])
+    return _wait_exit(proc, deadline, clock), bytes(stdout), bytes(stderr)
 
 
 def _parse_json(raw: bytes, *, returncode: int) -> dict[str, object]:
@@ -207,7 +185,7 @@ def invoke_argv(
             list(argv),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             env=dict(env),
             start_new_session=True,
         )
@@ -216,7 +194,7 @@ def invoke_argv(
     except OSError:
         raise RingleaderFailed from None
     try:
-        returncode, stdout = _read_bounded(proc, max_output_bytes, timeout_seconds, clock)
+        returncode, stdout, stderr = _read_bounded(proc, max_output_bytes, timeout_seconds, clock)
     except OSError:
         _stop_process(proc)
         raise RingleaderFailed from None
@@ -224,9 +202,20 @@ def invoke_argv(
         _stop_process(proc)
         raise
     finally:
-        if proc.stdout is not None:
-            with contextlib.suppress(OSError):
-                proc.stdout.close()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+    if (
+        returncode == ARGPARSE_ERROR_EXIT
+        and "--totals" in argv
+        and not stdout.strip()
+        and any(
+            line.endswith(b": error: unrecognized arguments: --totals")
+            for line in stderr.splitlines()
+        )
+    ):
+        raise RingleaderTotalsUnsupported
     if returncode not in (0, 1):
         raise RingleaderFailed
     return _parse_json(stdout, returncode=returncode)

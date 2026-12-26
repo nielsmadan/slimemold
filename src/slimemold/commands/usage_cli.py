@@ -63,7 +63,8 @@ MESSAGES = {
     "ringleader_timeout": "ringleader timed out",
     "ringleader_output_limit": "ringleader output exceeded the configured byte limit",
     "ringleader_failed": "ringleader failed without producing a daily export",
-    "ringleader_malformed": "ringleader returned an invalid daily export",
+    "ringleader_malformed": "ringleader returned an invalid daily totals export",
+    "ringleader_totals_unsupported": "installed ringleader does not support usage daily --totals",
     "config_unreadable": "usage configuration is unreadable or invalid",
     "report_write_failed": "could not save the usage report",
     "invalid_day": "day must be a closed calendar date within the last 30 days",
@@ -437,7 +438,6 @@ def _execute_refresh(
             zone=settings.zone,
             harnesses=settings.harnesses,
             attribution=attribution,
-            root_counts={h: len(roots) for h, roots in settings.roots.items()},
         )
     except ExportError:
         return {

@@ -15,33 +15,221 @@ from slimemold.diagnostics.usage_aggregate import (
 from slimemold.diagnostics.usage_attribution import Attribution, AttributionTable
 
 
-def _ms(iso: str) -> int:
-    return int(datetime.fromisoformat(iso).timestamp() * 1000)
-
-
-def _doc(
-    coverage: list[dict[str, object]],
-    *,
-    day: str = "2026-03-29",
-    zone: str = "Europe/Berlin",
-    increments: list[dict[str, object]] | None = None,
-    observations: list[dict[str, object]] | None = None,
-) -> dict[str, object]:
+def _doc(day: str, totals: list[dict[str, object]] | None = None) -> dict[str, object]:
     return {
         "version": 1,
-        "kind": "usage_daily",
+        "kind": "usage_daily_totals",
         "day": day,
-        "zone": zone,
+        "zone": "Europe/Berlin",
         "filter": None,
-        "complete": all(bool(c["complete"]) for c in coverage),
+        "complete": True,
+        "day_complete": True,
         "excluded_sessions": 0,
-        "coverage": coverage,
+        "coverage": [
+            {
+                "harness": "claude",
+                "complete": True,
+                "reason": None,
+                "day_complete": True,
+                "undated_gaps": 0,
+                "day_missing_usage": 0,
+                "undated_missing_usage": 0,
+                "excluded_sessions": 0,
+                "gaps": {},
+            }
+        ],
+        "totals": totals or [],
         "excluded_ids": [],
-        "increments": increments or [],
-        "observations": observations or [],
-        "unallocated": [],
         "unknown_folder_facts": 0,
     }
+
+
+def _total(
+    session_id: str,
+    amount: int,
+    *,
+    root: str | None = None,
+    parent: str | None = None,
+    model: str | None = "claude-sonnet",
+) -> dict[str, object]:
+    return {
+        "harness": "claude",
+        "session_id": session_id,
+        "root_session_id": root,
+        "parent_session_id": parent,
+        "model": model,
+        "input": amount,
+        "output": amount * 2,
+        "cache_read": amount * 3,
+        "cache_write": amount * 4,
+        "requests": 1,
+    }
+
+
+def test_totals_use_own_then_root_then_parent_and_sum_attributed_rows() -> None:
+    day = "2026-03-29"
+    doc = _doc(
+        day,
+        [
+            _total("own", 1, root="root", parent="parent"),
+            _total("child-a", 2, root="root", parent="parent"),
+            _total("child-b", 3, root="root"),
+            _total("child-b", 4, root="root", model="claude-opus"),
+            _total("child-c", 5, root="pi-root", parent="parent"),
+            _total("unknown-a", 6, model=None),
+            _total("unknown-b", 7, model="/private/session"),
+        ],
+    )
+    attribution = AttributionTable(
+        {
+            ("claude", "own"): Attribution("own-agent", None),
+            ("claude", "root"): Attribution("root-agent", "root-project"),
+            ("claude", "parent"): Attribution("parent-agent", "parent-project"),
+            ("pi", "pi-root"): Attribution("pi-agent", None),
+        }
+    )
+    projection = project_day(
+        doc, day=day, zone="Europe/Berlin", harnesses=["claude"], attribution=attribution
+    )
+    assert projection.rows == [
+        {
+            "day": day,
+            "agent": agent,
+            "project": project,
+            "harness": "claude",
+            "model": model,
+            "input": amount,
+            "output": amount * 2,
+            "cache_read": amount * 3,
+            "cache_write": amount * 4,
+            "cost": None,
+            "cost_partial": False,
+        }
+        for agent, project, model, amount in (
+            ("own-agent", None, "claude-sonnet", 1),
+            ("parent-agent", "parent-project", "claude-sonnet", 5),
+            ("root-agent", "root-project", "claude-opus", 4),
+            ("root-agent", "root-project", "claude-sonnet", 5),
+            (None, None, None, 13),
+        )
+    ]
+
+
+@pytest.mark.parametrize("bad_count", [None, -1, True, 1.5])
+def test_totals_reject_invalid_token_counts(bad_count: object) -> None:
+    day = "2026-03-29"
+    row = _total("child", 1)
+    row["input"] = bad_count
+    with pytest.raises(ExportError, match="invalid totals token count"):
+        project_day(
+            _doc(day, [row]),
+            day=day,
+            zone="Europe/Berlin",
+            harnesses=["claude"],
+            attribution=AttributionTable({}),
+        )
+
+
+def test_totals_map_unknown_coverage_reason_to_incomplete() -> None:
+    day = "2026-03-29"
+    doc = _doc(day, [_total("child", 1)])
+    doc["complete"] = False
+    coverage = doc["coverage"]
+    assert isinstance(coverage, list)
+    coverage[0].update(complete=False, day_complete=False, reason="/private/unknown-reason")
+    projection = project_day(
+        doc, day=day, zone="Europe/Berlin", harnesses=["claude"], attribution=AttributionTable({})
+    )
+    assert projection.rows[0]["input"] == 1
+    assert projection.coverage == [
+        {
+            "day": day,
+            "harness": "claude",
+            "complete": False,
+            "reason": "incomplete",
+            "excluded_sessions": 0,
+        }
+    ]
+
+
+@pytest.mark.parametrize(("complete", "reason"), [(False, {}), (True, "incomplete")])
+def test_totals_reject_invalid_coverage_reason(complete: bool, reason: object) -> None:
+    day = "2026-03-29"
+    doc = _doc(day)
+    coverage = doc["coverage"]
+    assert isinstance(coverage, list)
+    coverage[0].update(complete=complete, reason=reason)
+    with pytest.raises(ExportError, match="invalid coverage entry"):
+        project_day(
+            doc,
+            day=day,
+            zone="Europe/Berlin",
+            harnesses=["claude"],
+            attribution=AttributionTable({}),
+        )
+
+
+@pytest.mark.parametrize(
+    ("day_fields", "expected_reason"),
+    [
+        ({}, None),
+        ({"undated_gaps": 2}, None),
+        ({"undated_missing_usage": 1}, None),
+        ({"undated_gaps": 2, "undated_missing_usage": 1}, None),
+        ({"day_missing_usage": 1}, "missing_usage"),
+        ({"day_complete": False}, "malformed_record"),
+        ({"day_complete": False, "day_missing_usage": 1}, "malformed_record"),
+    ],
+)
+def test_totals_report_coverage_for_requested_day(
+    day_fields: dict[str, object], expected_reason: str | None
+) -> None:
+    day = "2026-03-29"
+    doc = _doc(day)
+    doc["complete"] = False
+    coverage = doc["coverage"]
+    assert isinstance(coverage, list)
+    coverage[0].update(complete=False, reason="malformed_record", **day_fields)
+    projection = project_day(
+        doc, day=day, zone="Europe/Berlin", harnesses=["claude"], attribution=AttributionTable({})
+    )
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    report = project_read(merge_day(None, projection, now=now), now=now, zone="Europe/Berlin")
+    assert report["coverage"] == [
+        {
+            "day": day,
+            "harness": "claude",
+            "complete": expected_reason is None,
+            "reason": expected_reason,
+            "excluded_sessions": 0,
+        }
+    ]
+    assert report["warnings"] == ([] if expected_reason is None else ["coverage_partial"])
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("day_complete", 1),
+        ("day_missing_usage", False),
+        ("undated_gaps", -1),
+        ("undated_missing_usage", None),
+    ],
+)
+def test_totals_reject_invalid_day_coverage_fields(field: str, bad_value: object) -> None:
+    day = "2026-03-29"
+    doc = _doc(day)
+    coverage = doc["coverage"]
+    assert isinstance(coverage, list)
+    coverage[0][field] = bad_value
+    with pytest.raises(ExportError, match="invalid coverage entry"):
+        project_day(
+            doc,
+            day=day,
+            zone="Europe/Berlin",
+            harnesses=["claude"],
+            attribution=AttributionTable({}),
+        )
 
 
 def test_berlin_dst_day_boundary_and_closed_day() -> None:
@@ -59,433 +247,10 @@ def test_berlin_dst_day_boundary_and_closed_day() -> None:
     assert validate_target_day("2026-02-28", now_berlin, "Europe/Berlin") == "2026-02-28"
 
 
-def test_codex_dedup_cached_input_and_never_adds_cumulative() -> None:
-    day = "2026-03-29"
-    ts1 = _ms("2026-03-29T00:30:00+01:00")
-    ts1_repeat = _ms("2026-03-29T00:30:01+01:00")
-    ts2 = _ms("2026-03-29T23:30:00+02:00")
-    src = "/synthetic/codex/sessions/2026/03/29/rollout-a.jsonl"
-    src_copy = "/synthetic/codex/archived_sessions/rollout-a.jsonl"
-
-    doc = _doc(
-        day=day,
-        coverage=[
-            {
-                "harness": "codex",
-                "root": "/synthetic/codex",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 2,
-                "diagnostics": [],
-            }
-        ],
-        increments=[
-            # Turn 1: input_tokens=1000 includes cached_input_tokens=200 => non-overlapping input=800
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "native_event_id": None,
-                "source": src,
-                "record_line": 5,
-                "timestamp_ms": ts1,
-                "model": "gpt-6.3-astra",
-                "folder": "/synthetic/SECRET_FOLDER",
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                    "cache_write_input_tokens": None,
-                    "reasoning_output_tokens": 40,
-                    "total_tokens": 1110,
-                },
-            },
-            # Repeated rate-limit-family snapshot of turn 1 (same cumulative total)
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "native_event_id": None,
-                "source": src,
-                "record_line": 6,
-                "timestamp_ms": ts1_repeat,
-                "model": "gpt-6.3-astra",
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                    "cache_write_input_tokens": None,
-                    "reasoning_output_tokens": 40,
-                    "total_tokens": 1110,
-                },
-            },
-            # Archived copy of turn 1
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "native_event_id": None,
-                "source": src_copy,
-                "record_line": 5,
-                "timestamp_ms": ts1,
-                "model": "gpt-6.3-astra",
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                    "cache_write_input_tokens": None,
-                    "reasoning_output_tokens": 40,
-                    "total_tokens": 1110,
-                },
-            },
-            # Turn 2: cumulative total advances => MUST count
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "native_event_id": None,
-                "source": src,
-                "record_line": 10,
-                "timestamp_ms": ts2,
-                "model": "gpt-6.3-astra",
-                "tokens": {
-                    "input_tokens": 500,
-                    "output_tokens": 50,
-                    "cache_read_input_tokens": 100,
-                    "cache_write_input_tokens": 0,
-                    "reasoning_output_tokens": 10,
-                    "total_tokens": 550,
-                },
-            },
-        ],
-        observations=[
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "cumulative",
-                "native_field": "codex_total_token_usage",
-                "source": src,
-                "record_line": 5,
-                "timestamp_ms": ts1,
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                },
-            },
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "cumulative",
-                "native_field": "codex_total_token_usage",
-                "source": src,
-                "record_line": 6,
-                "timestamp_ms": ts1_repeat,
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                },
-            },
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "cumulative",
-                "native_field": "codex_total_token_usage",
-                "source": src_copy,
-                "record_line": 5,
-                "timestamp_ms": ts1,
-                "tokens": {
-                    "input_tokens": 1000,
-                    "output_tokens": 110,
-                    "cache_read_input_tokens": 200,
-                },
-            },
-            {
-                "harness": "codex",
-                "session_id": "codex-s1",
-                "kind": "cumulative",
-                "native_field": "codex_total_token_usage",
-                "source": src,
-                "record_line": 10,
-                "timestamp_ms": ts2,
-                "tokens": {
-                    "input_tokens": 1500,
-                    "output_tokens": 160,
-                    "cache_read_input_tokens": 300,
-                },
-            },
-        ],
-    )
-
-    attr = AttributionTable({("codex", "codex-s1"): Attribution("alpha-lead", "proj-a")})
-    proj = project_day(doc, day=day, zone="Europe/Berlin", harnesses=["codex"], attribution=attr)
-    assert proj.coverage == [
-        {
-            "day": day,
-            "harness": "codex",
-            "complete": True,
-            "reason": None,
-            "excluded_sessions": 2,
-        }
-    ]
-    assert proj.rows == [
-        {
-            "day": day,
-            "agent": "alpha-lead",
-            "project": "proj-a",
-            "harness": "codex",
-            "model": "gpt-6.3-astra",
-            "input": 1200,  # (1000 - 200) + (500 - 100)
-            "output": 160,  # 110 + 50
-            "cache_read": 300,  # 200 + 100
-            "cache_write": 0,
-            "cost": None,
-            "cost_partial": False,
-        }
-    ]
-
-
-def test_claude_streaming_and_fork_dedup_plus_pi_and_antigravity_partial() -> None:
-    day = "2026-03-29"
-    ts = _ms("2026-03-29T12:00:00+02:00")
-    doc = _doc(
-        day=day,
-        coverage=[
-            {
-                "harness": "antigravity",
-                "root": "/synthetic/ag",
-                "admission": "exclusive",
-                "complete": False,
-                "excluded_sessions": None,
-                "diagnostics": [
-                    {"code": "missing_usage", "source": "/secret/path", "record_line": 3}
-                ],
-            },
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 1,
-                "diagnostics": [],
-            },
-            {
-                "harness": "pi",
-                "root": "/synthetic/pi",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            },
-        ],
-        increments=[
-            # Claude streaming block 1 then final block 2 for same message.id
-            {
-                "harness": "claude",
-                "session_id": "cl-1",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "msg_1",
-                "source": "/synthetic/claude/a.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "model": "claude-opus-5-6",
-                "tokens": {
-                    "input_tokens": 100,
-                    "output_tokens": 5,
-                    "cache_read_input_tokens": 40,
-                    "cache_write_input_tokens": 20,
-                    "cache_write_5m_input_tokens": 15,
-                    "cache_write_1h_input_tokens": 5,
-                },
-            },
-            {
-                "harness": "claude",
-                "session_id": "cl-1",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "msg_1",
-                "source": "/synthetic/claude/a.jsonl",
-                "record_line": 3,
-                "timestamp_ms": ts,
-                "model": "claude-opus-5-6",
-                "tokens": {
-                    "input_tokens": 100,
-                    "output_tokens": 55,
-                    "cache_read_input_tokens": 40,
-                    "cache_write_input_tokens": 20,
-                },
-            },
-            # Copied message.id in a forked transcript must NOT double-count
-            {
-                "harness": "claude",
-                "session_id": "cl-fork",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "msg_1",
-                "source": "/synthetic/claude/b.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "model": "claude-opus-5-6",
-                "tokens": {
-                    "input_tokens": 100,
-                    "output_tokens": 55,
-                    "cache_read_input_tokens": 40,
-                    "cache_write_input_tokens": 20,
-                },
-            },
-            # Pi message + duplicate entry id + compaction entry
-            {
-                "harness": "pi",
-                "session_id": "pi-1",
-                "kind": "incremental",
-                "native_field": "pi_message_usage",
-                "native_event_id": "e1",
-                "source": "/synthetic/pi/p1.jsonl",
-                "record_line": 4,
-                "timestamp_ms": ts,
-                "model": "anthropic/claude-sonnet-4-5",
-                "tokens": {
-                    "input_tokens": 30,
-                    "output_tokens": 12,
-                    "cache_read_input_tokens": 90,
-                    "cache_write_input_tokens": 10,
-                    "cache_write_1h_input_tokens": 10,
-                    "reasoning_output_tokens": 4,
-                },
-            },
-            {
-                "harness": "pi",
-                "session_id": "pi-1",
-                "kind": "incremental",
-                "native_field": "pi_message_usage",
-                "native_event_id": "e1",
-                "source": "/synthetic/pi/p2.jsonl",
-                "record_line": 4,
-                "timestamp_ms": ts,
-                "model": "anthropic/claude-sonnet-4-5",
-                "tokens": {
-                    "input_tokens": 30,
-                    "output_tokens": 12,
-                    "cache_read_input_tokens": 90,
-                    "cache_write_input_tokens": 10,
-                },
-            },
-            # Antigravity keeps valid numbers even when missing_usage marks it incomplete
-            {
-                "harness": "antigravity",
-                "session_id": "ag-unknown",
-                "kind": "incremental",
-                "native_field": "antigravity_planner_response_usage",
-                "native_event_id": "1",
-                "source": "/synthetic/ag/brain/ag-unknown/.system_generated/logs/transcript.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "model": "/bad/path/model",
-                "tokens": {
-                    "input_tokens": 120,
-                    "output_tokens": 15,
-                    "cache_read_input_tokens": 30,
-                    "cache_write_input_tokens": None,
-                },
-            },
-        ],
-    )
-    attr = AttributionTable({("claude", "cl-1"): Attribution("alpha-lead", None)})
-    proj = project_day(
-        doc,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["antigravity", "claude", "pi"],
-        attribution=attr,
-    )
-    assert proj.coverage == [
-        {
-            "day": day,
-            "harness": "antigravity",
-            "complete": False,
-            "reason": "missing_usage",
-            "excluded_sessions": None,
-        },
-        {
-            "day": day,
-            "harness": "claude",
-            "complete": True,
-            "reason": None,
-            "excluded_sessions": 1,
-        },
-        {
-            "day": day,
-            "harness": "pi",
-            "complete": True,
-            "reason": None,
-            "excluded_sessions": 0,
-        },
-    ]
-    assert proj.rows == [
-        {
-            "day": day,
-            "agent": None,
-            "project": None,
-            "harness": "antigravity",
-            "model": None,
-            "input": 120,
-            "output": 15,
-            "cache_read": 30,
-            "cache_write": 0,
-            "cost": None,
-            "cost_partial": False,
-        },
-        {
-            "day": day,
-            "agent": "alpha-lead",
-            "project": None,
-            "harness": "claude",
-            "model": "claude-opus-5-6",
-            "input": 100,
-            "output": 55,
-            "cache_read": 40,
-            "cache_write": 20,
-            "cost": None,
-            "cost_partial": False,
-        },
-        {
-            "day": day,
-            "agent": None,
-            "project": None,
-            "harness": "pi",
-            "model": "anthropic/claude-sonnet-4-5",
-            "input": 30,
-            "output": 12,
-            "cache_read": 90,
-            "cache_write": 10,
-            "cost": None,
-            "cost_partial": False,
-        },
-    ]
-
-
 def test_retention_trim_stale_and_visible_states() -> None:
     now1 = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
     proj1 = project_day(
-        _doc(
-            day="2026-03-29",
-            coverage=[
-                {
-                    "harness": "claude",
-                    "root": "/synthetic/claude",
-                    "admission": "exclusive",
-                    "complete": True,
-                    "excluded_sessions": 0,
-                    "diagnostics": [],
-                }
-            ],
-        ),
+        _doc("2026-03-29"),
         day="2026-03-29",
         zone="Europe/Berlin",
         harnesses=["claude"],
@@ -546,325 +311,13 @@ def test_sanitize_model_rejects_paths_and_error_text() -> None:
     assert sanitize_model(123) is None
 
 
-def test_export_errors_and_codex_invalid_cached_input() -> None:
-    day = "2026-03-29"
-    ts = _ms("2026-03-29T12:00:00+02:00")
-    bad_codex = _doc(
-        day=day,
-        coverage=[
-            {
-                "harness": "codex",
-                "root": "/synthetic/codex",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            }
-        ],
-        increments=[
-            {
-                "harness": "codex",
-                "session_id": "c1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "source": "/synthetic/codex/r.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "tokens": {"input_tokens": 10, "cache_read_input_tokens": 50, "output_tokens": 5},
-            }
-        ],
-    )
-    proj = project_day(
-        bad_codex,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["codex"],
-        attribution=AttributionTable({}),
-    )
-    assert proj.rows == []
-    assert proj.coverage[0]["complete"] is False
-    assert proj.coverage[0]["reason"] == "invalid_usage"
-
-    with pytest.raises(ExportError):
-        project_day(
-            {"version": 2, "kind": "usage_daily"},
-            day=day,
-            zone="Europe/Berlin",
-            harnesses=["codex"],
-            attribution=AttributionTable({}),
-        )
-
-
-def test_berlin_dst_boundary_in_project_day_and_unallocated_and_cumulative_only() -> None:
-    day = "2026-03-29"
-    # 2026-03-29T21:59:59Z is 23:59:59+02:00 Berlin (on 2026-03-29)
-    # 2026-03-29T22:00:00Z is 00:00:00+02:00 Berlin (on 2026-03-30 -> rejected!)
-    in_day = _ms("2026-03-29T21:59:59Z")
-    next_day = _ms("2026-03-29T22:00:00Z")
-    doc = _doc(
-        [
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "diagnostics": [],  # omitted excluded_sessions defaults to 0
-            },
-            {
-                "harness": "codex",
-                "root": "/synthetic/codex",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            },
-            {
-                "harness": "pi",
-                "root": "/synthetic/pi",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            },
-        ],
-        day=day,
-        increments=[
-            {
-                "harness": "claude",
-                "session_id": "s1",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "m1",
-                "source": "/synthetic/claude/a.jsonl",
-                "record_line": 2,
-                "timestamp_ms": in_day,
-                "model": "claude-opus-5-6",
-                "tokens": {"input_tokens": 50, "output_tokens": 10},
-            },
-            {
-                "harness": "claude",
-                "session_id": "s1",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "m2",
-                "source": "/synthetic/claude/a.jsonl",
-                "record_line": 3,
-                "timestamp_ms": next_day,
-                "model": "claude-opus-5-6",
-                "tokens": {"input_tokens": 999, "output_tokens": 999},
-            },
-        ],
-        observations=[
-            {
-                "harness": "codex",
-                "session_id": "cx1",
-                "kind": "cumulative",
-                "native_field": "codex_total_token_usage",
-                "source": "/synthetic/codex/r.jsonl",
-                "record_line": 7,
-                "timestamp_ms": in_day,
-                "tokens": {"input_tokens": 400, "output_tokens": 20},
-            }
-        ],
-    )
-    doc["unallocated"] = [
-        {"harness": "pi", "kind": "whole_session", "tokens": {"input_tokens": 77}}
-    ]
-    proj = project_day(
-        doc,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["claude", "codex", "pi"],
-        attribution=AttributionTable({}),
-    )
-    assert len(proj.rows) == 1
-    assert proj.rows[0]["harness"] == "claude"
-    assert proj.rows[0]["input"] == 50
-    cov = {c["harness"]: c for c in proj.coverage}
-    assert cov["claude"] == {
-        "day": day,
-        "harness": "claude",
-        "complete": False,
-        "reason": "invalid_timestamp",
-        "excluded_sessions": 0,
-    }
-    assert cov["codex"]["reason"] == "cumulative_only"
-    assert cov["pi"]["reason"] == "unallocated_facts"
-
-
-def test_top_level_incomplete_multi_root_and_codex_null_input_with_cached() -> None:
-    day = "2026-03-29"
-    ts = _ms("2026-03-29T12:00:00+02:00")
-    # Multi-root coverage merges excluded_sessions (int + None => None) and respects root_counts
-    doc = _doc(
-        [
-            {
-                "harness": "codex",
-                "root": "/synthetic/codex-1",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 2,
-                "diagnostics": [],
-            },
-            {
-                "harness": "codex",
-                "root": "/synthetic/codex-2",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": None,
-                "diagnostics": [],
-            },
-        ],
-        day=day,
-        increments=[
-            # input_tokens is None while cache_read > 0 => invalid_usage
-            {
-                "harness": "codex",
-                "session_id": "c1",
-                "kind": "incremental",
-                "native_field": "codex_last_token_usage",
-                "source": "/synthetic/codex-1/r.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "tokens": {"input_tokens": None, "cache_read_input_tokens": 10, "output_tokens": 5},
-            }
-        ],
-    )
-    proj = project_day(
-        doc,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["codex"],
-        attribution=AttributionTable({}),
-        root_counts={"codex": 2},
-    )
-    assert proj.rows == []
-    assert proj.coverage == [
-        {
-            "day": day,
-            "harness": "codex",
-            "complete": False,
-            "reason": "invalid_usage",
-            "excluded_sessions": None,
-        }
-    ]
-
-    with pytest.raises(ExportError):
-        project_day(
-            doc,
-            day=day,
-            zone="Europe/Berlin",
-            harnesses=["codex"],
-            attribution=AttributionTable({}),
-            root_counts={"codex": 1},
-        )
-
-    # Top-level complete=False with clean per-source coverage still fails closed
-    incomplete_top = _doc(
-        [
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            }
-        ],
-        day=day,
-    )
-    incomplete_top["complete"] = False
-    proj_top = project_day(
-        incomplete_top,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["claude"],
-        attribution=AttributionTable({}),
-    )
-    assert proj_top.coverage[0]["complete"] is False
-    assert proj_top.coverage[0]["reason"] == "incomplete"
-
-
-def test_real_gaps_take_precedence_over_missing_usage() -> None:
-    day = "2026-03-29"
-    ts = _ms("2026-03-29T12:00:00+02:00")
-    doc = _doc(
-        [
-            {
-                "harness": "antigravity",
-                "root": "/synthetic/ag",
-                "admission": "exclusive",
-                "complete": False,
-                "excluded_sessions": 0,
-                "diagnostics": [
-                    {"code": "missing_usage", "source": None, "record_line": 2},
-                    {"code": "missing_usage", "source": None, "record_line": 3},
-                ],
-            },
-            {
-                "harness": "pi",
-                "root": "/synthetic/pi",
-                "admission": "exclusive",
-                "complete": False,
-                "excluded_sessions": 0,
-                "diagnostics": [{"code": "missing_usage", "source": None, "record_line": 2}],
-            },
-        ],
-        day=day,
-        increments=[
-            {
-                "harness": "antigravity",
-                "session_id": "ag-1",
-                "kind": "incremental",
-                "native_field": "antigravity_planner_response_usage",
-                "native_event_id": "1",
-                "source": "/synthetic/ag/brain/ag-1/.system_generated/logs/transcript.jsonl",
-                "record_line": 1,
-                "timestamp_ms": ts,
-                "model": "gemini-4-neon-high",
-                "tokens": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 10},
-            }
-        ],
-    )
-    doc["unallocated"] = [{"harness": "pi", "kind": "whole_session", "tokens": {"input_tokens": 5}}]
-    proj = project_day(
-        doc,
-        day=day,
-        zone="Europe/Berlin",
-        harnesses=["antigravity", "pi"],
-        attribution=AttributionTable({}),
-    )
-    cov = {c["harness"]: c for c in proj.coverage}
-    assert cov["antigravity"] == {
-        "day": day,
-        "harness": "antigravity",
-        "complete": False,
-        "reason": "missing_usage",
-        "excluded_sessions": 0,
-    }
-    assert cov["pi"]["reason"] == "unallocated_facts"
-    assert proj.rows[0]["input"] == 100
-
-
 def test_attribution_incomplete_clears_on_clean_refresh_and_age_out() -> None:
     day1 = "2026-03-01"
     day2 = "2026-03-02"
     day32 = "2026-04-01"
 
-    def _cov() -> list[dict[str, object]]:
-        return [
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            }
-        ]
-
     p1 = project_day(
-        _doc(_cov(), day=day1),
+        _doc(day1),
         day=day1,
         zone="Europe/Berlin",
         harnesses=["claude"],
@@ -880,7 +333,7 @@ def test_attribution_incomplete_clears_on_clean_refresh_and_age_out() -> None:
 
     # Refresh day2 cleanly while day1 is still retained => warning persists for day1
     p2 = project_day(
-        _doc(_cov(), day=day2),
+        _doc(day2),
         day=day2,
         zone="Europe/Berlin",
         harnesses=["claude"],
@@ -898,7 +351,7 @@ def test_attribution_incomplete_clears_on_clean_refresh_and_age_out() -> None:
     assert read32["status"] == "stale"
 
     p32 = project_day(
-        _doc(_cov(), day=day32),
+        _doc(day32),
         day=day32,
         zone="Europe/Berlin",
         harnesses=["claude"],
@@ -994,47 +447,39 @@ def test_unhashable_json_and_spore_agent_are_rejected_without_crashing() -> None
         assert out["status"] == "unreadable"
         assert out["warnings"] == ["snapshot_unreadable"]
 
-    # Unhashable harness in unallocated raises ExportError rather than TypeError
-    bad_export = _doc(
-        [
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            }
-        ],
-        day="2026-03-29",
+
+@pytest.mark.parametrize(
+    ("cost", "cost_partial"),
+    [
+        (-1, False),
+        (-0.5, False),
+        (float("inf"), False),
+        (float("nan"), False),
+        (True, False),
+        ("1.25", False),
+        (None, 0),
+        (0, None),
+    ],
+)
+def test_saved_report_rejects_invalid_cost_fields(cost: object, cost_partial: object) -> None:
+    day = "2026-03-29"
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    projection = project_day(
+        _doc(day, [_total("child", 1)]),
+        day=day,
+        zone="Europe/Berlin",
+        harnesses=["claude"],
+        attribution=AttributionTable({}),
     )
-    bad_export["unallocated"] = [{"harness": ["bad"]}]
-    with pytest.raises(ExportError):
-        project_day(
-            bad_export,
-            day="2026-03-29",
-            zone="Europe/Berlin",
-            harnesses=["claude"],
-            attribution=AttributionTable({}),
-        )
+    projection.rows[0].update(cost=cost, cost_partial=cost_partial)
+    saved = merge_day(None, projection, now=now)
+    assert project_read(saved, now=now, zone="Europe/Berlin")["status"] == "unreadable"
 
 
 def test_zone_change_in_merge_day_and_project_read() -> None:
     now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("UTC"))
     berlin = project_day(
-        _doc(
-            [
-                {
-                    "harness": "claude",
-                    "root": "/synthetic/claude",
-                    "admission": "exclusive",
-                    "complete": True,
-                    "excluded_sessions": 0,
-                    "diagnostics": [],
-                }
-            ],
-            day="2026-03-28",
-        ),
+        _doc("2026-03-28"),
         day="2026-03-28",
         zone="Europe/Berlin",
         harnesses=["claude"],
@@ -1051,19 +496,7 @@ def test_zone_change_in_merge_day_and_project_read() -> None:
         "rows": [],
         "coverage": [],
     }
-    utc_doc = _doc(
-        [
-            {
-                "harness": "claude",
-                "root": "/synthetic/claude",
-                "admission": "exclusive",
-                "complete": True,
-                "excluded_sessions": 0,
-                "diagnostics": [],
-            }
-        ],
-        day="2026-03-29",
-    )
+    utc_doc = _doc("2026-03-29")
     utc_doc["zone"] = "UTC"
     utc_proj = project_day(
         utc_doc,

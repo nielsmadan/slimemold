@@ -41,6 +41,7 @@ def test_build_argv_uses_exclusive_and_passes_no_exclusions() -> None:
         "Europe/Berlin",
         "--day",
         "2026-03-29",
+        "--totals",
         "--source",
         "claude",
         "exclusive",
@@ -73,10 +74,10 @@ def test_run_daily_missing_explicit_ringleader_path(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("exit_code", [0, 1])
 def test_invoke_exit_0_and_exit_1_with_json_succeed_and_discard_stderr(exit_code: int) -> None:
-    payload = {"version": 1, "kind": "usage_daily", "complete": exit_code == 0}
+    payload = {"version": 1, "kind": "usage_daily_totals", "complete": exit_code == 0}
     script = (
         "import json, sys; "
-        "sys.stderr.write('SECRET_STDERR_PATH /private/session/123\\n'); "
+        "sys.stderr.write('SECRET_STDERR_PATH /private/session/123\\n' * 10_000); "
         f"sys.stdout.write(json.dumps({payload!r})); "
         f"sys.exit({exit_code})"
     )

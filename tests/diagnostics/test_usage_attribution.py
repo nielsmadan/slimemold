@@ -126,11 +126,12 @@ def test_attribution_never_leaks_orphan_spore_handle_and_drops_conflicts(tmp_pat
     factory.add_launch(f"spore-{orphan}", Kind.CLAUDE, str(UUID(orphan)))
     factory.add_launch("alpha-lead", Kind.PI, "conflict-sid")
     factory.add_launch("beta-lead", Kind.PI, "conflict-sid")
+    factory.add_launch("alpha-lead", Kind.PI, "known-root")
 
     table = load_attribution(tmp_path)
     assert table.incomplete is True
     assert table.lookup("claude", str(UUID(orphan))) == Attribution(None, None)
-    assert table.lookup("pi", "conflict-sid") == Attribution(None, None)
+    assert table.lookup("pi", "conflict-sid", "known-root") == Attribution(None, None)
 
 
 def test_attribution_empty_clock_dir_is_complete(tmp_path: Path) -> None:

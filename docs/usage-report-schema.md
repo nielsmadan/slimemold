@@ -92,24 +92,20 @@ Each entry in `rows` represents one `(day, agent, project, harness, model)` buck
 | `output` | integer (`>= 0`) | Non-overlapping output tokens (reasoning and image output subsets are not added again). |
 | `cache_read` | integer (`>= 0`) | Non-overlapping cache-read input tokens. |
 | `cache_write` | integer (`>= 0`) | Non-overlapping cache-write input tokens (5m/1h retention subsets are not added again). |
-| `cost` | `null` | Always `null` — Slime Mold computes no prices. |
-| `cost_partial` | boolean | Always `false` because no partial price floor is computed. |
+| `cost` | finite number (`>= 0`) or `null` | Cost from a saved report when present. New rows written by this producer use `null`. |
+| `cost_partial` | boolean | Partial cost flag from a saved report. New rows written by this producer use `false`. |
 
 ### Counting and non-overlap rules
 
-- Counts are derived strictly from incremental usage observations returned by `rl usage daily` whose event time falls on the target closed calendar day in `zone`.
-- Cumulative observations (`observations`) and untimed or whole-session totals (`unallocated`) are never added to token counts.
-- **Claude:** streaming blocks sharing a `message.id` within a file collapse to the final line's counts, and copies across files (for example resumes or forks) are counted once in sorted file order. `input`, `cache_read`, and `cache_write` are already disjoint.
-- **Codex:** uses incremental `codex_last_token_usage` only; paired `codex_total_token_usage` snapshots are used strictly to deduplicate repeated rate-limit-family emissions and archived copies, never added. Because Codex includes cached input inside `input_tokens`, `input` is `input_tokens - cached_input_tokens`. Records where `cached_input_tokens > input_tokens` are skipped and mark `codex` incomplete (`invalid_usage`).
-- **Pi and Antigravity:** incremental entries are deduplicated by `(session_id, native_field, native_event_id)` in sorted `(source, record_line)` order.
+Ringleader counts and deduplicates incremental usage on the target closed calendar day in `zone`. It returns non-overlapping input, output, cache-read and cache-write totals per session and model through `rl usage daily --totals`. Slime Mold attributes each total using the first matching session, root session or parent session record, then sums the totals into report rows.
 
 ### Attribution rules
 
-Attribution joins exact `(harness, native session ID)` strictly against Slime Mold's own records (`launches/` and `dispatch.sqlite3`). Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
+Slime Mold looks up each row's native session ID, root session ID, and parent session ID in that order. Each lookup uses the row's harness and searches Slime Mold's launch and dispatch records (`launches/` and `dispatch.sqlite3`). The first match determines attribution. Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
 
 - **Permanent agents** (recorded in `launches/`): attributed as `(agent = <agent name>, project = null)`. No project is inferred for a permanent agent.
 - **Dispatched workers (spores)** (recorded in `dispatch.sqlite3`, joined with `launches/`): attributed as `(agent = <dispatching lead>, project = <request project>)`. A spore handle (`spore-<32hex>`) is never emitted as an `agent` value.
-- **Unknown or conflicting sessions:** sessions absent from Slime Mold's records, orphan spore launches without a dispatch request, or sessions with conflicting claims are attributed as `(agent = null, project = null)`.
+- **Unknown or conflicting sessions:** rows with no matching record, a matching orphan spore launch, or conflicting claims at the first matching ID are attributed as `(agent = null, project = null)`.
 - If reading `launches/` or `dispatch.sqlite3` encounters a damaged record during refresh, the refresh still saves token totals and sets the `attribution_incomplete` warning.
 
 ## Coverage
@@ -120,18 +116,20 @@ Each entry in `coverage` describes one `(day, harness)`:
 |---|---|---|
 | `day` | string | Closed ISO calendar date (`YYYY-MM-DD`) in `zone`, present in `days`. |
 | `harness` | string | One of `antigravity`, `claude`, `codex`, `pi`. |
-| `complete` | boolean | `true` when all configured roots for that harness reported complete coverage with no diagnostics or local aggregation issues; `false` otherwise. |
+| `complete` | boolean | `true` when Ringleader reports `day_complete: true` for the harness and the day has zero responses with missing usage figures. |
 | `reason` | string or `null` | `null` when `complete` is `true`; otherwise one code from the fixed vocabulary below. |
 | `excluded_sessions` | integer (`>= 0`) or `null` | Number of distinct sessions skipped for this harness by Ringleader's exclusion list, or `null` when an excluded folder could not be listed to count its sessions ("some"). |
+
+The report's `complete` field reflects gaps and missing figures dated to the requested day, as well as any configured root Ringleader could not read as a whole. Ringleader shows gaps and missing figures with unknown dates separately in `rl usage daily`.
 
 ### Fixed `coverage[].reason` vocabulary
 
 `coverage[].reason` distinguishes two classes of incomplete coverage:
 
 - **Real gaps** (every code below except `missing_usage`): files, roots, records, or timestamps could not be read or attributed to the day in full. Real gaps always take precedence over `missing_usage`.
-- **`missing_usage`** ("some answers have no figures"): the harness emitted one or more responses without native token counts (for example, Antigravity `PLANNER_RESPONSE` steps that omit usage fields), with no other gap. Measured numbers stay and are shown as totals with this note. No count of `missing_usage` notices is reported, because `rl usage daily` diagnostics are not yet scoped per day.
+- **`missing_usage`** ("some answers have no figures"): the harness emitted one or more responses without native token counts (for example, Antigravity `PLANNER_RESPONSE` steps that omit usage fields), with no other gap. Measured numbers stay and are shown as totals with this note.
 
-When multiple issues occur for one harness on a day, Slime Mold selects the highest-precedence code in this order:
+For a reading gap, the report uses Ringleader's reason when it is in this vocabulary and uses `incomplete` for an unfamiliar reason. Ringleader selects a reason in this order:
 
 1. `source_unavailable`
 2. `invalid_root`

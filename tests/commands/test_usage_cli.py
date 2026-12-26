@@ -51,62 +51,54 @@ def _write_config(
 
 
 def _sample_daily_export(day: str = "2026-03-29") -> dict[str, object]:
-    ts = int(datetime.fromisoformat(f"{day}T12:00:00+02:00").timestamp() * 1000)
     return {
         "version": 1,
-        "kind": "usage_daily",
+        "kind": "usage_daily_totals",
         "day": day,
         "zone": "Europe/Berlin",
         "filter": None,
         "complete": False,
-        "excluded_sessions": 2,
+        "day_complete": True,
+        "excluded_sessions": None,
         "coverage": [
             {
                 "harness": "antigravity",
-                "root": "/synthetic/CANARY_AG_ROOT",
-                "admission": "exclusive",
                 "complete": False,
+                "reason": "missing_usage",
+                "day_complete": True,
+                "undated_gaps": 0,
+                "day_missing_usage": 1,
+                "undated_missing_usage": 0,
                 "excluded_sessions": None,
-                "diagnostics": [
-                    {
-                        "code": "missing_usage",
-                        "source": "/synthetic/CANARY_AG_ROOT/CANARY_SESSION_ID_AG",
-                        "record_line": 2,
-                    }
-                ],
+                "gaps": {"missing_usage": 1},
             },
             {
                 "harness": "claude",
-                "root": "/synthetic/CANARY_CLAUDE_ROOT",
-                "admission": "exclusive",
                 "complete": True,
+                "reason": None,
+                "day_complete": True,
+                "undated_gaps": 0,
+                "day_missing_usage": 0,
+                "undated_missing_usage": 0,
                 "excluded_sessions": 2,
-                "diagnostics": [],
+                "gaps": {},
             },
         ],
-        "excluded_ids": [],
-        "increments": [
+        "excluded_ids": ["CANARY_EXCLUDED_ID"],
+        "totals": [
             {
                 "harness": "claude",
                 "session_id": "CANARY_SESSION_ID_CLAUDE",
-                "kind": "incremental",
-                "native_field": "claude_message_usage",
-                "native_event_id": "CANARY_MSG_1",
-                "source": "/synthetic/CANARY_CLAUDE_ROOT/proj/CANARY_SESSION_ID_CLAUDE.jsonl",
-                "record_line": 2,
-                "timestamp_ms": ts,
-                "folder": "/synthetic/CANARY_FOLDER_PATH",
+                "root_session_id": "CANARY_ROOT_SESSION_ID",
+                "parent_session_id": "CANARY_PARENT_SESSION_ID",
                 "model": "claude-opus-5-6",
-                "tokens": {
-                    "input_tokens": 250,
-                    "output_tokens": 40,
-                    "cache_read_input_tokens": 100,
-                    "cache_write_input_tokens": 15,
-                },
+                "input": 250,
+                "output": 40,
+                "cache_read": 100,
+                "cache_write": 15,
+                "requests": 1,
             }
         ],
-        "observations": [],
-        "unallocated": [],
         "unknown_folder_facts": 0,
     }
 
@@ -172,29 +164,45 @@ def test_refresh_report_and_zero_leakage(
     )
     rep_io = capsys.readouterr()
     report = json.loads(rep_io.out)
-    assert report["status"] == "ok"
-    assert report["days"] == ["2026-03-29"]
-    assert report["warnings"] == ["coverage_partial"]
-    assert len(report["rows"]) == 1
-    assert report["rows"][0]["input"] == 250
-    assert report["rows"][0]["cost"] is None
-    assert report["rows"][0]["cost_partial"] is False
-    assert report["coverage"] == [
-        {
-            "day": "2026-03-29",
-            "harness": "antigravity",
-            "complete": False,
-            "reason": "missing_usage",
-            "excluded_sessions": None,
-        },
-        {
-            "day": "2026-03-29",
-            "harness": "claude",
-            "complete": True,
-            "reason": None,
-            "excluded_sessions": 2,
-        },
-    ]
+    assert report == {
+        "schema_version": 1,
+        "status": "ok",
+        "generated_at": 1774846800,
+        "zone": "Europe/Berlin",
+        "days": ["2026-03-29"],
+        "warnings": ["coverage_partial"],
+        "rows": [
+            {
+                "day": "2026-03-29",
+                "agent": None,
+                "project": None,
+                "harness": "claude",
+                "model": "claude-opus-5-6",
+                "input": 250,
+                "output": 40,
+                "cache_read": 100,
+                "cache_write": 15,
+                "cost": None,
+                "cost_partial": False,
+            }
+        ],
+        "coverage": [
+            {
+                "day": "2026-03-29",
+                "harness": "antigravity",
+                "complete": False,
+                "reason": "missing_usage",
+                "excluded_sessions": None,
+            },
+            {
+                "day": "2026-03-29",
+                "harness": "claude",
+                "complete": True,
+                "reason": None,
+                "excluded_sessions": 2,
+            },
+        ],
+    }
 
     # Check report file mode is private (0600)
     mode = stat.S_IMODE((state / REPORT_NAME).stat().st_mode)
@@ -214,10 +222,10 @@ def test_refresh_report_and_zero_leakage(
     for secret in (
         "CANARY_CLAUDE_ROOT",
         "CANARY_AG_ROOT",
-        "CANARY_SESSION_ID_AG",
         "CANARY_SESSION_ID_CLAUDE",
-        "CANARY_MSG_1",
-        "CANARY_FOLDER_PATH",
+        "CANARY_ROOT_SESSION_ID",
+        "CANARY_PARENT_SESSION_ID",
+        "CANARY_EXCLUDED_ID",
         "CANARY_STDERR_SECRET",
         "CANARY_STDERR_PATH",
     ):
@@ -280,6 +288,31 @@ def test_failed_malformed_and_timed_out_rl_preserve_prior_report_and_leak_nothin
     saved_before = (state / REPORT_NAME).read_text(encoding="utf-8")
 
     cases = [
+        (
+            "totals-unsupported",
+            (
+                "import argparse\n"
+                "parser = argparse.ArgumentParser(prog='rl usage daily')\n"
+                "parser.add_argument('command', nargs=2)\n"
+                "parser.add_argument('--day')\n"
+                "parser.add_argument('--zone')\n"
+                "parser.add_argument('--source', nargs=3, action='append')\n"
+                "parser.usage = '%(prog)s CANARY_ERR'\n"
+                "parser.parse_args()\n"
+            ),
+            "ringleader_totals_unsupported",
+        ),
+        *(
+            (
+                name,
+                f"import json; print(json.dumps({dict(_sample_daily_export(), **change)!r}))",
+                "ringleader_malformed",
+            )
+            for name, change in (
+                ("unknown-version", {"version": 2}),
+                ("unknown-kind", {"kind": "CANARY_ERR unknown kind"}),
+            )
+        ),
         (
             "exit1-no-json",
             "import sys; sys.stderr.write('CANARY_ERR_1\\n'); sys.exit(1)",
@@ -715,6 +748,56 @@ def test_symlink_lock_invalid_as_clock_args_and_unhashable_report(
     assert rep["status"] == "unreadable"
     assert rep["zone"] == "Europe/Berlin"
     assert rep["warnings"] == ["snapshot_unreadable"]
+
+
+@pytest.mark.parametrize(("cost", "cost_partial"), [(0, False), (1.25, True)])
+def test_refresh_keeps_saved_costs_on_retained_days(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cost: float,
+    cost_partial: bool,
+) -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=BERLIN)
+    run_usage = usage_cli.run
+    monkeypatch.setattr(usage_cli, "run", lambda args: run_usage(args, now=lambda: now))
+    rl = _write_fake_rl(
+        tmp_path / "fake-rl",
+        "import json, sys\n"
+        f"doc = {_sample_daily_export()!r}\n"
+        "doc['day'] = sys.argv[sys.argv.index('--day') + 1]\n"
+        "print(json.dumps(doc))",
+    )
+    config = _write_config(tmp_path / "cfg/usage.toml", rl_path=rl)
+    state = tmp_path / "state"
+    args = ["--config", str(config), "--state-dir", str(state), "--json"]
+    old_day, new_day = "2026-03-28", "2026-03-29"
+
+    assert main(["usage", "refresh", *args, "--day", old_day]) == 0
+    capsys.readouterr()
+    report_path = state / REPORT_NAME
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    saved_row = saved["rows"][0]
+    saved_row.update(cost=cost, cost_partial=cost_partial)
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    assert main(["usage", "report", *args]) == 0
+    prior = json.loads(capsys.readouterr().out)
+    assert prior["status"] == "stale"
+    assert prior["rows"] == [saved_row]
+
+    assert main(["usage", "refresh", *args, "--day", new_day]) == 0
+    refresh = json.loads(capsys.readouterr().out)
+    assert refresh["warnings"] == ["coverage_partial"]
+    assert not (state / BACKUP_NAME).exists()
+    assert main(["usage", "report", *args]) == 0
+    current = json.loads(capsys.readouterr().out)
+    assert current["status"] == "ok"
+    assert current["days"] == [old_day, new_day]
+    assert current["rows"] == [
+        saved_row,
+        {**saved_row, "day": new_day, "cost": None, "cost_partial": False},
+    ]
 
 
 @pytest.mark.parametrize("case", ["wrong_mode", "newer_schema"])
