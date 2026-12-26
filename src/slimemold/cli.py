@@ -58,6 +58,7 @@ from slimemold import (
     pace,
     pace_cli,
     pace_config,
+    pace_notices,
     poll_idle,
     poll_memory,
     poll_stale,
@@ -567,9 +568,10 @@ def run_tick(
     policy: service_policy.ClockPolicy | None,
     sink: Sink,
 ) -> int:
-    config = args.config or paths.config_home / "slimemold/config.toml"
+    config = (args.config or paths.config_home / "slimemold/config.toml").absolute()
     schedule: Path | None = args.schedule
     returned = 0
+    settings: SyncSettings | None = None
     recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
         settings = load_settings(config, account_home=paths.home)
@@ -586,13 +588,14 @@ def run_tick(
             != settings.bellhop_config.resolve()
         ):
             raise ValueError("bellhop_config does not match the current bellhop instance")
-        if args.apply:
-            services = Services(paths.env, recipients, config.absolute().parent)
-            returned = return_from_outage(paths, settings, services, config.absolute().parent, sink)
+    services = Services(paths.env, recipients, config.parent)
+    if args.apply and settings is not None:
+        returned = return_from_outage(paths, settings, services, config.parent, sink)
     dispatch = Dispatch(
         Journal(paths.state_dir),
-        Services(paths.env, recipients, config.absolute().parent),
+        services,
         asked=partial(restart_record.open_slots, paths.state_dir),
+        pacing=pace_notices.for_tick(config, paths.state_dir, services, settings),
     )
     return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
 

@@ -44,6 +44,14 @@ class Backend(Protocol):
     def launch(self, slot: Slot, intent: Intent) -> None: ...
 
 
+type PaceReport = Callable[[dict[str, object]], None]
+
+
+class PaceChecks(Protocol):
+    def hold(self, agent: str, now: float, report: PaceReport) -> str | None: ...
+    def notices(self, now: float, report: PaceReport, *, apply: bool) -> None: ...
+
+
 class Teardown(Protocol):
     def gone(self, generation: CodexGeneration) -> bool: ...
 
@@ -203,6 +211,7 @@ class Dispatch:
     wait: Wait = Wait()
     observe: Observe = unobserved
     asked: Asked = nothing_asked
+    pacing: PaceChecks | None = None
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -417,7 +426,13 @@ def take(slot: Slot, dispatch: Dispatch, clock: TickClock, log: Log, *, apply: b
     result: Work | Outcome
     try:
         dispatch.backend.check_recipient(slot.job.agent)
-        if apply:
+        if (
+            dispatch.pacing is not None
+            and slot.job.action == "launch"
+            and (reason := dispatch.pacing.hold(slot.job.agent, clock.now(), log.write))
+        ):
+            result = Outcome("deferred", reason)
+        elif apply:
             result = dispatch.begin(slot, clock.now)
         elif reason := dispatch.backend.provider_hold(slot.job.agent):
             result = Outcome("deferred", reason)
@@ -514,6 +529,8 @@ def tick(
                     settle_asked(pending, jobs, dispatch, clock, log)
                 else:
                     settle(pending, dispatch, clock, log)
+            if dispatch.pacing is not None:
+                dispatch.pacing.notices(clock.now(), log.write, apply=apply)
     except BusyError as exc:
         log.write(
             {
