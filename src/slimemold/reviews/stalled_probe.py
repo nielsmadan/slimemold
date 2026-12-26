@@ -143,7 +143,7 @@ class Observation:
 
 
 def observe(
-    agents: Sequence[Agent], state: Path, env: Mapping[str, str], hours: int, deadline: float
+    agents: Sequence[Agent], state: Path, env: Mapping[str, str], hours: int | None, deadline: float
 ) -> Observation | None:
     try:
         store = binding_store(env)
@@ -170,7 +170,7 @@ def observe(
         )
         activity = poll_stalled.Activity(
             {agent.name: evidence.managed(agent) for agent in agents},
-            evidence.busy_owners(snapshot, hours),
+            evidence.busy_owners(snapshot, hours) if hours is not None else frozenset(),
         )
         answer = Observation(evidence.now, activity, store, version, state, snapshot["version"])
         return answer if answer.current() else None

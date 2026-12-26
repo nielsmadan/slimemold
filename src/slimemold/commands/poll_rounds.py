@@ -25,6 +25,7 @@ from slimemold.reviews import claims as pull_claims
 from slimemold.reviews import (
     poll_idle,
     poll_memory,
+    poll_ready,
     poll_stale,
     poll_stalled,
     poll_tasks,
@@ -202,7 +203,7 @@ class Posting:
                         {"task": notice.repo, "attempt": poll_idle.attempt(notice)}
                         if notice.kind == poll_idle.KIND
                         else {"task": notice.repo}
-                        if notice.kind == poll_stalled.KIND
+                        if notice.kind in (poll_stalled.KIND, poll_ready.KIND)
                         else {"repo": notice.repo, "number": notice.number}
                     ),
                     "target": target,
@@ -215,7 +216,7 @@ class Posting:
             stale = [n for n in given_up if n.kind == poll_stale.KIND]
             refs = [
                 *([poll_stale.refs(stale)] if stale else []),
-                *(n.repo for n in given_up if n.kind == poll_stalled.KIND),
+                *(n.repo for n in given_up if n.kind in (poll_stalled.KIND, poll_ready.KIND)),
             ]
             subjects = f" ({', '.join(refs)})" if refs else ""
             reason = (
@@ -583,7 +584,7 @@ class StaleQueue:
 
 
 def deliver_queue(
-    queue: "IdleQueue | StaleQueue | StalledQueue",
+    queue: "IdleQueue | StaleQueue | OwnerQueue",
     send: Callable[[Posting], None],
     delivery: _common.PollDelivery,
     deadline: float,
@@ -831,23 +832,43 @@ TASK_ERRORS = (ValueError, OSError, TypeError, KeyError, RecursionError, Overflo
 STALLED_ERROR = "stalled-task-error"
 
 
-StalledSample = tuple[poll_stalled.View, stalled_probe.Observation | None]
+READY_ERROR = "ready-task-error"
 
 
 @dataclass(frozen=True)
-class StalledRound:
+class OwnerSample:
+    view: poll_stalled.View | poll_ready.View
+    observed: stalled_probe.Observation | None
+
+    def advance(
+        self, ledger: poll_stalled.Ledger
+    ) -> tuple[poll_stalled.Ledger, tuple[Notice, ...]]:
+        if isinstance(self.view, poll_ready.View):
+            return poll_ready.advance(ledger, self.view)
+        return poll_stalled.advance(ledger, self.view)
+
+    def body(self, mine: Sequence[Notice], waiting: int) -> str:
+        if isinstance(self.view, poll_ready.View):
+            return poll_ready.body(mine, waiting)
+        return poll_stalled.body(mine, waiting, self.view.now)
+
+
+@dataclass(frozen=True)
+class OwnerRound:
     switch: Path
     paths: _common.ClockPaths
-    hours: int
+    rule: int | poll_ready.Settings
 
     @property
     def sync(self) -> Path:
         return self.paths.config_home / "slimemold/config.toml"
 
     def rule_current(self) -> bool:
-        return poll_stalled.settings(self.switch) == self.hours
+        if isinstance(self.rule, poll_ready.Settings):
+            return poll_ready.settings(self.switch) == self.rule
+        return poll_stalled.settings(self.switch) == self.rule
 
-    def look(self, deadline: float) -> StalledSample | None:
+    def look(self, deadline: float) -> OwnerSample | None:
         if time.monotonic() + stalled_probe.READ_SECONDS > deadline:
             return None
         if not self.rule_current():
@@ -858,15 +879,21 @@ class StalledRound:
         if deadline - time.monotonic() < stalled_probe.READ_SECONDS:
             return None
         path = self.sync.with_name(work.CONFIG)
-        listed, settings = work.read_tasks(path, self.paths.env, int(time.time()))
-        if listed.value is None:
-            raise ValueError(f"{work.CONFIG}: the task list could not be read")
+        if isinstance(self.rule, poll_ready.Settings):
+            ready = poll_ready.read(self.rule, self.paths.env)
+            hours = None
+        else:
+            listed, settings = work.read_tasks(path, self.paths.env, int(time.time()))
+            if listed.value is None:
+                raise ValueError(f"{work.CONFIG}: the task list could not be read")
+            stalled = poll_stalled.tasks(listed.value)
+            hours = self.rule
         observed = stalled_probe.observe(
-            agents, self.paths.state_dir, self.paths.env, self.hours, deadline
+            agents, self.paths.state_dir, self.paths.env, hours, deadline
         )
         if (
             not self.rule_current()
-            or work.settings(path) != settings
+            or (isinstance(self.rule, int) and work.settings(path) != settings)
             or load_settings(self.sync, account_home=self.paths.home) != sync
             or recipient_list.listed(self.sync, sync) != recipients
             or load_agents(sync.agents_dir) != agents
@@ -874,61 +901,102 @@ class StalledRound:
             return None
         if observed is not None and not observed.current():
             observed = None
-        return (
+        activity = observed.activity if observed else None
+        now = observed.observation_time if observed else int(time.time())
+        if isinstance(self.rule, poll_ready.Settings):
+            return OwnerSample(
+                poll_ready.View(ready, recipients, activity, now, self.rule.minutes), observed
+            )
+        return OwnerSample(
             poll_stalled.View(
-                poll_stalled.tasks(listed.value),
+                stalled,
                 frozenset(a.name for a in agents),
                 recipients,
-                None if observed is None else observed.activity,
-                int(time.time()) if observed is None else observed.observation_time,
-                self.hours,
+                activity,
+                now,
+                self.rule,
             ),
             observed,
         )
 
 
-def preview_stalled(
+@dataclass(frozen=True)
+class OwnerRule:
+    config: str
+    name: str
+    lock: str
+    format: poll_stalled.Format
+    error: str
+    settings: Callable[[Path], int | poll_ready.Settings | None]
+
+
+OWNER_RULES = (
+    OwnerRule(
+        poll_stalled.CONFIG,
+        poll_stalled.NAME,
+        poll_stalled.LOCK,
+        poll_stalled.STALLED,
+        STALLED_ERROR,
+        poll_stalled.settings,
+    ),
+    OwnerRule(
+        poll_ready.CONFIG,
+        poll_ready.NAME,
+        poll_ready.LOCK,
+        poll_ready.FORMAT,
+        READY_ERROR,
+        poll_ready.settings,
+    ),
+)
+
+
+def preview_owners(
     config: Path, paths: _common.ClockPaths, allowed: frozenset[str] | None, deadline: float
 ) -> bool:
-    switch = config.with_name(poll_stalled.CONFIG)
-    try:
-        hours = poll_stalled.settings(switch)
-        if hours is None or (sample := StalledRound(switch, paths, hours).look(deadline)) is None:
-            return False
-        view, _ = sample
-        ledger = poll_stalled.load(paths.state_dir / poll_stalled.NAME)
-        _, ready = poll_stalled.advance(ledger, view)
-        for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
-            if allowed is not None and agent not in allowed:
+    failed = False
+    for rule in OWNER_RULES:
+        try:
+            switch = config.with_name(rule.config)
+            settings = rule.settings(switch)
+            if (
+                settings is None
+                or (sample := OwnerRound(switch, paths, settings).look(deadline)) is None
+            ):
                 continue
-            mine, waiting = notice_batch(ready, agent)
-            line = {
-                "event": "poll",
-                "status": "preview",
-                "kind": poll_stalled.KIND,
-                "to": [agent],
-                "text": poll_stalled.body(mine, waiting, view.now),
-                "triggers": [n.trigger_id for n in mine],
-            }
-            STDOUT.write(stamp(line, time.time()))
-    except TASK_ERRORS as exc:
-        update_error(STDOUT, STALLED_ERROR, exc)
-        return True
-    return False
+            ledger = poll_stalled.load(paths.state_dir / rule.name, rule.format)
+            _, ready = sample.advance(ledger)
+            for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
+                if allowed is not None and agent not in allowed:
+                    continue
+                mine, waiting = notice_batch(ready, agent)
+                line = {
+                    "event": "poll",
+                    "status": "preview",
+                    "kind": rule.format.kind,
+                    "to": [agent],
+                    "text": sample.body(mine, waiting),
+                    "triggers": [n.trigger_id for n in mine],
+                }
+                STDOUT.write(stamp(line, time.time()))
+        except TASK_ERRORS as exc:
+            update_error(STDOUT, rule.error, exc)
+            failed = True
+    return failed
 
 
 @dataclass
-class StalledQueue:
+class OwnerQueue:
     path: Path
     ledger: poll_stalled.Ledger
     sink: Sink
+    format: poll_stalled.Format
 
     def keep(self, current: poll_stalled.Ledger) -> None:
         if current == self.ledger:
             return
         live = {n.trigger_id for n in current.pending}
         gone = [n for n in self.ledger.pending if n.trigger_id not in live]
-        poll_stalled.save(self.path, current)
+        poll_stalled.save(self.path, current, self.format)
         self.ledger = current
         for n in gone:
             self.sink.write(
@@ -948,53 +1016,63 @@ class StalledQueue:
     def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
         self.ledger = poll_stalled.settled(self.ledger, pending, finished, int(time.time()))
         try:
-            poll_stalled.save(self.path, self.ledger)
+            poll_stalled.save(self.path, self.ledger, self.format)
         except OSError:
-            poll_stalled.save(self.path, self.ledger)
+            poll_stalled.save(self.path, self.ledger, self.format)
 
 
-def run_stalled_round(
+def run_owner_rounds(
     config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
 ) -> bool:
-    switch = config.with_name(poll_stalled.CONFIG)
+    failed = False
+    for rule in OWNER_RULES:
+        if run_owner_round(rule, config, delivery, sink, deadline):
+            failed = True
+    return failed
+
+
+def run_owner_round(
+    rule: OwnerRule, config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
+) -> bool:
+    switch = config.with_name(rule.config)
     state = delivery.paths.state_dir
     try:
         if time.monotonic() >= deadline - BOARD_SECONDS:
             return False
-        hours = poll_stalled.settings(switch)
-        if hours is None:
+        settings = rule.settings(switch)
+        if settings is None:
             return False
-        with alerts_lock(state / poll_stalled.LOCK):
-            path = state / poll_stalled.NAME
-            queue = StalledQueue(path, poll_stalled.load(path), sink)
-            round_ = StalledRound(switch, delivery.paths, hours)
+        with alerts_lock(state / rule.lock):
+            path = state / rule.name
+            queue = OwnerQueue(path, poll_stalled.load(path, rule.format), sink, rule.format)
+            round_ = OwnerRound(switch, delivery.paths, settings)
             return deliver_queue(
-                queue, partial(send_stalled, round_, queue), delivery, deadline, STALLED_ERROR
+                queue, partial(send_owner, round_, queue), delivery, deadline, rule.error
             )
     except BlockingIOError:
         return False
     except TASK_ERRORS as exc:
-        update_error(sink, STALLED_ERROR, exc)
+        update_error(sink, rule.error, exc)
         return True
 
 
-def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) -> None:
-    def refresh() -> tuple[StalledSample, tuple[Notice, ...]] | None:
+def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
+    def refresh() -> tuple[OwnerSample, tuple[Notice, ...]] | None:
         sample = round_.look(posting.deadline)
         if sample is None:
             return None
-        view, observed = sample
+        view = sample.view
         delivery = posting.delivery
         recipients = view.recipients
         if delivery.services.clock_recipients is not None:
             recipients &= delivery.services.clock_recipients
         if delivery.as_clock:
             recipients &= recipient_list.ceiling(round_.sync, service_policy.installed_policy())
-        view = replace(view, recipients=recipients)
-        current, ready = poll_stalled.advance(queue.ledger, view)
+        sample = replace(sample, view=replace(view, recipients=recipients))
+        current, ready = sample.advance(queue.ledger)
         queue.keep(current)
         posting.pending = current.pending
-        return (view, observed), ready
+        return sample, ready
 
     first = refresh()
     if first is None:
@@ -1013,7 +1091,8 @@ def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) ->
         fresh = refresh()
         if fresh is None:
             break
-        (view, observed), ready = fresh
+        sample, ready = fresh
+        observed = sample.observed
         mine, waiting = notice_batch([n for n in ready if n.trigger_id in original], agent)
         allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
         hold = poll_send_gate(delivery, agent, allowed)
@@ -1025,7 +1104,7 @@ def send_stalled(round_: StalledRound, queue: StalledQueue, posting: Posting) ->
         if not round_.rule_current():
             break
         if mine and observed is not None and observed.current() and not posting.out_of_time():
-            posting.post(Letter(agent, mine, poll_stalled.body(mine, waiting, view.now)))
+            posting.post(Letter(agent, mine, sample.body(mine, waiting)))
 
 
 def task_error(sink: Sink, error: Exception) -> None:

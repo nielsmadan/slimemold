@@ -100,6 +100,7 @@ def outcome_class(raw: str) -> str:
         "worker-idle-error",
         "stale-nudge-error",
         "stalled-task-error",
+        "ready-task-error",
         UNREADABLE,
         "timed-out",
     )

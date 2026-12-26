@@ -131,7 +131,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `pull_list.py` builds `pulls.json`; `stale_pulls.py` holds stale-PR rules and parking
   (`parked.json`); `poll_stale.py` words stale-PR notices (`poll-stale.json`, sent from
   `commands/poll_rounds.py`); `poll_worker.py`, `poll_worker_live.py` and `poll_worker_send.py`
-  route worker PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_stalled.py`, `poll_tasks.py`,
+  route worker PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_ready.py`, `poll_stalled.py`, `poll_tasks.py`,
   `poll_updates.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
   handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
   what waits for the maintainer (`waiting.json`), read by both `work` and the digest.

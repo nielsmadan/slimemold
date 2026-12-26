@@ -23,7 +23,7 @@ from slimemold.diagnostics import (
 )
 from slimemold.diagnostics.alerts import load_room
 from slimemold.providers import pace_config
-from slimemold.reviews import poll, poll_stalled, stale_pulls, task_list, updates, work
+from slimemold.reviews import poll, poll_ready, poll_stalled, stale_pulls, task_list, updates, work
 
 MANIFEST = "manifest.json"
 OBJECT_ID = r"(?:[a-f0-9]{40}|[a-f0-9]{64})"
@@ -68,6 +68,7 @@ KINDS = {
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
     standards_config.CONFIG: route_reader(standards_config.load_settings),
+    poll_ready.CONFIG: route_reader(poll_ready.settings),
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
     task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),

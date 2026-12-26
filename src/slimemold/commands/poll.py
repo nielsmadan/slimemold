@@ -326,10 +326,10 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
         config, settings, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
     stale_failed = _poll_rounds.preview_stale(config, settings, paths, recipients)
-    stalled_failed = _poll_rounds.preview_stalled(
+    owners_failed = _poll_rounds.preview_owners(
         config, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
-    return int(failed or idle_failed or stale_failed or stalled_failed)
+    return int(failed or idle_failed or stale_failed or owners_failed)
 
 
 def run_poll_job(
@@ -379,10 +379,10 @@ def run_poll_job(
     stale_failed = _poll_rounds.run_stale_round(
         config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS, listed=listed
     )
-    stalled_failed = _poll_rounds.run_stalled_round(
+    owners_failed = _poll_rounds.run_owner_rounds(
         config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
-    return int(bool(result) or waiting_failed or idle_failed or stale_failed or stalled_failed)
+    return int(bool(result) or waiting_failed or idle_failed or stale_failed or owners_failed)
 
 
 def waiting_round(
