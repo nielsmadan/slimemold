@@ -275,8 +275,26 @@ def test_apply_record_refusals_and_follows_clears_detail() -> None:
 
 
 def test_partial_answer_preserves_omitted_standard_and_exception() -> None:
-    initial = apply_check(None, _first_output(), now=1000)
+    initial_output = CheckOutput(
+        standards=_standards(),
+        projects=(
+            ProjectCheckOutput(
+                name="widget",
+                repo="acme/widget",
+                owner="team-alpha",
+                kinds=("all", "lib"),
+                results={"lint": RawCheckResult(True, None)},
+                exceptions={"docs": "approved temporary waiver"},
+            ),
+            _first_output().projects[1],
+        ),
+        problems=(),
+    )
+    initial = apply_check(None, initial_output, now=1000)
     initial = apply_record(initial, JudgementRecord("widget", "docs", "differs", "old note"), 1050)
+    before_doc = project_document(initial, now=1060, stale_after_days=8)
+    assert isinstance(before_doc["projects"], list)
+    assert before_doc["projects"][0]["results"][1]["status"] == "exception"
 
     partial_missing_std = CheckOutput(
         standards=(_standards()[0],),
@@ -297,8 +315,13 @@ def test_partial_answer_preserves_omitted_standard_and_exception() -> None:
     assert isinstance(doc["standards"], list)
     assert [s["id"] for s in doc["standards"]] == ["lint", "docs", "deploy"]
     assert isinstance(doc["projects"], list)
-    assert doc["projects"][0]["results"][1]["status"] == "differs"
-    assert doc["projects"][0]["results"][1]["detail"] == "old note"
+    assert doc["projects"][0]["results"][1] == {
+        "standard": "docs",
+        "status": "exception",
+        "checked_at": 1050,
+        "detail": "old note",
+        "reason": "approved temporary waiver",
+    }
 
 
 def test_failure_on_empty_state_and_sanitization() -> None:

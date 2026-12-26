@@ -83,42 +83,49 @@ def store_lock(state_dir: Path, *, wait: float = STORE_LOCK_WAIT_SECONDS) -> Ite
     yield from _open_lock(state_dir / STORE_LOCK_NAME, wait=wait)
 
 
+@dataclass(frozen=True)
+class _MergeContext:
+    standards_by_id: Mapping[str, StandardDef]
+    omitted_standard_ids: frozenset[str]
+    is_complete: bool
+    now: int
+
+
 def _merge_project(
     proj: ProjectCheckOutput,
     prev: StoredProject | None,
-    standards_by_id: Mapping[str, StandardDef],
-    *,
-    is_complete: bool,
-    now: int,
+    ctx: _MergeContext,
 ) -> StoredProject:
     results: dict[str, StoredResult] = {}
     preserved_ids: set[str] = set()
-    for std in standards_by_id.values():
+    for std in ctx.standards_by_id.values():
         if std.judged or not applies(std, proj.kinds):
             continue
         if std.id in proj.results:
             raw = proj.results[std.id]
             results[std.id] = StoredResult(
                 follows=raw.follows,
-                checked_at=now,
+                checked_at=ctx.now,
                 detail=None if raw.follows else raw.detail,
             )
-        elif not is_complete and prev is not None and std.id in prev.results:
+        elif not ctx.is_complete and prev is not None and std.id in prev.results:
             results[std.id] = prev.results[std.id]
             preserved_ids.add(std.id)
 
     judgements: dict[str, StoredResult] = {}
     if prev is not None:
         for std_id, judged_res in prev.judgements.items():
-            matched = standards_by_id.get(std_id)
+            matched = ctx.standards_by_id.get(std_id)
             if matched is not None and matched.judged and applies(matched, proj.kinds):
                 judgements[std_id] = judged_res
 
     exceptions = {
-        std_id: reason for std_id, reason in proj.exceptions.items() if std_id in standards_by_id
+        std_id: reason
+        for std_id, reason in proj.exceptions.items()
+        if std_id in ctx.standards_by_id
     }
-    if not is_complete and prev is not None:
-        for std_id in preserved_ids:
+    if not ctx.is_complete and prev is not None:
+        for std_id in preserved_ids | ctx.omitted_standard_ids:
             if std_id not in exceptions and std_id in prev.exceptions:
                 exceptions[std_id] = prev.exceptions[std_id]
     return StoredProject(
@@ -138,25 +145,25 @@ def apply_check(state: StandardsState | None, output: CheckOutput, now: int) -> 
 
     merged_standards = list(output.standards)
     standards_by_id = {s.id: s for s in merged_standards}
+    omitted_ids: set[str] = set()
     if not is_complete and state is not None:
         for prev_std in state.standards:
             if prev_std.id not in standards_by_id:
                 standards_by_id[prev_std.id] = prev_std
                 merged_standards.append(prev_std)
+                omitted_ids.add(prev_std.id)
 
+    ctx = _MergeContext(
+        standards_by_id=standards_by_id,
+        omitted_standard_ids=frozenset(omitted_ids),
+        is_complete=is_complete,
+        now=now,
+    )
     projects: list[StoredProject] = []
     seen_names: set[str] = set()
     for proj in output.projects:
         seen_names.add(proj.name)
-        projects.append(
-            _merge_project(
-                proj,
-                prior_projects.get(proj.name),
-                standards_by_id,
-                is_complete=is_complete,
-                now=now,
-            )
-        )
+        projects.append(_merge_project(proj, prior_projects.get(proj.name), ctx))
 
     if not is_complete and state is not None:
         for prev in state.projects:
