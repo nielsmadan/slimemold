@@ -19,16 +19,26 @@ from typing import Any, cast
 import pytest
 
 from launch_fixture import SECRETS, Installation, build_runtime
-from slimemold import fork_start
+from slimemold import cli, fork_start
 from slimemold.files import acquire_lock
 from slimemold.fork_pane import ForkRecord, pane_environment, read_record
-from slimemold.fork_start import Refused, project_folder, read_options, read_receipt, start_lock
+from slimemold.fork_start import (
+    Refused,
+    pi_project_folder,
+    project_folder,
+    read_options,
+    read_receipt,
+    start_lock,
+)
 from slimemold.self_exit import Process
 
 TMUX = shutil.which("tmux")
 OPERATION = "0123456789abcdef0123456789abcdef"
 FORK = "5e0c1f2a-9b34-4d56-8e71-2a3b4c5d6e7f"
 MODEL = "claude-opus-5-6[1m]"
+PI_PROVIDER = "openrouter"
+PI_MODEL = "anthropic/claude-opus-5-6:free"
+PI_TIMESTAMP = "2026-12-26T09-00-00.000Z"
 SERVER_PATH = "/fixture/server:/usr/bin:/bin"
 MARKER = "synthetic-marker-text"
 FOREIGN = {
@@ -64,6 +74,32 @@ if (home / "claude-gives-up").exists():
     wait = "import sys, time; time.sleep(0.5); sys.exit('no such conversation')"
 os.execv(home / "native/claude", ["claude", "-I", "-S", "-c", wait])
 """
+PI = """
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+env = {k: v for k, v in os.environ.items() if k != "__CF_USER_TEXT_ENCODING"}
+run = {"argv": sys.argv[1:], "env": env, "cwd": os.getcwd()}
+with (home / "pi-runs").open("a") as runs:
+    print(json.dumps(run), file=runs)
+if (home / "pi-fails").exists():
+    sys.exit(5)
+ready = None
+for i, arg in enumerate(sys.argv[1:]):
+    if arg == "--":
+        break
+    if arg == "--slimemold-fork-ready" and i + 2 < len(sys.argv):
+        ready = sys.argv[i + 2]
+if (home / "pi-late-mismatch").exists():
+    wait = "import sys, time; time.sleep(0.8); sys.exit('slimemold: Pi resolved wrong model')"
+elif (home / "pi-gives-up").exists():
+    wait = "import sys, time; time.sleep(0.5); sys.exit('no such pi session')"
+else:
+    delay = "time.sleep(0.6); " if (home / "pi-slow-ready").exists() else ""
+    mark = f"open({ready!r}, 'w').write(str(os.getpid()) + chr(10)); " if ready else ""
+    wait = f"import os, time; {delay}{mark}time.sleep(600)"
+os.execv(home / "native/pi", ["pi", "-I", "-S", "-c", wait])
+"""
 COMMAND = """
 import sys
 from slimemold import cli, fork_start
@@ -84,11 +120,14 @@ class Forks:
         self.site = site
         self.sockets = sockets
         self.claude_home = site.home / "homes/claude"
+        self.pi_home = site.home / "homes/pi/agent"
         self.cwd = site.home / "work tree;"
         self.cwd.mkdir()
         site.program("claude", CLAUDE)
+        site.program("pi", PI)
         (site.home / "native").mkdir()
         (site.home / "native/claude").symlink_to(Path(sys.executable).resolve())
+        (site.home / "native/pi").symlink_to(Path(sys.executable).resolve())
         self.socket = self.serve("main")
         self.settle = 0.2
 
@@ -140,10 +179,31 @@ class Forks:
             **changes,
         }
 
-    def begin(
+    def pi_receipt(self, **changes: object) -> Document:
+        folder = self.pi_home / "sessions" / pi_project_folder(self.cwd)
+        folder.mkdir(parents=True, exist_ok=True)
+        native = folder / f"{PI_TIMESTAMP}_{FORK}.jsonl"
+        native.write_text(json.dumps({"type": "session", "id": FORK, "message": MARKER}) + "\n")
+        return {
+            "version": 1,
+            "status": "created",
+            "operation_id": OPERATION,
+            "harness": "pi",
+            "session_id": FORK,
+            "destination_home": str(self.pi_home),
+            "cwd": str(self.cwd),
+            "native_path": str(native),
+            "destination_provider": PI_PROVIDER,
+            "destination_model": PI_MODEL,
+            "omitted_setup": ["system_prompt", "reasoning"],
+            "hidden_context": [{"kind": "custom_message:fork-check", "count": 2}],
+            **changes,
+        }
+
+    def _spawn(
         self,
+        payload: Document,
         *options: str,
-        changes: Mapping[str, object] | None = None,
         socket: Path | None = None,
         effort: str = "high",
         path: str | None = None,
@@ -168,10 +228,28 @@ class Forks:
             text=True,
         )
         assert process.stdin is not None
-        process.stdin.write(json.dumps(self.receipt(**(changes or {}))))
+        process.stdin.write(json.dumps(payload))
         process.stdin.close()
         process.stdin = None
         return process
+
+    def begin(
+        self,
+        *options: str,
+        changes: Mapping[str, object] | None = None,
+        socket: Path | None = None,
+        effort: str = "high",
+        path: str | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.Popen[str]:
+        return self._spawn(
+            self.receipt(**(changes or {})),
+            *options,
+            socket=socket,
+            effort=effort,
+            path=path,
+            env=env,
+        )
 
     def ended(self, process: subprocess.Popen[str]) -> tuple[int, Document]:
         out, err = process.communicate(timeout=60)
@@ -194,15 +272,60 @@ class Forks:
         assert code == 0, result
         return result
 
+    def start_pi(
+        self,
+        *options: str,
+        socket: Path | None = None,
+        effort: str = "minimal",
+        path: str | None = None,
+        env: Mapping[str, str] | None = None,
+        **changes: object,
+    ) -> Document:
+        begun = self._spawn(
+            self.pi_receipt(**changes),
+            *options,
+            socket=socket,
+            effort=effort,
+            path=path,
+            env=env,
+        )
+        code, result = self.ended(begun)
+        assert code == 0, result
+        return result
+
     def refused(
         self,
         *options: str,
         code: int = 1,
+        effort: str = "high",
         socket: Path | None = None,
         path: str | None = None,
         **changes: object,
     ) -> tuple[str, str]:
-        begun = self.begin(*options, changes=changes, socket=socket, path=path)
+        begun = self.begin(*options, changes=changes, effort=effort, socket=socket, path=path)
+        exit_code, result = self.ended(begun)
+        error = result["error"]
+        assert isinstance(error, dict)
+        assert (exit_code, result) == (code, {"version": 1, "status": "refused", "error": error})
+        assert MARKER not in json.dumps(result)
+        return error["code"], error["message"]
+
+    def refused_pi(
+        self,
+        *options: str,
+        code: int = 1,
+        effort: str = "minimal",
+        socket: Path | None = None,
+        path: str | None = None,
+        **changes: object,
+    ) -> tuple[str, str]:
+        begun = self._spawn(
+            self.pi_receipt(**changes),
+            *options,
+            effort=effort,
+            socket=socket,
+            path=path,
+        )
         exit_code, result = self.ended(begun)
         error = result["error"]
         assert isinstance(error, dict)
@@ -220,6 +343,10 @@ class Forks:
 
     def runs(self) -> list[Document]:
         runs = self.site.home / "claude-runs"
+        return [json.loads(line) for line in runs.read_text().splitlines()] if runs.exists() else []
+
+    def pi_runs(self) -> list[Document]:
+        runs = self.site.home / "pi-runs"
         return [json.loads(line) for line in runs.read_text().splitlines()] if runs.exists() else []
 
 
@@ -974,3 +1101,387 @@ def test_no_variable_of_the_fleet_reaches_the_pane_even_when_named() -> None:
     kept = pane_environment(env, ("NAMED", *fleet), "/homes/claude")
 
     assert kept == {"LC_TIME": "C", "NAMED": "1", "CLAUDE_CONFIG_DIR": "/homes/claude"}
+
+
+def test_a_pi_receipt_starts_the_expected_command_in_its_folder_and_home(forks: Forks) -> None:
+    result = forks.start_pi()
+
+    name = f"fork-enki-{OPERATION}"
+    assert result == {
+        "version": 1,
+        "status": "started",
+        "operation_id": OPERATION,
+        "session_id": FORK,
+        "tmux_socket": str(forks.socket),
+        "tmux_session": name,
+        "tmux_pane": result["tmux_pane"],
+    }
+    assert forks.panes() == [f"{result['tmux_pane']} {name}"]
+    [run] = forks.pi_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    native = str(
+        forks.pi_home / "sessions" / pi_project_folder(forks.cwd) / f"{PI_TIMESTAMP}_{FORK}.jsonl"
+    )
+    assert argv[0] == "-e"
+    assert Path(argv[1]).parts[-3:] == ("slimemold", "adapters", "pi.ts")
+    notice = forks.records / f"{OPERATION}.notice.md"
+    assert argv[2:-1] == [
+        "--slimemold-exact-model",
+        f"{PI_PROVIDER}/{PI_MODEL}",
+        "--slimemold-fork-ready",
+        str(forks.records / f"{OPERATION}.notice.md.ready"),
+        *("--session", native, "--provider", PI_PROVIDER, "--model", PI_MODEL),
+        *("--thinking", "minimal", "--append-system-prompt", str(notice)),
+        "--",
+    ]
+    assert 'You are a fork of "enki"' in argv[-1]
+    assert run["cwd"] == str(forks.cwd)
+
+
+def test_a_pi_pane_gets_the_named_variables_and_no_fleet_identity(forks: Forks) -> None:
+    result = forks.start_pi()
+
+    [run] = forks.pi_runs()
+    env = run["env"]
+    assert isinstance(env, dict)
+    assert env.pop("TMUX").startswith(f"{forks.socket},")
+    assert re.fullmatch(r"(tmux|screen)(-256color)?", env.pop("TERM"))
+    home = forks.site.home
+    assert env == {
+        "HOME": str(home),
+        "PATH": f"{forks.site.bins}:{SERVER_PATH}",
+        "SHELL": env["SHELL"],
+        "USER": "fixture",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "TMUX_PANE": result["tmux_pane"],
+        "FIXTURE_PASSED": "from the tmux server",
+        "FIXTURE_FIXED": "pi only",
+        "FIXTURE_GITCONFIG": str(home / "gitconfig"),
+        "FIXTURE_STORE": str(forks.site.store),
+        "CLAUDE_CONFIG_DIR": str(forks.claude_home),
+        "CODEX_HOME": str(home / "homes/codex"),
+        "PI_CODING_AGENT_DIR": str(forks.pi_home),
+        "FIXTURE_GIT_TOKEN": SECRETS["FIXTURE_GIT_TOKEN"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("openrouter", "anthropic/claude-opus-5-6:free"),
+        ("openrouter", "org/model:high"),
+        ("custom/gateway", "custom/gateway/model:max"),
+    ],
+)
+def test_pi_model_ids_with_slash_and_colon_are_passed_verbatim(
+    forks: Forks, provider: str, model: str
+) -> None:
+    forks.start_pi(destination_provider=provider, destination_model=model)
+
+    [run] = forks.pi_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert argv[8:12] == ["--provider", provider, "--model", model]
+
+
+def test_a_pi_retry_finds_the_running_pane_also_on_already_created(forks: Forks) -> None:
+    first = forks.start_pi()
+
+    again = forks.start_pi(effort="off", status="already_created")
+
+    assert again == {**first, "status": "already_running"}
+    assert len(forks.pi_runs()) == 1
+
+
+def test_a_pi_that_ends_at_once_is_refused_and_keeps_the_pane(forks: Forks) -> None:
+    forks.site.file("pi-gives-up", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+
+    assert forks.refused_pi()[0] == "start_failed"
+
+    [pane] = forks.panes()
+    shown = forks.tmux("capture-pane", "-p", "-S", "-", "-t", pane.split()[0])
+    assert "no such pi session" in shown
+    assert forks.refused_pi()[0] == "fork_gone"
+    assert len(forks.pi_runs()) == 1
+
+
+def test_a_late_pi_mismatch_after_settle_still_fails_and_keeps_the_pane(forks: Forks) -> None:
+    forks.site.file("pi-late-mismatch", "")
+    forks.settle = 0.2
+
+    assert forks.refused_pi()[0] == "start_failed"
+
+    [pane] = forks.panes()
+    shown = forks.tmux("capture-pane", "-p", "-S", "-", "-t", pane.split()[0])
+    assert "Pi resolved wrong model" in shown
+    assert forks.refused_pi()[0] == "fork_gone"
+    assert len(forks.pi_runs()) == 1
+
+
+def test_a_slow_pi_ready_after_settle_still_starts(forks: Forks) -> None:
+    forks.site.file("pi-slow-ready", "")
+    forks.settle = 0.2
+
+    result = forks.start_pi()
+
+    assert result["status"] == "started"
+    assert (forks.records / f"{OPERATION}.notice.md.ready").is_file()
+
+
+def test_a_missing_pi_table_in_the_launcher_file_is_refused(forks: Forks) -> None:
+    text = forks.site.toml()
+    without_pi = re.sub(r"\[pi\].*?(?=\[antigravity\])", "", text, flags=re.DOTALL)
+    forks.site.write(without_pi)
+
+    code, message = forks.refused_pi()
+
+    assert (code, "has no [pi] table" in message) == ("launcher_unusable", True)
+    assert not forks.record.exists()
+    assert forks.pi_runs() == []
+
+
+def test_a_pi_home_the_launcher_does_not_use_is_refused_before_the_start(forks: Forks) -> None:
+    other = forks.site.home / "homes/other-pi"
+    folder = other / "sessions" / pi_project_folder(forks.cwd)
+    folder.mkdir(parents=True)
+    native = folder / f"{PI_TIMESTAMP}_{FORK}.jsonl"
+    native.touch()
+
+    code, message = forks.refused_pi(destination_home=str(other), native_path=str(native))
+
+    assert (code, "names another home" in message) == ("launcher_unusable", True)
+    assert not forks.record.exists()
+
+
+@pytest.mark.parametrize("effort", ["off", "minimal"])
+def test_a_claude_receipt_with_a_pi_effort_is_refused_and_starts_nothing(
+    forks: Forks, effort: str
+) -> None:
+    code, message = forks.refused(code=2, effort=effort)
+
+    assert (code, "for Claude" in message) == ("invalid_request", True)
+    assert (forks.panes(), forks.runs(), forks.record.exists()) == ([], [], False)
+
+
+@pytest.mark.parametrize("effort", ["turbo", "none", "HIGH"])
+def test_a_pi_receipt_with_an_unknown_effort_is_refused_and_starts_nothing(
+    forks: Forks, effort: str
+) -> None:
+    code, message = forks.refused_pi(code=2, effort=effort)
+
+    assert (code, "for Pi" in message) == ("invalid_request", True)
+    assert (forks.panes(), forks.pi_runs(), forks.record.exists()) == ([], [], False)
+
+
+@pytest.mark.parametrize("effort", ["off", "max"])
+def test_pi_efforts_off_and_max_are_accepted(forks: Forks, effort: str) -> None:
+    forks.start_pi(effort=effort)
+
+    [run] = forks.pi_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert argv[12:14] == ["--thinking", effort]
+
+
+def test_a_legacy_claude_record_without_home_variable_stays_readable(forks: Forks) -> None:
+    first = forks.start()
+    raw = json.loads(forks.record.read_text())
+    del raw["pane"]["home_variable"]
+    forks.record.write_text(json.dumps(raw))
+    forks.record.chmod(0o600)
+
+    loaded = read_record(forks.record)
+    assert loaded is not None
+    assert loaded.pane.home_variable == "CLAUDE_CONFIG_DIR"
+    assert forks.start() == {**first, "status": "already_running"}
+    assert len(forks.runs()) == 1
+
+
+def test_a_record_with_an_unknown_home_variable_is_refused(tmp_path: Path) -> None:
+    record = tmp_path / "bad.json"
+    record.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "receipt": "a" * 64,
+                "socket": "/fixture/tmux",
+                "socket_file": [1, 2],
+                "server": "10 20",
+                "mark": "b" * 32,
+                "pane": {
+                    "home": "/homes/pi",
+                    "cwd": "/work",
+                    "command": ["/bin/true"],
+                    "names": ["PATH"],
+                    "home_variable": "LD_PRELOAD",
+                },
+            }
+        )
+    )
+    record.chmod(0o600)
+
+    with pytest.raises(ValueError, match="not a usable fork record"):
+        read_record(record)
+
+
+@pytest.fixture
+def pi_receipt(tmp_path: Path) -> Document:
+    root = tmp_path.resolve()
+    cwd = root / "work tree;"
+    cwd.mkdir()
+    folder = root / "pi-home/sessions" / pi_project_folder(cwd)
+    folder.mkdir(parents=True)
+    native = folder / f"{PI_TIMESTAMP}_{FORK}.jsonl"
+    native.write_text(MARKER)
+    return {
+        "version": 1,
+        "status": "created",
+        "operation_id": OPERATION,
+        "harness": "pi",
+        "session_id": FORK,
+        "destination_home": str(root / "pi-home"),
+        "cwd": str(cwd),
+        "native_path": str(native),
+        "destination_provider": PI_PROVIDER,
+        "destination_model": PI_MODEL,
+        "omitted_setup": ["system_prompt", "reasoning"],
+        "hidden_context": [{"kind": "custom_message:fork-check", "count": 2}],
+    }
+
+
+def test_a_complete_pi_receipt_is_read(pi_receipt: Document) -> None:
+    read = read_receipt(io.BytesIO(json.dumps(pi_receipt).encode()))
+
+    assert (read.harness, read.operation, read.session, read.provider, read.model) == (
+        "pi",
+        OPERATION,
+        FORK,
+        PI_PROVIDER,
+        PI_MODEL,
+    )
+    assert (str(read.home), str(read.cwd), str(read.native_path)) == (
+        pi_receipt["destination_home"],
+        pi_receipt["cwd"],
+        pi_receipt["native_path"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("harness", "codex"),
+        ("destination_provider", ""),
+        ("destination_provider", "-bad"),
+        ("destination_provider", "has space"),
+        ("destination_model", ""),
+        ("destination_model", "-bad"),
+        ("destination_model", "model --extra"),
+        ("omitted_setup", [1]),
+        ("hidden_context", [{"kind": "x"}]),
+        ("hidden_context", [{"kind": "x", "count": -1}]),
+        ("hidden_context", [{"kind": "x", "count": True}]),
+    ],
+)
+def test_a_pi_receipt_with_a_wrong_value_is_refused(
+    pi_receipt: Document, field: str, value: object
+) -> None:
+    assert MARKER not in receipt_refusal(json.dumps({**pi_receipt, field: value}).encode())
+
+
+def pi_other_session(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    other = native.with_name(f"{PI_TIMESTAMP}_11111111-2222-4333-8444-555555555555.jsonl")
+    other.touch()
+    return {"native_path": str(other)}
+
+
+def pi_bare_session_name(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    bare = native.with_name(f"{FORK}.jsonl")
+    bare.touch()
+    return {"native_path": str(bare)}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        missing_file,
+        missing_folder,
+        linked_file,
+        linked_home,
+        other_folder,
+        pi_other_session,
+        pi_bare_session_name,
+        outside_the_home,
+    ],
+)
+def test_pi_paths_that_do_not_exist_or_match_are_refused(
+    pi_receipt: Document, damage: Damage
+) -> None:
+    home, cwd, native = (
+        Path(str(pi_receipt[key])) for key in ("destination_home", "cwd", "native_path")
+    )
+    changes = damage(home, cwd, native)
+
+    receipt_refusal(json.dumps({**pi_receipt, **changes}).encode())
+
+
+def test_await_harness_waits_for_pi_title_not_node(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    node_starting = {ROOT: Process(0, BEGAN, "/usr/local/bin/node")}
+    pi_running = {ROOT: Process(0, BEGAN, "pi")}
+    ready = tmp_path / "fork.ready"
+    ready.write_text(f"{ROOT}\n")
+    waiting = Waiting(monkeypatch, node_starting, pi_running)
+    pane = fork_start.ForkPane("%5", ROOT, "fork")
+
+    fork_start.await_harness(
+        cast("Any", None),
+        cast("Any", None),
+        pane,
+        waiting.sleep,
+        fork_start.RunningCheck(fork_start.HARNESSES["pi"], ready),
+    )
+
+    seen = fork_start.POLL
+    assert seen + fork_start.SETTLE_SECONDS <= waiting.now < seen + fork_start.SETTLE_SECONDS + 1
+
+
+def test_await_harness_waits_for_ready_marker_matching_pid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pi_running = {ROOT: Process(0, BEGAN, "pi")}
+    ready = tmp_path / "fork.ready"
+    waiting = Waiting(monkeypatch, pi_running)
+    original_sleep = waiting.sleep
+
+    def sleep_and_mark(seconds: float) -> None:
+        original_sleep(seconds)
+        if waiting.now >= fork_start.SETTLE_SECONDS + 1 and not ready.exists():
+            ready.write_text(f"{ROOT}\n")
+
+    pane = fork_start.ForkPane("%5", ROOT, "fork")
+
+    fork_start.await_harness(
+        cast("Any", None),
+        cast("Any", None),
+        pane,
+        sleep_and_mark,
+        fork_start.RunningCheck(fork_start.HARNESSES["pi"], ready),
+    )
+
+    assert waiting.now >= 2 * fork_start.SETTLE_SECONDS + 1
+
+
+def test_fork_start_help_mentions_both_harnesses_and_efforts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        cli.build_parser().parse_args(["fork", "start", "--help"])
+    assert caught.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "Claude or Pi" in help_text
+    assert "minimal" in help_text
+    assert "off" in help_text

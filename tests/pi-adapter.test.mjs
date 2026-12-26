@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import loadAdapter, { observeLaunch, register, registerSporeClose } from '../src/slimemold/adapters/pi.ts';
+import loadAdapter, {
+  observeLaunch,
+  register,
+  registerExactModel,
+  registerSporeClose,
+} from '../src/slimemold/adapters/pi.ts';
 
 for (const outcome of ['success','wrong receipt','failed tool','rebound','session switch','cleanup before result']) {
   test(outcome, {timeout: 3000}, async () => {
@@ -195,3 +200,68 @@ for (const obstacle of ['turn started during lookup', 'unreadable store']) {
     assert.deepEqual({lookups, shutdowns}, {lookups: 2, shutdowns: 1});
   });
 }
+
+test('exact-model check reads extension flags on first session_start regardless of reason and writes ready marker on match', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-exact-'));
+  try {
+    const cases = [
+      { name: 'match-resume', reason: 'resume', actual: { provider: 'openrouter', id: 'org/model:high' }, expected: 0 },
+      { name: 'match-startup', reason: 'startup', actual: { provider: 'openrouter', id: 'org/model:high' }, expected: 0 },
+      { name: 'wrong-id', reason: 'resume', actual: { provider: 'openrouter', id: 'org/model' }, expected: 1 },
+      { name: 'wrong-provider', reason: 'startup', actual: { provider: 'anthropic', id: 'org/model:high' }, expected: 1 },
+      { name: 'missing-model', reason: 'resume', actual: undefined, expected: 1 },
+    ];
+    for (const { name, reason, actual, expected } of cases) {
+      const ready = join(dir, `${name}.ready`);
+      const values = new Map([
+        ['slimemold-exact-model', 'openrouter/org/model:high'],
+        ['slimemold-fork-ready', ready],
+      ]);
+      const handlers = {}, flags = [], failures = [], state = { checked: false };
+      registerExactModel(
+        {
+          registerFlag: (flagName, opts) => { flags.push([flagName, opts.type]); },
+          getFlag: flagName => values.get(flagName),
+          on: (eventName, fn) => { handlers[eventName] = fn; },
+        },
+        message => { failures.push(message); },
+        state,
+      );
+      assert.deepEqual(flags, [
+        ['slimemold-exact-model', 'string'],
+        ['slimemold-fork-ready', 'string'],
+      ]);
+      handlers.session_start({ reason }, { model: actual });
+      assert.equal(failures.length, expected);
+      assert.equal(existsSync(ready), expected === 0);
+      if (expected === 0) assert.equal(readFileSync(ready, 'utf8'), `${process.pid}\n`);
+      // Later session_start (e.g. reload or model switch) is ignored once checked.
+      handlers.session_start({ reason: 'reload' }, { model: { provider: 'other', id: 'other' } });
+      assert.equal(failures.length, expected);
+    }
+    const target = join(dir, 'target');
+    const link = join(dir, 'link.ready');
+    writeFileSync(target, 'old');
+    symlinkSync(target, link);
+    const handlers = {}, failures = [];
+    const linkValues = new Map([['slimemold-exact-model', 'p/m'], ['slimemold-fork-ready', link]]);
+    registerExactModel(
+      { getFlag: flagName => linkValues.get(flagName), on: (eventName, fn) => { handlers[eventName] = fn; } },
+      message => { failures.push(message); },
+      { checked: false },
+    );
+    handlers.session_start({ reason: 'startup' }, { model: { provider: 'p', id: 'm' } });
+    assert.equal(failures.length, 1);
+    assert.equal(readFileSync(target, 'utf8'), 'old');
+    const idleHandlers = {}, idleFailures = [];
+    registerExactModel(
+      { getFlag: () => undefined, on: (eventName, fn) => { idleHandlers[eventName] = fn; } },
+      message => { idleFailures.push(message); },
+      { checked: false },
+    );
+    idleHandlers.session_start({ reason: 'startup' }, { model: undefined });
+    assert.equal(idleFailures.length, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

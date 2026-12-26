@@ -655,3 +655,89 @@ def test_a_fork_needs_its_options_in_order_and_one_message(tmp_path: Path, check
 def test_only_claude_has_a_form_for_a_fork(tmp_path: Path, check: object, harness: str) -> None:
     with pytest.raises(ValueError, match="invalid model or effort"):
         launcher.prepare_launch(harness, fork_args(prompt_file(tmp_path)), home=tmp_path)
+
+
+def pi_fork_args(notice: Path, session_path: Path, /, **changes: str) -> tuple[str, ...]:
+    message = changes.pop("message", FORK_MESSAGE)
+    values = {
+        "--session": str(session_path),
+        "--provider": "openrouter",
+        "--model": "anthropic/claude-opus-5-6:high",
+        "--thinking": "low",
+        "--append-system-prompt": str(notice),
+        **{f"--{name.replace('_', '-')}": value for name, value in changes.items()},
+    }
+    return (*(part for pair in values.items() for part in pair), "--", message)
+
+
+def test_a_pi_fork_opens_session_with_adapter_and_no_identity(
+    tmp_path: Path, check: object
+) -> None:
+    notice = prompt_file(tmp_path, dispatched=True)
+    session = tmp_path / f"2026-12-26T09-00-00.000Z_{SESSION.lower()}.jsonl"
+    args = pi_fork_args(notice, session)
+
+    plan = launcher.prepare_launch("pi", args, home=tmp_path)
+
+    assert plan.argv[:2] == ("pi", "-e")
+    assert Path(plan.argv[2]).parts[-3:] == ("slimemold", "adapters", "pi.ts")
+    assert plan.argv[3:] == (
+        "--slimemold-exact-model",
+        "openrouter/anthropic/claude-opus-5-6:high",
+        "--slimemold-fork-ready",
+        str(launcher.fork_ready_path(notice)),
+        *args,
+    )
+    assert (plan.role, dict(plan.identity_env), plan.dispatch_handle) == ("pi", {}, None)
+    assert (plan.native_session_id, plan.prompt_file) == (None, notice)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"session": "relative.jsonl"},
+        {"session": "/fixture/../escape.jsonl"},
+        {"session": "/fixture/not-jsonl.txt"},
+        {"session": SESSION.lower()},
+        {"provider": " "},
+        {"provider": "--bad"},
+        {"provider": "@bad"},
+        {"model": " "},
+        {"model": "--bad"},
+        {"thinking": "-low"},
+        {"append_system_prompt": "notice.md"},
+        {"append_system_prompt": "/nonexistent/notice.md"},
+        {"message": "   "},
+        {"message": "@secret.txt"},
+    ],
+)
+def test_a_pi_fork_takes_exactly_its_own_options(
+    tmp_path: Path, check: object, changes: dict[str, str]
+) -> None:
+    session = tmp_path / f"2026-12-26T09-00-00.000Z_{SESSION.lower()}.jsonl"
+    args = pi_fork_args(prompt_file(tmp_path), session, **changes)
+
+    with pytest.raises((ValueError, FileNotFoundError)):
+        launcher.prepare_launch("pi", args, home=tmp_path)
+
+
+def test_a_pi_fork_needs_its_options_in_order_and_one_message(
+    tmp_path: Path, check: object
+) -> None:
+    session = tmp_path / f"2026-12-26T09-00-00.000Z_{SESSION.lower()}.jsonl"
+    args = pi_fork_args(prompt_file(tmp_path), session)
+    reordered = (*args[:2], *args[4:6], *args[2:4], *args[6:])
+    renamed = ("--system-prompt" if arg == "--append-system-prompt" else arg for arg in args)
+
+    for wrong in (reordered, tuple(renamed), args[:-1], args[:-2], (*args, "more"), args[:2]):
+        with pytest.raises(ValueError, match="for a fork"):
+            launcher.prepare_launch("pi", wrong, home=tmp_path)
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_only_pi_accepts_the_pi_fork_form(tmp_path: Path, check: object, harness: str) -> None:
+    session = tmp_path / f"2026-12-26T09-00-00.000Z_{SESSION.lower()}.jsonl"
+    args = pi_fork_args(prompt_file(tmp_path), session)
+
+    with pytest.raises(ValueError, match="invalid model or effort"):
+        launcher.prepare_launch(harness, args, home=tmp_path)

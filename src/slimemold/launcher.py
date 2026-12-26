@@ -199,6 +199,73 @@ def _claude_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
     )
 
 
+def pi_fork_arguments(
+    session: Path, target: tuple[str, str], effort: str, notice: Path, message: str
+) -> tuple[str, ...]:
+    provider, model = target
+    return (
+        *("--session", str(session), "--provider", provider, "--model", model),
+        *("--thinking", effort, "--append-system-prompt", str(notice)),
+        *("--", message),
+    )
+
+
+def fork_ready_path(notice: Path) -> Path:
+    return notice.with_name(f"{notice.name}.ready")
+
+
+def _pi_fork(python: Path, args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+    match args:
+        case (
+            "--session",
+            session,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--thinking",
+            effort,
+            "--append-system-prompt",
+            notice,
+            "--",
+            message,
+        ) if message.strip() and not message.startswith("@"):
+            session_path = Path(session)
+            if (
+                not session.isprintable()
+                or not session_path.is_absolute()
+                or ".." in session_path.parts
+                or session_path.suffix != ".jsonl"
+            ):
+                raise ValueError("expected an absolute Pi session path for a fork")
+        case _:
+            raise ValueError(
+                "expected --session, --provider, --model, --thinking, --append-system-prompt "
+                "and a message for a fork, in this order"
+            )
+    _require_model_and_effort(provider, effort)
+    _require_model_and_effort(model, effort)
+    if provider.startswith("@"):
+        raise ValueError("invalid provider")
+    prompt = _prompt_path(notice)
+    _read_prompt(prompt, None)
+    exact = (
+        "--slimemold-exact-model",
+        f"{provider}/{model}",
+        "--slimemold-fork-ready",
+        str(fork_ready_path(prompt)),
+    )
+    return LaunchPlan(
+        "pi",
+        (*_adapter("pi", python), *exact, *args),
+        MappingProxyType({}),
+        prompt,
+        None,
+        None,
+        runtime_dir,
+    )
+
+
 def _pi(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invocation:
     match tail:
         case ("--session-id", session):
@@ -317,6 +384,8 @@ def plan_launch(
         runtime_dir = runtime_dir.resolve()
     if harness == "claude" and args and args[0] == "--resume":
         return _claude_fork(args, runtime_dir)
+    if harness == "pi" and args and args[0] == "--session":
+        return _pi_fork(python, args, runtime_dir)
     match args:
         case (model, effort, prompt_arg, *tail):
             pass

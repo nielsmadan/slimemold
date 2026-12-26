@@ -24,7 +24,14 @@ from slimemold.clock_io import child_environment
 from slimemold.files import acquire_lock, read_file, replace_file
 from slimemold.fork_pane import ForkRecord, PaneStart, allowed, pane_environment, read_record
 from slimemold.launch_records import check_directory, clock_directory
-from slimemold.launcher import StartHeld, check_start, fork_arguments, runtime_python
+from slimemold.launcher import (
+    StartHeld,
+    check_start,
+    fork_arguments,
+    fork_ready_path,
+    pi_fork_arguments,
+    runtime_python,
+)
 from slimemold.launcher_file import (
     CALLER_VARIABLES,
     TERMINAL_VARIABLES,
@@ -40,6 +47,8 @@ DIRECTORY = "fork-starts"
 SYNC_CONFIG = ".config/slimemold/config.toml"
 RECEIPT_BYTES = 1024 * 1024
 NOTICE_BYTES = 256 * 1024
+READY_BYTES = 32
+READY_PID = re.compile(rb"[1-9][0-9]{0,9}\n")
 ORIGINAL_CHARS = 100
 NAME_CHARS = 40
 LOCK_SECONDS = 30.0
@@ -49,10 +58,16 @@ SETTLE_SECONDS = 3.0
 POLL = 0.2
 # Claude runs an unknown level at its default and says nothing.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 MARK = "@slimemold_fork"
 PANES = f"#{{pane_id}} #{{pane_dead}} #{{pane_pid}} #{{{MARK}}} #{{session_name}}"
 PANE_LINE = re.compile(r"(%[0-9]+) ([01]) ([0-9]*) ([0-9a-f]{32}):([1-9][0-9]*) (.+)")
 MODEL = re.compile(r"claude-[A-Za-z0-9._-]+(\[1m\])?")
+PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:/-]{0,255}")
+SELECTOR_ID = re.compile(r"[A-Za-z0-9@][A-Za-z0-9_.@:/-]{0,255}")
+PI_SESSION_FILE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}[.-]\d{3}Z_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"
+)
 RECEIPT_FIELDS = (
     "version",
     "operation_id",
@@ -103,6 +118,24 @@ class Receipt:
     cwd: Path
     model: str
     digest: str
+    harness: str = "claude-code"
+    provider: str = "anthropic"
+    native_path: Path = Path()
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    receipt_harness: str
+    launcher_harness: str
+    label: str
+    home_variable: str
+    process_name: str
+    efforts: tuple[str, ...]
+    needs_ready: bool
+    valid_provider: Callable[[str], bool]
+    valid_model: Callable[[str], bool]
+    valid_native: Callable[[Path, Path, str, Path], bool]
+    arguments: Callable[[Receipt, str, Path, str], tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -126,13 +159,17 @@ class ForkPane:
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     fork = commands.add_parser("fork", help="start a session that was forked from another one")
     actions = fork.add_subparsers(dest="fork_action", required=True)
-    start = actions.add_parser(
-        "start",
-        help="start the forked Claude session of the receipt on standard input in a tmux pane",
+    start_help = (
+        "start the forked Claude or Pi session of the receipt on standard input in a tmux pane"
     )
+    start = actions.add_parser("start", help=start_help, description=start_help)
     start.add_argument("--original", required=True, help="name of the session that was forked")
     start.add_argument(
-        "--effort", required=True, choices=EFFORTS, help="Claude's effort level for the fork"
+        "--effort",
+        required=True,
+        help=(
+            f"effort level for the fork (Claude: {', '.join(EFFORTS)}; Pi: {', '.join(PI_EFFORTS)})"
+        ),
     )
     start.add_argument(
         "--notice-file",
@@ -160,6 +197,80 @@ def project_folder(cwd: Path) -> str:
     return re.sub(r"[^a-zA-Z0-9]", "-", unicodedata.normalize("NFC", str(cwd)))
 
 
+def pi_project_folder(cwd: Path) -> str:
+    return f"--{re.sub(r'[/\\\\:]', '-', re.sub(r'^[/\\\\]+', '', str(cwd)))}--"
+
+
+def _claude_native_matches(home: Path, cwd: Path, session: str, native: Path) -> bool:
+    return native == home / "projects" / project_folder(cwd) / f"{session}.jsonl"
+
+
+def _pi_native_matches(home: Path, cwd: Path, session: str, native: Path) -> bool:
+    return (
+        native.parent == home / "sessions" / pi_project_folder(cwd)
+        and PI_SESSION_FILE.fullmatch(native.name) is not None
+        and native.name.endswith(f"_{session}.jsonl")
+    )
+
+
+def _claude_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
+    return fork_arguments(receipt.session, receipt.model, effort, notice, message)
+
+
+def _pi_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
+    return pi_fork_arguments(
+        receipt.native_path, (receipt.provider, receipt.model), effort, notice, message
+    )
+
+
+HARNESSES: Mapping[str, HarnessSpec] = {
+    "claude-code": HarnessSpec(
+        receipt_harness="claude-code",
+        launcher_harness="claude",
+        label="Claude",
+        home_variable="CLAUDE_CONFIG_DIR",
+        process_name="claude",
+        efforts=EFFORTS,
+        needs_ready=False,
+        valid_provider=lambda provider: provider == "anthropic",
+        valid_model=lambda model: MODEL.fullmatch(model) is not None,
+        valid_native=_claude_native_matches,
+        arguments=_claude_args,
+    ),
+    "pi": HarnessSpec(
+        receipt_harness="pi",
+        launcher_harness="pi",
+        label="Pi",
+        home_variable="PI_CODING_AGENT_DIR",
+        process_name="pi",
+        efforts=PI_EFFORTS,
+        needs_ready=True,
+        valid_provider=lambda provider: PROVIDER_ID.fullmatch(provider) is not None,
+        valid_model=lambda model: SELECTOR_ID.fullmatch(model) is not None,
+        valid_native=_pi_native_matches,
+        arguments=_pi_args,
+    ),
+}
+LAUNCHER_HARNESSES: Mapping[str, HarnessSpec] = {
+    spec.launcher_harness: spec for spec in HARNESSES.values()
+}
+
+
+def _valid_omitted(items: list[object]) -> bool:
+    return all(isinstance(item, str) for item in items)
+
+
+def _valid_hidden(items: list[object]) -> bool:
+    return all(
+        isinstance(item, dict)
+        and set(item) == {"kind", "count"}
+        and isinstance(item["kind"], str)
+        and type(item["count"]) is int
+        and item["count"] >= 0
+        for item in items
+    )
+
+
 def parse_receipt(raw: bytes) -> Receipt:
     data = json.loads(raw, object_pairs_hook=unique_fields)
     match data:
@@ -167,29 +278,39 @@ def parse_receipt(raw: bytes) -> Receipt:
             "version": 1,
             "status": "created" | "already_created",
             "operation_id": str(operation),
-            "harness": "claude-code",
+            "harness": str(harness),
             "session_id": str(session),
-            "destination_provider": "anthropic",
+            "destination_provider": str(provider),
             "destination_model": str(model),
-            "omitted_setup": list(),
-            "hidden_context": list(),
+            "omitted_setup": list(omitted),
+            "hidden_context": list(hidden),
         } if (
             type(data["version"]) is int
+            and harness in HARNESSES
             and re.fullmatch(r"[0-9a-f]{32}", operation)
             and str(UUID(session)) == session
-            and MODEL.fullmatch(model)
+            and _valid_omitted(omitted)
+            and _valid_hidden(hidden)
         ):
+            spec = HARNESSES[harness]
+            if not (spec.valid_provider(provider) and spec.valid_model(model)):
+                raise ValueError("not a complete receipt")
             home, cwd, native = (
                 canonical(data[key]) for key in ("destination_home", "cwd", "native_path")
             )
         case _:
             raise ValueError("not a complete receipt")
-    placed = home / "projects" / project_folder(cwd) / f"{session}.jsonl"
-    if not (home.is_dir() and cwd.is_dir() and native.is_file() and native == placed):
+    if not (
+        home.is_dir()
+        and cwd.is_dir()
+        and native.is_file()
+        and spec.valid_native(home, cwd, session, native)
+    ):
         raise ValueError("the receipt's paths do not match")
     # Ringleader reports the same fork as `already_created` when it is asked again.
     bound = json.dumps({key: data[key] for key in RECEIPT_FIELDS}, sort_keys=True)
-    return Receipt(operation, session, home, cwd, model, hashlib.sha256(bound.encode()).hexdigest())
+    digest = hashlib.sha256(bound.encode()).hexdigest()
+    return Receipt(operation, session, home, cwd, model, digest, harness, provider, native)
 
 
 def read_receipt(stream: BinaryIO) -> Receipt:
@@ -201,9 +322,20 @@ def read_receipt(stream: BinaryIO) -> Receipt:
     except (*RECORD_ERRORS, KeyError):
         raise Refused(
             "invalid_receipt",
-            "expected a complete version 1 receipt of a forked Claude session whose folders and "
-            "session file exist and belong together",
+            "expected a complete version 1 receipt of a forked Claude or Pi session whose folders "
+            "and session file exist and belong together",
         ) from None
+
+
+def check_effort(receipt: Receipt, options: Options) -> None:
+    spec = HARNESSES[receipt.harness]
+    if options.effort not in spec.efforts:
+        allowed_levels = ", ".join(spec.efforts)
+        raise Refused(
+            "invalid_request",
+            f"--effort: expected one of {allowed_levels} for {spec.label}",
+            2,
+        )
 
 
 def read_options(args: argparse.Namespace, env: Mapping[str, str], account: Path) -> Options:
@@ -443,7 +575,8 @@ class Ready:
     path: str
 
 
-def ready(config: Path, server: Server, home: Path) -> Ready:
+def ready(config: Path, server: Server, home: Path, harness: str = "claude") -> Ready:
+    spec = LAUNCHER_HARNESSES[harness]
     account = service_home()
     prefix = Path(sys.prefix).resolve()
     try:
@@ -453,7 +586,7 @@ def ready(config: Path, server: Server, home: Path) -> Ready:
         raise held(error) from None
     file = launcher_file(config, account)
     try:
-        started = launch.Launch(python, account, config, file, "claude")
+        started = launch.Launch(python, account, config, file, spec.launcher_harness)
         profile = started.profile
         secret_names = (*profile.required_secrets, *profile.optional_secrets)
         wanted = (
@@ -461,37 +594,40 @@ def ready(config: Path, server: Server, home: Path) -> Ready:
             *(() if file.injector else secret_names),
         )
         names = tuple(name for name in wanted if allowed(name, wanted))
-        env = pane_environment(global_environment(server), names, str(home))
+        env = pane_environment(global_environment(server), names, str(home), spec.home_variable)
         launch.harness_home(started, env)
         path = launch.process_environment(started, env)["PATH"]
-        launch.require_programs("claude", path)
+        launch.require_programs(spec.launcher_harness, path)
         if file.injector is None:
-            launch.secrets(started, "claude", env)
+            launch.secrets(started, spec.launcher_harness, env)
     except LAUNCHER_ERRORS as error:
         raise unusable_launcher(error) from None
     return Ready(python, names, path)
 
 
 def plan_pane(receipt: Receipt, options: Options, server: Server, notice: Path) -> PaneStart:
-    checked = ready(options.config, server, receipt.home)
-    arguments = fork_arguments(
-        receipt.session, receipt.model, options.effort, notice, options.message
-    )
+    spec = HARNESSES[receipt.harness]
+    checked = ready(options.config, server, receipt.home, spec.launcher_harness)
+    arguments = spec.arguments(receipt, options.effort, notice, options.message)
     module = ("-I", "-m", "slimemold.launch", "--config", str(options.config))
-    command = (str(checked.python), *module, "claude", *arguments)
-    return PaneStart(str(receipt.home), str(receipt.cwd), command, checked.names)
+    command = (str(checked.python), *module, spec.launcher_harness, *arguments)
+    return PaneStart(
+        str(receipt.home), str(receipt.cwd), command, checked.names, spec.home_variable
+    )
 
 
 def no_server(socket: Path) -> Refused:
     return Refused("tmux_unavailable", f"no tmux server runs at {socket}")
 
 
-def launch_path(config: Path, socket: Path, home: Path, env: Mapping[str, str]) -> str:
+def launch_path(
+    config: Path, socket: Path, home: Path, env: Mapping[str, str], harness: str = "claude"
+) -> str:
     try:
         server = running_server(socket, env)
         if server is None:
             raise no_server(socket)
-        return ready(config, server, home).path
+        return ready(config, server, home, harness).path
     except (*RECORD_ERRORS, subprocess.SubprocessError):
         raise Refused("tmux_unavailable", f"tmux at {socket} could not be used") from None
 
@@ -510,8 +646,12 @@ def open_pane(server: Server, name: str, mark: str, record: Path) -> None:
     )
 
 
+def notice_path(directory: Path, receipt: Receipt) -> Path:
+    return directory / f"{receipt.operation}.notice.md"
+
+
 def write_record(directory: Path, receipt: Receipt, options: Options, server: Server) -> ForkRecord:
-    notice = directory / f"{receipt.operation}.notice.md"
+    notice = notice_path(directory, receipt)
     record = ForkRecord(
         receipt.digest,
         str(server.socket),
@@ -540,36 +680,65 @@ def failed_start() -> Refused:
     )
 
 
-def claudes(root: int) -> dict[tuple[int, datetime], timedelta]:
+def harness_processes(root: int, name: str) -> dict[tuple[int, datetime], timedelta]:
     table = processes()
     now = datetime.now(UTC)
     return {
         (pid, process.start): now - process.start
         for pid, process in table.items()
-        if Path(process.executable).name == "claude" and root in ancestors(pid, table)
+        if Path(process.executable).name == name and root in ancestors(pid, table)
     }
 
 
-def await_claude(
-    server: Server, record: ForkRecord, pane: ForkPane, sleep: Callable[[float], None]
+def _ready_pid(path: Path) -> int | None:
+    try:
+        raw = read_file(path, READY_BYTES, follow=False)
+    except OSError:
+        return None
+    if raw is None or READY_PID.fullmatch(raw) is None:
+        return None
+    return int(raw)
+
+
+@dataclass(frozen=True)
+class RunningCheck:
+    spec: HarnessSpec = HARNESSES["claude-code"]
+    ready: Path | None = None
+
+
+def await_harness(
+    server: Server,
+    record: ForkRecord,
+    pane: ForkPane,
+    sleep: Callable[[float], None],
+    check: RunningCheck = RunningCheck(),
 ) -> None:
     since = time.monotonic()
     deadline = since + START_SECONDS
     seen: Collection[tuple[int, datetime]] = ()
     while True:
-        found = claudes(pane.root)
+        found = harness_processes(pane.root, check.spec.process_name)
+        if check.ready is not None:
+            pid = _ready_pid(check.ready)
+            found = {item: age for item, age in found.items() if item[0] == pid}
         only_pane(server, record, failed_start())
         now = time.monotonic()
-        stayed = any(claude in found for claude in seen)
+        stayed = any(item in found for item in seen)
         if any(age.total_seconds() >= START_SECONDS for age in found.values()):
             return
         if stayed and now - since >= SETTLE_SECONDS:
             return
         if not stayed:
             if now >= deadline:
-                raise ValueError("Claude did not stay in the fork's pane")
+                raise ValueError(f"{check.spec.label} did not stay in the fork's pane")
             seen, since = found, now
         sleep(POLL)
+
+
+def await_claude(
+    server: Server, record: ForkRecord, pane: ForkPane, sleep: Callable[[float], None]
+) -> None:
+    await_harness(server, record, pane, sleep)
 
 
 def keep_no_longer(server: Server, pane: ForkPane) -> None:
@@ -606,11 +775,14 @@ def pane_of(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
 
 
 def start(receipt: Receipt, options: Options, env: Mapping[str, str]) -> dict[str, object]:
+    check_effort(receipt, options)
+    spec = HARNESSES[receipt.harness]
     directory = private_directory(service_home())
+    ready_file = fork_ready_path(notice_path(directory, receipt)) if spec.needs_ready else None
     try:
         with start_lock(directory):
             status, server, record, pane = placed(directory, receipt, options, env)
-        await_claude(server, record, pane, time.sleep)
+        await_harness(server, record, pane, time.sleep, RunningCheck(spec, ready_file))
         keep_no_longer(server, pane)
     except BlockingIOError:
         raise Refused("busy", "another fork is being started; try again") from None
