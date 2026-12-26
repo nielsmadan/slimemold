@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from conftest import REAL_TOOLS, assert_uncalled
-from slimemold.alerts import Alert, send
+from slimemold.diagnostics.alerts import Alert, send
 
 
 def test_a_call_to_a_real_tool_is_refused_and_fails_the_test(refusing_tools: Path) -> None:

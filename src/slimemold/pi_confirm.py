@@ -1,26 +1,7 @@
-import json
-import os
-import sys
+# thin compatibility shim; canonical module lives in a workflow package
+from slimemold.adapters.pi.pi_confirm import main
 
-from slimemold.bindings import binding_store
-from slimemold.self_exit import caller, processes
-
-
-def main() -> None:
-    owner = caller(binding_store(os.environ), os.getpid(), processes())
-    if owner.harness != "pi" or owner.pid != os.getppid():
-        sys.exit("not invoked by the bound Pi runtime")
-    print(
-        json.dumps(
-            {
-                "pid": owner.pid,
-                "session": owner.session,
-                "agent": owner.agent,
-                "start": owner.start.isoformat(),
-            }
-        )
-    )
-
+__all__ = ["main"]
 
 if __name__ == "__main__":
     main()

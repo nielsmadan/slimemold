@@ -35,107 +35,129 @@ workflow call, covered by `tests/test_release.py`.
 
 ## Layout
 
-- `src/slimemold/`: the CLI. `cli.py` dispatches; `sync.py` renders launch entries; `tick.py`,
-  `schedule.py`, `journal.py` and `clock_io.py` are the clock; `nudge.py`; `store.py` is the
-  append-only run history (`history.sqlite3`); `health.py` and `selfcheck.py` produce the
-  contract documents; `service_policy.py` reads `/etc/slimemold/clock.toml` and the pause marker.
-  `recipient_list.py` is the only reader of who the clock may message: an installed
-  `recipients.toml`, else the sync config's key; a damaged file raises and never falls back.
-  A service run is bounded by `ceiling()`: the administrator's list, or without one the installed
-  file, which must then exist. A policy without a list leaves `administrator_list` `None`,
-  which never means "no limit".
-  `alerts.py` words the alerts and runs the room's sender. `alert_copies.py` decides which agent gets a
-  copy of a fault alert and remembers it (`alert-copies.json`): every place that sends a fault to the
-  room also adds it to the run's `faults` list, which it is handed, and `copy_faults` in `cli.py`
-  sends the copies once the run is recorded.
-  `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
-  request list, the dispatch store and the session view, and only reads.
-  `usage_config.py`, `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and
-  `usage_cli.py` implement `slimemold usage refresh` and `slimemold usage report`: a timed daily
-  rule (`usage.toml`) spawns a detached bounded `rl usage daily` refresh for one closed day outside
-  notification delivery, joins `(harness, native session ID)` against `launches/` and
-  `dispatch.sqlite3`, and atomically replaces `usage-report.json` (at most 30 closed days).
-  `docs/usage-report-schema.md` pins the JSON contract.
-  `waiting.py` holds what waits for the maintainer: the poll collects it (`waiting.json`), and
-  `work` and the digest read it through the same function.
-  `recorded_sessions.py` is `sessions --recorded`: it lists sessions only from IDs Slime Mold stored
-  (launch records and the dispatch store), because its reader deletes sessions. A doubtful row is
-  left out and named in `problems`.
-  `poll.py` holds the GitHub poll's config and rules as functions over a snapshot and what was
-  remembered; `github.py` fetches the snapshot; `claims.py` records which agent a pull request
-  belongs to; `poll_memory.py` carries one run's findings into the next (`poll.json`) and queues
-  what still has to be delivered. `pull_list.py` builds the list `slimemold pulls` prints (`pulls.json`) and
-  what each pull request waits for, from the poll's snapshot and memory. `stale_pulls.py` holds the
-  rule for a stale pull request and the parking (`parked.json`), joined to that list when it is shown.
-  `poll_stale.py` decides which agent is told about which stale pull request, words the message and keeps
-  what was told (`poll-stale.json`); the sending is in `cli.py`. `poll_worker.py` decides from the dispatch snapshot whether a
-  finding belongs to a worker, reads Bellhop's receipt and keeps `poll-workers.json`;
-  `poll_worker_live.py` checks that the worker still runs and has one route;
-  `poll_worker_send.py` takes one finding through the checks, the send and the three-run rule,
-  over the commands `cli.py` hands it.
-- Fleet cycle: `cycle.py` is `cycle status`; `cycle_shutdown.py` asks every bound session to save
-  and exit and `cycle_start.py` starts them again, both over the record in `cycle_record.py`;
+`src/slimemold/` is organised into workflow packages, with thin top-level shims only for kept entry
+points (`__main__.py`, `cli.py`, `launch.py`, `launcher.py`, `antigravity_launch.py`,
+`antigravity_hook.py`, `antigravity_exit_hook.py`, `claude_host.py`, `codex_host.py`,
+`codex_tool.py`, `fork_pane.py`, `launch_records.py`, `leftover_alerts.py`, `pi_shutdown.py`,
+`pi_confirm.py`) and `adapters/pi.ts` kept in place. `tests/test_layout_rules.py` rejects any module
+or test outside these folders and enforces the acyclic cross-folder dependency rules defined in
+`scripts/layout_map.json`; `tests/test_kept_entrypoints.py` verifies every kept name on an
+installed wheel build. `scripts/migrate_layout.py` converts open branches using
+`scripts/layout_map.json`.
+
+- `src/slimemold/cli.py` and `commands/`: `cli.py` is the parser and dispatch entry point only.
+  Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
+  `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `poll.py`,
+  `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`, `resource_cli.py`, `rules.py`,
+  `usage_cli.py`).
+- `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
+  `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`, `launch_stages.py`,
+  `layout.py`, `leftover_sessions.py`, `resource_sample.py`, `self_exit.py`, `store.py`).
+  `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
+  injected argument vector, which `spores/origin_observer.py` must recognize.
+- `config/`: `sync.py` renders launch entries; `service_policy.py` reads
+  `/etc/slimemold/clock.toml` and the pause marker; `clock_install.py` discovers the installed
+  LaunchAgent; `launcher_file.py` reads the launcher TOML file; `rule_source.py` and
+  `rule_store.py` back rule sync (`commands/rules.py`). `recipient_list.py` is the only reader of
+  who the clock may message: an installed `recipients.toml`, else the sync config's key; a damaged
+  file raises and never falls back. A service run is bounded by `ceiling()`: the administrator's
+  list, or without one the installed file, which must then exist. A policy without a list leaves
+  `administrator_list` `None`, which never means "no limit".
+- `scheduler/`: `tick.py`, `schedule.py`, `journal.py`, `clock_io.py`, `nudge.py` and
+  `dm_recovery.py`.
+- `fleet_cycle/`: `cycle.py` is `cycle status`; `cycle_shutdown.py` asks every bound session to
+  save and exit and `cycle_start.py` starts them again, both over the record in `cycle_record.py`;
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request
-  from the pause marker, which the paused service tick serves; `cycle_request_start.py`
-  is the note of a served request and the steps by which the ticks after the pause start that
-  shutdown's agents once. `attach_picker.py` is the picker bare `slimemold attach` shows on a
-  terminal (ranking, key handling and rendering as functions around a thin raw-mode loop;
-  `terminal.py` keeps its numbered menu off a terminal). `attach_start.py` starts one configured
-  agent for `slimemold attach` (wired in `cli.py`) under the same caller gate and the cycle lock,
-  which it holds for the start and its wait. `cycle_force.py` is the only code that ends another
-  session by force (`cycle.forced.json`); each forced end is a `cycle-forced` event in the run history,
-  which `alerts.py` turns into a message.
-- Restart now: `restart.py` is `slimemold restart`, over the scheduled restart's own `tick.Dispatch` and the
-  forced end of `cycle_force.py`; it holds the cycle lock throughout and the tick lock for one group at a
-  time. `restart_record.py` is its record (`restart.json`), from which `tick.py` finishes a restart whose
-  command died; nothing goes into the journal's own files, so that earlier builds still read them.
-- Providers that are out: `provider_record.py` is `provider-out.json`: what is out, and which agents
-  the last render moved or left without a command. `placement.py` shares the
-  agents whose own provider is out among the others and takes plain values only; `provider_out.py`
-  renders the places under the record's lock; `provider_plan.py` words `provider status`;
-  `provider_switch.py` decides whom `provider out` and `back` restart or start, and `restart.py`
-  carries that out, with `--force` also the forced end.
-  `provider_started.py` keeps since when each entry has named which provider, which
-  tells on what a Pi session was launched; every writer of the entries goes through its `changing`.
-  `provider_return.py` lets the clock put agents back at the given time from the
-  entries of the last render; it must never read the definitions. `Services.provider_hold` is the one check whether an agent waits, and it raises when
-  the record is unreadable. `Services.request_start` makes it for every start that goes through it.
-  The resource monitor's launch and the wake for unreached messages do not: their checks in `cli.py`
-  are the only ones, and so is the one before a restart notice in `tick.py`.
-  `bellhop_reason.py` asks the installed Bellhop whether it knows `unavailable`; no other code may write
-  that key.
-- Fork capture: `session_capture.py` holds the shared session verification, private directory
-  creation, sealing, second look and `discard` (including multi-file conversations);
-  `claude_capture.py` (128 MiB), `pi_capture.py` (128 MiB, active branch walk over v3 entries) and
-  `codex_capture.py` (128 MiB, `state_5.sqlite` lookup and `history_base` chain join; refuses
-  conversations with a compressed `.zst` part) supply the harness-specific file lookup and cut
-  rules. Refusals never carry transcript content. The caller passes every harness home,
-  Antigravity's included, and a destination whose permission bits keep other users from replacing
-  the copy. The required `allow` callback runs after locating each transcript file and before
-  opening it.
-- Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
-  notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
-  option. The record is written before the pane, under one lock, so a crash leads to a refusal and
-  never to a second session. `fork_pane.py` is what the pane runs first.
-- Fork attach: `fork_attach.py` is `slimemold attach NAME --fork`: capture, Ringleader's copy, fork
-  start and attach in one call under one lock. A `.source` file beside the fork's record says which
-  agent it came from; it is how the same command finds a running fork again, and it goes when the
-  fork has ended.
-- Launcher: `launch.py` is the one route that starts a harness ([docs](docs/launcher.md));
-  `launcher_file.py` reads its TOML file, `launcher.py` holds the start check and the arguments of
-  Claude, Codex and Pi, `antigravity_profile.py` checks the Antigravity home. `launch_stages.py`
-  owns the injected argument vector, which `origin_observer.py` must recognize. `tests/launch_fixture.py`
-  runs it end to end in a disposable runtime with recorders in place of the harnesses.
-- Antigravity workers: `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured
-  attempt, `attempt_origin_idle.py` decides whether the worker is idle, and `origin_control.py` is the
-  only code that types into a worker's private terminal ([docs](docs/origin-handoff.md)).
-- Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
-  `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
+  from the pause marker, which the paused service tick serves; `cycle_request_start.py` is the note
+  of a served request and the steps by which the ticks after the pause start that shutdown's agents
+  once. `cycle_force.py` is the only code that ends another session by force (`cycle.forced.json`);
+  each forced end is a `cycle-forced` event in the run history, which `diagnostics/alerts.py` turns
+  into a message. `restart.py` is `slimemold restart`, over the scheduled restart's own
+  `tick.Dispatch` and the forced end of `cycle_force.py`; it holds the cycle lock throughout and
+  the tick lock for one group at a time. `restart_record.py` is its record (`restart.json`), from
+  which `scheduler/tick.py` finishes a restart whose command died; nothing goes into the journal's
+  own files, so that earlier builds still read them. `restart_health.py` reports restart health.
+- `providers/`: `provider_record.py` is `provider-out.json`: what is out, and which agents the last
+  render moved or left without a command. `placement.py` shares the agents whose own provider is
+  out among the others and takes plain values only; `provider_out.py` renders the places under the
+  record's lock; `provider_plan.py` words `provider status`; `provider_switch.py` decides whom
+  `provider out` and `back` restart or start, and `fleet_cycle/restart.py` carries that out, with
+  `--force` also the forced end. `provider_started.py` keeps since when each entry has named which
+  provider, which tells on what a Pi session was launched; every writer of the entries goes through
+  its `changing`. `provider_return.py` lets the clock put agents back at the given time from the
+  entries of the last render; it must never read the definitions. `Services.provider_hold` is the
+  one check whether an agent waits, and it raises when the record is unreadable.
+  `Services.request_start` makes it for every start that goes through it. The resource monitor's
+  launch and the wake for unreached messages do not: their checks in `commands/` are the only ones,
+  and so is the one before a restart notice in `scheduler/tick.py`. `bellhop_reason.py` asks the
+  installed Bellhop whether it knows `unavailable`; no other code may write that key. Subscription
+  pacing and nightly moves live alongside them (`pace.py`, `pace_config.py`, `pace_notices.py`,
+  `pace_notice_config.py`, `pace_move.py`, `pace_placement.py`).
+- `sessions/`: live sessions, attach, forks and the launcher core. `attach_picker.py` is the picker
+  bare `slimemold attach` shows on a terminal (ranking, key handling and rendering as functions
+  around a thin raw-mode loop; `terminal.py` keeps its numbered menu off a terminal).
+  `attach_start.py` starts one configured agent for `slimemold attach` (wired in
+  `commands/sessions.py`) under the same caller gate and the cycle lock, which it holds for the
+  start and its wait. `recorded_sessions.py` is `sessions --recorded`: it lists sessions only from
+  IDs Slime Mold stored (launch records and the dispatch store), because its reader deletes
+  sessions; a doubtful row is left out and named in `problems`. `session_capture.py` holds shared
+  fork capture verification, private directory creation, sealing, second look and `discard`
+  (including multi-file conversations); harness-specific lookup and cut rules live in
+  `adapters/claude/claude_capture.py` (128 MiB), `adapters/pi/pi_capture.py` (128 MiB, active
+  branch walk over v3 entries) and `adapters/codex/codex_capture.py` (128 MiB, `state_5.sqlite`
+  lookup and `history_base` chain join; refuses conversations with a compressed `.zst` part).
+  Refusals never carry transcript content; the caller passes every harness home (Antigravity's
+  included) and a protected destination, and the required `allow` callback runs after locating each
+  transcript file and before opening it. `fork_start.py` is `slimemold fork start` (record written
+  before the pane under one lock; `fork_pane.py` is what the pane runs first). `fork_attach.py` is
+  `slimemold attach NAME --fork` (capture, Ringleader's copy, fork start and attach under one lock;
+  a `.source` file beside the fork's record locates a running fork again). `launch.py` is the one
+  route that starts a harness ([docs](docs/launcher.md)), `launcher.py` holds the start check and
+  the arguments of Claude, Codex and Pi, `launch_retention.py` prunes launch records,
+  `leftover_inventory.py` inspects leftover sessions, and `private_terminal.py` manages private
+  tmux terminals. `tests/fixtures/launch_fixture.py` runs the launcher end to end in a disposable
+  runtime with recorders in place of the harnesses.
+- `spores/`: dispatch store (`dispatch.py`, `dispatch_observation.py`), `spore_levels.py`,
+  `spore_start.py`, `spore_list.py`, `accept_merges.py`, `failed_start.py`, `retirement_record.py`, the `attempt_*.py`
+  lifecycle controllers and Antigravity origin handoff (`origin_observer.py`, `origin_terminal.py`,
+  `origin_control.py` — the only code that types into a worker's private terminal;
+  `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured attempt, and
+  `attempt_origin_idle.py` decides whether the worker is idle; [docs](docs/origin-handoff.md)).
+- `reviews/`: `poll.py` holds the GitHub poll's config and rules; `github.py` fetches the snapshot;
+  `claims.py` records PR ownership; `poll_memory.py` carries findings across runs (`poll.json`);
+  `pull_list.py` builds `pulls.json`; `stale_pulls.py` holds stale-PR rules and parking
+  (`parked.json`); `poll_stale.py` words stale-PR notices (`poll-stale.json`, sent from
+  `commands/poll_rounds.py`); `poll_worker.py`, `poll_worker_live.py` and `poll_worker_send.py`
+  route worker PR findings; `poll_delivery.py`, `poll_idle.py`, `poll_stalled.py`, `poll_tasks.py`,
+  `poll_updates.py`, `stalled_probe.py`, `reviewed_merges.py`, `task_list.py` and `updates.py`
+  handle the remaining poll rounds. `work.py` builds read-only `slimemold work`; `waiting.py` holds
+  what waits for the maintainer (`waiting.json`), read by both `work` and the digest.
+- `diagnostics/`: `health.py` and `selfcheck.py` produce the contract documents; `queries.py`,
+  `trace_links.py` and `triggers.py` query run history; `alerts.py` words alerts and runs the
+  room's sender; `alert_copies.py` remembers fault alert copies (`alert-copies.json`, sent via
+  `copy_faults` in `commands/clock_jobs.py`); `leftover_alerts.py` and `leftover_coverage.py`
+  report leftover-session alerts; `digest*.py` build the daily digest; `resource_*.py` implement
+  machine resource monitoring (`commands/resource_cli.py` is its CLI); `usage_config.py`,
+  `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and `commands/usage_cli.py`
+  implement `slimemold usage refresh` and `slimemold usage report` (a timed daily rule `usage.toml`
+  spawns a detached bounded `rl usage daily` refresh for one closed day, joins
+  `(harness, native session ID)` against `launches/` and `dispatch.sqlite3`, and atomically
+  replaces `usage-report.json` with at most 30 closed days; `docs/usage-report-schema.md` pins the
+  JSON contract).
+- `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
+  `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
+  `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
+  `adapters/child_io.py`. Harness subpackages never import each other.
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist
   and example config live beside it.
-- `tests/`: pytest per module; `pi-adapter.test.mjs` and `pi-join.test.mjs` run from
-  `test_lifecycle_recovery.py` and are skipped without Node 22.18+. `pty_driver.py` runs code on a pseudo-terminal and reads the
-  screen through a small emulator that fails on any text written past the last column.
+- `tests/`: mirrors the workflow folders (`runtime/`, `scheduler/`, `config/`, `spores/`,
+  `sessions/`, `adapters/{claude,codex,pi,antigravity}/`, `fleet_cycle/`, `providers/`, `reviews/`,
+  `diagnostics/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
+  suites (`test_layout_rules.py`, `test_kept_entrypoints.py`, `test_installation_independence.py`,
+  `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
+  `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
+  skipped without Node 22.18+. `tests/fixtures/pty_driver.py` runs code on a pseudo-terminal and
+  reads the screen through a small emulator that fails on any text written past the last column.
 
 ## Conventions and gotchas
 

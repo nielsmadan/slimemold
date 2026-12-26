@@ -1,0 +1,819 @@
+{
+  "schema_version": 1,
+  "folders": [
+    "runtime",
+    "scheduler",
+    "config",
+    "spores",
+    "sessions",
+    "adapters",
+    "fleet_cycle",
+    "providers",
+    "reviews",
+    "diagnostics",
+    "commands"
+  ],
+  "adapter_subfolders": [
+    "claude",
+    "codex",
+    "pi",
+    "antigravity"
+  ],
+  "entry_points": [
+    "__init__",
+    "__main__",
+    "cli"
+  ],
+  "kept_shims": {
+    "antigravity_exit_hook": "adapters.antigravity.antigravity_exit_hook",
+    "antigravity_hook": "adapters.antigravity.antigravity_hook",
+    "antigravity_launch": "adapters.antigravity.antigravity_launch",
+    "claude_host": "adapters.claude.claude_host",
+    "codex_host": "adapters.codex.codex_host",
+    "codex_tool": "adapters.codex.codex_tool",
+    "fork_pane": "sessions.fork_pane",
+    "launch": "sessions.launch",
+    "launch_records": "runtime.launch_records",
+    "launcher": "sessions.launcher",
+    "leftover_alerts": "diagnostics.leftover_alerts",
+    "pi_confirm": "adapters.pi.pi_confirm",
+    "pi_shutdown": "adapters.pi.pi_shutdown"
+  },
+  "kept_assets": [
+    "adapters/pi.ts"
+  ],
+  "src_modules": {
+    "_build": "runtime._build",
+    "accept_merges": "spores.accept_merges",
+    "agy_transcript": "adapters.antigravity.agy_transcript",
+    "alert_copies": "diagnostics.alert_copies",
+    "alerts": "diagnostics.alerts",
+    "antigravity_ends": "adapters.antigravity.antigravity_ends",
+    "antigravity_exit_hook": "adapters.antigravity.antigravity_exit_hook",
+    "antigravity_hook": "adapters.antigravity.antigravity_hook",
+    "antigravity_launch": "adapters.antigravity.antigravity_launch",
+    "antigravity_origin": "adapters.antigravity.antigravity_origin",
+    "antigravity_profile": "adapters.antigravity.antigravity_profile",
+    "antigravity_startup": "adapters.antigravity.antigravity_startup",
+    "attach_picker": "sessions.attach_picker",
+    "attach_start": "sessions.attach_start",
+    "attempt_accept": "spores.attempt_accept",
+    "attempt_close_nudge": "spores.attempt_close_nudge",
+    "attempt_drop": "spores.attempt_drop",
+    "attempt_exit": "spores.attempt_exit",
+    "attempt_finish": "spores.attempt_finish",
+    "attempt_members": "spores.attempt_members",
+    "attempt_merges": "spores.attempt_merges",
+    "attempt_observed": "spores.attempt_observed",
+    "attempt_origin": "spores.attempt_origin",
+    "attempt_origin_acceptance": "spores.attempt_origin_acceptance",
+    "attempt_origin_claim": "spores.attempt_origin_claim",
+    "attempt_origin_exchange": "spores.attempt_origin_exchange",
+    "attempt_origin_finish": "spores.attempt_origin_finish",
+    "attempt_origin_idle": "spores.attempt_origin_idle",
+    "attempt_origin_shutdown": "spores.attempt_origin_shutdown",
+    "attempt_pulls": "spores.attempt_pulls",
+    "attempt_readiness": "spores.attempt_readiness",
+    "attempt_receipt": "spores.attempt_receipt",
+    "attempt_retain": "spores.attempt_retain",
+    "attempt_retire": "spores.attempt_retire",
+    "attempt_shutdown": "spores.attempt_shutdown",
+    "attempt_snapshot": "spores.attempt_snapshot",
+    "attempt_start": "spores.attempt_start",
+    "attempt_start_notice": "spores.attempt_start_notice",
+    "bellhop_reason": "providers.bellhop_reason",
+    "bindings": "runtime.bindings",
+    "callboard_routes": "runtime.callboard_routes",
+    "child_io": "adapters.child_io",
+    "claims": "reviews.claims",
+    "claude_capture": "adapters.claude.claude_capture",
+    "claude_hook": "adapters.claude.claude_hook",
+    "claude_host": "adapters.claude.claude_host",
+    "claude_spawn": "adapters.claude.claude_spawn",
+    "clock_install": "config.clock_install",
+    "clock_io": "scheduler.clock_io",
+    "codex_capture": "adapters.codex.codex_capture",
+    "codex_dispatch": "adapters.codex.codex_dispatch",
+    "codex_exit": "adapters.codex.codex_exit",
+    "codex_host": "adapters.codex.codex_host",
+    "codex_pane": "adapters.codex.codex_pane",
+    "codex_spawn": "adapters.codex.codex_spawn",
+    "codex_start_failure": "adapters.codex.codex_start_failure",
+    "codex_tool": "adapters.codex.codex_tool",
+    "codex_transport": "adapters.codex.codex_transport",
+    "cycle": "fleet_cycle.cycle",
+    "cycle_force": "fleet_cycle.cycle_force",
+    "cycle_gate": "fleet_cycle.cycle_gate",
+    "cycle_record": "fleet_cycle.cycle_record",
+    "cycle_request": "fleet_cycle.cycle_request",
+    "cycle_request_start": "fleet_cycle.cycle_request_start",
+    "cycle_shutdown": "fleet_cycle.cycle_shutdown",
+    "cycle_start": "fleet_cycle.cycle_start",
+    "digest": "diagnostics.digest",
+    "digest_rate_limits": "diagnostics.digest_rate_limits",
+    "digest_stalled": "diagnostics.digest_stalled",
+    "digest_tasks": "diagnostics.digest_tasks",
+    "dispatch": "spores.dispatch",
+    "dispatch_observation": "spores.dispatch_observation",
+    "dm_recovery": "scheduler.dm_recovery",
+    "events": "runtime.events",
+    "failed_start": "spores.failed_start",
+    "files": "runtime.files",
+    "fork_attach": "sessions.fork_attach",
+    "fork_pane": "sessions.fork_pane",
+    "fork_start": "sessions.fork_start",
+    "github": "reviews.github",
+    "health": "diagnostics.health",
+    "journal": "scheduler.journal",
+    "launch": "sessions.launch",
+    "launch_records": "runtime.launch_records",
+    "launch_retention": "sessions.launch_retention",
+    "launch_stages": "runtime.launch_stages",
+    "launcher": "sessions.launcher",
+    "launcher_file": "config.launcher_file",
+    "layout": "runtime.layout",
+    "leftover_alerts": "diagnostics.leftover_alerts",
+    "leftover_coverage": "diagnostics.leftover_coverage",
+    "leftover_inventory": "sessions.leftover_inventory",
+    "leftover_sessions": "runtime.leftover_sessions",
+    "nudge": "scheduler.nudge",
+    "origin_control": "spores.origin_control",
+    "origin_observer": "spores.origin_observer",
+    "origin_terminal": "spores.origin_terminal",
+    "pace": "providers.pace",
+    "pace_cli": "commands.pace_cli",
+    "pace_config": "providers.pace_config",
+    "pace_move": "providers.pace_move",
+    "pace_notice_config": "providers.pace_notice_config",
+    "pace_notices": "providers.pace_notices",
+    "pace_placement": "providers.pace_placement",
+    "pi_capture": "adapters.pi.pi_capture",
+    "pi_confirm": "adapters.pi.pi_confirm",
+    "pi_shutdown": "adapters.pi.pi_shutdown",
+    "pi_spawn": "adapters.pi.pi_spawn",
+    "placement": "providers.placement",
+    "poll": "reviews.poll",
+    "poll_delivery": "reviews.poll_delivery",
+    "poll_idle": "reviews.poll_idle",
+    "poll_memory": "reviews.poll_memory",
+    "poll_stale": "reviews.poll_stale",
+    "poll_stalled": "reviews.poll_stalled",
+    "poll_tasks": "reviews.poll_tasks",
+    "poll_updates": "reviews.poll_updates",
+    "poll_worker": "reviews.poll_worker",
+    "poll_worker_live": "reviews.poll_worker_live",
+    "poll_worker_send": "reviews.poll_worker_send",
+    "private_terminal": "sessions.private_terminal",
+    "provider_out": "providers.provider_out",
+    "provider_plan": "providers.provider_plan",
+    "provider_record": "providers.provider_record",
+    "provider_return": "providers.provider_return",
+    "provider_started": "providers.provider_started",
+    "provider_switch": "providers.provider_switch",
+    "pull_list": "reviews.pull_list",
+    "queries": "diagnostics.queries",
+    "recipient_list": "config.recipient_list",
+    "recorded_sessions": "sessions.recorded_sessions",
+    "resource_case_evidence": "diagnostics.resource_case_evidence",
+    "resource_cases": "diagnostics.resource_cases",
+    "resource_cases_store": "diagnostics.resource_cases_store",
+    "resource_cli": "commands.resource_cli",
+    "resource_delivery": "diagnostics.resource_delivery",
+    "resource_findings": "diagnostics.resource_findings",
+    "resource_history": "diagnostics.resource_history",
+    "resource_lifetime": "diagnostics.resource_lifetime",
+    "resource_owners": "diagnostics.resource_owners",
+    "resource_recorded_run": "diagnostics.resource_recorded_run",
+    "resource_sample": "runtime.resource_sample",
+    "resource_workload": "diagnostics.resource_workload",
+    "restart": "fleet_cycle.restart",
+    "restart_health": "fleet_cycle.restart_health",
+    "restart_record": "fleet_cycle.restart_record",
+    "retirement_record": "spores.retirement_record",
+    "reviewed_merges": "reviews.reviewed_merges",
+    "rule_source": "config.rule_source",
+    "rule_store": "config.rule_store",
+    "rules": "commands.rules",
+    "schedule": "scheduler.schedule",
+    "self_exit": "runtime.self_exit",
+    "selfcheck": "diagnostics.selfcheck",
+    "service_policy": "config.service_policy",
+    "session_capture": "sessions.session_capture",
+    "spore_levels": "spores.spore_levels",
+    "spore_list": "spores.spore_list",
+    "spore_start": "spores.spore_start",
+    "stale_pulls": "reviews.stale_pulls",
+    "stalled_probe": "reviews.stalled_probe",
+    "store": "runtime.store",
+    "sync": "config.sync",
+    "task_list": "reviews.task_list",
+    "terminal": "sessions.terminal",
+    "tick": "scheduler.tick",
+    "trace_links": "diagnostics.trace_links",
+    "triggers": "diagnostics.triggers",
+    "updates": "reviews.updates",
+    "usage_aggregate": "diagnostics.usage_aggregate",
+    "usage_attribution": "diagnostics.usage_attribution",
+    "usage_cli": "commands.usage_cli",
+    "usage_config": "diagnostics.usage_config",
+    "usage_runner": "diagnostics.usage_runner",
+    "waiting": "reviews.waiting",
+    "work": "reviews.work"
+  },
+  "src_prefix_rules": [
+    [
+      "pace_",
+      "providers"
+    ],
+    [
+      "spore_",
+      "spores"
+    ],
+    [
+      "usage_",
+      "diagnostics"
+    ],
+    [
+      "attempt_",
+      "spores"
+    ],
+    [
+      "resource_",
+      "diagnostics"
+    ],
+    [
+      "poll_",
+      "reviews"
+    ],
+    [
+      "provider_",
+      "providers"
+    ],
+    [
+      "cycle_",
+      "fleet_cycle"
+    ],
+    [
+      "restart_",
+      "fleet_cycle"
+    ],
+    [
+      "digest_",
+      "diagnostics"
+    ],
+    [
+      "claude_",
+      "adapters.claude"
+    ],
+    [
+      "codex_",
+      "adapters.codex"
+    ],
+    [
+      "pi_",
+      "adapters.pi"
+    ],
+    [
+      "antigravity_",
+      "adapters.antigravity"
+    ]
+  ],
+  "test_files": {
+    "claude_spore_fixture.py": "adapters/claude/claude_spore_fixture.py",
+    "cycle_wire.py": "fixtures/cycle_wire.py",
+    "dispatch_cli_fixture.py": "fixtures/dispatch_cli_fixture.py",
+    "dispatch_fixture.py": "fixtures/dispatch_fixture.py",
+    "launch_fixture.py": "fixtures/launch_fixture.py",
+    "origin_seed.py": "fixtures/origin_seed.py",
+    "pi-adapter.test.mjs": "adapters/pi/pi-adapter.test.mjs",
+    "pi-join.test.mjs": "adapters/pi/pi-join.test.mjs",
+    "pi-spore-fixture.mjs": "adapters/pi/pi-spore-fixture.mjs",
+    "poll_worker_fixture.py": "fixtures/poll_worker_fixture.py",
+    "provider_fixture.py": "fixtures/provider_fixture.py",
+    "pty_driver.py": "fixtures/pty_driver.py",
+    "rules_fixture.py": "fixtures/rules_fixture.py",
+    "test_accept_merges.py": "spores/test_accept_merges.py",
+    "test_alert_copies.py": "diagnostics/test_alert_copies.py",
+    "test_alerts.py": "diagnostics/test_alerts.py",
+    "test_antigravity_ends.py": "adapters/antigravity/test_antigravity_ends.py",
+    "test_antigravity_exit.py": "adapters/antigravity/test_antigravity_exit.py",
+    "test_antigravity_hook.py": "adapters/antigravity/test_antigravity_hook.py",
+    "test_antigravity_launch.py": "adapters/antigravity/test_antigravity_launch.py",
+    "test_antigravity_startup.py": "adapters/antigravity/test_antigravity_startup.py",
+    "test_approval_layer.py": "config/test_approval_layer.py",
+    "test_attach_picker.py": "sessions/test_attach_picker.py",
+    "test_attach_start.py": "sessions/test_attach_start.py",
+    "test_attempt_close_nudge.py": "spores/test_attempt_close_nudge.py",
+    "test_attempt_drop.py": "spores/test_attempt_drop.py",
+    "test_attempt_exit.py": "spores/test_attempt_exit.py",
+    "test_attempt_finish.py": "spores/test_attempt_finish.py",
+    "test_attempt_members.py": "spores/test_attempt_members.py",
+    "test_attempt_merges.py": "spores/test_attempt_merges.py",
+    "test_attempt_observed.py": "spores/test_attempt_observed.py",
+    "test_attempt_origin.py": "spores/test_attempt_origin.py",
+    "test_attempt_origin_claim.py": "spores/test_attempt_origin_claim.py",
+    "test_attempt_origin_finish.py": "spores/test_attempt_origin_finish.py",
+    "test_attempt_origin_shutdown.py": "spores/test_attempt_origin_shutdown.py",
+    "test_attempt_pulls.py": "spores/test_attempt_pulls.py",
+    "test_attempt_readiness.py": "spores/test_attempt_readiness.py",
+    "test_attempt_receipt.py": "spores/test_attempt_receipt.py",
+    "test_attempt_retain.py": "spores/test_attempt_retain.py",
+    "test_attempt_shutdown.py": "spores/test_attempt_shutdown.py",
+    "test_attempt_snapshot.py": "spores/test_attempt_snapshot.py",
+    "test_attempt_start.py": "spores/test_attempt_start.py",
+    "test_attempt_start_notice.py": "spores/test_attempt_start_notice.py",
+    "test_bellhop_reason.py": "providers/test_bellhop_reason.py",
+    "test_build.py": "runtime/test_build.py",
+    "test_claims.py": "reviews/test_claims.py",
+    "test_claude_capture.py": "adapters/claude/test_claude_capture.py",
+    "test_claude_shutdown.py": "adapters/claude/test_claude_shutdown.py",
+    "test_claude_spawn.py": "adapters/claude/test_claude_spawn.py",
+    "test_claude_spore.py": "adapters/claude/test_claude_spore.py",
+    "test_cli.py": "commands/test_cli.py",
+    "test_clock_install.py": "config/test_clock_install.py",
+    "test_clock_io.py": "scheduler/test_clock_io.py",
+    "test_clock_pause.py": "scheduler/test_clock_pause.py",
+    "test_close_gap.py": "spores/test_close_gap.py",
+    "test_codex_capture.py": "adapters/codex/test_codex_capture.py",
+    "test_codex_dispatch_close.py": "adapters/codex/test_codex_dispatch_close.py",
+    "test_codex_host.py": "adapters/codex/test_codex_host.py",
+    "test_codex_pane.py": "adapters/codex/test_codex_pane.py",
+    "test_codex_spawn.py": "adapters/codex/test_codex_spawn.py",
+    "test_codex_start_failure.py": "adapters/codex/test_codex_start_failure.py",
+    "test_cycle.py": "fleet_cycle/test_cycle.py",
+    "test_cycle_cli.py": "fleet_cycle/test_cycle_cli.py",
+    "test_cycle_force.py": "fleet_cycle/test_cycle_force.py",
+    "test_cycle_gate.py": "fleet_cycle/test_cycle_gate.py",
+    "test_cycle_record.py": "fleet_cycle/test_cycle_record.py",
+    "test_cycle_request.py": "fleet_cycle/test_cycle_request.py",
+    "test_cycle_request_start.py": "fleet_cycle/test_cycle_request_start.py",
+    "test_cycle_shutdown.py": "fleet_cycle/test_cycle_shutdown.py",
+    "test_cycle_start.py": "fleet_cycle/test_cycle_start.py",
+    "test_diagnosis.py": "spores/test_diagnosis.py",
+    "test_digest.py": "diagnostics/test_digest.py",
+    "test_digest_stalled.py": "diagnostics/test_digest_stalled.py",
+    "test_digest_standing.py": "diagnostics/test_digest_standing.py",
+    "test_digest_tasks.py": "diagnostics/test_digest_tasks.py",
+    "test_dispatch.py": "spores/test_dispatch.py",
+    "test_dispatch_attempt.py": "spores/test_dispatch_attempt.py",
+    "test_dm_recovery.py": "scheduler/test_dm_recovery.py",
+    "test_fork_attach.py": "sessions/test_fork_attach.py",
+    "test_fork_start.py": "sessions/test_fork_start.py",
+    "test_github.py": "reviews/test_github.py",
+    "test_harness_change.py": "fleet_cycle/test_harness_change.py",
+    "test_health.py": "diagnostics/test_health.py",
+    "test_ignored_status.py": "reviews/test_ignored_status.py",
+    "test_launch.py": "sessions/test_launch.py",
+    "test_launch_adapters.py": "sessions/test_launch_adapters.py",
+    "test_launch_records.py": "runtime/test_launch_records.py",
+    "test_launch_retention.py": "sessions/test_launch_retention.py",
+    "test_launch_stages.py": "runtime/test_launch_stages.py",
+    "test_launcher.py": "sessions/test_launcher.py",
+    "test_leftover_alerts.py": "diagnostics/test_leftover_alerts.py",
+    "test_leftover_coverage.py": "diagnostics/test_leftover_coverage.py",
+    "test_leftover_sessions.py": "runtime/test_leftover_sessions.py",
+    "test_lifecycle_recovery.py": "adapters/test_lifecycle_recovery.py",
+    "test_managed_origin_exit.py": "spores/test_managed_origin_exit.py",
+    "test_managed_origin_start.py": "spores/test_managed_origin_start.py",
+    "test_merged_finish.py": "spores/test_merged_finish.py",
+    "test_nudge.py": "scheduler/test_nudge.py",
+    "test_origin_control.py": "spores/test_origin_control.py",
+    "test_origin_observer.py": "spores/test_origin_observer.py",
+    "test_origin_observer_cleanup.py": "spores/test_origin_observer_cleanup.py",
+    "test_origin_observer_guards.py": "spores/test_origin_observer_guards.py",
+    "test_origin_terminal.py": "spores/test_origin_terminal.py",
+    "test_pace.py": "providers/test_pace.py",
+    "test_pace_cli.py": "commands/test_pace_cli.py",
+    "test_pace_move.py": "providers/test_pace_move.py",
+    "test_pace_notices.py": "providers/test_pace_notices.py",
+    "test_pace_placement.py": "providers/test_pace_placement.py",
+    "test_pi_capture.py": "adapters/pi/test_pi_capture.py",
+    "test_pi_spore.py": "adapters/pi/test_pi_spore.py",
+    "test_placement.py": "providers/test_placement.py",
+    "test_policy.py": "config/test_policy.py",
+    "test_poll.py": "reviews/test_poll.py",
+    "test_poll_cancelled.py": "reviews/test_poll_cancelled.py",
+    "test_poll_cli.py": "reviews/test_poll_cli.py",
+    "test_poll_delivery.py": "reviews/test_poll_delivery.py",
+    "test_poll_idle.py": "reviews/test_poll_idle.py",
+    "test_poll_memory.py": "reviews/test_poll_memory.py",
+    "test_poll_send.py": "reviews/test_poll_send.py",
+    "test_poll_stale.py": "reviews/test_poll_stale.py",
+    "test_poll_stalled.py": "reviews/test_poll_stalled.py",
+    "test_poll_tasks.py": "reviews/test_poll_tasks.py",
+    "test_poll_updates.py": "reviews/test_poll_updates.py",
+    "test_poll_withheld.py": "reviews/test_poll_withheld.py",
+    "test_poll_worker.py": "reviews/test_poll_worker.py",
+    "test_provider_apply.py": "providers/test_provider_apply.py",
+    "test_provider_command.py": "providers/test_provider_command.py",
+    "test_provider_out.py": "providers/test_provider_out.py",
+    "test_provider_return.py": "providers/test_provider_return.py",
+    "test_provider_started.py": "providers/test_provider_started.py",
+    "test_pull_list.py": "reviews/test_pull_list.py",
+    "test_pulls_cli.py": "reviews/test_pulls_cli.py",
+    "test_queries.py": "diagnostics/test_queries.py",
+    "test_recipient_list.py": "config/test_recipient_list.py",
+    "test_recorded_sessions.py": "sessions/test_recorded_sessions.py",
+    "test_resource_case_capacity.py": "diagnostics/test_resource_case_capacity.py",
+    "test_resource_cases.py": "diagnostics/test_resource_cases.py",
+    "test_resource_cli.py": "commands/test_resource_cli.py",
+    "test_resource_delivery.py": "diagnostics/test_resource_delivery.py",
+    "test_resource_history.py": "diagnostics/test_resource_history.py",
+    "test_resource_lifetime.py": "diagnostics/test_resource_lifetime.py",
+    "test_resource_owners.py": "diagnostics/test_resource_owners.py",
+    "test_resource_recorded_run.py": "diagnostics/test_resource_recorded_run.py",
+    "test_resource_sample.py": "runtime/test_resource_sample.py",
+    "test_resource_workload.py": "diagnostics/test_resource_workload.py",
+    "test_restart.py": "fleet_cycle/test_restart.py",
+    "test_reviewed_merges.py": "reviews/test_reviewed_merges.py",
+    "test_rules.py": "commands/test_rules.py",
+    "test_schedule.py": "scheduler/test_schedule.py",
+    "test_self_exit.py": "runtime/test_self_exit.py",
+    "test_selfcheck.py": "diagnostics/test_selfcheck.py",
+    "test_spore_answer.py": "spores/test_spore_answer.py",
+    "test_spore_finish.py": "spores/test_spore_finish.py",
+    "test_spore_levels.py": "spores/test_spore_levels.py",
+    "test_spore_list.py": "spores/test_spore_list.py",
+    "test_spore_start.py": "spores/test_spore_start.py",
+    "test_stale_pulls.py": "reviews/test_stale_pulls.py",
+    "test_store.py": "runtime/test_store.py",
+    "test_sync.py": "config/test_sync.py",
+    "test_terminal.py": "sessions/test_terminal.py",
+    "test_terminal_spores.py": "sessions/test_terminal_spores.py",
+    "test_tick.py": "scheduler/test_tick.py",
+    "test_timing.py": "scheduler/test_timing.py",
+    "test_updates.py": "reviews/test_updates.py",
+    "test_usage_aggregate.py": "diagnostics/test_usage_aggregate.py",
+    "test_usage_attribution.py": "diagnostics/test_usage_attribution.py",
+    "test_usage_cli.py": "commands/test_usage_cli.py",
+    "test_usage_config.py": "diagnostics/test_usage_config.py",
+    "test_usage_runner.py": "diagnostics/test_usage_runner.py",
+    "test_waiting.py": "reviews/test_waiting.py",
+    "test_waiting_snooze.py": "reviews/test_waiting_snooze.py",
+    "test_work.py": "reviews/test_work.py"
+  },
+  "test_prefix_rules": [
+    [
+      "test_pace_",
+      "providers"
+    ],
+    [
+      "test_spore_",
+      "spores"
+    ],
+    [
+      "test_usage_",
+      "diagnostics"
+    ],
+    [
+      "test_attempt_",
+      "spores"
+    ],
+    [
+      "test_resource_",
+      "diagnostics"
+    ],
+    [
+      "test_poll_",
+      "reviews"
+    ],
+    [
+      "test_provider_",
+      "providers"
+    ],
+    [
+      "test_cycle_",
+      "fleet_cycle"
+    ],
+    [
+      "test_restart_",
+      "fleet_cycle"
+    ],
+    [
+      "test_digest_",
+      "diagnostics"
+    ],
+    [
+      "test_claude_",
+      "adapters/claude"
+    ],
+    [
+      "test_codex_",
+      "adapters/codex"
+    ],
+    [
+      "test_pi_",
+      "adapters/pi"
+    ],
+    [
+      "test_antigravity_",
+      "adapters/antigravity"
+    ]
+  ],
+  "root_tests": [
+    "conftest.py",
+    "test_installation_independence.py",
+    "test_kept_entrypoints.py",
+    "test_layout_rules.py",
+    "test_release.py",
+    "test_tool_isolation.py"
+  ],
+  "allowed_deps": {
+    "runtime": [],
+    "scheduler": [
+      "runtime"
+    ],
+    "config": [
+      "runtime",
+      "scheduler"
+    ],
+    "spores": [
+      "runtime",
+      "scheduler",
+      "config"
+    ],
+    "sessions": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores"
+    ],
+    "adapters": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores",
+      "sessions"
+    ],
+    "fleet_cycle": [
+      "runtime",
+      "scheduler",
+      "config",
+      "sessions",
+      "adapters"
+    ],
+    "providers": [
+      "runtime",
+      "scheduler",
+      "config",
+      "sessions",
+      "fleet_cycle"
+    ],
+    "reviews": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores",
+      "sessions",
+      "providers"
+    ],
+    "diagnostics": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores",
+      "sessions",
+      "fleet_cycle",
+      "providers",
+      "reviews"
+    ],
+    "commands": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores",
+      "sessions",
+      "adapters",
+      "fleet_cycle",
+      "providers",
+      "reviews",
+      "diagnostics"
+    ]
+  },
+  "allowed_exceptions": [
+    [
+      "spores.accept_merges",
+      "reviews.claims"
+    ],
+    [
+      "spores.accept_merges",
+      "reviews.poll"
+    ],
+    [
+      "sessions.attach_start",
+      "fleet_cycle.cycle_record"
+    ],
+    [
+      "sessions.attach_start",
+      "fleet_cycle.cycle_start"
+    ],
+    [
+      "spores.attempt_accept",
+      "reviews.claims"
+    ],
+    [
+      "spores.attempt_finish",
+      "reviews.claims"
+    ],
+    [
+      "spores.attempt_merges",
+      "reviews.claims"
+    ],
+    [
+      "spores.attempt_merges",
+      "reviews.poll"
+    ],
+    [
+      "spores.attempt_observed",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "spores.attempt_origin_claim",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "spores.attempt_origin_claim",
+      "reviews.claims"
+    ],
+    [
+      "spores.attempt_origin_claim",
+      "reviews.poll"
+    ],
+    [
+      "spores.attempt_origin_exchange",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "spores.attempt_origin_idle",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "spores.attempt_pulls",
+      "reviews.claims"
+    ],
+    [
+      "spores.attempt_pulls",
+      "reviews.github"
+    ],
+    [
+      "spores.attempt_pulls",
+      "reviews.poll"
+    ],
+    [
+      "spores.attempt_retain",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "spores.attempt_start",
+      "adapters.codex.codex_start_failure"
+    ],
+    [
+      "spores.attempt_start",
+      "adapters.codex.codex_transport"
+    ],
+    [
+      "spores.attempt_start_notice",
+      "adapters.antigravity.agy_transcript"
+    ],
+    [
+      "scheduler.clock_io",
+      "adapters.codex.codex_exit"
+    ],
+    [
+      "scheduler.clock_io",
+      "providers.provider_record"
+    ],
+    [
+      "scheduler.dm_recovery",
+      "diagnostics.alerts"
+    ],
+    [
+      "scheduler.dm_recovery",
+      "adapters.codex.codex_exit"
+    ],
+    [
+      "sessions.fork_attach",
+      "adapters.claude.claude_capture"
+    ],
+    [
+      "sessions.fork_attach",
+      "adapters.codex.codex_capture"
+    ],
+    [
+      "sessions.fork_attach",
+      "adapters.pi.pi_capture"
+    ],
+    [
+      "sessions.fork_start",
+      "adapters.antigravity.antigravity_origin"
+    ],
+    [
+      "scheduler.journal",
+      "adapters.codex.codex_exit"
+    ],
+    [
+      "sessions.launch",
+      "adapters.antigravity.antigravity_launch"
+    ],
+    [
+      "sessions.launch",
+      "adapters.antigravity.antigravity_profile"
+    ],
+    [
+      "sessions.launch",
+      "adapters.antigravity.antigravity_startup"
+    ],
+    [
+      "sessions.launcher",
+      "adapters.codex.codex_host"
+    ],
+    [
+      "spores.origin_control",
+      "sessions.private_terminal"
+    ],
+    [
+      "spores.origin_observer",
+      "adapters.antigravity.antigravity_origin"
+    ],
+    [
+      "spores.origin_observer",
+      "adapters.codex.codex_transport"
+    ],
+    [
+      "spores.origin_observer",
+      "sessions.private_terminal"
+    ],
+    [
+      "spores.origin_terminal",
+      "adapters.codex.codex_transport"
+    ],
+    [
+      "spores.origin_terminal",
+      "sessions.private_terminal"
+    ],
+    [
+      "reviews.poll_stale",
+      "diagnostics.alerts"
+    ],
+    [
+      "reviews.poll_stalled",
+      "diagnostics.alerts"
+    ],
+    [
+      "providers.pace",
+      "diagnostics.alerts"
+    ],
+    [
+      "providers.pace",
+      "reviews.task_list"
+    ],
+    [
+      "providers.pace_config",
+      "reviews.task_list"
+    ],
+    [
+      "spores.spore_levels",
+      "providers.pace"
+    ],
+    [
+      "spores.spore_levels",
+      "providers.pace_config"
+    ],
+    [
+      "spores.spore_levels",
+      "providers.provider_record"
+    ],
+    [
+      "spores.spore_start",
+      "adapters.claude.claude_spawn"
+    ],
+    [
+      "spores.spore_start",
+      "adapters.codex.codex_spawn"
+    ],
+    [
+      "spores.spore_start",
+      "adapters.pi.pi_spawn"
+    ],
+    [
+      "spores.spore_start",
+      "providers.provider_out"
+    ],
+    [
+      "spores.spore_start",
+      "providers.provider_record"
+    ],
+    [
+      "scheduler.tick",
+      "adapters.codex.codex_exit"
+    ],
+    [
+      "reviews.waiting",
+      "diagnostics.alerts"
+    ],
+    [
+      "reviews.waiting",
+      "diagnostics.health"
+    ]
+  ]
+}

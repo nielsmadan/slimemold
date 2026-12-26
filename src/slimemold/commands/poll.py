@@ -1,0 +1,761 @@
+import argparse
+import contextlib
+import json
+import os
+import sys
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, replace
+from functools import partial
+from pathlib import Path
+
+from slimemold.commands import common as _common
+from slimemold.commands import poll_rounds as _poll_rounds
+from slimemold.commands import spores as _spores
+from slimemold.config import recipient_list, service_policy
+from slimemold.config.sync import load_settings
+from slimemold.diagnostics.alerts import (
+    Alert,
+)
+from slimemold.diagnostics.alerts import lock as alerts_lock
+from slimemold.diagnostics.digest import (
+    load_progress,
+)
+from slimemold.reviews import claims as pull_claims
+from slimemold.reviews import (
+    poll_memory,
+    poll_updates,
+    poll_worker,
+    pull_list,
+    reviewed_merges,
+    stale_pulls,
+    task_list,
+    updates,
+    waiting,
+)
+from slimemold.reviews.github import TIMEOUT as GITHUB_TIMEOUT
+from slimemold.reviews.github import (
+    Requests,
+    Unreachable,
+    fetch,
+    fetch_with_updates,
+    review_requests,
+    token_for,
+)
+from slimemold.reviews.poll import Repo as PollRepo
+from slimemold.reviews.poll import Settings as PollSettings
+from slimemold.reviews.poll import (
+    Snapshot,
+    describe,
+    resolve_cancelled,
+    status_unread_line,
+    survey,
+    watched,
+)
+from slimemold.reviews.poll import load_settings as load_poll
+from slimemold.reviews.poll_memory import Reader, advance
+from slimemold.runtime.events import STDOUT, Sink, printable, stamp
+from slimemold.scheduler.clock_io import (
+    Services,
+)
+from slimemold.scheduler.schedule import Job
+from slimemold.spores import (
+    attempt_pulls,
+)
+
+
+def add_poll(
+    commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
+) -> None:
+    poll = commands.add_parser(
+        "poll", help="tell agents what the fleet's pull requests and main branches call for"
+    )
+    poll.add_argument(
+        "--as-clock",
+        action="store_true",
+        help="use the provisioned scheduler sender and configured recipient allowlist",
+    )
+    poll.add_argument(
+        "--apply", action="store_true", help="remember and send; default previews what stands now"
+    )
+    poll.add_argument("--config", type=Path, help="poll config (interactive only)")
+    pulls = commands.add_parser(
+        "pulls", help="list the pull requests the poll last read, and what each waits for"
+    )
+    pulls.add_argument("--json", action="store_true", help="print one JSON document (always on)")
+    pulls.add_argument(
+        "--as-clock", action="store_true", help="read the clock's own config and state"
+    )
+    pulls.add_argument("--config", type=Path, help="poll config (interactive only)")
+    pr = commands.add_parser("pr", help="say whose a pull request is, or that it rightly waits")
+    actions = pr.add_subparsers(dest="pr_command", required=True)
+    claim = actions.add_parser(
+        "claim",
+        help="record a pull request as the calling agent's, or as the calling dispatched "
+        "worker's in a repository that has a lead",
+    )
+    park = actions.add_parser(
+        "park", help="say why a pull request of the calling agent waits, so it is not called stale"
+    )
+    unpark = actions.add_parser(
+        "unpark", help="end the parking of a pull request of the calling agent"
+    )
+    for command in (claim, park, unpark):
+        command.add_argument("url", help="https://github.com/<owner>/<repo>/pull/<number>")
+    claim.add_argument("--config", type=Path, default=config_home / "slimemold" / "poll.toml")
+    park.add_argument(
+        "--reason", required=True, help="what it waits for, in one line; cut at 200 characters"
+    )
+    for command in (poll, pulls, claim):
+        command.add_argument("--state-dir", type=Path, help="clock state directory")
+
+
+def run_claim(args: argparse.Namespace) -> int:
+    directory = _common.clock_state_dir(args.state_dir)
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = _common.poll_settings(args.config)
+        lead = next((r.lead for r in settings.repos if r.slug.lower() == slug.lower()), None)
+        if lead is not None:
+            owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
+            return _spores.claim_for_attempt(
+                args.url, f"{owned}; only a dispatched worker can claim one"
+            )
+        agent = _common.calling_agent()
+        with pull_claims.locked(directory):
+            held = pull_claims.load(directory / pull_claims.NAME)
+            after = pull_claims.claimed(settings, held, slug, number, agent)
+            if after != held:
+                attempt_pulls.require_unclaimed(directory, slug, number, agent)
+                pull_claims.save(directory / pull_claims.NAME, after)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pr claim: {exc}", file=sys.stderr)
+        return 1
+    status = "claimed" if after != held else "already-claimed"
+    claim = {"event": "claim", "status": status, "repo": slug, "number": number, "agent": agent}
+    STDOUT.write(stamp(claim, time.time()))
+    return 0
+
+
+def claimant(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> str:
+    path = state / pull_claims.NAME
+    observed, ambiguous = poll_worker.observed_claims(settings, pull_claims.load(path))
+    if (repo.slug, number) in ambiguous:
+        raise ValueError(f"{path}: the claims of {repo.slug}#{number} name different agents")
+    holder = observed.get(repo.slug, {}).get(number)
+    if holder is None:
+        raise ValueError(f"no agent has claimed {repo.slug}#{number}; its agent claims it first")
+    return holder
+
+
+def parking_agent(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> str:
+    holder = repo.lead or claimant(settings, repo, number, state)
+    rule = (
+        f"only {holder}, the agent of {repo.slug}#{number}, may park or unpark it, "
+        f"and a dispatched worker asks {holder}"
+    )
+    try:
+        agent = _common.calling_agent()
+    except ValueError as exc:
+        raise ValueError(f"{exc}; {rule}") from None
+    if agent != holder:
+        raise ValueError(f"{agent} is calling; {rule}")
+    return agent
+
+
+def check_listed(settings: PollSettings, repo: PollRepo, number: int, state: Path) -> None:
+    if not stale_pulls.listed_open(_common.stored_pulls(settings, state), repo, number):
+        raise ValueError(
+            f"the list does not show {repo.slug}#{number} as open or draft; a new pull request "
+            "is listed after the next poll, and of more than 50 open ones only the 50 last updated"
+        )
+
+
+def run_park(args: argparse.Namespace) -> int:
+    return change_parking(args, args.reason)
+
+
+def run_unpark(args: argparse.Namespace) -> int:
+    return change_parking(args, None)
+
+
+def change_parking(args: argparse.Namespace, given: str | None) -> int:
+    state, config = _common.clock_state_dir(None), _common.poll_config_path()
+    path, switch = state / stale_pulls.NAME, config.with_name(stale_pulls.CONFIG)
+    try:
+        slug, number = pull_claims.parse(args.url)
+        settings = _common.poll_settings(config)
+        if stale_pulls.load_quiet_days(switch) is None:
+            raise ValueError(f"parking is off: {switch} does not exist")
+        repo = watched(settings, slug)
+        reason = None if given is None else stale_pulls.reason_text(given)
+        agent = parking_agent(settings, repo, number, state)
+        with stale_pulls.locked(state):
+            held = stale_pulls.load(path)
+            if reason is None:
+                after = stale_pulls.without_parked(held, repo.slug, number)
+            else:
+                check_listed(settings, repo, number, state)
+                parked = stale_pulls.Parked(reason, int(time.time()), agent)
+                after = stale_pulls.with_parked(held, repo.slug, number, parked)
+            if after != held:
+                stale_pulls.save(path, after)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pr {args.pr_command}: {printable(exc)}", file=sys.stderr)
+        return 1
+    done, same = ("unparked", "not-parked") if reason is None else ("parked", "already-parked")
+    kept = stale_pulls.find(after, repo.slug, number)
+    said = {
+        "event": args.pr_command,
+        "status": same if after == held else done,
+        "repo": repo.slug,
+        "number": number,
+        "agent": agent,
+        "parked": None if kept is None else asdict(kept),
+    }
+    STDOUT.write(stamp(said, time.time()))
+    return 0
+
+
+def run_pr(args: argparse.Namespace) -> int:
+    commands = {"claim": run_claim, "park": run_park, "unpark": run_unpark}
+    return commands[args.pr_command](args)
+
+
+def judging(repo: PollRepo, read: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
+    ignored = repo.ignored_status
+    return partial(read, ignored=ignored) if ignored else read
+
+
+def read_updates(
+    repo: PollRepo,
+    token: str,
+    bots: updates.Settings,
+    remembered: frozenset[str] = frozenset(),
+) -> Snapshot:
+    read = judging(repo, fetch_with_updates)
+    snapshot = read(repo.slug, token, notify=True) if bots.notify else read(repo.slug, token)
+    return resolve_cancelled(snapshot, remembered)[0]
+
+
+def poll_claim_inputs(
+    settings: PollSettings, state: Path
+) -> tuple[poll_memory.Claims, pull_claims.Claims | None, list[dict[str, object]]]:
+    path = state / pull_claims.NAME
+    if not any(repo.owners for repo in settings.repos):
+        return pull_claims.load(path), {}, []
+    dispatch = _common.read_snapshot(state)
+    claims = pull_claims.load(path)
+    targets = (
+        None
+        if dispatch is None
+        else poll_worker.retired_finding_targets(settings, claims, dispatch)
+    )
+    observed, conflicts = poll_worker.observed_claims(settings, claims)
+    return observed, targets, poll_worker.claim_conflicts(conflicts)
+
+
+def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str] | None) -> int:
+    now = time.time()
+    try:
+        settings = load_poll(config)
+        state = paths.state_dir
+        claims, finding_targets, diagnostics = (
+            poll_claim_inputs(settings, state) if settings else ({}, {}, [])
+        )
+        memory = poll_memory.load(state / poll_memory.NAME) if settings else None
+        bots = updates.load_settings(config.with_name(updates.NAME)) if settings else None
+    except (ValueError, OSError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
+        return 1
+    if settings is None:
+        STDOUT.write(stamp({"event": "poll", "status": "disabled"}, now))
+        return 0
+    deadline = time.monotonic() + _poll_rounds.POLL_SECONDS
+
+    read: dict[str, Snapshot] = {}
+
+    def reading(repo: PollRepo) -> Snapshot:
+        token = token_for(repo.slug, os.environ)
+        remembered = (
+            memory.repos[repo.slug].cancelled
+            if memory and repo.slug in memory.repos
+            else frozenset()
+        )
+        read[repo.slug] = (
+            read_updates(repo, token, bots, remembered)
+            if bots
+            else judging(repo, fetch)(repo.slug, token)
+        )
+        return read[repo.slug]
+
+    lines, failed = survey(
+        settings,
+        reading,
+        Unreachable,
+        lambda: time.monotonic() >= deadline,
+        poll_memory.known(memory, claims, finding_targets=finding_targets),
+    )
+    waiting = [
+        updates.describe(item)
+        for repo in settings.repos
+        if bots and repo.slug in read
+        for item in updates.leftovers(bots, settings.maintainer, repo, read[repo.slug])
+    ]
+    if bots and bots.notify:
+        try:
+            assigned = poll_updates.assignments(poll_updates.load(state / poll_updates.NAME))
+        except (OSError, ValueError) as exc:
+            _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
+            return 1
+        waiting.extend(
+            describe(event)
+            for repo in settings.repos
+            if repo.slug in read
+            for pull in read[repo.slug].pulls
+            if pull.author in bots.bots
+            if (item := poll_updates.finding(repo.slug, pull, now))
+            if (event := poll_updates.event_for(item, repo, assigned))
+        )
+    if finding_targets is None:
+        STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
+    for line in (*diagnostics, *lines, *waiting):
+        STDOUT.write(stamp(line, now))
+    idle_failed = _poll_rounds.preview_idle(config, paths, recipients, deadline)
+    _poll_rounds.task_preview(
+        config, settings, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
+    )
+    stale_failed = _poll_rounds.preview_stale(config, settings, paths, recipients)
+    stalled_failed = _poll_rounds.preview_stalled(
+        config, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
+    )
+    return int(failed or idle_failed or stale_failed or stalled_failed)
+
+
+def run_poll_job(
+    args: argparse.Namespace,
+    paths: _common.ClockPaths,
+    policy: service_policy.ClockPolicy | None,
+    sink: Sink,
+    *,
+    faults: list[Alert],
+) -> int:
+    config = args.config or paths.config_home / "slimemold/poll.toml"
+    sync = paths.config_home / "slimemold/config.toml"
+    if not args.apply:
+        recipients = None if policy is None else recipient_list.ceiling(sync, policy)
+        return run_poll(config, paths, recipients)
+    settings = load_poll(config)
+    if settings is None:
+        sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
+        return 0
+    jobs: Sequence[Job] = ()
+    recipients = None
+    if policy is not None or sync.exists():
+        loaded = load_settings(sync, account_home=paths.home)
+        jobs = _common.scheduled(loaded.schedule_file)
+        if policy is not None:
+            recipients = recipient_list.permitted(sync, loaded, policy)
+    delivery = _common.PollDelivery(
+        settings,
+        Services(paths.env, recipients, paths.config_home / "slimemold"),
+        jobs,
+        paths,
+        args.as_clock,
+        faults,
+    )
+    deadline = time.monotonic() + _poll_rounds.POLL_SECONDS
+    polled = ordinary_round(config, delivery, sink, deadline)
+    if polled is None:
+        return 0
+    result, listed = polled
+    waiting_failed = waiting_round(
+        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
+    )
+    idle_failed = _poll_rounds.run_idle_round(
+        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
+    )
+    _poll_rounds.task_round(config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS)
+    stale_failed = _poll_rounds.run_stale_round(
+        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS, listed=listed
+    )
+    stalled_failed = _poll_rounds.run_stalled_round(
+        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
+    )
+    return int(bool(result) or waiting_failed or idle_failed or stale_failed or stalled_failed)
+
+
+def waiting_round(
+    config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
+) -> bool:
+    state = delivery.paths.state_dir
+    if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
+        sink.write(stamp({"event": "poll", "status": "waiting-skipped"}, time.time()))
+        return False
+    try:
+        with alerts_lock(state / waiting.LOCK):
+            return collect_waiting(config, delivery, sink, deadline)
+    except BlockingIOError:
+        return False
+    except Exception as exc:  # noqa: BLE001
+        _poll_rounds.update_error(
+            sink, "waiting-error", ValueError(printable(f"{type(exc).__name__}: {exc}"))
+        )
+        return True
+
+
+def collect_waiting(
+    config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
+) -> bool:
+    settings, paths = delivery.settings, delivery.paths
+    path = paths.state_dir / waiting.NAME
+    try:
+        before = waiting.load(path)
+    except ValueError as exc:
+        _poll_rounds.update_error(sink, "waiting-unread", exc)
+        before = None
+    if before is None or before.maintainer != settings.maintainer:
+        before = waiting.Stored(settings.maintainer)
+    now = int(time.time())
+    tokens, missing = waiting.search_tokens(settings, os.environ)
+    answers: list[Requests] = []
+    bad, unanswered = False, bool(missing)
+    for token in tokens:
+        if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
+            unanswered = True
+            break
+        try:
+            answers.append(review_requests(settings.maintainer, token))
+        except (Unreachable, ValueError) as exc:
+            _poll_rounds.update_error(sink, "waiting-search-failed", exc)
+            unanswered, bad = True, bad or isinstance(exc, ValueError)
+    listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
+    search = waiting.search_part(
+        answers,
+        failed=unanswered,
+        before=before.search,
+        now=now,
+        context=(settings, pulls),
+    )
+    search = replace(search, items=waiting.owned(search.items, settings, pulls))
+    tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
+    stored = waiting.Stored(settings.maintainer, search, listed, tasks)
+    waiting.save(path, stored)
+    clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)
+    return bad
+
+
+def clean_waiting_snoozes(path: Path, stored: waiting.Stored, now: int, sink: Sink) -> None:
+    damaged = False
+    try:
+        before = waiting.load_snoozes(path)
+    except waiting.SnoozeDamaged as exc:
+        _poll_rounds.update_error(sink, "waiting-snooze-unread", exc)
+        before, damaged = (), True
+    except (OSError, waiting.SnoozeError) as exc:
+        _poll_rounds.update_error(sink, "waiting-snooze-unread", exc)
+        return
+    kept, ended = waiting.prune_snoozes(stored, before, now)
+    if damaged or kept != before:
+        try:
+            waiting.save_snoozes(path, kept)
+        except (OSError, ValueError) as exc:
+            _poll_rounds.update_error(sink, "waiting-snooze-error", exc)
+            return
+    for snooze, why in ended:
+        sink.write(
+            stamp(
+                {
+                    "event": "waiting-snooze",
+                    "status": "ended",
+                    "key": snooze.key,
+                    "reason": why,
+                },
+                now,
+            )
+        )
+
+
+def ordinary_round(
+    config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
+) -> tuple[int, bool] | None:
+    paths = delivery.paths
+    with contextlib.ExitStack() as locks:
+        try:
+            with alerts_lock(paths.state_dir / "poll.lock"):
+                before_cancelled = poll_memory.load_cancelled(
+                    paths.state_dir / poll_memory.CANCELLED_NAME
+                )
+                code, snapshots, listed = poll_once(
+                    delivery, sink, config.with_name(reviewed_merges.CONFIG)
+                )
+                # Reserve the update turn in survey order, then release poll.lock before any work.
+                try:
+                    locks.enter_context(alerts_lock(paths.state_dir / "updates.lock"))
+                    memory_path = paths.state_dir / poll_memory.NAME
+                    # Pin this inode while a later round can replace poll.json.
+                    memory_file = locks.enter_context(memory_path.open("rb"))
+                    saved = os.fstat(memory_file.fileno())
+                except BlockingIOError:
+                    return code, listed
+                except OSError as exc:
+                    _poll_rounds.update_error(sink, "updates-unread", exc)
+                    return code, listed
+        except BlockingIOError:
+            sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
+            return None
+        try:
+            updates_delivery = replace(
+                delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
+            )
+            failed = update_round(
+                config, updates_delivery, snapshots, sink, deadline, cancelled=before_cancelled
+            )
+        except (OSError, ValueError) as exc:
+            _poll_rounds.update_error(sink, "update-notices-error", exc)
+            failed = True
+    return int(bool(code) or failed), listed
+
+
+def refresh_updates(  # noqa: PLR0913
+    config: Path,
+    delivery: _common.PollDelivery,
+    bots: updates.Settings | None,
+    sink: Sink,
+    deadline: float,
+    *,
+    cancelled: Mapping[str, frozenset[str]] | None = None,
+) -> tuple[str, Snapshot | None] | None:
+    settings = delivery.settings
+    path = delivery.paths.state_dir / updates.LIST
+    if bots is None:
+        path.unlink(missing_ok=True)
+        return None
+    now = int(time.time())
+    listing = updates.kept(path, bots)
+    repo = updates.due(listing, settings.repos, now)
+    if repo is None or deadline - time.monotonic() < GITHUB_TIMEOUT:
+        return None
+    remembered = (cancelled or {}).get(repo.slug, frozenset())
+    read = partial(read_updates, bots=bots, remembered=remembered)
+    found, line, snapshot = updates.entry(
+        bots, settings.maintainer, repo, lambda r: read(r, token_for(r.slug, os.environ)), now
+    )
+    current = updates.load_settings(config)
+    if current != bots:
+        if current is None:
+            path.unlink(missing_ok=True)
+        return None
+    slugs = {known.slug for known in settings.repos}
+    still = {slug: seen for slug, seen in listing.items() if slug in slugs}
+    try:
+        updates.save(path, {**still, repo.slug: found}, bots)
+    except OSError as exc:
+        _poll_rounds.update_error(sink, "updates-unread", exc)
+    unread = None if snapshot is None else status_unread_line(repo, snapshot)
+    for said in (line, unread):
+        if said is not None:
+            sink.write(stamp(said, now))
+    return repo.slug, snapshot
+
+
+def update_round(  # noqa: PLR0913
+    poll_config: Path,
+    delivery: _common.PollDelivery,
+    snapshots: Mapping[str, Snapshot],
+    sink: Sink,
+    deadline: float,
+    *,
+    cancelled: Mapping[str, frozenset[str]] | None = None,
+) -> bool:
+    config = poll_config.with_name(updates.NAME)
+    path = delivery.paths.state_dir / poll_updates.NAME
+    send_until = deadline + _poll_rounds.POLL_SEND_SECONDS
+    refreshed = None
+    try:
+        bots = updates.load_settings(config)
+    except (ValueError, OSError) as exc:
+        _poll_rounds.update_error(sink, "updates-unread", exc)
+        return (
+            _poll_rounds.deliver_updates(poll_updates.load(path), (), delivery, sink, send_until)
+            if path.exists()
+            else False
+        )
+    try:
+        refreshed = refresh_updates(config, delivery, bots, sink, deadline, cancelled=cancelled)
+    except (ValueError, OSError) as exc:
+        _poll_rounds.update_error(sink, "updates-unread", exc)
+    if not (bots and bots.notify) and not path.exists():
+        return False
+
+    saved = poll_updates.load(path)
+    try:
+        current = updates.load_settings(config)
+        settings = load_poll(poll_config)
+    except (ValueError, OSError) as exc:
+        _poll_rounds.update_error(sink, "updates-unread", exc)
+        return _poll_rounds.deliver_updates(saved, (), delivery, sink, send_until)
+    repos = settings.repos if settings else ()
+    enabled = current.bots if current and current.notify else ()
+    ledger = poll_updates.current(saved, enabled, repos)
+    fresh_repo = None
+    if refreshed and enabled and current == bots and any(r.slug == refreshed[0] for r in repos):
+        fresh_repo, snapshot = refreshed
+        ledger = poll_updates.refresh(ledger, fresh_repo, snapshot, time.time())
+    ledger, ready = poll_updates.advance(ledger, repos, snapshots, fresh_repo)
+    for notice in saved.pending:
+        if notice not in ledger.pending:
+            sink.write(stamp(poll_memory.withdrawn(notice), time.time()))
+    if ledger != saved:
+        poll_updates.save(path, ledger)
+    return _poll_rounds.deliver_updates(ledger, ready, delivery, sink, send_until)
+
+
+def poll_once(
+    delivery: _common.PollDelivery, sink: Sink, review_config: Path
+) -> tuple[int, Mapping[str, Snapshot], bool]:
+    now = time.time()
+    state = delivery.paths.state_dir
+    claims, finding_targets, diagnostics = poll_claim_inputs(delivery.settings, state)
+    known = poll_memory.load(state / poll_memory.NAME)
+    label = None
+    review_failed = False
+    try:
+        label = reviewed_merges.load_label(review_config)
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "reviewed-merges-error", exc)
+        review_failed = True
+    deadline = time.monotonic() + _poll_rounds.POLL_SECONDS
+
+    def expired() -> bool:
+        return time.monotonic() >= deadline
+
+    read_at: dict[str, int] = {}
+
+    def read(repo: PollRepo, since: str | None) -> Snapshot:
+        token = token_for(repo.slug, os.environ)
+        started = int(time.time())
+        found = judging(repo, fetch)(
+            repo.slug, token, since=since, expired=expired, label=label, listing=True
+        )
+        read_at[repo.slug] = started
+        return found
+
+    reader = Reader(read, Unreachable, expired)
+    found = advance(
+        delivery.settings, known, claims, reader, int(now), finding_targets=finding_targets
+    )
+    if finding_targets is None:
+        sink.write(stamp({"event": "poll", "status": "dispatch-unread", "apply": True}, now))
+    recovered = _poll_rounds.recovered_notices(found.ready, claims, finding_targets or {})
+    for line in (*diagnostics, *found.lines):
+        sink.write(stamp(line, now))
+    branches = {
+        n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
+    }
+    memory, delivery_failed = _poll_rounds.deliver_poll(
+        replace(delivery, recovered=recovered), found.memory, found.ready, sink, branches
+    )
+    poll_memory.save(state / poll_memory.NAME, memory)
+    path = state / reviewed_merges.LIST
+    try:
+        if not review_failed:
+            if label != reviewed_merges.load_label(review_config):
+                raise ValueError("reviewed merge settings changed during the poll")
+            if label is None:
+                path.unlink(missing_ok=True)
+            else:
+                progress = load_progress(state / "digest.json")
+                reported = progress.seen.get(reviewed_merges.SEEN, ()) if progress else ()
+                previous = (
+                    {name: entry.merged_at for name, entry in known.repos.items()} if known else {}
+                )
+                reviewed_merges.refresh(
+                    path, delivery.settings, found.snapshots, previous, reported, label=label
+                )
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "reviewed-merges-error", exc)
+        review_failed = True
+    reading = pull_list.Reading(
+        settings=delivery.settings,
+        seen={slug: repo.pulls for slug, repo in memory.repos.items()},
+        claims=claims,
+        finding_targets=finding_targets or {},
+        snapshots=found.snapshots,
+        read_at=read_at,
+        label=label,
+        now=int(time.time()),
+    )
+    listed = store_pull_list(state, reading, sink, review_config.with_name(stale_pulls.CONFIG))
+    return int(found.failed or delivery_failed or review_failed), found.snapshots, listed
+
+
+def store_pull_list(state: Path, reading: pull_list.Reading, sink: Sink, switch: Path) -> bool:
+    listed = False
+    try:
+        stored = keep_pull_list(state / pull_list.NAME, reading, sink)
+        listed = True
+        forget_parked(reading.settings, stored, sink, switch=switch, state=state)
+    except Exception as exc:  # noqa: BLE001
+        _poll_rounds.update_error(
+            sink, "pulls-error", ValueError(printable(f"{type(exc).__name__}: {exc}"))
+        )
+    return listed
+
+
+def keep_pull_list(
+    path: Path, reading: pull_list.Reading, sink: Sink
+) -> dict[str, pull_list.Entry]:
+    unlisted = sorted(slug for slug, found in reading.snapshots.items() if not found.has_listing)
+    if unlisted:
+        line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
+        sink.write(stamp(line, reading.now))
+    dev, label = reading.settings.dev, reading.label
+    kept = pull_list.previous(path, dev, label)
+    stored = pull_list.refreshed(kept, reading)
+    pull_list.save(path, stored, dev, label)
+    return stored
+
+
+def forget_parked(
+    settings: PollSettings,
+    stored: Mapping[str, pull_list.Entry],
+    sink: Sink,
+    *,
+    switch: Path,
+    state: Path,
+) -> None:
+    path = state / stale_pulls.NAME
+    try:
+        if stale_pulls.load_quiet_days(switch) is None or not path.exists():
+            return
+        with stale_pulls.locked(state, wait=False):
+            held = stale_pulls.load(path)
+            left = stale_pulls.remaining(held, settings, stored)
+            if left != held:
+                stale_pulls.save(path, left)
+    except BlockingIOError:
+        return
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "stale-pulls-error", exc)
+
+
+def listed_pulls(config: Path, state_dir: Path) -> dict[str, object]:
+    settings = _common.poll_settings(config)
+    facts, warnings = stale_pulls.facts(
+        rule=config.with_name(stale_pulls.CONFIG), store=state_dir / stale_pulls.NAME
+    )
+    stored = _common.stored_pulls(settings, state_dir)
+    return pull_list.document(settings, stored, int(time.time()), facts, warnings)
+
+
+def run_pulls(args: argparse.Namespace) -> int:
+    try:
+        paths = _common.clock_paths(args)
+        config = args.config or paths.config_home / "slimemold/poll.toml"
+        document = listed_pulls(config, paths.state_dir)
+    except (ValueError, OSError) as exc:
+        print(f"slimemold pulls: {printable(exc)}", file=sys.stderr)
+        return 1
+    print(json.dumps(document))
+    return 0

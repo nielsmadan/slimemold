@@ -1,0 +1,2388 @@
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from adapters.codex.test_codex_capture import AT_2 as CODEX_AT_2
+from adapters.codex.test_codex_capture import FINISHED as CODEX_FINISHED
+from adapters.codex.test_codex_capture import complete as codex_complete
+from adapters.codex.test_codex_capture import init_state_db as init_codex_db
+from adapters.codex.test_codex_capture import lines as codex_lines
+from adapters.codex.test_codex_capture import meta as codex_meta
+from adapters.codex.test_codex_capture import rollout_filename as codex_rollout_filename
+from adapters.codex.test_codex_capture import started as codex_started
+from sessions.test_terminal import BEGAN, STARTED, envelope, record, store
+from slimemold.adapters.claude import claude_capture
+from slimemold.adapters.codex import codex_capture
+from slimemold.adapters.pi import pi_capture
+from slimemold.runtime.self_exit import Process
+from slimemold.sessions import attach_start, fork_attach, fork_start, session_capture
+from slimemold.sessions.attach_start import Stop
+from slimemold.sessions.fork_attach import Edges, Original, Tools
+from slimemold.sessions.fork_pane import ForkRecord, PaneStart
+from slimemold.sessions.fork_start import (
+    ForkPane,
+    Options,
+    Receipt,
+    Refused,
+    pi_project_folder,
+    project_folder,
+)
+from slimemold.sessions.session_capture import Capture, Reason
+from slimemold.sessions.terminal import Opened
+
+SOCKET = Path("/srv/tmux/fleet")
+SESSION = "11111111-2222-4333-8444-555555555555"
+THROUGH = "2026-12-20T09:30:00.000Z"
+NOW = datetime.fromisoformat(THROUGH).timestamp() + 25 * 60
+MODEL = "claude-opus-5-6[1m]"
+CODEX_PROVIDER = "openrouter-codex"
+CODEX_MODEL = "gpt-6.2-sol"
+CODEX_TIMESTAMP = "2026-12-26T09-00-00"
+PI_PROVIDER = "openrouter"
+PI_MODEL = "anthropic/claude-opus-5-6:free"
+PI_TIMESTAMP = "2026-12-26T09-00-00.000Z"
+RINGLEADER = """
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+from uuid import uuid4
+here = Path(sys.argv[0]).parent
+command = sys.argv[1]
+if command == "data":
+    sub = sys.argv[2]
+    rest = sys.argv[3:]
+    seen = {
+        "action": "exclusions",
+        "argv": [sub, *rest],
+        "path": os.environ["PATH"],
+        "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
+        "codex_sqlite_home": os.environ.get("CODEX_SQLITE_HOME"),
+    }
+    with (here / "exclusions-calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    with (here / "all-calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    plan = json.loads((here / "exclusions").read_text()) if (here / "exclusions").exists() else {}
+    if "--help" in rest:
+        hp = plan.get("help", {})
+        if hp.get("sleep"):
+            time.sleep(hp["sleep"])
+        if "stdout" in hp:
+            sys.stdout.write(hp["stdout"])
+        else:
+            sys.stdout.write("usage: rl data exclusions [--check AGENT:ID] [--path PATH] [--json]\\n")
+        if "stderr" in hp:
+            sys.stderr.write(hp["stderr"])
+        sys.exit(hp.get("returncode", 0))
+    if plan.get("stubborn"):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if plan.get("grandchild"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        (here / "pids").write_text(json.dumps([os.getpid(), child.pid]))
+    if plan.get("signal"):
+        os.kill(os.getppid(), plan["signal"])
+    if plan.get("sleep"):
+        time.sleep(plan["sleep"])
+    if "stdout" in plan:
+        sys.stdout.write(plan["stdout"])
+    elif plan.get("returncode", 0) == 0:
+        check_idx = rest.index("--check") + 1
+        checked_session = rest[check_idx]
+        excluded_val = plan.get("excluded", False)
+        if not excluded_val and "excluded_sessions" in plan:
+            excluded_val = checked_session in plan["excluded_sessions"]
+        if not excluded_val and plan.get("use_xdg_list"):
+            data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+            excl_file = data_home / "ringleader/exclusions.json"
+            if excl_file.is_file():
+                excluded_val = checked_session in json.loads(excl_file.read_text()).get("sessions", [])
+        out = {
+            "version": plan.get("version", 1),
+            "kind": plan.get("kind", "session_exclusion_check"),
+            "session": plan.get("session", checked_session),
+            "excluded": excluded_val,
+        }
+        print(json.dumps(out))
+    if "stderr" in plan:
+        sys.stderr.write(plan["stderr"])
+    sys.exit(plan.get("returncode", 0))
+if command == "doctor":
+    seen = {
+        "action": "doctor",
+        "argv": sys.argv[2:],
+        "path": os.environ["PATH"],
+        "caller": os.environ.get("CALLER_ONLY"),
+        "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
+        "codex_sqlite_home": os.environ.get("CODEX_SQLITE_HOME"),
+    }
+    with (here / "calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    with (here / "all-calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    plan = json.loads((here / "verify").read_text()) if (here / "verify").exists() else {}
+    if plan.get("stubborn"):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if plan.get("grandchild"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        (here / "pids").write_text(json.dumps([os.getpid(), child.pid]))
+    if plan.get("signal"):
+        os.kill(os.getppid(), plan["signal"])
+    if plan.get("sleep"):
+        time.sleep(plan["sleep"])
+    if "stdout" in plan:
+        sys.stdout.write(plan["stdout"])
+    else:
+        target = sys.argv[3] if len(sys.argv) > 3 else "claude"
+        print(f"verifying {target} with /bin/{target} (offline, about a minute)...")
+        print(f"✓ {target} 2.1.355: verified (model-request-capture); recorded in {sys.argv[-1]}")
+    if "stderr" in plan:
+        sys.stderr.write(plan["stderr"])
+    sys.exit(plan.get("returncode", 0))
+action, *rest = sys.argv[2:]
+given = dict(zip(rest[::2], rest[1::2]))
+modes = (here / "mode").read_text().splitlines() if (here / "mode").exists() else ["created"]
+mode = modes[0] if modes else "created"
+if action == "fork-checkpoint" and len(modes) > 1:
+    (here / "mode").write_text("\\n".join(modes[1:]))
+seen = {
+    "action": action,
+    "given": given,
+    "path": os.environ["PATH"],
+    "copies": [],
+    "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
+    "codex_sqlite_home": os.environ.get("CODEX_SQLITE_HOME"),
+}
+if "--source-home" in given:
+    seen["copies"] = os.listdir(given["--source-home"])
+with (here / "calls").open("a") as calls:
+    print(json.dumps(seen), file=calls)
+with (here / "all-calls").open("a") as calls:
+    print(json.dumps(seen), file=calls)
+def receipt(status):
+    home, cwd = Path(given.get("--destination-home", here)), given.get("--destination-cwd")
+    if cwd is None:
+        return {**json.loads((here / "made").read_text()), "status": status}
+    session = str(uuid4())
+    source_agent = given.get("--source-agent", "claude")
+    if source_agent == "pi":
+        native = home / "sessions" / (here / "pi-folder").read_text() / f"2026-12-26T09-00-00.000Z_{session}.jsonl"
+        harness_name = "pi"
+    elif source_agent == "codex":
+        native = home / "sessions/2026/12/26" / f"rollout-2026-12-26T09-00-00-{session}.jsonl"
+        harness_name = "codex"
+    else:
+        native = home / "projects" / (here / "folder").read_text() / f"{session}.jsonl"
+        harness_name = "claude-code"
+    native.parent.mkdir(parents=True, exist_ok=True)
+    native.touch()
+    made = {"version": 1, "status": status, "operation_id": given["--operation-id"],
+        "harness": harness_name, "session_id": session, "destination_home": str(home), "cwd": cwd,
+        "native_path": str(native), "destination_provider": given["--destination-provider"],
+        "destination_model": given["--destination-model"], "omitted_setup": [], "hidden_context": []}
+    (here / "made").write_text(json.dumps(made))
+    return made
+if action == "fork-checkpoint-discard":
+    print(json.dumps(receipt("already_created") if mode == "answer lost" else {"status": "discarded"}))
+elif mode == "created":
+    print(json.dumps(receipt("created")))
+elif mode == "already_created":
+    print(json.dumps(receipt("already_created")))
+elif mode == "answer lost":
+    receipt("created")
+elif mode == "no answer":
+    print("Traceback")
+else:
+    print(json.dumps({"status": "refused", "error": {"code": mode, "message": "the reason"}}))
+"""
+
+
+class Orchard:
+    def __init__(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch, *, harness: str = "claude"
+    ) -> None:
+        self.root = root
+        self.harness = harness
+        self.home, self.cwd = root / harness, root / "work"
+        self.bins, self.first = root / "bins", root / "first"
+        for folder in (self.home, self.cwd, self.bins, self.first):
+            folder.mkdir()
+        if harness == "pi":
+            self.transcript = (
+                self.home
+                / "sessions"
+                / pi_project_folder(self.cwd)
+                / f"{PI_TIMESTAMP}_{SESSION}.jsonl"
+            )
+        elif harness == "codex":
+            self.transcript = (
+                self.home / "sessions/2026/12/26" / f"rollout-{CODEX_TIMESTAMP}-{SESSION}.jsonl"
+            )
+        else:
+            self.transcript = self.home / "projects" / project_folder(self.cwd) / f"{SESSION}.jsonl"
+        self.transcript.parent.mkdir(parents=True, exist_ok=True)
+        self.transcript.write_text("{}\n")
+        self.program = self.bins / "rl"
+        self.program.write_text(f"#!{sys.executable} -I\n{RINGLEADER}")
+        tmux = self.bins / "tmux"
+        tmux.touch()
+        for program in (self.program, tmux):
+            program.chmod(0o700)
+        (self.bins / "folder").write_text(project_folder(self.cwd))
+        (self.bins / "pi-folder").write_text(pi_project_folder(self.cwd))
+        self.launcher = root / "launcher.toml"
+        self.launcher.write_text(
+            f'path_first = ["{self.first}"]\n[{harness}]\nhome = "{self.home}"\n'
+            'required_secrets = ["FIXTURE_TOKEN"]\n'
+        )
+        self.launcher.chmod(0o600)
+        self.prompt = root / "alder.md"
+        self.prompt.write_text("You keep the {orchard}.\n")
+        if harness == "pi":
+            self.original = Original(
+                "alder", PI_MODEL, "high", self.prompt, self.cwd, "pi", PI_PROVIDER
+            )
+        elif harness == "codex":
+            self.original = Original(
+                "alder", CODEX_MODEL, "high", self.prompt, self.cwd, "codex", ""
+            )
+        else:
+            self.original = Original("alder", MODEL, "high", self.prompt, self.cwd)
+        self.captured_provider: str | None = CODEX_PROVIDER if harness == "codex" else None
+        self.tools = Tools("rl", root / "a folder/verified.json", self.launcher)
+        self.said: list[str] = []
+        self.starts: list[tuple[Receipt, Options]] = []
+        self.running: dict[str, ForkPane] = {}
+        self.captures: list[Path] = []
+        self.during_capture: Callable[[], None] = lambda: None
+        self.now = NOW
+        self.gives_up = False
+        path = f"{self.bins}:/usr/bin:/bin"
+        self.env = {"HOME": str(root), "PATH": path}
+        module = (
+            pi_capture
+            if harness == "pi"
+            else codex_capture
+            if harness == "codex"
+            else claude_capture
+        )
+        monkeypatch.setattr(module, "capture", self.capture)
+        monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
+        monkeypatch.setattr(fork_start, "launch_path", self.launch_path)
+        monkeypatch.setattr(fork_start, "start", self.start)
+        monkeypatch.setattr(
+            fork_start, "pane_of", lambda record, env: self.running.get(record.mark)
+        )
+
+    @property
+    def folder(self) -> Path:
+        return self.root / ".local/state/slimemold/clock/fork-starts"
+
+    def launch_path(
+        self, config: Path, socket: Path, home: Path, env: object, harness: str = "claude"
+    ) -> str:
+        assert (config, socket, home, harness) == (
+            self.launcher,
+            SOCKET,
+            self.home,
+            self.original.harness,
+        )
+        return f"{self.first}:/usr/bin:/bin"
+
+    def capture(self, agent: str, parent: Path, homes: object, **more: object) -> Capture:
+        assert (agent, homes) == ("alder", {self.harness: self.home})
+        allow = more["allow"]
+        assert callable(allow)
+        allow(SESSION, self.transcript)
+        copy = parent / f"slimemold-fork-{len(self.captures)}" / session_capture.COPY_NAME
+        copy.parent.mkdir(mode=0o700)
+        copy.write_text("{}\n")
+        copy.chmod(0o400)
+        self.captures.append(copy)
+        self.during_capture()
+        return Capture(SESSION, copy, "ab" * 32, 3, THROUGH, self.captured_provider)
+
+    def start(
+        self, receipt: Receipt, options: Options, env: Mapping[str, str]
+    ) -> dict[str, object]:
+        self.starts.append((receipt, options))
+        mark = f"{len(self.starts):032x}"
+        home_var = (
+            "PI_CODING_AGENT_DIR"
+            if self.harness == "pi"
+            else "CODEX_HOME"
+            if self.harness == "codex"
+            else "CLAUDE_CONFIG_DIR"
+        )
+        pane = PaneStart(str(self.home), str(self.cwd), (self.harness,), (), home_var)
+        record = ForkRecord(receipt.digest, str(SOCKET), (1, 2), "7 8", mark, pane)
+        path = fork_start.record_path(self.folder, receipt)
+        path.write_text(json.dumps(record.fields()))
+        path.chmod(0o600)
+        name = f"fork-alder-{len(self.starts)}"
+        self.running[mark] = ForkPane("%5", 50, name, dead=self.gives_up)
+        if self.gives_up:
+            raise fork_start.failed_start()
+        return {"tmux_session": name}
+
+    def open(self, *, new: bool = False, hold: Stop | None = None) -> Opened:
+        def look() -> Original:
+            if hold is not None:
+                raise hold
+            return self.original
+
+        edges = Edges(self.root, self.env, lambda *a, **k: None, self.said.append, lambda: self.now)  # type: ignore[arg-type]
+        return fork_attach.open_fork("alder", self.tools, edges, look, new=new)
+
+    def refused(self, *, new: bool = False, hold: Stop | None = None) -> tuple[int, str]:
+        with pytest.raises(Stop) as caught:
+            self.open(new=new, hold=hold)
+        assert not any(path.exists() for path in self.captures)
+        return caught.value.code, str(caught.value)
+
+    def answers(self, *modes: str) -> None:
+        (self.bins / "mode").write_text("\n".join(modes))
+
+    def verifies(self, **plan: object) -> None:
+        (self.bins / "verify").write_text(json.dumps(plan))
+
+    def excludes(self, **plan: object) -> None:
+        (self.bins / "exclusions").write_text(json.dumps(plan))
+
+    def pids(self) -> list[int]:
+        found = self.bins / "pids"
+        return json.loads(found.read_text()) if found.exists() else []
+
+    def calls(self) -> list[dict[str, object]]:
+        calls = self.bins / "calls"
+        return (
+            [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        )
+
+    def exclusion_calls(self) -> list[dict[str, object]]:
+        calls = self.bins / "exclusions-calls"
+        return (
+            [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        )
+
+    def all_calls(self) -> list[dict[str, object]]:
+        calls = self.bins / "all-calls"
+        return (
+            [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+        )
+
+
+@pytest.fixture
+def orchard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Orchard:
+    return Orchard(tmp_path.resolve(), monkeypatch)
+
+
+@pytest.fixture
+def pi_orchard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Orchard:
+    return Orchard(tmp_path.resolve(), monkeypatch, harness="pi")
+
+
+def test_a_fork_is_made_beside_the_original_with_its_role_model_and_effort(
+    orchard: Orchard,
+) -> None:
+    opened = orchard.open()
+
+    [(receipt, options)] = orchard.starts
+    assert (receipt.model, receipt.home, receipt.cwd) == (MODEL, orchard.home, orchard.cwd)
+    assert (options.original, options.effort, options.socket) == ("alder", "high", SOCKET)
+    assert options.config == orchard.launcher
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert opened.tmux == str(orchard.bins / "tmux")
+    assert not orchard.captures[0].parent.exists()
+
+
+def test_the_notice_follows_the_role_and_says_who_is_at_the_terminal(orchard: Orchard) -> None:
+    orchard.open()
+
+    notice = orchard.starts[0][1].notice
+    order = [
+        "You keep the {orchard}.",
+        'You are a fork: a copy of the session "alder"',
+        "A person opened this fork and sits at this terminal. Ask them directly",
+        "Rules for working unattended do not apply here.",
+        "Workers, reminders and messages of alder are not yours.",
+    ]
+    places = [notice.find(text) for text in order]
+    assert places == sorted(places)
+    assert places[0] == 0
+
+
+def test_the_age_of_the_copy_is_said_to_the_person_and_to_the_fork(orchard: Orchard) -> None:
+    opened = orchard.open()
+
+    at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
+    age = f"The copy ends with the turn completed at {at}, 25 min ago."
+    assert opened.line == f"Fork of alder. {age}"
+    assert age in orchard.starts[0][1].message
+
+
+@pytest.mark.parametrize(
+    ("minutes", "said"),
+    [(0, "under a minute ago"), (1, "1 min ago"), (119, "119 min ago"), (120, "2 h ago")],
+)
+def test_the_age_is_given_in_minutes_and_then_in_hours(minutes: int, said: str) -> None:
+    at = datetime.fromisoformat(THROUGH).timestamp()
+    assert fork_attach.age(THROUGH, at + minutes * 60).endswith(f", {said}.")
+
+
+def test_a_turn_without_a_time_is_said_to_have_none() -> None:
+    assert fork_attach.age(None, NOW) == "The time of its last completed turn is unknown."
+
+
+def test_ringleader_gets_the_sealed_copy_and_finds_the_launchers_claude_first(
+    orchard: Orchard,
+) -> None:
+    orchard.open()
+
+    [call] = orchard.calls()
+    given = call["given"]
+    assert isinstance(given, dict)
+    assert call["action"] == "fork-checkpoint"
+    assert call["copies"] == [session_capture.COPY_NAME]
+    assert (given["--source-id"], given["--source-sha256"]) == (SESSION, "ab" * 32)
+    assert (given["--destination-model"], given["--verified"]) == (
+        MODEL,
+        str(orchard.tools.verified),
+    )
+    assert call["path"] == f"{orchard.first}:/usr/bin:/bin"
+
+
+def test_the_same_command_returns_to_the_running_fork(orchard: Orchard) -> None:
+    first = orchard.open()
+    orchard.now += 3600
+
+    again = orchard.open()
+
+    made = datetime.fromtimestamp(NOW).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert (again.place, again.tmux) == (first.place, first.tmux)
+    assert again.line == f"Back in the fork of alder made at {made}. --new makes another one."
+    assert (len(orchard.starts), len(orchard.captures)) == (1, 1)
+
+
+def test_new_makes_another_and_the_command_then_returns_to_the_newest(orchard: Orchard) -> None:
+    orchard.open()
+    orchard.now += 60
+
+    second = orchard.open(new=True)
+
+    assert second.place == (str(SOCKET), "=fork-alder-2")
+    assert orchard.open().place == second.place
+    del orchard.running[f"{2:032x}"]
+    assert orchard.open().place == (str(SOCKET), "=fork-alder-1")
+    assert len(orchard.starts) == 2
+
+
+def test_a_fork_that_ended_is_forgotten_and_a_new_one_made(orchard: Orchard) -> None:
+    orchard.open()
+    orchard.running.clear()
+    [ended] = orchard.folder.glob("*.source")
+
+    assert orchard.open().place == (str(SOCKET), "=fork-alder-2")
+    assert not ended.exists()
+
+
+def test_a_fork_that_did_not_start_is_shown_and_not_copied_again(orchard: Orchard) -> None:
+    orchard.gives_up = True
+
+    first = orchard.refused()
+
+    assert f"`tmux -S {SOCKET} attach -t fork-alder-1` shows why" in first[1]
+    assert orchard.refused() == first
+    assert (len(orchard.captures), len(orchard.starts)) == (1, 1)
+
+    orchard.gives_up = False
+    assert orchard.open(new=True).place[1] == "=fork-alder-2"
+    assert orchard.open().place[1] == "=fork-alder-2"
+
+
+def test_after_a_failed_start_was_closed_the_command_makes_a_new_fork(orchard: Orchard) -> None:
+    orchard.gives_up = True
+    orchard.refused()
+    orchard.running.clear()
+    orchard.gives_up = False
+
+    assert orchard.open().place[1] == "=fork-alder-2"
+
+
+def test_a_failed_second_fork_does_not_hide_the_first(orchard: Orchard) -> None:
+    orchard.open()
+    orchard.now += 60
+    orchard.gives_up = True
+    orchard.refused(new=True)
+
+    assert orchard.open().place[1] == "=fork-alder-1"
+
+
+def test_the_fork_of_another_agent_is_not_returned(orchard: Orchard) -> None:
+    orchard.open()
+    path = next(orchard.folder.glob("*.source"))
+    path.write_text(json.dumps({"schema_version": 1, "agent": "birch", "made": NOW}))
+    path.chmod(0o600)
+
+    assert orchard.open().place == (str(SOCKET), "=fork-alder-2")
+
+
+def test_two_calls_at_the_same_moment_give_one_fork(orchard: Orchard) -> None:
+    entered, go_on = threading.Event(), threading.Event()
+
+    def wait() -> None:
+        entered.set()
+        assert go_on.wait(10)
+
+    orchard.during_capture = wait
+    places: list[tuple[str, str]] = []
+    calls = [threading.Thread(target=lambda: places.append(orchard.open().place)) for _ in "ab"]
+    with pytest.MonkeyPatch.context() as patch:
+        # Only the main thread may set signal handlers.
+        patch.setattr(fork_attach, "interruptible", nullcontext)
+        calls[0].start()
+        assert entered.wait(10)
+        calls[1].start()
+        go_on.set()
+        for call in calls:
+            call.join(20)
+    assert places == [(str(SOCKET), "=fork-alder-1")] * 2
+    assert len(orchard.starts) == 1
+
+
+def test_a_call_that_waits_too_long_for_another_is_refused(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fork_attach, "LOCK_SECONDS", 0.05)
+    directory = fork_start.private_directory(orchard.root)
+
+    with fork_start.file_lock(directory / fork_attach.LOCK, 0):
+        code, reason = orchard.refused()
+
+    assert (code, "another fork is being made" in reason) == (attach_start.REFUSED, True)
+
+
+def test_a_hold_stops_a_new_fork_and_not_the_way_back(orchard: Orchard) -> None:
+    hold = Stop(attach_start.PAUSED, "starts are still paused")
+    assert orchard.refused(hold=hold) == (attach_start.PAUSED, "starts are still paused")
+    assert orchard.captures == []
+
+    first = orchard.open()
+
+    assert orchard.open(hold=hold).place == first.place
+    assert orchard.refused(new=True, hold=hold)[0] == attach_start.PAUSED
+
+
+def test_an_earlier_fork_that_cannot_be_checked_is_not_doubled_unasked(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orchard.open()
+
+    def silent(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
+        raise ValueError("tmux did not answer")
+
+    monkeypatch.setattr(fork_start, "pane_of", silent)
+
+    code, reason = orchard.refused()
+
+    assert (code, "--new makes another one" in reason) == (attach_start.REFUSED, True)
+    assert orchard.open(new=True).place == (str(SOCKET), "=fork-alder-2")
+
+
+def test_an_answer_that_was_lost_is_asked_for_again(orchard: Orchard) -> None:
+    orchard.answers("answer lost")
+
+    orchard.open()
+
+    first, second = orchard.calls()
+    assert [first["action"], second["action"]] == ["fork-checkpoint", "fork-checkpoint-discard"]
+    assert orchard.starts[0][0].operation == second["given"]["--operation-id"]  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("mode", "code", "said"),
+    [
+        ("no answer", attach_start.FAILED, "Ringleader gave no usable answer; try again"),
+        ("source_changed", attach_start.REFUSED, "refused the copy (source_changed): the reason"),
+    ],
+)
+def test_a_copy_ringleader_does_not_make_is_discarded_and_explained(
+    orchard: Orchard, mode: str, code: int, said: str
+) -> None:
+    orchard.answers(mode)
+
+    refused = orchard.refused()
+
+    assert (refused[0], said in refused[1]) == (code, True)
+    made, dropped = orchard.calls()
+    assert dropped["action"] == "fork-checkpoint-discard"
+    assert made["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert orchard.starts == []
+
+
+def test_a_verified_version_runs_no_check(orchard: Orchard) -> None:
+    orchard.open()
+
+    assert [call["action"] for call in orchard.calls()] == ["fork-checkpoint"]
+    assert orchard.said == ["slimemold attach: copying the conversation of alder"]
+
+
+@pytest.mark.parametrize("code", ["unsupported_writer", "writer_changed"])
+def test_an_unverified_version_is_checked_once_and_retried_with_a_new_operation(
+    orchard: Orchard, code: str
+) -> None:
+    orchard.env["CALLER_ONLY"] = "outside"
+    orchard.answers(code, "created")
+
+    opened = orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert orchard.said == [
+        "slimemold attach: copying the conversation of alder",
+        "slimemold attach: verifying Claude Code with Ringleader",
+    ]
+    first, dropped, check, second = orchard.calls()
+    assert [first["action"], dropped["action"], check["action"], second["action"]] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+    ]
+    assert first["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+    assert check["argv"] == [
+        "--verify-conversion",
+        "claude",
+        "--verified",
+        str(orchard.tools.verified),
+    ]
+    assert check["path"] == f"{orchard.first}:/usr/bin:/bin"
+    assert check["caller"] is None
+    assert second["copies"] == [session_capture.COPY_NAME]
+    assert len(orchard.captures) == 1
+    assert not orchard.captures[0].parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("plan", "expected"),
+    [
+        (
+            {
+                "returncode": 1,
+                "stdout": (
+                    "verifying claude with /bin/claude (offline, about a minute)...\n"
+                    "✖ claude: self-verification failed: bad version (evidence kept at /tmp/e)\n"
+                ),
+            },
+            "claude: self-verification failed: bad version (evidence kept at /tmp/e)",
+        ),
+        (
+            {"returncode": 1, "stdout": "- claude: claude is not installed; skipped\n"},
+            "claude: claude is not installed; skipped",
+        ),
+        (
+            {"returncode": 2, "stdout": "rl: No self-verification harness for claude\n"},
+            "No self-verification harness for claude",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "verifying claude with /bin/claude (offline, about a minute)...\n",
+                "stderr": "Traceback (most recent call last):\nRuntimeError: boom\n",
+            },
+            "RuntimeError: boom",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "verifying claude with /bin/claude (offline, about a minute)...\n",
+            },
+            "exited with status 1",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "unexpected failure line\n",
+            },
+            "unexpected failure line",
+        ),
+    ],
+)
+def test_a_failed_check_stops_with_its_reason_and_repeat_command(
+    orchard: Orchard, plan: dict[str, object], expected: str
+) -> None:
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(**plan)
+
+    code, reason = orchard.refused()
+
+    assert (code, "\n" not in reason, expected in reason) == (attach_start.REFUSED, True, True)
+    command = shlex.split(reason.split("`")[1])
+    assert command == [
+        "env",
+        f"PATH={orchard.first}:/usr/bin:/bin",
+        str(orchard.program),
+        "doctor",
+        "--verify-conversion",
+        "claude",
+        "--verified",
+        str(orchard.tools.verified),
+    ]
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert orchard.starts == []
+
+
+def assert_gone(pids: list[int]) -> None:
+    deadline = time.monotonic() + 5.0
+    for pid in pids:
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_a_check_that_times_out_is_ended_and_never_forks(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+
+    code, reason = orchard.refused()
+
+    assert (code, "\n" not in reason, "timed out after 0.6s" in reason) == (
+        attach_start.REFUSED,
+        True,
+        True,
+    )
+    command = shlex.split(reason.split("`")[1])
+    assert command[:3] == ["env", f"PATH={orchard.first}:/usr/bin:/bin", str(orchard.program)]
+    assert command[-2:] == ["--verified", str(orchard.tools.verified)]
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert len(orchard.pids()) == 2
+    assert_gone(orchard.pids())
+    assert orchard.starts == []
+
+
+@pytest.mark.parametrize("second_code", ["unsupported_writer", "writer_changed", "source_changed"])
+def test_a_second_refusal_stops_without_checking_again(orchard: Orchard, second_code: str) -> None:
+    orchard.answers("unsupported_writer", second_code)
+
+    code, reason = orchard.refused()
+
+    assert (code, reason) == (
+        attach_start.REFUSED,
+        f"Ringleader refused the copy ({second_code}): the reason",
+    )
+    first, dropped_first, check, second, dropped_second = orchard.calls()
+    assert [call["action"] for call in (first, dropped_first, check, second, dropped_second)] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+    assert second["given"]["--operation-id"] == dropped_second["given"]["--operation-id"]  # type: ignore[index]
+    assert orchard.starts == []
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_check_ends_its_processes_and_leaves_no_copy(
+    orchard: Orchard, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(signal=ending.value, sleep=20, grandchild=True)
+
+    code, _ = orchard.refused()
+
+    assert code == attach_start.INTERRUPTED
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert len(orchard.pids()) == 2
+    assert_gone(orchard.pids())
+    assert signal.getsignal(ending) == before
+    assert orchard.starts == []
+
+
+def test_a_launch_that_cannot_work_is_refused_before_anything_is_copied(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: object) -> str:
+        raise Refused("launcher_unusable", "a secret is missing")
+
+    monkeypatch.setattr(fork_start, "launch_path", refuse)
+
+    assert orchard.refused() == (attach_start.REFUSED, "a secret is missing")
+    assert orchard.captures == []
+
+
+def test_a_missing_ringleader_is_named_before_anything_is_copied(orchard: Orchard) -> None:
+    orchard.program.unlink()
+
+    code, reason = orchard.refused()
+
+    assert (code, "Ringleader (rl) was not found" in reason) == (attach_start.REFUSED, True)
+    assert "`ringleader` under [fork]" in reason
+    assert orchard.captures == []
+
+
+def test_a_missing_launcher_file_names_the_setting(orchard: Orchard) -> None:
+    orchard.launcher.unlink()
+
+    code, reason = orchard.refused()
+
+    assert (code, "launcher_file" in reason) == (attach_start.REFUSED, True)
+
+
+def test_a_missing_role_is_refused_before_anything_is_copied(orchard: Orchard) -> None:
+    orchard.prompt.unlink()
+
+    code, reason = orchard.refused()
+
+    assert (code, str(orchard.prompt) in reason) == (attach_start.REFUSED, True)
+    assert orchard.captures == []
+
+
+@pytest.mark.parametrize(
+    ("reason", "advice"),
+    [
+        (Reason.NOT_RUNNING, "start it with `slimemold attach alder`"),
+        (
+            Reason.NOT_CLAUDE,
+            (
+                "its config names another harness than its running session; "
+                "try again after its next restart"
+            ),
+        ),
+        (Reason.NO_COMPLETED_TURN, "try again once it has answered for the first time"),
+        (Reason.TOO_LARGE, "over 128 MiB cannot be forked"),
+    ],
+)
+def test_a_conversation_that_cannot_be_copied_says_what_to_do(
+    orchard: Orchard, reason: Reason, advice: str
+) -> None:
+    def refuse() -> None:
+        orchard.captures.pop().parent.rename(orchard.root / "moved")
+        raise session_capture.Refused(reason)
+
+    orchard.during_capture = refuse
+
+    code, said = orchard.refused()
+
+    assert (code, said.startswith(reason.value), advice in said) == (2, True, True)
+    assert orchard.calls() == []
+
+
+def test_a_copy_left_by_a_killed_call_is_removed_by_the_next(orchard: Orchard) -> None:
+    left = fork_start.private_directory(orchard.root) / "captures/slimemold-fork-left"
+    left.mkdir(parents=True)
+    (left / session_capture.COPY_NAME).touch(mode=0o400)
+
+    orchard.open()
+
+    assert not left.exists()
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_call_leaves_no_copy_and_drops_the_operation(
+    orchard: Orchard, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    stop = f"import signal, time; os.kill(os.getppid(), {ending.value}); time.sleep(20)"
+    program = orchard.program.read_text()
+    orchard.program.write_text(
+        program.replace("def receipt", f"if action == 'fork-checkpoint':\n    {stop}\ndef receipt")
+    )
+
+    code, _ = orchard.refused()
+
+    made, dropped = orchard.calls()
+    assert (code, dropped["action"]) == (attach_start.INTERRUPTED, "fork-checkpoint-discard")
+    assert made["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert signal.getsignal(ending) == before
+    assert orchard.starts == []
+
+
+@pytest.mark.parametrize(
+    ("refusal", "code"),
+    [
+        ("paused", attach_start.PAUSED),
+        ("start_unavailable", attach_start.UNAVAILABLE),
+        ("start_failed", attach_start.FAILED),
+        ("launcher_unusable", attach_start.REFUSED),
+    ],
+)
+def test_a_refused_start_keeps_its_reason(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch, refusal: str, code: int
+) -> None:
+    def refuse(*args: object) -> dict[str, object]:
+        raise Refused(refusal, "the reason")
+
+    monkeypatch.setattr(fork_start, "start", refuse)
+
+    assert orchard.refused() == (code, "the reason")
+
+
+def entry(path: Path, text: str) -> Path:
+    config = path / "bellhop.toml"
+    config.write_text(f"[agents.alder]\n{text}\n")
+    return config
+
+
+def test_the_original_is_read_from_its_bellhop_entry(tmp_path: Path) -> None:
+    command = '["/bin/start", "claude-opus-5-6", "high", "/prompts/alder.md"]'
+    config = entry(tmp_path, f'harness = "claude"\ncwd = "/work"\ncommand = {command}')
+
+    assert fork_attach.original("alder", config) == Original(
+        "alder", "claude-opus-5-6", "high", Path("/prompts/alder.md"), Path("/work")
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        (
+            'harness = "antigravity"',
+            "it runs on antigravity, and only agents on Claude Code, Codex and Pi can be forked",
+        ),
+        ('harness = "claude"', "has no usable start command; run slimemold sync"),
+        ('harness = "claude"\ncwd = "/w"\ncommand = ["/s", "m"]', "no usable start command"),
+        ('harness = "claude"\ncwd = "/w"\ncommand = ["/s", "m", "warp", "/p"]', "Claude's: warp"),
+        ('harness = "pi"', "has no usable start command; run slimemold sync"),
+        (
+            'harness = "pi"\ncwd = "/w"\ncommand = ["/s", "no-slash", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "pi"\ncwd = "/w"\ncommand = ["/s", "/model", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "pi"\ncwd = "/w"\ncommand = ["/s", "openrouter/", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "pi"\ncwd = "/w"\ncommand = ["/s", "openrouter/bad model", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "pi"\ncwd = "/w"\ncommand = ["/s", "openrouter/anthropic/claude-opus-5-6", "warp", "/p"]',
+            "Pi's: warp",
+        ),
+    ],
+)
+def test_an_entry_that_cannot_be_forked_is_refused(tmp_path: Path, text: str, said: str) -> None:
+    with pytest.raises(Stop) as caught:
+        fork_attach.original("alder", entry(tmp_path, text))
+
+    assert (caught.value.code, said in str(caught.value)) == (attach_start.REFUSED, True)
+
+
+@pytest.mark.parametrize("effort", ["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+def test_a_pi_original_splits_on_first_slash_and_accepts_pi_efforts(
+    tmp_path: Path, effort: str
+) -> None:
+    command = f'["/bin/fleet-pi", "openrouter/anthropic/claude-opus-5-6:free", "{effort}", "/prompts/alder.md"]'
+    config = entry(tmp_path, f'harness = "pi"\ncwd = "/work"\ncommand = {command}')
+
+    assert fork_attach.original("alder", config) == Original(
+        "alder",
+        "anthropic/claude-opus-5-6:free",
+        effort,
+        Path("/prompts/alder.md"),
+        Path("/work"),
+        "pi",
+        "openrouter",
+    )
+
+
+def test_a_pi_fork_runs_through_capture_ringleader_and_start(pi_orchard: Orchard) -> None:
+    opened = pi_orchard.open()
+
+    [(receipt, options)] = pi_orchard.starts
+    assert (receipt.harness, receipt.provider, receipt.model, receipt.home, receipt.cwd) == (
+        "pi",
+        PI_PROVIDER,
+        PI_MODEL,
+        pi_orchard.home,
+        pi_orchard.cwd,
+    )
+    assert (options.original, options.effort, options.socket) == ("alder", "high", SOCKET)
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert pi_orchard.said == ["slimemold attach: copying the conversation of alder"]
+    at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert (
+        opened.line == f"Fork of alder. The copy ends with the turn completed at {at}, 25 min ago."
+    )
+    assert not pi_orchard.captures[0].parent.exists()
+
+    [call] = pi_orchard.calls()
+    given = call["given"]
+    assert isinstance(given, dict)
+    assert call["action"] == "fork-checkpoint"
+    assert (
+        given["--source-agent"],
+        given["--destination-provider"],
+        given["--destination-model"],
+        given["--source-id"],
+    ) == ("pi", PI_PROVIDER, PI_MODEL, SESSION)
+    assert call["path"] == f"{pi_orchard.first}:/usr/bin:/bin"
+    assert [c["action"] for c in pi_orchard.all_calls()] == ["exclusions", "fork-checkpoint"]
+
+
+def test_a_pi_fork_returns_to_running_and_new_makes_another(pi_orchard: Orchard) -> None:
+    first = pi_orchard.open()
+    pi_orchard.now += 3600
+
+    again = pi_orchard.open()
+
+    made = datetime.fromtimestamp(NOW).astimezone().strftime("%Y-%m-%d %H:%M")
+    assert (again.place, again.tmux) == (first.place, first.tmux)
+    assert again.line == f"Back in the fork of alder made at {made}. --new makes another one."
+    assert (len(pi_orchard.starts), len(pi_orchard.captures)) == (1, 1)
+
+    second = pi_orchard.open(new=True)
+    assert second.place == (str(SOCKET), "=fork-alder-2")
+    assert pi_orchard.open().place == second.place
+    assert len(pi_orchard.starts) == 2
+
+
+def test_a_missing_pi_table_in_launcher_file_is_refused(pi_orchard: Orchard) -> None:
+    pi_orchard.launcher.write_text(f'[claude]\nhome = "{pi_orchard.root / "c"}"\n')
+
+    code, reason = pi_orchard.refused()
+
+    assert (code, "has no [pi] table" in reason) == (attach_start.REFUSED, True)
+    assert pi_orchard.captures == []
+
+
+@pytest.mark.parametrize("code", ["unsupported_writer", "writer_changed"])
+def test_an_unverified_pi_is_checked_once_and_retried_with_a_new_operation(
+    pi_orchard: Orchard, code: str
+) -> None:
+    pi_orchard.answers(code, "created")
+
+    opened = pi_orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert pi_orchard.said == [
+        "slimemold attach: copying the conversation of alder",
+        "slimemold attach: verifying Pi with Ringleader",
+    ]
+    first, dropped, check, second = pi_orchard.calls()
+    assert [first["action"], dropped["action"], check["action"], second["action"]] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+    ]
+    assert first["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+    assert check["argv"] == [
+        "--verify-conversion",
+        "pi",
+        "--verified",
+        str(pi_orchard.tools.verified),
+    ]
+    assert check["path"] == f"{pi_orchard.first}:/usr/bin:/bin"
+    assert not pi_orchard.captures[0].parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("plan", "expected"),
+    [
+        (
+            {
+                "returncode": 1,
+                "stdout": (
+                    "verifying pi with /bin/pi (offline, about a minute)...\n"
+                    "✖ pi: self-verification failed: node is not on PATH\n"
+                ),
+            },
+            "pi: self-verification failed: node is not on PATH",
+        ),
+    ],
+)
+def test_a_failed_pi_verification_names_pi_and_passes_node_missing_reason(
+    pi_orchard: Orchard, plan: dict[str, object], expected: str
+) -> None:
+    pi_orchard.answers("unsupported_writer", "created")
+    pi_orchard.verifies(**plan)
+
+    code, reason = pi_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "installed Pi" in reason
+    assert "Claude" not in reason
+    assert expected in reason
+    command = shlex.split(reason.split("`")[1])
+    assert command == [
+        "env",
+        f"PATH={pi_orchard.first}:/usr/bin:/bin",
+        str(pi_orchard.program),
+        "doctor",
+        "--verify-conversion",
+        "pi",
+        "--verified",
+        str(pi_orchard.tools.verified),
+    ]
+    assert pi_orchard.starts == []
+
+
+def test_a_pi_verification_timeout_names_pi_and_cleans_up(
+    pi_orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
+    pi_orchard.answers("unsupported_writer", "created")
+    pi_orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+
+    code, reason = pi_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "installed Pi timed out after 0.6s" in reason
+    assert "Claude" not in reason
+    assert len(pi_orchard.pids()) == 2
+    assert_gone(pi_orchard.pids())
+
+
+def test_a_second_pi_refusal_stops_without_checking_again(pi_orchard: Orchard) -> None:
+    pi_orchard.answers("unsupported_writer", "writer_changed")
+
+    code, reason = pi_orchard.refused()
+
+    assert (code, reason) == (
+        attach_start.REFUSED,
+        "Ringleader refused the copy (writer_changed): the reason",
+    )
+    assert [c["action"] for c in pi_orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reason", "advice"),
+    [
+        (Reason.NOT_RUNNING, "start it with `slimemold attach alder`"),
+        (
+            Reason.NOT_PI,
+            (
+                "its config names another harness than its running session; "
+                "try again after its next restart"
+            ),
+        ),
+        (Reason.UNVERIFIED, "hooklinesinker and Bellhop"),
+        (Reason.REPORTER_PROBLEMS, "try again shortly"),
+        (Reason.TRANSCRIPT_PATH, "it can be forked again after its next restart"),
+        (Reason.UNREADABLE_ROW, "it can be forked again after its next restart"),
+        (Reason.BROKEN_CHAIN, "it can be forked again after its next restart"),
+        (
+            Reason.NO_COMPLETED_TURN,
+            "it has not answered yet, or its session file is gone",
+        ),
+        (Reason.TOO_LARGE, "a conversation over 128 MiB cannot be forked"),
+        (Reason.SESSION_CHANGED, "try again"),
+        (Reason.TRANSCRIPT_CHANGED, "try again"),
+        (Reason.COPY_FAILED, "try again"),
+        (Reason.DESTINATION, "writable directory outside every harness home"),
+    ],
+)
+def test_every_pi_capture_refusal_gives_advice_and_leaves_nothing(
+    pi_orchard: Orchard, reason: Reason, advice: str
+) -> None:
+    def refuse() -> None:
+        pi_orchard.captures.pop().parent.rename(pi_orchard.root / "moved")
+        raise session_capture.Refused(reason)
+
+    pi_orchard.during_capture = refuse
+
+    code, said = pi_orchard.refused()
+
+    assert (code, said.startswith(reason.value), advice in said) == (
+        attach_start.REFUSED,
+        True,
+        True,
+    )
+    assert "slimemold restart" not in said
+    assert pi_orchard.calls() == []
+
+
+@pytest.mark.parametrize(
+    ("configured", "running", "expected_reason"),
+    [
+        ("claude", "pi", Reason.NOT_CLAUDE),
+        ("pi", "claude", Reason.NOT_PI),
+    ],
+    ids=["claude-config-pi-running", "pi-config-claude-running"],
+)
+def test_config_and_running_harness_mismatch_both_ways_gives_restart_advice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: str,
+    running: str,
+    expected_reason: Reason,
+) -> None:
+    root = tmp_path.resolve()
+    bins, transcript, tools, edges, orig = _real_capture_setup(root, monkeypatch, configured, False)
+    _ = (bins, transcript)
+    place = "-S /srv/tmux/fleet alder:%1"
+    db = root / "state/bellhop/bellhop.sqlite"
+    db.unlink()
+    store(db, ("alder", running, SESSION, "live", place, 100, None, STARTED))
+
+    with pytest.raises(Stop) as caught:
+        fork_attach.open_fork("alder", tools, edges, lambda: orig, new=False)
+
+    said = str(caught.value)
+    assert caught.value.code == attach_start.REFUSED
+    assert said.startswith(expected_reason.value)
+    assert (
+        "its config names another harness than its running session; "
+        "try again after its next restart"
+    ) in said
+    assert "only agents on Claude Code and Pi" not in said
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_pi_fork_leaves_no_copy_and_discards(
+    pi_orchard: Orchard, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    stop = f"import signal, time; os.kill(os.getppid(), {ending.value}); time.sleep(20)"
+    program = pi_orchard.program.read_text()
+    pi_orchard.program.write_text(
+        program.replace("def receipt", f"if action == 'fork-checkpoint':\n    {stop}\ndef receipt")
+    )
+
+    code, _ = pi_orchard.refused()
+
+    made, dropped = pi_orchard.calls()
+    assert (code, dropped["action"]) == (attach_start.INTERRUPTED, "fork-checkpoint-discard")
+    assert made["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert signal.getsignal(ending) == before
+    assert pi_orchard.starts == []
+
+
+def _make_orchard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str) -> Orchard:
+    return Orchard(tmp_path.resolve(), monkeypatch, harness=harness)
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_exclusion_check_passes_expected_args_and_proceeds_when_not_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    expected_agent = "claude-code" if harness == "claude" else harness
+
+    yard.open()
+
+    [check] = yard.exclusion_calls()
+    assert check["argv"] == [
+        "exclusions",
+        "--check",
+        f"{expected_agent}:{SESSION}",
+        "--path",
+        str(yard.transcript),
+        "--json",
+    ]
+    assert [c["action"] for c in yard.all_calls()] == ["exclusions", "fork-checkpoint"]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_excluded_session_is_refused_with_its_own_text_and_copies_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(excluded=True)
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "exclusion list" in reason
+    assert yard.captures == []
+    assert yard.calls() == []
+    assert yard.starts == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+@pytest.mark.parametrize(
+    "plan",
+    [
+        {"version": 2},
+        {"version": True},
+        {"kind": "other_kind"},
+        {"excluded": 1},
+        {"excluded": "false"},
+        {"session": f"pi:{'0' * 8}-0000-4000-8000-000000000000"},
+        {"session": f"claude:{SESSION}"},
+        {"stdout": "not json\n"},
+        {"stdout": "[]\n"},
+        {"stdout": json.dumps({"version": 1, "kind": "session_exclusion_check"})},
+    ],
+    ids=[
+        "version-2",
+        "version-bool",
+        "wrong-kind",
+        "excluded-int",
+        "excluded-str",
+        "wrong-session-id",
+        "wrong-agent-prefix",
+        "not-json",
+        "json-list",
+        "missing-fields",
+    ],
+)
+def test_malformed_or_mismatched_exclusion_answer_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, plan: dict[str, object]
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(**plan)
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "nothing was opened" in reason
+    assert yard.captures == []
+    assert yard.calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_exclusion_exit_2_without_check_in_help_proceeds_for_older_ringleader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(
+        returncode=2,
+        help={"returncode": 0, "stdout": "usage: rl data exclusions [--forget] [--json]\n"},
+    )
+
+    opened = yard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    first, second = yard.exclusion_calls()
+    assert "--check" in first["argv"]  # type: ignore[operator]
+    assert second["argv"] == ["exclusions", "--help"]
+    assert [c["action"] for c in yard.all_calls()] == [
+        "exclusions",
+        "exclusions",
+        "fork-checkpoint",
+    ]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+@pytest.mark.parametrize(
+    "help_plan",
+    [
+        {"returncode": 0, "stdout": "usage: rl data exclusions [--check AGENT:ID] [--json]\n"},
+        {"returncode": 1, "stdout": "usage: rl data exclusions [--forget]\n"},
+        {"returncode": 2, "stderr": "rl: unknown command 'exclusions'\n"},
+    ],
+    ids=["has-check-flag", "help-exit-1", "help-exit-2"],
+)
+def test_exclusion_exit_2_refuses_when_check_exists_or_help_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, help_plan: dict[str, object]
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(returncode=2, help=help_plan)
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "nothing was opened" in reason
+    assert yard.captures == []
+    assert yard.calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_exclusion_exit_2_help_timeout_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    monkeypatch.setattr(fork_attach, "EXCLUSIONS_SECONDS", 0.3)
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(returncode=2, help={"sleep": 10})
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "nothing was opened" in reason
+    assert yard.captures == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+@pytest.mark.parametrize(
+    ("plan", "expected"),
+    [
+        (
+            {
+                "returncode": 1,
+                "stdout": json.dumps(
+                    {"version": 1, "kind": "error", "message": "exclusion list is unreadable"}
+                ),
+            },
+            "exclusion list is unreadable",
+        ),
+        ({"returncode": 1, "stdout": "not json\n"}, "nothing was opened"),
+        ({"returncode": 3, "stdout": ""}, "nothing was opened"),
+    ],
+    ids=["exit-1-error-doc", "exit-1-plain", "exit-3"],
+)
+def test_exclusion_other_exit_codes_refuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    plan: dict[str, object],
+    expected: str,
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(**plan)
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert expected in reason
+    assert yard.captures == []
+    assert yard.calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_exclusion_check_timeout_kills_process_group_and_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    monkeypatch.setattr(fork_attach, "EXCLUSIONS_SECONDS", 0.5)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(sleep=20, grandchild=True, stubborn=True)
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "timed out after 0.5s" in reason
+    assert len(yard.pids()) == 2
+    assert_gone(yard.pids())
+    assert yard.captures == []
+    assert yard.calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_exclusion_check_interrupted_kills_process_group_and_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.excludes(signal=ending.value, sleep=20, grandchild=True)
+
+    code, _ = yard.refused()
+
+    assert code == attach_start.INTERRUPTED
+    assert len(yard.pids()) == 2
+    assert_gone(yard.pids())
+    assert signal.getsignal(ending) == before
+    assert yard.captures == []
+    assert yard.calls() == []
+
+
+def _real_capture_setup(
+    root: Path, monkeypatch: pytest.MonkeyPatch, harness: str, discover: bool
+) -> tuple[Path, Path, Tools, Edges, Original]:
+    home, cwd, bins, first = root / harness, root / "work", root / "bins", root / "first"
+    for folder in (home, cwd, bins, first):
+        folder.mkdir()
+    if harness == "pi":
+        transcript = home / "sessions" / pi_project_folder(cwd) / f"{PI_TIMESTAMP}_{SESSION}.jsonl"
+        rows = [
+            {"type": "session", "version": 3, "id": SESSION, "timestamp": THROUGH, "cwd": str(cwd)},
+            {
+                "type": "message",
+                "id": "u1",
+                "parentId": None,
+                "timestamp": THROUGH,
+                "message": {"role": "user", "content": "hi"},
+            },
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": THROUGH,
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            },
+        ]
+    else:
+        transcript = home / "projects" / project_folder(cwd) / f"{SESSION}.jsonl"
+        rows = [
+            {
+                "type": "assistant",
+                "timestamp": THROUGH,
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            }
+        ]
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    program, tmux = bins / "rl", bins / "tmux"
+    program.write_text(f"#!{sys.executable} -I\n{RINGLEADER}")
+    tmux.touch()
+    for binary_path in (program, tmux):
+        binary_path.chmod(0o700)
+    (bins / "folder").write_text(project_folder(cwd))
+    (bins / "pi-folder").write_text(pi_project_folder(cwd))
+    launcher = root / "launcher.toml"
+    launcher.write_text(f'path_first = ["{first}"]\n[{harness}]\nhome = "{home}"\n')
+    launcher.chmod(0o600)
+    prompt = root / "alder.md"
+    prompt.write_text("You keep the orchard.\n")
+    place = "-S /srv/tmux/fleet alder:%1"
+    env = {
+        "HOME": str(root),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": f"{bins}:/usr/bin:/bin",
+    }
+    store(
+        root / "state/bellhop/bellhop.sqlite",
+        ("alder", harness, SESSION, "live", place, 100, None, STARTED),
+    )
+    rec = record(
+        harness,
+        SESSION,
+        running=True,
+        remoteHost=None,
+        process={"pid": 100, "startedAt": STARTED},
+        tmux={"socket": "/srv/tmux/fleet", "sessionName": "alder", "pane": "%1"},
+        session={"id": SESSION, "transcriptPath": None if discover else str(transcript)},
+    )
+    monkeypatch.setattr(session_capture, "processes", lambda: {100: Process(1, BEGAN, harness)})
+    monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
+    monkeypatch.setattr(fork_start, "launch_path", lambda *a: f"{first}:/usr/bin:/bin")
+    monkeypatch.setattr(fork_start, "start", lambda r, o, e: {"tmux_session": "fork-alder-1"})
+    monkeypatch.setattr(fork_start, "pane_of", lambda r, e: None)
+    orig = (
+        Original("alder", PI_MODEL, "high", prompt, cwd, "pi", PI_PROVIDER)
+        if harness == "pi"
+        else Original("alder", MODEL, "high", prompt, cwd)
+    )
+    run_hls = lambda argv: subprocess.CompletedProcess(list(argv), 0, envelope(rec), "")  # noqa: E731
+    tools = Tools("rl", root / "verified.json", launcher)
+    edges = Edges(root, env, run_hls, lambda _: None, lambda: NOW)
+    return bins, transcript, tools, edges, orig
+
+
+@pytest.mark.parametrize(
+    ("harness", "discover"),
+    [("claude", False), ("pi", False), ("pi", True)],
+    ids=["claude", "pi-reported", "pi-discovered"],
+)
+def test_exclusion_check_runs_before_transcript_file_is_opened_for_real_captures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, discover: bool
+) -> None:
+    root = tmp_path.resolve()
+    bins, transcript, tools, edges, orig = _real_capture_setup(root, monkeypatch, harness, discover)
+    real_open = session_capture.open_regular
+
+    (bins / "exclusions").write_text(json.dumps({"excluded": True}))
+    opened: list[Path] = []
+
+    def spy_open(path: Path) -> object:
+        opened.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+    transcript.chmod(0o000)
+    try:
+        with pytest.raises(Stop) as caught:
+            fork_attach.open_fork("alder", tools, edges, lambda: orig, new=False)
+        assert (caught.value.code, "exclusion list" in str(caught.value)) == (
+            attach_start.REFUSED,
+            True,
+        )
+        assert opened == []
+        assert list((fork_start.private_directory(root) / fork_attach.CAPTURES).iterdir()) == []
+    finally:
+        transcript.chmod(0o600)
+
+    (bins / "exclusions").write_text(json.dumps({"excluded": False}))
+    (bins / "exclusions-calls").unlink(missing_ok=True)
+    order: list[str] = []
+    real_check = fork_attach.Ringleader.check_excluded
+
+    def spy_check(self: fork_attach.Ringleader, agent: str, sid: str, path: Path) -> None:
+        order.append("check")
+        real_check(self, agent, sid, path)
+
+    def spy_open_order(path: Path) -> object:
+        order.append("open")
+        return real_open(path)
+
+    monkeypatch.setattr(fork_attach.Ringleader, "check_excluded", spy_check)
+    monkeypatch.setattr(session_capture, "open_regular", spy_open_order)
+
+    result = fork_attach.open_fork("alder", tools, edges, lambda: orig, new=True)
+    assert result.place == (str(SOCKET), "=fork-alder-1")
+    assert order[:2] == ["check", "open"]
+    [check_call] = [
+        json.loads(line) for line in (bins / "exclusions-calls").read_text().splitlines()
+    ]
+    expected_agent = "claude-code" if harness == "claude" else "pi"
+    assert check_call["argv"] == [
+        "exclusions",
+        "--check",
+        f"{expected_agent}:{SESSION}",
+        "--path",
+        str(transcript),
+        "--json",
+    ]
+
+
+@pytest.fixture
+def codex_orchard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Orchard:
+    return Orchard(tmp_path.resolve(), monkeypatch, harness="codex")
+
+
+@pytest.mark.parametrize(
+    "effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+)
+def test_a_codex_original_reads_model_and_effort_without_provider(
+    tmp_path: Path, effort: str
+) -> None:
+    command = f'["/bin/fleet-codex", "{CODEX_MODEL}", "{effort}", "/prompts/alder.md"]'
+    config = entry(tmp_path, f'harness = "codex"\ncwd = "/work"\ncommand = {command}')
+
+    assert fork_attach.original("alder", config) == Original(
+        "alder", CODEX_MODEL, effort, Path("/prompts/alder.md"), Path("/work"), "codex", ""
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ('harness = "codex"', "has no usable start command; run slimemold sync"),
+        (
+            'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "bad model", "high", "/p"]',
+            "no usable start command",
+        ),
+        (
+            'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "gpt-6.2-sol", "warp", "/p"]',
+            "Codex's: warp",
+        ),
+        (
+            'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "gpt-6.2-sol", "persistent", "/p"]',
+            "persistent, which is not allowed for a Codex fork",
+        ),
+        (
+            'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "gpt-6.2-sol", "high", "/p"]\nenv = "bad"',
+            "no usable start command",
+        ),
+        (
+            (
+                'harness = "codex"\ncwd = "/w"\ncommand = ["/s", "gpt-6.2-sol", "high", "/p"]\n'
+                "env = { CODEX_SQLITE_HOME = 42 }"
+            ),
+            "no usable start command",
+        ),
+    ],
+)
+def test_codex_original_refuses_bad_command_effort_or_env(
+    tmp_path: Path, text: str, said: str
+) -> None:
+    with pytest.raises(Stop) as caught:
+        fork_attach.original("alder", entry(tmp_path, text))
+
+    assert (caught.value.code, said in str(caught.value)) == (attach_start.REFUSED, True)
+
+
+def test_codex_original_records_codex_sqlite_home_from_bellhop_env(tmp_path: Path) -> None:
+    other_db = str(tmp_path / "other-db")
+    config = entry(
+        tmp_path,
+        (
+            f'harness = "codex"\ncwd = "/work"\n'
+            f'command = ["/bin/fleet-codex", "{CODEX_MODEL}", "high", "/prompts/alder.md"]\n'
+            f'env = {{ CODEX_SQLITE_HOME = "{other_db}" }}'
+        ),
+    )
+
+    assert fork_attach.original("alder", config) == Original(
+        "alder",
+        CODEX_MODEL,
+        "high",
+        Path("/prompts/alder.md"),
+        Path("/work"),
+        "codex",
+        "",
+        other_db,
+    )
+
+
+def test_a_codex_fork_runs_end_to_end_with_provider_from_capture(codex_orchard: Orchard) -> None:
+    opened = codex_orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert opened.line.startswith("Fork of alder. The copy ends with the turn completed at ")
+    assert opened.line.endswith(", 25 min ago.")
+    assert codex_orchard.said == ["slimemold attach: copying the conversation of alder"]
+    [call] = codex_orchard.calls()
+    given = call["given"]
+    assert isinstance(given, dict)
+    assert given["--source-agent"] == "codex"
+    assert given["--destination-provider"] == CODEX_PROVIDER
+    assert given["--destination-model"] == CODEX_MODEL
+    assert given["--destination-home"] == str(codex_orchard.home)
+    assert given["--destination-cwd"] == str(codex_orchard.cwd)
+    assert not codex_orchard.captures[0].parent.exists()
+    [(receipt, options)] = codex_orchard.starts
+    assert (receipt.harness, receipt.provider, receipt.model, options.effort) == (
+        "codex",
+        CODEX_PROVIDER,
+        CODEX_MODEL,
+        "high",
+    )
+    assert "You keep the {orchard}." in options.notice
+    assert "You are a fork:" in options.notice
+
+
+@pytest.mark.parametrize("bad_provider", [None, "", "bad provider"])
+def test_a_codex_fork_refuses_missing_or_invalid_captured_provider(
+    codex_orchard: Orchard, bad_provider: str | None
+) -> None:
+    codex_orchard.captured_provider = bad_provider
+
+    code, reason = codex_orchard.refused()
+
+    assert (code, codex_capture.MISSING_PROVIDER_MESSAGE in reason) == (attach_start.REFUSED, True)
+    assert codex_orchard.calls() == []
+    assert codex_orchard.starts == []
+
+
+def test_coming_back_and_new_work_for_codex(codex_orchard: Orchard) -> None:
+    first = codex_orchard.open()
+    again = codex_orchard.open()
+    assert again.place == first.place
+    assert again.line.startswith("Back in the fork of alder made at ")
+    assert len(codex_orchard.starts) == 1
+
+    codex_orchard.now += 60
+    second = codex_orchard.open(new=True)
+    assert second.place == (str(SOCKET), "=fork-alder-2")
+    assert codex_orchard.open().place == second.place
+    assert len(codex_orchard.starts) == 2
+
+
+def test_a_missing_codex_table_in_launcher_file_is_refused(codex_orchard: Orchard) -> None:
+    codex_orchard.launcher.write_text(f'[claude]\nhome = "{codex_orchard.root / "c"}"\n')
+
+    code, reason = codex_orchard.refused()
+
+    assert (code, "has no [codex] table" in reason) == (attach_start.REFUSED, True)
+    assert codex_orchard.captures == []
+
+
+@pytest.mark.parametrize("code", ["unsupported_writer", "writer_changed"])
+def test_an_unverified_codex_is_checked_once_and_retried_with_a_new_operation(
+    codex_orchard: Orchard, code: str
+) -> None:
+    codex_orchard.answers(code, "created")
+
+    opened = codex_orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert codex_orchard.said == [
+        "slimemold attach: copying the conversation of alder",
+        "slimemold attach: verifying Codex with Ringleader",
+    ]
+    first, dropped, check, second = codex_orchard.calls()
+    assert [first["action"], dropped["action"], check["action"], second["action"]] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+    ]
+    assert check["argv"] == [
+        "--verify-conversion",
+        "codex",
+        "--verified",
+        str(codex_orchard.tools.verified),
+    ]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+
+
+def test_a_failed_codex_verification_names_codex_and_gives_repeat_command(
+    codex_orchard: Orchard,
+) -> None:
+    codex_orchard.answers("unsupported_writer", "created")
+    codex_orchard.verifies(
+        returncode=1,
+        stdout=(
+            "verifying codex with /bin/codex (offline, about a minute)...\n"
+            "✖ codex: self-verification failed: schema mismatch\n"
+        ),
+    )
+
+    code, reason = codex_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "installed Codex" in reason
+    assert "codex: self-verification failed: schema mismatch" in reason
+    command = shlex.split(reason.split("`")[1])
+    assert command == [
+        "env",
+        f"PATH={codex_orchard.first}:/usr/bin:/bin",
+        str(codex_orchard.program),
+        "doctor",
+        "--verify-conversion",
+        "codex",
+        "--verified",
+        str(codex_orchard.tools.verified),
+    ]
+    assert codex_orchard.starts == []
+
+
+def test_a_codex_verification_timeout_names_codex_and_cleans_up(
+    codex_orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
+    codex_orchard.answers("unsupported_writer", "created")
+    codex_orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+
+    code, reason = codex_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "installed Codex timed out after 0.6s" in reason
+    assert len(codex_orchard.pids()) == 2
+    assert_gone(codex_orchard.pids())
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_verify_passing_with_warning_asks_again_and_succeeds_if_second_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.answers("unsupported_writer", "created")
+    yard.verifies(
+        returncode=0,
+        stdout=(
+            f"verifying {harness} with /bin/{harness} (offline, about a minute)...\n"
+            f"✓ {harness} 1.0: verified; recorded in /x\n"
+            f"! {harness}: non-blocking warning\n"
+        ),
+    )
+
+    opened = yard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert [c["action"] for c in yard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+    ]
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_verify_passing_with_warning_shows_ringleader_reason_and_last_warning_if_second_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.answers("unsupported_writer", "unsupported_writer")
+    yard.verifies(
+        returncode=0,
+        stdout=(
+            f"verifying {harness} with /bin/{harness} (offline, about a minute)...\n"
+            f"✓ {harness} 1.0: verified; recorded in /x\n"
+            f"! {harness}: first warning\n"
+            f"! {harness}: fork-checkpoint stays refused, its check did not pass: bad fork\n"
+        ),
+    )
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert "Ringleader refused the copy (unsupported_writer): the reason" in reason
+    assert f"{harness}: fork-checkpoint stays refused, its check did not pass: bad fork" in reason
+    assert "first warning" not in reason
+    assert [c["action"] for c in yard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    assert yard.starts == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_excluded_session_code_is_final_and_shows_exclusion_sentence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = _make_orchard(tmp_path, monkeypatch, harness)
+    yard.answers("excluded_session", "created")
+
+    code, reason = yard.refused()
+
+    assert code == attach_start.REFUSED
+    assert reason == fork_attach.EXCLUDED_MESSAGE
+    assert [c["action"] for c in yard.calls()] == ["fork-checkpoint", "fork-checkpoint-discard"]
+    assert yard.starts == []
+
+
+def test_excluded_session_after_verify_shows_exclusion_sentence_and_discards(
+    codex_orchard: Orchard,
+) -> None:
+    codex_orchard.answers("unsupported_writer", "excluded_session")
+
+    code, reason = codex_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert reason == fork_attach.EXCLUDED_MESSAGE
+    assert [c["action"] for c in codex_orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+
+
+@pytest.mark.parametrize("second_mode", ["already_created", "created"])
+def test_registry_busy_repeats_once_with_same_operation_without_discarding(
+    codex_orchard: Orchard, second_mode: str
+) -> None:
+    codex_orchard.answers("registry_busy", second_mode)
+
+    opened = codex_orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    first, second = codex_orchard.calls()
+    assert [first["action"], second["action"]] == ["fork-checkpoint", "fork-checkpoint"]
+    assert first["given"]["--operation-id"] == second["given"]["--operation-id"]  # type: ignore[index]
+    assert first["given"]["--source-sha256"] == second["given"]["--source-sha256"]  # type: ignore[index]
+    assert len(codex_orchard.captures) == 1
+    assert not codex_orchard.captures[0].parent.exists()
+
+
+def test_registry_busy_twice_discards_and_tells_person_to_run_again(codex_orchard: Orchard) -> None:
+    codex_orchard.answers("registry_busy", "registry_busy", "created")
+
+    code, reason = codex_orchard.refused()
+
+    assert code == attach_start.REFUSED
+    assert reason == fork_attach.BUSY_MESSAGE
+    first, second, dropped = codex_orchard.calls()
+    assert [first["action"], second["action"], dropped["action"]] == [
+        "fork-checkpoint",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    op = first["given"]["--operation-id"]  # type: ignore[index]
+    assert second["given"]["--operation-id"] == op  # type: ignore[index]
+    assert dropped["given"]["--operation-id"] == op  # type: ignore[index]
+    assert codex_orchard.starts == []
+
+
+def test_registry_busy_after_verify_repeats_once_and_can_succeed_or_refuse(
+    codex_orchard: Orchard,
+) -> None:
+    codex_orchard.answers("unsupported_writer", "registry_busy", "already_created")
+    opened = codex_orchard.open()
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    calls = codex_orchard.calls()
+    assert [c["action"] for c in calls] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint",
+    ]
+    assert calls[3]["given"]["--operation-id"] == calls[4]["given"]["--operation-id"]  # type: ignore[index]
+
+    (codex_orchard.bins / "calls").unlink()
+    codex_orchard.answers("unsupported_writer", "registry_busy", "registry_busy")
+    code, reason = codex_orchard.refused(new=True)
+    assert code == attach_start.REFUSED
+    assert reason == fork_attach.BUSY_MESSAGE
+    calls2 = codex_orchard.calls()
+    assert [c["action"] for c in calls2] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    assert calls2[3]["given"]["--operation-id"] == calls2[4]["given"]["--operation-id"]  # type: ignore[index]
+    assert calls2[4]["given"]["--operation-id"] == calls2[5]["given"]["--operation-id"]  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "expected", "forbidden"),
+    [
+        (session_capture.Refused(Reason.NOT_RUNNING), "start it with `slimemold attach alder`", ""),
+        (
+            session_capture.Refused(Reason.NOT_CODEX),
+            "its config names another harness than its running session",
+            "",
+        ),
+        (
+            session_capture.Refused(Reason.COMPRESSED_PART),
+            "a fresh session after restarting it can be forked",
+            "",
+        ),
+        (session_capture.Refused(Reason.UNVERIFIED), "hooklinesinker and Bellhop", ""),
+        (session_capture.Refused(Reason.REPORTER_PROBLEMS), "try again shortly", ""),
+        (
+            session_capture.Refused(Reason.TRANSCRIPT_PATH),
+            "it can be forked again after its next restart",
+            "",
+        ),
+        (
+            session_capture.Refused(
+                Reason.TRANSCRIPT_PATH, message=codex_capture.SQLITE_HOME_MESSAGE
+            ),
+            "remove sqlite_home and unset CODEX_SQLITE_HOME",
+            "after its next restart",
+        ),
+        (
+            session_capture.Refused(Reason.TRANSCRIPT_PATH, message=codex_capture.NEWER_DB_MESSAGE),
+            "update Slime Mold",
+            "after its next restart",
+        ),
+        (
+            session_capture.Refused(
+                Reason.TRANSCRIPT_PATH, message=codex_capture.UNINITIALIZED_HOME_MESSAGE
+            ),
+            "start Codex in that home first",
+            "after its next restart",
+        ),
+        (
+            session_capture.Refused(Reason.UNREADABLE_ROW),
+            "it can be forked again after its next restart",
+            "",
+        ),
+        (
+            session_capture.Refused(Reason.BROKEN_CHAIN),
+            "it can be forked again after its next restart",
+            "",
+        ),
+        (
+            session_capture.Refused(Reason.NO_COMPLETED_TURN),
+            "it has not answered yet, or its session file is gone",
+            "",
+        ),
+        (
+            session_capture.Refused(Reason.UNANSWERED_TOOL_CALL),
+            "try again once it has finished a turn",
+            "",
+        ),
+        (
+            session_capture.Refused(Reason.TOO_LARGE),
+            "a conversation over 128 MiB cannot be forked",
+            "",
+        ),
+        (session_capture.Refused(Reason.SESSION_CHANGED), "try again", ""),
+        (session_capture.Refused(Reason.TRANSCRIPT_CHANGED), "try again", ""),
+        (session_capture.Refused(Reason.COPY_FAILED), "try again", ""),
+        (
+            session_capture.Refused(Reason.DESTINATION),
+            "writable directory outside every harness home",
+            "",
+        ),
+    ],
+)
+def test_every_codex_capture_refusal_gives_right_advice_and_leaves_nothing(
+    codex_orchard: Orchard,
+    refusal: session_capture.Refused,
+    expected: str,
+    forbidden: str,
+) -> None:
+    def fail(*_args: object, **_more: object) -> Capture:
+        raise refusal
+
+    codex_orchard.capture = fail  # type: ignore[method-assign]
+    codex_orchard.during_capture = lambda: None
+    codex_orchard.launcher.write_text(
+        f'path_first = ["{codex_orchard.first}"]\n[codex]\nhome = "{codex_orchard.home}"\n'
+    )
+    codex_orchard.launcher.chmod(0o600)
+    monkey_target = fork_attach.HARNESSES["codex"]
+    orig_capture = monkey_target.capture_module.capture
+    monkey_target.capture_module.capture = fail  # type: ignore[method-assign]
+    try:
+        code, reason = codex_orchard.refused()
+    finally:
+        monkey_target.capture_module.capture = orig_capture  # type: ignore[method-assign]
+
+    assert code == attach_start.REFUSED
+    assert expected in reason
+    if forbidden:
+        assert forbidden not in reason
+    assert codex_orchard.calls() == []
+    assert codex_orchard.starts == []
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_interrupt_during_codex_ringleader_discards_and_cleans_copy(
+    codex_orchard: Orchard, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    stop = f"os.kill(os.getppid(), {ending.value}); time.sleep(5)"
+    program = codex_orchard.program.read_text()
+    codex_orchard.program.write_text(
+        program.replace("def receipt", f"if action == 'fork-checkpoint':\n    {stop}\ndef receipt")
+    )
+
+    code, _ = codex_orchard.refused()
+
+    made, dropped = codex_orchard.calls()
+    assert (code, dropped["action"]) == (attach_start.INTERRUPTED, "fork-checkpoint-discard")
+    assert made["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert signal.getsignal(ending) == before
+    assert codex_orchard.starts == []
+
+
+def test_xdg_data_home_is_passed_to_every_ringleader_call_including_discard(
+    codex_orchard: Orchard,
+) -> None:
+    custom_xdg = str(codex_orchard.root / "custom-data")
+    codex_orchard.env["XDG_DATA_HOME"] = custom_xdg
+    codex_orchard.answers("unsupported_writer", "unsupported_writer")
+
+    codex_orchard.refused()
+
+    all_calls = codex_orchard.all_calls()
+    assert [c["action"] for c in all_calls] == [
+        "exclusions",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    assert all(c["xdg_data_home"] == custom_xdg for c in all_calls)
+
+
+def _real_codex_setup(
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rows: list[dict[str, object]] | None = None,
+    launcher_extra: str = "",
+    sqlite_homes: tuple[str, str] = ("", ""),
+) -> tuple[Path, Path, Tools, Edges, Original]:
+    env_sqlite, bellhop_sqlite = sqlite_homes
+    home, cwd, bins, first = root / "codex", root / "work", root / "bins", root / "first"
+    for folder in (home, cwd, bins, first):
+        folder.mkdir()
+    transcript = home / "sessions/2026/12/26" / codex_rollout_filename(SESSION)
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    if rows is None:
+        raw = CODEX_FINISHED.replace(b"01a2b1fb-c2a9-73d3-ac54-6cd9713db1bb", SESSION.encode())
+        transcript.write_bytes(raw)
+    else:
+        transcript.write_bytes(codex_lines(*rows))
+    init_codex_db(home / "state_5.sqlite", [(SESSION, str(transcript), CODEX_PROVIDER)])
+    program, tmux = bins / "rl", bins / "tmux"
+    program.write_text(f"#!{sys.executable} -I\n{RINGLEADER}")
+    tmux.touch()
+    for binary_path in (program, tmux):
+        binary_path.chmod(0o700)
+    (bins / "folder").write_text(project_folder(cwd))
+    (bins / "pi-folder").write_text(pi_project_folder(cwd))
+    launcher = root / "launcher.toml"
+    launcher.write_text(f'path_first = ["{first}"]\n[codex]\nhome = "{home}"\n{launcher_extra}')
+    launcher.chmod(0o600)
+    prompt = root / "alder.md"
+    prompt.write_text("You keep the orchard.\n")
+    place = "-S /srv/tmux/fleet alder:%1"
+    env = {
+        "HOME": str(root),
+        "XDG_STATE_HOME": str(root / "state"),
+        "PATH": f"{bins}:/usr/bin:/bin",
+        **({"CODEX_SQLITE_HOME": env_sqlite} if env_sqlite else {}),
+    }
+    store(
+        root / "state/bellhop/bellhop.sqlite",
+        ("alder", "codex", SESSION, "live", place, 7, 100, STARTED),
+    )
+    rec = record(
+        "codex",
+        SESSION,
+        running=True,
+        remoteHost=None,
+        process={"pid": 100, "startedAt": STARTED},
+        tmux={"socket": "/srv/tmux/fleet", "sessionName": "alder", "pane": "%1"},
+        session={"id": SESSION, "transcriptPath": None},
+    )
+    monkeypatch.setattr(session_capture, "processes", lambda: {100: Process(1, BEGAN, "codex")})
+    monkeypatch.setattr(fork_attach, "original_socket", lambda agent, env: SOCKET)
+    monkeypatch.setattr(fork_start, "launch_path", lambda *a: f"{first}:/usr/bin:/bin")
+    monkeypatch.setattr(fork_start, "start", lambda r, o, e: {"tmux_session": "fork-alder-1"})
+    monkeypatch.setattr(fork_start, "pane_of", lambda r, e: None)
+    orig = Original("alder", CODEX_MODEL, "high", prompt, cwd, "codex", "", bellhop_sqlite)
+    run_hls = lambda argv: subprocess.CompletedProcess(list(argv), 0, envelope(rec), "")  # noqa: E731
+    tools = Tools("rl", root / "verified.json", launcher)
+    edges = Edges(root, env, run_hls, lambda _: None, lambda: NOW)
+    return bins, transcript, tools, edges, orig
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_exclusion_list_only_under_custom_xdg_data_home_refuses_before_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    root = tmp_path.resolve()
+    if harness == "codex":
+        bins, transcript, tools, edges, orig = _real_codex_setup(root, monkeypatch)
+    else:
+        bins, transcript, tools, edges, orig = _real_capture_setup(
+            root, monkeypatch, harness, discover=False
+        )
+    custom_xdg = root / "other-xdg-data"
+    (custom_xdg / "ringleader").mkdir(parents=True)
+    agent_prefix = "claude-code" if harness == "claude" else harness
+    (custom_xdg / "ringleader/exclusions.json").write_text(
+        json.dumps({"sessions": [f"{agent_prefix}:{SESSION}"]})
+    )
+    (bins / "exclusions").write_text(json.dumps({"use_xdg_list": True}))
+    edges_with_xdg = Edges(
+        edges.account,
+        {**edges.env, "XDG_DATA_HOME": str(custom_xdg)},
+        edges.run,
+        edges.say,
+        edges.now,
+    )
+    real_open = session_capture.open_regular
+    opened: list[Path] = []
+
+    def spy_open(path: Path) -> object:
+        opened.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+    transcript.chmod(0o000)
+    try:
+        with pytest.raises(Stop) as caught:
+            fork_attach.open_fork("alder", tools, edges_with_xdg, lambda: orig, new=False)
+        assert (caught.value.code, str(caught.value)) == (
+            attach_start.REFUSED,
+            fork_attach.EXCLUDED_MESSAGE,
+        )
+        assert opened == []
+        assert list((fork_start.private_directory(root) / fork_attach.CAPTURES).iterdir()) == []
+    finally:
+        transcript.chmod(0o600)
+
+
+def test_codex_named_parent_exclusion_refuses_before_copying_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent_sid = "22222222-3333-4444-8555-666666666666"
+    root = tmp_path.resolve()
+    bins, _transcript, tools, edges, orig = _real_codex_setup(
+        root,
+        monkeypatch,
+        rows=[
+            codex_meta(SESSION, forked_from_id=parent_sid),
+            codex_started("t1", ordinal=1),
+            codex_complete("t1", ordinal=2, at=CODEX_AT_2),
+        ],
+    )
+    (bins / "exclusions").write_text(json.dumps({"excluded_sessions": [f"codex:{parent_sid}"]}))
+
+    with pytest.raises(Stop) as caught:
+        fork_attach.open_fork("alder", tools, edges, lambda: orig, new=False)
+    assert (caught.value.code, str(caught.value)) == (
+        attach_start.REFUSED,
+        fork_attach.EXCLUDED_MESSAGE,
+    )
+    calls = [json.loads(line) for line in (bins / "exclusions-calls").read_text().splitlines()]
+    assert [c["argv"][2] for c in calls] == [f"codex:{SESSION}", f"codex:{parent_sid}"]
+    assert list((fork_start.private_directory(root) / fork_attach.CAPTURES).iterdir()) == []
+
+
+@pytest.mark.parametrize("source", ["env", "launcher", "bellhop"])
+def test_codex_sqlite_home_from_each_of_three_places_refuses_codex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    root = tmp_path.resolve()
+    other_db = str(root / "other-db")
+    bins, _transcript, tools, edges, orig = _real_codex_setup(
+        root,
+        monkeypatch,
+        launcher_extra=f'[codex.env]\nCODEX_SQLITE_HOME = "{other_db}"\n'
+        if source == "launcher"
+        else "",
+        sqlite_homes=(
+            other_db if source == "env" else "",
+            other_db if source == "bellhop" else "",
+        ),
+    )
+
+    with pytest.raises(Stop) as caught:
+        fork_attach.open_fork("alder", tools, edges, lambda: orig, new=False)
+    assert caught.value.code == attach_start.REFUSED
+    assert codex_capture.SQLITE_HOME_MESSAGE in str(caught.value)
+    assert "after its next restart" not in str(caught.value)
+    assert not (bins / "calls").exists()
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_codex_sqlite_home_does_not_stop_claude_or_pi_forks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    root = tmp_path.resolve()
+    _bins, _transcript, tools, edges, orig = _real_capture_setup(
+        root, monkeypatch, harness, discover=False
+    )
+    edges_with_sqlite = Edges(
+        edges.account,
+        {**edges.env, "CODEX_SQLITE_HOME": str(root / "other-db")},
+        edges.run,
+        edges.say,
+        edges.now,
+    )
+
+    opened = fork_attach.open_fork("alder", tools, edges_with_sqlite, lambda: orig, new=False)
+    assert opened.place == (str(SOCKET), "=fork-alder-1")

@@ -1,0 +1,883 @@
+import http.client
+import json
+import re
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from datetime import datetime
+from functools import partial
+
+from slimemold.reviews import reviewed_merges
+from slimemold.reviews.poll import (
+    FAILED,
+    WITHHELD,
+    Checks,
+    Closed,
+    CommitStatus,
+    Listed,
+    Merge,
+    Pull,
+    ReadDeadline,
+    Review,
+    Snapshot,
+    branch_name,
+    commit_id,
+    judged_without,
+)
+
+URL = "https://api.github.com/graphql"
+TIMEOUT = 10
+MAX_REPLY_BYTES = 16 * 1024 * 1024
+QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { ... on Commit {
+      oid
+      statusCheckRollup { state }
+      checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
+      associatedPullRequests(first: 1) { nodes { number } }
+    } } }
+    open: pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage }
+      nodes {
+        number isDraft headRefOid mergeable
+        author { login }
+        reviewRequests(first: 20) {
+          pageInfo { hasNextPage }
+          nodes { requestedReviewer { ... on User { login } } }
+        }
+        latestReviews(first: 20) {
+          pageInfo { hasNextPage }
+          nodes { state author { login } commit { oid } }
+        }
+        commits(last: 1) { nodes { commit {
+          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
+        } } }
+      }
+    }
+    merged: pullRequests(states: MERGED, first: 20, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number mergedAt updatedAt author { login } }
+    }
+  }
+}
+"""
+UPDATE_FIELDS = """
+        title
+        autoMergeRequest { enabledAt }
+        files(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { path }
+        }"""
+UPDATES_QUERY = QUERY.replace(
+    "        author { login }\n", f"        author {{ login }}{UPDATE_FIELDS}\n", 1
+)
+NOTIFY_QUERY = UPDATES_QUERY.replace("        title", "        createdAt baseRefName title")
+EARLIER = """
+query($owner: String!, $name: String!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    merged: pullRequests(
+      states: MERGED, first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}
+    ) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number mergedAt updatedAt author { login } }
+    }
+  }
+}
+"""
+PAGES = 20
+OPEN_NODE = "        number isDraft headRefOid mergeable\n"
+MERGED_NODE = "nodes { number mergedAt updatedAt author { login } }"
+LISTED_MERGED = (
+    "nodes { number body mergedAt updatedAt author { login } "
+    "title createdAt closedAt headRefOid mergedBy { login } }"
+)
+CLOSED_FIRST = 30
+CLOSED = f"""    closed: pullRequests(states: CLOSED, first: {CLOSED_FIRST}, \
+orderBy: {{field: UPDATED_AT, direction: DESC}}) {{
+      pageInfo {{ hasNextPage }}
+      nodes {{
+        number title body createdAt updatedAt closedAt headRefOid author {{ login }}
+        timelineItems(last: 5, itemTypes: [CLOSED_EVENT, ISSUE_COMMENT]) {{
+          nodes {{
+            __typename
+            ... on ClosedEvent {{ actor {{ login }} }}
+            ... on IssueComment {{ bodyText }}
+          }}
+        }}
+      }}
+    }}
+"""
+
+CHECKS_PAGE = """
+fragment Checks on Commit {
+  oid
+  status { contexts { context description state } }
+  statusCheckRollup { contexts {
+    checkRunCount statusContextCount checkRunCountsByState { state count }
+  } }
+}
+"""
+SUITES_PAGE = 20
+CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
+OWN_EVENTS = ("push", "pull_request")
+MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
+Post = Callable[[bytes, str], bytes]
+
+
+class Unreachable(RuntimeError):
+    pass
+
+
+class Answered(Unreachable):
+    pass
+
+
+class Unexpected(ValueError):
+    pass
+
+
+class NoSuchPull(LookupError):
+    pass
+
+
+def token_for(slug: str, env: Mapping[str, str]) -> str:
+    owner = "".join(c if c.isalnum() else "_" for c in slug.partition("/")[0]).upper()
+    keys = (f"GH_TOKEN_{owner}", "GH_TOKEN")
+    key = next((key for key in keys if env.get(key)), None)
+    if key is None:
+        raise ValueError(f"no GitHub token for {slug}: set {keys[0]} or {keys[1]}")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", env[key]):
+        raise ValueError(f"{key} does not hold a GitHub token")
+    return env[key]
+
+
+def post(body: bytes, token: str) -> bytes:
+    headers = {"Authorization": f"bearer {token}", "User-Agent": "slimemold"}
+    try:
+        request = urllib.request.Request(URL, data=body, headers=headers)
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
+            reply = bytes(response.read(MAX_REPLY_BYTES + 1))
+            if len(reply) > MAX_REPLY_BYTES:
+                raise Unreachable("GitHub reply exceeds 16 MiB")
+            if getattr(response, "length", None):
+                raise http.client.IncompleteRead(reply)
+            return reply
+    except urllib.error.HTTPError as exc:
+        with suppress(Exception):
+            exc.close()
+        if exc.code in (401, 403, 404):
+            raise ValueError(f"GitHub refused the query with HTTP {exc.code}") from None
+        raise Answered(f"GitHub answered HTTP {exc.code}") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise Unreachable(f"GitHub is unreachable: {type(exc).__name__}") from None
+    except ValueError:
+        # The standard library quotes a refused header, token included, in its message.
+        raise ValueError("the request to GitHub could not be built") from None
+
+
+def login(node: Mapping[str, object], key: str = "author") -> str:
+    actor = node.get(key)
+    return str(actor["login"]) if isinstance(actor, dict) and actor.get("login") else ""
+
+
+def unstartable(commit: Mapping[str, object]) -> bool:
+    connection = commit["checkSuites"]
+    suites = (None if connection is None else connection["nodes"]) or ()  # type: ignore[index]
+    return any(
+        suite is not None
+        and (suite["status"], suite["conclusion"]) == ("COMPLETED", "STARTUP_FAILURE")
+        and own_workflow(suite["workflowRun"])
+        for suite in suites
+    )
+
+
+def own_workflow(run: object) -> bool:
+    return isinstance(run, dict) and run["event"] in OWN_EVENTS
+
+
+class Unreadable:
+    pass
+
+
+UNREADABLE = Unreadable()
+
+
+def rollup(commit: Mapping[str, object]) -> str | None:
+    state = commit["statusCheckRollup"]
+    if state is not None and state is not UNREADABLE and state["state"] not in CHECKS:  # type: ignore[index]
+        raise Unexpected("unknown check state")
+    if unstartable(commit):
+        return "FAILURE"
+    if state is UNREADABLE:
+        return WITHHELD
+    return None if state is None else str(state["state"])  # type: ignore[index]
+
+
+@dataclass(frozen=True)
+class Red:
+    state: str
+    suite_running: bool
+    suites_cut: bool
+
+
+def red_commits(found: Mapping[str, object]) -> dict[str, Red]:
+    """The commits whose overall state is a failure that a commit status could explain."""
+    target = found["defaultBranchRef"]["target"]  # type: ignore[index]
+    heads = (node["commits"]["nodes"][0]["commit"] for node in found["open"]["nodes"])  # type: ignore[index]
+    red = {}
+    for commit in (target, *heads):
+        rolled = commit["statusCheckRollup"]
+        if rolled is None or rolled is UNREADABLE or rolled["state"] not in FAILED:
+            continue
+        if unstartable(commit):
+            continue
+        connection = commit["checkSuites"]
+        nodes = (None if connection is None else connection["nodes"]) or ()
+        red[str(commit["oid"])] = Red(
+            rolled["state"],
+            any(
+                suite is not None
+                and suite["status"] != "COMPLETED"
+                and own_workflow(suite["workflowRun"])
+                for suite in nodes
+            ),
+            len(nodes) >= SUITES_PAGE,
+        )
+    return red
+
+
+def checks_query(count: int) -> str:
+    variables = "".join(f", $c{i}: GitObjectID!" for i in range(count))
+    commits = "\n".join(f"    c{i}: object(oid: $c{i}) {{ ...Checks }}" for i in range(count))
+    return f"""
+query($owner: String!, $name: String!{variables}) {{
+  repository(owner: $owner, name: $name) {{
+{commits}
+  }}
+}}{CHECKS_PAGE}"""
+
+
+def commit_checks(commit: Mapping[str, object], oid: str, red: Red) -> Checks:
+    if commit["oid"] != oid:
+        raise Unexpected("statuses are for another commit")
+    status = commit["status"]
+    statuses = tuple(
+        (CommitStatus(str(c["context"]), c["description"] or ""), str(c["state"]))
+        for c in (() if status is None else status["contexts"])  # type: ignore[index]
+    )
+    counted = commit["statusCheckRollup"]["contexts"]  # type: ignore[index]
+    runs = {str(n["state"]): n["count"] for n in counted["checkRunCountsByState"]}
+    if (
+        red.suites_cut
+        or len(statuses) != counted["statusContextCount"]
+        or sum(runs.values()) != counted["checkRunCount"]
+    ):
+        raise Unexpected("the list of checks is cut off")
+    return Checks(statuses, runs, red.suite_running)
+
+
+def leave_out(
+    found: Snapshot,
+    ignored: CommitStatus | None,
+    red: Mapping[str, Red],
+    ask: "Ask",
+    expired: Callable[[], bool] = lambda: False,
+) -> Snapshot:
+    """Judge the red commits again without the `ignored` status; unread ones stay red."""
+    if not red:
+        return found
+
+    def kept(reason: str) -> Snapshot:
+        return replace(found, status_unread=(reason,) * len(red))
+
+    if expired():
+        return kept("out of time")
+    try:
+        answer = repository(
+            ask(checks_query(len(red)), {f"c{i}": oid for i, oid in enumerate(red)}),
+            lambda data: data,
+        )
+    except (ValueError, Unreachable) as exc:
+        return kept(str(exc))
+    judged: dict[str, str | None] = {}
+    unread = []
+    for i, (oid, commit) in enumerate(red.items()):
+        try:
+            checks = commit_checks(answer[f"c{i}"], oid, commit)  # type: ignore[arg-type]
+            judged[oid] = judged_without(ignored, commit.state, checks)
+        except Unexpected as exc:
+            unread.append(f"unexpected answer from GitHub: {exc}")
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            unread.append(f"unexpected answer from GitHub: {type(exc).__name__}")
+    return replace(
+        found,
+        main_checks=judged.get(found.main, found.main_checks),
+        pulls=tuple(replace(p, checks=judged.get(p.head, p.checks)) for p in found.pulls),
+        status_unread=tuple(unread),
+    )
+
+
+def chosen(value: object, known: tuple[str, ...]) -> str:
+    if value not in known:
+        raise Unexpected("unknown state")
+    return str(value)
+
+
+def whole(connection: Mapping[str, object]) -> bool:
+    more = connection["pageInfo"]["hasNextPage"]  # type: ignore[index]
+    if type(more) is not bool:
+        raise TypeError("unknown page state")
+    return not more
+
+
+@dataclass(frozen=True)
+class Level:
+    label: str | None
+    listing: bool
+
+
+PLAIN = Level(None, False)
+
+
+def widened(query: str, level: Level) -> str:
+    if level.listing:
+        open_fields = OPEN_NODE.replace("\n", " title body createdAt updatedAt\n")
+        listed = query.replace(OPEN_NODE, open_fields).replace(MERGED_NODE, LISTED_MERGED)
+        first = "    merged: pullRequests(states: MERGED"
+        query = listed.replace(first, CLOSED + first)
+        return query if level.label else query.replace(" body ", " ")
+    if level.label:
+        return query.replace("number mergedAt", "number body mergedAt")
+    return query
+
+
+def moment(value: object) -> str:
+    if not isinstance(value, str) or datetime.fromisoformat(value).tzinfo is None:
+        raise Unexpected("invalid time")
+    return value
+
+
+def text(value: object) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise Unexpected("invalid text")
+    return value
+
+
+def listed(node: Mapping[str, object]) -> Listed:
+    title = node["title"]
+    if not isinstance(title, str):
+        raise Unexpected("invalid title")
+    return Listed(
+        title=title,
+        body=text(node.get("body")),
+        created=moment(node["createdAt"]),
+        updated=moment(node["updatedAt"]),
+    )
+
+
+def finished(node: Mapping[str, object]) -> Listed:
+    head = node.get("headRefOid")
+    return replace(
+        listed(node),
+        head=head if isinstance(head, str) and commit_id(head) else None,
+        closed=moment(node["closedAt"]),
+    )
+
+
+def closing(node: Mapping[str, object]) -> Closed:
+    items = node["timelineItems"]["nodes"]  # type: ignore[index]
+    events = [item for item in items if isinstance(item, dict)]
+    closers = [login(e, "actor") for e in events if e.get("__typename") == "ClosedEvent"]
+    comments = [e.get("bodyText") for e in events if e.get("__typename") == "IssueComment"]
+    return Closed(
+        int(node["number"]),  # type: ignore[call-overload]
+        login(node),
+        replace(
+            finished(node),
+            closed_by=(closers[-1] or None) if closers else None,
+            comment=text(comments[-1]) if comments else None,
+        ),
+    )
+
+
+def pull(
+    node: Mapping[str, object],
+    updates: bool = False,
+    notify: bool = False,
+    *,
+    listing: bool = False,
+) -> Pull:
+    head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
+    requests, reviews = node["reviewRequests"], node["latestReviews"]
+    if head["oid"] != node["headRefOid"]:
+        raise Unexpected("checks are for another commit")
+    return Pull(
+        number=int(node["number"]),  # type: ignore[call-overload]
+        author=login(node),
+        draft=node["isDraft"] is True,
+        head=str(node["headRefOid"]),
+        checks=rollup(head),
+        mergeable=chosen(node["mergeable"], MERGEABLE),
+        requested=frozenset(
+            name
+            for request in requests["nodes"]  # type: ignore[index]
+            if (name := login(request, "requestedReviewer"))
+        ),
+        reviews=tuple(
+            Review(login(r), str(r["state"]), (r["commit"] or {}).get("oid"))
+            for r in reviews["nodes"]  # type: ignore[index]
+        ),
+        complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
+        requested_cut=not whole(requests),  # type: ignore[arg-type]
+        listed=listed(node) if listing else None,
+        **(update_fields(node, notify) if updates else {}),  # type: ignore[arg-type]
+    )
+
+
+def update_fields(node: Mapping[str, object], notify: bool) -> dict[str, object]:
+    files: Mapping[str, object] | None = node["files"]  # type: ignore[assignment]
+    at = None
+    if notify:
+        created = node["createdAt"]
+        if not isinstance(created, str) or (at := datetime.fromisoformat(created)).tzinfo is None:
+            raise Unexpected("invalid creation time")
+    return {
+        "created": at.timestamp() if at else None,
+        "base": branch_name(node.get("baseRefName")),
+        "title": str(node["title"]),
+        "auto_merge": node["autoMergeRequest"] is not None,
+        "paths": tuple(str(f["path"]) for f in files["nodes"]) if files else (),  # type: ignore[attr-defined]
+        "paths_cut": files is None or not whole(files),
+    }
+
+
+def merged(
+    connection: Mapping[str, object], level: Level = PLAIN
+) -> tuple[tuple[Merge, ...], str, str | None]:
+    nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
+    cursor = None if whole(connection) else str(connection["pageInfo"]["endCursor"])  # type: ignore[index]
+    return (
+        tuple(
+            Merge(
+                int(n["number"]),  # type: ignore[call-overload]
+                login(n),
+                moment(n["mergedAt"]) if level.listing else str(n["mergedAt"]),
+                reviewed_merges.answers(n.get("body"), level.label) if level.label else None,
+                replace(finished(n), merged_by=login(n, "mergedBy") or None)
+                if level.listing
+                else None,
+            )
+            for n in nodes
+        ),
+        min((str(n["updatedAt"]) for n in nodes), default=""),
+        cursor,
+    )
+
+
+def suites_withheld(error: object) -> bool:
+    return (
+        isinstance(error, dict)
+        and error.get("type") == "FORBIDDEN"
+        and isinstance(error.get("path"), list)
+        and "checkSuites" in error["path"]
+    )
+
+
+def rollup_withheld(error: object) -> tuple[object, ...] | None:
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return None
+    match error.get("path"):
+        case ["repository", "defaultBranchRef", "target", "statusCheckRollup"] as path:
+            return tuple(path)
+        case [
+            "repository",
+            "open",
+            "nodes",
+            int(index),
+            "commits",
+            "nodes",
+            int(first),
+            "commit",
+            "statusCheckRollup",
+        ] as path if type(index) is int and index >= 0 and type(first) is int and first == 0:
+            return tuple(path)
+    return None
+
+
+def with_withheld(data: object, withheld: set[tuple[object, ...]]) -> object:
+    marked = deepcopy(data)
+    for path in withheld:
+        holder = marked
+        for key in path[1:-1]:
+            holder = holder[key]  # type: ignore[index]
+        if holder[path[-1]] is not None:  # type: ignore[index]
+            raise Unexpected("a withheld check state came with a value")
+        holder[path[-1]] = UNREADABLE  # type: ignore[index]
+    return marked
+
+
+def repository[T](reply: object, read: Callable[[Mapping[str, object]], T]) -> T:
+    try:
+        errors = [e for e in reply.get("errors") or () if not suites_withheld(e)]  # type: ignore[attr-defined]
+        withheld = {rollup_withheld(error) for error in errors}
+        if None in withheld:
+            raise Unexpected("it carries errors, so nothing was read from it")
+        data = reply["data"]["repository"]  # type: ignore[index]
+        return read(with_withheld(data, withheld) if withheld else data)  # type: ignore[arg-type]
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
+        reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
+        raise ValueError(f"unexpected answer from GitHub: {reason}") from None
+
+
+def closed_page(found: Mapping[str, object]) -> tuple[tuple[Closed, ...], str | None]:
+    connection: Mapping[str, object] = found["closed"]  # type: ignore[assignment]
+    nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
+    gone = tuple(closing(node) for node in nodes)
+    oldest = min((item.listed.updated for item in gone), default=None)
+    return gone, None if whole(connection) else oldest
+
+
+def first_page(
+    found: Mapping[str, object],
+    updates: bool = False,
+    notify: bool = False,
+    level: Level = PLAIN,
+) -> tuple[Snapshot, str, str | None]:
+    head = found["defaultBranchRef"]["target"]  # type: ignore[index]
+    produced = head["associatedPullRequests"]["nodes"]
+    merges, oldest, cursor = merged(found["merged"], level)  # type: ignore[arg-type]
+    gone, closed_cut_at = closed_page(found) if level.listing else ((), None)
+    snapshot = Snapshot(
+        main=str(head["oid"]),
+        branch=branch_name(found["defaultBranchRef"].get("name")),  # type: ignore[attr-defined]
+        main_checks=rollup(head),
+        main_pull=int(produced[0]["number"]) if produced else None,
+        pulls=tuple(
+            pull(node, updates, notify, listing=level.listing)
+            for node in found["open"]["nodes"]  # type: ignore[index]
+        ),
+        merges=merges,
+        truncated=not whole(found["open"]),  # type: ignore[arg-type]
+        has_listing=level.listing,
+        closed=gone,
+        closed_cut_at=closed_cut_at,
+    )
+    return snapshot, oldest, cursor
+
+
+Ask = Callable[[str, Mapping[str, str | int]], object]
+
+
+def asking(slug: str, token: str, send: Post) -> Ask:
+    owner, _, name = slug.partition("/")
+
+    def ask(query: str, more: Mapping[str, str | int]) -> object:
+        variables = {"owner": owner, "name": name, **more}
+        answer = send(json.dumps({"query": query, "variables": variables}).encode(), token)
+        try:
+            return json.loads(answer)
+        except ValueError:
+            raise Unreachable("GitHub's answer is not JSON") from None
+
+    return ask
+
+
+def optional_bodies(reply: object) -> object:
+    if not isinstance(reply, dict) or not (errors := reply.get("errors")):
+        return reply
+    if not isinstance(errors, list):
+        return reply
+    remaining = []
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        match path:
+            case [
+                "repository",
+                "open" | "merged" | "closed" as kind,
+                "nodes",
+                int(index),
+                "body",
+            ] if type(index) is int and index >= 0:
+                pass
+            case _:
+                remaining.append(error)
+                continue
+        try:
+            if reply["data"]["repository"][kind]["nodes"][index].get("body") is not None:
+                return reply
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return reply
+    return {**reply, "errors": remaining}
+
+
+def fetch(  # noqa: PLR0913
+    slug: str,
+    token: str,
+    send: Post = post,
+    since: str | None = None,
+    expired: Callable[[], bool] = lambda: False,
+    *,
+    label: str | None = None,
+    listing: bool = False,
+    ignored: CommitStatus | None = None,
+) -> Snapshot:
+    ask = asking(slug, token, send)
+    levels = (
+        *([Level(label, True)] if listing else []),
+        *([Level(label, False)] if label else []),
+        Level(None, False),
+    )
+    at = 0
+
+    def page[T](
+        query: str,
+        variables: dict[str, str | int],
+        parse: Callable[[Level, Mapping[str, object]], T],
+    ) -> T:
+        nonlocal at
+        while at < len(levels) - 1:
+            try:
+                return repository(
+                    optional_bodies(ask(widened(query, levels[at]), variables)),
+                    partial(parse, levels[at]),
+                )
+            except (ValueError, Unreachable) as exc:
+                outage = (
+                    isinstance(exc, Unreachable)
+                    and not isinstance(exc, Answered)
+                    and levels[at].listing
+                )
+                if outage and not label:
+                    raise
+                if expired():
+                    raise ReadDeadline from None
+                at = len(levels) - 1 if outage else at + 1
+        return repository(ask(query, variables), partial(parse, levels[at]))
+
+    (found, oldest, cursor), red = page(
+        QUERY,
+        {},
+        lambda level, data: (first_page(data, level=level), red_commits(data)),
+    )
+    found = leave_out(found, ignored, red, ask, expired)
+    merges = found.merges
+    for _ in range(PAGES):
+        if since is None or cursor is None or oldest <= since or expired():
+            break
+        try:
+            earlier_merges, oldest, cursor = page(
+                EARLIER,
+                {"after": cursor},
+                lambda level, earlier: merged(earlier["merged"], level),  # type: ignore[arg-type]
+            )
+        except ReadDeadline:
+            break
+        merges = (*merges, *earlier_merges)
+    cut = since is not None and cursor is not None and oldest > since
+    return replace(
+        found,
+        merges=merges,
+        merges_cut=cut,
+        has_listing=levels[at].listing,
+        merged_cut_at=None if cursor is None else oldest,
+    )
+
+
+def fetch_with_updates(
+    slug: str,
+    token: str,
+    send: Post = post,
+    *,
+    notify: bool = False,
+    ignored: CommitStatus | None = None,
+) -> Snapshot:
+    ask = asking(slug, token, send)
+    found, red = repository(
+        ask(NOTIFY_QUERY if notify else UPDATES_QUERY, {}),
+        lambda data: (
+            first_page(data, updates=True, notify=notify)[0],
+            red_commits(data),
+        ),
+    )
+    return leave_out(found, ignored, red, ask)
+
+
+CLAIM_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { author { login } createdAt }
+  }
+}
+"""
+
+
+def _claimed(found: Mapping[str, object]) -> tuple[str, str]:
+    pull = found["pullRequest"]
+    if not isinstance(pull, dict) or not isinstance(pull.get("author"), dict):
+        raise TypeError("missing pull request")
+    author, created = pull["author"].get("login"), pull.get("createdAt")
+    if not isinstance(author, str) or not author or not isinstance(created, str):
+        raise TypeError("missing pull request evidence")
+    return author, created
+
+
+def _ask_pull[T](
+    slug: str,
+    number: int,
+    token: str,
+    query: str,
+    read: Callable[[Mapping[str, object]], T],
+) -> T:
+    reply = asking(slug, token, post)(query, {"number": number})
+    match reply:
+        case {
+            "data": {"repository": {"pullRequest": None}},
+            "errors": [{"type": "NOT_FOUND", "path": ["repository", "pullRequest"]}],
+        }:
+            raise NoSuchPull
+    return repository(reply, read)
+
+
+def claim_evidence(slug: str, number: int, token: str) -> tuple[str, str]:
+    return _ask_pull(slug, number, token, CLAIM_QUERY, _claimed)
+
+
+def claim_state_evidence(slug: str, number: int, token: str) -> tuple[str, str, str]:
+    def read(found: Mapping[str, object]) -> tuple[str, str, str]:
+        author, created = _claimed(found)
+        pull = found["pullRequest"]
+        state = pull.get("state") if isinstance(pull, dict) else None
+        if state not in ("OPEN", "CLOSED", "MERGED"):
+            raise TypeError("missing pull request state")
+        return author, created, state
+
+    query = CLAIM_QUERY.replace("createdAt", "createdAt state")
+    return _ask_pull(slug, number, token, query, read)
+
+
+SEARCH_FIRST = 100
+SEARCH_QUERY = f"""
+query($q: String!) {{
+  search(query: $q, type: ISSUE, first: {SEARCH_FIRST}) {{
+    pageInfo {{ hasNextPage }}
+    nodes {{ ... on PullRequest {{
+      number title url isDraft repository {{ nameWithOwner }}
+      commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
+      timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {{
+        nodes {{ ... on ReviewRequestedEvent {{
+          createdAt requestedReviewer {{ ... on User {{ login }} }}
+        }} }}
+      }}
+    }} }}
+  }}
+}}
+"""
+
+
+@dataclass(frozen=True)
+class Requested:
+    repo: str
+    number: int
+    title: str
+    url: str
+    requested_at: str | None
+    draft: bool = False
+    checks: str | None = None
+
+
+@dataclass(frozen=True)
+class Requests:
+    found: tuple[Requested, ...]
+    cut: bool = False
+    partial: bool = False
+
+
+def search_rollup_withheld(error: object) -> int | None:
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return None
+    match error.get("path"):
+        case [
+            "search",
+            "nodes",
+            int(index),
+            "commits",
+            "nodes",
+            int(first),
+            "commit",
+            "statusCheckRollup",
+        ] if type(index) is int and index >= 0 and type(first) is int and first == 0:
+            return index
+    return None
+
+
+def requested_checks(node: Mapping[str, object], *, withheld: bool) -> str | None:
+    if withheld:
+        return WITHHELD
+    commits = node.get("commits")
+    if commits is None:
+        return None
+    if (
+        not isinstance(commits, Mapping)
+        or not isinstance(nodes := commits.get("nodes"), Sequence)
+        or isinstance(nodes, str)
+    ):
+        return WITHHELD
+    first = nodes[0] if nodes else None
+    commit = first.get("commit") if isinstance(first, Mapping) else None
+    if not nodes:
+        return None
+    if not isinstance(commit, Mapping):
+        return WITHHELD
+    rolled = commit.get("statusCheckRollup")
+    state = rolled.get("state") if isinstance(rolled, Mapping) else None
+    return None if rolled is None else (str(state) if state in CHECKS else WITHHELD)
+
+
+def requested(
+    node: Mapping[str, object], reviewer: str, *, checks_withheld: bool = False
+) -> Requested:
+    repo = node["repository"]["nameWithOwner"]  # type: ignore[index]
+    title, url = node["title"], node["url"]
+    if not (isinstance(repo, str) and isinstance(title, str) and isinstance(url, str)):
+        raise Unexpected("invalid pull request")
+    events = node["timelineItems"]["nodes"]  # type: ignore[index]
+    asked = [
+        moment(event["createdAt"])
+        for event in events
+        if event and login(event, "requestedReviewer").lower() == reviewer.lower()
+    ]
+    number = int(node["number"])  # type: ignore[call-overload]
+    draft = node["isDraft"] is True
+    checks = requested_checks(node, withheld=checks_withheld)
+    return Requested(repo, number, title, url, asked[-1] if asked else None, draft, checks)
+
+
+def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
+    wanted = f"is:pr is:open archived:false review-requested:{reviewer} sort:created-asc"
+    body = json.dumps({"query": SEARCH_QUERY, "variables": {"q": wanted}}).encode()
+    try:
+        reply = json.loads(send(body, token))
+    except json.JSONDecodeError:
+        raise Unreachable("GitHub's answer is not JSON") from None
+    try:
+        search = reply["data"]["search"]
+        nodes = search["nodes"]
+        errors = reply.get("errors") or ()
+        withheld = {
+            index for error in errors if (index := search_rollup_withheld(error)) is not None
+        }
+        other_errors = any(search_rollup_withheld(error) is None for error in errors)
+        found = tuple(
+            requested(node, reviewer, checks_withheld=index in withheld)
+            for index, node in enumerate(nodes)
+            if node
+        )
+        partial = other_errors or not all(nodes)
+        return Requests(found, not whole(search), partial)
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
+        reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
+        raise ValueError(f"unexpected answer from GitHub: {reason}") from None
