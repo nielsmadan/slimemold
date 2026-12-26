@@ -78,6 +78,7 @@ from slimemold import (
     restart_record,
     reviewed_merges,
     service_policy,
+    spore_list,
     spore_start,
     stale_pulls,
     stalled_probe,
@@ -130,7 +131,7 @@ from slimemold.digest import (
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
-from slimemold.dispatch import Request, read_brief, record_request, transaction
+from slimemold.dispatch import CallerEngine, Request, read_brief, record_request, transaction
 from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
 from slimemold.files import replace_file
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
@@ -407,6 +408,9 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
         metavar="ATTEMPT_ID",
         help="pinned Codex, Pi or Claude, or configured Antigravity, dispatch attempt ID",
     )
+    listed = actions.add_parser("list", help="list recorded dispatches and their outcomes")
+    listed.add_argument("--json", action="store_true", help="print one JSON document (always on)")
+    listed.add_argument("--state-dir", type=Path, help="clock state directory")
 
 
 def add_sync(
@@ -2932,6 +2936,16 @@ def run_spore_retire(args: argparse.Namespace) -> int:
     return status
 
 
+def run_spore_list(args: argparse.Namespace) -> int:
+    try:
+        document = spore_list.list_dispatches(clock_state_dir(args.state_dir))
+    except STORE_ERRORS as exc:
+        print(f"slimemold spore list: {printable(exc)}", file=sys.stderr)
+        return 1
+    print(json.dumps(document))
+    return 0
+
+
 def run_spore(args: argparse.Namespace) -> int:
     commands = {
         "start": run_spore_start,
@@ -2942,8 +2956,42 @@ def run_spore(args: argparse.Namespace) -> int:
         "accept": run_spore_accept,
         "close": run_spore_close,
         "retire": run_spore_retire,
+        "list": run_spore_list,
     }
     return commands[args.spore_action](args)
+
+
+CALLER_PROBE_TIMEOUT = 2.0
+
+
+def caller_engine(
+    lead: str,
+    *,
+    bindings: Path | None = None,
+    run: terminal.Run | None = None,
+) -> CallerEngine:
+    harness: str | None = None
+    try:
+        bound = terminal.bound_sessions(bindings or binding_store(os.environ))
+        binding = bound.get(lead)
+        if binding is None:
+            return CallerEngine()
+        harness = binding.harness
+        probe = run or partial(terminal.command, timeout=CALLER_PROBE_TIMEOUT)
+        reported, _, ok = terminal.reporter_answer(probe)
+        if not ok:
+            return CallerEngine(harness=harness)
+        record = terminal.its_record(binding, reported)
+        if record is None:
+            return CallerEngine(harness=harness)
+        session = terminal.part(record, "session")
+        return CallerEngine(
+            harness=harness,
+            model=terminal.text(session, "model"),
+            effort=terminal.text(session, "effort"),
+        )
+    except Exception:  # noqa: BLE001
+        return CallerEngine(harness=harness)
 
 
 def refuse_dispatch(profile: str) -> None:
@@ -2960,7 +3008,8 @@ def run_dispatch(args: argparse.Namespace) -> int:
         brief = read_brief(args.brief)
         request = Request(args.project, args.task, lead, args.profile, brief)
         refuse_dispatch(args.profile)
-        receipt = record_request(clock_state_dir(args.state_dir), request)
+        engine = caller_engine(lead)
+        receipt = record_request(clock_state_dir(args.state_dir), request, caller=engine)
     except STORE_ERRORS as exc:
         print(f"slimemold dispatch: {exc}", file=sys.stderr)
         return 1
