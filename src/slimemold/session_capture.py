@@ -95,7 +95,7 @@ class Harness:
     transcript_message: str
     require_transcript_path: bool
     max_bytes: int
-    open_transcript: Callable[[Live, Path], tuple[Path, BinaryIO]]
+    locate_transcript: Callable[[Live, Path], Path]
     tracker: Callable[[Live], Tracker]
 
 
@@ -257,10 +257,16 @@ def capture(  # noqa: PLR0913
     *,
     env: Mapping[str, str],
     run: terminal.Run,
+    allow: Callable[[str, Path], None],
 ) -> Capture:
     live = live_session(agent, env, run, harness)
     spot = destination(parent, homes.values())
-    path, source = harness.open_transcript(live, homes[harness.name])
+    path = harness.locate_transcript(live, homes[harness.name])
+    allow(live.session_id, path)
+    try:
+        source = open_regular(path)
+    except OSError:
+        raise Refused(Reason.TRANSCRIPT_PATH, message=harness.transcript_message) from None
     with source:
         opened = os.fstat(source.fileno())
         try:

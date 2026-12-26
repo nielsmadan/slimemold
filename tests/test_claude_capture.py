@@ -121,7 +121,12 @@ class Fleet:
 
     def capture(self, parent: Path | None = None, run: terminal.Run | None = None) -> Capture:
         return capture(
-            "alder", parent or self.parent, self.homes, env=self.env, run=run or self.run
+            "alder",
+            parent or self.parent,
+            self.homes,
+            env=self.env,
+            run=run or self.run,
+            allow=lambda _sid, _path: None,
         )
 
     def refused(
@@ -985,3 +990,52 @@ def test_a_linked_parent_outside_every_home_is_used(fleet: Fleet) -> None:
     captured = fleet.capture(parent=link)
 
     assert captured.path.parent.parent == fleet.parent
+
+
+def test_allow_runs_before_opening_the_transcript(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, object]] = []
+    real_open = session_capture.open_regular
+
+    def spy_open(path: Path) -> io.BufferedReader:
+        events.append(("open", path))
+        return real_open(path)  # type: ignore[return-value]
+
+    def allow(session_id: str, path: Path) -> None:
+        events.append(("allow", (session_id, path)))
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+
+    captured = capture(
+        "alder", fleet.parent, fleet.homes, env=fleet.env, run=fleet.run, allow=allow
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+
+    assert events[:2] == [("allow", (SID, fleet.transcript)), ("open", fleet.transcript)]
+
+
+def test_allow_refusal_never_opens_the_transcript_or_creates_a_copy(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[Path] = []
+
+    def fail_open(path: Path) -> object:
+        opened.append(path)
+        raise AssertionError("transcript was opened before allow check")
+
+    def deny(session_id: str, path: Path) -> None:
+        assert (session_id, path) == (SID, fleet.transcript)
+        raise RuntimeError("excluded session")
+
+    monkeypatch.setattr(session_capture, "open_regular", fail_open)
+    fleet.transcript.chmod(0o000)
+    try:
+        with pytest.raises(RuntimeError, match="excluded session"):
+            capture("alder", fleet.parent, fleet.homes, env=fleet.env, run=fleet.run, allow=deny)
+    finally:
+        fleet.transcript.chmod(0o600)
+
+    assert opened == []
+    fleet.left_nothing()

@@ -11,11 +11,21 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import FrameType
+from typing import Protocol
 from uuid import uuid4
 
-from slimemold import claude_capture, fork_start, launch, service_policy, session_capture, terminal
+from slimemold import (
+    claude_capture,
+    fork_start,
+    launch,
+    pi_capture,
+    service_policy,
+    session_capture,
+    terminal,
+)
 from slimemold.attach_start import FAILED, INTERRUPTED, PAUSED, REFUSED, UNAVAILABLE, Stop
 from slimemold.attempt_origin import unique_fields
 from slimemold.bindings import binding_store
@@ -39,6 +49,8 @@ LOCK_SECONDS = 420.0
 RINGLEADER_SECONDS = 180
 VERIFY_SECONDS = 180
 DISCARD_SECONDS = 30
+EXCLUSIONS_SECONDS = 30
+USAGE_ERROR = 2
 LONG_MINUTES = 120
 ENDINGS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
 STOP_WAITS = ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0))
@@ -56,14 +68,27 @@ MESSAGE = (
     "what is said here, so write down what is decided where it will find it. Reply with one short "
     "line and wait for the next message."
 )
+SUPPORTED_HARNESSES = "only agents on Claude Code and Pi can be forked so far"
+HARNESS_MISMATCH = (
+    "its config names another harness than its running session; try again after its next restart"
+)
 ADVICE = {
     Reason.NOT_RUNNING: "start it with `slimemold attach {agent}`",
-    Reason.NOT_CLAUDE: "only agents on Claude Code can be forked so far",
-    Reason.NO_COMPLETED_TURN: "try again once it has answered for the first time",
+    Reason.NOT_CLAUDE: HARNESS_MISMATCH,
+    Reason.NOT_PI: HARNESS_MISMATCH,
+    Reason.UNVERIFIED: "check that hooklinesinker and Bellhop agree on the session, then try again",
+    Reason.TRANSCRIPT_PATH: "it can be forked again after its next restart",
+    Reason.UNREADABLE_ROW: "it can be forked again after its next restart",
+    Reason.BROKEN_CHAIN: "it can be forked again after its next restart",
+    Reason.NO_COMPLETED_TURN: (
+        "it has not answered yet, or its session file is gone — "
+        "try again once it has answered for the first time"
+    ),
     Reason.UNANSWERED_TOOL_CALL: "try again once it has finished a turn",
     Reason.TOO_LARGE: "a conversation over 128 MiB cannot be forked",
     Reason.SESSION_CHANGED: "try again",
     Reason.TRANSCRIPT_CHANGED: "try again",
+    Reason.COPY_FAILED: "try again",
 }
 CODES = {
     "paused": PAUSED,
@@ -81,6 +106,57 @@ class Interrupted(BaseException):
     pass
 
 
+class CaptureModule(Protocol):
+    def capture(  # noqa: PLR0913
+        self,
+        agent: str,
+        parent: Path,
+        homes: Mapping[str, Path],
+        *,
+        env: Mapping[str, str],
+        run: terminal.Run,
+        allow: Callable[[str, Path], None],
+    ) -> Capture: ...
+
+
+@dataclass(frozen=True)
+class AttachHarness:
+    spec: fork_start.HarnessSpec
+    display: str
+    parse_target: Callable[[str], tuple[str, str]]
+    capture_module: CaptureModule
+
+
+def _claude_target(raw: str) -> tuple[str, str]:
+    if not raw:
+        raise ValueError("empty model")
+    return "anthropic", raw
+
+
+def _pi_target(raw: str) -> tuple[str, str]:
+    provider, sep, model = raw.partition("/")
+    spec = fork_start.LAUNCHER_HARNESSES["pi"]
+    if not sep or not spec.valid_provider(provider) or not spec.valid_model(model):
+        raise ValueError("expected provider/model")
+    return provider, model
+
+
+HARNESSES: Mapping[str, AttachHarness] = {
+    "claude": AttachHarness(
+        spec=fork_start.LAUNCHER_HARNESSES["claude"],
+        display="Claude Code",
+        parse_target=_claude_target,
+        capture_module=claude_capture,
+    ),
+    "pi": AttachHarness(
+        spec=fork_start.LAUNCHER_HARNESSES["pi"],
+        display="Pi",
+        parse_target=_pi_target,
+        capture_module=pi_capture,
+    ),
+}
+
+
 @dataclass(frozen=True)
 class Tools:
     ringleader: str
@@ -95,6 +171,8 @@ class Original:
     effort: str
     prompt: Path
     cwd: Path
+    harness: str = "claude"
+    provider: str = "anthropic"
 
 
 @dataclass(frozen=True)
@@ -124,22 +202,33 @@ def original(agent: str, bellhop_config: Path) -> Original:
     try:
         entry = tomllib.loads(bellhop_config.read_text(encoding="utf-8"))["agents"][agent]
         harness = entry["harness"]
-        if harness != "claude":
-            raise Stop(REFUSED, f"it runs on {harness}, and {ADVICE[Reason.NOT_CLAUDE]}")
-        _, model, effort, prompt = entry["command"][:4]
+        if not isinstance(harness, str):
+            raise TypeError("harness must be a string")
+        if harness not in HARNESSES:
+            raise Stop(REFUSED, f"it runs on {harness}, and {SUPPORTED_HARNESSES}")
+        attach_harness = HARNESSES[harness]
+        _, raw_model, effort, prompt = entry["command"][:4]
+        if not (isinstance(raw_model, str) and isinstance(effort, str) and isinstance(prompt, str)):
+            raise TypeError("command entries must be strings")
+        provider, model = attach_harness.parse_target(raw_model)
         found = Original(
             agent,
             model,
             effort,
             Path(prompt),
             service_policy.expand_account_home(entry["cwd"]),
+            harness,
+            provider,
         )
     except (OSError, ValueError, LookupError, TypeError):
         raise Stop(
             REFUSED, "its entry in Bellhop's config has no usable start command; run slimemold sync"
         ) from None
-    if effort not in fork_start.EFFORTS:
-        raise Stop(REFUSED, f"its effort in Bellhop's config is not one of Claude's: {effort}")
+    if effort not in attach_harness.spec.efforts:
+        raise Stop(
+            REFUSED,
+            f"its effort in Bellhop's config is not one of {attach_harness.spec.label}'s: {effort}",
+        )
     return found
 
 
@@ -220,14 +309,24 @@ def age(through: str | None, now: float) -> str:
     return f"The copy ends with the turn completed at {clock_time(at)}, {ago(now - at)}."
 
 
-def captured(original: Original, file: LauncherFile, directory: Path, edges: Edges) -> Capture:
+def captured(
+    original: Original,
+    file: LauncherFile,
+    directory: Path,
+    ringleader: "Ringleader",
+    edges: Edges,
+) -> Capture:
     folder = directory / CAPTURES
     folder.mkdir(mode=0o700, exist_ok=True)
     for left in folder.glob("slimemold-fork-*"):
         shutil.rmtree(left)
     homes = {name: profile.home for name, profile in file.harnesses.items()}
+    harness = HARNESSES[original.harness]
+    allow = partial(ringleader.check_excluded, harness.spec.receipt_harness)
     try:
-        return claude_capture.capture(original.agent, folder, homes, env=edges.env, run=edges.run)
+        return harness.capture_module.capture(
+            original.agent, folder, homes, env=edges.env, run=edges.run, allow=allow
+        )
     except session_capture.Refused as refusal:
         advice = ADVICE.get(refusal.reason, "").format(agent=original.agent)
         raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
@@ -281,14 +380,7 @@ class Ringleader:
         except ANSWER_ERRORS:
             return {}
 
-    def verify_args(self) -> tuple[str, ...]:
-        return ("doctor", "--verify-conversion", "claude", "--verified", str(self.verified))
-
-    def verify_command(self) -> str:
-        return shlex.join(("env", f"PATH={self.env['PATH']}", self.program, *self.verify_args()))
-
-    def verify(self, *, timeout: float) -> subprocess.CompletedProcess[bytes]:
-        argv = (self.program, *self.verify_args())
+    def _run(self, argv: tuple[str, ...], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
         with subprocess.Popen(
             argv,
             env=self.env,
@@ -304,6 +396,100 @@ class Ringleader:
                 raise
             return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
 
+    def verify_args(self, agent: str) -> tuple[str, ...]:
+        return ("doctor", "--verify-conversion", agent, "--verified", str(self.verified))
+
+    def verify_command(self, agent: str) -> str:
+        return shlex.join(
+            ("env", f"PATH={self.env['PATH']}", self.program, *self.verify_args(agent))
+        )
+
+    def verify(self, agent: str, *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        return self._run((self.program, *self.verify_args(agent)), timeout=timeout)
+
+    def check_excluded(self, agent: str, session_id: str, transcript: Path) -> None:
+        qualified = f"{agent}:{session_id}"
+        try:
+            done = self._run(
+                (
+                    self.program,
+                    "data",
+                    "exclusions",
+                    "--check",
+                    qualified,
+                    "--path",
+                    str(transcript),
+                    "--json",
+                ),
+                timeout=EXCLUSIONS_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise Stop(
+                REFUSED,
+                f"Ringleader's exclusion check timed out after {EXCLUSIONS_SECONDS:g}s; "
+                "nothing was opened",
+            ) from None
+        except OSError:
+            raise Stop(
+                REFUSED, "Ringleader could not check its exclusion list; nothing was opened"
+            ) from None
+        if done.returncode == 0:
+            try:
+                answer = json.loads(done.stdout, object_pairs_hook=unique_fields)
+            except (ValueError, RecursionError):
+                answer = None
+            match answer:
+                case {
+                    "version": 1,
+                    "kind": "session_exclusion_check",
+                    "session": str(seen),
+                    "excluded": bool(excluded),
+                } if (
+                    type(answer["version"]) is int
+                    and type(answer["excluded"]) is bool
+                    and seen == qualified
+                ):
+                    if excluded:
+                        raise Stop(
+                            REFUSED,
+                            "this session is on Ringleader's exclusion list and cannot be forked",
+                        )
+                    return
+            raise Stop(
+                REFUSED,
+                "Ringleader gave no usable answer to the exclusion check; nothing was opened",
+            )
+        if done.returncode == USAGE_ERROR:
+            try:
+                help_done = self._run(
+                    (self.program, "data", "exclusions", "--help"),
+                    timeout=EXCLUSIONS_SECONDS,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                raise Stop(
+                    REFUSED, "Ringleader could not check its exclusion list; nothing was opened"
+                ) from None
+            help_text = (help_done.stdout + help_done.stderr).decode("utf-8", errors="replace")
+            if help_done.returncode == 0 and "--check" not in help_text:
+                return
+            raise Stop(REFUSED, "Ringleader refused the exclusion check; nothing was opened")
+        if detail := _exclusion_error(done.stdout):
+            raise Stop(REFUSED, f"Ringleader could not check its exclusion list: {detail}")
+        raise Stop(REFUSED, "Ringleader could not check its exclusion list; nothing was opened")
+
+
+def _exclusion_error(stdout: bytes) -> str:
+    try:
+        answer = json.loads(stdout, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return ""
+    match answer:
+        case {"version": 1, "kind": "error", "message": str(message)} if (
+            type(answer["version"]) is int and message.strip()
+        ):
+            return printable(message)
+    return ""
+
 
 def find_ringleader(
     tools: Tools, operations: Path, env: Mapping[str, str], path: str
@@ -315,7 +501,7 @@ def find_ringleader(
             f"Ringleader ({tools.ringleader}) was not found; install it, or name its program "
             f"as `ringleader` under [fork] in ~/{fork_start.SYNC_CONFIG}",
         )
-    # Ringleader must check the claude the fork will run, not one the caller's PATH has first.
+    # Ringleader must check the harness the fork will run, not one the caller's PATH has first.
     return Ringleader(program, tools.verified, operations, {**child_environment(env), "PATH": path})
 
 
@@ -359,42 +545,50 @@ def verify_failure(done: subprocess.CompletedProcess[bytes]) -> str | None:
     return f"exited with status {done.returncode}"
 
 
-def verify_claude(ringleader: Ringleader) -> None:
-    command = ringleader.verify_command()
+def verify_harness(ringleader: Ringleader, harness: AttachHarness) -> None:
+    agent = harness.spec.launcher_harness
+    command = ringleader.verify_command(agent)
     try:
-        done = ringleader.verify(timeout=VERIFY_SECONDS)
+        done = ringleader.verify(agent, timeout=VERIFY_SECONDS)
     except subprocess.TimeoutExpired:
         raise Stop(
             REFUSED,
-            f"Ringleader's check of the installed Claude Code timed out after "
+            f"Ringleader's check of the installed {harness.display} timed out after "
             f"{VERIFY_SECONDS:g}s; run `{command}`",
         ) from None
     except OSError as exc:
         raise Stop(
             REFUSED,
-            f"Ringleader could not verify the installed Claude Code ({printable(exc)}); "
+            f"Ringleader could not verify the installed {harness.display} ({printable(exc)}); "
             f"run `{command}`",
         ) from None
     if (reason := verify_failure(done)) is not None:
         raise Stop(
             REFUSED,
-            f"Ringleader could not verify the installed Claude Code ({reason}); run `{command}`",
+            f"Ringleader could not verify the installed {harness.display} ({reason}); "
+            f"run `{command}`",
         )
 
 
 def request_fork(
     source: Capture, original: Original, home: Path, ringleader: Ringleader
 ) -> tuple[str, dict[str, object]]:
+    harness = HARNESSES[original.harness]
     operation = uuid4().hex
     try:
         answer = ringleader.ask(
             "fork-checkpoint",
             operation,
-            *("--source-agent", "claude", "--source-home", str(source.path.parent)),
+            *(
+                "--source-agent",
+                harness.spec.launcher_harness,
+                "--source-home",
+                str(source.path.parent),
+            ),
             *("--source-file", source.path.name, "--source-id", source.session_id),
             *("--source-sha256", source.sha256, "--destination-home", str(home)),
             *("--destination-cwd", str(original.cwd.resolve())),
-            *("--destination-provider", "anthropic", "--destination-model", original.model),
+            *("--destination-provider", original.provider, "--destination-model", original.model),
             *("--verified", str(ringleader.verified)),
             timeout=RINGLEADER_SECONDS,
         )
@@ -415,6 +609,7 @@ def forked(
     ringleader: Ringleader,
     say: Callable[[str], None],
 ) -> dict[str, object]:
+    harness = HARNESSES[original.harness]
     ringleader.operations.mkdir(mode=0o700, exist_ok=True)
     operation, answer = request_fork(source, original, home, ringleader)
     if answer.get("status") in {"created", "already_created"}:
@@ -423,8 +618,8 @@ def forked(
     code, _ = error_of(answer)
     if code not in UNVERIFIED_WRITER:
         raise Stop(REFUSED, refusal_of(answer))
-    say("slimemold attach: verifying Claude Code with Ringleader")
-    verify_claude(ringleader)
+    say(f"slimemold attach: verifying {harness.display} with Ringleader")
+    verify_harness(ringleader, harness)
     operation, answer = request_fork(source, original, home, ringleader)
     if answer.get("status") in {"created", "already_created"}:
         return answer
@@ -461,15 +656,15 @@ def original_socket(agent: str, env: Mapping[str, str]) -> Path:
 def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -> Opened:
     agent = original.agent
     file = fork_start.launcher_file(tools.launcher, edges.account)
-    if "claude" not in file.harnesses:
-        raise Stop(REFUSED, f"the launcher file {tools.launcher} has no [claude] table")
-    home = file.harnesses["claude"].home.resolve()
+    if original.harness not in file.harnesses:
+        raise Stop(REFUSED, f"the launcher file {tools.launcher} has no [{original.harness}] table")
+    home = file.harnesses[original.harness].home.resolve()
     socket = original_socket(agent, edges.env)
-    path = fork_start.launch_path(tools.launcher, socket, home, edges.env)
+    path = fork_start.launch_path(tools.launcher, socket, home, edges.env, original.harness)
     ringleader = find_ringleader(tools, directory / OPERATIONS, edges.env, path)
     notice = notice_text(original)
     edges.say(f"slimemold attach: copying the conversation of {agent}")
-    source = captured(original, file, directory, edges)
+    source = captured(original, file, directory, ringleader, edges)
     try:
         document = forked(source, original, home, ringleader, edges.say)
     finally:

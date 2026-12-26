@@ -145,7 +145,12 @@ class Fleet:
 
     def capture(self, parent: Path | None = None, run: terminal.Run | None = None) -> Capture:
         return capture(
-            "alder", parent or self.parent, self.homes, env=self.env, run=run or self.run
+            "alder",
+            parent or self.parent,
+            self.homes,
+            env=self.env,
+            run=run or self.run,
+            allow=lambda _sid, _path: None,
         )
 
     def refused(
@@ -645,16 +650,17 @@ def test_an_invalid_session_header_is_refused(fleet: Fleet, content: bytes) -> N
     assert refusal.__context__ is None
 
 
-def test_discovery_refuses_missing_file_or_missing_sessions_dir(fleet: Fleet) -> None:
+def test_discovery_reports_no_completed_turn_when_file_or_sessions_dir_does_not_exist_yet(
+    fleet: Fleet,
+) -> None:
     fleet.transcript.unlink()
 
-    refusal = fleet.refused(Reason.TRANSCRIPT_PATH)
-    assert "Pi" in str(refusal)
+    fleet.refused(Reason.NO_COMPLETED_TURN)
 
     (fleet.homes["pi"] / "sessions/--srv-work--").rmdir()
     (fleet.homes["pi"] / "sessions").rmdir()
 
-    fleet.refused(Reason.TRANSCRIPT_PATH)
+    fleet.refused(Reason.NO_COMPLETED_TURN)
 
 
 def test_discovery_ignores_other_session_ids_and_refuses_duplicates(fleet: Fleet) -> None:
@@ -676,7 +682,6 @@ def test_discovery_ignores_other_session_ids_and_refuses_duplicates(fleet: Fleet
     [
         "discovered-link-inside",
         "discovered-link-outside",
-        "discovered-dir-link-outside",
         "sessions-link-outside",
     ],
 )
@@ -696,9 +701,6 @@ def test_unusable_discovered_paths_and_symlinks_are_refused(fleet: Fleet, case: 
         case "discovered-link-outside":
             fleet.transcript.unlink()
             linked(fleet.transcript, outside_file)
-        case "discovered-dir-link-outside":
-            fleet.transcript.unlink()
-            linked(fleet.homes["pi"] / "sessions/linked-outside", outside)
         case "sessions-link-outside":
             fleet.transcript.unlink()
             folder.rmdir()
@@ -714,15 +716,29 @@ def test_unusable_discovered_paths_and_symlinks_are_refused(fleet: Fleet, case: 
     assert "Claude" not in str(refusal)
 
 
+@pytest.mark.usefixtures("deadline")
+def test_discovered_dir_link_outside_is_not_followed(fleet: Fleet) -> None:
+    outside = fleet.root / "outside"
+    outside.mkdir()
+    (outside / fleet.transcript.name).write_bytes(FINISHED)
+    fleet.transcript.unlink()
+    linked(fleet.homes["pi"] / "sessions/linked-outside", outside)
+
+    fleet.refused(Reason.NO_COMPLETED_TURN)
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "outside",
+        "outside-missing",
         "link-inside",
         "link-outside",
+        "dangling-link",
         "dir-link-outside",
+        "dir-link-outside-missing",
+        "under-file",
         "relative",
-        "missing",
         "dotdot",
         "directory",
         "nul",
@@ -742,13 +758,20 @@ def test_unusable_reported_paths_and_symlinks_are_refused(fleet: Fleet, case: st
     fifo = folder / "pipe.jsonl"
     if case == "fifo":
         os.mkfifo(fifo)
+    regular_parent = folder / "not-a-dir"
+    regular_parent.write_text("")
     paths: dict[str, object] = {
         "outside": str(outside_file),
+        "outside-missing": str(outside / "absent.jsonl"),
         "link-inside": str(linked(folder / "alias.jsonl", fleet.transcript)),
         "link-outside": str(linked(folder / "escape.jsonl", outside_file)),
+        "dangling-link": str(linked(folder / "dangling.jsonl", folder / "absent.jsonl")),
         "dir-link-outside": str(linked(folder / "linked", outside) / fleet.transcript.name),
+        "dir-link-outside-missing": str(
+            linked(folder / "linked-missing", outside) / "absent.jsonl"
+        ),
+        "under-file": str(regular_parent / "absent.jsonl"),
         "relative": os.path.relpath(fleet.transcript),
-        "missing": str(folder / "absent.jsonl"),
         "dotdot": f"{folder}/..",
         "directory": str(folder),
         "nul": f"{folder}\x00/{fleet.transcript.name}",
@@ -763,6 +786,17 @@ def test_unusable_reported_paths_and_symlinks_are_refused(fleet: Fleet, case: st
 
     assert "Pi" in str(refusal)
     assert "Claude" not in str(refusal)
+
+
+@pytest.mark.parametrize(
+    "subpath", ["sessions/--srv-work--/absent.jsonl", "sessions/new-cwd/a.jsonl"]
+)
+def test_reported_missing_file_inside_pi_home_means_no_completed_turn(
+    fleet: Fleet, subpath: str
+) -> None:
+    fleet.record = fleet.session(fleet.homes["pi"] / subpath)
+
+    fleet.refused(Reason.NO_COMPLETED_TURN)
 
 
 def test_a_pi_home_reached_through_a_link_is_accepted(fleet: Fleet) -> None:
@@ -795,15 +829,15 @@ def test_a_symlink_cycle_inside_sessions_is_not_followed(fleet: Fleet) -> None:
     discard(captured)
 
 
-def test_a_transcript_of_15_mib_is_copied_and_one_of_17_is_not(fleet: Fleet) -> None:
+def test_a_transcript_of_127_mib_is_copied_and_one_of_129_is_not(fleet: Fleet) -> None:
     def padded(mebibytes: int) -> bytes:
         pad = entry("custom", "p1", None, customType="pad", data="x" * (mebibytes << 20))
         return lines(header(), pad, user("u1", "p1"), said("a1", "u1"))
 
-    fleet.write(padded(17))
+    fleet.write(padded(129))
     fleet.refused(Reason.TOO_LARGE)
-    fleet.write(padded(15))
-    assert fleet.capture().size == len(padded(15))
+    fleet.write(padded(127))
+    assert fleet.capture().size == len(padded(127))
 
 
 def test_a_cut_past_the_limit_is_refused_and_trailing_rows_past_the_limit_are_not_written(
@@ -953,3 +987,58 @@ def test_discovery_refuses_home_not_a_dir_or_bad_session_id(fleet: Fleet) -> Non
     fleet.bind(("alder", "pi", bad_sid, "live", PLACE, 100, None, STARTED))
     fleet.record = fleet.session(None, bad_sid)
     fleet.refused(Reason.TRANSCRIPT_PATH)
+
+
+@pytest.mark.parametrize("reported", [False, True], ids=["discovered", "reported"])
+def test_allow_runs_after_locating_and_before_opening_the_transcript(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, reported: bool
+) -> None:
+    if reported:
+        fleet.record = fleet.session(fleet.transcript)
+    events: list[tuple[str, object]] = []
+    real_open = session_capture.open_regular
+
+    def spy_open(path: Path) -> object:
+        events.append(("open", path))
+        return real_open(path)
+
+    def allow(session_id: str, path: Path) -> None:
+        events.append(("allow", (session_id, path)))
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+
+    captured = capture(
+        "alder", fleet.parent, fleet.homes, env=fleet.env, run=fleet.run, allow=allow
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+
+    assert events[:2] == [("allow", (SID, fleet.transcript)), ("open", fleet.transcript)]
+
+
+@pytest.mark.parametrize("reported", [False, True], ids=["discovered", "reported"])
+def test_allow_refusal_never_opens_the_transcript_or_creates_a_copy(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, reported: bool
+) -> None:
+    if reported:
+        fleet.record = fleet.session(fleet.transcript)
+    opened: list[Path] = []
+
+    def fail_open(path: Path) -> object:
+        opened.append(path)
+        raise AssertionError("transcript was opened before allow check")
+
+    def deny(session_id: str, path: Path) -> None:
+        assert (session_id, path) == (SID, fleet.transcript)
+        raise RuntimeError("excluded session")
+
+    monkeypatch.setattr(session_capture, "open_regular", fail_open)
+    fleet.transcript.chmod(0o000)
+    try:
+        with pytest.raises(RuntimeError, match="excluded session"):
+            capture("alder", fleet.parent, fleet.homes, env=fleet.env, run=fleet.run, allow=deny)
+    finally:
+        fleet.transcript.chmod(0o600)
+
+    assert opened == []
+    fleet.left_nothing()
