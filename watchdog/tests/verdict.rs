@@ -114,7 +114,11 @@ fn events(actions: &[Action]) -> Vec<AlertEvent> {
     actions
         .iter()
         .filter_map(|action| match action {
-            Action::Alert(Alert { event, .. }) => Some(*event),
+            Action::Alert(Alert { event, .. })
+            | Action::HealthAlert {
+                alert: Alert { event, .. },
+                ..
+            } => Some(*event),
             Action::Info { .. } => None,
         })
         .collect()
@@ -501,14 +505,17 @@ fn a_stewards_missed_restart_alerts_without_becoming_a_deploy_failure() {
     let (settled, actions) = settle(&result, &verdict, now);
     assert_eq!(
         actions,
-        [Action::Alert(Alert {
-            event: AlertEvent::CantJudge,
-            version: Some("0.2.0".into()),
-            target: None,
-            message: format!(
-                "0.2.0: missed steward restarts: sample due {due} (recovery ended {now})"
-            ),
-        })]
+        [Action::HealthAlert {
+            alert: Alert {
+                event: AlertEvent::CantJudge,
+                version: Some("0.2.0".into()),
+                target: None,
+                message: format!(
+                    "0.2.0: missed steward restarts: sample due {due} (recovery ended {now})"
+                ),
+            },
+            keys: settled.deploy.clone().unwrap().health_alert_keys,
+        }]
     );
     assert_eq!(settle(&settled, &verdict, now + 1).1, vec![]);
 

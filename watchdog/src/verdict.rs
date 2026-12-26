@@ -3,12 +3,14 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::contract::{
-    self, Build, HEALTH_SCHEMA, Health, HealthError, HealthStatus, Parsed, Pause, RestartMiss,
+    self, Build, HEALTH_SCHEMA, Health, HealthError, HealthStatus, Job, Parsed, Pause, RestartMiss,
     SELFCHECK_SCHEMA, SelfCheck,
 };
 
 pub const RECORD_LIMIT: usize = 100;
 const RESTART_HISTORY: i64 = 86_400;
+const STOPPED_INTERVALS: i64 = 2;
+const RESUME_INTERVALS: i64 = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -86,6 +88,8 @@ pub struct Observation {
     pub reading: Reading,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<HealthDiagnostic>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restarting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -182,7 +186,13 @@ pub struct RecordedAlert {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Alert(Alert),
-    Info { message: String },
+    HealthAlert {
+        alert: Alert,
+        keys: BTreeSet<HealthKey>,
+    },
+    Info {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -292,7 +302,10 @@ pub fn observe_pause(state: &State, marker: Option<&Pause>, now: i64) -> State {
         .deploy
         .as_ref()
         .filter(|deploy| deploy.outcome.is_none())
-        .map_or(now, |deploy| deploy.detected_at);
+        .map_or_else(
+            || now.saturating_sub(RESTART_HISTORY),
+            |deploy| deploy.detected_at,
+        );
     let kept = state
         .pauses
         .iter()
@@ -363,7 +376,8 @@ pub(crate) fn needs_selfcheck(state: &State) -> bool {
 pub(crate) fn needs_health(state: &State) -> bool {
     !is_paused(state)
         && state.deploy.as_ref().is_some_and(|deploy| {
-            deploy.outcome.is_none() && deploy.selfcheck == Some(SelfCheckResult::Passed)
+            matches!(deploy.outcome, None | Some(Outcome::Passed { .. }))
+                && deploy.selfcheck.is_some()
         })
 }
 
@@ -394,10 +408,13 @@ pub fn record_health(state: &State, result: &HealthResult, window: &Window, now:
             ),
             _ => (deploy.failures.clone(), deploy.missed.clone()),
         };
-        let history = now.saturating_sub(RESTART_HISTORY)..=now;
-        let diagnostics = health_diagnostics(&deploy.version, result, |at| {
-            history.contains(&at) && counts(at)
-        });
+        let watch = Watch {
+            deploy,
+            pauses: &state.pauses,
+            window,
+            now,
+        };
+        let diagnostics = health_diagnostics(result, &watch);
         let reading = diagnostic_summary(diagnostics.iter())
             .map_or(Reading::Fine, |reason| Reading::CantJudge { reason });
         Deploy {
@@ -407,6 +424,8 @@ pub fn record_health(state: &State, result: &HealthResult, window: &Window, now:
                 at: now,
                 reading,
                 diagnostics: Some(diagnostics),
+                restarting: matches!(result, HealthResult::Snapshot { health }
+                    if health.jobs.iter().any(|job| !job.healthy && watch.is_restarting(job))),
             }),
             ..deploy.clone()
         }
@@ -469,7 +488,7 @@ pub fn decide(state: &State, window: &Window, now: i64) -> Verdict {
 pub fn settle(state: &State, verdict: &Verdict, now: i64) -> (State, Vec<Action>) {
     let (settled, mut actions) = settle_verdict(state, verdict, now);
     let (noted, health_alert) = settle_diagnostics(&settled, now);
-    actions.extend(health_alert.map(Action::Alert));
+    actions.extend(health_alert);
     (noted, actions)
 }
 
@@ -548,7 +567,7 @@ fn health_explains(deploy: Option<&Deploy>, reason: &str) -> bool {
     )
 }
 
-fn settle_diagnostics(state: &State, now: i64) -> (State, Option<Alert>) {
+fn settle_diagnostics(state: &State, now: i64) -> (State, Option<Action>) {
     let Some(deploy) = &state.deploy else {
         return (state.clone(), None);
     };
@@ -560,12 +579,11 @@ fn settle_diagnostics(state: &State, now: i64) -> (State, Option<Alert>) {
     else {
         return (state.clone(), None);
     };
-    let alert = diagnostic_summary(
-        diagnostics
-            .iter()
-            .filter(|item| !deploy.health_alert_keys.contains(&item.key)),
-    )
-    .map(|message| Alert {
+    let new: Vec<_> = diagnostics
+        .iter()
+        .filter(|item| !deploy.health_alert_keys.contains(&item.key))
+        .collect();
+    let alert = diagnostic_summary(new.iter().copied()).map(|message| Alert {
         event: AlertEvent::CantJudge,
         version: Some(deploy.version.clone()),
         target: None,
@@ -597,7 +615,27 @@ fn settle_diagnostics(state: &State, now: i64) -> (State, Option<Alert>) {
             .or_else(|| state.last_alert.clone()),
         ..state.clone()
     };
-    (next, alert)
+    let action = alert.map(|alert| Action::HealthAlert {
+        alert,
+        keys: new.iter().map(|item| item.key.clone()).collect(),
+    });
+    (next, action)
+}
+
+// Forgets an alert that could not be delivered, so the next poll raises it again if it still holds.
+#[must_use]
+pub(crate) fn unreported(state: &State, action: &Action) -> State {
+    match action {
+        Action::Alert(_) => State {
+            alert_key: None,
+            ..state.clone()
+        },
+        Action::HealthAlert { keys, .. } => with_deploy(state, |deploy| Deploy {
+            health_alert_keys: &deploy.health_alert_keys - keys,
+            ..deploy.clone()
+        }),
+        Action::Info { .. } => state.clone(),
+    }
 }
 
 #[must_use]
@@ -776,11 +814,61 @@ fn holds(pin: &Pin, version: &str) -> bool {
     }
 }
 
-fn counts(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64, at: i64) -> bool {
-    let in_pause = pauses
+fn in_pause(pauses: &[Span], at: i64) -> bool {
+    pauses
         .iter()
-        .any(|span| span.start <= at && span.end.is_none_or(|end| at <= end));
-    !in_pause && (deploy.detected_at..=window_end(deploy, pauses, window, now)).contains(&at)
+        .any(|span| span.start <= at && span.end.is_none_or(|end| at <= end))
+}
+
+fn counts(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64, at: i64) -> bool {
+    !in_pause(pauses, at)
+        && (deploy.detected_at..=window_end(deploy, pauses, window, now)).contains(&at)
+}
+
+struct Watch<'a> {
+    deploy: &'a Deploy,
+    pauses: &'a [Span],
+    window: &'a Window,
+    now: i64,
+}
+
+impl Watch<'_> {
+    fn counts_restart(&self, deadline: i64) -> bool {
+        let since = self
+            .deploy
+            .detected_at
+            .max(self.now.saturating_sub(RESTART_HISTORY));
+        (since..=self.now).contains(&deadline) && !in_pause(self.pauses, deadline)
+    }
+
+    // A job needs time to run again once a pause ends.
+    fn is_restarting(&self, job: &Job) -> bool {
+        job.expected_interval_secs.is_some_and(|interval| {
+            let settled = self
+                .now
+                .saturating_sub(secs(interval).saturating_mul(RESUME_INTERVALS));
+            self.pauses
+                .iter()
+                .any(|span| span.end.is_none_or(|end| end >= settled))
+        })
+    }
+
+    // The verdict reports failed runs only of a deploy it is still judging, and never a stopped job.
+    fn is_explained(&self, job: &Job, generated_at: i64) -> bool {
+        let stopped = job.expected_interval_secs.is_some_and(|interval| {
+            job.last_success_at.is_none_or(|success| {
+                generated_at.saturating_sub(success)
+                    > secs(interval).saturating_mul(STOPPED_INTERVALS)
+            })
+        });
+        let failed = job.launchd_last_exit.is_some_and(|exit| exit != 0)
+            || !job.failed_runs.is_empty()
+            || !job.missed_slots.is_empty();
+        let judged = self.deploy.outcome.is_none()
+            && self.deploy.selfcheck == Some(SelfCheckResult::Passed)
+            && self.now <= window_end(self.deploy, self.pauses, self.window, self.now);
+        judged && failed && !stopped
+    }
 }
 
 fn job_failures(health: &Health) -> impl Iterator<Item = Failure> + '_ {
@@ -809,11 +897,8 @@ fn missed_slots(health: &Health) -> impl Iterator<Item = Missed> + '_ {
     })
 }
 
-fn health_diagnostics(
-    version: &str,
-    result: &HealthResult,
-    counts_restart: impl Fn(i64) -> bool,
-) -> Vec<HealthDiagnostic> {
+fn health_diagnostics(result: &HealthResult, watch: &Watch) -> Vec<HealthDiagnostic> {
+    let version = watch.deploy.version.as_str();
     let problem = |detail: String| {
         vec![HealthDiagnostic {
             key: HealthKey::Report(detail.clone()),
@@ -840,16 +925,13 @@ fn health_diagnostics(
         HealthResult::Snapshot { health } if health.jobs.is_empty() => {
             problem("health lists no jobs".into())
         }
-        HealthResult::Snapshot { health } => snapshot_diagnostics(health, counts_restart),
+        HealthResult::Snapshot { health } => snapshot_diagnostics(health, watch),
     }
 }
 
-fn snapshot_diagnostics(health: &Health, counts: impl Fn(i64) -> bool) -> Vec<HealthDiagnostic> {
+fn snapshot_diagnostics(health: &Health, watch: &Watch) -> Vec<HealthDiagnostic> {
     let jobs = health.jobs.iter().filter(|job| {
-        let explained = job.launchd_last_exit.is_some_and(|exit| exit != 0)
-            || !job.failed_runs.is_empty()
-            || !job.missed_slots.is_empty();
-        !job.healthy && !explained
+        !job.healthy && !watch.is_restarting(job) && !watch.is_explained(job, health.generated_at)
     });
     let restarts: BTreeSet<_> = health
         .restart_misses
@@ -857,7 +939,7 @@ fn snapshot_diagnostics(health: &Health, counts: impl Fn(i64) -> bool) -> Vec<He
         .flatten()
         .filter(|miss| {
             (miss.due_at..=health.generated_at).contains(&miss.deadline_at)
-                && counts(miss.deadline_at)
+                && watch.counts_restart(miss.deadline_at)
         })
         .collect();
     jobs.map(|job| HealthDiagnostic {
@@ -914,8 +996,9 @@ fn judge(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64) -> Judgeme
         .filter(|f| counts(f.started_at))
         .map(|f| format!("{} exited {} at {}", f.job, f.exit, f.started_at))
         .collect();
-    if failures.len() >= window.failed_runs_for_rollback {
-        return Judgement::Fail(format!("failed job runs: {}", failures.join(", ")));
+    // Naming only the runs that decided keeps a job that goes on failing to one alert.
+    if let Some(deciding) = failures.get(..window.failed_runs_for_rollback) {
+        return Judgement::Fail(format!("failed job runs: {}", deciding.join(", ")));
     }
     let missed: Vec<String> = deploy
         .missed
@@ -933,7 +1016,7 @@ fn judge(deploy: &Deploy, pauses: &[Span], window: &Window, now: i64) -> Judgeme
             reading: Reading::CantJudge { reason },
             ..
         }) => Judgement::CantJudge(reason.clone()),
-        Some(_) if !open(pauses) && now >= end => Judgement::Pass,
+        Some(latest) if !open(pauses) && !latest.restarting && now >= end => Judgement::Pass,
         _ => Judgement::Pending,
     }
 }
