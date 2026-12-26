@@ -25,8 +25,10 @@ from slimemold.files import acquire_lock, read_file, replace_file
 from slimemold.fork_pane import ForkRecord, PaneStart, allowed, pane_environment, read_record
 from slimemold.launch_records import check_directory, clock_directory
 from slimemold.launcher import (
+    CodexFork,
     StartHeld,
     check_start,
+    codex_fork_arguments,
     fork_arguments,
     fork_ready_path,
     pi_fork_arguments,
@@ -58,13 +60,19 @@ SETTLE_SECONDS = 3.0
 POLL = 0.2
 # Claude runs an unknown level at its default and says nothing.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+CODEX_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+CODEX_MODELS_CACHE_BYTES = 8 * 1024 * 1024
 MARK = "@slimemold_fork"
 PANES = f"#{{pane_id}} #{{pane_dead}} #{{pane_pid}} #{{{MARK}}} #{{session_name}}"
 PANE_LINE = re.compile(r"(%[0-9]+) ([01]) ([0-9]*) ([0-9a-f]{32}):([1-9][0-9]*) (.+)")
 MODEL = re.compile(r"claude-[A-Za-z0-9._-]+(\[1m\])?")
 PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@:/-]{0,255}")
 SELECTOR_ID = re.compile(r"[A-Za-z0-9@][A-Za-z0-9_.@:/-]{0,255}")
+CODEX_SESSION_FILE = re.compile(
+    r"(\d{4})/(\d{2})/(\d{2})/rollout-(\d{4})-(\d{2})-(\d{2})T\d{2}-\d{2}-\d{2}-"
+    r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl"
+)
 PI_SESSION_FILE = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}[.-]\d{3}Z_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl"
 )
@@ -160,7 +168,8 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     fork = commands.add_parser("fork", help="start a session that was forked from another one")
     actions = fork.add_subparsers(dest="fork_action", required=True)
     start_help = (
-        "start the forked Claude or Pi session of the receipt on standard input in a tmux pane"
+        "start the forked Claude, Codex or Pi session of the receipt on standard input in a tmux "
+        "pane"
     )
     start = actions.add_parser("start", help=start_help, description=start_help)
     start.add_argument("--original", required=True, help="name of the session that was forked")
@@ -168,7 +177,8 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "--effort",
         required=True,
         help=(
-            f"effort level for the fork (Claude: {', '.join(EFFORTS)}; Pi: {', '.join(PI_EFFORTS)})"
+            f"effort level for the fork (Claude: {', '.join(EFFORTS)}; "
+            f"Codex: {', '.join(CODEX_EFFORTS)}; Pi: {', '.join(PI_EFFORTS)})"
         ),
     )
     start.add_argument(
@@ -213,8 +223,66 @@ def _pi_native_matches(home: Path, cwd: Path, session: str, native: Path) -> boo
     )
 
 
+def _codex_native_matches(home: Path, cwd: Path, session: str, native: Path) -> bool:
+    try:
+        relative = native.relative_to(home / "sessions").as_posix()
+    except ValueError:
+        return False
+    matched = CODEX_SESSION_FILE.fullmatch(relative)
+    return (
+        matched is not None
+        and matched.group(1, 2, 3) == matched.group(4, 5, 6)
+        and matched.group(7) == session
+    )
+
+
+def _cached_codex_migration(path: Path, model: str) -> str | None:
+    try:
+        raw = read_file(path, CODEX_MODELS_CACHE_BYTES, follow=False)
+        if raw is None:
+            return None
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(models := data.get("models"), list):
+        return None
+    for item in models:
+        if not isinstance(item, dict) or item.get("slug") != model:
+            continue
+        upgrade = item.get("upgrade")
+        if (
+            isinstance(upgrade, dict)
+            and isinstance(target := upgrade.get("model"), str)
+            and target.strip()
+            and target.isprintable()
+            and not target.startswith("-")
+        ):
+            return target
+        return None
+    return None
+
+
+def _codex_migration_target(home: Path, model: str) -> str | None:
+    return _cached_codex_migration(home / "models_cache.json", model)
+
+
 def _claude_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
     return fork_arguments(receipt.session, receipt.model, effort, notice, message)
+
+
+def _codex_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
+    return codex_fork_arguments(
+        CodexFork(
+            session=receipt.session,
+            provider=receipt.provider,
+            model=receipt.model,
+            effort=effort,
+            cwd=receipt.cwd,
+            notice=notice,
+            message=message,
+            migration_target=_codex_migration_target(receipt.home, receipt.model),
+        )
+    )
 
 
 def _pi_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tuple[str, ...]:
@@ -236,6 +304,19 @@ HARNESSES: Mapping[str, HarnessSpec] = {
         valid_model=lambda model: MODEL.fullmatch(model) is not None,
         valid_native=_claude_native_matches,
         arguments=_claude_args,
+    ),
+    "codex": HarnessSpec(
+        receipt_harness="codex",
+        launcher_harness="codex",
+        label="Codex",
+        home_variable="CODEX_HOME",
+        process_name="codex",
+        efforts=CODEX_EFFORTS,
+        needs_ready=False,
+        valid_provider=lambda provider: PROVIDER_ID.fullmatch(provider) is not None,
+        valid_model=lambda model: SELECTOR_ID.fullmatch(model) is not None,
+        valid_native=_codex_native_matches,
+        arguments=_codex_args,
     ),
     "pi": HarnessSpec(
         receipt_harness="pi",
@@ -322,8 +403,8 @@ def read_receipt(stream: BinaryIO) -> Receipt:
     except (*RECORD_ERRORS, KeyError):
         raise Refused(
             "invalid_receipt",
-            "expected a complete version 1 receipt of a forked Claude or Pi session whose folders "
-            "and session file exist and belong together",
+            "expected a complete version 1 receipt of a forked Claude, Codex or Pi session whose "
+            "folders and session file exist and belong together",
         ) from None
 
 
@@ -331,6 +412,13 @@ def check_effort(receipt: Receipt, options: Options) -> None:
     spec = HARNESSES[receipt.harness]
     if options.effort not in spec.efforts:
         allowed_levels = ", ".join(spec.efforts)
+        if receipt.harness == "codex" and options.effort == "persistent":
+            raise Refused(
+                "invalid_request",
+                "--effort: persistent is not allowed for a Codex fork because it lets the fork "
+                f"work on by itself; expected one of {allowed_levels} for {spec.label}",
+                2,
+            )
         raise Refused(
             "invalid_request",
             f"--effort: expected one of {allowed_levels} for {spec.label}",

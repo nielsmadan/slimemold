@@ -15,7 +15,7 @@ from slimemold.codex_host import HOOK_TRUST
 from slimemold.launch_records import AGENT, LAUNCH
 from slimemold.layout import valid_name
 
-Role = Literal["claude", "codex-server", "codex-ui", "pi"]
+Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi"]
 Hold = Literal["paused", "unavailable"]
 _CHECK_SECONDS = 5
 _CHECK_EXITS: dict[int, Literal["allowed", "paused", "unavailable"]] = {
@@ -266,6 +266,132 @@ def _pi_fork(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
     )
 
 
+@dataclass(frozen=True)
+class CodexFork:
+    session: str
+    provider: str
+    model: str
+    effort: str
+    cwd: Path
+    notice: Path
+    message: str
+    migration_target: str | None = None
+
+
+def codex_fork_arguments(fork: CodexFork) -> tuple[str, ...]:
+    migration = (
+        ("--dismiss-migration", fork.migration_target) if fork.migration_target is not None else ()
+    )
+    return (
+        *("resume", fork.session, "--provider", fork.provider, "--model", fork.model),
+        *("--effort", fork.effort, "--cd", str(fork.cwd), "--notice-file", str(fork.notice)),
+        *migration,
+        *("--", fork.message),
+    )
+
+
+def _codex_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+    match args:
+        case (
+            "resume",
+            session,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--cd",
+            cwd,
+            "--notice-file",
+            notice,
+            "--",
+            message,
+        ) if message.strip():
+            migration_target: str | None = None
+            native = _native_uuid(session)
+        case (
+            "resume",
+            session,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--cd",
+            cwd,
+            "--notice-file",
+            notice,
+            "--dismiss-migration",
+            migration_target,
+            "--",
+            message,
+        ) if message.strip():
+            native = _native_uuid(session)
+        case _:
+            raise ValueError(
+                "expected resume, session UUID, --provider, --model, --effort, --cd, "
+                "--notice-file, optional --dismiss-migration and a message for a fork, in this order"
+            )
+    _require_model_and_effort(provider, effort)
+    _require_model_and_effort(model, effort)
+    if migration_target is not None:
+        _require_model_and_effort(migration_target, effort)
+    cwd_path = Path(cwd)
+    if not cwd.isprintable() or not cwd_path.is_absolute() or ".." in cwd_path.parts:
+        raise ValueError("expected an absolute working directory without traversal for a fork")
+    prompt = _prompt_path(notice)
+    limit = os.sysconf("SC_ARG_MAX")
+    if limit <= 0:
+        raise ValueError("cannot determine the platform argument size limit")
+    prompt_text = _read_prompt(prompt, limit)
+    overrides = (
+        ("model_provider", _toml_string(provider)),
+        ("model_reasoning_effort", _toml_string(effort)),
+        ("developer_instructions", _toml_string(prompt_text)),
+        ("check_for_update_on_startup", "false"),
+        ("tui.resume_cwd", _toml_string("current")),
+        ("notice.hide_rate_limit_model_nudge", "true"),
+        *(
+            (
+                (
+                    "notice.model_migrations",
+                    f"{{{_toml_string(model)} = {_toml_string(migration_target)}}}",
+                ),
+            )
+            if migration_target is not None
+            else ()
+        ),
+    )
+    config_args = tuple(arg for key, value in overrides for arg in ("-c", f"{key}={value}"))
+    argv = (
+        "codex",
+        "resume",
+        HOOK_TRUST,
+        "--no-daemon",
+        "-C",
+        cwd,
+        "-m",
+        model,
+        *config_args,
+        "--",
+        session,
+        message,
+    )
+    if sum(len(os.fsencode(arg)) + 1 for arg in argv) > limit:
+        raise ValueError("Codex launch arguments exceed the platform size limit")
+    return LaunchPlan(
+        "codex",
+        argv,
+        MappingProxyType({}),
+        prompt,
+        native,
+        None,
+        runtime_dir,
+    )
+
+
 def _pi(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invocation:
     match tail:
         case ("--session-id", session):
@@ -291,20 +417,17 @@ def _codex(tail: tuple[str, ...], runtime_dir: Path | None) -> _Invocation:
             raise ValueError("expected a local Codex server or remote UI command from Bellhop")
 
 
+def _toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
 def _codex_options(prompt: str, model: str, effort: str) -> tuple[str, ...]:
     settings = (
         ("developer_instructions", prompt),
         ("model", model),
         ("model_reasoning_effort", effort),
     )
-    return tuple(
-        arg
-        for key, value in settings
-        for arg in (
-            "-c",
-            f"{key}=" + json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f"),
-        )
-    )
+    return tuple(arg for key, value in settings for arg in ("-c", f"{key}={_toml_string(value)}"))
 
 
 def _identity(agent: str, socket: Path | None) -> dict[str, str]:
@@ -373,6 +496,20 @@ def prepare_launch(
     return plan_launch(python, harness, args, runtime_dir=runtime_dir)
 
 
+def _fork_plan(
+    python: Path, harness: str, args: Sequence[str], runtime_dir: Path | None
+) -> LaunchPlan | None:
+    if not args:
+        return None
+    if harness == "claude" and args[0] == "--resume":
+        return _claude_fork(args, runtime_dir)
+    if harness == "codex" and args[0] == "resume":
+        return _codex_fork(args, runtime_dir)
+    if harness == "pi" and args[0] == "--session":
+        return _pi_fork(python, args, runtime_dir)
+    return None
+
+
 def plan_launch(
     python: Path, harness: str, args: Sequence[str], *, runtime_dir: Path | None = None
 ) -> LaunchPlan:
@@ -382,10 +519,8 @@ def plan_launch(
         if not runtime_dir.is_absolute():
             raise ValueError("expected an absolute Bellhop runtime directory")
         runtime_dir = runtime_dir.resolve()
-    if harness == "claude" and args and args[0] == "--resume":
-        return _claude_fork(args, runtime_dir)
-    if harness == "pi" and args and args[0] == "--session":
-        return _pi_fork(python, args, runtime_dir)
+    if (fork := _fork_plan(python, harness, args, runtime_dir)) is not None:
+        return fork
     match args:
         case (model, effort, prompt_arg, *tail):
             pass

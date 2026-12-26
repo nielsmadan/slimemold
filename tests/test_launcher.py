@@ -741,3 +741,160 @@ def test_only_pi_accepts_the_pi_fork_form(tmp_path: Path, check: object, harness
 
     with pytest.raises(ValueError, match="invalid model or effort"):
         launcher.prepare_launch(harness, args, home=tmp_path)
+
+
+def codex_fork_args(
+    notice: Path,
+    cwd: Path,
+    /,
+    *,
+    session: str = SESSION,
+    migration_target: str | None = None,
+    **changes: str,
+) -> tuple[str, ...]:
+    message = changes.pop("message", FORK_MESSAGE)
+    values = {
+        "--provider": "openai",
+        "--model": "gpt-6.2-sol",
+        "--effort": "high",
+        "--cd": str(cwd),
+        "--notice-file": str(notice),
+        **{f"--{name.replace('_', '-')}": value for name, value in changes.items()},
+    }
+    migration = ("--dismiss-migration", migration_target) if migration_target is not None else ()
+    return (
+        "resume",
+        session,
+        *(part for pair in values.items() for part in pair),
+        *migration,
+        "--",
+        message,
+    )
+
+
+def test_a_codex_fork_resumes_directly_without_an_identity(tmp_path: Path, check: object) -> None:
+    text = "Synthetic fork notice with DEL \x7f and Unicode 🐈\n"
+    notice = prompt_file(tmp_path, dispatched=True)
+    notice.write_text(text, encoding="utf-8")
+    cwd = tmp_path / 'work "dir"; 1'
+    args = codex_fork_args(notice, cwd)
+
+    plan = launcher.prepare_launch("codex", args, home=tmp_path)
+
+    assert plan.argv == (
+        "codex",
+        "resume",
+        "--dangerously-bypass-hook-trust",
+        "--no-daemon",
+        "-C",
+        str(cwd),
+        "-m",
+        "gpt-6.2-sol",
+        "-c",
+        'model_provider="openai"',
+        "-c",
+        'model_reasoning_effort="high"',
+        "-c",
+        "developer_instructions=" + json.dumps(text, ensure_ascii=False).replace("\x7f", r"\u007f"),
+        "-c",
+        "check_for_update_on_startup=false",
+        "-c",
+        'tui.resume_cwd="current"',
+        "-c",
+        "notice.hide_rate_limit_model_nudge=true",
+        "--",
+        SESSION,
+        FORK_MESSAGE,
+    )
+    assert tomllib.loads(plan.argv[13]) == {"developer_instructions": text}
+    assert (plan.role, dict(plan.identity_env), plan.dispatch_handle) == ("codex", {}, None)
+    assert (plan.native_session_id, plan.prompt_file) == (UUID(SESSION), notice)
+    assert "developer_instructions" not in repr(plan)
+    assert FORK_MESSAGE not in repr(plan)
+
+
+def test_a_codex_fork_can_dismiss_a_cached_model_migration(tmp_path: Path, check: object) -> None:
+    notice = prompt_file(tmp_path)
+    cwd = tmp_path / "work"
+    args = codex_fork_args(notice, cwd, model="gpt-5.6-sol", migration_target="gpt-6.2-sol")
+
+    plan = launcher.prepare_launch("codex", args, home=tmp_path)
+
+    assert plan.argv[-5:-3] == (
+        "-c",
+        'notice.model_migrations={"gpt-5.6-sol" = "gpt-6.2-sol"}',
+    )
+    assert tomllib.loads(plan.argv[-4]) == {
+        "notice": {"model_migrations": {"gpt-5.6-sol": "gpt-6.2-sol"}}
+    }
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"session": "not-a-uuid"},
+        {"provider": " "},
+        {"provider": "--bad"},
+        {"model": " "},
+        {"model": "--bad"},
+        {"effort": "-high"},
+        {"cd": "relative/work"},
+        {"cd": "/fixture/../escape"},
+        {"cd": "/fixture/line\nbreak"},
+        {"notice_file": "notice.md"},
+        {"notice_file": "/nonexistent/notice.md"},
+        {"migration_target": "-bad"},
+        {"migration_target": " "},
+        {"message": "   "},
+        {"sandbox": "danger-full-access"},
+    ],
+)
+def test_a_codex_fork_takes_exactly_its_own_options(
+    tmp_path: Path, check: object, kwargs: dict[str, str]
+) -> None:
+    args = codex_fork_args(prompt_file(tmp_path), tmp_path / "work", **kwargs)
+
+    with pytest.raises((ValueError, FileNotFoundError)):
+        launcher.prepare_launch("codex", args, home=tmp_path)
+
+
+def test_a_codex_fork_needs_its_options_in_order_and_one_message(
+    tmp_path: Path, check: object
+) -> None:
+    args = codex_fork_args(prompt_file(tmp_path), tmp_path / "work")
+    reordered = (*args[:2], *args[4:6], *args[2:4], *args[6:])
+    renamed = ("--config" if arg == "--notice-file" else arg for arg in args)
+
+    for wrong in (reordered, tuple(renamed), args[:-1], args[:-2], (*args, "more"), args[:2]):
+        with pytest.raises(ValueError, match="for a fork"):
+            launcher.prepare_launch("codex", wrong, home=tmp_path)
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_only_codex_accepts_the_codex_fork_form(
+    tmp_path: Path, check: object, harness: str
+) -> None:
+    args = codex_fork_args(prompt_file(tmp_path), tmp_path / "work")
+
+    with pytest.raises(ValueError, match="prompt must be an absolute path"):
+        launcher.prepare_launch(harness, args, home=tmp_path)
+
+
+@pytest.mark.parametrize("text", ["a" * 1200, "é" * 600, '"' * 600])
+def test_a_codex_fork_refuses_notice_larger_than_argv_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: object, text: str
+) -> None:
+    notice = prompt_file(tmp_path)
+    notice.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(os, "sysconf", lambda _: 1024)
+
+    with pytest.raises(ValueError, match="Codex launch arguments exceed the platform size limit"):
+        launcher.prepare_launch("codex", codex_fork_args(notice, tmp_path / "work"), home=tmp_path)
+
+
+def test_a_codex_fork_does_not_follow_a_symlink_notice(tmp_path: Path, check: object) -> None:
+    target = tmp_path / "alias.md"
+    target.symlink_to(prompt_file(tmp_path))
+
+    with pytest.raises(OSError):
+        launcher.prepare_launch("codex", codex_fork_args(target, tmp_path / "work"), home=tmp_path)

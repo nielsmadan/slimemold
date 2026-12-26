@@ -37,7 +37,7 @@ with its hint is up to a hook of the installation.
 
 The stages pass the arguments on unread, and `plan_launch` in `launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
-session, there are two forms for a [forked session](../README.md#fork-a-session), each with no
+session, there are three forms for a [forked session](../README.md#fork-a-session), each with no
 identity and no join hints:
 
 - **Claude** is chosen by `--resume` right after the harness and takes these arguments in this order
@@ -52,6 +52,27 @@ identity and no join hints:
   compaction can lose it. The launcher adds `--fallback-model ""`, because a `fallbackModel` in
   Claude's settings otherwise sends the conversation to that model after a 404 or repeated 529
   answers. Both were tested on Claude Code 2.1.355.
+
+- **Codex** is chosen by `resume` right after the harness and takes these arguments in this order
+  and no others:
+
+  ```text
+  codex resume UUID --provider PROVIDER --model MODEL --effort EFFORT --cd CWD --notice-file NOTICE [--dismiss-migration TARGET] -- MESSAGE
+  ```
+
+  `CWD` must be an absolute path without traversal. It executes `codex resume` itself, not
+  `codex_host`, with no app-server, no `--remote`, no `slimemold.exit` tool, no
+  `SLIMEMOLD_LAUNCH_*` and no `SLIMEMOLD_SPORE_*` / `SLIMEMOLD_CODEX_SPORE_STARTUP`. The launcher
+  reads `NOTICE` as a regular UTF-8 file (`O_NOFOLLOW`) within `SC_ARG_MAX` and passes its text as
+  `-c developer_instructions=<toml-string>`, together with `--dangerously-bypass-hook-trust` (passed
+  because the normal start of every Codex agent passes it too), `--no-daemon`, `-C CWD`,
+  `-m MODEL`, `-c model_provider=<toml-string>`, `-c model_reasoning_effort=<toml-string>`,
+  `-c check_for_update_on_startup=false`, `-c tui.resume_cwd="current"`,
+  `-c notice.hide_rate_limit_model_nudge=true`, and—when `--dismiss-migration TARGET` is supplied
+  from the home's `models_cache.json`—`-c notice.model_migrations={MODEL = TARGET}`. It does not
+  grant folder trust (`projects`) or hide full-access warnings: those stay with the home's own
+  configuration and the person at the terminal. `--` precedes `UUID` and `MESSAGE` so a message
+  starting with `-` is never read as an option. Tested on Codex 0.179.0.
 
 - **Pi** is chosen by `--session` right after the harness and takes these arguments in this order
   and no others:
@@ -75,10 +96,10 @@ identity and no join hints:
 
 `slimemold fork start` is the caller. It writes the notice and a private record, then opens a pane
 that runs `fork_pane.py`, which reads the command from the record, reduces the tmux server's
-environment to the allowed names (setting `CLAUDE_CONFIG_DIR` or `PI_CODING_AGENT_DIR` from the
-record's `home_variable`, defaulting to `CLAUDE_CONFIG_DIR` for earlier Claude records) and executes
-the launcher. So tmux gets no text of the caller to interpret, and no secret appears in an argument
-or in the record.
+environment to the allowed names (setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
+`PI_CODING_AGENT_DIR` from the record's `home_variable`, defaulting to `CLAUDE_CONFIG_DIR` for
+earlier Claude records) and executes the launcher. So tmux gets no text of the caller to interpret,
+and no secret appears in an argument or in the record.
 
 ## Use the launcher core from an installation wrapper
 
@@ -116,7 +137,7 @@ The API returns a `LaunchPlan` with these fields:
 
 | Field | What the wrapper uses it for |
 | --- | --- |
-| `role` | Select the child environment: `claude`, `codex-server`, `codex-ui`, or `pi`. |
+| `role` | Select the child environment: `claude`, `codex`, `codex-server`, `codex-ui`, or `pi`. |
 | `argv` | Execute this exact command. It selects the checked runtime's Python host or installed Pi extension. |
 | `identity_env` | Add only this launch's `SLIMEMOLD_LAUNCH_AGENT` and `SLIMEMOLD_LAUNCH_ID`, if present, by copying the read-only mapping into the child environment. An empty mapping means the core could not derive an identity; the invocation can still be valid. Omit inherited launch identity in either case. The two Codex legs share the ID from their socket name. The record writer expects Bellhop's eight-hex-digit token; other token lengths accepted by legacy wrappers do not produce launch records. |
 | `prompt_file` | The validated prompt path, retained for the wrapper's private handoff. |
