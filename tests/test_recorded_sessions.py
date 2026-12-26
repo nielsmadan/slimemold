@@ -16,6 +16,7 @@ from slimemold import (
     attempt_origin_acceptance,
     attempt_origin_shutdown,
     launch_records,
+    leftover_sessions,
     recorded_sessions,
     retirement_record,
     terminal,
@@ -476,7 +477,7 @@ def test_a_damaged_attempt_hides_only_its_own_session(
 def test_an_unreadable_dispatch_store_never_turns_a_spore_into_an_agent(
     studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(recorded_sessions, "READ_WAIT", 0)
+    monkeypatch.setattr(leftover_sessions, "READ_WAIT", 0)
     studio.spore("task", "claude")
     studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, AGENT_SESSION)
     (studio.clock / NAME).write_bytes(b"damaged")
@@ -571,7 +572,7 @@ def test_a_worker_whose_startup_joined_another_session_is_a_problem(
 def test_a_dispatch_store_of_another_schema_is_a_problem(
     studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(recorded_sessions, "READ_WAIT", 0)
+    monkeypatch.setattr(leftover_sessions, "READ_WAIT", 0)
     studio.attempt("task")
     studio.damage("PRAGMA user_version=2")
     assert listing(capsys) == (
@@ -594,7 +595,7 @@ def test_a_session_recorded_with_two_homes_is_not_listed(
 def test_a_launch_directory_that_others_can_read_is_a_problem(
     studio: Studio, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(recorded_sessions, "READ_WAIT", 0)
+    monkeypatch.setattr(leftover_sessions, "READ_WAIT", 0)
     studio.member(studio.launch("alder", "claude"), Kind.CLAUDE, AGENT_SESSION)
     (studio.clock / "launches").chmod(0o755)
     assert listing(capsys) == (
@@ -618,7 +619,7 @@ def test_a_record_pruned_during_the_scan_never_hides_the_others_silently(
             raise pruned.pop()
         return member_files(directory, limit=limit)
 
-    monkeypatch.setattr(recorded_sessions, "READ_WAIT", 0)
+    monkeypatch.setattr(leftover_sessions, "READ_WAIT", 0)
     monkeypatch.setattr(recorded_sessions, "member_files", racing)
     rows, problems = listing(capsys)
     if failures == 1:

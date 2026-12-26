@@ -2,13 +2,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
 from uuid import UUID
 
 from slimemold.attempt_snapshot import Snapshot, Version
 from slimemold.callboard_routes import Roster
 from slimemold.clock_io import JSON
-from slimemold.leftover_sessions import StoreVersion
 from slimemold.poll_worker import Ledger, key
 from slimemold.poll_worker_send import Reach
 from slimemold.self_exit import Process
@@ -27,7 +25,7 @@ WRITTEN = "bh_0123456789ab"
 class Board(Roster):
     same: Callable[[], bool] = lambda: True
 
-    def unchanged(self) -> bool:
+    def still_routes(self, handle: str) -> bool:
         return self.same()
 
 
@@ -156,7 +154,7 @@ class Field:
             raise self.lost_roster
         if self.routes is None:
             return None
-        return Board(Path("unused"), cast(StoreVersion, None), self.routes, lambda: self.same)
+        return Board(Path("unused"), self.routes, lambda: self.same)
 
     def processes(self) -> Mapping[int, Process]:
         if self.lost_table:

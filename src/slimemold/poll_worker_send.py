@@ -82,7 +82,9 @@ def checked(reach: Reach, snapshot: Snapshot, holder: Holder) -> Step | None:
         roster = reach.roster()
         reason = absent(reach.call, holder, roster, reach.table())
         if reason is None and (
-            reach.version() != snapshot["version"] or roster is None or not roster.unchanged()
+            reach.version() != snapshot["version"]
+            or roster is None
+            or not roster.still_routes(holder.handle)
         ):
             reason = MOVED
     except Gone as exc:

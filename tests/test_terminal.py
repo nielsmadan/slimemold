@@ -846,7 +846,7 @@ def test_the_quiet_callboard_roster_does_not_need_a_copy_budget(
     roster = callboard_routes.snapshot({"XDG_DATA_HOME": str(tmp_path / "data")})
     assert roster is not None
     assert roster.routes == {"desk": "s3"}
-    assert roster.unchanged()
+    assert roster.still_routes("desk")
     assert {item.name: item.read_bytes() for item in path.parent.iterdir()} == {path.name: before}
 
 
@@ -1003,6 +1003,91 @@ def test_attach_will_not_switch_to_a_different_route_during_lookup(
         == "slimemold attach: Callboard handles changed while checking 'desk'; run it again\n"
     )
     assert attached == []
+
+
+def test_attach_refuses_a_route_that_another_handle_takes_during_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    path = callboard_store(tmp_path, DESK)
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "INSERT OR IGNORE INTO participants VALUES ('twin', 'agent', 's3', NULL, NULL)"
+                )
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert (
+        capsys.readouterr().err
+        == "slimemold attach: Callboard handles changed while checking 'desk'; run it again\n"
+    )
+    assert attached == []
+
+
+def test_attach_goes_on_when_the_stores_change_in_ways_that_do_not_concern_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attached: list[list[str]]
+) -> None:
+    config = fleet(tmp_path, monkeypatch)
+    callboard = callboard_store(tmp_path, DESK)
+    bellhop = tmp_path / "state/bellhop/bellhop.sqlite"
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+    versions = [
+        (callboard_routes.roster_version(callboard), leftover_sessions.store_version(bellhop))
+    ]
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        result = answers(argv)
+        if argv[0] == "tmux":
+            name = f"other-{len(versions)}"
+            with closing(sqlite3.connect(callboard)) as db, db:
+                db.execute(
+                    "INSERT INTO participants VALUES (?, 'agent', ?, NULL, NULL)", (name, name)
+                )
+            with closing(sqlite3.connect(bellhop)) as db, db:
+                db.execute(
+                    "INSERT INTO bindings VALUES (?, 'pi', ?, 'live', NULL, 100, NULL, ?)",
+                    (name, name, STARTED),
+                )
+            versions.append(
+                (
+                    callboard_routes.roster_version(callboard),
+                    leftover_sessions.store_version(bellhop),
+                )
+            )
+        return result
+
+    monkeypatch.setattr(terminal, "command", read)
+    main(["attach", "desk", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+    assert len({version for version, _ in versions}) == len({v for _, v in versions}) == 3
+
+
+def test_a_roster_read_that_meets_a_write_is_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = callboard_store(tmp_path, DESK)
+    probed: list[Path] = []
+    real = callboard_routes.roster_version
+
+    def meets_a_write(store: Path) -> leftover_sessions.StoreVersion:
+        probed.append(store)
+        if len(probed) == 2:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO participants VALUES ('new', 'agent', 's9', NULL, NULL)")
+        return real(store)
+
+    monkeypatch.setattr(callboard_routes, "roster_version", meets_a_write)
+    roster = callboard_routes.snapshot({"XDG_DATA_HOME": str(tmp_path / "data")})
+    assert roster is not None
+    assert roster.routes == {"desk": "s3", "new": "s9"}
 
 
 def test_attach_refuses_a_foreground_conversation_replaced_during_the_pane_check(
