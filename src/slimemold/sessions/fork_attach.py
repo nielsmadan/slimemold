@@ -4,17 +4,19 @@ import os
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import time
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from types import FrameType
-from typing import Protocol
+from typing import NoReturn, Protocol
 from uuid import uuid4
 
 from slimemold.adapters.claude import claude_capture
@@ -23,16 +25,28 @@ from slimemold.adapters.pi import pi_capture
 from slimemold.config import service_policy
 from slimemold.config.launcher_file import LauncherFile
 from slimemold.config.sync import Settings
-from slimemold.runtime.bindings import binding_store
+from slimemold.runtime.bindings import binding_store, require_binding_schema
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
+from slimemold.runtime.layout import HOME_KEYS, Engine
+from slimemold.runtime.leftover_sessions import readable_store, store_version
+from slimemold.runtime.self_exit import processes
 from slimemold.scheduler.clock_io import child_environment
-from slimemold.sessions import fork_start, launch, session_capture, terminal
+from slimemold.sessions import earlier_sessions, fork_start, launch, session_capture, terminal
 from slimemold.sessions.attach_start import FAILED, INTERRUPTED, PAUSED, REFUSED, UNAVAILABLE, Stop
+from slimemold.sessions.earlier_sessions import EarlierSession
 from slimemold.sessions.fork_pane import read_record
 from slimemold.sessions.fork_start import ForkPane, Options, Refused
 from slimemold.sessions.private_terminal import binary
-from slimemold.sessions.session_capture import Capture, Reason
+from slimemold.sessions.session_capture import (
+    Capture,
+    Ended,
+    ExcludedSession,
+    Locate,
+    Located,
+    LocatedFile,
+    Reason,
+)
 from slimemold.sessions.terminal import Opened
 from slimemold.spores.attempt_origin import unique_fields
 
@@ -46,6 +60,8 @@ RINGLEADER_SECONDS = 180
 VERIFY_SECONDS = 180
 DISCARD_SECONDS = 30
 EXCLUSIONS_SECONDS = 30
+LOCATE_SECONDS = 30
+MAX_OLDER_SESSIONS = 10
 USAGE_ERROR = 2
 LONG_MINUTES = 120
 ENDINGS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
@@ -63,6 +79,13 @@ MESSAGE = (
     "terminal. {age} Never join, answer or send as {original}'s handle. {original} does not hear "
     "what is said here, so write down what is decided where it will find it. Reply with one short "
     "line and wait for the next message."
+)
+EARLIER_MESSAGE = (
+    'You are a fork of "{original}", not {original} itself, opened by the person at this '
+    "terminal from {which_session} (a newer session of {original} may exist). {age} Never join, "
+    "answer or send as {original}'s handle. {original} does not hear what is said here, so write "
+    "down what is decided where it will find it. Reply with one short line and wait for the next "
+    "message."
 )
 SUPPORTED_HARNESSES = "only agents on Claude Code, Codex and Pi can be forked"
 EXCLUDED_MESSAGE = "this session is on Ringleader's exclusion list and cannot be forked"
@@ -107,6 +130,16 @@ CODES = {
     "invalid_receipt": FAILED,
 }
 UNVERIFIED_WRITER = ("unsupported_writer", "writer_changed")
+FATAL_CAPTURE_REASONS = frozenset({Reason.DESTINATION})
+FATAL_CAPTURE_MESSAGES = frozenset(
+    {codex_capture.SQLITE_HOME_MESSAGE, codex_capture.NEWER_DB_MESSAGE}
+)
+LOCATE_STATES = frozenset({"live", "archived", "deleted", "excluded", "unknown"})
+RECEIPT_HOME_KEYS = {
+    "claude-code": HOME_KEYS["claude"],
+    "codex": HOME_KEYS["codex"],
+    "pi": HOME_KEYS["pi"],
+}
 
 
 # subprocess.run leaves its child unreaped when it sees a KeyboardInterrupt.
@@ -124,6 +157,17 @@ class CaptureModule(Protocol):
         env: Mapping[str, str],
         run: terminal.Run,
         allow: Callable[[str, Path], None],
+    ) -> Capture: ...
+
+    def capture_ended(  # noqa: PLR0913
+        self,
+        ended: Ended,
+        parent: Path,
+        homes: Iterable[Path],
+        *,
+        env: Mapping[str, str],
+        allow: Callable[[str, Path], None],
+        locate: Locate,
     ) -> Capture: ...
 
 
@@ -210,6 +254,47 @@ class Original:
     harness: str = "claude"
     provider: str = "anthropic"
     codex_sqlite_home: str = ""
+    engines: tuple[Engine, ...] = ()
+
+
+@dataclass(frozen=True)
+class _LiveFallback:
+    why: str
+    refusal_head: str
+    advice: str = ""
+    say_none_found: bool = False
+
+
+@dataclass
+class Skipped:
+    excluded: int = 0
+    unsupported: Counter[str] = field(default_factory=Counter)
+    no_engine: Counter[str] = field(default_factory=Counter)
+    unusable: Counter[str] = field(default_factory=Counter)
+
+    def notes(self) -> list[str]:
+        items: list[str] = []
+        if self.excluded:
+            noun = "session" if self.excluded == 1 else "sessions"
+            items.append(f"{self.excluded} excluded {noun}")
+        for harness, count in sorted(self.unsupported.items()):
+            noun = "session" if count == 1 else "sessions"
+            items.append(f"{count} {noun} on {harness}")
+        for harness, count in sorted(self.no_engine.items()):
+            noun = "session" if count == 1 else "sessions"
+            items.append(f"{count} {noun} on {harness} with no engine in definition")
+        for label, count in sorted(self.unusable.items()):
+            noun = "session" if count == 1 else "sessions"
+            items.append(f"{count} {noun} {label}")
+        return items
+
+    def total(self) -> int:
+        return (
+            self.excluded
+            + sum(self.unsupported.values())
+            + sum(self.no_engine.values())
+            + sum(self.unusable.values())
+        )
 
 
 @dataclass(frozen=True)
@@ -235,28 +320,47 @@ def tools(settings: Settings, account: Path, data_home: Path) -> Tools:
     )
 
 
-def original(agent: str, bellhop_config: Path) -> Original:
+def _bellhop_codex_sqlite_home(entry: Mapping[str, object]) -> str:
+    if "env" not in entry:
+        return ""
+    raw_env = entry["env"]
+    if not isinstance(raw_env, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
+    ):
+        raise TypeError("env must be a string table")
+    value = raw_env.get("CODEX_SQLITE_HOME", "")
+    return value if isinstance(value, str) else ""
+
+
+def original(agent: str, bellhop_config: Path, *, engines: tuple[Engine, ...] = ()) -> Original:
     try:
         entry = tomllib.loads(bellhop_config.read_text(encoding="utf-8"))["agents"][agent]
         harness = entry["harness"]
         if not isinstance(harness, str):
             raise TypeError("harness must be a string")
+        codex_sqlite_home = _bellhop_codex_sqlite_home(entry)
         if harness not in HARNESSES:
-            raise Stop(REFUSED, f"it runs on {harness}, and {SUPPORTED_HARNESSES}")
+            if not any(item.harness in HARNESSES for item in engines):
+                raise Stop(REFUSED, f"it runs on {harness}, and {SUPPORTED_HARNESSES}")
+            prompt_raw = entry["command"][3]
+            if not isinstance(prompt_raw, str):
+                raise TypeError("prompt must be a string")
+            return Original(
+                agent,
+                "",
+                "",
+                Path(prompt_raw),
+                service_policy.expand_account_home(entry["cwd"]),
+                harness,
+                "",
+                codex_sqlite_home,
+                engines,
+            )
         attach_harness = HARNESSES[harness]
         _, raw_model, effort, prompt = entry["command"][:4]
         if not (isinstance(raw_model, str) and isinstance(effort, str) and isinstance(prompt, str)):
             raise TypeError("command entries must be strings")
         provider, model = attach_harness.parse_target(raw_model)
-        codex_sqlite_home = ""
-        if "env" in entry:
-            raw_env = entry["env"]
-            if not isinstance(raw_env, dict) or not all(
-                isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
-            ):
-                raise TypeError("env must be a string table")
-            if harness == "codex":
-                codex_sqlite_home = raw_env.get("CODEX_SQLITE_HOME", "")
         found = Original(
             agent,
             model,
@@ -266,6 +370,7 @@ def original(agent: str, bellhop_config: Path) -> Original:
             harness,
             provider,
             codex_sqlite_home,
+            engines,
         )
     except (OSError, ValueError, LookupError, TypeError):
         raise Stop(
@@ -362,11 +467,100 @@ def age(through: str | None, now: float) -> str:
     return f"The copy ends with the turn completed at {clock_time(at)}, {ago(now - at)}."
 
 
+def original_for_harness(base: Original, harness: str) -> tuple[Original | None, str]:
+    if harness == base.harness:
+        return base, ""
+    if harness not in HARNESSES:
+        return None, f"on {harness}"
+    engine = next((item for item in base.engines if item.harness == harness), None)
+    if engine is None:
+        return None, "no_engine"
+    attach_harness = HARNESSES[harness]
+    try:
+        provider, model = attach_harness.parse_target(engine.model)
+    except ValueError:
+        return None, "with an unusable model"
+    if engine.effort not in attach_harness.spec.efforts:
+        issue = (
+            "with persistent Codex effort"
+            if harness == "codex" and engine.effort == "persistent"
+            else f"with unsupported {attach_harness.spec.label} effort"
+        )
+        return None, issue
+    return (
+        Original(
+            base.agent,
+            model,
+            engine.effort,
+            base.prompt,
+            base.cwd,
+            harness,
+            provider,
+            base.codex_sqlite_home if harness == "codex" else "",
+            base.engines,
+        ),
+        "",
+    )
+
+
+def _is_fatal_capture(refusal: session_capture.Refused) -> bool:
+    return refusal.reason in FATAL_CAPTURE_REASONS or str(refusal) in FATAL_CAPTURE_MESSAGES
+
+
 def _capture_advice(refusal: session_capture.Refused, agent: str) -> str:
     text = str(refusal)
     if text in MESSAGE_ADVICE:
         return MESSAGE_ADVICE[text]
     return ADVICE.get(refusal.reason, "").format(agent=agent)
+
+
+def _capture_stop(refusal: session_capture.Refused, agent: str) -> Stop:
+    advice = _capture_advice(refusal, agent)
+    return Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}")
+
+
+def _live_why(agent: str, refusal: session_capture.Refused) -> str:
+    reasons = {
+        Reason.NOT_RUNNING: f"{agent} is not running",
+        Reason.NO_COMPLETED_TURN: f"{agent} has not completed a turn yet",
+        Reason.UNANSWERED_TOOL_CALL: f"{agent} has an unanswered tool call",
+        Reason.UNVERIFIED: f"{agent} is still starting or could not be verified",
+        Reason.REPORTER_PROBLEMS: (
+            f"{agent}'s live session could not be verified (hooklinesinker reported problems)"
+        ),
+        Reason.SESSION_CHANGED: f"{agent}'s running session ended or changed during the copy",
+        Reason.TRANSCRIPT_CHANGED: f"{agent}'s transcript changed during the copy",
+        Reason.TOO_LARGE: f"{agent}'s running conversation is too large to copy",
+        Reason.COMPRESSED_PART: f"{agent}'s running conversation has a compressed part",
+        Reason.NOT_CLAUDE: f"{agent} is running on another harness",
+        Reason.NOT_CODEX: f"{agent} is running on another harness",
+        Reason.NOT_PI: f"{agent} is running on another harness",
+    }
+    return reasons.get(refusal.reason, f"{agent}'s running session could not be copied ({refusal})")
+
+
+def _skip_label(refusal: session_capture.Refused) -> str:
+    labels = {
+        Reason.NO_COMPLETED_TURN: "without a completed turn",
+        Reason.UNANSWERED_TOOL_CALL: "with an unanswered tool call",
+        Reason.TOO_LARGE: "over 128 MiB",
+        Reason.COMPRESSED_PART: "with a compressed part",
+        Reason.SESSION_CHANGED: "that came back to life during the copy",
+        Reason.TRANSCRIPT_CHANGED: "whose transcript changed during the copy",
+        Reason.UNREADABLE_ROW: "with an unreadable transcript",
+        Reason.BROKEN_CHAIN: "with a broken entry chain",
+        Reason.TRANSCRIPT_PATH: "without a usable transcript",
+        Reason.COPY_FAILED: "that could not be copied",
+    }
+    return labels.get(refusal.reason, "that could not be copied")
+
+
+def _prepare_captures_dir(directory: Path) -> Path:
+    folder = directory / CAPTURES
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for left in folder.glob("slimemold-fork-*"):
+        shutil.rmtree(left)
+    return folder
 
 
 def captured(
@@ -376,20 +570,13 @@ def captured(
     ringleader: "Ringleader",
     edges: Edges,
 ) -> Capture:
-    folder = directory / CAPTURES
-    folder.mkdir(mode=0o700, exist_ok=True)
-    for left in folder.glob("slimemold-fork-*"):
-        shutil.rmtree(left)
+    folder = _prepare_captures_dir(directory)
     homes = {name: profile.home for name, profile in file.harnesses.items()}
     harness = HARNESSES[original.harness]
     allow = partial(ringleader.check_excluded, harness.spec.receipt_harness)
-    try:
-        return harness.capture_module.capture(
-            original.agent, folder, homes, env=edges.env, run=edges.run, allow=allow
-        )
-    except session_capture.Refused as refusal:
-        advice = _capture_advice(refusal, original.agent)
-        raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
+    return harness.capture_module.capture(
+        original.agent, folder, homes, env=edges.env, run=edges.run, allow=allow
+    )
 
 
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
@@ -440,10 +627,16 @@ class Ringleader:
         except ANSWER_ERRORS:
             return {}
 
-    def _run(self, argv: tuple[str, ...], *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+    def _run(
+        self,
+        argv: tuple[str, ...],
+        *,
+        timeout: float,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
         with subprocess.Popen(
             argv,
-            env=self.env,
+            env=self.env if env is None else env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -467,7 +660,14 @@ class Ringleader:
     def verify(self, agent: str, *, timeout: float) -> subprocess.CompletedProcess[bytes]:
         return self._run((self.program, *self.verify_args(agent)), timeout=timeout)
 
-    def check_excluded(self, agent: str, session_id: str, transcript: Path) -> None:
+    def check_excluded(
+        self,
+        agent: str,
+        session_id: str,
+        transcript: Path,
+        *,
+        on_excluded: Callable[[], NoReturn] | None = None,
+    ) -> None:
         qualified = f"{agent}:{session_id}"
         try:
             done = self._run(
@@ -510,6 +710,8 @@ class Ringleader:
                     and seen == qualified
                 ):
                     if excluded:
+                        if on_excluded is not None:
+                            on_excluded()
                         raise Stop(REFUSED, EXCLUDED_MESSAGE)
                     return
             raise Stop(
@@ -533,6 +735,97 @@ class Ringleader:
         if detail := _exclusion_error(done.stdout):
             raise Stop(REFUSED, f"Ringleader could not check its exclusion list: {detail}")
         raise Stop(REFUSED, "Ringleader could not check its exclusion list; nothing was opened")
+
+    def locate_session(
+        self,
+        source_agent: str,
+        session_id: str,
+        home: Path,
+        *,
+        exact_session: bool = True,
+    ) -> Located | None:
+        home_var = RECEIPT_HOME_KEYS[source_agent]
+        locate_env = {**self.env, home_var: str(home)}
+        try:
+            done = self._run(
+                (self.program, "session", "locate", "--source", source_agent, session_id, "--json"),
+                timeout=LOCATE_SECONDS,
+                env=locate_env,
+            )
+        except subprocess.TimeoutExpired:
+            raise Stop(
+                REFUSED,
+                f"Ringleader's session lookup timed out after {LOCATE_SECONDS:g}s; "
+                "nothing was opened",
+            ) from None
+        except OSError:
+            raise Stop(
+                REFUSED, "Ringleader could not locate the session; nothing was opened"
+            ) from None
+        if done.returncode == USAGE_ERROR:
+            return None
+        if done.returncode == 0:
+            return _parse_location(done.stdout, source_agent, session_id, exact_session)
+        if detail := _exclusion_error(done.stdout):
+            raise Stop(REFUSED, f"Ringleader could not locate the session: {detail}")
+        raise Stop(REFUSED, "Ringleader could not locate the session; nothing was opened")
+
+
+def _parse_location(
+    stdout: bytes, source_agent: str, session_id: str, exact_session: bool
+) -> Located:
+    try:
+        answer = json.loads(stdout, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        answer = None
+    if not isinstance(answer, dict):
+        raise Stop(
+            REFUSED,
+            "Ringleader gave no usable answer when locating the session; nothing was opened",
+        )
+    version = answer.get("version")
+    kind = answer.get("kind")
+    seen = answer.get("session")
+    state = answer.get("state")
+    archived_at = answer.get("archivedAt")
+    raw_files = answer.get("files")
+    expected = f"{source_agent}:{session_id}"
+    session_ok = isinstance(seen, str) and (
+        seen == expected if exact_session else seen.startswith(f"{source_agent}:")
+    )
+    if not (
+        type(version) is int
+        and version == 1
+        and kind == "session_location"
+        and session_ok
+        and isinstance(state, str)
+        and state in LOCATE_STATES
+        and (archived_at is None or isinstance(archived_at, str))
+        and isinstance(raw_files, list)
+    ):
+        raise Stop(
+            REFUSED,
+            "Ringleader gave no usable answer when locating the session; nothing was opened",
+        )
+    files: list[LocatedFile] = []
+    for entry in raw_files:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(path := entry.get("path"), str)
+            or not path
+            or not isinstance(place := entry.get("place"), str)
+            or place not in ("live", "archive")
+        ):
+            raise Stop(
+                REFUSED,
+                "Ringleader gave no usable answer when locating the session; nothing was opened",
+            )
+        raw_thread = entry.get("threadId")
+        raw_rollout = entry.get("rolloutId")
+        thread_id = raw_thread if isinstance(raw_thread, str) and raw_thread else None
+        rollout_id = raw_rollout if isinstance(raw_rollout, str) and raw_rollout else None
+        files.append(LocatedFile(Path(path), place, thread_id, rollout_id))
+    return Located(state, tuple(files), archived_at)
 
 
 def _exclusion_error(stdout: bytes) -> str:
@@ -728,19 +1021,103 @@ def notice_text(original: Original) -> str:
     return f"{role.rstrip()}\n\n{''.join(parts).format(original=original.agent)}"
 
 
-def original_socket(agent: str, env: Mapping[str, str]) -> Path:
-    binding = terminal.bound_sessions(binding_store(env)).get(agent)
-    if binding is None:
-        raise Stop(
-            REFUSED, f"it has no live session; {ADVICE[Reason.NOT_RUNNING].format(agent=agent)}"
+def _all_binding_sockets(store: Path) -> dict[str, tuple[str, Path | None]]:
+    with readable_store(store) as (source, readable, immutable):
+        uri = readable.absolute().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            db.execute("PRAGMA query_only = ON")
+            require_binding_schema(db)
+            found = db.execute("SELECT agent, state, tmux_target FROM bindings").fetchall()
+        if store_version(store) != source:
+            raise ValueError("Bellhop database changed while it was read")
+    result: dict[str, tuple[str, Path | None]] = {}
+    for row_agent, state, raw_target in found:
+        if not isinstance(row_agent, str) or not isinstance(state, str) or row_agent in result:
+            raise ValueError("unexpected Bellhop binding")
+        place = terminal.target(raw_target)
+        sock = (
+            Path(place.socket).resolve()
+            if place is not None and Path(place.socket).is_absolute()
+            else None
         )
-    if binding.target is None or not Path(binding.target.socket).is_absolute():
+        result[row_agent] = (state, sock)
+    return result
+
+
+def _server_runs(socket: Path, env: Mapping[str, str]) -> bool:
+    try:
+        return fork_start.running_server(socket, env) is not None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def original_socket(agent: str, env: Mapping[str, str]) -> Path:
+    try:
+        rows = _all_binding_sockets(binding_store(env))
+    except (OSError, ValueError, sqlite3.Error):
         raise Stop(
             REFUSED,
-            "Bellhop records no tmux pane for its session; a fork opens beside it, so restart "
-            f"it with `slimemold restart {agent} --apply` first",
+            f"no running tmux server was found for {agent}; {ADVICE[Reason.NOT_RUNNING].format(agent=agent)}",
+        ) from None
+    mine = rows.get(agent)
+    other_live = {
+        sock
+        for name, (state, sock) in rows.items()
+        if name != agent and state == "live" and sock is not None
+    }
+    if mine is not None and mine[0] == "live":
+        if mine[1] is None:
+            raise Stop(
+                REFUSED,
+                "Bellhop records no tmux pane for its session; a fork opens beside it, so restart "
+                f"it with `slimemold restart {agent} --apply` first",
+            )
+        if _server_runs(mine[1], env):
+            return mine[1]
+        if len(other_live) == 1:
+            only = next(iter(other_live))
+            if _server_runs(only, env):
+                return only
+        return mine[1]
+    if mine is not None and mine[1] is not None and _server_runs(mine[1], env):
+        return mine[1]
+    if len(other_live) == 1:
+        only = next(iter(other_live))
+        if _server_runs(only, env):
+            return only
+    if len(other_live) > 1:
+        raise Stop(
+            REFUSED,
+            f"{agent} has no running tmux server, and the other live agents use more than one "
+            f"tmux server; {ADVICE[Reason.NOT_RUNNING].format(agent=agent)}",
         )
-    return Path(binding.target.socket).resolve()
+    raise Stop(
+        REFUSED,
+        f"no running tmux server was found for {agent}; {ADVICE[Reason.NOT_RUNNING].format(agent=agent)}",
+    )
+
+
+def _live_binding_harness(agent: str, env: Mapping[str, str]) -> str | None:
+    store_path = binding_store(env)
+    if not os.path.lexists(store_path):
+        return None
+    try:
+        binding = terminal.bound_sessions(store_path).get(agent)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if binding is None:
+        return None
+    try:
+        table = processes()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return binding.harness
+    if terminal.process_ended(binding, table, os.getpid()):
+        return None
+    return binding.harness
+
+
+def _raise_excluded() -> NoReturn:
+    raise ExcludedSession
 
 
 def _codex_sqlite_home(original: Original, file: LauncherFile, env: Mapping[str, str]) -> str:
@@ -755,28 +1132,264 @@ def _codex_sqlite_home(original: Original, file: LauncherFile, env: Mapping[str,
     return next((value.strip() for value in sources if value.strip()), "")
 
 
+@dataclass(frozen=True)
+class _ForkContext:
+    file: LauncherFile
+    tools: Tools
+    directory: Path
+    socket: Path
+    edges: Edges
+    ringleaders: dict[str, tuple[Ringleader, Edges]]
+
+
+def _ringleader_for(target: Original, ctx: _ForkContext) -> tuple[Ringleader, Edges]:
+    if target.harness in ctx.ringleaders:
+        return ctx.ringleaders[target.harness]
+    if target.harness not in ctx.file.harnesses:
+        raise Stop(
+            REFUSED, f"the launcher file {ctx.tools.launcher} has no [{target.harness}] table"
+        )
+    home = ctx.file.harnesses[target.harness].home.resolve()
+    path = fork_start.launch_path(
+        ctx.tools.launcher, ctx.socket, home, ctx.edges.env, target.harness
+    )
+    sqlite_home = _codex_sqlite_home(target, ctx.file, ctx.edges.env)
+    fork_edges = (
+        replace(ctx.edges, env={**ctx.edges.env, "CODEX_SQLITE_HOME": sqlite_home})
+        if sqlite_home
+        else ctx.edges
+    )
+    ringleader = find_ringleader(ctx.tools, ctx.directory / OPERATIONS, fork_edges.env, path)
+    ctx.ringleaders[target.harness] = (ringleader, fork_edges)
+    return ringleader, fork_edges
+
+
+def _fallback_from_refusal(agent: str, refusal: session_capture.Refused) -> _LiveFallback:
+    return _LiveFallback(
+        why=_live_why(agent, refusal),
+        refusal_head=str(refusal),
+        advice=_capture_advice(refusal, agent),
+        say_none_found=refusal.reason == Reason.NOT_RUNNING,
+    )
+
+
+def _unsupported_fallback(agent: str, harness: str) -> _LiveFallback:
+    return _LiveFallback(
+        why=f"{agent}'s sessions on {harness} cannot be copied",
+        refusal_head=f"it runs on {harness}, and {SUPPORTED_HARNESSES}",
+    )
+
+
+def _mismatch_fallback(original: Original, running_harness: str) -> _LiveFallback:
+    wrong_reasons = {
+        "claude": Reason.NOT_CLAUDE,
+        "codex": Reason.NOT_CODEX,
+        "pi": Reason.NOT_PI,
+    }
+    if original.harness in wrong_reasons:
+        return _fallback_from_refusal(
+            original.agent, session_capture.Refused(wrong_reasons[original.harness])
+        )
+    return _LiveFallback(
+        why=f"{original.agent} is running on {running_harness} without an engine in its definition",
+        refusal_head=f"the agent is running on {running_harness}",
+        advice=HARNESS_MISMATCH,
+    )
+
+
+def _earlier_status_line(
+    fallback: _LiveFallback, candidate: EarlierSession, skipped: Skipped
+) -> tuple[str, str]:
+    which = "its previous session" if skipped.total() == 0 else "an earlier session"
+    ended_clause = (
+        f", which ended at {clock_time(candidate.ended_at)}"
+        if candidate.ended_at is not None
+        else ""
+    )
+    notes = skipped.notes()
+    skipped_clause = f" (skipped {', '.join(notes)})" if notes else ""
+    line = f"slimemold attach: {fallback.why}; copying {which}{ended_clause}{skipped_clause}"
+    return which, line
+
+
+def _none_left_stop(fallback: _LiveFallback, skipped: Skipped, *, tried: int) -> Stop:
+    suffix = f"; {fallback.advice}" if fallback.advice else ""
+    if tried == 0 and skipped.total() == 0:
+        if fallback.say_none_found:
+            return Stop(
+                REFUSED, f"{fallback.refusal_head}, and no earlier session was found{suffix}"
+            )
+        return Stop(REFUSED, f"{fallback.refusal_head}{suffix}")
+    if tried == 0 and not fallback.advice:
+        return Stop(REFUSED, fallback.refusal_head)
+    checked = tried if tried > 0 else skipped.total()
+    noun = "session" if checked == 1 else "sessions"
+    details = ", ".join(skipped.notes())
+    detail_clause = f" ({details})" if details else ""
+    return Stop(
+        REFUSED,
+        f"{fallback.refusal_head}, and none of the {checked} earlier {noun} could be copied"
+        f"{detail_clause}{suffix}",
+    )
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    target: Original
+    ringleader: Ringleader
+    edges: Edges
+
+
+def _prepare_candidate(
+    original: Original, candidate: EarlierSession, skipped: Skipped, ctx: _ForkContext
+) -> _Prepared | None:
+    if candidate.harness not in HARNESSES:
+        skipped.unsupported[candidate.harness] += 1
+        return None
+    if candidate.session_id is None:
+        return None
+    target, engine_issue = original_for_harness(original, candidate.harness)
+    if target is None:
+        if engine_issue == "no_engine":
+            skipped.no_engine[candidate.harness] += 1
+        else:
+            skipped.unusable[engine_issue] += 1
+        return None
+    if candidate.harness not in ctx.file.harnesses:
+        skipped.unusable[f"without a [{candidate.harness}] launcher table"] += 1
+        return None
+    try:
+        ringleader, fork_edges = _ringleader_for(target, ctx)
+    except Refused as refusal:
+        if refusal.code in ("paused", "start_unavailable", "tmux_unavailable"):
+            raise
+        skipped.unusable[f"whose {candidate.harness} launcher is unusable"] += 1
+        return None
+    return _Prepared(target, ringleader, fork_edges)
+
+
+def _try_earlier(
+    prepared: _Prepared,
+    fallback: _LiveFallback,
+    candidate: EarlierSession,
+    skipped: Skipped,
+    ctx: _ForkContext,
+) -> tuple[Original, dict[str, object], Capture, str] | None:
+    if candidate.session_id is None:
+        return None
+    target, ringleader, fork_edges = prepared.target, prepared.ringleader, prepared.edges
+    dest_home = ctx.file.harnesses[target.harness].home.resolve()
+    source_home = candidate.home.resolve() if candidate.home is not None else dest_home
+    all_homes = (*[profile.home for profile in ctx.file.harnesses.values()], source_home)
+    harness = HARNESSES[target.harness]
+    allow = partial(
+        ringleader.check_excluded, harness.spec.receipt_harness, on_excluded=_raise_excluded
+    )
+    folder = _prepare_captures_dir(ctx.directory)
+    ended = Ended(candidate.session_id, source_home, candidate.pins)
+    try:
+        source = harness.capture_module.capture_ended(
+            ended,
+            folder,
+            all_homes,
+            env=fork_edges.env,
+            allow=allow,
+            locate=ringleader.locate_session,
+        )
+    except ExcludedSession:
+        skipped.excluded += 1
+        return None
+    except session_capture.Refused as refusal:
+        if _is_fatal_capture(refusal):
+            raise _capture_stop(refusal, target.agent) from None
+        skipped.unusable[_skip_label(refusal)] += 1
+        return None
+    try:
+        try:
+            harness.provider_for(target, source)
+        except Stop:
+            skipped.unusable["without a recorded model provider"] += 1
+            return None
+        which, status_line = _earlier_status_line(fallback, candidate, skipped)
+        ctx.edges.say(status_line)
+        try:
+            document = forked(source, target, dest_home, ringleader, ctx.edges.say)
+        except Stop as stop:
+            if str(stop) == EXCLUDED_MESSAGE:
+                skipped.excluded += 1
+                return None
+            raise
+    finally:
+        session_capture.discard(source)
+    return target, document, source, which
+
+
+def _fork_earlier(
+    original: Original, fallback: _LiveFallback, ctx: _ForkContext
+) -> tuple[Original, dict[str, object], Capture, str]:
+    candidates = earlier_sessions.find_earlier(
+        original.agent, ctx.edges.account, ctx.edges.env, HARNESSES
+    )
+    if not candidates:
+        raise _none_left_stop(fallback, Skipped(), tried=0)
+    skipped = Skipped()
+    tried = 0
+    for candidate in candidates:
+        prepared = _prepare_candidate(original, candidate, skipped, ctx)
+        if prepared is None:
+            continue
+        if tried >= MAX_OLDER_SESSIONS:
+            break
+        tried += 1
+        if (result := _try_earlier(prepared, fallback, candidate, skipped, ctx)) is not None:
+            return result
+    raise _none_left_stop(fallback, skipped, tried=tried)
+
+
+def _select_live_target(original: Original, ctx: _ForkContext) -> Original | _LiveFallback:
+    live_harness = _live_binding_harness(original.agent, ctx.edges.env)
+    if live_harness is not None and live_harness not in HARNESSES:
+        return _unsupported_fallback(original.agent, live_harness)
+    if live_harness is not None and live_harness != original.harness:
+        running_target, _ = original_for_harness(original, live_harness)
+        if running_target is None or live_harness not in ctx.file.harnesses:
+            return _mismatch_fallback(original, live_harness)
+        return running_target
+    if original.harness not in HARNESSES:
+        return _unsupported_fallback(original.agent, original.harness)
+    return original
+
+
 def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -> Opened:
     agent = original.agent
     file = fork_start.launcher_file(tools.launcher, edges.account)
-    if original.harness not in file.harnesses:
+    if original.harness in HARNESSES and original.harness not in file.harnesses:
         raise Stop(REFUSED, f"the launcher file {tools.launcher} has no [{original.harness}] table")
-    home = file.harnesses[original.harness].home.resolve()
     socket = original_socket(agent, edges.env)
-    path = fork_start.launch_path(tools.launcher, socket, home, edges.env, original.harness)
-    sqlite_home = _codex_sqlite_home(original, file, edges.env)
-    fork_edges = (
-        replace(edges, env={**edges.env, "CODEX_SQLITE_HOME": sqlite_home})
-        if sqlite_home
-        else edges
-    )
-    ringleader = find_ringleader(tools, directory / OPERATIONS, fork_edges.env, path)
+    ctx = _ForkContext(file, tools, directory, socket, edges, {})
+    live_choice = _select_live_target(original, ctx)
     notice = notice_text(original)
-    edges.say(f"slimemold attach: copying the conversation of {agent}")
-    source = captured(original, file, directory, ringleader, fork_edges)
-    try:
-        document = forked(source, original, home, ringleader, edges.say)
-    finally:
-        session_capture.discard(source)
+    which_session: str | None = None
+    if isinstance(live_choice, _LiveFallback):
+        target, document, source, which_session = _fork_earlier(original, live_choice, ctx)
+    else:
+        ringleader, fork_edges = _ringleader_for(live_choice, ctx)
+        try:
+            source = captured(live_choice, file, directory, ringleader, fork_edges)
+        except session_capture.Refused as refusal:
+            if _is_fatal_capture(refusal):
+                raise _capture_stop(refusal, agent) from None
+            target, document, source, which_session = _fork_earlier(
+                original, _fallback_from_refusal(agent, refusal), ctx
+            )
+        else:
+            target = live_choice
+            home = file.harnesses[live_choice.harness].home.resolve()
+            edges.say(f"slimemold attach: copying the conversation of {agent}")
+            try:
+                document = forked(source, live_choice, home, ringleader, edges.say)
+            finally:
+                session_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))
     now = edges.now()
     old = age(source.through, now)
@@ -785,8 +1398,13 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
         json.dumps({"schema_version": 1, "agent": agent, "made": now}),
         durable=True,
     )
-    message = MESSAGE.format(original=agent, age=old)
-    options = Options(agent, original.effort, notice, tools.launcher, socket, message)
+    if which_session is None:
+        message = MESSAGE.format(original=agent, age=old)
+        opened_line = f"Fork of {agent}. {old}"
+    else:
+        message = EARLIER_MESSAGE.format(original=agent, which_session=which_session, age=old)
+        opened_line = f"Fork of {agent}, from {which_session}. {old}"
+    options = Options(agent, target.effort, notice, tools.launcher, socket, message)
     try:
         result = fork_start.start(receipt, options, edges.env)
     except Refused as refusal:
@@ -796,7 +1414,7 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
             raise did_not_start(agent, str(socket), pane) from None
         raise
     place = str(socket), f"={result['tmux_session']}"
-    return Opened(place, f"Fork of {agent}. {old}", binary("tmux", edges.env))
+    return Opened(place, opened_line, binary("tmux", edges.env))
 
 
 def open_again(agent: str, directory: Path, edges: Edges) -> Opened | None:

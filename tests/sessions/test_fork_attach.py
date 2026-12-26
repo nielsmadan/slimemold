@@ -2,12 +2,13 @@ import json
 import os
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -15,18 +16,28 @@ import pytest
 
 from adapters.codex.test_codex_capture import AT_2 as CODEX_AT_2
 from adapters.codex.test_codex_capture import FINISHED as CODEX_FINISHED
+from adapters.codex.test_codex_capture import ROLLOUT_2 as CODEX_ROLLOUT_2
+from adapters.codex.test_codex_capture import ROLLOUT_3 as CODEX_ROLLOUT_3
 from adapters.codex.test_codex_capture import complete as codex_complete
 from adapters.codex.test_codex_capture import init_state_db as init_codex_db
 from adapters.codex.test_codex_capture import lines as codex_lines
 from adapters.codex.test_codex_capture import meta as codex_meta
 from adapters.codex.test_codex_capture import rollout_filename as codex_rollout_filename
 from adapters.codex.test_codex_capture import started as codex_started
-from sessions.test_terminal import BEGAN, STARTED, envelope, record, store
+from sessions.test_terminal import BEGAN, STARTED, Bound, envelope, record, store
 from slimemold.adapters.claude import claude_capture
 from slimemold.adapters.codex import codex_capture
 from slimemold.adapters.pi import pi_capture
+from slimemold.runtime.launch_records import Kind
+from slimemold.runtime.layout import Engine
 from slimemold.runtime.self_exit import Process
-from slimemold.sessions import attach_start, fork_attach, fork_start, session_capture
+from slimemold.sessions import (
+    attach_start,
+    earlier_sessions,
+    fork_attach,
+    fork_start,
+    session_capture,
+)
 from slimemold.sessions.attach_start import Stop
 from slimemold.sessions.fork_attach import Edges, Original, Tools
 from slimemold.sessions.fork_pane import ForkRecord, PaneStart
@@ -151,6 +162,42 @@ if command == "doctor":
         sys.stderr.write(plan["stderr"])
     sys.exit(plan.get("returncode", 0))
 action, *rest = sys.argv[2:]
+if action == "locate":
+    seen = {
+        "action": "locate",
+        "argv": rest,
+        "path": os.environ["PATH"],
+        "xdg_data_home": os.environ.get("XDG_DATA_HOME"),
+        "claude_home": os.environ.get("CLAUDE_CONFIG_DIR"),
+        "codex_home": os.environ.get("CODEX_HOME"),
+        "pi_home": os.environ.get("PI_CODING_AGENT_DIR"),
+    }
+    with (here / "locate-calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    with (here / "all-calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    plan = json.loads((here / "locate").read_text()) if (here / "locate").exists() else {}
+    src = rest[rest.index("--source") + 1]
+    sid = rest[rest.index("--source") + 2]
+    entry = plan.get(f"{src}:{sid}", plan.get(sid, plan.get("*", {})))
+    if entry.get("sleep"):
+        time.sleep(entry["sleep"])
+    if "stdout" in entry:
+        sys.stdout.write(entry["stdout"])
+    elif entry.get("returncode", 0) == 0:
+        out = {
+            "version": entry.get("version", 1),
+            "kind": entry.get("kind", "session_location"),
+            "session": entry.get("session", f"{src}:{sid}"),
+            "state": entry.get("state", "unknown"),
+            "archivedAt": entry.get("archivedAt"),
+            "files": entry.get("files", []),
+            **entry.get("extra", {}),
+        }
+        print(json.dumps(out))
+    if "stderr" in entry:
+        sys.stderr.write(entry["stderr"])
+    sys.exit(entry.get("returncode", 0))
 given = dict(zip(rest[::2], rest[1::2]))
 modes = (here / "mode").read_text().splitlines() if (here / "mode").exists() else ["created"]
 mode = modes[0] if modes else "created"
@@ -2386,3 +2433,1394 @@ def test_codex_sqlite_home_does_not_stop_claude_or_pi_forks(
 
     opened = fork_attach.open_fork("alder", tools, edges_with_sqlite, lambda: orig, new=False)
     assert opened.place == (str(SOCKET), "=fork-alder-1")
+
+
+OLDER_SESSION = "22222222-3333-4444-8555-666666666666"
+OLDEST_SESSION = "33333333-4444-4555-8666-777777777777"
+ENDED_TS = int(datetime.fromisoformat("2026-12-26T15:51:00+00:00").timestamp())
+OLDER_ENDED_TS = ENDED_TS - 3600
+OLDER_THROUGH = "2026-12-26T15:51:00.000Z"
+OLDEST_THROUGH = "2026-12-26T14:51:00.000Z"
+
+
+def _write_launch_record(  # noqa: PLR0913
+    launches_dir: Path,
+    *,
+    agent: str = "alder",
+    kind: Kind = Kind.CLAUDE,
+    launch_id: str | None = None,
+    member_id: str | None = None,
+    owner_pid: int = 500,
+    child_pid: int = 501,
+    started_at: int = ENDED_TS - 300,
+    ended_at: int | None = ENDED_TS,
+    session_id: str | None = OLDER_SESSION,
+    home: Path | None = None,
+) -> Path:
+    launches_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    launches_dir.chmod(0o700)
+    width = 8 if kind.harness == "codex" else 32
+    lid = launch_id or (f"{started_at:0{width}x}"[-width:])
+    mid = member_id or (f"{owner_pid:016x}{child_pid:016x}")
+    record_doc: dict[str, object] = {
+        "schema_version": 1,
+        "agent": agent,
+        "launch_id": lid,
+        "harness": kind.harness,
+        "member": kind.value,
+        "member_id": mid,
+        "owner": {"pid": owner_pid, "started_at": started_at},
+        "child": None
+        if kind in (Kind.PI, Kind.ANTIGRAVITY)
+        else {"pid": child_pid, "started_at": started_at},
+        "session_id": session_id,
+        "home": str(home) if home is not None else None,
+        "ended_at": ended_at,
+    }
+    path = launches_dir / f"{agent}.{lid}.{kind.value}.{mid}.json"
+    path.write_text(json.dumps(record_doc) + "\n")
+    path.chmod(0o600)
+    return path
+
+
+def _write_claude_transcript(
+    home: Path, cwd: Path, sid: str, *, completed: bool = True, through: str = OLDER_THROUGH
+) -> Path:
+    path = home / "projects" / project_folder(cwd) / f"{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if completed:
+        rows: list[dict[str, object]] = [
+            {
+                "type": "assistant",
+                "timestamp": through,
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            }
+        ]
+    else:
+        rows = [
+            {"type": "user", "timestamp": through, "message": {"role": "user", "content": "hi"}}
+        ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def _write_pi_transcript(
+    home: Path, cwd: Path, sid: str, *, completed: bool = True, through: str = OLDER_THROUGH
+) -> Path:
+    path = home / "sessions" / pi_project_folder(cwd) / f"{PI_TIMESTAMP}_{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, object]] = [
+        {"type": "session", "version": 3, "id": sid, "timestamp": through, "cwd": str(cwd)},
+        {
+            "type": "message",
+            "id": "u1",
+            "parentId": None,
+            "timestamp": through,
+            "message": {"role": "user", "content": "hi"},
+        },
+    ]
+    if completed:
+        rows.append(
+            {
+                "type": "message",
+                "id": "a1",
+                "parentId": "u1",
+                "timestamp": through,
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": "hello"}],
+                },
+            }
+        )
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+def _write_codex_transcript(  # noqa: PLR0913
+    home: Path,
+    sid: str,
+    *,
+    completed: bool = True,
+    through: str = OLDER_THROUGH,
+    provider: str = CODEX_PROVIDER,
+    add_to_db: bool = True,
+) -> Path:
+    path = home / "sessions/2026/12/26" / codex_rollout_filename(sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = codex_meta(sid, at=through)
+    payload = header["payload"]
+    assert isinstance(payload, dict)
+    payload["model_provider"] = provider
+    rows = [header, codex_started("t1", ordinal=1, at=through)]
+    if completed:
+        rows.append(codex_complete("t1", ordinal=2, at=through))
+    path.write_bytes(codex_lines(*rows))
+    if add_to_db:
+        db = home / "state_5.sqlite"
+        if db.exists():
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO threads VALUES (?, ?, ?)", (sid, str(path), provider)
+                )
+        else:
+            init_codex_db(db, [(sid, str(path), provider)])
+    return path
+
+
+class FallbackYard:
+    def __init__(
+        self,
+        root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        harness: str = "claude",
+        engines: tuple[Engine, ...] = (),
+        now: float | None = None,
+    ) -> None:
+        self.root = root
+        self.harness = harness
+        self.cwd = root / "work"
+        self.bins = root / "bins"
+        self.first = root / "first"
+        self.homes = {name: root / name for name in ("claude", "codex", "pi")}
+        for folder in (self.cwd, self.bins, self.first, *self.homes.values()):
+            folder.mkdir(parents=True, exist_ok=True)
+        self.state = root / "state"
+        self.launches = self.state / "slimemold/clock/launches"
+        self.bellhop_db = self.state / "bellhop/bellhop.sqlite"
+        self.program = self.bins / "rl"
+        self.program.write_text(f"#!{sys.executable} -I\n{RINGLEADER}")
+        tmux = self.bins / "tmux"
+        tmux.touch()
+        for binary_path in (self.program, tmux):
+            binary_path.chmod(0o700)
+        (self.bins / "folder").write_text(project_folder(self.cwd))
+        (self.bins / "pi-folder").write_text(pi_project_folder(self.cwd))
+        self.launcher = root / "launcher.toml"
+        self.launcher.write_text(
+            f'path_first = ["{self.first}"]\n'
+            f'[claude]\nhome = "{self.homes["claude"]}"\n'
+            f'[codex]\nhome = "{self.homes["codex"]}"\n'
+            f'[pi]\nhome = "{self.homes["pi"]}"\n'
+        )
+        self.launcher.chmod(0o600)
+        self.prompt = root / "alder.md"
+        self.prompt.write_text("You keep the orchard.\n")
+        if harness == "pi":
+            self.original = Original(
+                "alder", PI_MODEL, "high", self.prompt, self.cwd, "pi", PI_PROVIDER, engines=engines
+            )
+        elif harness == "codex":
+            self.original = Original(
+                "alder", CODEX_MODEL, "high", self.prompt, self.cwd, "codex", "", engines=engines
+            )
+        elif harness == "claude":
+            self.original = Original(
+                "alder",
+                MODEL,
+                "high",
+                self.prompt,
+                self.cwd,
+                "claude",
+                "anthropic",
+                engines=engines,
+            )
+        else:
+            self.original = Original(
+                "alder", "", "", self.prompt, self.cwd, harness, "", engines=engines
+            )
+        self.now = (
+            now if now is not None else datetime.fromisoformat(OLDER_THROUGH).timestamp() + 4 * 3600
+        )
+        self.env = {
+            "HOME": str(root),
+            "XDG_STATE_HOME": str(self.state),
+            "PATH": f"{self.bins}:/usr/bin:/bin",
+        }
+        self.table: dict[int, Process] = {os.getpid(): Process(1, BEGAN, "python")}
+        self.hls_records: list[dict[str, object]] = []
+        self.hls_problems: list[object] = []
+        self.said: list[str] = []
+        self.starts: list[tuple[Receipt, Options]] = []
+        self.running_forks: dict[str, ForkPane] = {}
+        self.live_servers: set[Path] = {SOCKET}
+        self.tools = Tools("rl", root / "verified.json", self.launcher)
+        store(self.bellhop_db)
+        monkeypatch.setattr(session_capture, "processes", lambda: dict(self.table))
+        monkeypatch.setattr(earlier_sessions, "processes", lambda: dict(self.table))
+        monkeypatch.setattr(fork_attach, "processes", lambda: dict(self.table))
+        monkeypatch.setattr(
+            fork_attach, "_server_runs", lambda sock, _env: sock in self.live_servers
+        )
+        monkeypatch.setattr(fork_start, "launch_path", self._launch_path)
+        monkeypatch.setattr(fork_start, "start", self._start)
+        monkeypatch.setattr(
+            fork_start, "pane_of", lambda rec, _env: self.running_forks.get(rec.mark)
+        )
+
+    def _launch_path(
+        self, _config: Path, _socket: Path, _home: Path, _env: object, _harness: str = "claude"
+    ) -> str:
+        return f"{self.first}:/usr/bin:/bin"
+
+    def _start(
+        self, receipt: Receipt, options: Options, _env: Mapping[str, str]
+    ) -> dict[str, object]:
+        self.starts.append((receipt, options))
+        mark = f"{len(self.starts):032x}"
+        home_var = fork_start.HARNESSES[receipt.harness].home_variable
+        pane = PaneStart(str(receipt.home), str(receipt.cwd), (receipt.harness,), (), home_var)
+        rec = ForkRecord(receipt.digest, str(options.socket), (1, 2), "7 8", mark, pane)
+        folder = fork_start.private_directory(self.root)
+        path = fork_start.record_path(folder, receipt)
+        path.write_text(json.dumps(rec.fields()))
+        path.chmod(0o600)
+        name = f"fork-alder-{len(self.starts)}"
+        self.running_forks[mark] = ForkPane("%5", 50, name, dead=False)
+        return {"tmux_session": name}
+
+    def set_bindings(self, *rows: Bound) -> None:
+        self.bellhop_db.unlink(missing_ok=True)
+        store(self.bellhop_db, *rows)
+
+    def run_hls(self, argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(argv),
+            0,
+            envelope(*self.hls_records, problems=self.hls_problems),
+            "",
+        )
+
+    def open(self, *, new: bool = False) -> Opened:
+        edges = Edges(self.root, self.env, self.run_hls, self.said.append, lambda: self.now)
+        return fork_attach.open_fork("alder", self.tools, edges, lambda: self.original, new=new)
+
+    def refused(self, *, new: bool = False) -> tuple[int, str]:
+        with pytest.raises(Stop) as caught:
+            self.open(new=new)
+        return caught.value.code, str(caught.value)
+
+    def locate_calls(self) -> list[dict[str, object]]:
+        path = self.bins / "locate-calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def exclusion_calls(self) -> list[dict[str, object]]:
+        path = self.bins / "exclusions-calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_running_with_completed_turn_gives_exact_same_answer_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness=harness, now=NOW)
+    place = f"-S {SOCKET} alder:%1"
+    if harness == "claude":
+        tx = _write_claude_transcript(yard.homes["claude"], yard.cwd, SESSION, through=THROUGH)
+        yard.set_bindings(("alder", "claude", SESSION, "live", place, 100, None, STARTED))
+        yard.table[100] = Process(1, BEGAN, "claude")
+        reported_path: str | None = str(tx)
+        kind = Kind.CLAUDE
+    elif harness == "codex":
+        _write_codex_transcript(yard.homes["codex"], SESSION, through=THROUGH)
+        yard.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+        yard.table[100] = Process(1, BEGAN, "codex")
+        reported_path = None
+        kind = Kind.CODEX_SERVER
+    else:
+        _write_pi_transcript(yard.homes["pi"], yard.cwd, SESSION, through=THROUGH)
+        yard.set_bindings(("alder", "pi", SESSION, "live", place, 100, None, STARTED))
+        yard.table[100] = Process(1, BEGAN, "pi")
+        reported_path = None
+        kind = Kind.PI
+    yard.hls_records = [
+        record(
+            harness,
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": reported_path},
+        )
+    ]
+    # Also place an older ended session in launches/ to prove the live one is taken.
+    _write_launch_record(
+        yard.launches, kind=kind, session_id=OLDER_SESSION, home=yard.homes[harness]
+    )
+
+    opened = yard.open()
+
+    at = datetime.fromisoformat(THROUGH).astimezone().strftime("%Y-%m-%d %H:%M")
+    expected_age = f"The copy ends with the turn completed at {at}, 25 min ago."
+    assert yard.said == ["slimemold attach: copying the conversation of alder"]
+    assert opened.line == f"Fork of alder. {expected_age}"
+    assert "previous session" not in opened.line
+    assert "newer session" not in yard.starts[0][1].message
+    assert yard.locate_calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_running_without_completed_turn_falls_back_to_previous_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness=harness)
+    place = f"-S {SOCKET} alder:%1"
+    if harness == "claude":
+        tx = _write_claude_transcript(yard.homes["claude"], yard.cwd, SESSION, completed=False)
+        _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=True)
+        yard.set_bindings(("alder", "claude", SESSION, "live", place, 100, None, STARTED))
+        yard.table[100] = Process(1, BEGAN, "claude")
+        reported_path: str | None = str(tx)
+        kind = Kind.CLAUDE
+    elif harness == "codex":
+        _write_codex_transcript(yard.homes["codex"], SESSION, completed=False)
+        _write_codex_transcript(yard.homes["codex"], OLDER_SESSION, completed=True)
+        yard.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+        yard.table[100] = Process(1, BEGAN, "codex")
+        reported_path = None
+        kind = Kind.CODEX_SERVER
+    else:
+        _write_pi_transcript(yard.homes["pi"], yard.cwd, SESSION, completed=False)
+        _write_pi_transcript(yard.homes["pi"], yard.cwd, OLDER_SESSION, completed=True)
+        yard.set_bindings(("alder", "pi", SESSION, "live", place, 100, None, STARTED))
+        yard.table[100] = Process(1, BEGAN, "pi")
+        reported_path = None
+        kind = Kind.PI
+    yard.hls_records = [
+        record(
+            harness,
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": reported_path},
+        )
+    ]
+    _write_launch_record(
+        yard.launches,
+        kind=kind,
+        owner_pid=99,
+        child_pid=100,
+        started_at=int(BEGAN.timestamp()),
+        ended_at=None,
+        session_id=SESSION,
+        home=yard.homes[harness],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=kind,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 300,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes[harness],
+    )
+
+    opened = yard.open()
+
+    ended_str = fork_attach.clock_time(ENDED_TS)
+    assert yard.said == [
+        f"slimemold attach: alder has not completed a turn yet; copying its previous session, which ended at {ended_str}"
+    ]
+    assert opened.line == (
+        f"Fork of alder, from its previous session. "
+        f"The copy ends with the turn completed at {ended_str}, 4 h ago."
+    )
+    assert (
+        "from its previous session (a newer session of alder may exist)"
+        in yard.starts[0][1].message
+    )
+    assert yard.locate_calls() == []
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_not_running_copies_newest_ended_session_using_failed_binding_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness=harness)
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", harness, OLDER_SESSION, "failed", place, None, None, None))
+    if harness == "claude":
+        _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION)
+        kind = Kind.CLAUDE
+    elif harness == "codex":
+        _write_codex_transcript(yard.homes["codex"], OLDER_SESSION)
+        kind = Kind.CODEX_SERVER
+        # Also write codex-terminal and an older unnamed codex-server record: both must be skipped.
+        _write_launch_record(
+            yard.launches,
+            kind=Kind.CODEX_TERMINAL,
+            launch_id="00000001",
+            owner_pid=600,
+            child_pid=601,
+            started_at=ENDED_TS + 10,
+            ended_at=ENDED_TS + 20,
+            session_id=None,
+            home=yard.homes["codex"],
+        )
+        _write_launch_record(
+            yard.launches,
+            kind=Kind.CODEX_SERVER,
+            launch_id="00000002",
+            owner_pid=602,
+            child_pid=603,
+            started_at=ENDED_TS + 5,
+            ended_at=ENDED_TS + 6,
+            session_id=None,
+            home=yard.homes["codex"],
+        )
+    else:
+        _write_pi_transcript(yard.homes["pi"], yard.cwd, OLDER_SESSION)
+        kind = Kind.PI
+    # Missing home & missing ended_at (crashed launch): still found via launcher home and dead PID.
+    _write_launch_record(
+        yard.launches,
+        kind=kind,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 300,
+        ended_at=None,
+        session_id=OLDER_SESSION,
+        home=None,
+    )
+
+    opened = yard.open()
+
+    assert yard.said == ["slimemold attach: alder is not running; copying its previous session"]
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    # Coming back to the running fork still works while original is off.
+    again = yard.open()
+    assert again.place == opened.place
+    assert again.line.startswith("Back in the fork of alder made at ")
+    assert len(yard.starts) == 1
+
+
+def test_session_ending_during_copy_is_taken_as_newest_ended_even_without_ended_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    tx_live = _write_claude_transcript(
+        yard.homes["claude"], yard.cwd, SESSION, completed=True, through=OLDER_THROUGH
+    )
+    _write_claude_transcript(
+        yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=True, through=OLDEST_THROUGH
+    )
+    yard.set_bindings(("alder", "claude", SESSION, "live", place, 100, None, STARTED))
+    yard.table[100] = Process(1, BEGAN, "claude")
+    yard.hls_records = [
+        record(
+            "claude",
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": str(tx_live)},
+        )
+    ]
+    live_started = int(BEGAN.timestamp())
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=99,
+        child_pid=100,
+        started_at=live_started,
+        ended_at=None,
+        session_id=SESSION,
+        home=yard.homes["claude"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=live_started - 3600,
+        ended_at=live_started - 3000,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    real_seal = session_capture.seal
+    ended_once = False
+
+    def exit_during_live_copy(*args: object) -> object:
+        nonlocal ended_once
+        result = real_seal(*args)  # type: ignore[arg-type]
+        if not ended_once:
+            ended_once = True
+            yard.table.pop(100, None)
+            yard.set_bindings(("alder", "claude", SESSION, "failed", place, None, None, None))
+            yard.hls_records = []
+        return result
+
+    monkeypatch.setattr(session_capture, "seal", exit_during_live_copy)
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert yard.said == [
+        (
+            "slimemold attach: alder's running session ended or changed during the copy; "
+            "copying its previous session"
+        )
+    ]
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == SESSION
+
+
+def test_newest_ended_without_completed_turn_skips_to_the_one_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", OLDER_SESSION, "failed", place, None, None, None))
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=False)
+    _write_claude_transcript(
+        yard.homes["claude"], yard.cwd, OLDEST_SESSION, completed=True, through=OLDEST_THROUGH
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 300,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 300,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 session without a completed turn" in yard.said[0]
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
+
+
+def test_earlier_session_on_another_harness_uses_agent_engine_and_skips_antigravity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = (
+        Engine("claude", MODEL, "high"),
+        Engine("codex", CODEX_MODEL, "medium"),
+        Engine("pi", f"{PI_PROVIDER}/{PI_MODEL}", "low"),
+    )
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude", engines=engines)
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    _write_codex_transcript(yard.homes["codex"], OLDER_SESSION, completed=True)
+    # Newest ended is Antigravity (unsupported), next older is Codex (supported via Agent.engines).
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.ANTIGRAVITY,
+        owner_pid=600,
+        child_pid=600,
+        started_at=ENDED_TS + 100,
+        ended_at=ENDED_TS + 200,
+        session_id="agy-session-1",
+        home=yard.root / "antigravity",
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CODEX_SERVER,
+        launch_id="000000aa",
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 300,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["codex"],
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 session on antigravity" in yard.said[0]
+    [(receipt, options)] = yard.starts
+    assert (receipt.harness, receipt.model, receipt.provider, options.effort) == (
+        "codex",
+        CODEX_MODEL,
+        CODEX_PROVIDER,
+        "medium",
+    )
+
+
+def test_earlier_session_without_matching_engine_is_skipped_and_noted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(
+        tmp_path.resolve(),
+        monkeypatch,
+        harness="claude",
+        engines=(Engine("claude", MODEL, "high"),),
+    )
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    _write_codex_transcript(yard.homes["codex"], OLDER_SESSION, completed=True)
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDEST_SESSION, completed=True)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CODEX_SERVER,
+        launch_id="000000bb",
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 100,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["codex"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 100,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "1 session on codex with no engine in definition" in yard.said[0]
+    assert yard.starts[0][0].harness == "claude-code"
+
+
+def test_excluded_running_session_is_final_and_excluded_ended_session_is_skipped_unopened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    tx_live = _write_claude_transcript(yard.homes["claude"], yard.cwd, SESSION)
+    tx_excl = _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION)
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDEST_SESSION)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 200,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    # 1) Excluded running session stays final even when older sessions exist.
+    yard.set_bindings(("alder", "claude", SESSION, "live", place, 100, None, STARTED))
+    yard.table[100] = Process(1, BEGAN, "claude")
+    yard.hls_records = [
+        record(
+            "claude",
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": str(tx_live)},
+        )
+    ]
+    (yard.bins / "exclusions").write_text(
+        json.dumps(
+            {"excluded_sessions": [f"claude-code:{SESSION}", f"claude-code:{OLDER_SESSION}"]}
+        )
+    )
+    code, reason = yard.refused()
+    assert (code, reason) == (attach_start.REFUSED, fork_attach.EXCLUDED_MESSAGE)
+    assert yard.starts == []
+
+    # 2) Not running: excluded ended session is skipped WITHOUT opening it, and noted in the line.
+    yard.table.pop(100, None)
+    yard.hls_records = []
+    yard.set_bindings(("alder", "claude", SESSION, "failed", place, None, None, None))
+    opened_paths: list[Path] = []
+    real_open = session_capture.open_regular
+
+    def spy_open(path: Path) -> object:
+        opened_paths.append(path)
+        return real_open(path)
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+    tx_excl.chmod(0o000)
+    try:
+        opened = yard.open()
+    finally:
+        tx_excl.chmod(0o600)
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 excluded session" in yard.said[0]
+    assert tx_excl not in opened_paths
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
+
+
+def test_reporter_problems_falls_back_to_ended_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", SESSION, "live", place, 100, None, STARTED))
+    yard.table[100] = Process(1, BEGAN, "claude")
+    yard.hls_problems = ["stale socket"]
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert "hooklinesinker reported problems" in yard.said[0]
+
+
+def test_archived_session_is_found_via_ringleader_locate_with_home_env_and_exclusion_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="codex")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "codex", OLDER_SESSION, "failed", place, None, None, None))
+    archive_dir = yard.root / "rl-archive"
+    archive_dir.mkdir()
+    older_part = codex_lines(
+        codex_meta(OLDEST_SESSION, ordinal=0, at=OLDEST_THROUGH),
+        codex_started("t1", ordinal=1, at=OLDEST_THROUGH),
+        codex_complete("t1", ordinal=2, at=OLDEST_THROUGH),
+    )
+    older_archive = archive_dir / codex_rollout_filename(OLDEST_SESSION, CODEX_ROLLOUT_2)
+    older_archive.write_bytes(older_part)
+    tip_meta = codex_meta(
+        OLDER_SESSION,
+        ordinal=3,
+        forked_from_id=OLDEST_SESSION,
+        history_base={"thread_id": CODEX_ROLLOUT_2, "end_byte_offset": len(older_part)},
+        at=OLDER_THROUGH,
+    )
+    payload = tip_meta["payload"]
+    assert isinstance(payload, dict)
+    payload["model_provider"] = CODEX_PROVIDER
+    tip_part = codex_lines(
+        tip_meta,
+        codex_started("t2", ordinal=4, at=OLDER_THROUGH),
+        codex_complete("t2", ordinal=5, at=OLDER_THROUGH),
+    )
+    tip_archive = archive_dir / codex_rollout_filename(OLDER_SESSION, CODEX_ROLLOUT_3)
+    tip_archive.write_bytes(tip_part)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CODEX_SERVER,
+        launch_id="000000cc",
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["codex"],
+    )
+    (yard.bins / "locate").write_text(
+        json.dumps(
+            {
+                f"codex:{OLDER_SESSION}": {
+                    "state": "archived",
+                    "archivedAt": "2026-12-26T16:00:00Z",
+                    "files": [
+                        {
+                            "path": str(tip_archive),
+                            "place": "archive",
+                            "threadId": OLDER_SESSION,
+                            "rolloutId": CODEX_ROLLOUT_3,
+                            "unknownKey": "ignored",
+                        }
+                    ],
+                    "extra": {"futureField": True},
+                },
+                f"codex:{CODEX_ROLLOUT_2}": {
+                    "session": f"codex:{OLDEST_SESSION}",
+                    "state": "archived",
+                    "files": [
+                        {
+                            "path": str(older_archive),
+                            "place": "archive",
+                            "threadId": OLDEST_SESSION,
+                            "rolloutId": CODEX_ROLLOUT_2,
+                        }
+                    ],
+                },
+            }
+        )
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    locate_calls = yard.locate_calls()
+    assert len(locate_calls) == 2
+    assert locate_calls[0]["argv"] == ["--source", "codex", OLDER_SESSION, "--json"]
+    assert locate_calls[0]["codex_home"] == str(yard.homes["codex"])
+    assert locate_calls[1]["argv"] == ["--source", "codex", CODEX_ROLLOUT_2, "--json"]
+    checked_ids = [c["argv"][2] for c in yard.exclusion_calls()]  # type: ignore[index]
+    assert f"codex:{OLDER_SESSION}" in checked_ids
+    assert f"codex:{OLDEST_SESSION}" in checked_ids
+
+
+def test_locate_exit_2_continues_without_archive_and_exit_1_refuses_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    # Newest ended session is missing from home; older one is in home.
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDEST_SESSION)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 200,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    # Exit 2 (older rl without session locate): skips archived and copies older local session.
+    (yard.bins / "locate").write_text(json.dumps({"*": {"returncode": 2}}))
+    opened = yard.open()
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+
+    # Exit 1 with error doc: refuses immediately without opening anything.
+    (yard.bins / "locate").write_text(
+        json.dumps(
+            {
+                "*": {
+                    "returncode": 1,
+                    "stdout": json.dumps(
+                        {"version": 1, "kind": "error", "message": "registry unreadable"}
+                    ),
+                }
+            }
+        )
+    )
+    code, reason = yard.refused(new=True)
+    assert code == attach_start.REFUSED
+    assert "registry unreadable" in reason
+
+
+def test_caps_older_session_search_at_ten_and_refuses_fatal_errors_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    for i in range(12):
+        sid = f"{i:08x}-0000-4000-8000-000000000000"
+        _write_claude_transcript(yard.homes["claude"], yard.cwd, sid, completed=(i == 0))
+        _write_launch_record(
+            yard.launches,
+            kind=Kind.CLAUDE,
+            owner_pid=400 + i * 2,
+            child_pid=401 + i * 2,
+            started_at=ENDED_TS - (12 - i) * 600,
+            ended_at=ENDED_TS - (12 - i) * 600 + 60,
+            session_id=sid,
+            home=yard.homes["claude"],
+        )
+
+    code, reason = yard.refused()
+    assert code == attach_start.REFUSED
+    assert "none of the 10 earlier sessions could be copied" in reason
+    assert "10 sessions without a completed turn" in reason
+    assert "start it with `slimemold attach alder`" in reason
+
+    # Fatal Codex sqlite_home error refuses at once without trying 10 sessions.
+    codex_root = tmp_path.resolve() / "c"
+    codex_root.mkdir()
+    yard_codex = FallbackYard(codex_root, monkeypatch, harness="codex")
+    yard_codex.set_bindings(("alder", "codex", None, "failed", place, None, None, None))
+    yard_codex.env["CODEX_SQLITE_HOME"] = str(yard_codex.root / "outside-db")
+    for i in range(5):
+        sid = f"{i:08x}-1111-4000-8000-000000000000"
+        _write_launch_record(
+            yard_codex.launches,
+            kind=Kind.CODEX_SERVER,
+            launch_id=f"0000000{i}",
+            owner_pid=400 + i * 2,
+            child_pid=401 + i * 2,
+            started_at=ENDED_TS - (5 - i) * 600,
+            ended_at=ENDED_TS - (5 - i) * 600 + 60,
+            session_id=sid,
+            home=yard_codex.homes["codex"],
+        )
+    code2, reason2 = yard_codex.refused()
+    assert code2 == attach_start.REFUSED
+    assert codex_capture.SQLITE_HOME_MESSAGE in reason2
+    assert yard_codex.exclusion_calls() == []
+
+
+def test_original_socket_uses_failed_row_then_unique_other_live_server_and_never_starts_tmux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    db = root / "state/bellhop/bellhop.sqlite"
+    env = {"HOME": str(root), "XDG_STATE_HOME": str(root / "state")}
+    sock_a = Path("/srv/tmux/a")
+    sock_b = Path("/srv/tmux/b")
+    running: set[Path] = set()
+    monkeypatch.setattr(fork_attach, "_server_runs", lambda sock, _env: sock in running)
+
+    # 1) Failed row with a running server -> uses it.
+    store(
+        db, ("alder", "claude", OLDER_SESSION, "failed", f"-S {sock_a} alder:%1", None, None, None)
+    )
+    running = {sock_a}
+    assert fork_attach.original_socket("alder", env) == sock_a
+
+    # 2) Failed row server is dead, single other live agent has running server -> uses other live.
+    db.unlink()
+    store(
+        db,
+        ("alder", "claude", OLDER_SESSION, "failed", f"-S {sock_a} alder:%1", None, None, None),
+        ("birch", "claude", SESSION, "live", f"-S {sock_b} birch:%2", 100, None, STARTED),
+    )
+    running = {sock_b}
+    assert fork_attach.original_socket("alder", env) == sock_b
+
+    # 3) No row for alder, two live agents on the same running server -> uses it.
+    db.unlink()
+    store(
+        db,
+        ("birch", "claude", SESSION, "live", f"-S {sock_b} birch:%2", 100, None, STARTED),
+        ("cedar", "pi", OLDER_SESSION, "live", f"-S {sock_b} cedar:%3", 200, None, STARTED),
+    )
+    assert fork_attach.original_socket("alder", env) == sock_b
+
+    # 4) Other live agents on two different servers -> refuses clearly.
+    db.unlink()
+    store(
+        db,
+        ("birch", "claude", SESSION, "live", f"-S {sock_a} birch:%2", 100, None, STARTED),
+        ("cedar", "pi", OLDER_SESSION, "live", f"-S {sock_b} cedar:%3", 200, None, STARTED),
+    )
+    running = {sock_a, sock_b}
+    with pytest.raises(Stop, match="more than one tmux server"):
+        fork_attach.original_socket("alder", env)
+
+    # 5) No running server anywhere -> refuses clearly.
+    running = set()
+    with pytest.raises(Stop, match="no running tmux server"):
+        fork_attach.original_socket("alder", env)
+
+
+def test_locate_excluded_ended_session_is_skipped_unopened_and_noted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    # Newest ended is archived & excluded (not in home); older one is in home.
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDEST_SESSION)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=500,
+        child_pid=501,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 200,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["claude"],
+    )
+    (yard.bins / "locate").write_text(
+        json.dumps({f"claude-code:{OLDER_SESSION}": {"state": "excluded", "files": []}})
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 excluded session" in yard.said[0]
+    assert [c["argv"][2] for c in yard.exclusion_calls()] == [f"claude-code:{OLDEST_SESSION}"]  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    ("live_reason", "expected_why"),
+    [
+        (Reason.UNVERIFIED, "alder is still starting or could not be verified"),
+        (Reason.TOO_LARGE, "alder's running conversation is too large to copy"),
+        (Reason.UNREADABLE_ROW, "alder's running session could not be copied"),
+    ],
+    ids=["still-starting", "too-large", "damaged"],
+)
+def test_other_live_capture_failures_fall_back_to_previous_session_on_pi_engine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live_reason: Reason,
+    expected_why: str,
+) -> None:
+    engines = (
+        Engine("codex", CODEX_MODEL, "high"),
+        Engine("pi", f"{PI_PROVIDER}/{PI_MODEL}", "xhigh"),
+    )
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="codex", engines=engines)
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+    _write_pi_transcript(yard.homes["pi"], yard.cwd, OLDER_SESSION, completed=True)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.PI,
+        owner_pid=400,
+        child_pid=400,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["pi"],
+    )
+
+    def fail_live(*_args: object, **_kwargs: object) -> Capture:
+        raise session_capture.Refused(live_reason)
+
+    monkeypatch.setattr(codex_capture, "capture", fail_live)
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert expected_why in yard.said[0]
+    [(receipt, options)] = yard.starts
+    assert (receipt.harness, receipt.provider, receipt.model, options.effort) == (
+        "pi",
+        PI_PROVIDER,
+        PI_MODEL,
+        "xhigh",
+    )
+
+
+def test_running_on_another_harness_than_config_copies_live_session_with_its_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = (
+        Engine("claude", MODEL, "high"),
+        Engine("codex", CODEX_MODEL, "medium"),
+    )
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude", engines=engines, now=NOW)
+    place = f"-S {SOCKET} alder:%1"
+    _write_codex_transcript(yard.homes["codex"], SESSION, completed=True, through=THROUGH)
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=True)
+    yard.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+    yard.table[100] = Process(1, BEGAN, "codex")
+    yard.hls_records = [
+        record(
+            "codex",
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": None},
+        )
+    ]
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+
+    assert yard.said == ["slimemold attach: copying the conversation of alder"]
+    assert opened.line.startswith("Fork of alder. The copy ends with the turn completed at ")
+    [(receipt, options)] = yard.starts
+    assert (receipt.harness, receipt.model, receipt.provider, options.effort) == (
+        "codex",
+        CODEX_MODEL,
+        CODEX_PROVIDER,
+        "medium",
+    )
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == SESSION
+
+
+def test_running_on_another_harness_falls_back_when_live_has_no_turn_or_no_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = (
+        Engine("claude", MODEL, "high"),
+        Engine("codex", CODEX_MODEL, "medium"),
+    )
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude", engines=engines)
+    place = f"-S {SOCKET} alder:%1"
+    _write_codex_transcript(yard.homes["codex"], SESSION, completed=False)
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=True)
+    yard.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+    yard.table[100] = Process(1, BEGAN, "codex")
+    yard.hls_records = [
+        record(
+            "codex",
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": None},
+        )
+    ]
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert "has not completed a turn yet" in yard.said[0]
+    assert yard.starts[0][0].harness == "claude-code"
+
+    # Without a codex engine in Agent.engines and with no earlier sessions -> HARNESS_MISMATCH.
+    yard_no_engine = FallbackYard(
+        tmp_path.resolve() / "no-eng",
+        monkeypatch,
+        harness="claude",
+        engines=(Engine("claude", MODEL, "high"),),
+    )
+    yard_no_engine.set_bindings(("alder", "codex", SESSION, "live", place, 7, 100, STARTED))
+    yard_no_engine.table[100] = Process(1, BEGAN, "codex")
+    code, reason = yard_no_engine.refused()
+    assert code == attach_start.REFUSED
+    assert fork_attach.HARNESS_MISMATCH in reason
+
+
+def test_antigravity_config_or_live_session_falls_back_to_earlier_or_refuses_as_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = (
+        Engine("antigravity", "gemini-4-neon-high", "high"),
+        Engine("claude", MODEL, "high"),
+    )
+    # 1) original() accepts an Antigravity entry when a supported engine exists, refuses without.
+    config = entry(
+        tmp_path,
+        'harness = "antigravity"\ncwd = "/work"\n'
+        'command = ["/bin/fleet-antigravity", "gemini-4-neon-high", "high", "/prompts/alder.md"]',
+    )
+    parsed = fork_attach.original("alder", config, engines=engines)
+    assert (parsed.harness, parsed.prompt, parsed.engines) == (
+        "antigravity",
+        Path("/prompts/alder.md"),
+        engines,
+    )
+    with pytest.raises(Stop, match="it runs on antigravity"):
+        fork_attach.original("alder", config, engines=(engines[0],))
+
+    # 2) Not running on Antigravity config with an earlier Claude session -> copies Claude.
+    yard_off = FallbackYard(
+        tmp_path.resolve() / "off", monkeypatch, harness="antigravity", engines=engines
+    )
+    place = f"-S {SOCKET} alder:%1"
+    yard_off.set_bindings(("alder", "antigravity", None, "failed", place, None, None, None))
+    _write_claude_transcript(yard_off.homes["claude"], yard_off.cwd, OLDER_SESSION, completed=True)
+    _write_launch_record(
+        yard_off.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard_off.homes["claude"],
+    )
+    opened = yard_off.open()
+    assert opened.line.startswith("Fork of alder, from its previous session.")
+    assert "alder's sessions on antigravity cannot be copied" in yard_off.said[0]
+    assert yard_off.starts[0][0].harness == "claude-code"
+
+    # 3) Live session on Antigravity (even with Claude config) -> falls back to earlier Claude.
+    yard_live = FallbackYard(
+        tmp_path.resolve() / "live", monkeypatch, harness="claude", engines=engines
+    )
+    yard_live.set_bindings(("alder", "antigravity", "agy-1", "live", place, 100, None, STARTED))
+    yard_live.table[100] = Process(1, BEGAN, "agy")
+    _write_claude_transcript(
+        yard_live.homes["claude"], yard_live.cwd, OLDER_SESSION, completed=True
+    )
+    _write_launch_record(
+        yard_live.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard_live.homes["claude"],
+    )
+    opened_live = yard_live.open()
+    assert opened_live.line.startswith("Fork of alder, from its previous session.")
+    assert "alder's sessions on antigravity cannot be copied" in yard_live.said[0]
+
+    # 4) Antigravity config with no earlier Claude/Codex/Pi session -> refuses as today.
+    yard_none = FallbackYard(
+        tmp_path.resolve() / "none", monkeypatch, harness="antigravity", engines=engines
+    )
+    yard_none.set_bindings(("alder", "antigravity", None, "failed", place, None, None, None))
+    _write_launch_record(
+        yard_none.launches,
+        kind=Kind.ANTIGRAVITY,
+        owner_pid=400,
+        child_pid=400,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id="agy-old",
+        home=yard_none.root / "antigravity",
+    )
+    code, reason = yard_none.refused()
+    assert (code, reason) == (
+        attach_start.REFUSED,
+        f"it runs on antigravity, and {fork_attach.SUPPORTED_HARNESSES}",
+    )
+
+    # 5) Antigravity config, currently running on Claude -> copies live Claude session.
+    yard_agy_live_claude = FallbackYard(
+        tmp_path.resolve() / "agy-claude",
+        monkeypatch,
+        harness="antigravity",
+        engines=engines,
+        now=NOW,
+    )
+    tx = _write_claude_transcript(
+        yard_agy_live_claude.homes["claude"],
+        yard_agy_live_claude.cwd,
+        SESSION,
+        completed=True,
+        through=THROUGH,
+    )
+    yard_agy_live_claude.set_bindings(
+        ("alder", "claude", SESSION, "live", place, 100, None, STARTED)
+    )
+    yard_agy_live_claude.table[100] = Process(1, BEGAN, "claude")
+    yard_agy_live_claude.hls_records = [
+        record(
+            "claude",
+            SESSION,
+            running=True,
+            remoteHost=None,
+            process={"pid": 100, "startedAt": STARTED},
+            tmux={"socket": str(SOCKET), "sessionName": "alder", "pane": "%1"},
+            session={"id": SESSION, "transcriptPath": str(tx)},
+        )
+    ]
+    opened_agy_live = yard_agy_live_claude.open()
+    assert yard_agy_live_claude.said == ["slimemold attach: copying the conversation of alder"]
+    assert opened_agy_live.line.startswith("Fork of alder. The copy ends with")
+
+
+def test_ten_session_limit_counts_only_tried_sessions_not_antigravity_or_missing_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engines = (Engine("claude", MODEL, "high"),)
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="claude", engines=engines)
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "claude", None, "failed", place, None, None, None))
+    # 12 Antigravity sessions + 3 Codex (no engine) sessions are newer than 1 good Claude session.
+    for i in range(12):
+        _write_launch_record(
+            yard.launches,
+            kind=Kind.ANTIGRAVITY,
+            owner_pid=700 + i,
+            child_pid=700 + i,
+            started_at=ENDED_TS + 2000 - i * 10,
+            ended_at=ENDED_TS + 2005 - i * 10,
+            session_id=f"agy-{i}",
+            home=yard.root / "antigravity",
+        )
+    for i in range(3):
+        _write_launch_record(
+            yard.launches,
+            kind=Kind.CODEX_SERVER,
+            launch_id=f"0000aa0{i}",
+            owner_pid=600 + i * 2,
+            child_pid=601 + i * 2,
+            started_at=ENDED_TS + 1000 - i * 10,
+            ended_at=ENDED_TS + 1005 - i * 10,
+            session_id=f"{i:08x}-aaaa-4000-8000-000000000000",
+            home=yard.homes["codex"],
+        )
+    _write_claude_transcript(yard.homes["claude"], yard.cwd, OLDER_SESSION, completed=True)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CLAUDE,
+        owner_pid=400,
+        child_pid=401,
+        started_at=ENDED_TS - 200,
+        ended_at=ENDED_TS,
+        session_id=OLDER_SESSION,
+        home=yard.homes["claude"],
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "12 sessions on antigravity" in yard.said[0]
+    assert "3 sessions on codex with no engine in definition" in yard.said[0]
+    assert yard.starts[0][0].harness == "claude-code"

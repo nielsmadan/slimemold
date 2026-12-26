@@ -17,6 +17,7 @@ from typing import BinaryIO, Protocol
 
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import printable
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
 from slimemold.sessions import terminal
 
@@ -62,6 +63,10 @@ class Refused(Exception):
         self.reason = reason
 
 
+class ExcludedSession(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Capture:
     session_id: str
@@ -77,6 +82,40 @@ class Live:
     session_id: str
     process: tuple[int, datetime]
     transcript: Path | None
+
+
+@dataclass(frozen=True)
+class Ended:
+    session_id: str
+    home: Path
+    pins: frozenset[Generation] = frozenset()
+
+
+@dataclass(frozen=True)
+class LocatedFile:
+    path: Path
+    place: str
+    thread_id: str | None = None
+    rollout_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Located:
+    state: str
+    files: tuple[LocatedFile, ...] = ()
+    archived_at: str | None = None
+
+
+class Locate(Protocol):
+    def __call__(
+        self,
+        source_agent: str,
+        session_id: str,
+        home: Path,
+        /,
+        *,
+        exact_session: bool = True,
+    ) -> Located | None: ...
 
 
 @dataclass(frozen=True)
@@ -166,6 +205,85 @@ class MultiHarness[State]:
     verify_unchanged: Callable[[Live, Path, Mapping[str, str], State], None]
 
 
+@dataclass(frozen=True)
+class EndedHarness[State]:
+    name: str
+    transcript_message: str
+    max_bytes: int
+    open_parts: Callable[
+        [Ended, Mapping[str, str], Callable[[str, Path], None], Locate, ExitStack],
+        tuple[Sequence[Part], State],
+    ]
+    tracker: Callable[[Ended, State], PartTracker]
+    verify_unchanged: Callable[[Ended, Mapping[str, str], State], None]
+
+
+def single_ended(
+    name: str,
+    transcript_message: str,
+    max_bytes: int,
+    locate_transcript: Callable[[Ended, Locate], Path],
+    tracker: Callable[[Ended], Tracker],
+) -> EndedHarness[None]:
+    def open_single(
+        ended: Ended,
+        _env: Mapping[str, str],
+        allow: Callable[[str, Path], None],
+        locate: Locate,
+        stack: ExitStack,
+    ) -> tuple[Sequence[Part], None]:
+        path = locate_transcript(ended, locate)
+        allow(ended.session_id, path)
+        try:
+            source = stack.enter_context(open_regular(path))
+            opened = os.fstat(source.fileno())
+        except OSError:
+            raise Refused(Reason.TRANSCRIPT_PATH, message=transcript_message) from None
+        return (Part(path, opened, source),), None
+
+    return EndedHarness(
+        name=name,
+        transcript_message=transcript_message,
+        max_bytes=max_bytes,
+        open_parts=open_single,
+        tracker=lambda ended, _state: SingleTracker(tracker(ended)),
+        verify_unchanged=lambda _ended, _env, _state: None,
+    )
+
+
+def located_regular(path: Path, message: str) -> Path:
+    raw = str(path)
+    if (
+        "\x00" in raw
+        or not path.is_absolute()
+        or path.name in ("", ".", "..")
+        or ".." in path.parts
+    ):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=message)
+    if path.name.endswith(".zst"):
+        raise Refused(Reason.COMPRESSED_PART)
+    try:
+        os.fsencode(raw)
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=message) from None
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=message)
+    return path
+
+
+def located_single(located: Located | None, message: str) -> Path:
+    if located is None:
+        raise Refused(Reason.NO_COMPLETED_TURN)
+    if located.state == "excluded":
+        raise ExcludedSession
+    if located.state not in ("live", "archived") or not located.files:
+        raise Refused(Reason.NO_COMPLETED_TURN)
+    if len(located.files) != 1:
+        raise Refused(Reason.TRANSCRIPT_PATH, message=message)
+    return located_regular(located.files[0].path, message)
+
+
 def _as_multi(harness: Harness) -> MultiHarness[None]:
     def open_single(
         live: Live,
@@ -244,6 +362,28 @@ def require_same_session(
         raise Refused(Reason.SESSION_CHANGED) from None
     if now != before:
         raise Refused(Reason.SESSION_CHANGED)
+
+
+def require_still_ended(ended: Ended, env: Mapping[str, str], harness_name: str) -> None:
+    try:
+        table = processes()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused(Reason.SESSION_CHANGED) from None
+    if any(pin.live(table) for pin in ended.pins):
+        raise Refused(Reason.SESSION_CHANGED)
+    store_path = binding_store(env)
+    if os.path.lexists(store_path):
+        try:
+            _, bound = terminal.binding_snapshot(store_path, include_starting=True)
+        except (OSError, ValueError, sqlite3.Error):
+            raise Refused(Reason.SESSION_CHANGED) from None
+        if any(
+            binding.harness == harness_name
+            and binding.session_id == ended.session_id
+            and not terminal.process_ended(binding, table, os.getpid())
+            for binding in bound.values()
+        ):
+            raise Refused(Reason.SESSION_CHANGED)
 
 
 def inside(path: Path, root: Path) -> bool:
@@ -394,7 +534,7 @@ def copy_through_cut(
     return cut, copied
 
 
-def still_holds(item: CopiedPart) -> bool:
+def still_holds(item: CopiedPart, *, exact: bool = False) -> bool:
     digest = hashlib.sha256()
     left = item.copied
     try:
@@ -405,10 +545,15 @@ def still_holds(item: CopiedPart) -> bool:
                 left -= len(chunk)
     except OSError:
         return False
+    size_ok = (
+        now.st_size == item.opened.st_size and now.st_mtime_ns == item.opened.st_mtime_ns
+        if exact
+        else now.st_size >= max(item.read, item.opened.st_size)
+    )
     return (
         left == 0
         and (now.st_dev, now.st_ino) == (item.opened.st_dev, item.opened.st_ino)
-        and now.st_size >= max(item.read, item.opened.st_size)
+        and size_ok
         and digest.hexdigest() == item.sha256
     )
 
@@ -485,6 +630,39 @@ def _capture[State](  # noqa: PLR0913
             remove(copy)
             raise
     return Capture(live.session_id, copy, cut.sha256, cut.size, cut.through, cut.provider)
+
+
+def capture_ended[State](  # noqa: PLR0913
+    ended: Ended,
+    parent: Path,
+    homes: Iterable[Path],
+    harness: EndedHarness[State],
+    *,
+    env: Mapping[str, str],
+    allow: Callable[[str, Path], None],
+    locate: Locate,
+) -> Capture:
+    spot = destination(parent, homes)
+    with ExitStack() as stack:
+        parts, state = harness.open_parts(ended, env, allow, locate, stack)
+        try:
+            copy = Path(tempfile.mkdtemp(prefix="slimemold-fork-", dir=spot)) / COPY_NAME
+        except OSError:
+            raise Refused(Reason.DESTINATION) from None
+        try:
+            try:
+                drop_inherited_access(copy.parent)
+                cut, copied = seal(parts, copy, harness.tracker(ended, state), harness.max_bytes)
+            except (OSError, subprocess.SubprocessError):
+                raise Refused(Reason.COPY_FAILED) from None
+            if not all(still_holds(item, exact=True) for item in copied):
+                raise Refused(Reason.TRANSCRIPT_CHANGED)
+            harness.verify_unchanged(ended, env, state)
+            require_still_ended(ended, env, harness.name)
+        except BaseException:
+            remove(copy)
+            raise
+    return Capture(ended.session_id, copy, cut.sha256, cut.size, cut.through, cut.provider)
 
 
 def discard(captured: Capture) -> None:

@@ -141,11 +141,14 @@ def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
         if reason := gate.refusal(paused=False):
             code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
             raise attach_start.Stop(code, reason)
-        if all(known.name != agent for known in load_agents(settings.agents_dir)):
+        known = next(
+            (item for item in load_agents(settings.agents_dir) if item.name == agent), None
+        )
+        if known is None:
             raise _common.Refused(
                 "it is not a configured agent, and only those can be forked by name"
             )
-        return fork_attach.original(agent, settings.bellhop_config)
+        return fork_attach.original(agent, settings.bellhop_config, engines=known.engines)
 
     data_home = Path(os.environ.get("XDG_DATA_HOME") or paths.home / ".local/share")
     tools = fork_attach.tools(settings, paths.home, data_home)

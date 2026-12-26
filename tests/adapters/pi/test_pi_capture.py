@@ -14,10 +14,20 @@ import pytest
 
 from sessions.test_terminal import BEGAN, STARTED, Bound, envelope, record, store
 from slimemold.adapters.pi import pi_capture
-from slimemold.adapters.pi.pi_capture import capture
+from slimemold.adapters.pi.pi_capture import capture, capture_ended
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import session_capture, terminal
-from slimemold.sessions.session_capture import Capture, Reason, Refused, discard
+from slimemold.sessions.session_capture import (
+    Capture,
+    Ended,
+    ExcludedSession,
+    Located,
+    LocatedFile,
+    Reason,
+    Refused,
+    discard,
+)
 
 SID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 NEXT_SID = "11111111-2222-4333-8444-555555555555"
@@ -1043,3 +1053,134 @@ def test_allow_refusal_never_opens_the_transcript_or_creates_a_copy(
 
     assert opened == []
     fleet.left_nothing()
+
+
+def _no_locate(*_args: object, **_kwargs: object) -> Located | None:
+    raise AssertionError("locate must not be called when transcript is in the home")
+
+
+def test_ended_pi_capture_finds_session_in_home_without_locate(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    allowed: list[tuple[str, Path]] = []
+
+    captured = capture_ended(
+        Ended(SID, fleet.homes["pi"]),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: allowed.append((sid, path)),
+        locate=_no_locate,
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+    assert allowed == [(SID, fleet.transcript)]
+
+
+def test_ended_pi_capture_uses_locate_for_archived_and_handles_excluded_or_compressed(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    archive = fleet.root / "archive" / fleet.transcript.name
+    archive.parent.mkdir()
+    archive.write_bytes(FINISHED)
+    fleet.transcript.unlink()
+
+    asked: list[tuple[str, str, Path]] = []
+    allowed: list[tuple[str, Path]] = []
+
+    def locate(source: str, sid: str, home: Path, *, exact_session: bool = True) -> Located:
+        assert exact_session
+        asked.append((source, sid, home))
+        return Located("archived", (LocatedFile(archive, "archive"),))
+
+    captured = capture_ended(
+        Ended(SID, fleet.homes["pi"]),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: allowed.append((sid, path)),
+        locate=locate,
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+    assert asked == [("pi", SID, fleet.homes["pi"])]
+    assert allowed == [(SID, archive)]
+
+    with pytest.raises(ExcludedSession):
+        capture_ended(
+            Ended(SID, fleet.homes["pi"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=lambda *_a, **_k: Located("excluded", ()),
+        )
+
+    with pytest.raises(Refused) as compressed:
+        capture_ended(
+            Ended(SID, fleet.homes["pi"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=lambda *_a, **_k: Located(
+                "archived", (LocatedFile(archive.with_suffix(".jsonl.zst"), "archive"),)
+            ),
+        )
+    assert compressed.value.reason == Reason.COMPRESSED_PART
+
+
+def test_ended_pi_capture_refuses_when_file_grows_or_session_revives(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    real_seal = session_capture.seal
+
+    def grow(*args: object) -> object:
+        result = real_seal(*args)  # type: ignore[arg-type]
+        with fleet.transcript.open("ab") as out:
+            out.write(lines(user("u9", "a1")))
+        return result
+
+    monkeypatch.setattr(session_capture, "seal", grow)
+    with pytest.raises(Refused) as changed:
+        capture_ended(
+            Ended(SID, fleet.homes["pi"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert changed.value.reason == Reason.TRANSCRIPT_CHANGED
+
+    monkeypatch.setattr(session_capture, "seal", real_seal)
+    monkeypatch.setattr(
+        session_capture,
+        "processes",
+        lambda: {
+            os.getpid(): Process(1, BEGAN, "python"),
+            100: Process(1, BEGAN, "pi"),
+        },
+    )
+    with pytest.raises(Refused) as revived:
+        capture_ended(
+            Ended(SID, fleet.homes["pi"], frozenset({Generation(100, int(BEGAN.timestamp()))})),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert revived.value.reason == Reason.SESSION_CHANGED

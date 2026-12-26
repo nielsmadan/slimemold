@@ -16,10 +16,20 @@ import pytest
 
 from sessions.test_terminal import BEGAN, STARTED, Bound, envelope, record, store
 from slimemold.adapters.codex import codex_capture
-from slimemold.adapters.codex.codex_capture import capture
+from slimemold.adapters.codex.codex_capture import capture, capture_ended
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import session_capture, terminal
-from slimemold.sessions.session_capture import Capture, Reason, Refused, discard
+from slimemold.sessions.session_capture import (
+    Capture,
+    Ended,
+    ExcludedSession,
+    Located,
+    LocatedFile,
+    Reason,
+    Refused,
+    discard,
+)
 
 SID = "01a2b1fb-c2a9-73d3-ac54-6cd9713db1bb"
 PARENT_SID = "01a2b1fb-0000-7000-8000-000000000001"
@@ -1795,3 +1805,307 @@ def test_refuses_malformed_parent_fields_in_session_meta(
     fleet.write(lines(header, started("t1", ordinal=1), complete("t1", ordinal=2, at=AT_2)))
 
     fleet.refused(Reason.TRANSCRIPT_PATH)
+
+
+def _no_locate(*_args: object, **_kwargs: object) -> Located | None:
+    raise AssertionError("locate must not be called when rollout is in the home")
+
+
+def test_ended_codex_capture_reads_home_db_without_locate(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    seen: list[tuple[str, Path]] = []
+
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: seen.append((sid, path)),
+        locate=_no_locate,
+    )
+    try:
+        holds(captured, FINISHED)
+        assert captured.provider == DEFAULT_PROVIDER
+        assert seen == [(SID, fleet.transcript)]
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_uses_locate_for_archived_single_rollout_and_meta_provider(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    archive = fleet.root / "archive" / rollout_filename(SID)
+    archive.parent.mkdir()
+    archive.write_bytes(FINISHED)
+    fleet.transcript.unlink()
+    init_state_db(fleet.codex_home / "state_5.sqlite", [])
+
+    asked: list[tuple[str, str, Path, bool]] = []
+    seen: list[tuple[str, Path]] = []
+
+    def locate(source: str, sid: str, home: Path, *, exact_session: bool = True) -> Located:
+        asked.append((source, sid, home, exact_session))
+        return Located("archived", (LocatedFile(archive, "archive", SID, SID),))
+
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: seen.append((sid, path)),
+        locate=locate,
+    )
+    try:
+        holds(captured, FINISHED)
+        assert captured.provider == "smoke"
+        assert asked == [("codex", SID, fleet.codex_home, True)]
+        assert seen == [(SID, archive)]
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_joins_home_tip_with_archived_history_base_parent(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    older = lines(
+        meta(PARENT_SID, ordinal=0),
+        started("t1", ordinal=1),
+        complete("t1", ordinal=2, at=AT),
+    )
+    older_archive = fleet.root / "archive" / rollout_filename(PARENT_SID, ROLLOUT_2)
+    older_archive.parent.mkdir()
+    older_archive.write_bytes(older)
+    current = lines(
+        meta(
+            SID,
+            ordinal=3,
+            forked_from_id=PARENT_SID,
+            history_base={"thread_id": ROLLOUT_2, "end_byte_offset": len(older)},
+        ),
+        started("t2", ordinal=4),
+        complete("t2", ordinal=5, at=AT_2),
+    )
+    current_path = fleet.codex_home / "sessions/2026/12/26" / rollout_filename(SID, ROLLOUT_3)
+    fleet.write(current, current_path)
+    fleet.set_rollout(current_path)
+
+    asked: list[tuple[str, str, bool]] = []
+    seen: list[tuple[str, Path]] = []
+
+    def locate(source: str, sid: str, _home: Path, *, exact_session: bool = True) -> Located:
+        asked.append((source, sid, exact_session))
+        other_rollout = fleet.root / "archive" / rollout_filename(PARENT_SID)
+        other_rollout.write_bytes(older)
+        return Located(
+            "archived",
+            (
+                LocatedFile(other_rollout, "archive", PARENT_SID, PARENT_SID),
+                LocatedFile(older_archive, "archive", PARENT_SID, ROLLOUT_2),
+            ),
+        )
+
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: seen.append((sid, path)),
+        locate=locate,
+    )
+    try:
+        holds(captured, older + current)
+        assert captured.provider == DEFAULT_PROVIDER
+        assert asked == [("codex", ROLLOUT_2, False)]
+        assert (PARENT_SID, older_archive) in seen
+        assert (SID, older_archive) in seen
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_resolves_multi_part_archived_thread_without_db_row(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    part1 = lines(
+        meta(SID, ordinal=0),
+        started("t1", ordinal=1),
+        complete("t1", ordinal=2, at=AT),
+    )
+    part2 = lines(
+        meta(
+            SID,
+            ordinal=3,
+            history_base={"thread_id": SID, "end_byte_offset": len(part1)},
+        ),
+        started("t2", ordinal=4),
+        complete("t2", ordinal=5, at=AT_2),
+    )
+    arch = fleet.root / "archive"
+    arch.mkdir()
+    p1 = arch / rollout_filename(SID)
+    p2 = arch / rollout_filename(SID, ROLLOUT_2)
+    p1.write_bytes(part1)
+    p2.write_bytes(part2)
+    fleet.transcript.unlink()
+    init_state_db(fleet.codex_home / "state_5.sqlite", [])
+
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda _sid, _path: None,
+        locate=lambda *_a, **_k: Located(
+            "archived",
+            (
+                LocatedFile(p1, "archive", SID, SID),
+                LocatedFile(p2, "archive", SID, ROLLOUT_2),
+            ),
+        ),
+    )
+    try:
+        holds(captured, part1 + part2)
+        assert captured.provider == "smoke"
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_refuses_excluded_or_compressed_archived_parent(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    current = lines(
+        meta(
+            SID,
+            ordinal=3,
+            history_base={"thread_id": ROLLOUT_2, "end_byte_offset": 100},
+        ),
+        started("t2", ordinal=4),
+        complete("t2", ordinal=5, at=AT_2),
+    )
+    current_path = fleet.codex_home / "sessions/2026/12/26" / rollout_filename(SID, ROLLOUT_3)
+    fleet.write(current, current_path)
+    fleet.set_rollout(current_path)
+
+    with pytest.raises(ExcludedSession):
+        capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=lambda *_a, **_k: Located("excluded", ()),
+        )
+
+    zst = fleet.root / "archive" / rollout_filename(PARENT_SID, ROLLOUT_2, zst=True)
+    with pytest.raises(Refused) as compressed:
+        capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=lambda *_a, **_k: Located(
+                "archived", (LocatedFile(zst, "archive", PARENT_SID, ROLLOUT_2),)
+            ),
+        )
+    assert compressed.value.reason == Reason.COMPRESSED_PART
+
+
+def test_ended_codex_capture_refuses_sqlite_home_and_newer_db(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+
+    with pytest.raises(Refused) as env_sqlite:
+        capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env={**fleet.env, "CODEX_SQLITE_HOME": "/elsewhere"},
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert str(env_sqlite.value) == codex_capture.SQLITE_HOME_MESSAGE
+
+    (fleet.codex_home / "state_6.sqlite").touch()
+    with pytest.raises(Refused) as newer:
+        capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert str(newer.value) == codex_capture.NEWER_DB_MESSAGE
+
+
+def test_ended_codex_capture_refuses_when_file_grows_or_session_revives(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    real_seal = session_capture.seal
+
+    def grow(*args: object) -> object:
+        result = real_seal(*args)  # type: ignore[arg-type]
+        with fleet.transcript.open("ab") as out:
+            out.write(lines(started("t9", ordinal=9)))
+        return result
+
+    monkeypatch.setattr(session_capture, "seal", grow)
+    with pytest.raises(Refused) as changed:
+        capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert changed.value.reason == Reason.TRANSCRIPT_CHANGED
+
+    monkeypatch.setattr(session_capture, "seal", real_seal)
+    monkeypatch.setattr(
+        session_capture,
+        "processes",
+        lambda: {
+            os.getpid(): Process(1, BEGAN, "python"),
+            100: Process(1, BEGAN, "codex"),
+        },
+    )
+    with pytest.raises(Refused) as revived:
+        capture_ended(
+            Ended(SID, fleet.codex_home, frozenset({Generation(100, int(BEGAN.timestamp()))})),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert revived.value.reason == Reason.SESSION_CHANGED

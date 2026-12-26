@@ -18,10 +18,20 @@ import pytest
 
 from sessions.test_terminal import BEGAN, STARTED, Bound, envelope, record, store
 from slimemold.adapters.claude import claude_capture
-from slimemold.adapters.claude.claude_capture import capture
+from slimemold.adapters.claude.claude_capture import capture, capture_ended
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import session_capture, terminal
-from slimemold.sessions.session_capture import Capture, Reason, Refused, discard
+from slimemold.sessions.session_capture import (
+    Capture,
+    Ended,
+    ExcludedSession,
+    Located,
+    LocatedFile,
+    Reason,
+    Refused,
+    discard,
+)
 
 SID = "0f0e0d0c-0b0a-4908-8706-050403020100"
 NEXT_SID = "11111111-2222-4333-8444-555555555555"
@@ -1043,3 +1053,214 @@ def test_allow_refusal_never_opens_the_transcript_or_creates_a_copy(
 
     assert opened == []
     fleet.left_nothing()
+
+
+def _no_locate(*_args: object, **_kwargs: object) -> Located | None:
+    raise AssertionError("locate must not be called when transcript is in the home")
+
+
+def test_ended_capture_finds_project_transcript_without_locate_and_checks_allow_first(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    fleet.write(FINISHED)
+    events: list[tuple[str, object]] = []
+    real_open = session_capture.open_regular
+
+    def spy_open(path: Path) -> io.BufferedReader:
+        events.append(("open", path))
+        return real_open(path)  # type: ignore[return-value]
+
+    monkeypatch.setattr(session_capture, "open_regular", spy_open)
+    ended = Ended(SID, fleet.homes["claude"], frozenset({Generation(999, int(BEGAN.timestamp()))}))
+    captured = capture_ended(
+        ended,
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: events.append(("allow", (sid, path))),
+        locate=_no_locate,
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+    assert events[:2] == [("allow", (SID, fleet.transcript)), ("open", fleet.transcript)]
+
+
+def test_ended_capture_refuses_ambiguous_project_matches(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    second = fleet.homes["claude"] / "projects/other-project" / f"{SID}.jsonl"
+    second.parent.mkdir(parents=True)
+    second.write_bytes(FINISHED)
+
+    ended = Ended(SID, fleet.homes["claude"])
+    with pytest.raises(Refused) as caught:
+        capture_ended(
+            ended,
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert caught.value.reason == Reason.TRANSCRIPT_PATH
+    fleet.left_nothing()
+
+
+def test_ended_capture_refuses_file_growth_or_revived_process_or_live_binding(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    real_seal = session_capture.seal
+
+    def append_during_seal(*args: object) -> object:
+        result = real_seal(*args)  # type: ignore[arg-type]
+        with fleet.transcript.open("ab") as out:
+            out.write(lines(said("m3")))
+        return result
+
+    monkeypatch.setattr(session_capture, "seal", append_during_seal)
+    with pytest.raises(Refused) as caught:
+        capture_ended(
+            Ended(SID, fleet.homes["claude"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert caught.value.reason == Reason.TRANSCRIPT_CHANGED
+    fleet.left_nothing()
+
+    monkeypatch.setattr(session_capture, "seal", real_seal)
+    monkeypatch.setattr(
+        session_capture,
+        "processes",
+        lambda: {
+            os.getpid(): Process(1, BEGAN, "python"),
+            100: Process(1, BEGAN, "claude"),
+        },
+    )
+    with pytest.raises(Refused) as revived:
+        capture_ended(
+            Ended(SID, fleet.homes["claude"], frozenset({Generation(100, int(BEGAN.timestamp()))})),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert revived.value.reason == Reason.SESSION_CHANGED
+    fleet.left_nothing()
+
+    fleet.bind(ALDER)
+    with pytest.raises(Refused) as rebound:
+        capture_ended(
+            Ended(SID, fleet.homes["claude"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+    assert rebound.value.reason == Reason.SESSION_CHANGED
+    fleet.left_nothing()
+
+
+def test_ended_capture_uses_locate_only_when_missing_from_home(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    archive = fleet.root / "archive" / f"{SID}.jsonl"
+    archive.parent.mkdir()
+    archive.write_bytes(FINISHED)
+    fleet.transcript.unlink()
+
+    asked: list[tuple[str, str, Path]] = []
+    allowed: list[tuple[str, Path]] = []
+
+    def locate(source: str, sid: str, home: Path, *, exact_session: bool = True) -> Located:
+        assert exact_session
+        asked.append((source, sid, home))
+        return Located("archived", (LocatedFile(archive, "archive"),))
+
+    captured = capture_ended(
+        Ended(SID, fleet.homes["claude"]),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda sid, path: allowed.append((sid, path)),
+        locate=locate,
+    )
+    holds(captured, FINISHED)
+    discard(captured)
+    assert asked == [("claude-code", SID, fleet.homes["claude"])]
+    assert allowed == [(SID, archive)]
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (None, Reason.NO_COMPLETED_TURN),
+        (Located("archived", ()), Reason.NO_COMPLETED_TURN),
+        (Located("deleted", ()), Reason.NO_COMPLETED_TURN),
+        (Located("unknown", ()), Reason.NO_COMPLETED_TURN),
+        (
+            Located("archived", (LocatedFile(Path("/abs/a.jsonl.zst"), "archive"),)),
+            Reason.COMPRESSED_PART,
+        ),
+    ],
+    ids=["older-rl", "archived-empty", "deleted", "unknown", "compressed"],
+)
+def test_ended_capture_handles_locate_non_copyable_states(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch, result: Located | None, expected: Reason
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    fleet.transcript.unlink()
+
+    with pytest.raises(Refused) as caught:
+        capture_ended(
+            Ended(SID, fleet.homes["claude"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=lambda *_a, **_k: result,
+        )
+    assert caught.value.reason == expected
+
+
+def test_ended_capture_raises_excluded_session_on_locate_excluded_without_opening(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    fleet.transcript.unlink()
+
+    with pytest.raises(ExcludedSession):
+        capture_ended(
+            Ended(SID, fleet.homes["claude"]),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: pytest.fail("allow must not run when locate says excluded"),
+            locate=lambda *_a, **_k: Located("excluded", ()),
+        )
