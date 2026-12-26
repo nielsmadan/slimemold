@@ -32,6 +32,10 @@ ROLLOUT_NAME = re.compile(
 EVENT_ALIASES = {"turn_started": "task_started", "turn_complete": "task_complete"}
 CONVERSATION_ROWS = frozenset({"response_item", "compacted", "inter_agent_communication"})
 TRANSCRIPT_MESSAGE = "the session has no usable transcript in the Codex home"
+UNINITIALIZED_HOME_MESSAGE = (
+    "the Codex home has no state_5.sqlite yet; start Codex in that home first"
+)
+MISSING_PROVIDER_MESSAGE = "the session has no model provider recorded in the Codex state database"
 SQLITE_HOME_MESSAGE = (
     "Codex is configured to keep its database outside the Codex home "
     "(sqlite_home or CODEX_SQLITE_HOME)"
@@ -53,6 +57,7 @@ class RolloutName:
 class OpenedChain:
     current_path: Path
     thread_ids: tuple[str, ...]
+    provider: str
 
 
 def parse_rollout_name(name: str) -> RolloutName | None:
@@ -105,27 +110,38 @@ def _database(home: Path, env: Mapping[str, str]) -> tuple[Path, Path]:
                 if match is not None and int(match.group(1)) > STATE_DB_VERSION:
                     raise Refused(Reason.TRANSCRIPT_PATH, message=NEWER_DB_MESSAGE)
         db_path = home_real / STATE_DB
-        if not stat.S_ISREG(os.lstat(db_path).st_mode):
+        try:
+            db_info = os.lstat(db_path)
+        except FileNotFoundError:
+            raise Refused(Reason.TRANSCRIPT_PATH, message=UNINITIALIZED_HOME_MESSAGE) from None
+        if not stat.S_ISREG(db_info.st_mode):
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     except (OSError, ValueError):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
     return home_real, db_path
 
 
-def _rollout_path_in_db(db_path: Path, session_id: str) -> str:
+def _thread_in_db(db_path: Path, session_id: str) -> tuple[str, str]:
     try:
         with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             row = db.execute(
-                "SELECT rollout_path FROM threads WHERE id = ?", (session_id,)
+                "SELECT rollout_path, model_provider FROM threads WHERE id = ?", (session_id,)
             ).fetchone()
     except (OSError, ValueError, sqlite3.Error):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
     if row is None:
         raise Refused(Reason.NO_COMPLETED_TURN)
-    raw = row[0]
+    raw, provider = row
     if not isinstance(raw, str) or not raw:
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
-    return raw
+    if (
+        not isinstance(provider, str)
+        or not provider
+        or provider != provider.strip()
+        or "\x00" in provider
+    ):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=MISSING_PROVIDER_MESSAGE)
+    return raw, provider
 
 
 def _home_ancestor(candidate: Path, home_real: Path) -> Path | None:
@@ -206,10 +222,43 @@ def _find_rollout(home_real: Path, target_rollout_id: str) -> tuple[Path, Rollou
 
 def _check_allow(
     allow: Callable[[str, Path], None], live_session_id: str, thread_id: str, path: Path
-) -> None:
+) -> set[str]:
     allow(thread_id, path)
+    checked = {thread_id}
     if thread_id != live_session_id:
         allow(live_session_id, path)
+        checked.add(live_session_id)
+    return checked
+
+
+def _require_id(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip() or "\x00" in value:
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+    return value
+
+
+def _header_sessions(payload: terminal.Record) -> tuple[str, ...]:
+    ids: list[str] = []
+    for key in ("session_id", "forked_from_id", "parent_thread_id"):
+        val = payload.get(key)
+        if val is not None:
+            ids.append(_require_id(val))
+    source_meta = payload.get("source")
+    if source_meta is not None and not isinstance(source_meta, (str, dict)):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+    if isinstance(source_meta, dict):
+        subagent = source_meta.get("subagent")
+        if subagent is not None and not isinstance(subagent, str):
+            if not isinstance(subagent, dict):
+                raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+            spawn = subagent.get("thread_spawn")
+            if spawn is not None:
+                if not isinstance(spawn, dict):
+                    raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+                val = spawn.get("parent_thread_id")
+                if val is not None:
+                    ids.append(_require_id(val))
+    return tuple(ids)
 
 
 def _read_header(
@@ -263,7 +312,7 @@ def _open_chain(
     stack: ExitStack,
 ) -> tuple[list[Part], OpenedChain]:
     home_real, db_path = _database(home, env)
-    raw = _rollout_path_in_db(db_path, live.session_id)
+    raw, provider = _thread_in_db(db_path, live.session_id)
     current_path, name = _locate_in_home(raw, home_real)
     if name.thread_id != live.session_id:
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
@@ -284,7 +333,7 @@ def _open_chain(
         if name.rollout_id in seen_rollouts:
             raise Refused(Reason.BROKEN_CHAIN)
         seen_rollouts.add(name.rollout_id)
-        _check_allow(allow, live.session_id, name.thread_id, path)
+        checked = _check_allow(allow, live.session_id, name.thread_id, path)
         try:
             source = stack.enter_context(session_capture.open_regular(path))
             opened = os.fstat(source.fileno())
@@ -295,6 +344,10 @@ def _open_chain(
             raise Refused(Reason.BROKEN_CHAIN)
         seen_inodes.add(inode)
         header = _read_header(source, name.thread_id, MAX_BYTES, limit)
+        for named_id in _header_sessions(header):
+            if named_id not in checked:
+                allow(named_id, path)
+                checked.add(named_id)
         reversed_parts.append(Part(path, opened, source, limit))
         reversed_threads.append(name.thread_id)
         parent = _history_base(header)
@@ -311,17 +364,21 @@ def _open_chain(
 
     reversed_parts.reverse()
     reversed_threads.reverse()
-    return reversed_parts, OpenedChain(current_path, tuple(reversed_threads))
+    return reversed_parts, OpenedChain(current_path, tuple(reversed_threads), provider)
 
 
 def _verify_unchanged(live: Live, home: Path, env: Mapping[str, str], state: OpenedChain) -> None:
     try:
         home_real, db_path = _database(home, env)
-        raw = _rollout_path_in_db(db_path, live.session_id)
+        raw, provider = _thread_in_db(db_path, live.session_id)
         current_path, name = _locate_in_home(raw, home_real)
     except Refused:
         raise Refused(Reason.SESSION_CHANGED) from None
-    if current_path != state.current_path or name.thread_id != live.session_id:
+    if (
+        current_path != state.current_path
+        or name.thread_id != live.session_id
+        or provider != state.provider
+    ):
         raise Refused(Reason.SESSION_CHANGED)
 
 
@@ -337,6 +394,7 @@ def _event(kind: str, payload: terminal.Record) -> str | None:
 @dataclass
 class Turns:
     expected_threads: tuple[str, ...]
+    provider: str
     part_index: int = 0
     in_final: bool = False
     row_in_part: int = 0
@@ -381,7 +439,7 @@ class Turns:
             self.completed_clean = True
             self.completed_through = terminal.text(row, "timestamp")
             if self.in_final:
-                self.best_cut = Cut(size, sha256(), self.completed_through)
+                self.best_cut = Cut(size, sha256(), self.completed_through, self.provider)
         elif event == "item_completed":
             self.completed_clean = False
 
@@ -398,7 +456,7 @@ class Turns:
             ):
                 raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
             if self.in_final and self.completed_clean:
-                self.best_cut = Cut(size, sha256(), self.completed_through)
+                self.best_cut = Cut(size, sha256(), self.completed_through, self.provider)
             return
         if not isinstance(kind, str) or not isinstance(payload, dict):
             return
@@ -434,7 +492,7 @@ def capture(  # noqa: PLR0913
         require_transcript_path=False,
         max_bytes=MAX_BYTES,
         open_parts=_open_chain,
-        tracker=lambda _live, state: Turns(state.thread_ids),
+        tracker=lambda _live, state: Turns(state.thread_ids, state.provider),
         verify_unchanged=_verify_unchanged,
     )
     return session_capture.capture(agent, parent, homes, harness, env=env, run=run, allow=allow)

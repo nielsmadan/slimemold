@@ -2085,9 +2085,13 @@ def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
             raise Refused("it is not a configured agent, and only those can be forked by name")
         return fork_attach.original(agent, settings.bellhop_config)
 
-    tools = fork_attach.tools(settings, paths.home, paths.home / ".local/share")
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or paths.home / ".local/share")
+    tools = fork_attach.tools(settings, paths.home, data_home)
     search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
-    env = {**paths.env, "PATH": search}
+    forwarded = {
+        key: os.environ[key] for key in ("XDG_DATA_HOME", "CODEX_SQLITE_HOME") if key in os.environ
+    }
+    env = {**paths.env, **forwarded, "PATH": search}
     edges = fork_attach.Edges(paths.home, env, partial(terminal.command, env=env), print)
     return fork_attach.open_fork(agent, tools, edges, look, new=new)
 

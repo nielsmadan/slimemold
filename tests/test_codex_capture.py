@@ -199,13 +199,30 @@ def session_record(**more: object) -> Row:
     return record("codex", SID, **fields | more)
 
 
-def init_state_db(path: Path, rows: Sequence[tuple[str, str | None]] = ()) -> None:
+DEFAULT_PROVIDER = "smoke"
+
+
+def init_state_db(
+    path: Path,
+    rows: Sequence[tuple[str, str | None] | tuple[str, str | None, str | None]] = (),
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT)")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS threads "
+            "(id TEXT PRIMARY KEY, rollout_path TEXT, model_provider TEXT)"
+        )
         db.execute("DELETE FROM threads")
-        for tid, rollout in rows:
-            db.execute("INSERT INTO threads (id, rollout_path) VALUES (?, ?)", (tid, rollout))
+        for row in rows:
+            if len(row) == 2:
+                tid, rollout = row
+                provider: str | None = DEFAULT_PROVIDER
+            else:
+                tid, rollout, provider = row
+            db.execute(
+                "INSERT INTO threads (id, rollout_path, model_provider) VALUES (?, ?, ?)",
+                (tid, rollout, provider),
+            )
 
 
 @dataclass
@@ -243,12 +260,16 @@ class Fleet:
         path = None if transcript is None else str(transcript)
         return session_record(session={"id": sid, "transcriptPath": path})
 
-    def set_threads(self, *rows: tuple[str, str | None]) -> None:
+    def set_threads(
+        self, *rows: tuple[str, str | None] | tuple[str, str | None, str | None]
+    ) -> None:
         init_state_db(self.db_path, rows)
 
-    def set_rollout(self, path: Path, sid: str = SID) -> None:
+    def set_rollout(
+        self, path: Path, sid: str = SID, provider: str | None = DEFAULT_PROVIDER
+    ) -> None:
         self.transcript = path
-        self.set_threads((sid, str(path)))
+        self.set_threads((sid, str(path), provider))
 
     def write(self, content: bytes, path: Path | None = None) -> Path:
         target = self.transcript if path is None else path
@@ -1023,10 +1044,11 @@ def test_allow_runs_before_opening_each_file_including_other_thread(
     holds(captured, older + current, through=AT_2)
     discard(captured)
 
-    # Current file checked before opened; older file checked for both its own thread ID and live SID before opened.
-    assert events[:5] == [
+    # Current file checked before opened; forked_from_id checked after line 1; older file checked before opened.
+    assert events[:6] == [
         ("allow", (SID, current_path)),
         ("open", current_path),
+        ("allow", (PARENT_SID, current_path)),
         ("allow", (PARENT_SID, older_path)),
         ("allow", (SID, older_path)),
         ("open", older_path),
@@ -1092,7 +1114,7 @@ def test_excluded_older_file_of_another_thread_is_never_opened(
 
     def deny_parent(session_id: str, path: Path) -> None:
         if session_id == PARENT_SID:
-            assert path == older_path
+            assert path in (current_path, older_path)
             raise RuntimeError("excluded parent thread")
 
     monkeypatch.setattr(session_capture, "open_regular", spy_open)
@@ -1100,11 +1122,31 @@ def test_excluded_older_file_of_another_thread_is_never_opened(
     try:
         with pytest.raises(RuntimeError, match="excluded parent thread"):
             fleet.capture(allow=deny_parent)
+        assert opened == [current_path]
+        fleet.left_nothing()
+
+        # Also when current omits forked_from_id and only links via history_base, older_path is checked before opening.
+        opened.clear()
+        current_no_fork = lines(
+            meta(
+                SID,
+                ordinal=3,
+                history_base={
+                    "thread_id": PARENT_SID,
+                    "end_ordinal_exclusive": 3,
+                    "end_byte_offset": len(older),
+                },
+            ),
+            started("t2", ordinal=4),
+            complete("t2", ordinal=5),
+        )
+        fleet.write(current_no_fork, current_path)
+        with pytest.raises(RuntimeError, match="excluded parent thread"):
+            fleet.capture(allow=deny_parent)
+        assert opened == [current_path]
+        fleet.left_nothing()
     finally:
         older_path.chmod(0o600)
-
-    assert opened == [current_path]
-    fleet.left_nothing()
 
 
 @pytest.mark.parametrize("where", ["current", "older", "filename-mismatch", "wrong-type"])
@@ -1592,3 +1634,163 @@ def test_state_db_removed_or_older_file_unlinked_during_copy_is_refused(
 
     during_copy(monkeypatch, older_path.unlink)
     fleet.refused(Reason.TRANSCRIPT_CHANGED)
+
+
+def test_captures_model_provider_from_threads_row_even_when_config_names_another(
+    fleet: Fleet,
+) -> None:
+    (fleet.codex_home / "config.toml").write_text('model_provider = "other-provider"\n')
+    fleet.set_rollout(fleet.transcript, provider="active-provider")
+
+    captured = fleet.capture()
+    try:
+        assert captured.provider == "active-provider"
+    finally:
+        discard(captured)
+
+
+@pytest.mark.parametrize("bad_provider", [None, "", "   ", "bad provider\x00", " leading"])
+def test_refuses_missing_or_invalid_model_provider_in_state_db(
+    fleet: Fleet, bad_provider: str | None
+) -> None:
+    fleet.set_rollout(fleet.transcript, provider=bad_provider)
+
+    refusal = fleet.refused(Reason.TRANSCRIPT_PATH)
+    assert str(refusal) == codex_capture.MISSING_PROVIDER_MESSAGE
+
+
+def test_refuses_when_model_provider_changes_during_copy(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.set_rollout(fleet.transcript, provider="first-provider")
+    during_copy(
+        monkeypatch,
+        lambda: fleet.set_rollout(fleet.transcript, provider="second-provider"),
+    )
+    fleet.refused(Reason.SESSION_CHANGED)
+
+
+def test_missing_state_db_gives_uninitialized_home_message(fleet: Fleet) -> None:
+    fleet.db_path.unlink()
+    refusal = fleet.refused(Reason.TRANSCRIPT_PATH)
+    assert str(refusal) == codex_capture.UNINITIALIZED_HOME_MESSAGE
+
+
+def test_named_parent_without_history_base_is_checked_after_line_1_and_before_line_2(
+    fleet: Fleet,
+) -> None:
+    body = lines(
+        meta(SID, forked_from_id=PARENT_SID),
+        started("t1", ordinal=1),
+        assistant_msg("t1", ordinal=2, text="secret-parent-body"),
+        complete("t1", ordinal=3, at=AT_2),
+    )
+    fleet.write(body)
+    seen: list[tuple[str, Path]] = []
+
+    def refuse_parent(sid: str, path: Path) -> None:
+        seen.append((sid, path))
+        if sid == PARENT_SID:
+            raise RuntimeError("excluded parent")
+
+    # Line 2 is invalid JSON to prove line 2 is never read when allow refuses on line 1.
+    first_line = body.splitlines(keepends=True)[0]
+    fleet.write(first_line + b"not-json-on-line-2\n")
+
+    with pytest.raises(RuntimeError, match="excluded parent"):
+        fleet.capture(allow=refuse_parent)
+    assert seen == [(SID, fleet.transcript), (PARENT_SID, fleet.transcript)]
+    fleet.left_nothing()
+
+
+@pytest.mark.parametrize(
+    ("extra_meta", "expected_parent"),
+    [
+        ({"forked_from_id": PARENT_SID}, PARENT_SID),
+        ({"parent_thread_id": PARENT_SID}, PARENT_SID),
+        ({"session_id": PARENT_SID}, PARENT_SID),
+        (
+            {"source": {"subagent": {"thread_spawn": {"parent_thread_id": PARENT_SID}}}},
+            PARENT_SID,
+        ),
+    ],
+    ids=["forked_from_id", "parent_thread_id", "different_session_id", "subagent_thread_spawn"],
+)
+def test_header_named_sessions_are_checked_with_allow(
+    fleet: Fleet, extra_meta: dict[str, object], expected_parent: str
+) -> None:
+    header = meta(SID)
+    raw_payload = header["payload"]
+    assert isinstance(raw_payload, dict)
+    header["payload"] = {**raw_payload, **extra_meta}
+    fleet.write(lines(header, started("t1", ordinal=1), complete("t1", ordinal=2, at=AT_2)))
+    seen: list[tuple[str, Path]] = []
+
+    captured = fleet.capture(allow=lambda sid, path: seen.append((sid, path)))
+    try:
+        assert seen == [(SID, fleet.transcript), (expected_parent, fleet.transcript)]
+    finally:
+        discard(captured)
+
+
+def test_history_base_rollout_id_is_not_passed_to_allow_but_older_header_parent_is(
+    fleet: Fleet,
+) -> None:
+    grandparent = "01a2b1fb-0000-7000-8000-000000000099"
+    older = lines(
+        meta(PARENT_SID, ordinal=0, forked_from_id=grandparent),
+        started("t1", ordinal=1),
+        complete("t1", ordinal=2, at=AT),
+    )
+    older_path = fleet.codex_home / "sessions/2026/12/26" / rollout_filename(PARENT_SID, ROLLOUT_2)
+    fleet.write(older, older_path)
+    current = lines(
+        meta(
+            SID,
+            ordinal=3,
+            forked_from_id=PARENT_SID,
+            history_base={"thread_id": ROLLOUT_2, "end_byte_offset": len(older)},
+        ),
+        started("t2", ordinal=4),
+        complete("t2", ordinal=5, at=AT_2),
+    )
+    current_path = fleet.codex_home / "sessions/2026/12/26" / rollout_filename(SID, ROLLOUT_3)
+    fleet.write(current, current_path)
+    fleet.set_rollout(current_path)
+    seen: list[tuple[str, Path]] = []
+
+    captured = fleet.capture(allow=lambda sid, path: seen.append((sid, path)))
+    try:
+        assert all(sid != ROLLOUT_2 for sid, _ in seen)
+        assert (PARENT_SID, current_path) in seen
+        assert (PARENT_SID, older_path) in seen
+        assert (SID, older_path) in seen
+        assert (grandparent, older_path) in seen
+    finally:
+        discard(captured)
+
+
+@pytest.mark.parametrize(
+    "bad_fields",
+    [
+        {"forked_from_id": 123},
+        {"forked_from_id": ""},
+        {"forked_from_id": " padded"},
+        {"parent_thread_id": ["x"]},
+        {"session_id": "has\x00nul"},
+        {"source": 42},
+        {"source": {"subagent": 42}},
+        {"source": {"subagent": {"thread_spawn": "bad"}}},
+        {"source": {"subagent": {"thread_spawn": {"parent_thread_id": 99}}}},
+    ],
+)
+def test_refuses_malformed_parent_fields_in_session_meta(
+    fleet: Fleet, bad_fields: dict[str, object]
+) -> None:
+    header = meta(SID)
+    raw_payload = header["payload"]
+    assert isinstance(raw_payload, dict)
+    header["payload"] = {**raw_payload, **bad_fields}
+    fleet.write(lines(header, started("t1", ordinal=1), complete("t1", ordinal=2, at=AT_2)))
+
+    fleet.refused(Reason.TRANSCRIPT_PATH)
