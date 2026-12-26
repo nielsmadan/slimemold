@@ -163,6 +163,21 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
         raise ValueError("unsupported dispatch schema")
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     callers = _callers(db, tables)
+    choices = (
+        {
+            receipt: {
+                "level": level,
+                "subscription": subscription,
+                "priority": priority,
+                "reason": reason,
+            }
+            for receipt, level, subscription, priority, reason in db.execute(
+                "SELECT receipt, level, subscription, priority, reason FROM request_choices"
+            )
+        }
+        if "request_choices" in tables
+        else {}
+    )
     attempts = (
         dict(db.execute("SELECT receipt, attempt_id FROM attempts")) if "attempts" in tables else {}
     )
@@ -240,6 +255,7 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
                     "effort": caller_effort,
                 },
                 "profile": profile,
+                **choices.get(receipt, {}),
                 "worker": {
                     "harness": worker_harness,
                     "model": worker_model,

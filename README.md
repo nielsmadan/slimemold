@@ -532,8 +532,10 @@ is out:
   restart; [`slimemold restart`](#restarting-an-agent-now) leaves it alone too, also with `--force`. A [shutdown](#bringing-the-fleet-down) of the whole fleet still asks it. The nudge, the poll's messages, the resource findings and the recovery of unreached
   messages hold what is meant for it. `attach` does not start it, but still opens a session of it
   that is running.
-- `slimemold dispatch` and `slimemold spore start` refuse a profile on that provider and name the
-  profiles that can be used. A worker that is already running goes on.
+- A new [dispatch by level](#spore-task-requests) skips that provider. If it goes out after
+  dispatch, `slimemold spore start` refuses the saved profile and tells the lead to dispatch
+  again under a new task key. With direct profile selection, `dispatch` and `spore start` name
+  the profiles that can be used. A worker that is already running goes on.
 
 **When the time is over,** everybody goes back without a command. Profiles can be used again at once, and
 the clock's next `tick --apply` puts the entries of the agents back. It interrupts nobody:
@@ -1391,15 +1393,64 @@ Rolling back to `1c95295` needs no file removal for the clock to keep working, e
 
 ## Spore task requests
 
-A spore is a coding agent session that works on one task using the model profile its requester chose, then exits when the task is done.
+A spore is a coding agent session that works on one task, then exits when the task is done.
 
-From a bound fleet session, record the brief and model profile for one project task. Substitute a profile from the fleet’s `spores/profiles.toml` for `routine` in this example.
+From a bound fleet session, record the brief and a model profile for one project task. Without
+`spores/levels.toml`, name a profile from `agents_dir/spores/profiles.toml`.
 
 ```sh
 slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
 ```
 
-The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Each new dispatch also records its timestamp and the calling session's harness, model and reasoning effort from Bellhop and `hooklinesinker sessions --json` (under a short timeout) in the optional `request_callers` table; if HooklineSinker is missing, slow or does not report the session, the dispatch still succeeds with those fields left null, and repeating an existing dispatch keeps what was recorded the first time. Use `--state-dir DIR` for fixture requests.
+To let the lead name a level and Slime Mold choose the profile, put `spores/levels.toml` beside
+`profiles.toml`. Give each level a table with one profile per subscription that can serve it.
+
+```toml
+[mid]
+anthropic = "claude-mid"
+openai = "codex-mid"
+google = "antigravity-mid"
+```
+
+`slimemold sync` checks each name against `profiles.toml` and refuses a missing or invalid profile
+or one on a different provider. With this file, `dispatch` requires `--level` for new requests.
+An earlier request made with `--profile` can still be repeated with it.
+
+```sh
+slimemold dispatch --project widgets --task fix-title --level mid --brief brief.md
+```
+
+Slime Mold skips providers that are out and subscriptions whose short window is full. Among the
+rest it looks for the most room in the clock's [saved figures](#subscription-pacing). It keeps the
+last subscription it chose if it is within five percentage points of the best. Otherwise it takes
+the one that resets soonest among those within five points.
+
+An unknown figure ranks last, whatever its last level was. A live pin still sets the level.
+Without `pace.toml` or any known figures Slime Mold takes the first available subscription in
+the level's order.
+
+At `slow` or `stop` a subscription waits. If every remaining subscription is at one of these
+levels, `--priority high` takes the one with the most room. With the default `--priority normal`,
+`dispatch` exits 3 without recording a request. It gives the first of the next `day_start`,
+the first reset or the end of a hold on an otherwise usable subscription, in the configured
+`zone`. When every subscription is out or full, either priority gives exit 3 and the first
+time one of those holds ends.
+
+The JSON receipt identifies a waiting request. For a dispatch by level it also gives `level`,
+`profile`, `subscription`, `priority` and a short `reason` such as `last choice within 5 points`.
+Repeat the command with the same project, task, bound agent, level (or profile) and brief text to
+recover the same receipt, even after the figures change. A different request for that project
+and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384
+bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state
+directory. Each new dispatch also records its timestamp and the calling session's harness, model
+and reasoning effort from Bellhop and `hooklinesinker sessions --json` (under a short timeout) in
+the optional `request_callers` table. If HooklineSinker is missing, slow or does not report the
+session, the dispatch still succeeds with those fields left null. Use `--state-dir DIR` for fixture
+requests.
+
+**Rolling back.** An older build ignores `spores/levels.toml` and the optional `request_choices`
+table. It reads the saved profile from `requests` and can start the request from its receipt.
+Use `--profile` with that name to recover a receipt or to dispatch new work on the older build.
 
 The dispatching lead can start a Codex, Pi or Claude request and advance its startup check from the same bound agent, including after a session restart.
 
@@ -1715,7 +1766,8 @@ Each entry carries:
 - `project`, `task`, `receipt` — the request identity.
 - `attempt` — the attempt ID, or `null` if the dispatch was never started.
 - `caller` — `{"agent", "harness", "model", "effort"}` for the session that ran `slimemold dispatch`.
-- `profile` — the requested profile name.
+- `profile` — the profile named by the lead or chosen at dispatch.
+- `level`, `subscription`, `priority`, `reason` — the original choice from `request_choices`, present for dispatches by level.
 - `worker` — `{"harness", "model", "effort"}` recorded when the attempt started.
 - `dispatched_at`, `started_at`, `accepted_at`, `exited_at` — Unix timestamps in seconds from stored records (`request_callers`, process/origin start records, acceptance records, and origin shutdown or retirement records).
 - `outcome` — the stored state, derived solely from `dispatch.sqlite3` without inspecting live processes:

@@ -13,6 +13,7 @@ HOME_KEYS = {
 HARNESS_PROVIDERS = {"claude": "anthropic", "codex": "openai", "antigravity": "google"}
 APPROVAL = Path("APPROVAL.md")
 STRENGTHS = Path("strengths.toml")
+LEVELS = Path("spores/levels.toml")
 
 WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 

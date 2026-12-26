@@ -1,0 +1,381 @@
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from slimemold import cli, pace, pace_config, provider_record, spore_levels
+from slimemold.dispatch import NAME, Choice, LevelRequest, record_dispatch
+from slimemold.pace import Standing
+from slimemold.provider_record import Outage
+
+NOW = int(datetime(2026, 8, 1, 4, 0, tzinfo=UTC).timestamp())
+PROFILES = {"google": "maple", "openai": "oak", "anthropic": "spruce"}
+LEVELS = """[mid]
+google = "maple"
+openai = "oak"
+anthropic = "spruce"
+
+[low]
+anthropic = "cedar"
+openai = "pine"
+"""
+PACE = """[subscriptions.openai]
+provider = "codex"
+account = "blue"
+weekly = "week"
+"""
+
+
+def figure(
+    name: str,
+    room: float | None,
+    *,
+    level: str = "ok",
+    reset: int | None = None,
+    full_until: int | None = None,
+) -> Standing:
+    return Standing(
+        subscription=name,
+        level=level,
+        known=room is not None,
+        room=room,
+        used=40 - room if room is not None else None,
+        resets_at=reset,
+        fetched_at=NOW if room is not None else None,
+        full_until=full_until,
+        pinned_until=None,
+    )
+
+
+def pick(
+    *readings: Standing,
+    previous: str | None = None,
+    priority: str = "normal",
+    out: dict[str, Outage] | None = None,
+) -> Choice:
+    return spore_levels.choose(
+        PROFILES,
+        {s.subscription: s for s in readings},
+        out or {},
+        previous=previous,
+        priority=priority,
+        now=NOW,
+        settings=pace_config.parse_settings(PACE),
+    )
+
+
+def test_most_room_beats_missing_and_stale_figures_even_when_they_were_chosen_last() -> None:
+    selected = pick(figure("google", None), figure("openai", 2), previous="google")
+    assert selected.profile == "oak"
+    assert "most room" in selected.reason
+
+
+@pytest.mark.parametrize(
+    "blocked",
+    [
+        figure("google", 25, level="slow"),
+        figure("google", 25, level="stop"),
+        figure("google", 25, full_until=NOW + 1),
+    ],
+)
+def test_a_blocked_subscription_loses_even_with_high_priority(blocked: Standing) -> None:
+    assert pick(blocked, figure("anthropic", 9), priority="high").profile == "spruce"
+
+
+def test_full_window_expires_at_its_limit() -> None:
+    assert pick(figure("google", 25, full_until=NOW), figure("anthropic", 9)).profile == "maple"
+
+
+def test_earliest_reset_among_those_within_five_points() -> None:
+    readings = [
+        figure("openai", 20, reset=NOW + 300),
+        figure("anthropic", 15, reset=NOW + 200),
+        figure("google", 14.9, reset=NOW + 100),
+    ]
+    assert pick(*readings, previous="google").profile == "spruce"
+    assert pick(*readings, previous="openai").profile == "oak"
+    assert pick(*readings, previous="anthropic").profile == "spruce"
+
+
+def test_no_figures_uses_the_order_in_the_level_even_with_a_previous_choice() -> None:
+    out = {"google": Outage(NOW + 60, NOW - 60, "test")}
+    assert pick(figure("openai", None), previous="anthropic", out=out).profile == "oak"
+
+
+def test_an_unknown_figure_ranks_last_and_only_a_pin_can_hold_its_last_level() -> None:
+    stale = replace(figure("google", None, level="stop"), fetched_at=NOW - 3601, used=80)
+    assert pick(stale, figure("openai", 2)).profile == "oak"
+    fallback = pick(stale, figure("openai", None))
+    assert fallback.profile == "maple" and "unknown" in fallback.reason
+    assert pick(replace(stale, pinned_until=NOW + 60), figure("openai", None)).profile == "oak"
+
+
+def test_high_priority_uses_the_most_room_only_among_slowed_subscriptions() -> None:
+    readings = [
+        figure("google", 5, full_until=NOW + 100),
+        figure("anthropic", -3, level="slow", reset=NOW + 60),
+        figure("openai", -1, level="slow", reset=NOW + 300),
+    ]
+    choice = pick(*readings, priority="high", previous="anthropic")
+    assert choice.profile == "oak"
+    assert "high priority" in choice.reason
+
+
+def test_high_priority_cannot_use_an_out_or_full_subscription() -> None:
+    out = {"google": Outage(NOW + 60, NOW - 60, "test")}
+    with pytest.raises(spore_levels.Deferred, match="out or full"):
+        pick(
+            figure("openai", 30, full_until=NOW + 120),
+            figure("anthropic", None, full_until=NOW + 120),
+            priority="high",
+            out=out,
+        )
+
+
+@pytest.fixture
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    config = tmp_path / "config/slimemold"
+    config.mkdir(parents=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent))
+    monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: NOW)
+    (config / "config.toml").write_text(
+        'agents_dir = "../../agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
+        'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n[homes]\n'
+    )
+    spores = tmp_path / "agents/spores"
+    spores.mkdir(parents=True)
+    (spores / "profiles.toml").write_text(
+        '[maple]\nharness="antigravity"\nmodel="a"\neffort="medium"\n'
+        '[oak]\nharness="codex"\nmodel="b"\neffort="medium"\n'
+        '[spruce]\nharness="claude"\nmodel="c"\neffort="medium"\n'
+        '[cedar]\nharness="pi"\nmodel="anthropic/d"\neffort="low"\n'
+        '[pine]\nharness="codex"\nmodel="e"\neffort="low"\n'
+    )
+    (spores / "levels.toml").write_text(LEVELS)
+    (tmp_path / "brief").write_text("Fix the title.\n")
+    return tmp_path
+
+
+@pytest.fixture
+def figures(fleet: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Standing]:
+    (fleet / "config/slimemold/pace.toml").write_text(PACE)
+    readings: dict[str, Standing] = {}
+    monkeypatch.setattr(pace, "standings", lambda directory, settings, now: readings)
+    return readings
+
+
+def dispatch(fleet: Path, task: str, *options: str) -> int:
+    return cli.main(
+        [
+            "dispatch",
+            "--state-dir",
+            str(fleet / "clock"),
+            "--project",
+            "widgets",
+            "--task",
+            task,
+            "--brief",
+            str(fleet / "brief"),
+            *options,
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "error"),
+    [('google = "missing"', "missing"), ('openai = "cedar"', "is on anthropic")],
+)
+def test_sync_refuses_bad_references_before_writing(
+    fleet: Path, entry: str, error: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (fleet / "agents/spores/levels.toml").write_text(f"[mid]\n{entry}\n")
+    config = fleet / "config/slimemold/config.toml"
+    assert cli.main(["sync", "--config", str(config)]) == 1
+    message = capsys.readouterr().err
+    assert "levels.toml" in message and error in message
+    assert not (config.parent / "bellhop.toml").exists()
+
+
+def test_legacy_replay_and_new_profile_refusal(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    levels = fleet / "agents/spores/levels.toml"
+    levels.unlink()
+    assert dispatch(fleet, "old", "--profile", "oak") == 0
+    receipt = capsys.readouterr().out
+    levels.write_text(LEVELS)
+    assert dispatch(fleet, "old", "--profile", "oak") == 0
+    assert capsys.readouterr().out == receipt
+    assert dispatch(fleet, "new", "--profile", "oak") == 1
+    assert "--level" in capsys.readouterr().err
+    assert dispatch(fleet, "new", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "maple"
+    assert dispatch(fleet, "new", "--profile", "maple") == 1
+    assert "--level" in capsys.readouterr().err
+
+
+def test_no_pace_config_uses_each_levels_order_and_skips_an_out_provider(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet / "config/slimemold"
+    provider_record.save(
+        config, provider_record.Record(out={"google": Outage(NOW + 100, NOW - 1, "test")})
+    )
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "oak"
+    assert dispatch(fleet, "two", "--level", "low") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "cedar"
+
+
+def test_all_out_or_full_defers_even_high_priority(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = {"openai": Outage(NOW + 900, NOW - 5, "test")}
+    provider_record.save(fleet / "config/slimemold", provider_record.Record(out=out))
+    figures["openai"] = figure("openai", 10, full_until=NOW + 3600)
+    figures["anthropic"] = figure("anthropic", 30, full_until=NOW + 1800)
+    assert dispatch(fleet, "one", "--level", "low", "--priority", "high") == 3
+    assert "2026-08-01 04:30" in capsys.readouterr().err
+    assert not (fleet / "clock" / NAME).exists()
+
+
+def test_new_profile_and_unknown_level_leave_no_request(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert dispatch(fleet, "one", "--profile", "oak") == 1
+    assert "--level" in capsys.readouterr().err
+    assert dispatch(fleet, "one", "--level", "unknown") == 1
+    assert "unknown level" in capsys.readouterr().err
+    assert not (fleet / "clock" / NAME).exists()
+
+
+def test_replay_preserves_the_original_profile_reason_and_priority(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    figures["openai"] = figure("openai", 15)
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["profile"] == "oak"
+    assert first["level"] == "mid"
+    assert first["priority"] == "normal"
+    assert "most room" in first["reason"]
+    figures["google"] = figure("google", 21)
+    assert dispatch(fleet, "one", "--level", "mid", "--priority", "high") == 0
+    assert json.loads(capsys.readouterr().out) == first
+    assert dispatch(fleet, "one", "--level", "low") == 1
+    assert "different request" in capsys.readouterr().err
+    assert dispatch(fleet, "two", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "maple"
+    assert cli.main(["spore", "list", "--json", "--state-dir", str(fleet / "clock")]) == 0
+    rows = json.loads(capsys.readouterr().out)["dispatches"]
+    for key in ("profile", "subscription", "level", "priority", "reason", "receipt"):
+        assert rows[0][key] == first[key]
+    with closing(sqlite3.connect(fleet / "clock" / NAME)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert db.execute("SELECT profile FROM requests ORDER BY rowid").fetchall() == [
+            ("oak",),
+            ("maple",),
+        ]
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_nearly_equal_subscriptions_keep_the_last_choice_across_dispatches(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    for index, (room, expected) in enumerate(
+        [(10, "oak"), (15, "oak"), (9, "oak"), (16, "spruce"), (11, "spruce")]
+    ):
+        figures["openai"] = figure("openai", 10, reset=NOW + 60)
+        figures["anthropic"] = figure("anthropic", room, reset=NOW + 300)
+        assert dispatch(fleet, f"task-{index}", "--level", "mid") == 0
+        assert json.loads(capsys.readouterr().out)["profile"] == expected
+
+
+@pytest.mark.parametrize(
+    ("reset", "retry"), [(NOW + 1800, "2026-08-01 04:30"), (None, "2026-08-01 05:00")]
+)
+def test_all_slowed_refuse_without_a_record_and_offer_the_first_retry(
+    fleet: Path,
+    figures: dict[str, Standing],
+    capsys: pytest.CaptureFixture[str],
+    reset: int | None,
+    retry: str,
+) -> None:
+    figures["openai"] = figure("openai", -17, level="stop")
+    figures["anthropic"] = figure("anthropic", -1, level="slow", reset=reset)
+    assert dispatch(fleet, "one", "--level", "low") == 3
+    message = capsys.readouterr().err
+    assert retry in message and "--priority high" in message
+    assert not (fleet / "clock" / NAME).exists()
+    assert dispatch(fleet, "one", "--level", "low", "--priority", "high") == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["profile"] == "cedar"
+    assert receipt["priority"] == "high"
+    assert dispatch(fleet, "one", "--level", "low") == 0
+    assert json.loads(capsys.readouterr().out) == receipt
+
+
+@pytest.mark.parametrize("hold", ["out", "full"])
+def test_retry_includes_an_earlier_hold_on_an_otherwise_usable_subscription(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str], hold: str
+) -> None:
+    figures["anthropic"] = figure("anthropic", -3, level="slow")
+    release = NOW + 600
+    if hold == "out":
+        out = {"openai": Outage(release, NOW - 5, "test")}
+        provider_record.save(fleet / "config/slimemold", provider_record.Record(out=out))
+        figures["openai"] = figure("openai", 10)
+    else:
+        figures["openai"] = figure("openai", 10, full_until=release)
+    assert dispatch(fleet, "one", "--level", "low") == 3
+    assert "2026-08-01 04:10 UTC" in capsys.readouterr().err
+    assert not (fleet / "clock" / NAME).exists()
+
+
+def test_retry_uses_the_configured_day_start_and_zone(
+    fleet: Path,
+    figures: dict[str, Standing],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = fleet / "config/slimemold/pace.toml"
+    config.write_text('zone = "Europe/Berlin"\nday_start = "06:20"\n' + PACE)
+    figures["openai"] = figure("openai", -1, level="slow", reset=NOW + 3600)
+    figures["anthropic"] = figure("anthropic", -17, level="stop")
+    assert dispatch(fleet, "one", "--level", "low") == 3
+    assert "2026-08-01 06:20 Europe/Berlin" in capsys.readouterr().err
+    monkeypatch.setattr("slimemold.cli.time.time", lambda: NOW + 20 * 60)
+    figures["openai"] = figure("openai", -1, level="slow")
+    assert dispatch(fleet, "one", "--level", "low") == 3
+    assert "2026-08-02 06:20 Europe/Berlin" in capsys.readouterr().err
+
+
+def test_dispatch_reads_the_configured_clock_state(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (fleet / "config/slimemold/pace.toml").write_text(PACE)
+    sub = pace_config.parse_settings(PACE).subscriptions["openai"]
+    entry = pace.Entry(pace.source(sub), (pace.Figure(4, NOW + 86400, NOW, None),))
+    pace.save(fleet / "clock", pace.State({"openai": entry}, {}))
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "oak"
+
+
+def test_competing_level_requests_use_one_choice(tmp_path: Path) -> None:
+    def submit(name: str) -> dict[str, str]:
+        choice = Choice(PROFILES[name], name, "most room")
+        request = LevelRequest(
+            "widgets", "work", "lead", "mid", "Fix it.", "normal", lambda last: choice
+        )
+        return record_dispatch(tmp_path, request)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(submit, PROFILES))
+    assert results == [results[0]] * len(PROFILES)
+    assert results[0]["profile"] == PROFILES[results[0]["subscription"]]

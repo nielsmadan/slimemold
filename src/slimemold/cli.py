@@ -81,6 +81,7 @@ from slimemold import (
     restart_record,
     reviewed_merges,
     service_policy,
+    spore_levels,
     spore_list,
     spore_start,
     stale_pulls,
@@ -136,7 +137,14 @@ from slimemold.digest import (
 )
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
-from slimemold.dispatch import CallerEngine, Request, read_brief, record_request, transaction
+from slimemold.dispatch import (
+    CallerEngine,
+    LevelRequest,
+    Request,
+    read_brief,
+    record_dispatch,
+    transaction,
+)
 from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
 from slimemold.files import replace_file
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
@@ -324,7 +332,15 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     dispatch = commands.add_parser("dispatch", help="record a waiting spore request")
     dispatch.add_argument("--project", required=True, help="project name")
     dispatch.add_argument("--task", required=True, help="stable task key within the project")
-    dispatch.add_argument("--profile", required=True, help="requested model profile")
+    model = dispatch.add_mutually_exclusive_group(required=True)
+    model.add_argument("--level", help="worker level in spores/levels.toml")
+    model.add_argument("--profile", help="model profile when spores/levels.toml is absent")
+    dispatch.add_argument(
+        "--priority",
+        choices=("normal", "high"),
+        default="normal",
+        help="allow a level dispatch when all available subscriptions are at slow or stop",
+    )
     dispatch.add_argument("--brief", type=Path, required=True, help="UTF-8 task brief")
     dispatch.add_argument("--state-dir", type=Path, help="clock state directory")
 
@@ -3055,22 +3071,35 @@ def caller_engine(
         return CallerEngine(harness=harness)
 
 
-def refuse_dispatch(profile: str) -> None:
-    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    out = provider_record.load(config_home / "slimemold").active(time.time())
-    if out:
-        root = load_settings(config_home / "slimemold/config.toml").agents_dir
-        spore_start.usable_profile(root, profile, out)
-
-
 def run_dispatch(args: argparse.Namespace) -> int:
     try:
         lead = calling_agent()
         brief = read_brief(args.brief)
-        request = Request(args.project, args.task, lead, args.profile, brief)
-        refuse_dispatch(args.profile)
-        engine = caller_engine(lead)
-        receipt = record_request(clock_state_dir(args.state_dir), request, caller=engine)
+        directory = clock_state_dir(args.state_dir)
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "slimemold"
+        now = time.time()
+        request: Request | LevelRequest
+        require_level = False
+        if args.level is not None:
+            select = spore_levels.selector(config, directory, args.level, args.priority, now)
+            request = LevelRequest(
+                args.project, args.task, lead, args.level, brief, args.priority, select
+            )
+        else:
+            if args.priority == "high":
+                raise ValueError("--priority high requires --level")
+            require_level = spore_levels.require_level(config, args.profile, now)
+            request = Request(args.project, args.task, lead, args.profile, brief)
+        receipt = record_dispatch(
+            directory,
+            request,
+            caller=caller_engine(lead),
+            now=int(now),
+            require_level=require_level,
+        )
+    except spore_levels.Deferred as exc:
+        print(f"slimemold dispatch: {exc}", file=sys.stderr)
+        return 3
     except STORE_ERRORS as exc:
         print(f"slimemold dispatch: {exc}", file=sys.stderr)
         return 1
@@ -3081,7 +3110,7 @@ def run_dispatch(args: argparse.Namespace) -> int:
                 "task": request.task,
                 "lead": lead,
                 "status": "waiting",
-                "receipt": receipt,
+                **receipt,
             }
         )
     )
@@ -5068,6 +5097,7 @@ def run_sync(args: argparse.Namespace) -> int:
         if args.overwrite_rules:
             raise ValueError("--overwrite-rules requires --rules-commit")
         notice = skipped_rules(settings, args.config)
+        spore_levels.load_levels(settings.agents_dir)
         synced = provider_out.sync_available(args.config, time.time)
     except (ValueError, OSError) as exc:
         print(f"slimemold sync: {exc}", file=sys.stderr)

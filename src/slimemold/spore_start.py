@@ -24,6 +24,7 @@ from slimemold.dispatch_observation import read_report
 from slimemold.files import replace_file
 from slimemold.layout import (
     HOME_KEYS,
+    LEVELS,
     Engine,
     parse_engine,
     read_source,
@@ -171,6 +172,11 @@ def valid_profiles(entries: Mapping[str, object]) -> dict[str, Engine]:
 def usable_profile(root: Path, name: str, out: Mapping[str, Outage]) -> Engine:
     entries = profile_entries(root)
     profile = parse_profile(entries, name)
+    if profile.provider in out and (root / LEVELS).exists(follow_symlinks=False):
+        outage = provider_record.outages([profile.provider], out)
+        raise ValueError(
+            f"{name} cannot be used: {outage}. Dispatch the task again under a new task key."
+        )
     if reason := provider_out.refusal(name, valid_profiles(entries), out):
         raise ValueError(reason)
     return profile
