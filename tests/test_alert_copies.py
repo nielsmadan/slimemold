@@ -304,14 +304,16 @@ def test_a_ledger_written_before_the_change_round_trips_byte_for_byte(tmp_path: 
         '{"version": 1, "copies": [{"key": "a", "agent": "b", "at": -1}]}',
     ],
 )
-def test_a_damaged_ledger_stops_leaves_file_alone_and_reports_once(
+def test_a_damaged_ledger_moves_aside_starts_empty_and_reports_once(
     text: str, tmp_path: Path
 ) -> None:
     path = tmp_path / STATE
     path.touch(mode=0o600)
     path.write_text(text)
     reported: list[DamagedStateError] = []
-    assert open_ledger(tmp_path, 0, reported.append) is None
-    assert open_ledger(tmp_path, 0, reported.append) is None
+    assert open_ledger(tmp_path, 0, reported.append) == ()
+    assert open_ledger(tmp_path, 0, reported.append) == ()
     assert len(reported) == 1
-    assert path.read_text() == text
+    assert not path.exists()
+    assert reported[0].moved_to is not None
+    assert reported[0].moved_to.read_text() == text

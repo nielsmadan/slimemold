@@ -733,22 +733,25 @@ def test_a_record_written_before_the_change_round_trips_byte_for_byte(tmp_path: 
         record(None, {**WAITING, "message": "bh_1"}),
     ],
 )
-def test_a_damaged_record_stops_the_round_leaves_file_alone_and_reports_once(
+def test_a_damaged_record_moves_aside_starts_empty_and_reports_once(
     board: Nudged, capsys: Capture, text: str
 ) -> None:
     assert board.run() == 0
     board.dms.clear()
     board.later(QUIET)
     board.ledger.write_text(text)
+    assert board.preview() == 1
+    assert board.ledger.read_text() == text
     capsys.readouterr()
     assert board.run() == 0
     damaged = [line for line in lines(capsys) if line["event"] == "state-file-damaged"]
-    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "stop")]
+    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "start-empty")]
+    backups = list(board.state.glob(f"{poll_stale.NAME}.damaged-*"))
+    assert [b.read_text() for b in backups] == [text]
+    assert board.nudges() == [("lead-r", ONE.replace("12: 3 days", "12: 6 days"))]
+    capsys.readouterr()
     assert board.run() == 0
     assert [line for line in lines(capsys) if line["event"] == "state-file-damaged"] == []
-    assert board.dms == []
-    assert board.ledger.read_text() == text
-    assert board.preview() == 1
 
 
 @pytest.mark.parametrize(
@@ -864,8 +867,9 @@ def test_a_damaged_record_is_reported_without_a_usable_rule_too(
         board.rule.write_text(rule)
     assert board.run() == 0
     damaged = [line for line in lines(capsys) if line["event"] == "state-file-damaged"]
-    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "stop")]
-    assert board.ledger.read_text() == "{"
+    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "start-empty")]
+    assert not board.ledger.exists()
+    assert [b.read_text() for b in board.state.glob(f"{poll_stale.NAME}.damaged-*")] == ["{"]
 
 
 @pytest.mark.parametrize("run", ["person", "limited", "no-admin-list"])

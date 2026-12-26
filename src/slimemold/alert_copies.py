@@ -101,7 +101,7 @@ STORE: StateFile[tuple[Copy, ...]] = StateFile(
     decode,
     lambda copies: {"version": VERSION, "copies": [asdict(copy) for copy in copies]},
     lambda: (),
-    "stop",
+    "start-empty",
     limit=STATE_LIMIT,
     private=True,
     durable=True,
@@ -118,9 +118,10 @@ def read_ledger(state_dir: Path, wait: float) -> tuple[Copy, ...]:
         return load(state_dir / STATE)
 
 
-def open_ledger(state_dir: Path, wait: float, report: Reporter) -> tuple[Copy, ...] | None:
+def open_ledger(state_dir: Path, wait: float, report: Reporter) -> tuple[Copy, ...]:
     with lock(state_dir / LOCK, wait=wait):
-        return STORE.open(state_dir / STATE, report)
+        found = STORE.open(state_dir / STATE, report)
+        return () if found is None else found
 
 
 def untold(

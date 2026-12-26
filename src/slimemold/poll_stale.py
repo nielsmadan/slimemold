@@ -235,15 +235,16 @@ def encode(ledger: Ledger) -> dict[str, object] | None:
     }
 
 
-STORE = StateFile(NAME, decode, encode, Ledger, "stop", limit=LEDGER_BYTES, sort_keys=True)
+STORE = StateFile(NAME, decode, encode, Ledger, "start-empty", limit=LEDGER_BYTES, sort_keys=True)
 
 
 def load(path: Path) -> Ledger:
     return STORE.read(path)
 
 
-def open_ledger(path: Path, report: Reporter) -> Ledger | None:
-    return STORE.open(path, report)
+def open_ledger(path: Path, report: Reporter) -> Ledger:
+    found = STORE.open(path, report)
+    return Ledger() if found is None else found
 
 
 def save(path: Path, ledger: Ledger) -> None:

@@ -2583,15 +2583,17 @@ def test_a_damaged_setting_or_ledger_is_reported_and_the_room_still_gets_its_mes
     (event,) = reported(capsys)
     if damaged == "setting":
         assert (event["event"], event["status"]) == ("alert-copy", "error")
+        assert (len(copying.room.keys()), copying.sent()) == (1, [])
+        assert path.read_text() == "{"
     else:
         assert (event["event"], event["file"], event["rule"]) == (
             "state-file-damaged",
             "alert-copies.json",
-            "stop",
+            "start-empty",
         )
-    assert (len(copying.room.keys()), copying.sent()) == (1, [])
-    assert path.read_text() == "{"
-    if damaged == "ledger":
+        assert (len(copying.room.keys()), len(copying.sent())) == (1, 1)
+        backups = list(copying.ledger.parent.glob("alert-copies.json.damaged-*"))
+        assert [b.read_text() for b in backups] == ["{"]
         capsys.readouterr()
         assert main(NUDGE) == 0
         assert reported(capsys) == []

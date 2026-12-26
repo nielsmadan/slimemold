@@ -150,8 +150,7 @@ def test_size_limit_on_read_and_write(tmp_path: Path) -> None:
     assert store.open(path, reported.append) is None
     assert len(reported) == 1
     assert "exceeds its size limit" in reported[0].detail
-    assert store.open(path, reported.append) is None
-    assert len(reported) == 1
+    assert path.read_text() == " " * 80
 
 
 def test_io_error_and_unusable_file_never_move_anything_aside(
@@ -229,7 +228,7 @@ def test_move_aside_refuses_to_move_a_concurrently_replaced_file(tmp_path: Path)
     assert list(tmp_path.glob("sample.json.damaged-*")) == []
 
 
-def test_stop_rule_leaves_file_alone_and_reports_once_over_several_runs(
+def test_stop_rule_leaves_file_alone_and_deduplicates_alerts_per_day_over_several_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = make_store("stop")
@@ -243,36 +242,45 @@ def test_stop_rule_leaves_file_alone_and_reports_once_over_several_runs(
     path = state / "sample.json"
     path.write_text("{broken")
     history = state / HISTORY
-    conn = connect(history)
-    try:
+    delivered: dict[str, alerts.Alert] = {}
 
-        def record(body: object, tid: str | None) -> None:
-            assert isinstance(body, dict) and isinstance(body["at"], int)
-            append(conn, Entry(body["at"], "run-1", tid, "event", body))
+    def fake_send(room: str, alert: alerts.Alert, env: object, **kw: object) -> None:
+        delivered.setdefault(alert.key, alert)
 
-        sink = Sink(emit=lambda _line: None, record=record)
-        for _ in range(4):
-            assert store.open(path, cli.sink_reporter(sink)) is None
-    finally:
-        conn.close()
-
-    assert path.read_text() == "{broken"
-    sent: list[alerts.Alert] = []
-    monkeypatch.setattr(cli, "send", lambda room, alert, env, **kw: sent.append(alert))
+    monkeypatch.setattr(cli, "send", fake_send)
     paths = cli.ClockPaths(tmp_path, config, state, {})
-    faults: list[alerts.Alert] = []
-    cli.deliver_alerts(paths, history, faults)
-    assert len(sent) == 1
-    assert sent[0].key.startswith("slimemold-state-sample.json-")
-    assert "sample.json is damaged" in sent[0].text
-    assert "left alone" in sent[0].text
-    assert faults == sent
 
-    # Fixing and later damaging again reports once more.
-    store.save(path, Sample("ok", 1, 1.0, (), Inner(False)))
-    path.write_text("{broken-again")
-    reported: list[DamagedStateError] = []
-    assert store.open(path, reported.append) is None
-    assert store.open(path, reported.append) is None
-    assert len(reported) == 1
-    assert damage_event(reported[0])["event"] == STATE_DAMAGED
+    def run_at(at: int) -> list[alerts.Alert]:
+        conn = connect(history)
+        try:
+
+            def record(body: object, tid: str | None) -> None:
+                assert isinstance(body, dict)
+                append(conn, Entry(at, f"run-{at}", tid, "event", {**body, "at": at}))
+
+            sink = Sink(emit=lambda _line: None, record=record)
+            assert store.open(path, cli.sink_reporter(sink)) is None
+        finally:
+            conn.close()
+        faults: list[alerts.Alert] = []
+        cli.deliver_alerts(paths, history, faults)
+        return faults
+
+    # Four runs on the same UTC day share one alert key; stagedoor delivers once.
+    keys = [run_at(1_800_000_000 + step * 300)[0].key for step in range(4)]
+    assert len(set(keys)) == 1
+    assert keys[0].endswith("-2027-01-15")
+    assert len(delivered) == 1
+    only = next(iter(delivered.values()))
+    assert "sample.json is damaged" in only.text and "left alone" in only.text
+    assert path.read_text() == "{broken"
+    assert not list(state.glob(".*.reported"))
+
+    # Next UTC day gets a fresh key so a still-stopped round is reminded once per day.
+    next_day = run_at(1_800_086_400)[0].key
+    assert next_day.endswith("-2027-01-16")
+    assert len(delivered) == 2
+    assert (
+        damage_event(DamagedStateError(path, "invalid JSON", "0123456789abcdef", "stop"))["event"]
+        == STATE_DAMAGED
+    )

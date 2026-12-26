@@ -277,6 +277,37 @@ def test_launchd_evidence_is_withheld_unless_it_matches_the_latest_tick(
     assert report(entries, launchd)["warnings"] == [UNMATCHED]
 
 
+def test_a_stopped_state_file_appears_in_health_warnings_until_a_clean_run_follows() -> None:
+    damaged = Entry(
+        NOW - 295,
+        "run_poll_1",
+        None,
+        "event",
+        {
+            "event": "state-file-damaged",
+            "at": NOW - 295,
+            "file": "parked.json",
+            "rule": "stop",
+            "reason": "invalid JSON",
+            "fingerprint": "0123456789abcdef",
+        },
+    )
+    poll_stopped = [
+        Entry(NOW - 300, "run_poll_1", None, "run-start", {"job": "clock-poll", "service": True}),
+        damaged,
+        Entry(NOW - 290, "run_poll_1", None, "run-finish", {"exit": 0}),
+    ]
+    base = [*run("run_a", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    assert report([*base, *poll_stopped], Launchd(0))["warnings"] == [
+        "parked.json is damaged (invalid JSON); its round stopped"
+    ]
+    poll_clean = [
+        Entry(NOW - 60, "run_poll_2", None, "run-start", {"job": "clock-poll", "service": True}),
+        Entry(NOW - 50, "run_poll_2", None, "run-finish", {"exit": 0}),
+    ]
+    assert report([*base, *poll_stopped, *poll_clean], Launchd(0))["warnings"] == []
+
+
 @pytest.mark.parametrize(
     ("code", "output", "expected"),
     [

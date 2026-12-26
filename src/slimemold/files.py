@@ -51,14 +51,18 @@ def read_once(
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | (0 if follow else os.O_NOFOLLOW))
     except FileNotFoundError:
         return None
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
+    try:
+        info = os.fstat(fd)
         if info.st_nlink == 0:
             raise Replaced
         if not stat.S_ISREG(info.st_mode) or (
             private and (info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1)
         ):
             raise UnusableFileError(f"not a usable {path.name}")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as stream:
         raw = stream.read(limit + 1)
     if len(raw) > limit:
         raise SizeLimitError(f"{path.name} exceeds its size limit", info)

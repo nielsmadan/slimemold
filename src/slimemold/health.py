@@ -6,6 +6,7 @@ from itertools import pairwise
 from typing import Literal
 
 from slimemold._build import Build
+from slimemold.events import STATE_DAMAGED
 from slimemold.restart_health import RestartEvidence, diagnose
 from slimemold.service_policy import StartDecision
 from slimemold.store import Entry, Record
@@ -219,6 +220,36 @@ class Observations:
     start_decision: StartDecision | None = None
 
 
+def stopped_state_warnings(records: Sequence[Record], now: int) -> list[str]:
+    jobs: dict[str, str] = {}
+    latest: dict[str, str] = {}
+    for row in records:
+        entry = row.entry
+        if entry.kind == "run-start" and isinstance(entry.body.get("job"), str):
+            jobs[entry.run_id] = str(entry.body["job"])
+        elif entry.kind == "run-finish" and entry.run_id in jobs:
+            latest[jobs[entry.run_id]] = entry.run_id
+    active = set(latest.values())
+    found: dict[str, str] = {}
+    for row in records:
+        body = row.entry.body
+        if (
+            row.entry.kind == "event"
+            and body.get("event") == STATE_DAMAGED
+            and body.get("rule") == "stop"
+            and isinstance(body.get("file"), str)
+            and isinstance(body.get("reason"), str)
+            and (
+                row.entry.run_id in active
+                or (row.entry.run_id not in jobs and row.entry.at >= now - 2 * INTERVAL)
+            )
+        ):
+            found[str(body["file"])] = (
+                f"{body['file']} is damaged ({body['reason']}); its round stopped"
+            )
+    return [found[name] for name in sorted(found)]
+
+
 def document(observed: Observations, now: int, build: Build) -> dict[str, object]:
     runs = {job: service_runs(observed.records, job) for job in JOBS}
     holds = [
@@ -227,7 +258,11 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
     recent_holds = [hold for hold in holds if hold.at >= now - DAY]
     last_pause = max(reversed(recent_holds), key=lambda hold: hold.at, default=None)
     evidence, withheld = correlated(observed.launchd, runs, last_pause.at if last_pause else None)
-    warnings = [*observed.warnings, *([withheld] if withheld else [])]
+    warnings = [
+        *observed.warnings,
+        *([withheld] if withheld else []),
+        *stopped_state_warnings(observed.records, now),
+    ]
     jobs = []
     for job in JOBS:
         warnings.extend(unfinished(job, runs[job], now))

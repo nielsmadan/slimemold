@@ -197,9 +197,9 @@ def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
 
 
 def _event_alerts(
-    page: Page, parse: Callable[[int, Mapping[str, object]], Alert | None], what: str
+    page: Page, parse: Callable[[int, Mapping[str, object], int], Alert | None], what: str
 ) -> list[Alert]:
-    read = {r.seq: parse(r.seq, r.entry.body) for r in page.records}
+    read = {r.seq: parse(r.seq, r.entry.body, r.entry.at) for r in page.records}
     unreadable = [
         *(seq for seq, alert in read.items() if alert is None),
         *(problem.seq for problem in page.problems),
@@ -213,14 +213,16 @@ def _event_alerts(
 
 
 def forced_alerts(page: Page) -> list[Alert]:
-    return _event_alerts(page, forced_end, "a forced end of a session")
+    return _event_alerts(
+        page, lambda seq, body, _at: forced_end(seq, body), "a forced end of a session"
+    )
 
 
 FINGERPRINT = re.compile(r"[0-9a-f]{16}")
 STATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
-def damaged_state_alert(seq: int, body: Mapping[str, object]) -> Alert | None:
+def damaged_state_alert(seq: int, body: Mapping[str, object], at: int) -> Alert | None:
     name, rule = body.get("file"), body.get("rule")
     reason, fingerprint, moved = body.get("reason"), body.get("fingerprint"), body.get("moved_to")
     if not (
@@ -240,11 +242,15 @@ def damaged_state_alert(seq: int, body: Mapping[str, object]) -> Alert | None:
         text = f"{name} is damaged ({shown}); moved aside to {moved} and started empty."
     else:
         text = f"{name} is damaged ({shown}); its round stopped and the file was left alone."
-    return Alert(f"slimemold-state-{name}-{fingerprint}", text, seq)
+    day = datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d")
+    return Alert(f"slimemold-state-{name}-{fingerprint}-{day}", text, seq)
 
 
 def damaged_alerts(page: Page) -> list[Alert]:
-    return _event_alerts(page, damaged_state_alert, "a damaged state file")
+    by_key: dict[str, Alert] = {}
+    for alert in _event_alerts(page, damaged_state_alert, "a damaged state file"):
+        by_key[alert.key] = alert
+    return sorted(by_key.values(), key=lambda alert: alert.through)
 
 
 RETAINED = {"send_failed": "undeliverable", "send_uncertain": "uncertain"}

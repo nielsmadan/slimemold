@@ -20,7 +20,6 @@ from slimemold.files import (
     ReplacedError,
     SizeLimitError,
     UnusableFileError,
-    read_file,
     read_stat,
     replace_file,
 )
@@ -177,28 +176,6 @@ def describe_error(exc: Exception) -> str:
     return str(exc) or "unexpected content"
 
 
-def _marker(path: Path) -> Path:
-    return path.parent / f".{path.name}.reported"
-
-
-def already_reported(path: Path, fingerprint: str) -> bool:
-    try:
-        raw = read_file(_marker(path), 64)
-    except (OSError, ValueError):
-        return False
-    return raw is not None and raw.decode("ascii", errors="ignore").strip() == fingerprint
-
-
-def record_report(path: Path, fingerprint: str) -> None:
-    with contextlib.suppress(OSError, ValueError):
-        replace_file(_marker(path), fingerprint + "\n")
-
-
-def clear_report(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        _marker(path).unlink(missing_ok=True)
-
-
 def _same_inode(a: os.stat_result, b: os.stat_result) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
@@ -250,6 +227,8 @@ class StateFile[T]:
     def read(self, path: Path) -> T:
         try:
             found = read_stat(path, self.limit, private=self.private)
+        except UnusableFileError as exc:
+            raise UnusableFileError(f"{path}: {exc}") from None
         except SizeLimitError as exc:
             detail = str(exc)
             fp = fingerprint_of(path, None, exc.stat, detail)
@@ -277,7 +256,7 @@ class StateFile[T]:
         self, path: Path, report: Reporter, *, now: Callable[[], float] = time.time
     ) -> T | None:
         try:
-            value = self.read(path)
+            return self.read(path)
         except DamagedStateError as exc:
             if self.rule == "start-empty":
                 moved = move_aside(path, exc.stat, now())
@@ -293,23 +272,16 @@ class StateFile[T]:
                         moved_to=moved,
                     )
                 )
-                clear_report(path)
                 return self.empty()
-            if not already_reported(path, exc.fingerprint):
-                report(exc)
-                record_report(path, exc.fingerprint)
+            report(exc)
             return None
-        clear_report(path)
-        return value
 
     def save(self, path: Path, value: T) -> None:
         payload = self.encode(value)
         if payload is None:
             path.unlink(missing_ok=True)
-            clear_report(path)
             return
         text = json.dumps(payload, sort_keys=self.sort_keys) + "\n"
         if len(text.encode("utf-8")) > self.limit:
             raise SizeLimitError(f"{path.name} exceeds its size limit")
         replace_file(path, text, durable=self.durable)
-        clear_report(path)

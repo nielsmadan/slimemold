@@ -1,4 +1,3 @@
-import json
 import re
 import tomllib
 from collections.abc import Callable, Mapping
@@ -7,10 +6,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from slimemold import claims
-from slimemold.files import replace_file
 from slimemold.layout import valid_name
 from slimemold.poll import Repo, Settings
 from slimemold.pull_list import OPEN, Entry, Facts, Item, Marks, plain, unknown_facts
+from slimemold.state_file import INT, Reporter, StateFile, decode_record, exact
 
 CONFIG = "stale-pulls.toml"
 NAME = "parked.json"
@@ -47,20 +46,15 @@ Store = Mapping[str, Mapping[int, Parked]]
 
 
 def parked_of(value: object) -> Parked:
-    if not isinstance(value, dict) or value.keys() != {"reason", "at", "by"}:
-        raise TypeError("unexpected shape")
-    reason, at, by = value["reason"], value["at"], value["by"]
+    parked = decode_record(Parked, value)
     if (
-        not isinstance(reason, str)
-        or not reason
-        or plain(reason, REASON_LIMIT) != reason
-        or type(at) is not int
-        or at < 0
-        or not isinstance(by, str)
-        or not valid_name(by)
+        not parked.reason
+        or plain(parked.reason, REASON_LIMIT) != parked.reason
+        or parked.at < 0
+        or not valid_name(parked.by)
     ):
         raise ValueError("unexpected value")
-    return Parked(reason, at, by)
+    return parked
 
 
 def decode_rows[T](
@@ -86,36 +80,33 @@ def encode_rows(rows: Mapping[str, Mapping[int, object]]) -> dict[str, object]:
 
 
 def decode(data: object) -> dict[str, dict[int, Parked]]:
-    if (
-        not isinstance(data, dict)
-        or data.keys() != {"version", "repos"}
-        or type(data["version"]) is not int
-        or data["version"] != VERSION
-    ):
+    found = exact(data, {"version": INT, "repos": (dict,)})
+    if found["version"] != VERSION:
         raise ValueError("unexpected version")
-    return decode_rows(data["repos"], parked_of)
+    return decode_rows(found["repos"], parked_of)
 
 
-def load(path: Path) -> dict[str, dict[int, Parked]]:
-    try:
-        return decode(json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        return {}
-    except (ValueError, TypeError, AttributeError, RecursionError):
-        raise ValueError(
-            f"{path}: unreadable parked pull requests; nothing changed and the file left alone"
-        ) from None
-
-
-def encode(held: Store) -> dict[str, object]:
+def encode(held: Store) -> dict[str, object] | None:
+    if not any(held.values()):
+        return None
     return {"version": VERSION, "repos": encode_rows(held)}
 
 
+STORE: StateFile[dict[str, dict[int, Parked]]] = StateFile(
+    NAME, decode, encode, dict, "stop", sort_keys=True
+)
+
+
+def load(path: Path) -> dict[str, dict[int, Parked]]:
+    return STORE.read(path)
+
+
+def open_store(path: Path, report: Reporter) -> dict[str, dict[int, Parked]] | None:
+    return STORE.open(path, report)
+
+
 def save(path: Path, held: Store) -> None:
-    if not any(held.values()):
-        path.unlink(missing_ok=True)
-        return
-    replace_file(path, json.dumps(encode(held), sort_keys=True) + "\n")
+    STORE.save(path, {slug: dict(pulls) for slug, pulls in held.items()})
 
 
 def locked(directory: Path, *, wait: bool = True) -> AbstractContextManager[None]:

@@ -263,7 +263,24 @@ def test_damaged_state_events_become_deduplicated_alerts() -> None:
             {
                 "event": "state-file-damaged",
                 "at": 1_800_000_000,
-                "file": "poll-stale.json",
+                "file": "parked.json",
+                "rule": "stop",
+                "reason": "invalid JSON",
+                "fingerprint": fp,
+            },
+        ),
+    )
+    stopped_again = Record(
+        5,
+        Entry(
+            1_800_000_300,
+            "run_5",
+            None,
+            "event",
+            {
+                "event": "state-file-damaged",
+                "at": 1_800_000_300,
+                "file": "parked.json",
                 "rule": "stop",
                 "reason": "invalid JSON",
                 "fingerprint": fp,
@@ -271,10 +288,10 @@ def test_damaged_state_events_become_deduplicated_alerts() -> None:
         ),
     )
     moved = Record(
-        5,
+        6,
         Entry(
             1_800_000_000,
-            "run_5",
+            "run_6",
             None,
             "event",
             {
@@ -289,31 +306,31 @@ def test_damaged_state_events_become_deduplicated_alerts() -> None:
         ),
     )
     bad = Record(
-        6,
+        7,
         Entry(
             1_800_000_000,
-            "run_6",
+            "run_7",
             None,
             "event",
             {"event": "state-file-damaged", "at": 1_800_000_000, "file": "bad"},
         ),
     )
-    assert damaged_alerts(Page([stopped, moved, bad], [], 6)) == [
+    assert damaged_alerts(Page([stopped, stopped_again, moved, bad], [], 7)) == [
         Alert(
-            f"slimemold-state-poll-stale.json-{fp}",
-            "poll-stale.json is damaged (invalid JSON); its round stopped and the file was left alone.",
-            4,
-        ),
-        Alert(
-            f"slimemold-state-pulls.json-{fp}",
-            "pulls.json is damaged (unexpected shape); moved aside to "
-            "pulls.json.damaged-20270115-080000 and started empty.",
+            f"slimemold-state-parked.json-{fp}-2027-01-15",
+            "parked.json is damaged (invalid JSON); its round stopped and the file was left alone.",
             5,
         ),
         Alert(
-            "slimemold-history-row-6",
-            "clock history row 6 records a damaged state file and cannot be read",
+            f"slimemold-state-pulls.json-{fp}-2027-01-15",
+            "pulls.json is damaged (unexpected shape); moved aside to "
+            "pulls.json.damaged-20270115-080000 and started empty.",
             6,
+        ),
+        Alert(
+            "slimemold-history-row-7",
+            "clock history row 7 records a damaged state file and cannot be read",
+            7,
         ),
     ]
 

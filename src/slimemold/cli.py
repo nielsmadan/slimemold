@@ -1532,8 +1532,6 @@ def deliver_copies(
     known = alert_copies.open_ledger(
         paths.state_dir, alert_copies.SECONDS, history_reporter(paths.state_dir, report)
     )
-    if known is None:
-        return
     copies = alert_copies.untold(faults, agents, known)
     if not copies:
         return
@@ -3642,10 +3640,12 @@ def forget_parked(
 ) -> None:
     path = state / stale_pulls.NAME
     try:
-        if stale_pulls.load_quiet_days(switch) is None or not path.exists():
+        if stale_pulls.load_quiet_days(switch) is None or not path.exists(follow_symlinks=False):
             return
         with stale_pulls.locked(state, wait=False):
-            held = stale_pulls.load(path)
+            held = stale_pulls.open_store(path, sink_reporter(sink))
+            if held is None:
+                return
             left = stale_pulls.remaining(held, settings, stored)
             if left != held:
                 stale_pulls.save(path, left)
@@ -4531,7 +4531,7 @@ def run_stale_round(
             return False
         with alerts_lock(state / poll_stale.LOCK):
             ledger = poll_stale.open_ledger(path, sink_reporter(sink))
-            if ledger is None or (looked is None and not poll_stale.awaits_receipt(ledger)):
+            if looked is None and not poll_stale.awaits_receipt(ledger):
                 return False
             queue = StaleQueue(path, ledger, sink)
             send = partial(send_stale, look, queue)
