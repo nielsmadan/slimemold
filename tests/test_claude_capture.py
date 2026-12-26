@@ -567,7 +567,10 @@ def test_a_file_already_at_the_copy_path_is_not_written_over(tmp_path: Path) -> 
 
     with pytest.raises(FileExistsError):
         session_capture.seal(
-            io.BytesIO(FINISHED), taken, claude_capture.Turns(), claude_capture.MAX_BYTES
+            (session_capture.Part(taken, os.lstat(taken), io.BytesIO(FINISHED)),),
+            taken,
+            session_capture.SingleTracker(claude_capture.Turns()),
+            claude_capture.MAX_BYTES,
         )
 
     assert taken.read_text() == "kept"
@@ -587,9 +590,9 @@ def test_a_transcript_that_shrinks_below_what_was_read_is_refused(
 ) -> None:
     real = session_capture.still_holds
 
-    def shrunk(path: Path, opened: os.stat_result, read: int, cut: session_capture.Cut) -> bool:
-        os.truncate(fleet.transcript, opened.st_size)
-        return real(path, opened, read, cut)
+    def shrunk(item: session_capture.CopiedPart) -> bool:
+        os.truncate(fleet.transcript, item.opened.st_size)
+        return real(item)
 
     during_copy(monkeypatch, lambda: append(fleet.transcript, lines(*[PROMPT] * 4000)))
     monkeypatch.setattr(session_capture, "still_holds", shrunk)

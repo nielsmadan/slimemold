@@ -99,11 +99,14 @@ workflow call, covered by `tests/test_release.py`.
   `bellhop_reason.py` asks the installed Bellhop whether it knows `unavailable`; no other code may write
   that key.
 - Fork capture: `session_capture.py` holds the shared session verification, private directory
-  creation, sealing, second look and `discard`; `claude_capture.py` (128 MiB) and `pi_capture.py`
-  (128 MiB, active branch walk over v3 entries) supply the harness-specific file lookup and cut
+  creation, sealing, second look and `discard` (including multi-file conversations);
+  `claude_capture.py` (128 MiB), `pi_capture.py` (128 MiB, active branch walk over v3 entries) and
+  `codex_capture.py` (128 MiB, `state_5.sqlite` lookup and `history_base` chain join; refuses
+  conversations with a compressed `.zst` part) supply the harness-specific file lookup and cut
   rules. Refusals never carry transcript content. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
-  the copy. The required `allow` callback runs after locating the transcript and before opening it.
+  the copy. The required `allow` callback runs after locating each transcript file and before
+  opening it.
 - Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
   notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
   option. The record is written before the pane, under one lock, so a crash leads to a refusal and
