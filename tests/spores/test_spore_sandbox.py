@@ -152,7 +152,7 @@ def confined(sandbox_runtime: Path) -> Iterator[Confined]:
         pytest.skip("sandboxed Pi fixture requires Node 22.18 or newer")
     with (
         tempfile.TemporaryDirectory(prefix="spore-box-", dir="/tmp") as work,
-        tempfile.TemporaryDirectory(prefix=".spore-checkouts-", dir=Path.cwd()) as storage,
+        tempfile.TemporaryDirectory(prefix="spore-checkouts-", dir="/var/tmp") as storage,
     ):
         f = prepare_fleet(
             Path(work).resolve(),
