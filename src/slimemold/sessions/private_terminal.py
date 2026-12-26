@@ -14,6 +14,7 @@ from slimemold.runtime.launch_records import clock_directory, state_home
 from slimemold.runtime.layout import HOME_KEYS
 from slimemold.scheduler.clock_io import child_environment
 
+NO_SERVER = (b"no server running on ", b"error connecting to ")
 START_SECONDS = 5.0
 CHILD_EXIT_SECONDS = 2.0
 
@@ -151,7 +152,7 @@ class PrivateTerminalSpawner:
                     if query.stdout.strip() != str(root.pid).encode() or socket_id(sock) != source:
                         raise ValueError("private tmux socket is not owned by the launched server")
                     return source
-                if not query.stderr.startswith(b"error connecting to "):
+                if not query.stderr.startswith(NO_SERVER):
                     raise OSError(f"private tmux ownership query exited {query.returncode}")
             time.sleep(0.025)
         raise OSError(f"private {self._label} terminal server did not start")

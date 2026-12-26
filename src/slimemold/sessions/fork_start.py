@@ -48,7 +48,13 @@ from slimemold.sessions.launcher import (
     pi_fork_arguments,
     runtime_python,
 )
-from slimemold.sessions.private_terminal import TerminalClient, binary, socket_id, tmux_client
+from slimemold.sessions.private_terminal import (
+    NO_SERVER,
+    TerminalClient,
+    binary,
+    socket_id,
+    tmux_client,
+)
 from slimemold.spores.attempt_origin import unique_fields
 
 DIRECTORY = "fork-starts"
@@ -95,7 +101,6 @@ RECEIPT_FIELDS = (
     "omitted_setup",
     "hidden_context",
 )
-NO_SERVER = (b"no server running on ", b"error connecting to ")
 RECORD_ERRORS = (OSError, ValueError, RecursionError)
 LAUNCHER_ERRORS = (OSError, ValueError, subprocess.SubprocessError)
 
