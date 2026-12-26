@@ -154,6 +154,22 @@ class OriginExchange[R](ABC):
     def _waiting(self, detail: str) -> R:
         return self.reply("waiting", detail, None)
 
+    def _expired(self, exchange: Exchange, *, fresh: bool = False) -> R:
+        detail = f"{self.action} exchange deadline expired"
+        if fresh and exchange.message_id is not None and not exchange.delivered:
+            detail = (
+                f"{detail}; Bellhop never confirmed the request (message {exchange.message_id})"
+            )
+        elif not fresh and exchange.message_id is not None:
+            detail = f"{detail} (message {exchange.message_id})"
+        return self.reply("failed", detail, None)
+
+    def _unconfirmed_waiting(self, exchange: Exchange) -> str:
+        detail = "Bellhop has not confirmed the request yet"
+        if exchange.message_id is not None:
+            return f"{detail} (message {exchange.message_id})"
+        return detail
+
     def _key(self, original: Ready, challenge: str) -> str:
         return f"{self.action}-{original.task.attempt_id}-{challenge}"
 
@@ -261,7 +277,7 @@ class OriginExchange[R](ABC):
             if self.clock() >= current.deadline:
                 if before.exchange.message_id is None and exchange.message_id is not None:
                     save_exchange(db, self.table, before, exchange, cursor)
-                return self.reply("failed", f"{self.action} exchange deadline expired", None)
+                return self._expired(exchange, fresh=True)
             if exchange != before.exchange:
                 save_exchange(db, self.table, before, exchange, cursor)
             if observed is not None:
@@ -279,7 +295,11 @@ class OriginExchange[R](ABC):
             return (
                 self.reply("failed", exchange.failure, None)
                 if exchange.failure is not None
-                else self._waiting("waiting for the completed original worker report")
+                else self._waiting(
+                    "waiting for the completed original worker report"
+                    if exchange.delivered
+                    else self._unconfirmed_waiting(exchange)
+                )
             )
 
     def _reject(self, before: State, detail: str) -> R:
@@ -329,7 +349,7 @@ class OriginExchange[R](ABC):
             int(self.clock()) + RECHECK_SECONDS if state.proof is not None else state.deadline
         )
         if self.clock() >= deadline:
-            return self.reply("failed", f"{self.action} exchange deadline expired", None)
+            return self._expired(state.exchange)
         origin, session = state.ready.origin, state.ready.origin.session
         if session is None:
             raise ValueError("the original session is unavailable")

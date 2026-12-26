@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -8,11 +10,13 @@ import pytest
 
 from slimemold import (
     attempt_finish,
+    attempt_origin_claim,
     attempt_origin_exchange,
     claims,
     cli,
     github,
     poll_memory,
+    spore_start,
 )
 from slimemold.attempt_snapshot import read_snapshot
 from slimemold.clock_io import JSON
@@ -983,3 +987,61 @@ def test_concurrent_rejection_or_settlement_during_github_check_refuses_to_write
         ).fetchone()
     expected = ("rejected concurrently", None) if concurrent_change == "rejected" else (None, 1)
     assert row == expected
+
+
+def test_claim_reports_unconfirmed_bellhop_delivery_and_deadline_states(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_call = task.site.call
+    delivery_state = "sent"
+    advance_on_status = False
+    now = 1_700_000_000.0
+
+    def fake_call(env: Mapping[str, str], args: tuple[str, ...], budget: float) -> JSON:
+        nonlocal now
+        result = real_call(env, args, budget)
+        if args[:2] in {("bellhop", "send"), ("bellhop", "status")}:
+            if "message" in result and isinstance(result["message"], dict):
+                result["message"]["state"] = delivery_state
+            if "messages" in result and isinstance(result["messages"], list):
+                for message in result["messages"]:
+                    if isinstance(message, dict):
+                        message["state"] = delivery_state
+        if advance_on_status and args[:2] == ("bellhop", "status"):
+            now += attempt_origin_exchange.EXCHANGE_SECONDS
+        return result
+
+    monkeypatch.setattr(spore_start, "native_command", fake_call)
+    monkeypatch.setattr(
+        attempt_origin_claim,
+        "ClaimController",
+        partial(attempt_origin_claim.ClaimController, clock=lambda: now),
+    )
+
+    task.site.new_exchange()
+    unconfirmed = task.claim()
+    assert (unconfirmed["state"], unconfirmed["detail"]) == (
+        "waiting",
+        f"Bellhop has not confirmed the request yet (message {task.site.receipt_id})",
+    )
+
+    delivery_state = "confirmed"
+    confirmed_waiting = task.claim()
+    assert (confirmed_waiting["state"], confirmed_waiting["detail"]) == (
+        "waiting",
+        "waiting for the completed original worker report",
+    )
+
+    delivery_state = "sent"
+    advance_on_status = True
+    expired_in_commit = task.claim(code=1)
+    assert (expired_in_commit["state"], expired_in_commit["detail"]) == (
+        "failed",
+        f"claim exchange deadline expired; Bellhop never confirmed the request (message {task.site.receipt_id})",
+    )
+
+    expired_after = task.claim(code=1)
+    assert (expired_after["state"], expired_after["detail"]) == (
+        "failed",
+        f"claim exchange deadline expired (message {task.site.receipt_id})",
+    )
