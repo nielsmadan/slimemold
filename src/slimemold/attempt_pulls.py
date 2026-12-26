@@ -68,7 +68,7 @@ def require_unclaimed(directory: Path, slug: str, number: int, agent: str) -> No
 
 def check_scope(settings: Settings, slug: str, task: Task) -> Repo:
     repo = watched(settings, slug)
-    if not repo.owned_by(task.lead) or repo.slug.partition("/")[2].lower() != task.project:
+    if repo.slug.partition("/")[2].lower() != task.project:
         raise ValueError(
             f"{slug} is not the repository of this attempt's task "
             f"({task.project}, dispatched by {task.lead})"

@@ -2974,7 +2974,7 @@ def run_claim(args: argparse.Namespace) -> int:
         lead = next((r.lead for r in settings.repos if r.slug.lower() == slug.lower()), None)
         if lead is not None:
             owned = f"slimemold pr claim: pull requests in {slug} belong to {lead}"
-            return claim_for_attempt(args.url, f"{owned}; only its dispatched worker claims one")
+            return claim_for_attempt(args.url, f"{owned}; only a dispatched worker can claim one")
         agent = calling_agent()
         with pull_claims.locked(directory):
             held = pull_claims.load(directory / pull_claims.NAME)

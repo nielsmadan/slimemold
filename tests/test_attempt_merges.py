@@ -1,6 +1,5 @@
 import json
 import subprocess
-from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -90,23 +89,22 @@ def test_observes_each_exact_merge_commit_with_one_budget(
 
 
 @pytest.mark.parametrize(
-    ("required", "lead", "message"),
+    ("required", "message"),
     [
-        ((), "lead", "nonempty set"),
-        ((PULL, PULL), "lead", "distinct pull requests"),
-        ((PULL + "/",), "lead", "canonical pull request URL"),
-        ((PULL.replace("example", "Example"),), "lead", "canonical pull request URL"),
-        ((PULL.replace("github.com", "elsewhere.example"),), "lead", "expected https://github.com"),
-        ((PULL, NEXT.replace("project", "sibling")), "lead", "not the repository of this attempt"),
-        ((PULL.replace("example", "unwatched"),), "lead", "not a repository the poll watches"),
-        ((PULL,), "other-lead", "not the repository of this attempt"),
+        ((), "nonempty set"),
+        ((PULL, PULL), "distinct pull requests"),
+        ((PULL + "/",), "canonical pull request URL"),
+        ((PULL.replace("example", "Example"),), "canonical pull request URL"),
+        ((PULL.replace("github.com", "elsewhere.example"),), "expected https://github.com"),
+        ((PULL, NEXT.replace("project", "sibling")), "not the repository of this attempt"),
+        ((PULL.replace("example", "unwatched"),), "not a repository the poll watches"),
     ],
 )
 def test_refuses_bad_scope_before_any_github_read(
-    required: tuple[str, ...], lead: str, message: str, gh: Mock
+    required: tuple[str, ...], message: str, gh: Mock
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        observe_merged(replace(TASK, lead=lead), required, SETTINGS)
+        observe_merged(TASK, required, SETTINGS)
     gh.assert_not_called()
 
 

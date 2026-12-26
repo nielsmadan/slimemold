@@ -20,6 +20,7 @@ from poll_worker_fixture import (
     Field,
     message,
     ok,
+    row,
     snap,
 )
 from provider_fixture import record, waits
@@ -1232,6 +1233,28 @@ def test_shared_repo_poll_routes_only_the_workers_claim(world: World, field: Fie
         for to in ("lead", "ops")
     ]
     assert field.sends == [(SID, poll_worker.text(RED), KEY)]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_claimed_pull_dispatched_outside_the_repository_routes_to_its_agent(
+    world: World, field: Field, shared: bool
+) -> None:
+    field.snapshot = snap(row(lead="dispatcher"))
+    if shared:
+        world.config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["lead"]'))
+        claims.save(world.state / claims.NAME, {"o/n": {7: "dispatcher"}})
+    recipient = "dispatcher" if shared else "lead"
+    assert world.run() == 0
+    world.pulls = (pull(checks="FAILURE", mergeable="CONFLICTING"),)
+    assert world.run() == 0
+    world.pulls = ()
+    world.merges = (Merge(7, "dev", "2099-01-02T00:00:00Z"),)
+    assert world.run() == 0
+    assert [to for to, _ in world.dms] == [recipient, recipient]
+    assert "has failed checks" in world.dms[0][1]
+    assert "conflict" in world.dms[0][1]
+    assert "was merged" in world.dms[1][1]
+    assert field.sends == []
 
 
 def test_direct_shared_owner_claim_does_not_depend_on_dispatch(

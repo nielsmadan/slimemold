@@ -159,15 +159,14 @@ def test_only_a_pull_request_in_the_tasks_own_repository_can_be_claimed(
 
 
 @ONE_HARNESS
-def test_the_repository_named_like_the_project_must_also_belong_to_the_dispatching_lead(
-    ready: Worker, tmp_path: Path
+def test_ambiguous_project_names_refuse_the_claim(
+    installed: Worker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    path = tmp_path / "other.toml"
-    path.write_text(CONFIG.replace('Project"]\nlead = "lead"', 'Project"]\nlead = "other-lead"'))
-    theirs = load_settings(path)
-    assert theirs is not None
-    with pytest.raises(ValueError, match="Example/Project is not the repository of this attempt"):
-        claim_pull(ready.directory, (REPO, 12), theirs, ready.call)
+    config = cli.poll_config_path()
+    config.write_text(CONFIG + '[repo."other/PROJECT"]\nlead = "lead"\nreview = "author"\n')
+    assert cli.main(["spore", "claim", PULL]) == 1
+    assert "two repositories are named project" in capsys.readouterr().err
+    assert held(installed, Task(installed.attempt, "project", "work", "lead")) == frozenset()
 
 
 @ONE_HARNESS
@@ -267,27 +266,46 @@ def installed(ready: Worker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 
 
 @ONE_HARNESS
-def test_shared_repo_claim_records_dispatcher_for_the_poll_and_accepts_the_merge(
-    installed: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_shared_repo_refuses_an_existing_agent_claim(
+    installed: Worker, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config = cli.poll_config_path()
     config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "lead"]'))
-    path = installed.directory / claims.NAME
-    claims.save(path, {REPO.upper(): {13: "other"}})
+    claims.save(installed.directory / claims.NAME, {REPO.upper(): {13: "other"}})
     assert cli.main(["spore", "claim", NEXT]) == 1
     assert "already claimed by an agent" in capsys.readouterr().err
-    task = Task(installed.attempt, "project", "work", "lead")
-    assert held(installed, task) == frozenset()
+    assert held(installed, Task(installed.attempt, "project", "work", "lead")) == frozenset()
 
+
+@ONE_HARNESS
+@pytest.mark.parametrize(
+    "routing",
+    ['lead = "other-lead"', 'owners = ["other", "lead"]', 'owners = ["other", "another"]'],
+)
+def test_claim_and_acceptance_follow_the_dispatcher(
+    installed: Worker,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    routing: str,
+) -> None:
+    config = cli.poll_config_path()
+    config.write_text(CONFIG.replace('lead = "lead"', routing))
+    task = Task(installed.attempt, "project", "work", "lead")
     assert cli.main(["spore", "claim", PULL]) == 0
     assert cli.main(["spore", "claim", PULL]) == 0
     assert [json.loads(row)["status"] for row in capsys.readouterr().out.splitlines()] == [
         "claimed",
         "already-claimed",
     ]
-    assert claims.load(path) == {REPO: {12: "lead"}, REPO.upper(): {13: "other"}}
     assert held(installed, task) == {PULL}
-
+    monkeypatch.setattr(cli, "calling_agent", lambda: "other")
+    if routing.startswith("owners"):
+        assert claims.load(installed.directory / claims.NAME) == {REPO: {12: "lead"}}
+        url = f"https://github.com/{REPO}/pull/12"
+        assert cli.main(["pr", "claim", url, "--config", str(config)]) == 1
+        assert "already claimed by lead" in capsys.readouterr().err
+    assert cli.main(["spore", "accept", installed.attempt, "--merged", PULL]) == 1
+    assert "only the dispatching lead" in capsys.readouterr().err
     monkeypatch.setattr(cli, "calling_agent", lambda: "lead")
     oid = "a" * 40
     reply = json.dumps({"state": "MERGED", "url": PULL, "mergeCommit": {"oid": oid}})
@@ -320,14 +338,6 @@ def test_interrupted_owner_record_can_be_completed_by_the_same_attempt(
     assert cli.main(["spore", "claim", PULL]) == 0
     assert held(installed, task) == {PULL}
     assert claims.load(path) == {REPO: {12: "lead"}}
-
-
-@ONE_HARNESS
-def test_unlisted_dispatcher_cannot_claim_a_shared_repo(installed: Worker) -> None:
-    config = cli.poll_config_path()
-    config.write_text(CONFIG.replace('lead = "lead"', 'owners = ["other", "another"]'))
-    assert cli.main(["spore", "claim", PULL]) == 1
-    assert held(installed, Task(installed.attempt, "project", "work", "lead")) == frozenset()
 
 
 @ONE_HARNESS
@@ -398,8 +408,8 @@ def test_the_documented_pr_claim_reaches_the_same_claim_for_a_repository_with_a_
     sibling = "https://github.com/example/sibling/pull/1"
     assert cli.main(["pr", "claim", sibling, "--config", str(given)]) == 1
     assert capsys.readouterr().err == (
-        "slimemold pr claim: pull requests in example/sibling belong to other-lead; only its "
-        "dispatched worker claims one: example/sibling is not the repository of this attempt's "
+        "slimemold pr claim: pull requests in example/sibling belong to other-lead; only a "
+        "dispatched worker can claim one: example/sibling is not the repository of this attempt's "
         "task (project, dispatched by lead)\n"
     )
 
@@ -412,13 +422,12 @@ def test_a_config_named_on_the_command_line_cannot_widen_what_a_worker_may_claim
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     strict = tmp_path / "installed.toml"
-    strict.write_text(CONFIG.replace('Project"]\nlead = "lead"', 'Project"]\nlead = "other-lead"'))
+    strict.write_text(CONFIG.replace("Example/Project", "other/Project"))
     monkeypatch.setattr(cli, "poll_config_path", lambda: strict)
     assert cli.main(["pr", "claim", PULL, "--config", str(tmp_path / "poll.toml")]) == 1
     assert capsys.readouterr().err == (
-        "slimemold pr claim: pull requests in example/project belong to lead; only its "
-        "dispatched worker claims one: example/project is not the repository of this attempt's "
-        "task (project, dispatched by lead)\n"
+        "slimemold pr claim: pull requests in example/project belong to lead; only a "
+        "dispatched worker can claim one: example/project is not a repository the poll watches\n"
     )
 
 
