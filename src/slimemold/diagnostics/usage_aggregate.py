@@ -1,9 +1,10 @@
 import math
 import re
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 from zoneinfo import ZoneInfo
 
 from slimemold.diagnostics.usage_attribution import Attribution, AttributionTable
@@ -29,9 +30,10 @@ WARNINGS = frozenset(
 SAVED_WARNINGS = frozenset(
     {"coverage_partial", "snapshot_stale", "attribution_incomplete", "prior_report_archived"}
 )
+SOURCE_GAP_REASONS = ("source_unavailable", "source_changed")
 REASONS = frozenset(
     {
-        "source_unavailable",
+        *SOURCE_GAP_REASONS,
         "invalid_root",
         "unsafe_path",
         "unsupported_harness",
@@ -39,7 +41,6 @@ REASONS = frozenset(
         "excluded",
         "mixed_or_unknown",
         "conflicting_admission",
-        "source_changed",
         "malformed_record",
         "incomplete_record",
         "missing_session_id",
@@ -256,6 +257,12 @@ def _coverage_reason(item: Mapping[str, object]) -> str | None:
         or any(type(count) is not int or count < 0 for count in counts)
     ):
         raise ExportError("invalid coverage entry")
+    gaps = item.get("gaps")
+    if isinstance(gaps, dict):
+        for gap in SOURCE_GAP_REASONS:
+            count = gaps.get(gap)
+            if type(count) is int and count > 0:
+                return gap
     if day_complete:
         return "missing_usage" if day_missing_usage else None
     return reason if isinstance(reason, str) and reason in REASONS else "incomplete"
@@ -481,6 +488,13 @@ def _saved_attr_incomplete_days(saved: Mapping[str, Any], retained: frozenset[st
     return set()
 
 
+def _token_totals_by_harness(rows: Sequence[Mapping[str, object]]) -> Counter[object]:
+    totals: Counter[object] = Counter()
+    for row in rows:
+        totals[row["harness"]] += sum(cast(int, row[token]) for token in TOKEN_KEYS)
+    return totals
+
+
 def merge_day(
     previous: dict[str, Any] | None,
     projection: DayProjection,
@@ -497,6 +511,8 @@ def merge_day(
     kept_rows: list[dict[str, object]] = []
     kept_coverage: list[dict[str, object]] = []
     incomplete_days: set[str] = set()
+    incoming_rows = projection.rows
+    incoming_coverage = projection.coverage
     if (
         previous is not None
         and is_valid_saved_report(previous)
@@ -507,12 +523,40 @@ def merge_day(
         kept_rows = [r for r in previous["rows"] if r["day"] in retained_set]
         kept_coverage = [c for c in previous["coverage"] if c["day"] in retained_set]
         incomplete_days = _saved_attr_incomplete_days(previous, retained_set)
+        source_gap_harnesses = {
+            c["harness"] for c in projection.coverage if c["reason"] in SOURCE_GAP_REASONS
+        }
+        if source_gap_harnesses:
+            clean_coverage = [
+                c
+                for c in previous["coverage"]
+                if c["day"] == projection.day
+                and c["harness"] in source_gap_harnesses
+                and c["reason"] not in SOURCE_GAP_REASONS
+            ]
+            clean_harnesses = {c["harness"] for c in clean_coverage}
+            kept_coverage.extend(clean_coverage)
+            incoming_coverage = [
+                c for c in incoming_coverage if c["harness"] not in clean_harnesses
+            ]
+            prior_rows = [r for r in previous["rows"] if r["day"] == projection.day]
+            prior_totals = _token_totals_by_harness(prior_rows)
+            new_totals = _token_totals_by_harness(incoming_rows)
+            keep_harnesses = clean_harnesses | {
+                h for h in source_gap_harnesses if prior_totals[h] > new_totals[h]
+            }
+            kept_rows.extend(r for r in prior_rows if r["harness"] in keep_harnesses)
+            incoming_rows = [r for r in incoming_rows if r["harness"] not in keep_harnesses]
+            if keep_harnesses:
+                incomplete_days.update(
+                    _saved_attr_incomplete_days(previous, frozenset({projection.day}))
+                )
     if attribution_incomplete:
         incomplete_days.add(projection.day)
     days = sorted([*retained_days, projection.day])
-    rows = sorted([*kept_rows, *projection.rows], key=_row_sort_key)
+    rows = sorted([*kept_rows, *incoming_rows], key=_row_sort_key)
     coverage = sorted(
-        [*kept_coverage, *projection.coverage],
+        [*kept_coverage, *incoming_coverage],
         key=lambda c: (str(c["day"]), str(c["harness"])),
     )
     stale = yesterday not in days

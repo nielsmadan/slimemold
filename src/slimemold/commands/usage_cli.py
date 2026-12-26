@@ -20,6 +20,7 @@ from slimemold import __version__
 from slimemold.config import clock_install, service_policy, sync
 from slimemold.diagnostics import usage_runner
 from slimemold.diagnostics.usage_aggregate import (
+    SOURCE_GAP_REASONS,
     ExportError,
     closed_day,
     is_valid_saved_report,
@@ -306,6 +307,9 @@ def _already_refreshed(report_path: Path, settings: Settings, day: str) -> bool:
         and is_valid_saved_report(saved)
         and saved["zone"] == settings.zone
         and day in saved["days"]
+        and not any(
+            c["day"] == day and c["reason"] in SOURCE_GAP_REASONS for c in saved["coverage"]
+        )
     )
 
 
