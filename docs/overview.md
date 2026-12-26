@@ -8,6 +8,8 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 - [README](../README.md): what Slime Mold is and the user-facing contract of every command.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
   interface between the two parts.
+- [Daily token-usage report schema](usage-report-schema.md): the versioned JSON contract printed by
+  `slimemold usage report --json`, including visible states, attribution rules, and fixed vocabularies.
 - [Launcher](launcher.md): the stages of a start, and the API for wrappers with code of their own;
   [the launcher file](launcher.example.toml) with every key.
 - [Codex restart isolation](codex-restart.md): how a Codex steward launch is set up, approved and

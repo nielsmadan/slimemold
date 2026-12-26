@@ -87,6 +87,8 @@ from slimemold import (
     trace_links,
     triggers,
     updates,
+    usage_cli,
+    usage_config,
     waiting,
     work,
 )
@@ -480,7 +482,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     add_dispatch(commands)
-    for module in (resource_cli, terminal, cycle, restart, fork_start):
+    for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
@@ -994,6 +996,19 @@ def run_clock(args: argparse.Namespace) -> int:
         return execute(STDOUT)
     with recorded(store, f"clock-{args.command}", service=args.as_clock) as run, failing(run):
         run.exit = execute(Sink(record=run.record))
+    if (
+        args.as_clock
+        and args.command == "tick"
+        and not run.failure
+        and install_error is None
+        and policy_error is None
+    ):
+        usage_cli.schedule_refresh(
+            paths.config_home / "slimemold" / usage_config.CONFIG,
+            paths.state_dir,
+            home=paths.home,
+            env=paths.env,
+        )
     if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
         now = int(time.time())
         before = now - RETENTION
@@ -5090,6 +5105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dispatch": lambda: run_dispatch(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
+        "usage": lambda: usage_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(args, start_for_attach, fork_for_attach),

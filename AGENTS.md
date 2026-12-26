@@ -50,6 +50,12 @@ workflow call, covered by `tests/test_release.py`.
   sends the copies once the run is recorded.
   `work.py` builds what `slimemold work` prints from the task command of `work.toml`, the pull
   request list, the dispatch store and the session view, and only reads.
+  `usage_config.py`, `usage_runner.py`, `usage_attribution.py`, `usage_aggregate.py` and
+  `usage_cli.py` implement `slimemold usage refresh` and `slimemold usage report`: a timed daily
+  rule (`usage.toml`) spawns a detached bounded `rl usage daily` refresh for one closed day outside
+  notification delivery, joins `(harness, native session ID)` against `launches/` and
+  `dispatch.sqlite3`, and atomically replaces `usage-report.json` (at most 30 closed days).
+  `docs/usage-report-schema.md` pins the JSON contract.
   `waiting.py` holds what waits for the maintainer: the poll collects it (`waiting.json`), and
   `work` and the digest read it through the same function.
   `recorded_sessions.py` is `sessions --recorded`: it lists sessions only from IDs Slime Mold stored

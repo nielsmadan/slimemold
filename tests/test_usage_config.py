@@ -1,0 +1,99 @@
+from datetime import time
+from pathlib import Path
+
+import pytest
+
+from slimemold.usage_config import ConfigError, load_settings, parse_settings
+
+
+def test_parse_minimal_settings() -> None:
+    settings = parse_settings('at = "06:15"\n[roots]\nclaude = "/synthetic/claude/projects"\n')
+    assert settings.at == time(6, 15)
+    assert settings.zone == "UTC"
+    assert settings.paused is False
+    assert settings.timeout_seconds == 300
+    assert settings.max_output_bytes == 256 * 1024 * 1024
+    assert settings.ringleader == "rl"
+    assert settings.roots == {"claude": (Path("/synthetic/claude/projects"),)}
+    assert settings.harnesses == ("claude",)
+
+
+def test_parse_full_settings_with_multiple_roots_and_tilde(tmp_path: Path) -> None:
+    text = """
+at = "00:30"
+zone = "Europe/Berlin"
+paused = true
+timeout_seconds = 120
+max_output_bytes = 67108864
+ringleader = "~/tools/rl"
+
+[roots]
+claude = "~/stores/claude/projects"
+codex = ["/synthetic/codex-a", "/synthetic/codex-b", "/synthetic/codex-a"]
+pi = "/synthetic/pi/sessions"
+antigravity = "/synthetic/antigravity"
+"""
+    settings = parse_settings(text, account_home=tmp_path)
+    assert settings.at == time(0, 30)
+    assert settings.zone == "Europe/Berlin"
+    assert settings.paused is True
+    assert settings.timeout_seconds == 120
+    assert settings.max_output_bytes == 67108864
+    assert settings.ringleader == str(tmp_path / "tools/rl")
+    assert settings.harnesses == ("antigravity", "claude", "codex", "pi")
+    assert settings.roots["claude"] == (tmp_path / "stores/claude/projects",)
+    assert settings.roots["codex"] == (Path("/synthetic/codex-a"), Path("/synthetic/codex-b"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not valid toml =",
+        'zone = "UTC"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "25:00"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "6:00"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nzone = "UTC"\n',
+        'at = "06:00"\nunknown = 1\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nzone = "Not/A_Zone"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\npaused = "yes"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\ntimeout_seconds = 0\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\ntimeout_seconds = true\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nmax_output_bytes = 100\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nringleader = "relative/rl"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nringleader = ".."\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nringleader = " rl "\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\nringleader = "~other/rl"\n[roots]\nclaude = "/synthetic/claude"\n',
+        'at = "06:00"\n[roots]\n',
+        'at = "06:00"\n[roots]\ndroid = "/synthetic/droid"\n',
+        'at = "06:00"\n[roots]\nclaude = "relative/path"\n',
+        'at = "06:00"\n[roots]\nclaude = "~other/claude"\n',
+        'at = "06:00"\n[roots]\nclaude = " /synthetic/claude "\n',
+        'at = "06:00"\n[roots]\nclaude = "/synthetic/../escape"\n',
+        'at = "06:00"\n[roots]\nclaude = []\n',
+        'at = "06:00"\n[roots]\nclaude = [""]\n',
+    ],
+)
+def test_parse_invalid_settings_rejected(text: str) -> None:
+    with pytest.raises(ConfigError):
+        parse_settings(text)
+
+
+def test_load_missing_returns_none(tmp_path: Path) -> None:
+    assert load_settings(tmp_path / "usage.toml") is None
+
+
+def test_load_follows_symlink(tmp_path: Path) -> None:
+    target = tmp_path / "real.toml"
+    target.write_text('at = "01:00"\n[roots]\npi = "/synthetic/pi"\n', encoding="utf-8")
+    link = tmp_path / "usage.toml"
+    link.symlink_to(target)
+    loaded = load_settings(link)
+    assert loaded is not None
+    assert loaded.roots == {"pi": (Path("/synthetic/pi"),)}
+
+
+def test_load_dangling_symlink_raises(tmp_path: Path) -> None:
+    link = tmp_path / "usage.toml"
+    link.symlink_to(tmp_path / "missing.toml")
+    with pytest.raises(ConfigError):
+        load_settings(link)
