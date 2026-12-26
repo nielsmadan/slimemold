@@ -1,6 +1,6 @@
 import signal
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -212,6 +212,7 @@ class Dispatch:
     observe: Observe = unobserved
     asked: Asked = nothing_asked
     pacing: PaceChecks | None = None
+    automatic: Mapping[str, int] = field(default_factory=dict)
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -497,8 +498,16 @@ def asked_work(dispatch: Dispatch, clock: TickClock, log: Log, *, apply: bool) -
     except (OSError, ValueError) as exc:
         log.write({"event": "restart-record", "status": "ignored", "reason": str(exc)})
         return []
-    begun = [take(slot, dispatch, clock, log, apply=apply) for slot in slots]
-    return [work for work in begun if work is not None]
+    begun = []
+    for slot in slots:
+        if apply and dispatch.automatic.get(slot.job.agent) == slot.minute:
+            # The clock already gave this notice. Check for an exit once without waiting.
+            if intent := dispatch.journal.pending(slot):
+                log.due += 1
+                begun.append(Work(slot, intent))
+        elif work := take(slot, dispatch, clock, log, apply=apply):
+            begun.append(work)
+    return begun
 
 
 def tick(

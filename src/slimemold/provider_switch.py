@@ -2,7 +2,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 
 from slimemold.cycle_record import Asked
-from slimemold.journal import Journal
+from slimemold.journal import Journal, issued
 from slimemold.layout import HARNESS_PROVIDERS, Agent
 from slimemold.provider_out import Synced, Waiting, choices, rendered, returned
 from slimemold.provider_plan import (
@@ -36,7 +36,7 @@ from slimemold.restart import (
     left_down,
     words,
 )
-from slimemold.restart_record import Round
+from slimemold.restart_record import Round, slot_at
 from slimemold.tick import EXIT_WAIT
 
 CALLER = (
@@ -158,6 +158,21 @@ def scope_of(fleet: Fleet, record: Record, caller: Caller, clock: Callable[[], f
     return Scope(grouped(chosen), tuple(settled), False, None, waking, looked)
 
 
+def next_group(
+    scope: Scope, journal: Journal, asked: Mapping[str, int], since: int
+) -> tuple[Scope, bool]:
+    def notified(name: str) -> bool:
+        minute = asked.get(name, -1)
+        if minute < since // 60:
+            return False
+        slot = slot_at(name, minute)
+        return journal.fired(slot) or issued(journal.pending(slot))
+
+    groups = [tuple(name for name in group if not notified(name)) for group in scope.groups]
+    remaining = [group for group in groups if group]
+    return replace(scope, groups=tuple(remaining[:1])), len(remaining) > 1
+
+
 def dealt_with(
     fleet: Fleet, record: Record, caller: Caller, results: Sequence[Done]
 ) -> frozenset[str]:
@@ -199,10 +214,14 @@ def planned(
     if until is not None:
         since = int(now) if already is None else already.since
         out[provider] = Outage(until, since, "preview")
-    after = rendered(fleet.agents, choices(fleet.agents, record, out), out)
+    after = rendered(
+        fleet.agents, choices(fleet.agents, record, out, fleet.nightly), out, fleet.nightly
+    )
     due = returned(fleet.agents, record, after, starts=True)
     scope = scope_of(fleet, replace(after, returned=due), caller, lambda: now)
-    return Plan(provider, until, already, changes(fleet.agents, record, out), out, scope)
+    return Plan(
+        provider, until, already, changes(fleet.agents, record, out, fleet.nightly), out, scope
+    )
 
 
 def listing(head: str, lines: Sequence[str]) -> list[str]:
@@ -282,7 +301,7 @@ def outcome_lines(fleet: Fleet, synced: Synced, provider: str) -> list[str]:
     outage = after.out.get(provider)
     return [
         f"{provider} is back." if outage is None else outage_line(provider, outage, active=True),
-        *sync_lines(synced.agents, synced.before, after),
+        *sync_lines(synced.agents, synced.before, after, synced.nightly),
         *profile_lines(fleet.profiles, after.out, "are refused"),
     ]
 

@@ -398,18 +398,18 @@ effort counts only if several rows have that model. `strength = "strong"` in an 
 row instead. **An agent that fits no row waits when its provider is out,** and every `sync` names such
 agents, not only the first. Without the file, all agents of the provider wait.
 
-**Where an agent runs** follows from the table and from which providers are out:
+**Where an agent runs** follows from the table, its [nightly place](#moving-agents-at-night) if it
+has one, and which providers are out.
 
-- While its own provider is there, it runs on the engine of its definition.
-- Otherwise it runs on the engine its row has for one of the providers that are left. Only agents away
-  from their own provider are shared out: in each row and in all, every provider gets the same number
-  of them, give or take one.
+- An agent starts on its nightly place if it has one. Otherwise it starts on the engine of its definition.
+- When that provider is out, it runs on the engine its row has for one of the providers that are left.
+  The agents displaced by the outage are shared evenly, in each row and in all, give or take one.
 - If no provider of the table is left, it waits.
 
 Whenever a provider goes out or comes back, the shares are made even again, and agents keep their place
 as far as the shares allow. With three providers of which two are out, everybody runs on the third. When
-one of the two returns, it gets its own agents back and half of those of the other. As long as the same
-providers are out, nobody changes: a new agent goes where fewest of its row are.
+one of the two returns, it gets back the agents that had their place there and half of those displaced by
+the other. With the same providers out, a new agent goes where fewest of its row are.
 
 ```console
 $ slimemold provider out openai --until "2027-01-28 10:20"        # preview: what would happen
@@ -551,8 +551,9 @@ the clock's next `tick --apply` puts the entries of the agents back. It interrup
 The clock reads no definitions for this. It uses `provider-out.sides.json`, beside the record, in which
 each `sync`, `out` and `back` keeps the row of every agent and its entry for each provider. So a
 definition or a table that has changed since then, or is broken, keeps nobody on the wrong provider and
-is not put into effect unseen: the agent goes back on the definition of the last sync. If that file is
-missing or damaged, the agents stay where they are and the run fails with what helps, `slimemold sync`.
+is not put into effect unseen. The agent goes back to its nightly place or the definition of the last
+sync. If that file is missing or damaged, the agents stay where they are and the run fails with what
+helps, `slimemold sync`.
 A failure that lasts is recorded at every run, but fails only one run in half an hour, so that it does
 not send an [alert](#alerts) every minute.
 
@@ -568,7 +569,7 @@ or wait, and [`slimemold work --json`](#open-work) has them under `providers`.
 
 While `provider-out.json` is unreadable, `sync` changes nothing and no agent or worker is started. The
 clock reports the error wherever it would have started or messaged one. Correct the file, or remove it
-and run `slimemold sync` right away: that puts every agent back on its own provider.
+and run `slimemold sync` right away to restore the nightly places and the agents' own engines.
 
 The entry of an agent that waits also gets `unavailable`, the reason with the provider and the time, which
 Bellhop tells whoever tries to start or wake it. It goes when the command comes back. Bellhop knows this
@@ -870,7 +871,7 @@ slimemold pace pin blue slow --until "2027-01-02 12:00"
 slimemold pace unpin blue
 ```
 
-A pin sets the level to `ok`, `slow` or `stop` until the given time in `zone`. It leaves the figures and their age visible. All four commands take `--config` for the pace file and `--state-dir` for the clock state directory. Without the file, `pace` says what to configure.
+A pin sets the level to `ok`, `slow` or `stop` until the given time in `zone`. It leaves the figures and their age visible. These commands and `pace move` take `--config` for the pace file and `--state-dir` for the clock state directory. Without the file, `pace` says what to configure.
 
 `pace --json` prints `schema_version` 1, `generated_at` in Unix seconds and `subscriptions`, one object per configured subscription in file order. The same list appears in [`work --json`](#open-work). Without the file both give `subscriptions` as `null`. Each object has `subscription`, `level`, `known`, `used`, `room`, `resets_at`, `fetched_at`, `full_until` and `pinned_until`. Times are Unix seconds. A missing value is `null`. When `known` is false, `room` is `null` and the last level alone never counts as a stop. A pin takes precedence until `pinned_until`.
 
@@ -915,6 +916,80 @@ slots in `slimemold log`. A paused clock sends no notices.
 **Rolling back.** A build with pacing figures but without notices rejects the `[notices]` table.
 Remove the table from the installed rule before switching builds. The earlier build ignores
 `pace-notices.json`.
+
+### Moving agents at night
+
+Add a `[move]` table to `pace.toml` to let the clock move permanent agents with a row in
+[`strengths.toml`](#when-a-provider-runs-out). The table also enables automatic outages for a full
+week. Both are off without it. These are the defaults apart from the names in `stay`.
+
+```toml
+[move]
+at = "03:50"
+latest = "05:00"
+leave = 0
+back = 5
+stay = ["alder", "birch"]
+```
+
+Set `at` before the first daily restart. The first applied tick from `at` up to but excluding
+`latest` decides the places before it runs the schedule. Both times are in `zone`. A window can
+cross midnight. If the clock misses the window, it skips that night. It uses the last saved figures
+and looks again on each tick in the window while any are unknown. Once all are known, the decision
+stands for the night.
+
+The clock adds the coming day's share to each subscription's room, with the week's share capped at
+100. On the last day the figure is 100 minus the percentage used. A pin and the short window leave
+this figure alone.
+
+- At `leave` points or less, an agent can go elsewhere. It comes home at `back` points or more.
+  Set `back` above both zero and `leave`.
+- An agent away from home keeps its place while it has room there. If either figure is unknown,
+  it stays where it is. Only a subscription with positive room can take a new agent. If none can,
+  the agent stays.
+- The clock counts those already away and gives each agent that needs a place to the provider
+  furthest below its share of them. With 20 points of room on one provider and 10 on another,
+  the first gets two out of three. Agents keep their places when the proportions change.
+- `stay` defaults to an empty list. A named agent stays home or comes home at the next nightly
+  decision when its provider is open, even with unknown figures.
+
+The nightly move changes the Bellhop entries for the next start. It interrupts nobody. A nightly
+place that is open holds even when the agent's own provider goes out. A provider that is out gets no
+new places. Its agents are shared out for the outage and return to their recorded places when it ends.
+
+With `[notices]` too, a scheduled launch uses the new entry for its hold. Notices follow the running
+session. An agent still running at home gets the level of its own subscription until it starts again.
+
+`slimemold pace move` previews the move with the figures of now, even outside the window. It reads
+the entries of the last sync and writes nothing. With `--json` it gives `enabled` and, when on, the
+same fields as a `pace-move` entry in `slimemold log`. The log has the first look, each change and
+the decision once all figures are known. Each entry gives the `night` by its starting date,
+`decided`, `room_after_next_day` in points or `null` by subscription, the providers `out` and
+`changes` by agent with `from` and `to`.
+
+`provider status` and the daily digest name the agents away and the room that sent them there.
+`provider status --json` and `work --json` show `nightly` while agents are away or the render is
+unfinished. In `work` it is under `providers`. It gives the last `night`, `decided`, `unfinished`
+and `places` by agent. Each place has `home`, `provider`, the date `since` it left home, the
+`room_after_next_day` then and the return threshold `back`.
+
+**A full week.** At 100% used, the service tick takes the provider out until its reset, even by
+day. It records `slimemold-clock` as the caller and uses the ordinary `provider out` notices without
+`--force`. It asks one group per tick and checks for exits on later ticks while the schedule runs.
+An outage already in effect keeps its time and caller. `provider back NAME --yes` ends an automatic
+outage early. The clock waits for a change in the weekly percentage or reset before taking it out
+again. A fresh reading of the same figure leaves the hold in place.
+
+The private `pace-move.json` beside the sync config keeps the decision and the record of automatic
+outages under `provider-out.lock`. The clock saves the decision first. If it stops before writing
+the entries, the next applied tick or `sync` finishes the render. A plain `sync` keeps the nightly
+places. If `pace.toml` is unreadable, `sync` says it kept them and `provider back` says it could
+not record the hold.
+
+To turn this off, remove `[move]` and run `slimemold sync` to restore the usual places. Do this before
+rolling back. An older build ignores `pace-move.json` and uses the same `provider-out.json` for
+outages. A build that knows `pace.toml` but predates `[move]` refuses the table. Without a sync the
+last Bellhop entries stand until the next render.
 
 ## Daily digest
 
@@ -1886,7 +1961,7 @@ slimemold work --json
 
 Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
 
-`providers` says which [providers are out](#when-a-provider-runs-out): `out` lists each with `provider`, `until`, `since` and `by`, and `moved` and `waiting` name the agents on their alternative and those that cannot start. Its `status` is `ok`, or `unreadable` with `null` for the rest.
+`providers` says which [providers are out](#when-a-provider-runs-out). The list `out` gives each with `provider`, `until`, `since` and `by`. The fields `moved` and `waiting` name the agents on their alternative and those that cannot start. `nightly` gives the [nightly places](#moving-agents-at-night) when present. The `status` of `providers` is `ok`, or `unreadable` with `null` for the outage fields.
 
 `subscriptions` holds the same [weekly figures and levels](#subscription-pacing) as `slimemold pace --json`. Without `pace.toml` it is `null`. If the file cannot be read, it is `null` and `warnings` says so.
 

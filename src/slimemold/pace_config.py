@@ -11,6 +11,7 @@ from slimemold.files import read_file
 from slimemold.layout import daily_time, required_string
 from slimemold.pace_notice_config import Settings as NoticeSettings
 from slimemold.pace_notice_config import parse_notices
+from slimemold.pace_placement import Move, parse_move
 from slimemold.provider_record import valid_provider
 
 CONFIG = "pace.toml"
@@ -38,6 +39,7 @@ class Settings:
     alert_after_minutes: int = 60
     command: tuple[str, ...] = COMMAND
     notices: NoticeSettings | None = None
+    move: Move | None = None
 
 
 def number(data: Mapping[str, object], key: str, default: float) -> float:
@@ -85,6 +87,7 @@ def parse_settings(text: str) -> Settings:
         "alert_after_minutes",
         "subscriptions",
         "notices",
+        "move",
     }:
         raise ValueError("unknown keys in pace config")
     rows = data.get("subscriptions")
@@ -110,6 +113,7 @@ def parse_settings(text: str) -> Settings:
         if "command" in data
         else COMMAND,
         parse_notices(data["notices"]) if "notices" in data else None,
+        parse_move(data["move"]) if "move" in data else None,
     )
 
 
