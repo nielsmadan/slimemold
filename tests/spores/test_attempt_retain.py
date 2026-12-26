@@ -204,7 +204,7 @@ def test_codex_retain_faults_leave_readiness_intact(
 
     def dispatch_call(args: tuple[str, ...]) -> JSON:
         if args[:3] == ("hooklinesinker", "sessions", "retain"):
-            return real_session_command(args, env=env, timeout=0.2)
+            return real_session_command(args, env=env, timeout=0.2 if mode == "hang" else 10)
         return worker.call(args)
 
     monkeypatch.setattr(attempt_readiness, "session_command", dispatch_call)
@@ -238,7 +238,8 @@ def test_antigravity_retain_faults_leave_readiness_intact(
     assert cli.main(args) == 0
     capsys.readouterr()
     site.append_reply()
-    monkeypatch.setattr(attempt_retain, "RETAIN_TIMEOUT", 0.2)
+    if mode == "hang":
+        monkeypatch.setattr(attempt_retain, "RETAIN_TIMEOUT", 0.2)
 
     if mode == "missing":
         empty_dir = tmp_path / "no-tools"
