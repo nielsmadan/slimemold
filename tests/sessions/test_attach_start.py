@@ -29,6 +29,7 @@ from slimemold.diagnostics.alerts import lock
 from slimemold.fleet_cycle import restart_record
 from slimemold.fleet_cycle.cycle_record import LOCK
 from slimemold.fleet_cycle.cycle_request_start import NAME as REQUESTED
+from slimemold.runtime.layout import Engine
 from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import events_after
@@ -850,7 +851,19 @@ def forked(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> list[Asked]:
         asked.append((agent, tools, edges, look, new))
         return FORKED
 
-    monkeypatch.setattr(fork_attach, "original", lambda agent, config: agent)
+    def stub_original(
+        agent: str, _config: Path, *, engines: tuple[Engine, ...] = ()
+    ) -> fork_attach.Original:
+        return fork_attach.Original(
+            agent,
+            "claude-opus-5-6",
+            "high",
+            desk.installed.home / f"{agent}.md",
+            desk.installed.home,
+            engines=engines,
+        )
+
+    monkeypatch.setattr(fork_attach, "original", stub_original)
     monkeypatch.setattr(fork_attach, "open_fork", open_fork)
     return asked
 
@@ -876,7 +889,10 @@ def test_a_fork_is_attached_with_the_line_that_describes_it(
     assert desk.execs == [["/fixture/bin/tmux", "tmux", *place, *said]]
     assert capsys.readouterr().out == "Fork of birch.\n"
     [(agent, tools, edges, look, new)] = forked
-    assert (agent, look(), new) == ("birch", "birch", True)
+    loaded = look()
+    assert isinstance(loaded, fork_attach.Original)
+    assert (agent, loaded.agent, new) == ("birch", "birch", True)
+    assert loaded.engines and loaded.engines[0].harness == "claude"
     home = desk.installed.home
     assert tools == fork_attach.Tools(
         "rl",
@@ -963,7 +979,9 @@ def test_only_a_configured_agent_is_forked_by_name(
 def test_the_way_back_to_a_fork_does_not_ask_about_the_original(
     desk: Desk, forked: list[Asked], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def moved(agent: str, config: Path) -> str:
+    def moved(
+        agent: str, config: Path, *, engines: tuple[Engine, ...] = ()
+    ) -> fork_attach.Original:
         raise attach_start.Stop(attach_start.REFUSED, "it runs on pi")
 
     monkeypatch.setattr(fork_attach, "original", moved)

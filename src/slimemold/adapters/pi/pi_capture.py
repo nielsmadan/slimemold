@@ -1,11 +1,21 @@
 import os
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from slimemold.sessions import session_capture, terminal
-from slimemold.sessions.session_capture import Capture, Cut, Harness, Live, Reason, Refused, inside
+from slimemold.sessions.session_capture import (
+    Capture,
+    Cut,
+    Ended,
+    Harness,
+    Live,
+    Locate,
+    Reason,
+    Refused,
+    inside,
+)
 
 MAX_BYTES = 128 * 1024 * 1024
 SESSION_VERSION = 3
@@ -186,6 +196,38 @@ def transcript_path(live: Live, home: Path) -> Path:
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
 
 
+def ended_transcript_path(ended: Ended, locate: Locate) -> Path:
+    if not ended.session_id or "/" in ended.session_id or "\x00" in ended.session_id:
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+    try:
+        home_real: Path | None = ended.home.resolve(strict=True)
+    except FileNotFoundError:
+        home_real = None
+    except (OSError, ValueError):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
+    if home_real is not None:
+        if not home_real.is_dir():
+            raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+        sessions_raw = home_real / "sessions"
+        try:
+            os.lstat(sessions_raw)
+        except FileNotFoundError:
+            found = None
+        else:
+            try:
+                sessions = sessions_raw.resolve(strict=True)
+                if not (sessions.is_dir() and inside(sessions, home_real)):
+                    raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+                found = find_in_sessions(sessions, f"_{ended.session_id}.jsonl")
+                if found is not None:
+                    return locate_in_home(found, home_real)
+            except (OSError, ValueError):
+                raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
+    return session_capture.located_single(
+        locate("pi", ended.session_id, ended.home), TRANSCRIPT_MESSAGE
+    )
+
+
 def capture(  # noqa: PLR0913
     agent: str,
     parent: Path,
@@ -205,3 +247,24 @@ def capture(  # noqa: PLR0913
         tracker=lambda live: Turns(live.session_id),
     )
     return session_capture.capture(agent, parent, homes, harness, env=env, run=run, allow=allow)
+
+
+def capture_ended(  # noqa: PLR0913
+    ended: Ended,
+    parent: Path,
+    homes: Iterable[Path],
+    *,
+    env: Mapping[str, str],
+    allow: Callable[[str, Path], None],
+    locate: Locate,
+) -> Capture:
+    harness = session_capture.single_ended(
+        name="pi",
+        transcript_message=TRANSCRIPT_MESSAGE,
+        max_bytes=MAX_BYTES,
+        locate_transcript=ended_transcript_path,
+        tracker=lambda item: Turns(item.session_id),
+    )
+    return session_capture.capture_ended(
+        ended, parent, homes, harness, env=env, allow=allow, locate=locate
+    )
