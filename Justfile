@@ -1,3 +1,13 @@
+_env_workers := env("SLIMEMOLD_TEST_WORKERS", "")
+workers := if _env_workers == "" { "6" } else { _env_workers }
+_xdist_args := if workers == "0" {
+    ""
+} else if workers =~ '^(?:[1-9][0-9]*|auto|logical)$' {
+    "-n " + workers + " --dist loadgroup"
+} else {
+    error("invalid workers value '" + workers + "': expected 0, a positive integer, auto, or logical")
+}
+
 [private]
 default:
     @just --list
@@ -7,10 +17,10 @@ setup:
     @lefthook install
 
 test:
-    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest -q
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} -q
 
 coverage:
-    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest --cov --cov-report=term-missing -q
+    @env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" uv run --locked pytest {{_xdist_args}} --cov --cov-report=term-missing -q
 
 format:
     @uv run --locked ruff format

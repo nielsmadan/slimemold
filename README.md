@@ -2593,9 +2593,11 @@ Three limits. Nothing keeps another starter away while a tick starts the agents,
 
 ```
 just setup   # install dependencies and git hooks
-just check   # lint, format check, type check, tests with coverage
+just check   # lint, format check, type check, parallel tests with coverage
 just release # cut a signed release tag with curtains; GitHub Actions publishes it
 ```
+
+`just test` and `just coverage` run the Python suite across 6 `pytest-xdist` workers by default (capped to keep load bounded on shared machines); set `SLIMEMOLD_TEST_WORKERS` or pass `just workers=N test` / `just workers=N coverage` to change the worker count (`0` runs sequentially, `auto` uses all CPUs). Running `uv run --locked pytest tests/<file>.py -q` directly stays sequential.
 
 `just release --dry-run` previews the version and changelog entry. The tag push runs `.github/workflows/release.yml`, which checks the tagged source and publishes the wheel, the sdist (with `uv.lock`) and `SHA256SUMS` as a GitHub release.
 

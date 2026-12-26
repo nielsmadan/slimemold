@@ -15,8 +15,8 @@ the [documentation map](docs/overview.md) links the rest.
 just setup            # uv sync --all-groups and lefthook install
 just check            # check-python (check-static + coverage) and check-watchdog
 just check-static     # ruff lint, ruff format check, strict mypy
-just test             # pytest -q
-just coverage         # the suite with branch coverage; fails under 80%
+just test             # pytest -n 6 --dist loadgroup -q (SLIMEMOLD_TEST_WORKERS or just workers=N test)
+just coverage         # parallel suite with combined branch coverage; fails under 80%
 just check-watchdog   # cargo fmt --check, clippy -D warnings, cargo test (in watchdog/)
 just format           # ruff format and cargo fmt (writes)
 just build            # sdist, then the wheel built from it
@@ -26,7 +26,9 @@ just release          # cut a release with curtains (--dry-run previews)
 
 The pre-push hook runs `just check-static` and `just coverage` through `curtains run`, so pushing
 needs `curtains` on `PATH` and lets `just release` skip checks the push already passed;
-`just check-watchdog` runs unwrapped after them. CI runs `check-python` on Ubuntu, the watchdog on
+`just check-watchdog` runs unwrapped after them. Direct `uv run --locked pytest tests/<file>.py -q`
+runs stay sequential without xdist startup cost; `SLIMEMOLD_TEST_WORKERS=0` (or `just workers=0 test`
+/ `just workers=0 coverage`) also disables parallelism. CI runs `check-python` on Ubuntu, the watchdog on
 macOS only when `watchdog/` or `ci.yml` changed, and `check-dist` on macOS for pushes to `main`,
 the OS of the release workflow's verify job. That job runs the workflow checkout's recipes
 against the tagged `release-source` tree (`just --justfile ../Justfile --working-directory .`).
