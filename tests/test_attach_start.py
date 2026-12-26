@@ -882,6 +882,47 @@ def test_a_fork_is_attached_with_the_line_that_describes_it(
     assert "XDG_STATE_HOME" not in edges.env
 
 
+@pytest.mark.parametrize(
+    ("xdg_value", "expected_verified"),
+    [
+        (None, lambda home: home / ".local/share/ringleader/verified-targets.json"),
+        ("", lambda home: home / ".local/share/ringleader/verified-targets.json"),
+        (
+            "/custom/xdg-data",
+            lambda _home: Path("/custom/xdg-data/ringleader/verified-targets.json"),
+        ),
+        ("rel/xdg-data", lambda _home: Path("rel/xdg-data/ringleader/verified-targets.json")),
+    ],
+    ids=["unset", "empty", "absolute", "relative"],
+)
+def test_fork_attached_forwards_only_xdg_data_home_and_codex_sqlite_home(
+    desk: Desk,
+    forked: list[Asked],
+    monkeypatch: pytest.MonkeyPatch,
+    xdg_value: str | None,
+    expected_verified: Callable[[Path], Path],
+) -> None:
+    if xdg_value is None:
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_DATA_HOME", xdg_value)
+    monkeypatch.setenv("CODEX_SQLITE_HOME", "/custom/codex-db")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/ignored/config")
+    monkeypatch.setenv("UNRELATED_CALLER_VAR", "ignored")
+
+    main(["attach", "birch", "--fork"])
+
+    [(_agent, tools, edges, _look, _new)] = forked
+    assert tools.verified == expected_verified(desk.installed.home)
+    if xdg_value is None:
+        assert "XDG_DATA_HOME" not in edges.env
+    else:
+        assert edges.env["XDG_DATA_HOME"] == xdg_value
+    assert edges.env["CODEX_SQLITE_HOME"] == "/custom/codex-db"
+    assert "XDG_CONFIG_HOME" not in edges.env
+    assert "UNRELATED_CALLER_VAR" not in edges.env
+
+
 @pytest.mark.parametrize("held", ["paused", "no terminal", "an agent's session"])
 @pytest.mark.usefixtures("looking")
 def test_a_new_fork_is_held_as_a_start_is(

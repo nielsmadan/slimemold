@@ -69,6 +69,7 @@ class Capture:
     sha256: str
     size: int
     through: str | None = None
+    provider: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,7 @@ class Cut:
     size: int
     sha256: str
     through: str | None = None
+    provider: str | None = None
 
 
 class Tracker(Protocol):
@@ -482,7 +484,7 @@ def _capture[State](  # noqa: PLR0913
         except BaseException:
             remove(copy)
             raise
-    return Capture(live.session_id, copy, cut.sha256, cut.size, cut.through)
+    return Capture(live.session_id, copy, cut.sha256, cut.size, cut.through, cut.provider)
 
 
 def discard(captured: Capture) -> None:

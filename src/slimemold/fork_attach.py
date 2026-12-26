@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from slimemold import (
     claude_capture,
+    codex_capture,
     fork_start,
     launch,
     pi_capture,
@@ -68,14 +69,18 @@ MESSAGE = (
     "what is said here, so write down what is decided where it will find it. Reply with one short "
     "line and wait for the next message."
 )
-SUPPORTED_HARNESSES = "only agents on Claude Code and Pi can be forked so far"
+SUPPORTED_HARNESSES = "only agents on Claude Code, Codex and Pi can be forked"
+EXCLUDED_MESSAGE = "this session is on Ringleader's exclusion list and cannot be forked"
+BUSY_MESSAGE = "Ringleader's registry is busy; run the command again in a moment"
 HARNESS_MISMATCH = (
     "its config names another harness than its running session; try again after its next restart"
 )
 ADVICE = {
     Reason.NOT_RUNNING: "start it with `slimemold attach {agent}`",
     Reason.NOT_CLAUDE: HARNESS_MISMATCH,
+    Reason.NOT_CODEX: HARNESS_MISMATCH,
     Reason.NOT_PI: HARNESS_MISMATCH,
+    Reason.COMPRESSED_PART: "a fresh session after restarting it can be forked",
     Reason.UNVERIFIED: "check that hooklinesinker and Bellhop agree on the session, then try again",
     Reason.TRANSCRIPT_PATH: "it can be forked again after its next restart",
     Reason.UNREADABLE_ROW: "it can be forked again after its next restart",
@@ -89,6 +94,14 @@ ADVICE = {
     Reason.SESSION_CHANGED: "try again",
     Reason.TRANSCRIPT_CHANGED: "try again",
     Reason.COPY_FAILED: "try again",
+}
+MESSAGE_ADVICE = {
+    codex_capture.SQLITE_HOME_MESSAGE: (
+        "remove sqlite_home and unset CODEX_SQLITE_HOME to use the database in the Codex home"
+    ),
+    codex_capture.NEWER_DB_MESSAGE: "update Slime Mold",
+    codex_capture.UNINITIALIZED_HOME_MESSAGE: "",
+    codex_capture.MISSING_PROVIDER_MESSAGE: "it can be forked again after its next restart",
 }
 CODES = {
     "paused": PAUSED,
@@ -125,12 +138,31 @@ class AttachHarness:
     display: str
     parse_target: Callable[[str], tuple[str, str]]
     capture_module: CaptureModule
+    provider_for: Callable[["Original", Capture], str]
+
+
+def _original_provider(original: "Original", _source: Capture) -> str:
+    return original.provider
 
 
 def _claude_target(raw: str) -> tuple[str, str]:
     if not raw:
         raise ValueError("empty model")
     return "anthropic", raw
+
+
+def _codex_target(raw: str) -> tuple[str, str]:
+    spec = fork_start.LAUNCHER_HARNESSES["codex"]
+    if not spec.valid_model(raw):
+        raise ValueError("expected model")
+    return "", raw
+
+
+def _codex_provider(_original: "Original", source: Capture) -> str:
+    spec = fork_start.LAUNCHER_HARNESSES["codex"]
+    if source.provider is None or not spec.valid_provider(source.provider):
+        raise Stop(REFUSED, codex_capture.MISSING_PROVIDER_MESSAGE)
+    return source.provider
 
 
 def _pi_target(raw: str) -> tuple[str, str]:
@@ -147,12 +179,21 @@ HARNESSES: Mapping[str, AttachHarness] = {
         display="Claude Code",
         parse_target=_claude_target,
         capture_module=claude_capture,
+        provider_for=_original_provider,
+    ),
+    "codex": AttachHarness(
+        spec=fork_start.LAUNCHER_HARNESSES["codex"],
+        display="Codex",
+        parse_target=_codex_target,
+        capture_module=codex_capture,
+        provider_for=_codex_provider,
     ),
     "pi": AttachHarness(
         spec=fork_start.LAUNCHER_HARNESSES["pi"],
         display="Pi",
         parse_target=_pi_target,
         capture_module=pi_capture,
+        provider_for=_original_provider,
     ),
 }
 
@@ -173,6 +214,7 @@ class Original:
     cwd: Path
     harness: str = "claude"
     provider: str = "anthropic"
+    codex_sqlite_home: str = ""
 
 
 @dataclass(frozen=True)
@@ -211,6 +253,15 @@ def original(agent: str, bellhop_config: Path) -> Original:
         if not (isinstance(raw_model, str) and isinstance(effort, str) and isinstance(prompt, str)):
             raise TypeError("command entries must be strings")
         provider, model = attach_harness.parse_target(raw_model)
+        codex_sqlite_home = ""
+        if "env" in entry:
+            raw_env = entry["env"]
+            if not isinstance(raw_env, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in raw_env.items()
+            ):
+                raise TypeError("env must be a string table")
+            if harness == "codex":
+                codex_sqlite_home = raw_env.get("CODEX_SQLITE_HOME", "")
         found = Original(
             agent,
             model,
@@ -219,12 +270,19 @@ def original(agent: str, bellhop_config: Path) -> Original:
             service_policy.expand_account_home(entry["cwd"]),
             harness,
             provider,
+            codex_sqlite_home,
         )
     except (OSError, ValueError, LookupError, TypeError):
         raise Stop(
             REFUSED, "its entry in Bellhop's config has no usable start command; run slimemold sync"
         ) from None
     if effort not in attach_harness.spec.efforts:
+        if harness == "codex" and effort == "persistent":
+            raise Stop(
+                REFUSED,
+                "its effort in Bellhop's config is persistent, which is not allowed for a Codex "
+                "fork because it lets the fork work on by itself",
+            )
         raise Stop(
             REFUSED,
             f"its effort in Bellhop's config is not one of {attach_harness.spec.label}'s: {effort}",
@@ -309,6 +367,13 @@ def age(through: str | None, now: float) -> str:
     return f"The copy ends with the turn completed at {clock_time(at)}, {ago(now - at)}."
 
 
+def _capture_advice(refusal: session_capture.Refused, agent: str) -> str:
+    text = str(refusal)
+    if text in MESSAGE_ADVICE:
+        return MESSAGE_ADVICE[text]
+    return ADVICE.get(refusal.reason, "").format(agent=agent)
+
+
 def captured(
     original: Original,
     file: LauncherFile,
@@ -328,7 +393,7 @@ def captured(
             original.agent, folder, homes, env=edges.env, run=edges.run, allow=allow
         )
     except session_capture.Refused as refusal:
-        advice = ADVICE.get(refusal.reason, "").format(agent=original.agent)
+        advice = _capture_advice(refusal, original.agent)
         raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
 
 
@@ -450,10 +515,7 @@ class Ringleader:
                     and seen == qualified
                 ):
                     if excluded:
-                        raise Stop(
-                            REFUSED,
-                            "this session is on Ringleader's exclusion list and cannot be forked",
-                        )
+                        raise Stop(REFUSED, EXCLUDED_MESSAGE)
                     return
             raise Stop(
                 REFUSED,
@@ -502,7 +564,10 @@ def find_ringleader(
             f"as `ringleader` under [fork] in ~/{fork_start.SYNC_CONFIG}",
         )
     # Ringleader must check the harness the fork will run, not one the caller's PATH has first.
-    return Ringleader(program, tools.verified, operations, {**child_environment(env), "PATH": path})
+    rl_env = {**child_environment(env), "PATH": path}
+    if "CODEX_SQLITE_HOME" in env:
+        rl_env["CODEX_SQLITE_HOME"] = env["CODEX_SQLITE_HOME"]
+    return Ringleader(program, tools.verified, operations, rl_env)
 
 
 def error_of(answer: Mapping[str, object]) -> tuple[str, str]:
@@ -523,11 +588,16 @@ def verify_lines(data: bytes) -> list[str]:
     ]
 
 
-def verify_failure(done: subprocess.CompletedProcess[bytes]) -> str | None:
+def verify_warning(done: subprocess.CompletedProcess[bytes]) -> str | None:
     stdout = verify_lines(done.stdout)
+    warnings = [text for line in stdout if line.startswith("! ") and (text := line[2:].strip())]
+    return printable(warnings[-1]) if warnings else None
+
+
+def verify_failure(done: subprocess.CompletedProcess[bytes]) -> str | None:
     if done.returncode == 0:
-        warnings = [text for line in stdout if line.startswith("! ") and (text := line[2:].strip())]
-        return printable(warnings[-1]) if warnings else None
+        return None
+    stdout = verify_lines(done.stdout)
     for prefix in ("✖ ", "! ", "- ", "rl: "):
         matched = [
             text
@@ -545,7 +615,7 @@ def verify_failure(done: subprocess.CompletedProcess[bytes]) -> str | None:
     return f"exited with status {done.returncode}"
 
 
-def verify_harness(ringleader: Ringleader, harness: AttachHarness) -> None:
+def verify_harness(ringleader: Ringleader, harness: AttachHarness) -> str | None:
     agent = harness.spec.launcher_harness
     command = ringleader.verify_command(agent)
     try:
@@ -568,15 +638,15 @@ def verify_harness(ringleader: Ringleader, harness: AttachHarness) -> None:
             f"Ringleader could not verify the installed {harness.display} ({reason}); "
             f"run `{command}`",
         )
+    return verify_warning(done)
 
 
-def request_fork(
-    source: Capture, original: Original, home: Path, ringleader: Ringleader
-) -> tuple[str, dict[str, object]]:
+def _ask_fork(
+    operation: str, source: Capture, original: Original, home: Path, ringleader: Ringleader
+) -> dict[str, object]:
     harness = HARNESSES[original.harness]
-    operation = uuid4().hex
     try:
-        answer = ringleader.ask(
+        return ringleader.ask(
             "fork-checkpoint",
             operation,
             *(
@@ -599,7 +669,31 @@ def request_fork(
         answer = ringleader.settle(operation)
         if answer.get("status") != "already_created":
             raise Stop(FAILED, "Ringleader gave no usable answer; try again") from None
+        return answer
+
+
+def request_fork(
+    source: Capture, original: Original, home: Path, ringleader: Ringleader
+) -> tuple[str, dict[str, object]]:
+    operation = uuid4().hex
+    answer = _ask_fork(operation, source, original, home, ringleader)
+    if answer.get("status") not in {"created", "already_created"}:
+        code, _ = error_of(answer)
+        if code == "registry_busy":
+            answer = _ask_fork(operation, source, original, home, ringleader)
     return operation, answer
+
+
+def _fork_refusal(answer: Mapping[str, object], warning: str | None = None) -> Stop:
+    code, _ = error_of(answer)
+    if code == "excluded_session":
+        return Stop(REFUSED, EXCLUDED_MESSAGE)
+    if code == "registry_busy":
+        return Stop(REFUSED, BUSY_MESSAGE)
+    reason = refusal_of(answer)
+    if warning:
+        reason = f"{reason}; {warning}"
+    return Stop(REFUSED, reason)
 
 
 def forked(
@@ -610,21 +704,22 @@ def forked(
     say: Callable[[str], None],
 ) -> dict[str, object]:
     harness = HARNESSES[original.harness]
+    resolved = replace(original, provider=harness.provider_for(original, source))
     ringleader.operations.mkdir(mode=0o700, exist_ok=True)
-    operation, answer = request_fork(source, original, home, ringleader)
+    operation, answer = request_fork(source, resolved, home, ringleader)
     if answer.get("status") in {"created", "already_created"}:
         return answer
     ringleader.settle(operation)
     code, _ = error_of(answer)
     if code not in UNVERIFIED_WRITER:
-        raise Stop(REFUSED, refusal_of(answer))
+        raise _fork_refusal(answer)
     say(f"slimemold attach: verifying {harness.display} with Ringleader")
-    verify_harness(ringleader, harness)
-    operation, answer = request_fork(source, original, home, ringleader)
+    warning = verify_harness(ringleader, harness)
+    operation, answer = request_fork(source, resolved, home, ringleader)
     if answer.get("status") in {"created", "already_created"}:
         return answer
     ringleader.settle(operation)
-    raise Stop(REFUSED, refusal_of(answer))
+    raise _fork_refusal(answer, warning)
 
 
 def notice_text(original: Original) -> str:
@@ -653,6 +748,18 @@ def original_socket(agent: str, env: Mapping[str, str]) -> Path:
     return Path(binding.target.socket).resolve()
 
 
+def _codex_sqlite_home(original: Original, file: LauncherFile, env: Mapping[str, str]) -> str:
+    if original.harness != "codex":
+        return ""
+    sources = (
+        env.get("CODEX_SQLITE_HOME", ""),
+        file.env.get("CODEX_SQLITE_HOME", ""),
+        file.harnesses["codex"].env.get("CODEX_SQLITE_HOME", ""),
+        original.codex_sqlite_home,
+    )
+    return next((value.strip() for value in sources if value.strip()), "")
+
+
 def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -> Opened:
     agent = original.agent
     file = fork_start.launcher_file(tools.launcher, edges.account)
@@ -661,10 +768,16 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
     home = file.harnesses[original.harness].home.resolve()
     socket = original_socket(agent, edges.env)
     path = fork_start.launch_path(tools.launcher, socket, home, edges.env, original.harness)
-    ringleader = find_ringleader(tools, directory / OPERATIONS, edges.env, path)
+    sqlite_home = _codex_sqlite_home(original, file, edges.env)
+    fork_edges = (
+        replace(edges, env={**edges.env, "CODEX_SQLITE_HOME": sqlite_home})
+        if sqlite_home
+        else edges
+    )
+    ringleader = find_ringleader(tools, directory / OPERATIONS, fork_edges.env, path)
     notice = notice_text(original)
     edges.say(f"slimemold attach: copying the conversation of {agent}")
-    source = captured(original, file, directory, ringleader, edges)
+    source = captured(original, file, directory, ringleader, fork_edges)
     try:
         document = forked(source, original, home, ringleader, edges.say)
     finally:
