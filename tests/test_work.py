@@ -548,13 +548,37 @@ def test_a_task_config_that_cannot_be_read_is_unreadable(
     assert [o["name"] for o in document["owners"]] == ["birch", "cedar", "lead"]
 
 
-def test_a_linked_task_config_is_refused(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
+def test_a_linked_task_config_is_read(fleet: Fleet, capsys: pytest.CaptureFixture[str]) -> None:
     fleet.pulls(*PULLS)
     fleet.tasks(*TASKS)
     (fleet.root / "work.toml").rename(fleet.root / "elsewhere.toml")
     (fleet.root / "work.toml").symlink_to(fleet.root / "elsewhere.toml")
 
-    unreadable_tasks(fleet.run(capsys), BAD_CONFIG)
+    document = fleet.run(capsys)
+
+    assert document["sources"]["tasks"] == {"status": "ok", "read_at": NOW}
+    assert document["warnings"] == []
+    assert [o["name"] for o in document["owners"]] == [
+        "birch",
+        "cedar",
+        "lead",
+        "liaison",
+        "absent",
+    ]
+    assert document["unowned"]["count"] == 2
+
+
+def test_a_dangling_task_config_link_is_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls(*PULLS)
+    (fleet.root / "work.toml").symlink_to(fleet.root / "missing.toml")
+
+    document = fleet.run(capsys)
+
+    unreadable_tasks(document, BAD_CONFIG)
+    assert document["stale_after_days"] is None
+    assert [o["name"] for o in document["owners"]] == ["birch", "cedar", "lead"]
 
 
 def test_more_than_five_thousand_tasks_are_unreadable(

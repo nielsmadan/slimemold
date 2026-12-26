@@ -89,8 +89,10 @@ def word_list(data: Mapping[str, object], key: str) -> list[str]:
 
 
 def settings(path: Path) -> Settings | None:
-    raw = read_file(path, 48 * 1024)
+    raw = read_file(path, 48 * 1024, follow=True)
     if raw is None:
+        if path.is_symlink():
+            raise ValueError("its link leads to no file")
         return None
     data = tomllib.loads(raw.decode())
     if data.keys() - KEYS:

@@ -31,6 +31,7 @@ from slimemold import (
     stale_pulls,
     task_list,
     updates,
+    work,
 )
 from slimemold.sync import load_settings
 
@@ -47,6 +48,11 @@ DIGEST = (
 TASKS = (
     b'list_command = ["/opt/example/list-waiting"]\narea_field = "area"\n'
     b'triage_recipient = "example"\nallowed_tags = []\n[recipients]\ndocs = "other"\n'
+)
+WORK = (
+    b'list_command = ["/opt/example/list-open"]\n'
+    b'owner_field = "assignee"\n'
+    b'extra_owners = ["unrouted"]\n'
 )
 SUCCESS = "Synced 1 agents: example\n"
 
@@ -568,6 +574,7 @@ SET = {
     "stalled-tasks.toml": b"quiet_hours = 12\n",
     "tasks.toml": TASKS,
     "updates.toml": b'bots = ["dependabot"]\n',
+    "work.toml": WORK,
 }
 NEXT = {
     COPIES: b"agents = []\n",
@@ -580,6 +587,7 @@ NEXT = {
     "stalled-tasks.toml": b"quiet_hours = 6\n",
     "tasks.toml": TASKS.replace(b"allowed_tags = []", b'allowed_tags = ["gpu"]'),
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
+    "work.toml": WORK.replace(b'["unrouted"]', b'["unrouted", "other-owner"]'),
 }
 INVALID = {
     COPIES: (b'agents = "example"\n', "expected only agents, a list of different agent names"),
@@ -610,6 +618,10 @@ INVALID = {
     ),
     "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
+    "work.toml": (
+        b'list_command = ["/opt/example/list-open"]\nextra = true\n',
+        "invalid work settings",
+    ),
 }
 READERS = {
     COPIES: alert_copies.load_agents,
@@ -622,11 +634,11 @@ READERS = {
     poll_stalled.CONFIG: poll_stalled.settings,
     task_list.CONFIG: task_list.settings,
     updates.NAME: updates.load_settings,
+    work.CONFIG: work.settings,
 }
 EXCLUDED = [
     "config.toml",
     "digest-tasks.toml",
-    "work.toml",
     "worker-idle.toml",
     "leftover-alerts.toml",
     "leftover-coverage-alerts.toml",
@@ -929,7 +941,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
         | {"poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
         | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
-        | {"updates.toml": "unchanged"}
+        | {"updates.toml": "unchanged", "work.toml": "unchanged"}
     )
 
 
@@ -963,6 +975,30 @@ def test_a_link_left_dangling_by_an_interrupted_reinstatement_is_forgotten(
     )
     manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
     assert manifest["files"].keys() == SET.keys() - {"poll.toml"}
+
+
+def test_first_work_install_interrupted_before_final_switch_is_not_dangling(
+    full: Checkout, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    revision = publish(full, {work.CONFIG: WORK})
+    replace = os.replace
+    switches = []
+
+    def killed(source: Path, destination: Path) -> None:
+        if Path(destination) == full.current:
+            switches.append(source)
+            if len(switches) == 2:
+                raise OSError("fixture killed before the final switch")
+        replace(source, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", killed)
+        assert full.pin(revision) == 1
+    link = full.config.with_name(work.CONFIG)
+    assert link.is_symlink()
+    assert work.settings(link) is not None
+    assert full.pin(revision) == 0
+    assert link.read_bytes() == WORK
 
 
 ROUTE = TASKS.replace(b'docs = "other"', b'docs = "outsider"')

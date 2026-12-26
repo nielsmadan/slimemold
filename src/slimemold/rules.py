@@ -23,6 +23,7 @@ from slimemold import (
     stale_pulls,
     task_list,
     updates,
+    work,
 )
 from slimemold.alerts import load_room
 from slimemold.rule_store import STORE, installed_bytes, link_target, regular_bytes
@@ -72,6 +73,7 @@ KINDS = {
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
     task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),
+    work.CONFIG: route_reader(work.settings),
 }
 
 
@@ -326,9 +328,12 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
     new = generation(store, plan.after, plan.manifest)
     if plan.links:
         # Keep prior contents visible while converting ordinary paths into stable links.
-        # A dangling recipient list is damaged, not absent, so its first bytes go in early.
-        name = recipient_list.CONFIG
-        early = {name: plan.after[name]} if name in plan.links else {}
+        # A dangling recipient list or work config is damaged, not absent, so its first bytes go in early.
+        early = {
+            name: plan.after[name]
+            for name in (recipient_list.CONFIG, work.CONFIG)
+            if name in plan.links
+        }
         bridge = generation(store, {**early, **plan.before}, old)
         switch_link(store / "current", Path(bridge.name))
         for name in plan.links:
