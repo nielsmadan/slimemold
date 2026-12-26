@@ -104,11 +104,9 @@ class Turns:
 def _find_in_projects(home_real: Path, session_id: str) -> Path | None:
     projects_raw = home_real / "projects"
     try:
-        info = os.lstat(projects_raw)
+        os.lstat(projects_raw)
     except FileNotFoundError:
         return None
-    if not stat.S_ISDIR(info.st_mode):
-        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     projects = projects_raw.resolve(strict=True)
     if not (projects.is_dir() and inside(projects, home_real)):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)

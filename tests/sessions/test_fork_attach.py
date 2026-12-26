@@ -3018,6 +3018,92 @@ def test_newest_ended_without_completed_turn_skips_to_the_one_before(
     assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
 
 
+def test_missing_current_codex_rollout_skips_to_an_earlier_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="codex")
+    home = yard.homes["codex"]
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "codex", None, "failed", place, None, None, None))
+    current = _write_codex_transcript(home, OLDER_SESSION)
+    archive = yard.root / codex_rollout_filename(OLDER_SESSION, CODEX_ROLLOUT_2)
+    current.rename(archive)
+    _write_codex_transcript(home, OLDEST_SESSION, through=OLDEST_THROUGH)
+    _write_launch_record(yard.launches, kind=Kind.CODEX_SERVER, session_id=OLDER_SESSION, home=home)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.CODEX_SERVER,
+        owner_pid=400,
+        child_pid=401,
+        started_at=OLDER_ENDED_TS - 300,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=home,
+    )
+    (yard.bins / "locate").write_text(
+        json.dumps(
+            {
+                f"codex:{OLDER_SESSION}": {
+                    "state": "archived",
+                    "files": [
+                        {
+                            "path": str(archive),
+                            "place": "archive",
+                            "threadId": OLDER_SESSION,
+                            "rolloutId": CODEX_ROLLOUT_2,
+                        }
+                    ],
+                },
+            }
+        )
+    )
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 session without a usable transcript" in yard.said[0]
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
+
+
+def test_unreadable_pi_sessions_directory_skips_to_an_earlier_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    yard = FallbackYard(tmp_path.resolve(), monkeypatch, harness="pi")
+    place = f"-S {SOCKET} alder:%1"
+    yard.set_bindings(("alder", "pi", None, "failed", place, None, None, None))
+    blocked_home = yard.root / "blocked"
+    _write_pi_transcript(blocked_home, yard.cwd, OLDER_SESSION)
+    _write_pi_transcript(yard.homes["pi"], yard.cwd, OLDEST_SESSION, through=OLDEST_THROUGH)
+    _write_launch_record(yard.launches, kind=Kind.PI, session_id=OLDER_SESSION, home=blocked_home)
+    _write_launch_record(
+        yard.launches,
+        kind=Kind.PI,
+        owner_pid=400,
+        started_at=OLDER_ENDED_TS - 300,
+        ended_at=OLDER_ENDED_TS,
+        session_id=OLDEST_SESSION,
+        home=yard.homes["pi"],
+    )
+    lstat = os.lstat
+
+    def inaccessible(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None
+    ) -> os.stat_result:
+        if path == blocked_home / "sessions":
+            raise PermissionError
+        return lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", inaccessible)
+
+    opened = yard.open()
+
+    assert opened.line.startswith("Fork of alder, from an earlier session.")
+    assert "skipped 1 session without a usable transcript" in yard.said[0]
+    calls = [json.loads(line) for line in (yard.bins / "calls").read_text().splitlines()]
+    assert calls[0]["given"]["--source-id"] == OLDEST_SESSION
+
+
 def test_earlier_session_on_another_harness_uses_agent_engine_and_skips_antigravity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

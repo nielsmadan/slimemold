@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from slimemold.runtime.leftover_sessions import FileVersion, companion, version
 from slimemold.sessions import session_capture, terminal
 from slimemold.sessions.session_capture import (
     Capture,
@@ -127,12 +128,41 @@ def _database(home: Path, env: Mapping[str, str]) -> tuple[Path, Path]:
     return home_real, db_path
 
 
+def _query_thread(uri: str, session_id: str) -> tuple[object, object] | None:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        row = db.execute(
+            "SELECT rollout_path, model_provider FROM threads WHERE id = ?", (session_id,)
+        ).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def _sidecar_free_version(db_path: Path) -> FileVersion | None:
+    stamp = version(db_path.lstat())
+    if any(os.path.lexists(companion(db_path, suffix)) for suffix in ("-wal", "-shm", "-journal")):
+        return None
+    return stamp
+
+
+def _read_thread(db_path: Path, session_id: str) -> tuple[object, object] | None:
+    uri = f"{db_path.as_uri()}?mode=ro"
+    stamp = _sidecar_free_version(db_path)
+    if stamp is not None:
+        failure = None
+        try:
+            row = _query_thread(f"{uri}&immutable=1", session_id)
+        except sqlite3.Error as exc:
+            failure = exc
+            row = None
+        if _sidecar_free_version(db_path) == stamp:
+            if failure is not None:
+                raise failure
+            return row
+    return _query_thread(uri, session_id)
+
+
 def _thread_in_db(db_path: Path, session_id: str) -> tuple[str, str]:
     try:
-        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            row = db.execute(
-                "SELECT rollout_path, model_provider FROM threads WHERE id = ?", (session_id,)
-            ).fetchone()
+        row = _read_thread(db_path, session_id)
     except (OSError, ValueError, sqlite3.Error):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
     if row is None:
@@ -602,14 +632,15 @@ def _find_ended_tip(
     db_rollout_id: str | None,
     ctx: _EndedContext,
 ) -> tuple[Path, RolloutName, dict[str, tuple[Part, terminal.Record]]]:
+    if db_rollout_id is not None:
+        for path, name in entries:
+            if name.rollout_id == db_rollout_id:
+                return path, name, {}
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     if not entries:
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     if len(entries) == 1:
         return entries[0][0], entries[0][1], {}
-    if db_rollout_id is not None:
-        matched = [item for item in entries if item[1].rollout_id == db_rollout_id]
-        if len(matched) == 1:
-            return matched[0][0], matched[0][1], {}
     preopened: dict[str, tuple[Part, terminal.Record]] = {}
     referenced: set[str] = set()
     for path, name in entries:
@@ -644,14 +675,14 @@ def _resolve_ended_start(
         else:
             db_provider = provider
             parsed_raw = parse_rollout_name(Path(raw).name)
-            db_rollout_id = parsed_raw.rollout_id if parsed_raw is not None else None
+            if parsed_raw is None or parsed_raw.thread_id != ctx.ended.session_id:
+                raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+            db_rollout_id = parsed_raw.rollout_id
             try:
                 current_path, name = _locate_in_home(raw, ctx.home_real)
             except Refused:
                 pass
             else:
-                if name.thread_id != ctx.ended.session_id:
-                    raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
                 return current_path, name, db_provider, True, {}, {}
     located = ctx.locate("codex", ctx.ended.session_id, ctx.ended.home)
     if located is None:

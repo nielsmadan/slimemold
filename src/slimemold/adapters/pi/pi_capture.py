@@ -210,19 +210,19 @@ def ended_transcript_path(ended: Ended, locate: Locate) -> Path:
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
         sessions_raw = home_real / "sessions"
         try:
-            os.lstat(sessions_raw)
-        except FileNotFoundError:
-            found = None
-        else:
             try:
+                os.lstat(sessions_raw)
+            except FileNotFoundError:
+                pass
+            else:
                 sessions = sessions_raw.resolve(strict=True)
                 if not (sessions.is_dir() and inside(sessions, home_real)):
                     raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
                 found = find_in_sessions(sessions, f"_{ended.session_id}.jsonl")
                 if found is not None:
                     return locate_in_home(found, home_real)
-            except (OSError, ValueError):
-                raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
+        except (OSError, ValueError):
+            raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
     return session_capture.located_single(
         locate("pi", ended.session_id, ended.home), TRANSCRIPT_MESSAGE
     )

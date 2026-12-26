@@ -1836,6 +1836,73 @@ def test_ended_codex_capture_reads_home_db_without_locate(
         discard(captured)
 
 
+def test_ended_codex_capture_leaves_clean_wal_database_without_sidecars(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    with closing(sqlite3.connect(fleet.db_path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    home_entries = sorted(fleet.codex_home.iterdir())
+    assert home_entries == sorted([fleet.db_path, fleet.codex_home / "sessions"])
+
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda _sid, _path: None,
+        locate=_no_locate,
+    )
+    try:
+        holds(captured, FINISHED)
+        assert sorted(fleet.codex_home.iterdir()) == home_entries
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_retries_if_wal_appears_during_immutable_read(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    connect = sqlite3.connect
+    with closing(connect(fleet.db_path)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    wal_provider = "provider-from-wal"
+    immutable_uri = f"{fleet.db_path.as_uri()}?mode=ro&immutable=1"
+
+    with closing(connect(fleet.db_path)) as writer:
+
+        def start_writer(database: str, *, uri: bool, timeout: float) -> sqlite3.Connection:
+            reader = connect(database, uri=uri, timeout=timeout)
+            if database == immutable_uri:
+                writer.execute(
+                    "UPDATE threads SET model_provider = ? WHERE id = ?", (wal_provider, SID)
+                )
+                writer.commit()
+            return reader
+
+        monkeypatch.setattr(sqlite3, "connect", start_writer)
+        captured = capture_ended(
+            Ended(SID, fleet.codex_home),
+            fleet.parent,
+            fleet.homes.values(),
+            env=fleet.env,
+            allow=lambda _sid, _path: None,
+            locate=_no_locate,
+        )
+        try:
+            holds(captured, FINISHED)
+            assert captured.provider == wal_provider
+        finally:
+            discard(captured)
+
+
 def test_ended_codex_capture_uses_locate_for_archived_single_rollout_and_meta_provider(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1931,6 +1998,50 @@ def test_ended_codex_capture_joins_home_tip_with_archived_history_base_parent(
         assert asked == [("codex", ROLLOUT_2, False)]
         assert (PARENT_SID, older_archive) in seen
         assert (SID, older_archive) in seen
+    finally:
+        discard(captured)
+
+
+def test_ended_codex_capture_accepts_growth_after_copied_parent_prefix(
+    fleet: Fleet, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet.bind()
+    monkeypatch.setattr(
+        session_capture, "processes", lambda: {os.getpid(): Process(1, BEGAN, "python")}
+    )
+    prefix = lines(
+        meta(PARENT_SID),
+        started("t1", ordinal=1),
+        complete("t1", ordinal=2, at=AT),
+    )
+    parent = fleet.write(prefix, fleet.transcript.with_name(rollout_filename(PARENT_SID)))
+    tip = lines(
+        meta(
+            SID, ordinal=3, history_base={"thread_id": PARENT_SID, "end_byte_offset": len(prefix)}
+        ),
+        started("t2", ordinal=4),
+        complete("t2", ordinal=5, at=AT_2),
+    )
+    fleet.write(tip)
+    seal = session_capture.seal
+
+    def append_to_parent(*args: object) -> object:
+        result = seal(*args)  # type: ignore[arg-type]
+        with parent.open("ab") as out:
+            out.write(lines(started("t3", ordinal=6)))
+        return result
+
+    monkeypatch.setattr(session_capture, "seal", append_to_parent)
+    captured = capture_ended(
+        Ended(SID, fleet.codex_home),
+        fleet.parent,
+        fleet.homes.values(),
+        env=fleet.env,
+        allow=lambda _sid, _path: None,
+        locate=_no_locate,
+    )
+    try:
+        holds(captured, prefix + tip, through=AT_2)
     finally:
         discard(captured)
 
