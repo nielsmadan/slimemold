@@ -12,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from dispatch_cli_fixture import running_launch_writers, wait_until
 from slimemold import launch_records as records
 from slimemold.files import replace_file
 from slimemold.self_exit import Process, processes
@@ -325,6 +326,34 @@ def test_packaged_recorder_observes_its_real_pi_parent(tmp_path: Path) -> None:
     assert record["owner"] == records.process(pid, processes())
     assert record["session_id"] == "native-1"
     assert record["child"] is None
+
+
+@pytest.mark.parametrize("session", [None, CODEX_ID])
+def test_a_fixture_waits_for_a_launch_writer_and_not_for_a_mention_of_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session: str | None
+) -> None:
+    spawned = Mock()
+    with monkeypatch.context() as patch:
+        patch.setattr("slimemold.launch_records.subprocess.Popen", spawned)
+        member = records.Member(records.Kind.CLAUDE, UUID, os.getpid(), 999_999_998, session)
+        records.notify("start", member, metadata(tmp_path, UUID))
+    writer = spawned.call_args.args[0]
+    owners = {str(os.getpid())}
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    mention = [*sleeper, f"A brief about {' '.join(writer[1:])} and more"]
+    with subprocess.Popen(mention) as brief:
+        try:
+            assert not running_launch_writers(owners)
+            with subprocess.Popen([*sleeper, *writer[1:]]) as running:
+                try:
+                    wait_until(lambda: running_launch_writers(owners))
+                    assert running_launch_writers(set())
+                    assert not running_launch_writers({"999999999"})
+                finally:
+                    running.kill()
+            wait_until(lambda: not running_launch_writers(owners))
+        finally:
+            brief.kill()
 
 
 def replaced_under(

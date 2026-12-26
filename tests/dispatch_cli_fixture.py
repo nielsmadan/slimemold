@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -189,6 +190,11 @@ class Fleet:
         return document((self.path / file).read_text())
 
 
+LAUNCH_WRITER = re.compile(
+    r" -I -m slimemold\.launch_records (?:start|session|end) \S+ [0-9a-f]{32} (\d+) (\d+)(?: \S+)?$"
+)
+
+
 def launch_writer_owners(f: Fleet) -> set[str]:
     owners: set[str] = set()
     for record in (f.state / "launches").glob("*.json"):
@@ -202,16 +208,14 @@ def launch_writer_owners(f: Fleet) -> set[str]:
 def running_launch_writers(owners: set[str]) -> bool:
     # With no pid to scope by, any writer counts.
     listing = subprocess.run(
-        ["ps", "-axww", "-o", "pid=,command="],
+        ["ps", "-axww", "-o", "command="],
         capture_output=True,
         text=True,
         timeout=10,
         check=True,
     ).stdout
-    return any(
-        "slimemold.launch_records" in line and (not owners or owners & set(line.split()[1:]))
-        for line in listing.splitlines()
-    )
+    writers = filter(None, map(LAUNCH_WRITER.search, listing.splitlines()))
+    return any(not owners or owners & set(writer.groups()) for writer in writers)
 
 
 def stop_fleet(f: Fleet) -> None:
