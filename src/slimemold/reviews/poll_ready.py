@@ -1,4 +1,5 @@
 import hashlib
+import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ CONFIG = "ready-tasks.toml"
 NAME = "poll-ready-tasks.json"
 LOCK = "ready-tasks.lock"
 KIND = "ready-task"
-FORMAT = poll_stalled.Format(KIND, task_list.DIGEST)
+FORMAT = poll_stalled.Format(KIND, re.compile(r"[0-9a-f]{64}\.(?P<owner>[a-z0-9][a-z0-9_-]{0,63})"))
 EXPECTED = (
     "expected only list_command, owner_field and absent_minutes (a whole number of at least 1)"
 )
@@ -98,24 +99,24 @@ def advance(
         if session.phase == terminal.NOT_RUNNING
     }
     off = {name for name, since in absent.items() if view.now - since >= view.minutes * 60}
-    marks = {uid: mark for uid, mark in ledger.marks.items() if uid in view.tasks}
+    marks = {key: mark for key, mark in ledger.marks.items() if key.partition(".")[0] in view.tasks}
     receipts = [n for n in ledger.pending if n.message is not None]
     written = {n.mark for n in receipts}
     unsent = {
-        n.mark: n for n in ledger.pending if n.message is None and n.mark in view.tasks and n.tries
+        n.mark: n
+        for n in ledger.pending
+        if n.message is None and n.mark.partition(".")[0] in view.tasks and n.tries
     }
     ready: list[Notice] = []
     for uid, task in sorted(view.tasks.items(), key=lambda item: item[1].key):
-        if (
-            task.owner not in off
-            or task.owner not in view.recipients
-            or uid in marks
-            or uid in written
-        ):
+        if task.owner not in off or task.owner not in view.recipients:
             continue
-        previous = unsent.pop(uid, None)
+        mark = f"{uid}.{task.owner}"
+        if mark in marks or mark in written:
+            continue
+        previous = unsent.pop(mark, None)
         ready.append(
-            Notice(task.owner, KIND, task.key, None, uid, tries=previous.tries if previous else 0)
+            Notice(task.owner, KIND, task.key, None, mark, tries=previous.tries if previous else 0)
         )
     return poll_stalled.Ledger(absent, marks, (*receipts, *unsent.values(), *ready)), tuple(ready)
 

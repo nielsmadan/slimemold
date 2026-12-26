@@ -27,7 +27,7 @@ LIMIT = 8 * 1024 * 1024
 RULE_LIMIT = 4096
 MICROSECOND = 1_000_000
 RECEIPT_GROWTH = len('"cb_000000000000"') - len("null")
-REVISION = re.compile(r"([0-9a-f]{64})\.(0|[1-9][0-9]{0,17})\.([a-z0-9][a-z0-9_-]{0,63})")
+REVISION = re.compile(r"([0-9a-f]{64})\.(0|[1-9][0-9]{0,17})\.(?P<owner>[a-z0-9][a-z0-9_-]{0,63})")
 OUTSIDE, TOLD, EXHAUSTED = "outside", "told", "exhausted"
 
 
@@ -249,9 +249,7 @@ def notice_of(value: object, format_: Format) -> Notice:
     match = format_.revision.fullmatch(notice.mark)
     if (
         match is None
-        or not isinstance(notice.to, str)
-        or not valid_name(notice.to)
-        or (format_ == STALLED and notice.to != match[3])
+        or notice.to != match["owner"]
         or notice.kind != format_.kind
         or not task_list.KEY.fullmatch(notice.repo)
         or notice.number is not None

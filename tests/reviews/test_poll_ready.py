@@ -41,7 +41,7 @@ def absent(clock: Clock) -> None:
     clock.now += 120
 
 
-def test_preview_and_one_dm_per_listed_task(
+def test_preview_and_one_dm_per_task_and_owner(
     clock: Clock, capsys: pytest.CaptureFixture[str]
 ) -> None:
     clock.tasks(clock.item(2), clock.item(1), clock.item(3, owner="birch"))
@@ -60,16 +60,23 @@ def test_preview_and_one_dm_per_listed_task(
     assert clock.run() == 0
     clock.now += 120
     assert clock.run() == 0
-    assert clock.dms == [("lead", preview["text"])]
+    assert clock.dms == [
+        ("lead", preview["text"]),
+        ("birch", "From the clock: these tasks are ready for you to start.\n- P-2"),
+    ]
+    clock.tasks(clock.item(1), clock.item(2))
+    assert clock.run() == 0
+    assert len(clock.dms) == 2
     clock.tasks()
     assert clock.run() == 0
+    assert ledger(clock).marks == {}
     clock.tasks(clock.item(1))
     assert clock.run() == 0
     assert clock.dms[-1] == (
         "lead",
         "From the clock: these tasks are ready for you to start.\n- P-1",
     )
-    assert len(clock.dms) == 2
+    assert len(clock.dms) == 3
 
 
 @pytest.mark.parametrize("state", ["live", "starting", "unknown"])
