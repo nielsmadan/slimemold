@@ -8,6 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.runtime.layout import valid_name
+
+CONFIG = ".config/slimemold/launcher.toml"
+WORKDIR = "{workdir}"
 HOME_VARIABLES = {
     "claude": "CLAUDE_CONFIG_DIR",
     "codex": "CODEX_HOME",
@@ -71,6 +75,13 @@ class AntigravityProfile:
 
 
 @dataclass(frozen=True)
+class SporeSandbox:
+    root: Path
+    profiles: Mapping[str, tuple[str, ...]]
+    repositories: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class LauncherFile:
     digest: str
     hold_log: Path | None
@@ -81,6 +92,7 @@ class LauncherFile:
     injector: Injector | None
     harnesses: Mapping[str, HarnessProfile]
     antigravity: AntigravityProfile | None
+    spore_sandbox: SporeSandbox | None = None
 
 
 def read_launcher_file(path: Path, home: Path) -> LauncherFile:
@@ -121,7 +133,16 @@ def _protected(info: os.stat_result, owners: set[int]) -> bool:
 def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
     _known(
         data,
-        {"hold_log", "path_first", "path_last", "pass", "env", "injector", *HOME_VARIABLES},
+        {
+            "hold_log",
+            "path_first",
+            "path_last",
+            "pass",
+            "env",
+            "injector",
+            "spore_sandbox",
+            *HOME_VARIABLES,
+        },
         "launcher file",
     )
     injector = _injector(_table(data, "injector"), home) if "injector" in data else None
@@ -137,6 +158,9 @@ def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
         harnesses={name: _harness(name, table, home) for name, table in tables.items()},
         antigravity=(
             _antigravity(tables["antigravity"], home) if "antigravity" in tables else None
+        ),
+        spore_sandbox=(
+            _spore_sandbox(_table(data, "spore_sandbox"), home) if "spore_sandbox" in data else None
         ),
     )
     _separate(file)
@@ -201,6 +225,26 @@ def _strings(table: Table, key: str, default: tuple[str, ...] = ()) -> tuple[str
     if isinstance(values, list):
         return tuple(_text(value, key) for value in values)
     raise ValueError(f"{key}: expected a list of strings")
+
+
+def _spore_sandbox(table: Table, home: Path) -> SporeSandbox:
+    _known(table, {"root", "profiles", "repositories"}, "spore_sandbox")
+    root = _path(table.get("root"), "spore_sandbox.root", home)
+    profiles = _table(table, "profiles")
+    repositories = _table(table, "repositories")
+    if not all(valid_name(name) for name in (*profiles, *repositories)):
+        raise ValueError("spore_sandbox: expected lowercase fleet profile and project names")
+    commands = {name: _strings(profiles, name) for name in profiles}
+    for name, command in commands.items():
+        if not command or not Path(command[0]).is_absolute() or WORKDIR not in command[1:]:
+            raise ValueError(
+                f"spore_sandbox.profiles.{name}: expected an absolute program and a {WORKDIR} word"
+            )
+    sources = {}
+    for project, value in repositories.items():
+        source = _text(value, f"spore_sandbox.repositories.{project}")
+        sources[project] = str(expand_home(source, home)) if source.startswith("~/") else source
+    return SporeSandbox(root, commands, sources)
 
 
 def _search(data: Table, key: str, default: tuple[str, ...], home: Path) -> tuple[Path, ...]:

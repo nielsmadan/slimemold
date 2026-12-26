@@ -34,8 +34,15 @@ def address(argv: tuple[str, ...]) -> tuple[Path, bool]:
 
 
 class CodexSpawner(PrivateTerminalSpawner):
-    def __init__(self, directory: Path, cwd: Path, env: Mapping[str, str]) -> None:
-        super().__init__(directory, cwd, env, "codex")
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: Mapping[str, str],
+        *,
+        managed: tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(directory, cwd, env, "codex", managed=managed)
 
     def __call__(self, argv: tuple[str, ...]) -> subprocess.Popen[bytes]:
         endpoint, terminal = address(argv)
@@ -43,7 +50,7 @@ class CodexSpawner(PrivateTerminalSpawner):
         sock = terminal_socket(endpoint)
         if os.path.lexists(sock):
             raise FileExistsError("private Codex terminal socket already exists")
-        command = (self._fleet, *argv[1:])
+        command = (*self._launcher, *argv[1:])
         if terminal:
             child = self._terminal(command, sock, Path(argv[3]).stem)
         else:

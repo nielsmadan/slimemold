@@ -293,7 +293,9 @@ def insert_terminal(db: sqlite3.Connection, attempt: str, terminal: TerminalWitn
     )
 
 
-def remember(directory: Path, attempt: str, terminal: TerminalWitness | None) -> OriginProgress:
+def remember(
+    directory: Path, attempt: str, terminal: TerminalWitness | None, *, failure: str | None = None
+) -> OriginProgress:
     process = terminal.native.generation() if terminal is not None else None
     with transaction(directory, initialize=False) as db:
         start = stored(db, attempt)
@@ -301,6 +303,11 @@ def remember(directory: Path, attempt: str, terminal: TerminalWitness | None) ->
             raise ValueError("missing original-session reservation")
         if process is not None and start.process not in (None, process):
             raise ValueError("original native process already recorded")
+        if failure is not None and start.process is None and start.failure is None:
+            db.execute(
+                "UPDATE attempt_origin_starts SET failure=? WHERE attempt_id=?", (failure, attempt)
+            )
+            return OriginProgress("failed", failure, None)
         if (
             terminal is not None
             and process is not None

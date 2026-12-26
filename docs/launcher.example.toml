@@ -48,6 +48,17 @@ forbid_caller_store = false
 [injector.env]
 EXAMPLE_REQUIRE_SECRETS = "1"
 
+# Uncomment these tables to confine specific dispatch profiles in full clones.
+# Create the checkout root with mode 0700, outside /tmp and $TMPDIR.
+# [spore_sandbox]
+# root = "~/example/worker-checkouts"
+#
+# [spore_sandbox.profiles]
+# pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--"]
+#
+# [spore_sandbox.repositories]
+# widgets = "https://git.example.test/team/widgets.git"
+
 # One table per harness you use. Every harness gets the homes of all of them, except Antigravity's.
 # A caller that names another home than this one is refused.
 [claude]

@@ -4,7 +4,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,6 +290,8 @@ def _antigravity_argv(
     launch: Invocation,
     initial: str | None,
     permanent_settings: Mapping[str, object] | None,
+    *,
+    sandboxed: bool,
 ) -> tuple[str, ...]:
     if launch.dispatched:
         if initial is None:
@@ -300,6 +302,7 @@ def _antigravity_argv(
             launch.model,
             "--effort",
             launch.effort,
+            *(("--settings", json.dumps({"enableTerminalSandbox": False})) if sandboxed else ()),
             "--prompt-interactive",
             initial,
         )
@@ -316,7 +319,14 @@ def _antigravity_argv(
     )
 
 
-def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str]) -> Never:
+def exec_antigravity(  # noqa: PLR0915
+    handoff: str,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    sandbox: tuple[str, ...] = (),
+    sandbox_exec: Callable[[Sequence[str], Mapping[str, str]], Never] | None = None,
+) -> Never:
     python = str(
         runtime_python(Path(sys.prefix), Path(__file__), isolated=bool(sys.flags.isolated))
     )
@@ -373,10 +383,15 @@ def exec_antigravity(handoff: str, args: Sequence[str], *, env: Mapping[str, str
         child.setdefault("XDG_CONFIG_HOME", str(account / ".config"))
         child.setdefault("XDG_DATA_HOME", str(account / ".local/share"))
     child[STARTUP_FILE] = str(slot)
-    argv = _antigravity_argv(launch, initial, permanent_settings)
+    argv = (
+        *sandbox,
+        *_antigravity_argv(launch, initial, permanent_settings, sandboxed=bool(sandbox)),
+    )
     try:
         if deadline is not None:
             deadline.remaining_ns()
+        if sandbox_exec is not None:
+            sandbox_exec(argv, child)
         os.execvpe(argv[0], argv, child)  # noqa: S606
     except (OSError, ValueError):
         with suppress(OSError):

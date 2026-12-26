@@ -25,6 +25,13 @@ native_entry = "/path/to/agy"
 
 The home must already exist, be canonical, owned by the caller and have mode 0700. Prepare it with the managed startup hook and the Antigravity spore settings. These settings do not register an Antigravity fleet agent or install a provider. The public `fleet-antigravity` alias must resolve to the pinned `launcher_source`, which defaults to `../fleet/launch` relative to the wrapper directory for legacy layouts. Set `python_image` or `native_image` explicitly when the respective entry execs into a different executable image. See [Antigravity worker wrappers](launcher.md#antigravity-worker-wrappers) for the installed core and exact inner argv. These pins are chosen by the operator, not inferred from a receipt. The configured `agy` entry must resolve on the launch PATH and the observer checks the actual image separately. Use the same private state and configuration roots for Slime Mold, Bellhop, Callboard and HooklineSinker.
 
+An Antigravity profile selected for sandboxing uses the managed launcher in the installed runtime.
+The observer still verifies the injected Python stage and the configured native image in the same
+process. Set `python_image` to the image of the installed runtime's interpreter if it differs
+from the configured bootstrap Python. The launcher passes `enableTerminalSandbox=false` through
+Antigravity's `--settings` option for that worker so its tools run under the outer policy.
+[Sandbox dispatched workers](launcher.md#sandbox-dispatched-workers)
+
 From the dispatching lead's bound session, use `--profile` as below when the fleet has no
 `spores/levels.toml`. For [dispatch by level](../README.md#spore-task-requests) use `--level`
 and give the level a single entry `google = "native-diagnosis"` for this profile.

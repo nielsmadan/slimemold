@@ -4,6 +4,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import tomllib
 from collections.abc import Callable, Mapping
@@ -30,6 +31,7 @@ from slimemold.runtime.layout import (
     with_approval,
 )
 from slimemold.scheduler.clock_io import JSON, child_environment
+from slimemold.spores import spore_sandbox
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
@@ -85,7 +87,11 @@ def native_spawn(_argv: tuple[str, ...]) -> Never:
 
 
 def native_observer(
-    directory: Path, settings: Settings, env: Mapping[str, str], endpoint: Path, wrapper: Path
+    directory: Path,
+    settings: Settings,
+    env: Mapping[str, str],
+    endpoint: Path,
+    worker: spore_sandbox.Worker | None,
 ) -> OriginObserver:
     config = settings.antigravity_spore
     if config is None:
@@ -102,25 +108,33 @@ def native_observer(
     ):
         if not program.is_file() or not os.access(program, os.X_OK):
             raise ValueError("expected executable Antigravity spore programs")
-    wrapper = wrapper.parent.resolve(strict=True) / wrapper.name
-    launcher = (config.launcher_source or wrapper.parent.parent / "fleet/launch").resolve(
-        strict=True
-    )
-    if wrapper.resolve(strict=True) != launcher:
-        raise ValueError("fleet-antigravity must resolve to the configured launcher source")
+    wrapper_dir = settings.wrapper_dir.resolve(strict=True)
+    if worker is not None:
+        launcher = Path(__file__).parents[1] / "launch.py"
+        command = worker.launcher(sys.executable, "antigravity")
+        cwd = worker.checkout.path
+    else:
+        wrapper = wrapper_dir / configured_wrapper(settings, "antigravity").name
+        launcher = (config.launcher_source or wrapper_dir.parent / "fleet/launch").resolve(
+            strict=True
+        )
+        if wrapper.resolve(strict=True) != launcher:
+            raise ValueError("fleet-antigravity must resolve to the configured launcher source")
+        command = (str(config.bootstrap_python), "-I", str(wrapper))
+        cwd = settings.default_cwd
     path = os.pathsep.join(part for part in env["PATH"].split(os.pathsep) if os.path.isabs(part))
-    path = os.pathsep.join((str(wrapper.parent), path))
+    path = os.pathsep.join((str(wrapper_dir), path))
     agy = shutil.which("agy", path=path)
     if agy is None or Path(agy).resolve(strict=True) != config.native_entry.resolve(strict=True):
         raise ValueError("Antigravity launch PATH does not resolve the configured agy entry")
     return OriginObserver(
         directory,
-        settings.default_cwd,
+        cwd,
         {**env, "PATH": path},
         endpoint,
         OriginProgram(
             launcher,
-            (str(config.bootstrap_python), "-I", str(wrapper)),
+            command,
             config.python_image,
             config.native_image,
             home,
@@ -137,9 +151,15 @@ def configured_wrapper(settings: Settings, harness: str) -> Path:
     return wrapper
 
 
-def prepare_role(directory: Path, root: Path, name: str) -> Path:
+def prepare_role(directory: Path, root: Path, name: str, checkout: Path | None = None) -> Path:
     layers = with_approval(root, (Path("AGENTS.md"), Path("spores/AGENTS.md")))
     prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
+    if checkout is not None:
+        prompt += (
+            f"\n\n# Assigned checkout\n\nYour task already starts in its own clone at {checkout}. "
+            "Use this clone for your task branch and all repository work. "
+            "This checkout fulfills the worktree setup requirement for this task."
+        )
     # Concurrent preparations may read different revisions of the role.
     revision = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     role = directory / "spores" / revision / f"{name}.md"
@@ -190,13 +210,32 @@ def require_native_start(settings: Settings) -> None:
         raise ValueError("unsupported spore start harness: antigravity (requires Darwin)")
 
 
+type Spawner = type[CodexSpawner | PiSpawner | ClaudeSpawner]
+
+
+def terminal_for(
+    harness: str, attempt: str, name: str, settings: Settings
+) -> tuple[Spawner | None, str]:
+    match harness:
+        case "codex":
+            return CodexSpawner, f"codex-{name}-{attempt[:8]}.tmux"
+        case "pi":
+            return PiSpawner, terminal_socket_name(name)
+        case "claude":
+            return ClaudeSpawner, claude_socket_name(name)
+        case "antigravity":
+            require_native_start(settings)
+            return None, f"agy-{attempt}.tmux"
+        case _:
+            raise ValueError(f"unsupported spore start harness: {harness}")
+
+
 def launcher_for(
     directory: Path, env: Mapping[str, str], request: Request, attempt: str
 ) -> FleetLauncher:
     config_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    settings = load_settings(
-        config_home / "slimemold/config.toml", account_home=service_policy.account_home(env)
-    )
+    account = service_policy.account_home(env)
+    settings = load_settings(config_home / "slimemold/config.toml", account_home=account)
     bellhop_config = config_home / "bellhop/config.toml"
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
@@ -205,27 +244,13 @@ def launcher_for(
     profile = usable_profile(root, request.profile, out)
     harness = profile.harness
     name = f"spore-{attempt}"
-    spawner: type[CodexSpawner | PiSpawner | ClaudeSpawner] | None
-    match harness:
-        case "codex":
-            spawner = CodexSpawner
-            socket_name = f"codex-{name}-{attempt[:8]}.tmux"
-        case "pi":
-            spawner = PiSpawner
-            socket_name = terminal_socket_name(name)
-        case "claude":
-            spawner = ClaudeSpawner
-            socket_name = claude_socket_name(name)
-        case "antigravity":
-            require_native_start(settings)
-            spawner = None
-            socket_name = f"agy-{attempt}.tmux"
-        case _:
-            raise ValueError(f"unsupported spore start harness: {harness}")
+    spawner, socket_name = terminal_for(harness, attempt, name, settings)
     home = settings.homes.get(harness)
     if spawner is not None and (home is None or not home.is_dir()):
         raise ValueError(f"expected a configured {harness.capitalize()} home")
-    wrapper = configured_wrapper(settings, harness)
+    worker = spore_sandbox.prepare(directory, settings.launcher_file, request, attempt, env)
+    if worker is None and spawner is not None:
+        configured_wrapper(settings, harness)
     runtime = runtime_directory(bellhop_config, env)
     endpoint = runtime / socket_name
     if len(os.fsencode(endpoint)) >= UNIX_PATH_BYTES:
@@ -242,12 +267,14 @@ def launcher_for(
     observer = None
     spawn: Callable[[tuple[str, ...]], subprocess.Popen[bytes]]
     if spawner is None:
-        observer = native_observer(directory, settings, launch_env, endpoint, wrapper)
+        observer = native_observer(directory, settings, launch_env, endpoint, worker)
         spawn = native_spawn
     else:
         launch_env[HOME_KEYS[harness]] = str(home)
-        spawn = spawner(directory, settings.default_cwd, launch_env)
-    role = prepare_role(directory, root, name)
+        managed = worker.launcher(sys.executable, harness) if worker is not None else None
+        cwd = worker.checkout.path if worker is not None else settings.default_cwd
+        spawn = spawner(directory, cwd, launch_env, managed=managed)
+    role = prepare_role(directory, root, name, worker.checkout.path if worker is not None else None)
     relay = export_relay(role, launch_env) if harness == "claude" else None
     return FleetLauncher(
         {request.profile: profile},
@@ -257,4 +284,5 @@ def launcher_for(
         relay,
         observe_origin=observer,
         origin_app_home=observer.app_home if observer is not None else None,
+        sandboxed=worker is not None,
     )

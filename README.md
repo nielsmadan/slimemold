@@ -218,7 +218,12 @@ pause_marker = "/etc/slimemold/paused"
 
 **The file** is `~/.config/slimemold/launcher.toml`. [The commented example](docs/launcher.example.toml) shows every key. It names the harness homes, the directories that go first on `PATH`, the command that injects secrets and the store it must read, the names of the required and optional secrets per harness, and fixed variables. It never holds a secret value. It must be a regular file with one hard link, and an unknown key is an error. The file and its folder must belong to you, to root or to the owner of the installed Slime Mold, and nobody else may write to them. To keep the agents of your account from changing how they start, let one of the other two own both, in a place your account cannot rename, and name the file with `--config`. Without an `[injector]` table the named secrets come from the caller's environment, so an installation without a secrets store works too.
 
-A launcher file kept elsewhere is named in the sync config, at its top level, for [the commands that start a fork](#fork-a-session). The wrappers do not read this key; they keep their `--config`.
+Dispatched workers can start under an installation's sandbox command in a dedicated clone.
+[Sandbox dispatched workers](docs/launcher.md#sandbox-dispatched-workers)
+
+Set `launcher_file` at the top level of the sync config when using a launcher file elsewhere.
+Fork and sandboxed worker starts use this file. Managed wrappers select their file with
+`--config`. [Fork a session](#fork-a-session)
 
 ```toml
 launcher_file = "/opt/example/launcher.toml"

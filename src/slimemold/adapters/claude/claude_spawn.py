@@ -39,8 +39,15 @@ def export_relay(role: Path, env: Mapping[str, str]) -> Path:
 
 
 class ClaudeSpawner(PrivateTerminalSpawner):
-    def __init__(self, directory: Path, cwd: Path, env: Mapping[str, str]) -> None:
-        super().__init__(directory, cwd, env, "claude")
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: Mapping[str, str],
+        *,
+        managed: tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(directory, cwd, env, "claude", managed=managed)
         self._runtime = Path(env["BELLHOP_RUNTIME_DIR"])
 
     def __call__(self, argv: tuple[str, ...]) -> subprocess.Popen[bytes]:
@@ -68,7 +75,7 @@ class ClaudeSpawner(PrivateTerminalSpawner):
                     "expected a fleet-claude launch with a native session ID and MCP config"
                 )
         child = self._terminal(
-            (self._fleet, *argv[1:]), self._runtime / terminal_socket_name(name), name
+            (*self._launcher, *argv[1:]), self._runtime / terminal_socket_name(name), name
         )
         Thread(target=child.wait, daemon=True).start()
         return child
