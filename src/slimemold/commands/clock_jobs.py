@@ -137,6 +137,7 @@ def recover_direct_messages(
             recipient_list.listed(config, sync),
             _common.scheduled(sync.schedule_file, dm_recovery.read_regular),
             as_clock=True,
+            journal=Journal(paths.state_dir),
         )
         if reason is not None:
             return reason
@@ -642,7 +643,14 @@ def deliver_copies(
 
     def gate(agent: str) -> alert_copies.Reach:
         current = recipient_list.listed(config, settings)
-        held = _poll_rounds.clock_send_gate(config, agent, current, jobs, as_clock=as_clock)
+        held = _poll_rounds.clock_send_gate(
+            config,
+            agent,
+            current,
+            jobs,
+            as_clock=as_clock,
+            journal=Journal(paths.state_dir),
+        )
         if held is not None and held not in unrung_for:
             return alert_copies.Reach("hold", held)
         return alert_copies.Reach("ring" if held is None and agent not in quiet else "store")

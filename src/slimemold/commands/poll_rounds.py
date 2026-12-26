@@ -62,6 +62,7 @@ from slimemold.scheduler.clock_io import (
     ServiceError,
     Services,
 )
+from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.nudge import (
     restart_near,
 )
@@ -607,20 +608,28 @@ def poll_send_gate(
     delivery: _common.PollDelivery, target: str | None, allowed: frozenset[str]
 ) -> str | None:
     sync = delivery.paths.config_home / "slimemold/config.toml"
-    reason = clock_send_gate(sync, target, allowed, delivery.jobs, as_clock=delivery.as_clock)
+    reason = clock_send_gate(
+        sync,
+        target,
+        allowed,
+        delivery.jobs,
+        as_clock=delivery.as_clock,
+        journal=Journal(delivery.paths.state_dir),
+    )
     if reason is not None or target is None:
         return reason
     under_way = restart_record.under_way(delivery.paths.state_dir, target, time.time())
     return "restart-window" if under_way else None
 
 
-def clock_send_gate(
+def clock_send_gate(  # noqa: PLR0913
     sync: Path,
     target: str | None,
     allowed: frozenset[str],
     jobs: Sequence[Job],
     *,
     as_clock: bool,
+    journal: Journal | None = None,
 ) -> str | None:
     if as_clock:
         policy = service_policy.installed_policy()
@@ -629,7 +638,7 @@ def clock_send_gate(
         allowed = allowed & recipient_list.ceiling(sync, policy)
     if target is None or target not in allowed:
         return "recipient-removed"
-    if restart_near(jobs, [target], time.time()):
+    if restart_near(jobs, [target], time.time(), journal=journal):
         return _common.RESTART_WINDOW
     return _common.provider_held(sync.parent, target)
 

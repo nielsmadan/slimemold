@@ -87,6 +87,7 @@ def run_tick(
         asked=partial(restart_record.open_slots, paths.state_dir),
         pacing=pace_notices.for_tick(config, paths.state_dir, services, settings),
         automatic=automatic,
+        attached=_common.attached_lookup(paths),
     )
     return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
 
@@ -114,7 +115,9 @@ def run_nudge(
                 settings.nudge,
                 services,
                 State.load(path),
-                restarting=_common.any_restarting(paths, jobs, settings.nudge.members, time.time()),
+                restarting=_common.any_restarting(
+                    paths, jobs, settings.nudge.members, time.time(), include_unissued_idle=True
+                ),
                 apply=args.apply,
                 attached_lookup=partial(attached_clients, binding_store(paths.env)),
             )

@@ -1888,3 +1888,90 @@ def test_an_agent_counts_as_attached_only_when_tmux_shows_a_client_on_its_bound_
         raise subprocess.TimeoutExpired(list(argv), 10)
 
     assert terminal.attached_agents(bound, silent) == frozenset()
+
+
+def test_attached_reason_checks_recent_client_activity_and_fails_closed(tmp_path: Path) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    now = 1_800_000_000
+    clock = lambda: float(now)  # noqa: E731
+    assert "bindings unavailable" in (terminal.attached_reason(db, "alder", "s1", now=clock) or "")
+
+    store(
+        db,
+        ("alder", "claude", "s1", "live", f"-S {MAIN} alder:%1", 100, None, STARTED),
+        ("birch", "codex", "s2", "live", f"-S {MAIN} birch:%2", 200, None, STARTED),
+        ("cedar", "pi", "s3", "live", None, 300, None, STARTED),
+        ("dusk", "pi", "s4", "live", "bad target", 400, None, STARTED),
+    )
+
+    def tmux(
+        panes_out: str, clients_out: str, *, panes_rc: int = 0, clients_rc: int = 0
+    ) -> terminal.Run:
+        def run(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+            assert list(argv[:3]) == ["tmux", "-S", MAIN]
+            if argv[3] == "list-panes":
+                return subprocess.CompletedProcess(list(argv), panes_rc, panes_out, "")
+            assert argv[3] == "list-clients"
+            return subprocess.CompletedProcess(list(argv), clients_rc, clients_out, "")
+
+        return run
+
+    # No client attached -> allowed to restart.
+    no_clients = tmux("%1 $1\n%2 $2\n", "")
+    assert terminal.attached_reason(db, "alder", "s1", no_clients, now=clock) is None
+    assert terminal.attached_reason(db, "cedar", "s3", no_clients, now=clock) is None
+
+    # Attached with old input (> 60 minutes) -> allowed to restart; fresh input -> terminal in use.
+    old = now - terminal.TERMINAL_ACTIVE_SECONDS - 1
+    fresh = now - 300
+    boundary = now - terminal.TERMINAL_ACTIVE_SECONDS
+    old_and_fresh = tmux("%1 $1\n%2 $2\n", f"$1 {old}\n$2 {fresh}\n")
+    assert terminal.attached_reason(db, "alder", "s1", old_and_fresh, now=clock) is None
+    assert (
+        terminal.attached_reason(db, "birch", "s2", old_and_fresh, now=clock) == "terminal in use"
+    )
+
+    # Exact 60-minute boundary still counts as in use; client on unrelated session does not.
+    at_boundary = tmux("%1 $1\n%2 $2\n", f"$1 {boundary}\n$9 {now}\n")
+    assert terminal.attached_reason(db, "alder", "s1", at_boundary, now=clock) == "terminal in use"
+    assert terminal.attached_reason(db, "birch", "s2", at_boundary, now=clock) is None
+
+    # Two clients on the same session or linked/grouped sessions: one old, one fresh -> in use.
+    two_clients = tmux("%1 $1\n%2 $2\n%2 $3\n", f"$1 {old}\n$1 {fresh}\n$2 {old}\n$3 {fresh}\n")
+    assert terminal.attached_reason(db, "alder", "s1", two_clients, now=clock) == "terminal in use"
+    assert terminal.attached_reason(db, "birch", "s2", two_clients, now=clock) == "terminal in use"
+
+    # Binding / target errors fail closed.
+    assert "unrecognized tmux target" in (
+        terminal.attached_reason(db, "dusk", "s4", no_clients, now=clock) or ""
+    )
+    assert "live binding not found" in (
+        terminal.attached_reason(db, "missing", "s1", no_clients, now=clock) or ""
+    )
+    assert "binding session changed" in (
+        terminal.attached_reason(db, "birch", "other", no_clients, now=clock) or ""
+    )
+
+    # Missing pane, malformed output, non-zero exit, and timeouts all fail closed.
+    assert "tmux pane not listed" in (
+        terminal.attached_reason(db, "birch", "s2", tmux("%1 $1\n", ""), now=clock) or ""
+    )
+    assert "listed panes in an unexpected form" in (
+        terminal.attached_reason(db, "birch", "s2", tmux("bad line\n", ""), now=clock) or ""
+    )
+    assert "listed clients in an unexpected form" in (
+        terminal.attached_reason(db, "birch", "s2", tmux("%2 $2\n", "$2 not-a-number\n"), now=clock)
+        or ""
+    )
+    assert "exited 1" in (
+        terminal.attached_reason(db, "birch", "s2", tmux("%2 $2\n", "", clients_rc=1), now=clock)
+        or ""
+    )
+    assert "exited 1" in (
+        terminal.attached_reason(db, "birch", "s2", tmux("", "", panes_rc=1), now=clock) or ""
+    )
+
+    def timed_out(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        raise subprocess.TimeoutExpired(list(argv), 10)
+
+    assert "timed out" in (terminal.attached_reason(db, "birch", "s2", timed_out, now=clock) or "")

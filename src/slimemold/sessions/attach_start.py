@@ -7,7 +7,7 @@ from slimemold.config.service_policy import StartDecision
 from slimemold.fleet_cycle.cycle_record import plain
 from slimemold.fleet_cycle.cycle_start import LOOK_ERRORS, Requester, request_reply
 from slimemold.scheduler.clock_io import Snapshot
-from slimemold.scheduler.journal import Journal
+from slimemold.scheduler.journal import Journal, issued
 from slimemold.scheduler.schedule import Job
 from slimemold.scheduler.tick import JOB_ERRORS, Teardown, choose, unfinished_restart
 from slimemold.sessions.terminal import Place, Ready, Verified
@@ -78,6 +78,7 @@ def clock_due(
         (job, slot)
         for job in mine
         if (slot := choose(job, journal, now, localtime, restart)) is not None
+        and not (job.action == "restart" and job.only_idle and not issued(journal.pending(slot)))
     ]
     if not due:
         return None

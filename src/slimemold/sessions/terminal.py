@@ -45,7 +45,10 @@ NOT_RUNNING, UNKNOWN = "not running", "unknown"
 CHANGED, UNCHECKED = "changed while you chose", "could not be checked again"
 PANE_FORMAT = "#{pane_id} #{pane_pid} #{session_id} #{session_name}"
 ATTACHED_FORMAT = "#{pane_id} #{session_attached}"
+PANE_SESSIONS_FORMAT = "#{pane_id} #{session_id}"
+CLIENT_ACTIVITY_FORMAT = "#{session_id} #{client_activity}"
 ATTACHED_FIELDS = 2
+TERMINAL_ACTIVE_SECONDS = 60 * 60
 CLOSED = "closed"
 KEPT = "kept"
 Run = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
@@ -431,6 +434,93 @@ def panes_at(sockets: Iterable[str], run: Run) -> tuple[dict[str, Listed], list[
         {socket: panes for socket, (panes, _) in read.items()},
         [problem for _, problem in read.values() if problem],
     )
+
+
+def tmux_lines(socket: str, argv: Sequence[str], run: Run) -> tuple[list[str] | None, str | None]:
+    try:
+        result = run(["tmux", "-S", socket, *argv])
+    except subprocess.TimeoutExpired:
+        return None, f"tmux probe timed out on {socket}"
+    except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+        return None, f"tmux on {socket} unavailable: {exc}"
+    if result.returncode != 0:
+        return None, f"tmux on {socket} exited {result.returncode}"
+    return result.stdout.splitlines(), None
+
+
+def pane_sessions(socket: str, run: Run) -> tuple[dict[str, set[str]] | None, str | None]:
+    lines, problem = tmux_lines(socket, ("list-panes", "-a", "-F", PANE_SESSIONS_FORMAT), run)
+    if lines is None:
+        return None, problem
+    sessions: dict[str, set[str]] = {}
+    for line in lines:
+        parts = line.split()
+        if (
+            len(parts) != ATTACHED_FIELDS
+            or not re.fullmatch(r"%[0-9]+", parts[0])
+            or not re.fullmatch(r"\$[0-9]+", parts[1])
+        ):
+            return None, f"tmux on {socket} listed panes in an unexpected form"
+        sessions.setdefault(parts[0], set()).add(parts[1])
+    return sessions, None
+
+
+def client_activities(socket: str, run: Run) -> tuple[list[tuple[str, int]] | None, str | None]:
+    lines, problem = tmux_lines(socket, ("list-clients", "-F", CLIENT_ACTIVITY_FORMAT), run)
+    if lines is None:
+        return None, problem
+    clients: list[tuple[str, int]] = []
+    for line in lines:
+        parts = line.split()
+        if (
+            len(parts) != ATTACHED_FIELDS
+            or not re.fullmatch(r"\$[0-9]+", parts[0])
+            or not parts[1].isascii()
+            or not parts[1].isdigit()
+        ):
+            return None, f"tmux on {socket} listed clients in an unexpected form"
+        clients.append((parts[0], int(parts[1])))
+    return clients, None
+
+
+def target_attachment(raw_target: object, probe: Run, now: float) -> str | None:
+    if raw_target is None:
+        return None
+    place = target(raw_target)
+    if place is None:
+        return "terminal state unreadable: unrecognized tmux target"
+    sessions, problem = pane_sessions(place.socket, probe)
+    if sessions is None:
+        return f"terminal state unreadable: {problem}"
+    holding = sessions.get(place.pane)
+    if not holding:
+        return "terminal state unknown: tmux pane not listed"
+    clients, problem = client_activities(place.socket, probe)
+    if clients is None:
+        return f"terminal state unreadable: {problem}"
+    active = any(
+        sid in holding and now - activity <= TERMINAL_ACTIVE_SECONDS for sid, activity in clients
+    )
+    return "terminal in use" if active else None
+
+
+def attached_reason(
+    store: Path,
+    agent: str,
+    session_id: str,
+    run: Run | None = None,
+    now: Callable[[], float] = time.time,
+) -> str | None:
+    try:
+        _, found = live_rows(store)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"terminal state unreadable: bindings unavailable ({exc})"
+    line = next((row for row in found if row[0] == agent), None)
+    if line is None:
+        return "terminal state unknown: live binding not found"
+    if line[2] != session_id:
+        return "terminal state unknown: binding session changed"
+    return target_attachment(line[3], command if run is None else run, now())
 
 
 def attached_panes(socket: str, run: Run) -> frozenset[str]:

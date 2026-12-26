@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from slimemold.runtime.layout import valid_name
+from slimemold.scheduler.journal import Journal, issued
 from slimemold.scheduler.schedule import RECOVERY_MINUTES, WINDOW, Job, candidates
 
 BODY = (
@@ -104,14 +105,44 @@ def members_from(sessions: Iterable[Mapping[str, object]], names: Sequence[str])
     ]
 
 
-def restart_near(
+def idle_restart_near(
+    job: Job,
+    now: float,
+    localtime: Callable[[float], datetime],
+    journal: Journal | None,
+    *,
+    include_unissued: bool,
+) -> bool:
+    if include_unissued:
+        for slot in candidates(job, now, localtime):
+            if journal is None or not journal.settled(slot):
+                return True
+    if journal is None:
+        return False
+    for slot in candidates(job, now, localtime, past=WINDOW + RECOVERY_MINUTES):
+        if journal.fired(slot):
+            continue
+        try:
+            if issued(journal.pending(slot)):
+                return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def restart_near(  # noqa: PLR0913
     jobs: Iterable[Job],
     names: Sequence[str],
     now: float,
     localtime: Callable[[float], datetime] = datetime.fromtimestamp,
+    *,
+    journal: Journal | None = None,
+    include_unissued_idle: bool = False,
 ) -> bool:
     return any(
-        next(candidates(j, now, localtime, past=WINDOW + RECOVERY_MINUTES), None) is not None
+        idle_restart_near(j, now, localtime, journal, include_unissued=include_unissued_idle)
+        if j.only_idle
+        else next(candidates(j, now, localtime, past=WINDOW + RECOVERY_MINUTES), None) is not None
         for j in jobs
         if j.action == "restart" and j.agent in names
     )

@@ -193,9 +193,16 @@ def daily(time: str, days: tuple[int, ...] = ()) -> str:
 
 
 def schedule_rows(agent: Agent) -> list[str]:
-    rows = []
+    rows: list[dict[str, object]] = []
     if agent.restart is not None:
-        rows.append({"agent": agent.name, "action": "restart", "cron": daily(agent.restart)})
+        row: dict[str, object] = {
+            "agent": agent.name,
+            "action": "restart",
+            "cron": daily(agent.restart),
+        }
+        if agent.restart_only_idle:
+            row["only_idle"] = True
+        rows.append(row)
     if agent.keepalive:
         rows.append({"agent": agent.name, "action": "launch", "cron": "*/30 * * * *"})
     if agent.wake is not None:

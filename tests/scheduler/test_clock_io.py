@@ -40,9 +40,15 @@ def listing(binding: JSON | None, harness: str = "pi") -> JSON:
 
 def test_live_view_needs_both_session_id_and_reachable_route() -> None:
     bound = listing({"state": "live", "session_id": "old", "cause": "manual"})
-    own = {"agent": "test", "session_id": "old", "reachable": True}
+    own = {"agent": "test", "session_id": "old", "reachable": True, "phase": "idle"}
     actual = snapshot("test", bound, {"sessions": [own]})
-    assert (actual.live, actual.cause, actual.seen) == ("old", "manual", frozenset({"old"}))
+    assert (actual.live, actual.cause, actual.seen, actual.phase) == (
+        "old",
+        "manual",
+        frozenset({"old"}),
+        "idle",
+    )
+    assert snapshot("test", bound, {"sessions": [{**own, "phase": 1}]}).phase is None
     assert snapshot("test", bound, {"sessions": [{**own, "reachable": False}]}).blocked
     assert snapshot("test", listing(None), {"sessions": [own]}).blocked
     with pytest.raises(ValueError, match="not configured"):

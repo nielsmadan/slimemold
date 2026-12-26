@@ -25,7 +25,7 @@ from slimemold.scheduler.nudge import (
     restart_near,
     trigger_id,
 )
-from slimemold.scheduler.schedule import Cron, Job
+from slimemold.scheduler.schedule import Cron, Job, Slot
 
 SETTINGS = NudgeSettings(("enki", "brigid", "lu-ban"), idle_minutes=15, max_backoff_minutes=60)
 NOW = 1_000_000.0
@@ -191,6 +191,45 @@ def test_finds_a_restart_slot_in_its_window_or_recovery_time() -> None:
     assert restart_near([job], ("enki",), four + 20 * MINUTE, utc)
     assert not restart_near([job], ("enki",), four + 40 * MINUTE, utc)
     assert not restart_near([job], ("brigid",), four, utc)
+
+
+def test_only_idle_restart_near_holds_poll_only_after_notice_and_nudge_during_window(
+    tmp_path: Path,
+) -> None:
+    utc = lambda t: datetime.fromtimestamp(t, UTC)  # noqa: E731
+    job = Job("lead", "restart", Cron.parse("0 4 * * *"), only_idle=True)
+    four = datetime(2026, 12, 11, 4, 0, tzinfo=UTC).timestamp()
+    journal = Journal(tmp_path / "clock")
+    slot = Slot(job, int(four // 60), utc)
+
+    # Before notice: poll is not held; nudge is held only during the slot window.
+    assert not restart_near([job], ("lead",), four, utc, journal=journal)
+    assert not restart_near([job], ("lead",), four + 20 * MINUTE, utc, journal=journal)
+    assert restart_near([job], ("lead",), four, utc, journal=journal, include_unissued_idle=True)
+    assert not restart_near(
+        [job], ("lead",), four + 20 * MINUTE, utc, journal=journal, include_unissued_idle=True
+    )
+
+    # Settled as skipped: neither poll nor nudge is held.
+    journal.skip(slot, "not running")
+    assert not restart_near(
+        [job], ("lead",), four, utc, journal=journal, include_unissued_idle=True
+    )
+
+    # Issued notice: both poll and nudge are held through window and recovery until fired.
+    journal.withdraw_skip(slot)
+    journal.save(slot, Intent("restart", "old-session", True, "cb_0123456789ab"))
+    assert restart_near([job], ("lead",), four, utc, journal=journal)
+    assert restart_near([job], ("lead",), four + 20 * MINUTE, utc, journal=journal)
+    assert restart_near(
+        [job], ("lead",), four + 20 * MINUTE, utc, journal=journal, include_unissued_idle=True
+    )
+
+    journal.finish(slot, "new-session")
+    assert not restart_near([job], ("lead",), four + 20 * MINUTE, utc, journal=journal)
+    assert not restart_near(
+        [job], ("lead",), four, utc, journal=journal, include_unissued_idle=True
+    )
 
 
 @pytest.mark.parametrize(
