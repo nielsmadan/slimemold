@@ -7,8 +7,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -29,6 +29,8 @@ class Reason(Enum):
     NOT_RUNNING = "the agent has no live session"
     NOT_CLAUDE = "the agent is not running on Claude Code"
     NOT_PI = "the agent is not running on Pi"
+    NOT_CODEX = "the agent is not running on Codex"
+    COMPRESSED_PART = "a part of the conversation is compressed, which cannot be copied yet"
     UNVERIFIED = "the live session could not be verified"
     REPORTER_PROBLEMS = (
         "hooklinesinker reported problems, so the session cannot be verified; "
@@ -88,6 +90,54 @@ class Tracker(Protocol):
     def cut(self) -> Cut: ...
 
 
+class PartTracker(Protocol):
+    def enter_part(self, index: int, *, final: bool) -> None: ...
+    def follow(self, row: terminal.Record, size: int, sha256: Callable[[], str]) -> None: ...
+    def cut(self) -> Cut: ...
+
+
+@dataclass(frozen=True)
+class SingleTracker:
+    inner: Tracker
+
+    def enter_part(self, index: int, *, final: bool) -> None:
+        pass
+
+    def follow(self, row: terminal.Record, size: int, sha256: Callable[[], str]) -> None:
+        self.inner.follow(row, size, sha256)
+
+    def cut(self) -> Cut:
+        return self.inner.cut()
+
+
+@dataclass(frozen=True)
+class Part:
+    path: Path
+    opened: os.stat_result
+    source: BinaryIO
+    limit: int | None = None
+
+
+@dataclass(frozen=True)
+class CopiedPart:
+    path: Path
+    opened: os.stat_result
+    read: int
+    copied: int
+    sha256: str
+
+
+class SessionHarness(Protocol):
+    @property
+    def name(self) -> str: ...
+    @property
+    def wrong_harness(self) -> Reason: ...
+    @property
+    def transcript_message(self) -> str: ...
+    @property
+    def require_transcript_path(self) -> bool: ...
+
+
 @dataclass(frozen=True)
 class Harness:
     name: str
@@ -99,7 +149,53 @@ class Harness:
     tracker: Callable[[Live], Tracker]
 
 
-def live_session(agent: str, env: Mapping[str, str], run: terminal.Run, harness: Harness) -> Live:
+@dataclass(frozen=True)
+class MultiHarness[State]:
+    name: str
+    wrong_harness: Reason
+    transcript_message: str
+    require_transcript_path: bool
+    max_bytes: int
+    open_parts: Callable[
+        [Live, Path, Mapping[str, str], Callable[[str, Path], None], ExitStack],
+        tuple[Sequence[Part], State],
+    ]
+    tracker: Callable[[Live, State], PartTracker]
+    verify_unchanged: Callable[[Live, Path, Mapping[str, str], State], None]
+
+
+def _as_multi(harness: Harness) -> MultiHarness[None]:
+    def open_single(
+        live: Live,
+        home: Path,
+        _env: Mapping[str, str],
+        allow: Callable[[str, Path], None],
+        stack: ExitStack,
+    ) -> tuple[Sequence[Part], None]:
+        path = harness.locate_transcript(live, home)
+        allow(live.session_id, path)
+        try:
+            source = stack.enter_context(open_regular(path))
+            opened = os.fstat(source.fileno())
+        except OSError:
+            raise Refused(Reason.TRANSCRIPT_PATH, message=harness.transcript_message) from None
+        return (Part(path, opened, source),), None
+
+    return MultiHarness(
+        name=harness.name,
+        wrong_harness=harness.wrong_harness,
+        transcript_message=harness.transcript_message,
+        require_transcript_path=harness.require_transcript_path,
+        max_bytes=harness.max_bytes,
+        open_parts=open_single,
+        tracker=lambda live, _state: SingleTracker(harness.tracker(live)),
+        verify_unchanged=lambda _live, _home, _env, _state: None,
+    )
+
+
+def live_session(
+    agent: str, env: Mapping[str, str], run: terminal.Run, harness: SessionHarness
+) -> Live:
     try:
         bound = terminal.bound_sessions(binding_store(env))
     except (OSError, ValueError, sqlite3.Error):
@@ -136,7 +232,7 @@ def live_session(agent: str, env: Mapping[str, str], run: terminal.Run, harness:
 
 
 def require_same_session(
-    agent: str, env: Mapping[str, str], run: terminal.Run, before: Live, harness: Harness
+    agent: str, env: Mapping[str, str], run: terminal.Run, before: Live, harness: SessionHarness
 ) -> None:
     try:
         now = live_session(agent, env, run, harness)
@@ -188,10 +284,52 @@ def parsed(line: bytes) -> dict[str, object] | None:
     return row if isinstance(row, dict) else None
 
 
-def copy_through_cut(source: BinaryIO, out: BinaryIO, tracker: Tracker, max_bytes: int) -> Cut:
-    digest = hashlib.sha256()
-    size = 0
-    while line := source.readline(max_bytes + 1):
+def _copy_older_part(  # noqa: PLR0913
+    part: Part,
+    out: BinaryIO,
+    *,
+    tracker: PartTracker,
+    total_digest: "hashlib._Hash",
+    size: int,
+    max_bytes: int,
+) -> tuple[int, CopiedPart]:
+    limit = part.limit
+    if limit is None:
+        raise Refused(Reason.BROKEN_CHAIN)
+    if size + limit > max_bytes:
+        raise Refused(Reason.TOO_LARGE)
+    part.source.seek(0)
+    part_digest = hashlib.sha256()
+    remaining = limit
+    while remaining > 0:
+        line = part.source.readline(remaining)
+        if not line or not line.endswith(b"\n"):
+            raise Refused(Reason.BROKEN_CHAIN)
+        if (row := parsed(line)) is None:
+            raise Refused(Reason.UNREADABLE_ROW)
+        remaining -= len(line)
+        size += len(line)
+        out.write(line)
+        total_digest.update(line)
+        part_digest.update(line)
+        tracker.follow(row, size, total_digest.hexdigest)
+    return size, CopiedPart(part.path, part.opened, limit, limit, part_digest.hexdigest())
+
+
+def _copy_final_part(  # noqa: PLR0913
+    part: Part,
+    out: BinaryIO,
+    *,
+    tracker: PartTracker,
+    total_digest: "hashlib._Hash",
+    part_start: int,
+    max_bytes: int,
+) -> tuple[Cut, CopiedPart]:
+    part.source.seek(0)
+    part_digest = hashlib.sha256()
+    part_digests: dict[int, str] = {}
+    size = part_start
+    while line := part.source.readline(max_bytes + 1):
         if len(line) > max_bytes:
             raise Refused(Reason.TOO_LARGE)
         if not line.endswith(b"\n"):
@@ -201,18 +339,64 @@ def copy_through_cut(source: BinaryIO, out: BinaryIO, tracker: Tracker, max_byte
         size += len(line)
         if size <= max_bytes:
             out.write(line)
-            digest.update(line)
-        tracker.follow(row, size, digest.hexdigest)
+            total_digest.update(line)
+            part_digest.update(line)
+
+        def snapshot(at: int = size) -> str:
+            if at <= max_bytes:
+                part_digests[at] = part_digest.hexdigest()
+            return total_digest.hexdigest()
+
+        tracker.follow(row, size, snapshot)
     cut = tracker.cut()
+    if cut.size > max_bytes:
+        raise Refused(Reason.TOO_LARGE)
+    if cut.size < part_start or cut.size not in part_digests:
+        raise Refused(Reason.BROKEN_CHAIN)
     out.truncate(cut.size)
-    return cut
+    copied = CopiedPart(
+        part.path,
+        part.opened,
+        part.source.tell(),
+        cut.size - part_start,
+        part_digests[cut.size],
+    )
+    return cut, copied
 
 
-def still_holds(path: Path, opened: os.stat_result, read: int, cut: Cut) -> bool:
+def copy_through_cut(
+    parts: Sequence[Part], out: BinaryIO, tracker: PartTracker, max_bytes: int
+) -> tuple[Cut, list[CopiedPart]]:
+    if not parts or parts[-1].limit is not None:
+        raise Refused(Reason.BROKEN_CHAIN)
+    total_digest = hashlib.sha256()
+    size = 0
+    copied: list[CopiedPart] = []
+    last = len(parts) - 1
+    for index, part in enumerate(parts[:-1]):
+        tracker.enter_part(index, final=False)
+        size, done = _copy_older_part(
+            part, out, tracker=tracker, total_digest=total_digest, size=size, max_bytes=max_bytes
+        )
+        copied.append(done)
+    tracker.enter_part(last, final=True)
+    cut, final_done = _copy_final_part(
+        parts[last],
+        out,
+        tracker=tracker,
+        total_digest=total_digest,
+        part_start=size,
+        max_bytes=max_bytes,
+    )
+    copied.append(final_done)
+    return cut, copied
+
+
+def still_holds(item: CopiedPart) -> bool:
     digest = hashlib.sha256()
-    left = cut.size
+    left = item.copied
     try:
-        with open_regular(path) as again:
+        with open_regular(item.path) as again:
             now = os.fstat(again.fileno())
             while left and (chunk := again.read(min(CHUNK_BYTES, left))):
                 digest.update(chunk)
@@ -220,9 +404,10 @@ def still_holds(path: Path, opened: os.stat_result, read: int, cut: Cut) -> bool
     except OSError:
         return False
     return (
-        (now.st_dev, now.st_ino) == (opened.st_dev, opened.st_ino)
-        and now.st_size >= max(read, opened.st_size)
-        and digest.hexdigest() == cut.sha256
+        left == 0
+        and (now.st_dev, now.st_ino) == (item.opened.st_dev, item.opened.st_ino)
+        and now.st_size >= max(item.read, item.opened.st_size)
+        and digest.hexdigest() == item.sha256
     )
 
 
@@ -240,20 +425,37 @@ def drop_inherited_access(folder: Path) -> None:
         )
 
 
-def seal(source: BinaryIO, copy: Path, tracker: Tracker, max_bytes: int) -> Cut:
+def seal(
+    parts: Sequence[Part], copy: Path, tracker: PartTracker, max_bytes: int
+) -> tuple[Cut, list[CopiedPart]]:
     fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as out:
-        cut = copy_through_cut(source, out, tracker, max_bytes)
+        cut, copied = copy_through_cut(parts, out, tracker, max_bytes)
         os.fchmod(out.fileno(), 0o400)
-    return cut
+    return cut, copied
 
 
 # `homes` is every harness home: the transcript must be in homes[harness.name], `parent` in none.
-def capture(  # noqa: PLR0913
+def capture[State](  # noqa: PLR0913
     agent: str,
     parent: Path,
     homes: Mapping[str, Path],
-    harness: Harness,
+    harness: Harness | MultiHarness[State],
+    *,
+    env: Mapping[str, str],
+    run: terminal.Run,
+    allow: Callable[[str, Path], None],
+) -> Capture:
+    if isinstance(harness, Harness):
+        return _capture(agent, parent, homes, _as_multi(harness), env=env, run=run, allow=allow)
+    return _capture(agent, parent, homes, harness, env=env, run=run, allow=allow)
+
+
+def _capture[State](  # noqa: PLR0913
+    agent: str,
+    parent: Path,
+    homes: Mapping[str, Path],
+    harness: MultiHarness[State],
     *,
     env: Mapping[str, str],
     run: terminal.Run,
@@ -261,14 +463,8 @@ def capture(  # noqa: PLR0913
 ) -> Capture:
     live = live_session(agent, env, run, harness)
     spot = destination(parent, homes.values())
-    path = harness.locate_transcript(live, homes[harness.name])
-    allow(live.session_id, path)
-    try:
-        source = open_regular(path)
-    except OSError:
-        raise Refused(Reason.TRANSCRIPT_PATH, message=harness.transcript_message) from None
-    with source:
-        opened = os.fstat(source.fileno())
+    with ExitStack() as stack:
+        parts, state = harness.open_parts(live, homes[harness.name], env, allow, stack)
         try:
             copy = Path(tempfile.mkdtemp(prefix="slimemold-fork-", dir=spot)) / COPY_NAME
         except OSError:
@@ -276,11 +472,12 @@ def capture(  # noqa: PLR0913
         try:
             try:
                 drop_inherited_access(copy.parent)
-                cut = seal(source, copy, harness.tracker(live), harness.max_bytes)
+                cut, copied = seal(parts, copy, harness.tracker(live, state), harness.max_bytes)
             except (OSError, subprocess.SubprocessError):
                 raise Refused(Reason.COPY_FAILED) from None
-            if not still_holds(path, opened, source.tell(), cut):
+            if not all(still_holds(item) for item in copied):
                 raise Refused(Reason.TRANSCRIPT_CHANGED)
+            harness.verify_unchanged(live, homes[harness.name], env, state)
             require_same_session(agent, env, run, live, harness)
         except BaseException:
             remove(copy)
