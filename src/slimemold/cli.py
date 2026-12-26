@@ -55,6 +55,9 @@ from slimemold import (
     launch_retention,
     leftover_alerts,
     leftover_coverage,
+    pace,
+    pace_cli,
+    pace_config,
     poll_idle,
     poll_memory,
     poll_stale,
@@ -312,7 +315,7 @@ def add_work(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") ->
     parser.add_argument(
         "--config",
         type=Path,
-        help="sync config, with poll.toml and work.toml beside it (interactive only)",
+        help="sync config, with poll.toml, work.toml and pace.toml beside it (interactive only)",
     )
     parser.add_argument("--state-dir", type=Path, help="clock state directory")
 
@@ -484,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_dispatch(commands)
     for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
+    pace_cli.add_parsers(commands, config_home)
     provider_plan.add_parsers(commands, config_home)
     add_poll(commands, config_home)
     add_waiting(commands)
@@ -949,6 +953,25 @@ type ClockCommand = Callable[
 ]
 
 
+def service_usage(paths: ClockPaths) -> None:
+    config = paths.config_home / "slimemold"
+    usage_cli.schedule_refresh(
+        config / usage_config.CONFIG, paths.state_dir, home=paths.home, env=paths.env
+    )
+    try:
+        pacing = pace_config.load_settings(config / pace_config.CONFIG)
+        if pacing is not None:
+            pace.refresh(
+                paths.state_dir,
+                pacing,
+                paths.env,
+                time.time,
+                report=lambda exc: to_stderr(json.dumps(error_event("pace", exc))),
+            )
+    except (OSError, ValueError, RecursionError) as exc:
+        to_stderr(json.dumps(error_event("pace", exc)))
+
+
 def run_clock(args: argparse.Namespace) -> int:
     paths = clock_paths(args)
     store = paths.state_dir / NAME
@@ -1003,12 +1026,7 @@ def run_clock(args: argparse.Namespace) -> int:
         and install_error is None
         and policy_error is None
     ):
-        usage_cli.schedule_refresh(
-            paths.config_home / "slimemold" / usage_config.CONFIG,
-            paths.state_dir,
-            home=paths.home,
-            env=paths.env,
-        )
+        service_usage(paths)
     if args.as_clock and args.command == "nudge" and not run.failure and install_error is None:
         now = int(time.time())
         before = now - RETENTION
@@ -1344,6 +1362,7 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
         return
     if after is None:
         save_position(position, latest_seq(store))
+        deliver_pace_alerts(paths, room, BATCH, deadline)
         return
     top = latest_seq(store)
     page = finished_after(store, after)
@@ -1366,7 +1385,26 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     if len(due) <= BATCH and end > after:
         save_position(position, end)
     if len(due) < BATCH:
-        deliver_leftover_alerts(paths, room, BATCH - len(due), deadline, faults)
+        slots = deliver_pace_alerts(paths, room, BATCH - len(due), deadline)
+        if slots:
+            deliver_leftover_alerts(paths, room, slots, deadline, faults)
+
+
+def deliver_pace_alerts(paths: ClockPaths, room: str, slots: int, deadline: float) -> int:
+    try:
+        pending = pace.pending(
+            paths.config_home / "slimemold" / pace_config.CONFIG, paths.state_dir, time.time()
+        )
+        for alert in pending[:slots]:
+            timeout = alert_time_left(deadline)
+            if timeout <= 0:
+                return 0
+            deliver_one_alert(paths, room, alert, timeout=timeout)
+            pace.delivered(paths.state_dir, alert)
+            slots -= 1
+    except (OSError, ValueError, RecursionError) as exc:
+        to_stderr(json.dumps(error_event("pace", exc)))
+    return slots
 
 
 def deliver_leftover_alerts(
@@ -5102,6 +5140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pulls": lambda: run_pulls(args),
         "waiting": lambda: run_waiting(args),
         "work": lambda: run_work(args),
+        "pace": lambda: pace_cli.run(args, clock_state_dir(args.state_dir), time.time()),
         "dispatch": lambda: run_dispatch(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),

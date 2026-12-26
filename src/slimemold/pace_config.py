@@ -1,0 +1,117 @@
+import math
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import time
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from slimemold import task_list
+from slimemold.files import read_file
+from slimemold.layout import daily_time, required_string
+from slimemold.provider_record import valid_provider
+
+CONFIG = "pace.toml"
+COMMAND = ("rl", "usage", "limits", "--json")
+PERCENT = 100
+
+
+@dataclass(frozen=True)
+class Subscription:
+    provider: str
+    account: str
+    weekly: str
+    slow: float = 0
+    stop: float = -14
+    short: str | None = None
+    short_limit: float = 90
+
+
+@dataclass(frozen=True)
+class Settings:
+    subscriptions: Mapping[str, Subscription]
+    zone: ZoneInfo
+    day_start: time = time(5)
+    max_age_minutes: int = 60
+    alert_after_minutes: int = 60
+    command: tuple[str, ...] = COMMAND
+
+
+def number(data: Mapping[str, object], key: str, default: float) -> float:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{key}: expected a finite number")
+    return float(value)
+
+
+def subscription(name: str, data: object) -> Subscription:
+    if (
+        not valid_provider(name)
+        or not isinstance(data, dict)
+        or data.keys() - {"provider", "account", "weekly", "slow", "stop", "short", "short_limit"}
+    ):
+        raise ValueError("invalid subscription settings")
+    weekly = required_string(data, "weekly")
+    short = required_string(data, "short") if "short" in data else None
+    slow, stop = number(data, "slow", 0), number(data, "stop", -14)
+    limit = number(data, "short_limit", 90)
+    if stop > slow:
+        raise ValueError(f"{name}: stop must be at or below slow")
+    if short == weekly and not weekly.endswith("*"):
+        raise ValueError(f"{name}: use distinct window keys or a shared prefix ending in *")
+    if ("short_limit" in data and short is None) or not 0 <= limit <= PERCENT:
+        raise ValueError(f"{name}: expected a short window and a limit from 0 to 100")
+    return Subscription(
+        required_string(data, "provider"),
+        required_string(data, "account"),
+        weekly,
+        slow,
+        stop,
+        short,
+        limit,
+    )
+
+
+def parse_settings(text: str) -> Settings:
+    data = tomllib.loads(text)
+    if data.keys() - {
+        "command",
+        "zone",
+        "day_start",
+        "max_age_minutes",
+        "alert_after_minutes",
+        "subscriptions",
+    }:
+        raise ValueError("unknown keys in pace config")
+    rows = data.get("subscriptions")
+    if not isinstance(rows, dict) or not rows:
+        raise ValueError("pace config requires [subscriptions.NAME]")
+    age = data.get("max_age_minutes", 60)
+    if type(age) is not int or age < 1:
+        raise ValueError("max_age_minutes must be a positive whole number")
+    alert_after = data.get("alert_after_minutes", age)
+    if type(alert_after) is not int or alert_after < age:
+        raise ValueError("alert_after_minutes must be a whole number at least max_age_minutes")
+    try:
+        zone = ZoneInfo(required_string(data, "zone") if "zone" in data else "UTC")
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ValueError("zone: expected an IANA time zone name") from exc
+    return Settings(
+        {name: subscription(name, row) for name, row in rows.items()},
+        zone,
+        time.fromisoformat(daily_time(data, "day_start") or "05:00"),
+        age,
+        alert_after,
+        task_list.argv(data["command"], "command: expected a list of words")
+        if "command" in data
+        else COMMAND,
+    )
+
+
+def load_settings(path: Path) -> Settings | None:
+    raw = read_file(path, 64 * 1024, follow=True)
+    if raw is None:
+        if path.is_symlink():
+            raise ValueError("pace config link leads to no file")
+        return None
+    return parse_settings(raw.decode())

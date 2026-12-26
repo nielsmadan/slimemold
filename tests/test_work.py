@@ -16,6 +16,8 @@ from dispatch_fixture import Worker, finish_worker, ready_worker
 from slimemold import (
     cli,
     clock_install,
+    pace,
+    pace_config,
     pull_list,
     service_policy,
     stale_pulls,
@@ -385,6 +387,7 @@ def test_the_whole_document_with_all_four_sources(
             "snoozed": [],
         },
         "providers": {"status": "ok", "out": [], "moved": {}, "waiting": []},
+        "subscriptions": None,
     }
     assert rows[14]["waiting_for"] == {"kind": "maintainer", "who": "keeper"}
     assert list(document["owners"][2]["pulls"][0]) == ["repo", *listing[0]]
@@ -396,6 +399,22 @@ def files(root: Path) -> dict[str, tuple[int, int]]:
         for path in root.rglob("*")
         if path.is_file()
     }
+
+
+def test_work_shows_the_same_saved_subscriptions_as_pace(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = fleet.root / pace_config.CONFIG
+    config.write_text(
+        '[subscriptions.blue]\nprovider = "example"\naccount = "team"\nweekly = "week"\n'
+    )
+    pace.set_pin(fleet.state, "blue", pace.Pin("slow", NOW + 60))
+    result = fleet.run(capsys)
+    assert main(["pace", "--config", str(config), "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)["subscriptions"]
+    assert result["subscriptions"] == listed
+    assert listed[0]["pinned_until"] == NOW + 60
+    assert listed[0]["known"] is False
 
 
 def test_the_command_writes_nothing(

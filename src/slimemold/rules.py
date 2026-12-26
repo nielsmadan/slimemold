@@ -14,6 +14,7 @@ from uuid import uuid4
 from slimemold import (
     alert_copies,
     digest,
+    pace_config,
     poll,
     poll_stalled,
     recipient_list,
@@ -67,6 +68,7 @@ KINDS = {
     alert_copies.CONFIG: route_reader(alert_copies.load_agents, frozenset),
     "alerts.toml": route_reader(load_room),
     "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
+    pace_config.CONFIG: route_reader(pace_config.load_settings),
     "poll.toml": route_reader(poll.load_settings, poll_agents),
     recipient_list.CONFIG: route_reader(recipient_list.load),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
@@ -335,7 +337,12 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
         # A dangling recipient list or work config is damaged, not absent, so its first bytes go in early.
         early = {
             name: plan.after[name]
-            for name in (recipient_list.CONFIG, usage_config.CONFIG, work.CONFIG)
+            for name in (
+                recipient_list.CONFIG,
+                pace_config.CONFIG,
+                usage_config.CONFIG,
+                work.CONFIG,
+            )
             if name in plan.links
         }
         bridge = generation(store, {**early, **plan.before}, old)

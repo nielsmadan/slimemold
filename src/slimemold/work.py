@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from slimemold import dispatch, task_list, terminal
+from slimemold import dispatch, pace, pace_config, task_list, terminal
 from slimemold.attempt_snapshot import inventory, snapshot_query
 from slimemold.clock_io import JSON
 from slimemold.files import read_file
@@ -587,8 +587,19 @@ def report(  # noqa: PLR0913
     )
     skipped = [name for name in configured if name in agent_names]
     days = config.stale_after_days if config else None
+    result = document(owners, sources, skipped, days, now, clock_unseen=clock_unseen)
+    try:
+        pacing = pace_config.load_settings(config_dir / pace_config.CONFIG)
+        subscriptions = pace.subscriptions(state_dir, pacing, now)
+    except (OSError, ValueError, RecursionError):
+        subscriptions = None
+        result["warnings"] = [
+            *warnings(sources, skipped, clock_unseen=clock_unseen),
+            "The subscription settings could not be read.",
+        ]
     return {
-        **document(owners, sources, skipped, days, now, clock_unseen=clock_unseen),
+        **result,
         "waiting_for_maintainer": waiting(),
         "providers": outage_object(config_dir, now),
+        "subscriptions": subscriptions,
     }
