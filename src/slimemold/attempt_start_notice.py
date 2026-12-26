@@ -218,7 +218,7 @@ def _send_pinned(
         return False, None
 
 
-def _ended(db: sqlite3.Connection, attempt: str) -> bool:
+def attempt_ended(db: sqlite3.Connection, attempt: str) -> bool:
     if attempt_drop.dropped(db, attempt) or retirement_record.requested(db, attempt):
         return True
     if attempt_finish.origin_finish_receipt(db, attempt) is not None:
@@ -241,7 +241,7 @@ def send_start_notice(  # noqa: PLR0913
 ) -> bool:
     try:
         with transaction(directory, initialize=False, read_only=True) as db:
-            if notice_sent(db, attempt) or _ended(db, attempt):
+            if notice_sent(db, attempt) or attempt_ended(db, attempt):
                 return True
             body = notice_body(stored_engine(db, attempt))
         sent, mid = (

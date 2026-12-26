@@ -13,7 +13,7 @@ from typing import Never
 
 from slimemold import provider_out, provider_record, service_policy
 from slimemold.attempt_origin import require_private_directory
-from slimemold.attempt_readiness import rejected_push
+from slimemold.attempt_readiness import rejected_push, session_command
 from slimemold.attempt_start import FleetLauncher
 from slimemold.claude_spawn import ClaudeSpawner, export_relay
 from slimemold.claude_spawn import terminal_socket_name as claude_socket_name
@@ -62,6 +62,8 @@ def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
 
 
 def native_command(env: Mapping[str, str], args: tuple[str, ...], timeout: float) -> JSON:
+    if args[:3] == ("hooklinesinker", "sessions", "retain"):
+        return session_command(args, env=child_environment(env), timeout=timeout)
     deadline = time.monotonic() + timeout
     return read_report(
         args,

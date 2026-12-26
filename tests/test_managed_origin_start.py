@@ -74,6 +74,8 @@ class Site:
         self.transcript.write_text('{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE"}\n')
         self.receipt_id = f"bh_{uuid4().hex[:12]}"
         self.sends: list[tuple[str, ...]] = []
+        self.binding_id = f"binding-{uuid4().hex}"
+        self.retained: list[str] = []
         self.reported_root = self.session
         self.hls_reads = 0
         self.activity: JSON = {"event": "PreInvocation", "phase": "working"}
@@ -194,6 +196,14 @@ class Site:
                     ]
                 }
             case "hooklinesinker", "sessions":
+                if len(args) == 5 and args[2] == "retain" and args[4] == "--json":
+                    self.retained.append(args[3])
+                    return {
+                        "protocol": 1,
+                        "bindingId": args[3],
+                        "retained": True,
+                        "problems": [],
+                    }
                 self.hls_reads += 1
                 if self.swap_root_after is not None and self.hls_reads > self.swap_root_after:
                     self.reported_root = str(uuid4())
@@ -203,6 +213,7 @@ class Site:
                     "sessions": [
                         self.activity
                         | {
+                            "bindingId": self.binding_id,
                             "agent": "antigravity",
                             "running": True,
                             "remoteHost": None,

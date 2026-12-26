@@ -193,16 +193,34 @@ def rejected_push(reply: JSON) -> bool:
     )
 
 
+RETAIN_TIMEOUT = 4.0
+
+
+def retain_refusal(reply: JSON) -> bool:
+    return (
+        type(reply.get("protocol")) is int
+        and reply["protocol"] == 1
+        and isinstance(reply.get("bindingId"), str)
+        and reply.get("retained") is False
+        and isinstance(reply.get("problems"), list)
+    )
+
+
 def session_command(
-    args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float = 12
+    args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float | None = None
 ) -> JSON:
+    limit = (
+        timeout
+        if timeout is not None
+        else (RETAIN_TIMEOUT if args[:3] == ("hooklinesinker", "sessions", "retain") else 12.0)
+    )
     result = subprocess.run(
         args,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        timeout=limit,
         check=False,
     )
     if result.returncode:
@@ -210,6 +228,11 @@ def session_command(
             with suppress(json.JSONDecodeError):
                 reply = json.loads(result.stdout)
                 if isinstance(reply, dict) and rejected_push(reply):
+                    return reply
+        if result.returncode == 1 and args[:3] == ("hooklinesinker", "sessions", "retain"):
+            with suppress(json.JSONDecodeError):
+                reply = json.loads(result.stdout)
+                if isinstance(reply, dict) and retain_refusal(reply):
                     return reply
         result.check_returncode()
     try:

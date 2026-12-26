@@ -2550,6 +2550,8 @@ def _spore_start_output(progress: attempt_start.StartupProgress) -> tuple[str, s
         state, detail, session = status.state, status.detail, status.session
     if progress.notice_failed:
         detail = f"{detail}; worker was not told to begin, write to it"
+    if progress.retain_failed:
+        detail = f"{detail}; session was not retained ({progress.retain_failed})"
     return state, detail, session
 
 
