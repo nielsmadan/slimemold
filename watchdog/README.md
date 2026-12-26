@@ -8,8 +8,8 @@ Every `poll_interval_secs` the watchdog runs Slime Mold's `--version`. A version
 
 1. **Self-check.** It runs `selfcheck --json` at that poll, cut off after `selfcheck_deadline_secs`. A failed check, or a self-check that cannot start, times out, exits with a code other than 0 or 1, or prints no document, is a failure. A self-check it cannot judge runs again at the next poll.
 2. **Health window.** For `window_secs` after the deploy it runs `health --json` at every poll. Reaching `failed_runs_for_rollback` failed job runs, or `missed_slots_for_rollback` missed scheduler slots, in the window is a failure. Both default to 1 and can be at most 100. A run counts once by its job and start time, however many polls report it and whether launchd or Slime Mold reported it, so a failure followed by a successful run still counts. The alert names only the runs that reached the threshold, so a job that goes on failing raises it once. A job with no successful run for more than two of its intervals is reported as well, whatever failed before.
-3. **Verdict.** A failed check alerts and names the last version that passed, if there is one. A window that ends without failure promotes the current version to last good.
-4. **Afterwards.** It goes on reading `health --json` at every poll until the next version. A job that is unhealthy for any reason, such as a clock that has stopped, and a missed steward restart still alert. They no longer change the verdict or the last good version.
+3. **Verdict.** A failed check alerts and names the last version that passed, if there is one. A window that ends without failure promotes the current version to last good. After a pause, that waits until the clock has run again.
+4. **Afterwards.** It goes on reading `health --json` at every poll until the next version, whatever the self-check and the verdict were. A job that is unhealthy for any reason, such as a clock that has stopped, and a missed steward restart still alert. They no longer change the verdict or the last good version.
 
 A commit build prints its version as `X.Y.Z+COMMIT` (`0.2.0+af23184a7120`) and is a deploy of its own, checked and judged like a release.
 
@@ -41,7 +41,7 @@ Alerts go to the log and, when `commands.alert` is set, to that command as one J
 | `pinned_failure` | A version is failing while pinned; there is no second rollback |
 | `cant_judge` | The watchdog cannot judge the deploy, cannot read the installed version, or cannot work at all (`version` is `null` in the last two) |
 
-`version` and `target` are `null` when they do not apply. A health issue is reported once until it clears or changes; a restart miss is reported once per slot in the deploy window. Changing elapsed time in a stale job's message does not raise a new alert. An alert whose command failed is raised again at the next poll if the problem still exists. After a pause, a job has three of its intervals to run again before it is reported. Rate-limiting belongs to whatever receives the alerts.
+`version` and `target` are `null` when they do not apply. A health issue is reported once until it clears or changes; a restart miss is reported once per slot in the deploy window. Changing elapsed time in a stale job's message does not raise a new alert. A job that recovers and fails again is reported again. An alert whose command failed is raised again at the next poll if the problem still exists; the alerts that were accepted are not repeated. After a pause, a job has three of its intervals to run again before it is reported. Rate-limiting belongs to whatever receives the alerts.
 
 ## Kill switch
 

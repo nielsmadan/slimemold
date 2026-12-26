@@ -30,16 +30,21 @@ pub fn run(config: &Config) -> ! {
             }
             Err(err) => {
                 log(now, &format!("error: {err}"));
-                if let Some(failure) = error_alert(last_error.as_deref(), &err) {
-                    for line in alert(config, &failure, now).log {
-                        log(now, &line);
-                    }
-                }
-                last_error = Some(err);
+                last_error = report_error(config, last_error.as_deref(), err, now);
             }
         }
         thread::sleep(config.poll_interval());
     }
+}
+
+// Returns the error once its alert is delivered, so that an undelivered one is raised again.
+pub fn report_error(config: &Config, last: Option<&str>, err: String, now: i64) -> Option<String> {
+    let delivered = error_alert(last, &err).is_none_or(|failure| {
+        let done = alert(config, &failure, now);
+        done.log.iter().for_each(|line| log(now, line));
+        done.delivered
+    });
+    delivered.then_some(err)
 }
 
 fn error_alert(last: Option<&str>, err: &str) -> Option<Alert> {
@@ -84,15 +89,15 @@ pub fn step(config: &Config, now: i64) -> Result<Report, String> {
         }
     };
     save(&locked, &locked.state, &state)?;
-    let performed: Vec<Performed> = recovery
-        .iter()
-        .chain(&actions)
-        .map(|action| perform(config, action, now))
-        .collect();
-    if performed.iter().any(|done| !done.delivered) {
-        save(&locked, &state, &verdict::unreported(&state, &locked.state))?;
+    let mut reported = state.clone();
+    for action in recovery.iter().chain(&actions) {
+        let done = perform(config, action, now);
+        if !done.delivered {
+            reported = verdict::unreported(&reported, action);
+        }
+        log.extend(done.log);
     }
-    log.extend(performed.into_iter().flat_map(|done| done.log));
+    save(&locked, &state, &reported)?;
     Ok(Report { verdict, log })
 }
 
@@ -159,7 +164,9 @@ fn perform(config: &Config, action: &Action, now: i64) -> Performed {
             log: vec![message.clone()],
             delivered: true,
         },
-        Action::Alert(alert_) => alert(config, alert_, now),
+        Action::Alert(raised) | Action::HealthAlert { alert: raised, .. } => {
+            alert(config, raised, now)
+        }
     }
 }
 

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use common::{DAY, DEPLOYED, Fake, fixture, state};
 use serde_json::{Value, json};
-use watchdog::daemon::step;
+use watchdog::daemon::{report_error, step};
 use watchdog::killswitch;
 use watchdog::store::Store;
 use watchdog::verdict::{Outcome, Pin, SelfCheckResult, Span, Stage, Verdict};
@@ -83,6 +83,7 @@ fn a_failed_self_check_alerts_without_running_the_legacy_rollback_command() {
     let config = fake.config();
     fake.set_version("0.2.0");
     fake.selfcheck("0.2.0", "selfcheck_fail", 1);
+    fake.health("0.2.0", "health_ok", 0);
 
     let report = step(&config, DEPLOYED).unwrap();
     assert!(matches!(report.verdict, Verdict::Withheld { ref to, .. } if to == "0.1.0"));
@@ -132,6 +133,7 @@ fn a_failing_deploy_involving_a_commit_build_leaves_the_install_unchanged() {
         let config = fake.config();
         fake.set_version(bad);
         fake.selfcheck(bad, "selfcheck_fail", 1);
+        fake.health(bad, "health_ok", 0);
 
         let report = step(&config, DEPLOYED).unwrap();
         assert!(
@@ -385,6 +387,193 @@ fn a_clock_gets_time_to_run_after_a_pause() {
 }
 
 #[test]
+fn a_clock_is_watched_whatever_the_self_check_said() {
+    for (fixture_name, code) in [("selfcheck_fail", 1), ("selfcheck_unknown_schema", 0)] {
+        let fake = Fake::new("0.2.0");
+        fake.selfcheck("0.2.0", fixture_name, code);
+        watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+        assert_eq!(alert_messages(&fake).len(), 1, "{fixture_name}");
+        let failed = DEPLOYED + 300;
+        watch(&fake, failed + 10, DEPLOYED, &[failed]);
+        watch(&fake, failed + 300, failed + 200, &[failed]);
+        let stopped = DEPLOYED + 3 * DAY;
+        watch(&fake, stopped + 900, stopped, &[]);
+        watch(&fake, stopped + 1_200, stopped, &[]);
+        assert_eq!(
+            alert_messages(&fake)[1..],
+            [
+                "0.2.0: job clock-tick is unhealthy: launchd reports exit 1",
+                STOPPED
+            ],
+            "{fixture_name}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_run_after_the_window_of_a_failed_deploy_alerts() {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    let first = DEPLOYED + 300;
+    watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+    watch(&fake, first + 10, DEPLOYED, &[first]);
+    watch(&fake, first + 300, first + 200, &[first]);
+    assert_eq!(alert_messages(&fake).len(), 1);
+    let now = DEPLOYED + 3 * DAY;
+    watch(&fake, now, now - 400, &[now - 100]);
+    assert_eq!(
+        alert_messages(&fake)[1..],
+        ["0.2.0: job clock-tick is unhealthy: launchd reports exit 1"]
+    );
+}
+
+#[test]
+fn an_old_failed_run_does_not_hide_a_clock_that_never_succeeded() {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    for now in [DEPLOYED, DEPLOYED + 300, DEPLOYED + DAY + 300] {
+        let mut report = clock_report(now, DEPLOYED - 7_200, &[DEPLOYED - 3_600]);
+        report["jobs"][0]["last_success_at"] = Value::Null;
+        health_report(&fake, "0.2.0", &report, 1);
+        let verdict = step(&fake.config(), now).unwrap().verdict;
+        assert!(matches!(verdict, Verdict::CantJudge { .. }), "{verdict:?}");
+    }
+    assert_eq!(alert_messages(&fake), [STOPPED]);
+    assert_eq!(state(&fake).last_good, None);
+}
+
+#[test]
+fn a_deploy_passes_only_once_the_clock_runs_again_after_a_pause() {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    let config = fake.config();
+    let paused = DEPLOYED + DAY - 300;
+    watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+    watch(&fake, paused - 100, paused - 200, &[]);
+    killswitch::pause(&config, "niels", None, paused).unwrap();
+    let seen = paused + 3_600;
+    watch(&fake, seen, paused - 200, &[]);
+    killswitch::resume(&config).unwrap();
+    for now in [seen + 300, seen + 600, seen + 900] {
+        assert_eq!(watch(&fake, now, paused - 200, &[]), Verdict::HealthySoFar);
+    }
+    watch(&fake, seen + 1_200, paused - 200, &[]);
+    assert_eq!(alert_messages(&fake), [STOPPED]);
+    assert_eq!(state(&fake).last_good, None);
+    let verdict = watch(&fake, seen + 1_500, seen + 1_400, &[]);
+    assert_eq!(verdict, Verdict::Passed);
+}
+
+fn two_jobs(fake: &Fake, now: i64, stopped: &[&str]) {
+    let jobs: Vec<Value> = ["clock-tick", "clock-nudge"]
+        .iter()
+        .map(|name| {
+            let success = if stopped.contains(name) {
+                now - 900
+            } else {
+                now - 100
+            };
+            let mut job = clock_report(now, success, &[])["jobs"][0].clone();
+            job["name"] = json!(name);
+            job
+        })
+        .collect();
+    let mut report = clock_report(now, now, &[]);
+    report["jobs"] = json!(jobs);
+    health_report(fake, "0.2.0", &report, i32::from(!stopped.is_empty()));
+    step(&fake.config(), now).unwrap();
+}
+
+#[test]
+fn an_undelivered_alert_keeps_no_trace_of_an_earlier_one() {
+    let fake = passed_deploy();
+    let sender = fs::read_to_string(fake.path("alert")).unwrap();
+    let start = DEPLOYED + 3 * DAY;
+    two_jobs(&fake, start, &["clock-tick"]);
+    fake.write_script("alert", "#!/bin/sh\nexit 1\n");
+    two_jobs(&fake, start + 300, &["clock-nudge"]);
+    fake.write_script("alert", &sender);
+    two_jobs(&fake, start + 600, &["clock-tick"]);
+    two_jobs(&fake, start + 900, &["clock-tick"]);
+    assert_eq!(alert_messages(&fake), [STOPPED, STOPPED]);
+}
+
+#[test]
+fn an_undelivered_alert_does_not_repeat_a_delivered_one() {
+    let fake = passed_deploy();
+    let sender = fs::read_to_string(fake.path("alert")).unwrap();
+    let start = DEPLOYED + 3 * DAY;
+    two_jobs(&fake, start, &["clock-tick"]);
+    fake.write_script("alert", "#!/bin/sh\nexit 1\n");
+    two_jobs(&fake, start + 300, &["clock-tick", "clock-nudge"]);
+    fake.write_script("alert", &sender);
+    two_jobs(&fake, start + 600, &["clock-tick", "clock-nudge"]);
+    assert_eq!(
+        alert_messages(&fake),
+        [
+            STOPPED,
+            "0.2.0: job clock-nudge is unhealthy: no successful run"
+        ]
+    );
+}
+
+#[test]
+fn only_the_undelivered_one_of_two_alerts_is_raised_again() {
+    for refused in ["failed job runs", "is unhealthy"] {
+        let fake = Fake::new("0.2.0");
+        fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+        watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+        let sender = fs::read_to_string(fake.path("alert")).unwrap();
+        fake.write_script(
+            "alert",
+            &format!(
+                "#!/bin/sh\ntext=$(cat)\ncase \"$text\" in *'{refused}'*) exit 1 ;; esac\nprintf '%s\\n' \"$text\" >> '{}'\n",
+                fake.path("alerts.log").display()
+            ),
+        );
+        let poll = |count: i64| {
+            watch(
+                &fake,
+                DEPLOYED + 900 + 300 * count,
+                DEPLOYED,
+                &[DEPLOYED + 300],
+            );
+        };
+        (0..5).for_each(poll);
+        assert_eq!(alert_messages(&fake).len(), 1, "{refused}");
+        fake.write_script("alert", &sender);
+        (5..8).for_each(poll);
+        let messages = alert_messages(&fake);
+        assert_eq!(messages.len(), 2, "{refused}");
+        assert!(messages[1].contains(refused), "{messages:?}");
+    }
+}
+
+#[test]
+fn an_error_of_the_watchdog_is_raised_until_it_is_delivered() {
+    let fake = Fake::new("0.2.0");
+    let config = fake.config();
+    let sender = fs::read_to_string(fake.path("alert")).unwrap();
+    let report = |last: Option<String>| {
+        report_error(
+            &config,
+            last.as_deref(),
+            "state.json: denied".into(),
+            DEPLOYED,
+        )
+    };
+    fake.write_script("alert", "#!/bin/sh\nexit 1\n");
+    let refused = report(None);
+    fake.write_script("alert", &sender);
+    let delivered = report(refused);
+    report(delivered);
+    assert_eq!(
+        alert_messages(&fake),
+        ["the watchdog cannot work: state.json: denied"]
+    );
+}
+
+#[test]
 fn an_undelivered_alert_is_raised_again_while_it_holds() {
     for recovers in [false, true] {
         let fake = passed_deploy();
@@ -477,6 +666,7 @@ fn a_deploy_while_paused_is_checked_after_resume() {
     killswitch::pause(&config, "niels", None, DEPLOYED - 10).unwrap();
     fake.set_version("0.2.0");
     fake.selfcheck("0.2.0", "selfcheck_fail", 1);
+    fake.health("0.2.0", "health_ok", 0);
 
     assert_eq!(
         step(&config, DEPLOYED).unwrap().verdict,
