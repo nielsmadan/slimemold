@@ -876,6 +876,46 @@ A pin sets the level to `ok`, `slow` or `stop` until the given time in `zone`. I
 
 Older builds ignore `pace.toml`, `pace.json` and `pace.lock`. Their rules installer refuses a commit holding `rules/pace.toml` or a manifest listing it. To keep rules installable, remove the file from the definitions repository and the installed link beside the sync config, then run `slimemold sync --rules-commit FULL_COMMIT_ID` on this build until it reports `pace.toml: forgotten` before rolling back.
 
+### Notices and scheduled launches
+
+Add `[notices]` to `pace.toml` to tell running agents on the [recipient list](#the-recipient-list)
+when their subscription changes level. Name subscriptions as in `strengths.toml`, for example
+`openai` for Codex. An empty table enables the default messages. This example
+also leaves one agent out of pacing and holds one monitor's scheduled launches at `stop`.
+
+```toml
+[notices]
+slow = "Work on normal or high priority tasks, or assist others."
+stop = "Work on high priority tasks only and pass assistance to others when possible."
+ok = "Resume work at any priority."
+exempt = ["relay-example"]
+skip_at_stop = ["monitor-example"]
+```
+
+All keys are optional. The three text settings follow the subscription, its level, the difference
+from its weekly share in percentage points, and the next share increase or reset in the configured
+time zone. A pinned level gives the time the pin expires. A stale or missing figure leaves notices
+and scheduled launches alone unless a pin is active.
+
+The tick checks the live Bellhop binding. Claude Code, Codex and Antigravity give their provider
+through the running harness. For Pi the tick uses the same [provider history](#when-a-provider-runs-out)
+as `provider out`. It logs each reason it could not verify a session or its subscription once
+for that session while the reason persists. A new session at `slow` or `stop` is told on the
+first tick that sees it. A session that begins at `ok` is told on its first change. Bellhop delivers
+when that exact session is idle. The clock saves each transition in `pace-notices.json` in its state directory
+and retries failed delivery while the level still applies.
+
+A name in `exempt` gets no notices or launch holds. For `skip_at_stop`, the provider is the one
+in the agent's rendered launch entry. A scheduled `launch` slot with a known `stop` is recorded
+as `deferred` with that reason. It can still run if the hold clears within its usual window.
+
+Run `slimemold tick` to preview notices and holds. Applied ticks record notice delivery and held
+slots in `slimemold log`. A paused clock sends no notices.
+
+**Rolling back.** A build with pacing figures but without notices rejects the `[notices]` table.
+Remove the table from the installed rule before switching builds. The earlier build ignores
+`pace-notices.json`.
+
 ## Daily digest
 
 The clock can send one summary a day. It is off until `digest.toml` exists beside the sync config, written by hand or [installed from the definitions repository](#installing-clock-rules):

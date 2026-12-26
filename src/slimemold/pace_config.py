@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from slimemold import task_list
 from slimemold.files import read_file
 from slimemold.layout import daily_time, required_string
+from slimemold.pace_notice_config import Settings as NoticeSettings
+from slimemold.pace_notice_config import parse_notices
 from slimemold.provider_record import valid_provider
 
 CONFIG = "pace.toml"
@@ -35,6 +37,7 @@ class Settings:
     max_age_minutes: int = 60
     alert_after_minutes: int = 60
     command: tuple[str, ...] = COMMAND
+    notices: NoticeSettings | None = None
 
 
 def number(data: Mapping[str, object], key: str, default: float) -> float:
@@ -81,6 +84,7 @@ def parse_settings(text: str) -> Settings:
         "max_age_minutes",
         "alert_after_minutes",
         "subscriptions",
+        "notices",
     }:
         raise ValueError("unknown keys in pace config")
     rows = data.get("subscriptions")
@@ -105,6 +109,7 @@ def parse_settings(text: str) -> Settings:
         task_list.argv(data["command"], "command: expected a list of words")
         if "command" in data
         else COMMAND,
+        parse_notices(data["notices"]) if "notices" in data else None,
     )
 
 
