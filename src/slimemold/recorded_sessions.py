@@ -2,10 +2,8 @@ import os
 import re
 import sqlite3
 import subprocess
-import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +21,7 @@ from slimemold.launch_records import Kind
 from slimemold.launch_retention import SCAN_LIMIT
 from slimemold.layout import valid_name
 from slimemold.leftover_sessions import (
+    READ_ERRORS,
     Generation,
     LaunchKey,
     Member,
@@ -31,6 +30,7 @@ from slimemold.leftover_sessions import (
     native_home,
     native_session,
     positive_int,
+    retried,
 )
 from slimemold.self_exit import Process, processes
 
@@ -38,13 +38,10 @@ SPORE = re.compile(r"spore-([0-9a-f]{32})")
 SHUTDOWNS = "attempt_origin_shutdowns"
 # Every start opens a new session. True only for one that the agent's next start would reopen.
 RESUMES = False
-READ_TRIES = 3
-READ_WAIT = 0.2
 UNSURE = (
     "running and ended_at are null for every session not seen alive, because hooklinesinker could "
     "not answer in full; try again later"
 )
-READ_ERRORS = (OSError, TypeError, ValueError, RecursionError)
 
 type Key = tuple[str, str]
 type Outcome = Literal["open", "accepted", "dropped"]
@@ -215,14 +212,6 @@ def read_attempts(db: sqlite3.Connection | None) -> tuple[list[Attempt], list[st
         except (TypeError, ValueError) as exc:
             problems.append(f"dispatch attempt {printable(attempt)}: {printable(exc)}")
     return found, problems
-
-
-def retried[T](read: Callable[[], T]) -> T:
-    for _ in range(READ_TRIES - 1):
-        with suppress(*READ_ERRORS, sqlite3.Error):
-            return read()
-        time.sleep(READ_WAIT)
-    return read()
 
 
 def dispatched(directory: Path) -> tuple[list[Attempt], list[str]]:

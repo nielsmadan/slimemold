@@ -3,9 +3,10 @@ import re
 import sqlite3
 import stat
 import tempfile
+import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import islice
@@ -33,6 +34,9 @@ COPY_CHUNK = 1024 * 1024
 STARTUP_GRACE = 120
 FINISH_GRACE = 6 * 3600
 EXIT_GRACE = 5
+READ_TRIES = 3
+READ_WAIT = 0.2
+READ_ERRORS = (OSError, TypeError, ValueError, RecursionError)
 HARNESSES = frozenset(kind.harness for kind in Kind)
 
 
@@ -323,6 +327,14 @@ def read_bindings(path: Path, *, immutable: bool) -> dict[str, Binding]:
             harness, state, native_session(session), binding_generation(pid, stamp)
         )
     return current
+
+
+def retried[T](read: Callable[[], T]) -> T:
+    for _ in range(READ_TRIES - 1):
+        with suppress(*READ_ERRORS, sqlite3.Error):
+            return read()
+        time.sleep(READ_WAIT)
+    return read()
 
 
 @contextmanager

@@ -27,6 +27,7 @@ from slimemold.leftover_sessions import (
     StoreVersion,
     dispatch_attempt,
     readable_store,
+    retried,
     store_version,
 )
 from slimemold.self_exit import Process, ancestors, processes
@@ -1186,15 +1187,23 @@ def verified_unmanaged_target(
         raise ValueError(f"the session for {name!r} changed while checking; run it again")
     store = binding_store(env)
     try:
-        source, bound = binding_snapshot(store)
+        bound = retried(lambda: bound_sessions(store))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
     named = expected is None or expected.handle is not None
-    if (named and name in bound) or overlaps_binding(binding, bound):
+
+    def managed(bound: Mapping[str, Binding]) -> bool:
+        return (named and name in bound) or overlaps_binding(binding, bound)
+
+    if managed(bound):
         raise ValueError(f"{name!r} does not identify an unmanaged session")
     if native_place(name, binding, run) != chosen:
         raise ValueError(f"the tmux session for {name!r} changed while checking; run it again")
-    if not bindings_unchanged(store, source):
+    try:
+        now_managed = managed(retried(lambda: bound_sessions(store)))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError(f"cannot verify {name!r}: Bellhop bindings unavailable") from exc
+    if now_managed:
         raise ValueError(f"Bellhop bindings changed while checking {name!r}; run it again")
     return chosen
 
@@ -1208,10 +1217,10 @@ def unmanaged_target(
         raise ValueError(f"{name!r} {CHANGED}; run it again")
     if roster is None or route is None:
         raise ValueError(f"no session is named {name!r}")
-    if sum(other == route for other in roster.routes.values()) != 1:
+    if roster.sole_route(name) is None:
         raise ValueError(f"{name!r} does not have a unique Callboard route")
     chosen = verified_unmanaged_target(name, route, env, run, expected=expected)
-    if not roster.unchanged():
+    if not roster.still_routes(name):
         raise ValueError(f"Callboard handles changed while checking {name!r}; run it again")
     return chosen
 
