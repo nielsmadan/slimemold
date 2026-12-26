@@ -22,6 +22,7 @@ REAL_TOOLS = (
     "gh",
     "hooklinesinker",
     "pi",
+    "rl",
     "stagedoor",
 )
 

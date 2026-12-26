@@ -23,6 +23,7 @@ from slimemold import (
     stale_pulls,
     task_list,
     updates,
+    usage_config,
     work,
 )
 from slimemold.alerts import load_room
@@ -73,6 +74,9 @@ KINDS = {
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
     task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),
+    usage_config.CONFIG: route_reader(
+        lambda path: usage_config.load_settings(path, account_home=path.parent)
+    ),
     work.CONFIG: route_reader(work.settings),
 }
 
@@ -331,7 +335,7 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
         # A dangling recipient list or work config is damaged, not absent, so its first bytes go in early.
         early = {
             name: plan.after[name]
-            for name in (recipient_list.CONFIG, work.CONFIG)
+            for name in (recipient_list.CONFIG, usage_config.CONFIG, work.CONFIG)
             if name in plan.links
         }
         bridge = generation(store, {**early, **plan.before}, old)
