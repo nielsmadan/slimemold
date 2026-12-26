@@ -77,7 +77,7 @@ def test_claude_gets_its_command_and_environment(site: Installation) -> None:
     assert result.argv == [
         *host(site, "claude"),
         *("--model", "model", "--effort", "high"),
-        *("--append-system-prompt-file", str(site.prompt)),
+        *("--append-system-prompt-file", str(site.prompt), "--name", "tester"),
         *("--session-id", SESSION, "--mcp-config", str(site.relay), "--", MESSAGE),
     ]
     launch_id = result.env.pop("SLIMEMOLD_LAUNCH_ID")
@@ -141,9 +141,10 @@ def test_codex_ui_gets_no_secret_and_needs_no_injection(site: Installation) -> N
 def test_pi_loads_the_packaged_adapter_and_its_own_fixed_variables(site: Installation) -> None:
     result = site.launch("pi")
     adapter = next(site.runtime.glob("lib/python3.*/site-packages/slimemold/adapters/pi.ts"))
-    assert result.argv[-11:] == [
+    assert result.argv[-13:] == [
         *("-e", str(adapter), "--model", "provider/model", "--thinking", "high"),
-        *("--append-system-prompt", str(site.prompt), "--session-id", SESSION, MESSAGE),
+        *("--append-system-prompt", str(site.prompt), "--name", "tester"),
+        *("--session-id", SESSION, MESSAGE),
     ]
     result.env.pop("SLIMEMOLD_LAUNCH_ID")
     assert result.env == {

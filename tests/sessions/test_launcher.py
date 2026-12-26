@@ -107,6 +107,8 @@ def test_claude_gate_and_exact_relay(
         "high",
         "--append-system-prompt-file",
         str(prompt),
+        "--name",
+        "tester",
         *tail,
     )
     assert plan.prompt_file == prompt
@@ -118,6 +120,13 @@ def test_claude_gate_and_exact_relay(
     )
     assert second.argv[-4:] == tail[:4]
     assert second.identity_env[LAUNCH] != plan.identity_env[LAUNCH]
+
+
+def test_a_dispatched_claude_worker_starts_unnamed(tmp_path: Path, check: object) -> None:
+    prompt = prompt_file(tmp_path, dispatched=True)
+    tail = ("--session-id", SESSION, "--mcp-config", str(tmp_path / "relay.json"), "--", MESSAGE)
+    plan = launcher.prepare_launch("claude", ("model", "high", str(prompt), *tail), home=tmp_path)
+    assert plan.argv[-8:] == ("--append-system-prompt-file", str(prompt), *tail)
 
 
 @pytest.mark.parametrize("dispatched", [False, True])
@@ -139,6 +148,7 @@ def test_pi_preserves_exact_uuid_and_literal_tail(
         "max",
         "--append-system-prompt",
         str(prompt),
+        *(() if dispatched else ("--name", "tester")),
         *tail,
     )
     assert plan.native_session_id == UUID(SESSION)

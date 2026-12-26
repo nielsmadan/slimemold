@@ -35,6 +35,10 @@ the original session, never after a resume, a fork or a reload. A failed join be
 the worker. So does a missing `callboard`. A session without the two hints is left alone. What Codex does
 with its hint is up to a hook of the installation.
 
+A standing agent on Claude or Pi starts with `--name AGENT`, so its session shows the agent's name
+in the terminal and in session lists. A dispatched worker starts without a name, and so does
+Codex, whose command line takes none.
+
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
 session, there are three forms for a [forked session](../README.md#fork-a-session), each with no
