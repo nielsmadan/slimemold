@@ -50,7 +50,6 @@ from slimemold import (
     digest_tasks,
     dispatch_observation,
     dm_recovery,
-    failure_preview,
     fork_attach,
     fork_start,
     launch_retention,
@@ -408,27 +407,6 @@ def add_dispatch(commands: "argparse._SubParsersAction[argparse.ArgumentParser]"
     )
 
 
-def add_failure_preview(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
-    preview = commands.add_parser(
-        "failure-preview", help="inspect one clock failure without starting work"
-    )
-    preview.add_argument("kind", choices=("run", "restart", "health", "selfcheck"))
-    preview.add_argument(
-        "name", help="run ID, journal filename, or job/check name@document timestamp"
-    )
-    preview.add_argument("--evidence", type=Path, required=True)
-    preview.add_argument(
-        "--history", type=Path, required=True, help="history database for restart holds"
-    )
-    preview.add_argument("--state-dir", type=Path, required=True)
-    preview.add_argument(
-        "--version",
-        required=True,
-        dest="evidence_version",
-        help="expected health or self-check version",
-    )
-
-
 def add_sync(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
@@ -495,7 +473,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
-    add_failure_preview(commands)
     add_dispatch(commands)
     for module in (resource_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
@@ -2957,22 +2934,6 @@ def run_spore(args: argparse.Namespace) -> int:
     return commands[args.spore_action](args)
 
 
-def run_failure_preview(args: argparse.Namespace) -> int:
-    decision = service_policy.installed_start_decision()
-    result = failure_preview.preview(
-        args.kind,
-        args.name,
-        args.evidence,
-        args.history,
-        args.state_dir,
-        int(time.time()),
-        args.evidence_version,
-        decision,
-    )
-    print(json.dumps(result))
-    return 0
-
-
 def refuse_dispatch(profile: str) -> None:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     out = provider_record.load(config_home / "slimemold").active(time.time())
@@ -5055,7 +5016,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "waiting": lambda: run_waiting(args),
         "work": lambda: run_work(args),
         "dispatch": lambda: run_dispatch(args),
-        "failure-preview": lambda: run_failure_preview(args),
         "spore": lambda: run_spore(args),
         "resources": lambda: resource_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
