@@ -8,7 +8,7 @@ import subprocess
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -35,11 +35,13 @@ CAPTURES = "captures"
 OPERATIONS = "ringleader"
 LOCK = "attach.lock"
 SOURCE_BYTES = 1024 * 1024
-LOCK_SECONDS = 240.0
+LOCK_SECONDS = 420.0
 RINGLEADER_SECONDS = 180
+VERIFY_SECONDS = 180
 DISCARD_SECONDS = 30
 LONG_MINUTES = 120
 ENDINGS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+STOP_WAITS = ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0))
 READ_ERRORS = (OSError, ValueError, RecursionError)
 ANSWER_ERRORS = (*READ_ERRORS, subprocess.SubprocessError)
 
@@ -231,6 +233,25 @@ def captured(original: Original, file: LauncherFile, directory: Path, edges: Edg
         raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
 
 
+def stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    try:
+        for signum, wait in STOP_WAITS:
+            if process.poll() is not None:
+                return
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signum)
+            try:
+                process.wait(timeout=wait)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
 @dataclass(frozen=True)
 class Ringleader:
     program: str
@@ -260,6 +281,29 @@ class Ringleader:
         except ANSWER_ERRORS:
             return {}
 
+    def verify_args(self) -> tuple[str, ...]:
+        return ("doctor", "--verify-conversion", "claude", "--verified", str(self.verified))
+
+    def verify_command(self) -> str:
+        return shlex.join(("env", f"PATH={self.env['PATH']}", self.program, *self.verify_args()))
+
+    def verify(self, *, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        argv = (self.program, *self.verify_args())
+        with subprocess.Popen(
+            argv,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except BaseException:
+                stop_process_group(process)
+                raise
+            return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+
 
 def find_ringleader(
     tools: Tools, operations: Path, env: Mapping[str, str], path: str
@@ -275,27 +319,72 @@ def find_ringleader(
     return Ringleader(program, tools.verified, operations, {**child_environment(env), "PATH": path})
 
 
-def refusal_of(answer: Mapping[str, object], ringleader: Ringleader) -> str:
+def error_of(answer: Mapping[str, object]) -> tuple[str, str]:
     error = answer.get("error")
-    code, message = (
-        (str(error.get("code")), str(error.get("message"))) if isinstance(error, dict) else ("", "")
-    )
-    if code in UNVERIFIED_WRITER:
-        verify = (
-            *("env", f"PATH={ringleader.env['PATH']}", ringleader.program),
-            *("doctor", "--verify-conversion", "claude", "--verified", str(ringleader.verified)),
-        )
-        return (
-            "Ringleader has not verified the installed Claude Code; run `"
-            f"{shlex.join(verify)}` and try again"
-        )
+    if isinstance(error, dict):
+        return str(error.get("code", "")), str(error.get("message", ""))
+    return "", ""
+
+
+def refusal_of(answer: Mapping[str, object]) -> str:
+    code, message = error_of(answer)
     return f"Ringleader refused the copy ({printable(code)}): {printable(message)}"
 
 
-def forked(
+def verify_lines(data: bytes) -> list[str]:
+    return [
+        line.strip() for line in data.decode("utf-8", errors="replace").splitlines() if line.strip()
+    ]
+
+
+def verify_failure(done: subprocess.CompletedProcess[bytes]) -> str | None:
+    stdout = verify_lines(done.stdout)
+    if done.returncode == 0:
+        warnings = [text for line in stdout if line.startswith("! ") and (text := line[2:].strip())]
+        return printable(warnings[-1]) if warnings else None
+    for prefix in ("✖ ", "! ", "- ", "rl: "):
+        matched = [
+            text
+            for line in stdout
+            if line.startswith(prefix) and (text := line.removeprefix(prefix).strip())
+        ]
+        if matched:
+            return printable(matched[-1])
+    stderr = verify_lines(done.stderr)
+    if stderr:
+        return printable(stderr[-1])
+    other = [line for line in stdout if not line.startswith("verifying ")]
+    if other:
+        return printable(other[-1])
+    return f"exited with status {done.returncode}"
+
+
+def verify_claude(ringleader: Ringleader) -> None:
+    command = ringleader.verify_command()
+    try:
+        done = ringleader.verify(timeout=VERIFY_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise Stop(
+            REFUSED,
+            f"Ringleader's check of the installed Claude Code timed out after "
+            f"{VERIFY_SECONDS:g}s; run `{command}`",
+        ) from None
+    except OSError as exc:
+        raise Stop(
+            REFUSED,
+            f"Ringleader could not verify the installed Claude Code ({printable(exc)}); "
+            f"run `{command}`",
+        ) from None
+    if (reason := verify_failure(done)) is not None:
+        raise Stop(
+            REFUSED,
+            f"Ringleader could not verify the installed Claude Code ({reason}); run `{command}`",
+        )
+
+
+def request_fork(
     source: Capture, original: Original, home: Path, ringleader: Ringleader
-) -> dict[str, object]:
-    ringleader.operations.mkdir(mode=0o700, exist_ok=True)
+) -> tuple[str, dict[str, object]]:
     operation = uuid4().hex
     try:
         answer = ringleader.ask(
@@ -316,10 +405,31 @@ def forked(
         answer = ringleader.settle(operation)
         if answer.get("status") != "already_created":
             raise Stop(FAILED, "Ringleader gave no usable answer; try again") from None
-    if answer.get("status") not in {"created", "already_created"}:
-        ringleader.settle(operation)
-        raise Stop(REFUSED, refusal_of(answer, ringleader))
-    return answer
+    return operation, answer
+
+
+def forked(
+    source: Capture,
+    original: Original,
+    home: Path,
+    ringleader: Ringleader,
+    say: Callable[[str], None],
+) -> dict[str, object]:
+    ringleader.operations.mkdir(mode=0o700, exist_ok=True)
+    operation, answer = request_fork(source, original, home, ringleader)
+    if answer.get("status") in {"created", "already_created"}:
+        return answer
+    ringleader.settle(operation)
+    code, _ = error_of(answer)
+    if code not in UNVERIFIED_WRITER:
+        raise Stop(REFUSED, refusal_of(answer))
+    say("slimemold attach: verifying Claude Code with Ringleader")
+    verify_claude(ringleader)
+    operation, answer = request_fork(source, original, home, ringleader)
+    if answer.get("status") in {"created", "already_created"}:
+        return answer
+    ringleader.settle(operation)
+    raise Stop(REFUSED, refusal_of(answer))
 
 
 def notice_text(original: Original) -> str:
@@ -361,7 +471,7 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
     edges.say(f"slimemold attach: copying the conversation of {agent}")
     source = captured(original, file, directory, edges)
     try:
-        document = forked(source, original, home, ringleader)
+        document = forked(source, original, home, ringleader, edges.say)
     finally:
         claude_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))

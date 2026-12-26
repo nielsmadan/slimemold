@@ -1,8 +1,10 @@
 import json
+import os
 import shlex
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from datetime import datetime
@@ -24,13 +26,45 @@ THROUGH = "2026-12-20T09:30:00.000Z"
 NOW = datetime.fromisoformat(THROUGH).timestamp() + 25 * 60
 MODEL = "claude-opus-5-6[1m]"
 RINGLEADER = """
-import json, os, sys
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 from uuid import uuid4
 here = Path(sys.argv[0]).parent
+command = sys.argv[1]
+if command == "doctor":
+    seen = {
+        "action": "doctor",
+        "argv": sys.argv[2:],
+        "path": os.environ["PATH"],
+        "caller": os.environ.get("CALLER_ONLY"),
+    }
+    with (here / "calls").open("a") as calls:
+        print(json.dumps(seen), file=calls)
+    plan = json.loads((here / "verify").read_text()) if (here / "verify").exists() else {}
+    if plan.get("stubborn"):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if plan.get("grandchild"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        (here / "pids").write_text(json.dumps([os.getpid(), child.pid]))
+    if plan.get("signal"):
+        os.kill(os.getppid(), plan["signal"])
+    if plan.get("sleep"):
+        time.sleep(plan["sleep"])
+    if "stdout" in plan:
+        sys.stdout.write(plan["stdout"])
+    else:
+        print("verifying claude with /bin/claude (offline, about a minute)...")
+        print(f"✓ claude 2.1.355: verified (model-request-capture); recorded in {sys.argv[-1]}")
+    if "stderr" in plan:
+        sys.stderr.write(plan["stderr"])
+    sys.exit(plan.get("returncode", 0))
 action, *rest = sys.argv[2:]
 given = dict(zip(rest[::2], rest[1::2]))
-mode = (here / "mode").read_text() if (here / "mode").exists() else "created"
+modes = (here / "mode").read_text().splitlines() if (here / "mode").exists() else ["created"]
+mode = modes[0] if modes else "created"
+if action == "fork-checkpoint" and len(modes) > 1:
+    (here / "mode").write_text("\\n".join(modes[1:]))
 seen = {"action": action, "given": given, "path": os.environ["PATH"], "copies": []}
 if "--source-home" in given:
     seen["copies"] = os.listdir(given["--source-home"])
@@ -153,8 +187,15 @@ class Orchard:
         assert not any(path.exists() for path in self.captures)
         return caught.value.code, str(caught.value)
 
-    def answers(self, mode: str) -> None:
-        (self.bins / "mode").write_text(mode)
+    def answers(self, *modes: str) -> None:
+        (self.bins / "mode").write_text("\n".join(modes))
+
+    def verifies(self, **plan: object) -> None:
+        (self.bins / "verify").write_text(json.dumps(plan))
+
+    def pids(self) -> list[int]:
+        found = self.bins / "pids"
+        return json.loads(found.read_text()) if found.exists() else []
 
     def calls(self) -> list[dict[str, object]]:
         calls = self.bins / "calls"
@@ -390,11 +431,6 @@ def test_an_answer_that_was_lost_is_asked_for_again(orchard: Orchard) -> None:
     [
         ("no answer", attach_start.FAILED, "Ringleader gave no usable answer; try again"),
         ("source_changed", attach_start.REFUSED, "refused the copy (source_changed): the reason"),
-        (
-            "unsupported_writer",
-            attach_start.REFUSED,
-            "/bins/rl doctor --verify-conversion claude --verified '",
-        ),
     ],
 )
 def test_a_copy_ringleader_does_not_make_is_discarded_and_explained(
@@ -411,18 +447,217 @@ def test_a_copy_ringleader_does_not_make_is_discarded_and_explained(
     assert orchard.starts == []
 
 
-def test_the_command_that_verifies_claude_checks_the_one_the_fork_runs(orchard: Orchard) -> None:
-    orchard.answers("unsupported_writer")
+def test_a_verified_version_runs_no_check(orchard: Orchard) -> None:
+    orchard.open()
 
-    _, reason = orchard.refused()
+    assert [call["action"] for call in orchard.calls()] == ["fork-checkpoint"]
+    assert orchard.said == ["slimemold attach: copying the conversation of alder"]
 
+
+@pytest.mark.parametrize("code", ["unsupported_writer", "writer_changed"])
+def test_an_unverified_version_is_checked_once_and_retried_with_a_new_operation(
+    orchard: Orchard, code: str
+) -> None:
+    orchard.env["CALLER_ONLY"] = "outside"
+    orchard.answers(code, "created")
+
+    opened = orchard.open()
+
+    assert opened.place == (str(SOCKET), "=fork-alder-1")
+    assert orchard.said == [
+        "slimemold attach: copying the conversation of alder",
+        "slimemold attach: verifying Claude Code with Ringleader",
+    ]
+    first, dropped, check, second = orchard.calls()
+    assert [first["action"], dropped["action"], check["action"], second["action"]] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+    ]
+    assert first["given"]["--operation-id"] == dropped["given"]["--operation-id"]  # type: ignore[index]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+    assert check["argv"] == [
+        "--verify-conversion",
+        "claude",
+        "--verified",
+        str(orchard.tools.verified),
+    ]
+    assert check["path"] == f"{orchard.first}:/usr/bin:/bin"
+    assert check["caller"] is None
+    assert second["copies"] == [claude_capture.COPY_NAME]
+    assert len(orchard.captures) == 1
+    assert not orchard.captures[0].parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("plan", "expected"),
+    [
+        (
+            {
+                "returncode": 1,
+                "stdout": (
+                    "verifying claude with /bin/claude (offline, about a minute)...\n"
+                    "✖ claude: self-verification failed: bad version (evidence kept at /tmp/e)\n"
+                ),
+            },
+            "claude: self-verification failed: bad version (evidence kept at /tmp/e)",
+        ),
+        (
+            {"returncode": 1, "stdout": "- claude: claude is not installed; skipped\n"},
+            "claude: claude is not installed; skipped",
+        ),
+        (
+            {
+                "returncode": 0,
+                "stdout": (
+                    "verifying claude with /bin/claude (offline, about a minute)...\n"
+                    "✓ claude 2.1.355: verified (model-request-capture); recorded in /x\n"
+                    "! claude: fork-checkpoint stays refused, its check did not pass: bad fork\n"
+                ),
+            },
+            "claude: fork-checkpoint stays refused, its check did not pass: bad fork",
+        ),
+        (
+            {"returncode": 2, "stdout": "rl: No self-verification harness for claude\n"},
+            "No self-verification harness for claude",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "verifying claude with /bin/claude (offline, about a minute)...\n",
+                "stderr": "Traceback (most recent call last):\nRuntimeError: boom\n",
+            },
+            "RuntimeError: boom",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "verifying claude with /bin/claude (offline, about a minute)...\n",
+            },
+            "exited with status 1",
+        ),
+        (
+            {
+                "returncode": 1,
+                "stdout": "unexpected failure line\n",
+            },
+            "unexpected failure line",
+        ),
+    ],
+)
+def test_a_failed_check_stops_with_its_reason_and_repeat_command(
+    orchard: Orchard, plan: dict[str, object], expected: str
+) -> None:
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(**plan)
+
+    code, reason = orchard.refused()
+
+    assert (code, "\n" not in reason, expected in reason) == (attach_start.REFUSED, True, True)
     command = shlex.split(reason.split("`")[1])
-    assert command[:3] == [
+    assert command == [
         "env",
         f"PATH={orchard.first}:/usr/bin:/bin",
         str(orchard.program),
+        "doctor",
+        "--verify-conversion",
+        "claude",
+        "--verified",
+        str(orchard.tools.verified),
     ]
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert orchard.starts == []
+
+
+def assert_gone(pids: list[int]) -> None:
+    deadline = time.monotonic() + 5.0
+    for pid in pids:
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_a_check_that_times_out_is_ended_and_never_forks(
+    orchard: Orchard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fork_attach, "VERIFY_SECONDS", 0.6)
+    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.05), (signal.SIGTERM, 0.05)))
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(sleep=20, grandchild=True, stubborn=True)
+
+    code, reason = orchard.refused()
+
+    assert (code, "\n" not in reason, "timed out after 0.6s" in reason) == (
+        attach_start.REFUSED,
+        True,
+        True,
+    )
+    command = shlex.split(reason.split("`")[1])
+    assert command[:3] == ["env", f"PATH={orchard.first}:/usr/bin:/bin", str(orchard.program)]
     assert command[-2:] == ["--verified", str(orchard.tools.verified)]
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert len(orchard.pids()) == 2
+    assert_gone(orchard.pids())
+    assert orchard.starts == []
+
+
+@pytest.mark.parametrize("second_code", ["unsupported_writer", "writer_changed", "source_changed"])
+def test_a_second_refusal_stops_without_checking_again(orchard: Orchard, second_code: str) -> None:
+    orchard.answers("unsupported_writer", second_code)
+
+    code, reason = orchard.refused()
+
+    assert (code, reason) == (
+        attach_start.REFUSED,
+        f"Ringleader refused the copy ({second_code}): the reason",
+    )
+    first, dropped_first, check, second, dropped_second = orchard.calls()
+    assert [call["action"] for call in (first, dropped_first, check, second, dropped_second)] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+    ]
+    assert first["given"]["--operation-id"] != second["given"]["--operation-id"]  # type: ignore[index]
+    assert second["given"]["--operation-id"] == dropped_second["given"]["--operation-id"]  # type: ignore[index]
+    assert orchard.starts == []
+
+
+@pytest.mark.parametrize("ending", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_an_interrupted_check_ends_its_processes_and_leaves_no_copy(
+    orchard: Orchard, ending: signal.Signals
+) -> None:
+    before = signal.getsignal(ending)
+    orchard.answers("unsupported_writer", "created")
+    orchard.verifies(signal=ending.value, sleep=20, grandchild=True)
+
+    code, _ = orchard.refused()
+
+    assert code == attach_start.INTERRUPTED
+    assert [call["action"] for call in orchard.calls()] == [
+        "fork-checkpoint",
+        "fork-checkpoint-discard",
+        "doctor",
+    ]
+    assert len(orchard.pids()) == 2
+    assert_gone(orchard.pids())
+    assert signal.getsignal(ending) == before
+    assert orchard.starts == []
 
 
 def test_a_launch_that_cannot_work_is_refused_before_anything_is_copied(
