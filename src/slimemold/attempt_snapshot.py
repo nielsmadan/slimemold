@@ -313,9 +313,8 @@ def snapshot_query[T](
     read: Callable[[sqlite3.Connection | None], T],
     *,
     scratch_dir: Path | None = None,
-    source_reader: Callable[[Path], StoreVersion | None] = source_version,
 ) -> tuple[StoreVersion | None, T]:
-    source = source_reader(path)
+    source = source_version(path)
     if source is None:
         result = read(None)
     else:
@@ -334,7 +333,7 @@ def snapshot_query[T](
                 db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN")
                 result = read(db)
-    if source != source_reader(path):
+    if source != source_version(path):
         raise ValueError("database changed during snapshot")
     return source, result
 
