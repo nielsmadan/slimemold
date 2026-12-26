@@ -120,8 +120,6 @@ workflow call, covered by `tests/test_release.py`.
 - Antigravity workers: `attempt_origin_shutdown.py` is `spore close` and `spore retire` for a configured
   attempt, `attempt_origin_idle.py` decides whether the worker is idle, and `origin_control.py` is the
   only code that types into a worker's private terminal ([docs](docs/origin-handoff.md)).
-  `attempt_retain.py` calls `hooklinesinker sessions retain <binding-id> --json` once at `ready` for
-  Codex and Antigravity workers (`attempt_session_retentions`), never failing readiness.
 - Self-exit: `self_exit.py`, `claude_host.py`/`claude_hook.py`, `codex_host.py` and its
   `codex_*` modules, and the Pi extension `adapters/pi.ts` (shipped in the wheel).
 - `watchdog/`: standalone Rust crate, toolchain pinned in `rust-toolchain.toml`; its launchd plist

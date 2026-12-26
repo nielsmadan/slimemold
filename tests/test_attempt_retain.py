@@ -1,6 +1,5 @@
 import json
 import os
-import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from uuid import uuid4
@@ -11,8 +10,6 @@ from dispatch_fixture import Worker
 from slimemold import (
     attempt_drop,
     attempt_readiness,
-    attempt_retain,
-    attempt_snapshot,
     cli,
     retirement_record,
     spore_start,
@@ -41,7 +38,7 @@ def write_fake_hooklinesinker(directory: Path, body: str) -> Path:
     return tools
 
 
-def test_codex_retains_once_at_ready_and_skips_claude_and_pi(
+def test_codex_retains_at_ready_and_skips_claude_and_pi(
     worker: Worker, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     prepare_worker(worker, monkeypatch)
@@ -58,12 +55,7 @@ def test_codex_retains_once_at_ready_and_skips_claude_and_pi(
         "detail": "startup reply verified",
         "session": worker.sid,
     }
-    expected = [worker.binding_id] if worker.harness == "codex" else []
-    assert worker.retained == expected
-
-    assert cli.main(["spore", "start", worker.receipt]) == 0
-    assert json.loads(capsys.readouterr().out) == first
-    assert worker.retained == expected
+    assert worker.retained == ([worker.binding_id] if worker.harness == "codex" else [])
 
 
 @pytest.mark.parametrize("harness", ["claude", "pi"])
@@ -97,7 +89,7 @@ def test_claude_and_pi_make_no_hooklinesinker_call_for_retention(
     assert calls == []
 
 
-def test_antigravity_retains_once_at_ready(
+def test_antigravity_retains_at_ready(
     tmp_path: Path,
     runtime: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -120,10 +112,6 @@ def test_antigravity_retains_once_at_ready(
         "detail": "original session answered the startup check",
         "session": site.session,
     }
-    assert site.retained == [site.binding_id]
-
-    assert cli.main(args) == 0
-    assert json.loads(capsys.readouterr().out) == first
     assert site.retained == [site.binding_id]
 
 
@@ -169,10 +157,6 @@ def test_codex_refused_retain_leaves_ready_reports_and_retries(
         "detail": "startup reply verified",
         "session": worker.sid,
     }
-    assert retain_calls == 2
-
-    assert cli.main(["spore", "start", worker.receipt]) == 0
-    assert json.loads(capsys.readouterr().out) == second
     assert retain_calls == 2
 
 
@@ -226,10 +210,6 @@ def test_antigravity_refused_retain_leaves_ready_reports_and_retries(
         "detail": "original session answered the startup check",
         "session": site.session,
     }
-    assert retain_calls == 2
-
-    assert cli.main(args) == 0
-    assert json.loads(capsys.readouterr().out) == second
     assert retain_calls == 2
 
 
@@ -365,7 +345,7 @@ def test_invalid_binding_id_is_never_passed_to_retain(
     assert worker.retained == []
 
 
-def test_mismatched_binding_in_retain_response_is_not_recorded(
+def test_mismatched_binding_in_retain_response_reports_and_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     worker = Worker(tmp_path, "codex", monkeypatch)
@@ -385,8 +365,6 @@ def test_mismatched_binding_in_retain_response_is_not_recorded(
     out = json.loads(capsys.readouterr().out)
     assert out["state"] == "ready"
     assert "incomplete hooklinesinker retain response" in out["detail"]
-    with transaction(worker.directory, initialize=False, read_only=True) as db:
-        assert not attempt_retain.retained(db, worker.attempt)
 
     mismatch = False
     assert cli.main(["spore", "start", worker.receipt]) == 0
@@ -455,45 +433,6 @@ def test_codex_lookup_hang_uses_retain_timeout_budget(
     out = json.loads(capsys.readouterr().out)
     assert out["state"] == "ready"
     assert "timed out" in out["detail"]
-
-
-def test_record_retention_store_error_still_succeeds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    worker = Worker(tmp_path, "codex", monkeypatch)
-    prepare_worker(worker, monkeypatch)
-    assert worker.check().state == "waiting"
-    assert worker.answer().state == "ready"
-
-    def locked(_directory: Path, _attempt: str, _binding: str) -> None:
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(attempt_retain, "record_retention", locked)
-    assert cli.main(["spore", "start", worker.receipt]) == 0
-    out = json.loads(capsys.readouterr().out)
-    assert out == {
-        "attempt": worker.attempt,
-        "state": "ready",
-        "detail": "startup reply verified",
-        "session": worker.sid,
-    }
-    assert worker.retained == [worker.binding_id]
-
-
-def test_store_with_retentions_remains_readable_by_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    worker = Worker(tmp_path, "codex", monkeypatch)
-    prepare_worker(worker, monkeypatch)
-    assert worker.check().state == "waiting"
-    assert worker.answer().state == "ready"
-    assert cli.main(["spore", "start", worker.receipt]) == 0
-    capsys.readouterr()
-    assert worker.retained == [worker.binding_id]
-
-    snap = attempt_snapshot.read_snapshot(worker.directory)
-    assert snap is not None
-    assert any(item["attempt"] == worker.attempt for item in snap["attempts"])
 
 
 @pytest.mark.parametrize("reason", ["finished", "dropped", "retired"])

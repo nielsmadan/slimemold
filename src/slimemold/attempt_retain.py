@@ -1,4 +1,3 @@
-import contextlib
 import json
 import sqlite3
 import subprocess
@@ -24,34 +23,8 @@ from slimemold.clock_io import JSON, ServiceError
 from slimemold.dispatch import table_exists, transaction
 from slimemold.events import printable
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS attempt_session_retentions (
-    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id),
-    binding_id TEXT NOT NULL
-) STRICT
-"""
 UNSUPPORTED_EXIT = 2
 _SESSION_COMMAND = attempt_readiness.session_command
-
-
-def retained(db: sqlite3.Connection, attempt: str) -> bool:
-    if not table_exists(db, "attempt_session_retentions"):
-        return False
-    return (
-        db.execute(
-            "SELECT 1 FROM attempt_session_retentions WHERE attempt_id=?", (attempt,)
-        ).fetchone()
-        is not None
-    )
-
-
-def record_retention(directory: Path, attempt: str, binding_id: str) -> None:
-    with transaction(directory, initialize=False) as db:
-        db.execute(SCHEMA)
-        db.execute(
-            "INSERT OR IGNORE INTO attempt_session_retentions VALUES (?,?)",
-            (attempt, binding_id),
-        )
 
 
 def _recorded_harness(db: sqlite3.Connection, attempt: str) -> str | None:
@@ -144,21 +117,21 @@ def _call_codex(call: Call, args: tuple[str, ...], deadline: float) -> JSON:
     return call(args)
 
 
-def _codex_retain(launch: PinnedLaunch, session: str, call: Call) -> tuple[str | None, str | None]:
+def _codex_retain(launch: PinnedLaunch, session: str, call: Call) -> str | None:
     deadline = time.monotonic() + attempt_readiness.RETAIN_TIMEOUT
     live(launch, phase="session retention")
     report = _call_codex(call, ("hooklinesinker", "sessions", "--json"), deadline)
     row = generation_row(report, "codex", session, harness_process(launch))
     if row is None:
-        return None, "hooklinesinker has no matching live session"
+        return "hooklinesinker has no matching live session"
     binding_id = _binding_id(row)
     if binding_id is None:
-        return None, "hooklinesinker session report has no bindingId"
+        return "hooklinesinker session report has no bindingId"
     response = _call_codex(
         call, ("hooklinesinker", "sessions", "retain", binding_id, "--json"), deadline
     )
     ok, reason = _retain_result(response, binding_id)
-    return (binding_id, None) if ok else (None, reason)
+    return None if ok else (reason or "hooklinesinker sessions retain failed")
 
 
 def _antigravity_retain(
@@ -166,22 +139,22 @@ def _antigravity_retain(
     app_home: Path,
     session: str,
     origin_call: attempt_observed.Call,
-) -> tuple[str | None, str | None]:
+) -> str | None:
     deadline = time.monotonic() + attempt_readiness.RETAIN_TIMEOUT
     path = agy_transcript.transcript_path(app_home, session)
     report = origin_call(("hooklinesinker", "sessions", "--json"), _remaining(deadline))
     validated = attempt_observed.require_hooklinesinker(report)
     row = attempt_observed.original_row(origin_start, validated, path, unique_pid=False)
     if row is None:
-        return None, "hooklinesinker has no matching live session"
+        return "hooklinesinker has no matching live session"
     binding_id = _binding_id(row)
     if binding_id is None:
-        return None, "hooklinesinker session report has no bindingId"
+        return "hooklinesinker session report has no bindingId"
     response = origin_call(
         ("hooklinesinker", "sessions", "retain", binding_id, "--json"), _remaining(deadline)
     )
     ok, reason = _retain_result(response, binding_id)
-    return (binding_id, None) if ok else (None, reason)
+    return None if ok else (reason or "hooklinesinker sessions retain failed")
 
 
 def retain_session(  # noqa: PLR0911, PLR0913
@@ -196,7 +169,7 @@ def retain_session(  # noqa: PLR0911, PLR0913
     try:
         recorded: str | None = None
         with transaction(directory, initialize=False, read_only=True) as db:
-            if retained(db, attempt) or attempt_start_notice.attempt_ended(db, attempt):
+            if attempt_start_notice.attempt_ended(db, attempt):
                 return None
             if origin:
                 origin_start = attempt_origin.stored(db, attempt)
@@ -219,13 +192,12 @@ def retain_session(  # noqa: PLR0911, PLR0913
                 or not app_home.is_absolute()
             ):
                 return "incomplete original-session record"
-            binding_id, reason = _antigravity_retain(origin_start, app_home, session, origin_call)
-        else:
-            if launch is None:
-                return "missing pinned launch" if recorded == "codex" else None
-            if launch.key[1] != "codex":
-                return None
-            binding_id, reason = _codex_retain(launch, session, call)
+            return _antigravity_retain(origin_start, app_home, session, origin_call)
+        if launch is None:
+            return "missing pinned launch" if recorded == "codex" else None
+        if launch.key[1] != "codex":
+            return None
+        return _codex_retain(launch, session, call)
     except (
         OSError,
         LookupError,
@@ -236,8 +208,3 @@ def retain_session(  # noqa: PLR0911, PLR0913
         ServiceError,
     ) as exc:
         return _error_reason(exc)
-    if binding_id is None:
-        return reason or "hooklinesinker sessions retain failed"
-    with contextlib.suppress(OSError, sqlite3.Error):
-        record_retention(directory, attempt, binding_id)
-    return None
