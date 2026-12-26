@@ -87,14 +87,15 @@ if name == 'claude':
     assert args[0] == '--settings' and 'hooks' in json.loads(args[1])
     args = args[2:]
     expected = ['--model', 'test-model', '--effort', 'high', '--append-system-prompt-file',
-                str(root / 'tester.md'), '--session-id', UUID, '--mcp-config',
+                str(root / 'tester.md'), '--name', 'tester', '--session-id', UUID, '--mcp-config',
                 str(root / 'relay file.json'), '--', MESSAGE]
 elif name == 'pi':
     assert 'SLIMEMOLD_PYTHON' not in os.environ
     filename = Path(expected_inputs['prompt'])
     dispatch = filename == root / 'spores/attempt' / (HANDLE + '.md')
     expected = ['-e', args[1], '--model', 'test/test-model', '--thinking', 'high',
-                '--append-system-prompt', str(filename), '--session-id', UUID, MESSAGE]
+                '--append-system-prompt', str(filename),
+                *(() if dispatch else ('--name', 'tester')), '--session-id', UUID, MESSAGE]
     extension = Path(args[1])
     assert extension.is_file() and extension.is_relative_to(root / 'v1')
     assert extension.parts[-3:] == ('slimemold', 'adapters', 'pi.ts')

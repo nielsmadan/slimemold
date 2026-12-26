@@ -136,6 +136,13 @@ def _native_uuid(value: str) -> UUID:
         raise ValueError("expected a native session UUID from Bellhop") from None
 
 
+def _session_name(prompt: Path) -> tuple[str, ...]:
+    agent = prompt.stem
+    if not valid_name(agent) or _DISPATCH_HANDLE.fullmatch(agent):
+        return ()
+    return ("--name", agent)
+
+
 def _claude(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invocation:
     match tail:
         case ("--session-id", session, "--mcp-config", relay) | (
@@ -149,7 +156,10 @@ def _claude(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _In
             native = _native_uuid(session)
         case _:
             raise ValueError("expected a Claude session ID and relay from Bellhop")
-    options = ("--model", model, "--effort", effort, "--append-system-prompt-file", str(prompt))
+    options = (
+        *("--model", model, "--effort", effort, "--append-system-prompt-file", str(prompt)),
+        *_session_name(prompt),
+    )
     return _Invocation("claude", (*options, *tail), native)
 
 
@@ -403,7 +413,10 @@ def _pi(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _Invoca
     provider, _, model_id = model.partition("/")
     if not provider.strip() or not model_id.strip():
         raise ValueError("expected a provider/model for Pi")
-    options = ("--model", model, "--thinking", effort, "--append-system-prompt", str(prompt))
+    options = (
+        *("--model", model, "--thinking", effort, "--append-system-prompt", str(prompt)),
+        *_session_name(prompt),
+    )
     return _Invocation("pi", (*options, *tail), native)
 
 
