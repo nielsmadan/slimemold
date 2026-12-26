@@ -43,9 +43,9 @@ Each launch entry calls `fleet-<harness> MODEL EFFORT PROMPT_FILE` from `wrapper
 
 ### Installing clock rules
 
-To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `alert-copies.toml`, `digest.toml`, `pace.toml`, `poll.toml`, `recipients.toml`, `resources.toml`, `stale-pulls.toml`, `stalled-tasks.toml`, `tasks.toml`, `updates.toml`, `usage.toml` and `work.toml`, each with the keys described under [Alerts](#alerts), [Copies for agents](#copies-for-agents), [Daily digest](#daily-digest), [Subscription pacing](#subscription-pacing), [GitHub poll](#github-poll), [The recipient list](#the-recipient-list), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests), [Stalled tasks](#stalled-tasks), [Waiting tasks](#waiting-tasks), [Dependency updates](#dependency-updates), [Daily token usage](#daily-token-usage) and [Task source](#task-source). Any other name, a directory or a symlink refuses the install. That includes `digest-tasks.toml` and `config.toml`, which stay hand-written; a `[tasks]` table in `digest.toml` replaces the first. `digest.toml`, `pace.toml`, `tasks.toml`, `usage.toml` and `work.toml` are installed whole, their commands and paths included, so a commit that changes one changes what the clock runs and reads.
+To install reviewed routing data, put regular files in `rules/` at the root of the Git repository containing `agents_dir`. The accepted set is `alerts.toml`, `alert-copies.toml`, `digest.toml`, `pace.toml`, `poll.toml`, `recipients.toml`, `resources.toml`, `stale-pulls.toml`, `stalled-tasks.toml`, `standards.toml`, `tasks.toml`, `updates.toml`, `usage.toml` and `work.toml`, each with the keys described under [Alerts](#alerts), [Copies for agents](#copies-for-agents), [Daily digest](#daily-digest), [Subscription pacing](#subscription-pacing), [GitHub poll](#github-poll), [The recipient list](#the-recipient-list), [Machine resources](#machine-resources), [Stale pull requests](#stale-pull-requests), [Stalled tasks](#stalled-tasks), [Project standards](#project-standards), [Waiting tasks](#waiting-tasks), [Dependency updates](#dependency-updates), [Daily token usage](#daily-token-usage) and [Task source](#task-source). Any other name, a directory or a symlink refuses the install. That includes `digest-tasks.toml` and `config.toml`, which stay hand-written; a `[tasks]` table in `digest.toml` replaces the first. `digest.toml`, `pace.toml`, `standards.toml`, `tasks.toml`, `usage.toml` and `work.toml` are installed whole, their commands and paths included, so a commit that changes one changes what the clock runs and reads.
 
-An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `files.read_file`, which by default opens with `O_NOFOLLOW` and refuses a link; only the `pace.toml`, `tasks.toml`, `usage.toml` and `work.toml` readers ask it to follow one. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
+An installed rule is a link, so a file is accepted only if every clock reader of it follows a link. `worker-idle.toml`, `leftover-alerts.toml` and `leftover-coverage-alerts.toml` are read through `files.read_file`, which by default opens with `O_NOFOLLOW` and refuses a link; only the `pace.toml`, `standards.toml`, `tasks.toml`, `usage.toml` and `work.toml` readers ask it to follow one. Builds `af89084` and `513e6b8` contain the same reader, so these three switches stay hand-written beside the sync config and are refused in `rules/`.
 
 Run `slimemold sync --rules-commit FULL_COMMIT_ID` on the machine with that commit already present. Use the complete hexadecimal commit ID. Sync reads the commit’s tree locally, so staging or changing files in the checkout cannot change the installed bytes. This command installs only rules. Run plain `slimemold sync` separately to render launch entries, prompts and the schedule. The commands can run in either order. Plain sync reports a skipped nonempty `rules/` directory and leaves the installed rules and manifest alone.
 
@@ -63,11 +63,11 @@ Sync prints one line per managed file:
 | `<file>: kept (absent from commit)` | the commit no longer holds the file; its installed bytes stay |
 | `<file>: forgotten (removed by hand, absent from commit)` | the file is gone, or its link no longer resolves, and the commit no longer holds it; it leaves the manifest |
 
-Apart from [`recipients.toml`](#the-recipient-list), which only holds a list, each accepted file switches its feature on by existing: failed-run alerts, copies of fault alerts, the daily digest, the poll, bot updates, stale pull requests, stalled tasks, waiting tasks, subscription pacing, daily token usage, the task source and the resource monitor’s wake. The poll rounds for bot updates, stale pull requests, stalled tasks and waiting tasks also need `poll.toml`. To stop stalled-task reads in the digest as well, remove `stalled-tasks.toml`. A file reported `installed, new` has switched its feature on. Removing a file from the repository never switches a feature off, because sync deletes nothing. To switch one off, remove the file from the repository and delete it beside the sync config by hand (for example `rm ~/.config/slimemold/poll.toml`), in either order. The next pinned sync at a commit without the file reports it `forgotten`. While the commit still holds it, a pinned sync refuses with `<file>: managed file was removed by hand`; remove it from the repository too, or pass `--overwrite-rules` to reinstate it, which switches the feature back on.
+Apart from [`recipients.toml`](#the-recipient-list), which only holds a list, each accepted file switches its feature on by existing: failed-run alerts, copies of fault alerts, the daily digest, the poll, bot updates, stale pull requests, stalled tasks, project standards, waiting tasks, subscription pacing, daily token usage, the task source and the resource monitor’s wake. The poll rounds for bot updates, stale pull requests, stalled tasks and waiting tasks also need `poll.toml`. To stop stalled-task reads in the digest as well, remove `stalled-tasks.toml`. A file reported `installed, new` has switched its feature on. Removing a file from the repository never switches a feature off, because sync deletes nothing. To switch one off, remove the file from the repository and delete it beside the sync config by hand (for example `rm ~/.config/slimemold/poll.toml`), in either order. The next pinned sync at a commit without the file reports it `forgotten`. While the commit still holds it, a pinned sync refuses with `<file>: managed file was removed by hand`; remove it from the repository too, or pass `--overwrite-rules` to reinstate it, which switches the feature back on.
 
 The installed files live beside the selected sync config. For a service deployment, select the service account’s normal config. An alternate `--config` installs into that alternate directory. Each managed name becomes a stable relative link through `.slimemold-rules/current`. For example, read `alerts.toml` to see the active room and `.slimemold-rules/current/manifest.json` to see the selected commit and each file’s source commit and SHA-256. An edit through the link changes the active bytes and is detected on the next pinned sync.
 
-Sync writes a private generation (directories mode 0700, files mode 0600, owned by the account running sync), then switches the complete set and its manifest with one atomic rename. A process killed before the switch leaves the old set visible; after the switch the whole new set is visible. The exceptions: a first install of `recipients.toml`, `pace.toml`, `usage.toml` or `work.toml`, with no such file there before, already shows the new bytes if it stops just before the switch, so that none is left as a dangling link. Run the same sync again, so that the manifest records the file. A clock run spanning a switch can read one file before it and another afterwards. Sync retains one generation for each new selected commit or repair, plus a snapshot when converting paths to links. Reinstalling the same commit with unchanged files adds none. An interrupted install can also leave an unused generation.
+Sync writes a private generation (directories mode 0700, files mode 0600, owned by the account running sync), then switches the complete set and its manifest with one atomic rename. A process killed before the switch leaves the old set visible; after the switch the whole new set is visible. The exceptions: a first install of `recipients.toml`, `pace.toml`, `standards.toml`, `usage.toml` or `work.toml`, with no such file there before, already shows the new bytes if it stops just before the switch, so that none is left as a dangling link. Run the same sync again, so that the manifest records the file. A clock run spanning a switch can read one file before it and another afterwards. Sync retains one generation for each new selected commit or repair, plus a snapshot when converting paths to links. Reinstalling the same commit with unchanged files adds none. An interrupted install can also leave an unused generation.
 
 `slimemold spore claim` and `slimemold spore accept --merged` remember the device, inode and change time of the `poll.toml` they opened (`accept_merges.revision`) and compare that with the current `poll.toml` before saving. An installed `poll.toml` is a link through `.slimemold-rules/current`, and every switch to a new generation, including the snapshot taken while converting paths to links, makes it resolve to a new file. So a claim or acceptance spanning a switch fails once with `the poll configuration changed …` and writes nothing, even when the poll’s bytes did not change; running it again succeeds. Reinstalling the installed commit with unchanged files switches nothing, but a new commit always switches, even when every line reads `unchanged`. A hand-written `poll.toml` is not affected.
 
@@ -791,6 +791,81 @@ To authorize the monitor to stop eligible workloads, the administrator provision
 Only a verified exclusive workload of an ended fleet session is eligible for a stop. Its own CPU use must stay over the line for 20 continuous minutes, including ten minutes of verified absence. For each stop, the monitor classifies the exact workload and supplies `--disposition exclusive --evidence REF`. Use `run:<member nonce>` from the matched launch record or `dispatch:<attempt ID or receipt>` from its verified-ended dispatch. These identifiers use 32 lowercase hexadecimal digits. A Callboard message can document an exclusion or adoption. It rechecks adoption and exclusions before each action, including any escalation after the 30-second graceful exit period. A partial inventory, ambiguous ownership, missing lifetime identity or missing evidence leaves a case open for investigation.
 
 For a dispatched Codex job whose native session has yet to register, its supervisor can record an exclusive direct child before it detaches. Start `slimemold resources register-exclusive --boot BOOT --pid PID --started-us USEC --json` directly from that supervisor, using the observed child generation. Keep the returned run reference. Follow-up requires matching dispatch and launch records, confirmed exit of the supervisor and original launch, and the same CPU, ownership and exclusion checks.
+
+## Project standards
+
+`slimemold standards` runs one configured check command, dates and stores what it finds, accepts judged results from an agent, and prints the whole table as plain text or versioned JSON. Slime Mold knows no standard, project or kind by name; everything comes from the configured command. Put `standards.toml` beside the sync config, by hand or by [installing it from the definitions repository](#installing-clock-rules):
+
+```toml
+command = ["/usr/local/bin/check-standards"]
+stale_after_days = 8
+timeout_seconds = 120
+```
+
+`command` is a non-empty list of printable strings whose first element is an absolute program path (no `..`). `stale_after_days` (1–3650, default `8`) marks how old a result may be before it is considered stale; `timeout_seconds` (1–1800, default `120`) bounds the command's runtime. A dangling `standards.toml` link is reported as unreadable rather than unconfigured.
+
+Commands:
+
+```sh
+slimemold standards
+slimemold standards --json
+slimemold standards check
+slimemold standards record --project widget --standard docs --status differs --detail "quickstart outdated"
+```
+
+- `slimemold standards` and `slimemold standards --json` are read-only and never wait for a running check. Without `standards.toml`, both exit 0 with empty `standards` and `projects` lists and one problem. Every project carries one result per standard in the order of `standards` (`follows`, `differs`, `exception`, `not_applicable`, or `unchecked`).
+- `slimemold standards check` runs the configured command (inheriting the caller's environment) with a bounded stdout limit (4 MiB) and timeout, validates the JSON shape and printable text strictly, and merges the result into `standards.json` in the clock state directory. A second concurrent `standards check` is refused immediately without touching stored state. A failed, timed-out, or invalid run changes no stored result and records a problem until a later run succeeds. A partial answer (non-empty `problems`) keeps old results, exceptions, and dates for missing projects and omitted standards; a complete run drops unlisted projects and standards. Exceptions come from the command and override `differs` (including judged `differs`), never `follows`, `not_applicable`, or `unchecked`.
+- `slimemold standards record` stores a judged result (`follows` or `differs`, optional `--detail`) with its Unix timestamp. It is refused for unknown projects or standards, non-judged standards, and standards that do not apply to the project. It takes only the brief store lock so it can succeed while a check command is running. Judged results survive later check runs while the standard stays `judged` and are dropped when it stops being `judged`.
+
+The configured check command prints one JSON object on stdout:
+
+```json
+{
+  "schema_version": 1,
+  "standards": [
+    {"id": "lint", "title": "Lint", "kinds": ["all"], "description": "Repository passes linter.", "judged": false}
+  ],
+  "projects": [
+    {
+      "name": "widget",
+      "repo": "acme/widget",
+      "owner": "team-alpha",
+      "kinds": ["all", "lib"],
+      "results": {"lint": {"follows": false, "detail": "missing linter config"}},
+      "exceptions": {"lint": "temporary waiver"}
+    }
+  ],
+  "problems": []
+}
+```
+
+`slimemold standards --json` prints:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": 1798308000,
+  "stale_after_days": 8,
+  "checked_at": 1798307000,
+  "standards": [
+    {"id": "lint", "title": "Lint", "kinds": ["all"], "description": "Repository passes linter.", "judged": false}
+  ],
+  "projects": [
+    {
+      "name": "widget",
+      "repo": "acme/widget",
+      "owner": "team-alpha",
+      "kinds": ["all", "lib"],
+      "results": [
+        {"standard": "lint", "status": "exception", "checked_at": 1798307000, "detail": "missing linter config", "reason": "temporary waiver"}
+      ]
+    }
+  ],
+  "problems": []
+}
+```
+
+The clock does not run `standards check` on its own. Older builds ignore `standards.json`, `standards-check.lock` and `standards-store.lock`, while their rules installer refuses a commit or manifest containing `standards.toml`. If you need rules installs to keep working after rolling back to an older build, remove `rules/standards.toml` from the definitions repository, delete the installed link beside the sync config, and run `slimemold sync --rules-commit` so it is `forgotten` before rolling back.
 
 ## Daily token usage
 

@@ -13,7 +13,14 @@ from fixtures.rules_fixture import ALERT, LIST, Checkout, install_policy, list_b
 from slimemold.commands import rules
 from slimemold.config import recipient_list, rule_store
 from slimemold.config.sync import load_settings
-from slimemold.diagnostics import alert_copies, alerts, digest, resource_delivery, usage_config
+from slimemold.diagnostics import (
+    alert_copies,
+    alerts,
+    digest,
+    resource_delivery,
+    standards_config,
+    usage_config,
+)
 from slimemold.providers import pace_config
 from slimemold.reviews import poll, poll_stalled, stale_pulls, task_list, updates, work
 from slimemold.spores import accept_merges
@@ -38,6 +45,9 @@ WORK = (
     b'extra_owners = ["unrouted"]\n'
 )
 PACE = b'[subscriptions.blue]\nprovider = "sample"\naccount = "blue"\nweekly = "week"\n'
+STANDARDS = (
+    b'command = ["/usr/local/bin/check-standards"]\nstale_after_days = 8\ntimeout_seconds = 60\n'
+)
 SUCCESS = "Synced 1 agents: example\n"
 
 
@@ -557,6 +567,7 @@ SET = {
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
     "stalled-tasks.toml": b"quiet_hours = 12\n",
+    "standards.toml": STANDARDS,
     "tasks.toml": TASKS,
     "updates.toml": b'bots = ["dependabot"]\n',
     "usage.toml": b'at = "06:00"\nzone = "Europe/Berlin"\n[roots]\nclaude = "~/claude/projects"\n',
@@ -572,6 +583,7 @@ NEXT = {
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
     "stalled-tasks.toml": b"quiet_hours = 6\n",
+    "standards.toml": STANDARDS.replace(b"timeout_seconds = 60", b"timeout_seconds = 90"),
     "tasks.toml": TASKS.replace(b"allowed_tags = []", b'allowed_tags = ["gpu"]'),
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
     "usage.toml": b'at = "07:00"\nzone = "UTC"\n[roots]\nclaude = "~/claude/projects"\n',
@@ -605,6 +617,10 @@ INVALID = {
         b'quiet_hours = 12\ncommand = ["not-allowed"]\n',
         "expected only quiet_hours, a whole number of at least 1",
     ),
+    "standards.toml": (
+        b'command = ["relative/check"]\n',
+        "command[0] must be an absolute path without '..'",
+    ),
     "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
     "usage.toml": (b'at = "06:00"\n', "usage config requires [roots]"),
@@ -622,6 +638,7 @@ READERS = {
     LIST: recipient_list.installed,
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
+    standards_config.CONFIG: standards_config.load_settings,
     poll_stalled.CONFIG: poll_stalled.settings,
     task_list.CONFIG: task_list.settings,
     updates.NAME: updates.load_settings,
@@ -932,7 +949,11 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
         {COPIES: "unchanged", ALERT: "unchanged", "digest.toml": "unchanged"}
         | {"pace.toml": "unchanged", "poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
-        | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
+        | {
+            "stalled-tasks.toml": "unchanged",
+            "standards.toml": "unchanged",
+            "tasks.toml": "unchanged",
+        }
         | {"updates.toml": "unchanged", "usage.toml": "unchanged", "work.toml": "unchanged"}
     )
 
@@ -1308,3 +1329,21 @@ def test_without_an_admin_list_routes_are_checked_against_the_installed_list(
     }
     assert refusals.get(listed, "") in capsys.readouterr().err
     assert full.config.with_name("tasks.toml").exists() == accepted
+
+
+def test_pinned_sync_installs_and_validates_standards_config(
+    checkout: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checkout.source("standards.toml", b'command = ["relative/check"]\n')
+    bad = checkout.commit()
+    assert checkout.pin(bad) == 1
+    assert "standards.toml" in capsys.readouterr().err
+    assert not checkout.config.with_name("standards.toml").exists()
+
+    checkout.source("standards.toml", STANDARDS)
+    good = checkout.commit()
+    assert checkout.pin(good) == 0
+    assert "standards.toml: installed, new" in capsys.readouterr().out
+    installed = checkout.config.with_name("standards.toml")
+    assert installed.is_symlink()
+    assert installed.read_bytes() == STANDARDS

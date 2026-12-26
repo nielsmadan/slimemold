@@ -12,7 +12,7 @@ from slimemold.commands import clock as _clock
 from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
-from slimemold.commands import pace_cli, resource_cli, usage_cli
+from slimemold.commands import pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
 from slimemold.commands import restart as _restart
@@ -66,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     pace_cli.add_parsers(commands, config_home)
+    standards_cli.add_parsers(commands, config_home)
     provider_plan.add_parsers(commands, config_home)
     _poll.add_poll(commands, config_home)
     _work.add_waiting(commands)
@@ -134,6 +135,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "waiting": lambda: _work.run_waiting(args),
         "work": lambda: _work.run_work(args),
         "pace": lambda: pace_cli.run(args, _common.clock_state_dir(args.state_dir), time.time()),
+        "standards": lambda: standards_cli.run(
+            args, _common.clock_state_dir(args.state_dir), time.time
+        ),
         "dispatch": lambda: _spores.run_dispatch(args),
         "spore": lambda: _spores.run_spore(args),
         "resources": lambda: resource_cli.run(args),

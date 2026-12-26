@@ -14,7 +14,13 @@ from uuid import uuid4
 from slimemold.config import recipient_list, rule_source, service_policy
 from slimemold.config.rule_store import STORE, installed_bytes, link_target, regular_bytes
 from slimemold.config.sync import Settings, check_output_collisions
-from slimemold.diagnostics import alert_copies, digest, resource_delivery, usage_config
+from slimemold.diagnostics import (
+    alert_copies,
+    digest,
+    resource_delivery,
+    standards_config,
+    usage_config,
+)
 from slimemold.diagnostics.alerts import load_room
 from slimemold.providers import pace_config
 from slimemold.reviews import poll, poll_stalled, stale_pulls, task_list, updates, work
@@ -61,6 +67,7 @@ KINDS = {
     recipient_list.CONFIG: route_reader(recipient_list.load),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
+    standards_config.CONFIG: route_reader(standards_config.load_settings),
     poll_stalled.CONFIG: route_reader(poll_stalled.settings),
     task_list.CONFIG: route_reader(task_list.settings, task_agents),
     updates.NAME: route_reader(updates.load_settings),
@@ -328,6 +335,7 @@ def publish(config: Path, old: Manifest, plan: Install) -> None:
             for name in (
                 recipient_list.CONFIG,
                 pace_config.CONFIG,
+                standards_config.CONFIG,
                 usage_config.CONFIG,
                 work.CONFIG,
             )
