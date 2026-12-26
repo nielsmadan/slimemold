@@ -119,7 +119,7 @@ Each entry in `coverage` describes one `(day, harness)`:
 |---|---|---|
 | `day` | string | Closed ISO calendar date (`YYYY-MM-DD`) in `zone`, present in `days`. |
 | `harness` | string | One of `antigravity`, `claude`, `codex`, `pi`. |
-| `complete` | boolean | `true` when Ringleader reports `day_complete: true` for the harness the day has zero responses with missing usage figures, and the harness has zero reported `source_changed` or `source_unavailable` gaps. |
+| `complete` | boolean | `true` when Ringleader reports `day_complete: true` for the harness, the day has zero responses with missing usage figures, and the harness has zero reported `source_changed` or `source_unavailable` gaps. |
 | `reason` | string or `null` | `null` when `complete` is `true`; otherwise one code from the fixed vocabulary below. |
 | `excluded_sessions` | integer (`>= 0`) or `null` | Number of distinct sessions skipped for this harness by Ringleader's exclusion list, or `null` when an excluded folder could not be listed to count its sessions ("some"). |
 
