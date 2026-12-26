@@ -36,6 +36,10 @@ TMUX = shutil.which("tmux")
 OPERATION = "0123456789abcdef0123456789abcdef"
 FORK = "5e0c1f2a-9b34-4d56-8e71-2a3b4c5d6e7f"
 MODEL = "claude-opus-5-6[1m]"
+CODEX_PROVIDER = "openai"
+CODEX_MODEL = "gpt-6.2-sol"
+CODEX_DATE = ("2026", "12", "26")
+CODEX_TIMESTAMP = "2026-12-26T09-00-00"
 PI_PROVIDER = "openrouter"
 PI_MODEL = "anthropic/claude-opus-5-6:free"
 PI_TIMESTAMP = "2026-12-26T09-00-00.000Z"
@@ -45,6 +49,7 @@ FOREIGN = {
     "SLIMEMOLD_LAUNCH_AGENT": "original",
     "SLIMEMOLD_LAUNCH_ID": "f" * 32,
     "SLIMEMOLD_SPORE_HANDLE": "original",
+    "SLIMEMOLD_CODEX_SPORE_STARTUP": "1",
     "BELLHOP_RUNTIME_DIR": "/fixture/bellhop",
     "BELLHOP_HOOKLINESINKER": "/fixture/hooklinesinker",
     "CALLBOARD_HANDLE": "original",
@@ -100,6 +105,21 @@ else:
     wait = f"import os, time; {delay}{mark}time.sleep(600)"
 os.execv(home / "native/pi", ["pi", "-I", "-S", "-c", wait])
 """
+CODEX = """
+import json, os, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+env = {k: v for k, v in os.environ.items() if k != "__CF_USER_TEXT_ENCODING"}
+run = {"argv": sys.argv[1:], "env": env, "cwd": os.getcwd()}
+with (home / "codex-runs").open("a") as runs:
+    print(json.dumps(run), file=runs)
+if (home / "codex-fails").exists():
+    sys.exit(5)
+wait = "import time; time.sleep(600)"
+if (home / "codex-gives-up").exists():
+    wait = "import sys, time; time.sleep(0.5); sys.exit('no such codex thread')"
+os.execv(home / "native/codex", ["codex", "-I", "-S", "-c", wait])
+"""
 COMMAND = """
 import sys
 from slimemold import cli, fork_start
@@ -120,13 +140,16 @@ class Forks:
         self.site = site
         self.sockets = sockets
         self.claude_home = site.home / "homes/claude"
+        self.codex_home = site.home / "homes/codex"
         self.pi_home = site.home / "homes/pi/agent"
         self.cwd = site.home / "work tree;"
         self.cwd.mkdir()
         site.program("claude", CLAUDE)
+        site.program("codex", CODEX)
         site.program("pi", PI)
         (site.home / "native").mkdir()
         (site.home / "native/claude").symlink_to(Path(sys.executable).resolve())
+        (site.home / "native/codex").symlink_to(Path(sys.executable).resolve())
         (site.home / "native/pi").symlink_to(Path(sys.executable).resolve())
         self.socket = self.serve("main")
         self.settle = 0.2
@@ -176,6 +199,27 @@ class Forks:
             "destination_model": MODEL,
             "omitted_setup": ["system_prompt"],
             "hidden_context": [{"kind": "meta", "count": 1}],
+            **changes,
+        }
+
+    def codex_receipt(self, **changes: object) -> Document:
+        folder = self.codex_home / "sessions" / Path(*CODEX_DATE)
+        folder.mkdir(parents=True, exist_ok=True)
+        native = folder / f"rollout-{CODEX_TIMESTAMP}-{FORK}.jsonl"
+        native.write_text(json.dumps({"type": "session_meta", "message": MARKER}) + "\n")
+        return {
+            "version": 1,
+            "status": "created",
+            "operation_id": OPERATION,
+            "harness": "codex",
+            "session_id": FORK,
+            "destination_home": str(self.codex_home),
+            "cwd": str(self.cwd),
+            "native_path": str(native),
+            "destination_provider": CODEX_PROVIDER,
+            "destination_model": CODEX_MODEL,
+            "omitted_setup": ["base_instructions", "reasoning"],
+            "hidden_context": [{"kind": "developer_message:hook", "count": 1}],
             **changes,
         }
 
@@ -272,6 +316,27 @@ class Forks:
         assert code == 0, result
         return result
 
+    def start_codex(
+        self,
+        *options: str,
+        socket: Path | None = None,
+        effort: str = "high",
+        path: str | None = None,
+        env: Mapping[str, str] | None = None,
+        **changes: object,
+    ) -> Document:
+        begun = self._spawn(
+            self.codex_receipt(**changes),
+            *options,
+            socket=socket,
+            effort=effort,
+            path=path,
+            env=env,
+        )
+        code, result = self.ended(begun)
+        assert code == 0, result
+        return result
+
     def start_pi(
         self,
         *options: str,
@@ -303,6 +368,29 @@ class Forks:
         **changes: object,
     ) -> tuple[str, str]:
         begun = self.begin(*options, changes=changes, effort=effort, socket=socket, path=path)
+        exit_code, result = self.ended(begun)
+        error = result["error"]
+        assert isinstance(error, dict)
+        assert (exit_code, result) == (code, {"version": 1, "status": "refused", "error": error})
+        assert MARKER not in json.dumps(result)
+        return error["code"], error["message"]
+
+    def refused_codex(
+        self,
+        *options: str,
+        code: int = 1,
+        effort: str = "high",
+        socket: Path | None = None,
+        path: str | None = None,
+        **changes: object,
+    ) -> tuple[str, str]:
+        begun = self._spawn(
+            self.codex_receipt(**changes),
+            *options,
+            effort=effort,
+            socket=socket,
+            path=path,
+        )
         exit_code, result = self.ended(begun)
         error = result["error"]
         assert isinstance(error, dict)
@@ -343,6 +431,10 @@ class Forks:
 
     def runs(self) -> list[Document]:
         runs = self.site.home / "claude-runs"
+        return [json.loads(line) for line in runs.read_text().splitlines()] if runs.exists() else []
+
+    def codex_runs(self) -> list[Document]:
+        runs = self.site.home / "codex-runs"
         return [json.loads(line) for line in runs.read_text().splitlines()] if runs.exists() else []
 
     def pi_runs(self) -> list[Document]:
@@ -1475,13 +1567,379 @@ def test_await_harness_waits_for_ready_marker_matching_pid(
     assert waiting.now >= 2 * fork_start.SETTLE_SECONDS + 1
 
 
-def test_fork_start_help_mentions_both_harnesses_and_efforts(
+def test_fork_start_help_mentions_all_harnesses_and_efforts(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit) as caught:
         cli.build_parser().parse_args(["fork", "start", "--help"])
     assert caught.value.code == 0
     help_text = capsys.readouterr().out
-    assert "Claude or Pi" in help_text
+    assert "Claude, Codex or Pi" in help_text
     assert "minimal" in help_text
     assert "off" in help_text
+    assert "none" in help_text
+    assert "ultra" in help_text
+    assert "persistent" not in help_text
+
+
+def test_a_codex_receipt_starts_the_expected_command_in_its_folder_and_home(forks: Forks) -> None:
+    result = forks.start_codex()
+
+    name = f"fork-enki-{OPERATION}"
+    assert result == {
+        "version": 1,
+        "status": "started",
+        "operation_id": OPERATION,
+        "session_id": FORK,
+        "tmux_socket": str(forks.socket),
+        "tmux_session": name,
+        "tmux_pane": result["tmux_pane"],
+    }
+    assert forks.panes() == [f"{result['tmux_pane']} {name}"]
+    [run] = forks.codex_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    notice = (forks.records / f"{OPERATION}.notice.md").read_text()
+    assert argv[:-1] == [
+        "resume",
+        "--dangerously-bypass-hook-trust",
+        "--no-daemon",
+        "-C",
+        str(forks.cwd),
+        "-m",
+        CODEX_MODEL,
+        "-c",
+        f'model_provider="{CODEX_PROVIDER}"',
+        "-c",
+        'model_reasoning_effort="high"',
+        "-c",
+        "developer_instructions=" + json.dumps(notice, ensure_ascii=False),
+        "-c",
+        "check_for_update_on_startup=false",
+        "-c",
+        'tui.resume_cwd="current"',
+        "-c",
+        "notice.hide_rate_limit_model_nudge=true",
+        "--",
+        FORK,
+    ]
+    assert 'You are a fork of "enki"' in argv[-1]
+    assert run["cwd"] == str(forks.cwd)
+    assert "You are a fork:" not in forks.record.read_text()
+
+
+def test_a_codex_pane_gets_the_named_variables_and_no_fleet_identity(forks: Forks) -> None:
+    result = forks.start_codex()
+
+    [run] = forks.codex_runs()
+    env = run["env"]
+    assert isinstance(env, dict)
+    assert env.pop("TMUX").startswith(f"{forks.socket},")
+    assert re.fullmatch(r"(tmux|screen)(-256color)?", env.pop("TERM"))
+    home = forks.site.home
+    assert env == {
+        "HOME": str(home),
+        "PATH": f"{forks.site.bins}:{SERVER_PATH}",
+        "SHELL": env["SHELL"],
+        "USER": "fixture",
+        "LANG": "en_US.UTF-8",
+        "LC_ALL": "en_US.UTF-8",
+        "TMUX_PANE": result["tmux_pane"],
+        "FIXTURE_PASSED": "from the tmux server",
+        "FIXTURE_FIXED": "every harness",
+        "FIXTURE_GITCONFIG": str(home / "gitconfig"),
+        "FIXTURE_STORE": str(forks.site.store),
+        "CLAUDE_CONFIG_DIR": str(forks.claude_home),
+        "CODEX_HOME": str(forks.codex_home),
+        "PI_CODING_AGENT_DIR": str(forks.pi_home),
+        "FIXTURE_GIT_TOKEN": SECRETS["FIXTURE_GIT_TOKEN"],
+    }
+
+
+def test_a_codex_fork_suppresses_a_cached_model_migration(forks: Forks) -> None:
+    cache = {
+        "models": [
+            {"slug": "gpt-5.6-sol", "upgrade": {"model": "gpt-6.2-sol"}},
+        ]
+    }
+    (forks.codex_home / "models_cache.json").write_text(json.dumps(cache))
+
+    forks.start_codex(destination_model="gpt-5.6-sol")
+
+    [run] = forks.codex_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert argv[-5:-3] == ["-c", 'notice.model_migrations={"gpt-5.6-sol" = "gpt-6.2-sol"}']
+
+
+@pytest.mark.parametrize("cache_kind", ["missing", "corrupt", "symlink", "no-upgrade"])
+def test_a_codex_fork_starts_without_migration_override_when_cache_has_none(
+    forks: Forks, cache_kind: str
+) -> None:
+    cache_path = forks.codex_home / "models_cache.json"
+    if cache_kind == "corrupt":
+        cache_path.write_text("{not json")
+    elif cache_kind == "symlink":
+        target = forks.codex_home / "real.json"
+        target.write_text(
+            json.dumps({"models": [{"slug": CODEX_MODEL, "upgrade": {"model": "x"}}]})
+        )
+        cache_path.symlink_to(target)
+    elif cache_kind == "no-upgrade":
+        cache_path.write_text(json.dumps({"models": [{"slug": CODEX_MODEL, "upgrade": None}]}))
+
+    forks.start_codex()
+
+    [run] = forks.codex_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert not any("notice.model_migrations" in arg for arg in argv)
+
+
+def test_a_codex_retry_finds_the_running_pane_also_on_already_created(forks: Forks) -> None:
+    first = forks.start_codex()
+
+    again = forks.start_codex(effort="low", status="already_created")
+
+    assert again == {**first, "status": "already_running"}
+    assert len(forks.codex_runs()) == 1
+
+
+def test_a_codex_that_ends_at_once_is_refused_and_keeps_the_pane(forks: Forks) -> None:
+    forks.site.file("codex-gives-up", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+
+    assert forks.refused_codex()[0] == "start_failed"
+
+    [pane] = forks.panes()
+    shown = forks.tmux("capture-pane", "-p", "-S", "-", "-t", pane.split()[0])
+    assert "no such codex thread" in shown
+    assert forks.refused_codex()[0] == "fork_gone"
+    assert len(forks.codex_runs()) == 1
+
+
+def test_a_codex_that_fails_immediately_is_refused_and_keeps_the_pane(forks: Forks) -> None:
+    forks.site.file("codex-fails", "")
+    forks.settle = fork_start.SETTLE_SECONDS
+
+    assert forks.refused_codex()[0] == "start_failed"
+    [pane] = forks.panes()
+    dead = forks.tmux("display-message", "-p", "-t", pane.split()[0], "#{pane_dead_status}")
+    assert dead == "5\n"
+    assert forks.refused_codex()[0] == "fork_gone"
+    assert len(forks.codex_runs()) == 1
+
+
+def test_a_missing_codex_table_in_the_launcher_file_is_refused(forks: Forks) -> None:
+    text = forks.site.toml()
+    without_codex = re.sub(r"\[codex\].*?(?=\[pi\])", "", text, flags=re.DOTALL)
+    forks.site.write(without_codex)
+
+    code, message = forks.refused_codex()
+
+    assert (code, "has no [codex] table" in message) == ("launcher_unusable", True)
+    assert not forks.record.exists()
+    assert forks.codex_runs() == []
+
+
+def test_a_codex_home_the_launcher_does_not_use_is_refused_before_the_start(forks: Forks) -> None:
+    other = forks.site.home / "homes/other-codex"
+    folder = other / "sessions" / Path(*CODEX_DATE)
+    folder.mkdir(parents=True)
+    native = folder / f"rollout-{CODEX_TIMESTAMP}-{FORK}.jsonl"
+    native.touch()
+
+    code, message = forks.refused_codex(destination_home=str(other), native_path=str(native))
+
+    assert (code, "names another home" in message) == ("launcher_unusable", True)
+    assert not forks.record.exists()
+
+
+@pytest.mark.parametrize("effort", ["none", "ultra"])
+def test_codex_efforts_none_and_ultra_are_accepted(forks: Forks, effort: str) -> None:
+    forks.start_codex(effort=effort)
+
+    [run] = forks.codex_runs()
+    argv = run["argv"]
+    assert isinstance(argv, list)
+    assert f'model_reasoning_effort="{effort}"' in argv
+
+
+def test_a_codex_receipt_with_persistent_effort_is_refused_with_a_reason(forks: Forks) -> None:
+    code, message = forks.refused_codex(code=2, effort="persistent")
+
+    assert (code, "persistent" in message, "by itself" in message) == (
+        "invalid_request",
+        True,
+        True,
+    )
+    assert (forks.panes(), forks.codex_runs(), forks.record.exists()) == ([], [], False)
+
+
+@pytest.mark.parametrize("effort", ["off", "turbo", "HIGH"])
+def test_a_codex_receipt_with_an_unknown_effort_is_refused_and_starts_nothing(
+    forks: Forks, effort: str
+) -> None:
+    code, message = forks.refused_codex(code=2, effort=effort)
+
+    assert (code, "for Codex" in message) == ("invalid_request", True)
+    assert (forks.panes(), forks.codex_runs(), forks.record.exists()) == ([], [], False)
+
+
+@pytest.mark.parametrize("effort", ["none", "ultra", "persistent"])
+def test_claude_and_pi_refuse_codex_only_efforts(forks: Forks, effort: str) -> None:
+    claude_code, claude_msg = forks.refused(code=2, effort=effort)
+    pi_code, pi_msg = forks.refused_pi(code=2, effort=effort)
+
+    assert (claude_code, "for Claude" in claude_msg) == ("invalid_request", True)
+    assert (pi_code, "for Pi" in pi_msg) == ("invalid_request", True)
+    assert (forks.panes(), forks.runs(), forks.pi_runs(), forks.record.exists()) == (
+        [],
+        [],
+        [],
+        False,
+    )
+
+
+def test_claude_and_pi_records_keep_the_rollback_pane_schema(forks: Forks) -> None:
+    forks.start()
+    claude_raw = json.loads(forks.record.read_text())
+    assert set(claude_raw["pane"]) == {"home", "cwd", "command", "names", "home_variable"}
+    assert claude_raw["pane"]["home_variable"] == "CLAUDE_CONFIG_DIR"
+
+    op2 = "f" * 32
+    sid2 = "11111111-2222-4333-8444-555555555555"
+    pi_folder = forks.pi_home / "sessions" / pi_project_folder(forks.cwd)
+    pi_folder.mkdir(parents=True, exist_ok=True)
+    pi_native = pi_folder / f"{PI_TIMESTAMP}_{sid2}.jsonl"
+    pi_native.write_text(json.dumps({"type": "session", "id": sid2}) + "\n")
+    forks.start_pi(operation_id=op2, session_id=sid2, native_path=str(pi_native))
+    pi_raw = json.loads((forks.records / f"{op2}.{sid2}.json").read_text())
+    assert set(pi_raw["pane"]) == {"home", "cwd", "command", "names", "home_variable"}
+    assert pi_raw["pane"]["home_variable"] == "PI_CODING_AGENT_DIR"
+
+
+@pytest.fixture
+def codex_receipt(tmp_path: Path) -> Document:
+    root = tmp_path.resolve()
+    cwd = root / "work tree;"
+    cwd.mkdir()
+    folder = root / "codex-home/sessions" / Path(*CODEX_DATE)
+    folder.mkdir(parents=True)
+    native = folder / f"rollout-{CODEX_TIMESTAMP}-{FORK}.jsonl"
+    native.write_text(MARKER)
+    return {
+        "version": 1,
+        "status": "created",
+        "operation_id": OPERATION,
+        "harness": "codex",
+        "session_id": FORK,
+        "destination_home": str(root / "codex-home"),
+        "cwd": str(cwd),
+        "native_path": str(native),
+        "destination_provider": CODEX_PROVIDER,
+        "destination_model": CODEX_MODEL,
+        "omitted_setup": ["base_instructions", "reasoning"],
+        "hidden_context": [{"kind": "developer_message:hook", "count": 1}],
+    }
+
+
+def test_a_complete_codex_receipt_is_read(codex_receipt: Document) -> None:
+    read = read_receipt(io.BytesIO(json.dumps(codex_receipt).encode()))
+
+    assert (read.harness, read.operation, read.session, read.provider, read.model) == (
+        "codex",
+        OPERATION,
+        FORK,
+        CODEX_PROVIDER,
+        CODEX_MODEL,
+    )
+    assert (str(read.home), str(read.cwd), str(read.native_path)) == (
+        codex_receipt["destination_home"],
+        codex_receipt["cwd"],
+        codex_receipt["native_path"],
+    )
+
+
+def test_a_codex_receipt_with_a_field_missing_is_refused(codex_receipt: Document) -> None:
+    for name in codex_receipt:
+        receipt_refusal(
+            json.dumps({key: codex_receipt[key] for key in codex_receipt if key != name}).encode()
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("harness", "antigravity"),
+        ("destination_provider", ""),
+        ("destination_provider", "-bad"),
+        ("destination_provider", "has space"),
+        ("destination_model", ""),
+        ("destination_model", "-bad"),
+        ("destination_model", "model --extra"),
+        ("omitted_setup", [1]),
+        ("hidden_context", [{"kind": "x"}]),
+        ("hidden_context", [{"kind": "x", "count": -1}]),
+        ("hidden_context", [{"kind": "x", "count": True}]),
+    ],
+)
+def test_a_codex_receipt_with_a_wrong_value_is_refused(
+    codex_receipt: Document, field: str, value: object
+) -> None:
+    assert MARKER not in receipt_refusal(json.dumps({**codex_receipt, field: value}).encode())
+
+
+def codex_other_session(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    other = native.with_name(
+        f"rollout-{CODEX_TIMESTAMP}-11111111-2222-4333-8444-555555555555.jsonl"
+    )
+    other.touch()
+    return {"native_path": str(other)}
+
+
+def codex_bare_session_name(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    bare = native.with_name(f"{FORK}.jsonl")
+    bare.touch()
+    return {"native_path": str(bare)}
+
+
+def codex_mismatched_date(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    wrong_day = home / "sessions/2026/12/25"
+    wrong_day.mkdir(parents=True)
+    moved = wrong_day / native.name
+    moved.touch()
+    return {"native_path": str(moved)}
+
+
+def codex_archived_session(home: Path, cwd: Path, native: Path) -> Mapping[str, str]:
+    archived = home / "archived_sessions" / Path(*CODEX_DATE)
+    archived.mkdir(parents=True)
+    moved = archived / native.name
+    moved.touch()
+    return {"native_path": str(moved)}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        missing_file,
+        missing_folder,
+        linked_file,
+        linked_home,
+        codex_other_session,
+        codex_bare_session_name,
+        codex_mismatched_date,
+        codex_archived_session,
+        outside_the_home,
+    ],
+)
+def test_codex_paths_that_do_not_exist_or_match_are_refused(
+    codex_receipt: Document, damage: Damage
+) -> None:
+    home, cwd, native = (
+        Path(str(codex_receipt[key])) for key in ("destination_home", "cwd", "native_path")
+    )
+    changes = damage(home, cwd, native)
+
+    receipt_refusal(json.dumps({**codex_receipt, **changes}).encode())

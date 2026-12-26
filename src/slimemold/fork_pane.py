@@ -12,7 +12,7 @@ from slimemold.files import read_file
 RECORD_BYTES = 64 * 1024
 LOCALE = "LC_"
 FOREIGN = ("SLIMEMOLD_", "BELLHOP_", "CALLBOARD_")
-HOME_VARIABLES = frozenset({"CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"})
+HOME_VARIABLES = frozenset({"CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"})
 
 
 @dataclass(frozen=True)
