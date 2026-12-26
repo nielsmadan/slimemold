@@ -6,8 +6,9 @@ import stat
 import sys
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -16,7 +17,11 @@ from slimemold.cli import main
 from slimemold.commands import usage_cli
 from slimemold.commands.usage_cli import BACKUP_NAME, LOCK_NAME, REPORT_NAME, schedule_refresh_with
 from slimemold.config import service_policy
+from slimemold.runtime import launch_records
+from slimemold.runtime.launch_records import Kind
+from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY_NAME
+from slimemold.spores import dispatch
 
 BERLIN = ZoneInfo("Europe/Berlin")
 
@@ -175,6 +180,7 @@ def test_refresh_report_and_zero_leakage(
             {
                 "day": "2026-03-29",
                 "agent": None,
+                "group": None,
                 "project": None,
                 "harness": "claude",
                 "model": "claude-opus-5-6",
@@ -784,7 +790,7 @@ def test_refresh_keeps_saved_costs_on_retained_days(
     assert main(["usage", "report", *args]) == 0
     prior = json.loads(capsys.readouterr().out)
     assert prior["status"] == "stale"
-    assert prior["rows"] == [saved_row]
+    assert prior["rows"] == [{**saved_row, "group": None}]
 
     assert main(["usage", "refresh", *args, "--day", new_day]) == 0
     refresh = json.loads(capsys.readouterr().out)
@@ -795,8 +801,8 @@ def test_refresh_keeps_saved_costs_on_retained_days(
     assert current["status"] == "ok"
     assert current["days"] == [old_day, new_day]
     assert current["rows"] == [
-        saved_row,
-        {**saved_row, "day": new_day, "cost": None, "cost_partial": False},
+        {**saved_row, "group": None},
+        {**saved_row, "day": new_day, "group": None, "cost": None, "cost_partial": False},
     ]
 
 
@@ -1006,3 +1012,196 @@ def test_zone_change_drops_prior_history_without_archiving(
     assert rep["status"] == "ok"
     assert rep["zone"] == "UTC"
     assert rep["days"] == ["2026-03-29"]
+
+
+def _write_sync_config(path: Path, agents_dir: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'agents_dir = "{agents_dir}"\n'
+        f'prompt_dir = "{path.parent / "prompts"}"\n'
+        f'wrapper_dir = "{path.parent / "wrappers"}"\n'
+        f'bellhop_config = "{path.parent / "bellhop.toml"}"\n'
+        f'default_cwd = "{path.parent}"\n'
+        "[homes]\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_report_emits_groups_and_costs_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = datetime(2026, 3, 30, 8, 0, tzinfo=BERLIN)
+    monkeypatch.setattr(
+        usage_cli,
+        "run",
+        lambda args, *, now=lambda: now: (
+            usage_cli._run_refresh(args, now)
+            if args.usage_command == "refresh"
+            else usage_cli._run_report(args, now)
+        ),
+    )
+
+    manifest = 'harness = "claude"\nmodel = "claude-sonnet"\neffort = "medium"\n'
+    agents = tmp_path / "agents"
+    for rel in ("leads/alpha-lead/agent.toml", "keepers/beta-keeper/agent.toml"):
+        p = agents / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(manifest, encoding="utf-8")
+
+    cfg_dir = tmp_path / "cfg"
+    _write_sync_config(cfg_dir / "config.toml", agents)
+    state = tmp_path / "state"
+    launches = state / "launches"
+
+    stamp = datetime(2026, 3, 29, 10, 0, tzinfo=UTC)
+    procs = {
+        100: Process(1, stamp, "host"),
+        101: Process(100, stamp, "claude"),
+        200: Process(1, stamp, "host"),
+        201: Process(200, stamp, "claude"),
+        300: Process(1, stamp, "host"),
+        301: Process(300, stamp, "claude"),
+    }
+
+    receipt = dispatch.record_request(
+        state, dispatch.Request("proj-x", "t1", "alpha-lead", "mid", "B")
+    )
+    attempt = dispatch.begin_attempt(state, receipt).id
+    spore_sid = str(UUID(attempt))
+    launch_records.started(
+        launch_records.Launch(f"spore-{attempt}", attempt, launches),
+        launch_records.Member(Kind.CLAUDE, "1" * 32, 100, 101, spore_sid),
+        procs,
+    )
+    launch_records.started(
+        launch_records.Launch("alpha-lead", "2" * 32, launches),
+        launch_records.Member(Kind.CLAUDE, "3" * 32, 200, 201, "lead-sid"),
+        procs,
+    )
+    launch_records.started(
+        launch_records.Launch("beta-keeper", "4" * 32, launches),
+        launch_records.Member(Kind.CLAUDE, "5" * 32, 300, 301, "keeper-sid"),
+        procs,
+    )
+
+    export = {
+        **_sample_daily_export("2026-03-29"),
+        "totals": [
+            {
+                "harness": "claude",
+                "session_id": spore_sid,
+                "root_session_id": None,
+                "parent_session_id": None,
+                "model": "claude-sonnet",
+                "input": 100,
+                "output": 20,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0.4,
+            },
+            {
+                "harness": "claude",
+                "session_id": "spore-sub-sid",
+                "root_session_id": spore_sid,
+                "parent_session_id": spore_sid,
+                "model": "claude-sonnet",
+                "input": 50,
+                "output": 10,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0.1,
+            },
+            {
+                "harness": "claude",
+                "session_id": "lead-sid",
+                "root_session_id": None,
+                "parent_session_id": None,
+                "model": "claude-sonnet",
+                "input": 40,
+                "output": 8,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0.25,
+            },
+            {
+                "harness": "claude",
+                "session_id": "lead-sub-sid",
+                "root_session_id": "lead-sid",
+                "parent_session_id": "lead-sid",
+                "model": "claude-sonnet",
+                "input": 10,
+                "output": 2,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": None,
+            },
+            {
+                "harness": "claude",
+                "session_id": "keeper-sid",
+                "root_session_id": None,
+                "parent_session_id": None,
+                "model": "claude-sonnet",
+                "input": 30,
+                "output": 5,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": None,
+            },
+            {
+                "harness": "claude",
+                "session_id": "unknown-sid",
+                "root_session_id": None,
+                "parent_session_id": None,
+                "model": "claude-sonnet",
+                "input": 12,
+                "output": 3,
+                "cache_read": 0,
+                "cache_write": 0,
+            },
+        ],
+    }
+    rl = _write_fake_rl(
+        tmp_path / "rl-groups",
+        f"import json; print(json.dumps({export!r}))",
+    )
+    cfg = _write_config(cfg_dir / "usage.toml", rl_path=rl)
+    assert (
+        main(["usage", "refresh", "--config", str(cfg), "--state-dir", str(state), "--json"]) == 0
+    )
+    capsys.readouterr()
+
+    # Saved report on disk omits group so #287 can read it without archiving
+    saved_on_disk = json.loads((state / REPORT_NAME).read_text(encoding="utf-8"))
+    assert all("group" not in row for row in saved_on_disk["rows"])
+
+    # Both --json and plain usage report carry group, cost, and cost_partial
+    for flag in (["--json"], []):
+        assert (
+            main(["usage", "report", "--config", str(cfg), "--state-dir", str(state), *flag]) == 0
+        )
+        rep = json.loads(capsys.readouterr().out)
+        assert rep["status"] == "ok"
+        by_key = {
+            (r["agent"], r["project"]): (r["group"], r["input"], r["cost"], r["cost_partial"])
+            for r in rep["rows"]
+        }
+        assert by_key == {
+            ("alpha-lead", "proj-x"): ("spore", 150, pytest.approx(0.5), False),
+            ("alpha-lead", None): ("leads", 50, 0.25, True),
+            ("beta-keeper", None): ("keepers", 30, None, False),
+            (None, None): (None, 12, None, False),
+        }
+
+    # Unreadable sync config keeps all rows and spores, setting permanent-agent groups to null
+    (cfg_dir / "config.toml").write_text("not = [valid", encoding="utf-8")
+    assert main(["usage", "report", "--config", str(cfg), "--state-dir", str(state), "--json"]) == 0
+    degraded = json.loads(capsys.readouterr().out)
+    assert degraded["status"] == "ok"
+    degraded_groups = {(r["agent"], r["project"]): r["group"] for r in degraded["rows"]}
+    assert degraded_groups == {
+        ("alpha-lead", "proj-x"): "spore",
+        ("alpha-lead", None): None,
+        ("beta-keeper", None): None,
+        (None, None): None,
+    }

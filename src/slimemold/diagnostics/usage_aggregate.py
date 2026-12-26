@@ -1,9 +1,9 @@
+import math
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from math import isfinite
-from typing import Any
+from typing import Any, TypeGuard
 from zoneinfo import ZoneInfo
 
 from slimemold.diagnostics.usage_attribution import Attribution, AttributionTable
@@ -145,10 +145,53 @@ def _row_sort_key(row: Mapping[str, object]) -> tuple[object, ...]:
     )
 
 
+@dataclass
+class _Bucket:
+    counts: dict[str, int]
+    costs: list[float]
+    any_partial: bool = False
+    has_unpriced_tokens: bool = False
+
+
+def _valid_cost(value: object) -> TypeGuard[int | float]:
+    if type(value) is not int and type(value) is not float:
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def _parse_total_cost(total: Mapping[str, object]) -> tuple[float | None, bool]:
+    raw_cost = total.get("cost")
+    if raw_cost is None:
+        parsed_cost: float | None = None
+    elif _valid_cost(raw_cost):
+        parsed_cost = float(raw_cost)
+    else:
+        raise ExportError("invalid totals cost")
+    raw_partial = total.get("cost_partial", False)
+    if type(raw_partial) is not bool or (parsed_cost is None and raw_partial):
+        raise ExportError("invalid totals cost")
+    return parsed_cost, raw_partial
+
+
+def _bucket_cost(bucket: _Bucket) -> tuple[float | None, bool]:
+    if not bucket.costs:
+        return None, False
+    try:
+        cost = math.fsum(bucket.costs)
+    except OverflowError as exc:
+        raise ExportError("invalid totals cost") from exc
+    if not math.isfinite(cost):
+        raise ExportError("invalid totals cost")
+    return cost, bucket.any_partial or bucket.has_unpriced_tokens
+
+
 def _group_totals(
     totals: list[object], day: str, harnesses: frozenset[str], attribution: AttributionTable
 ) -> list[dict[str, object]]:
-    grouped: dict[tuple[str, Attribution, str | None], dict[str, int]] = {}
+    grouped: dict[tuple[str, Attribution, str | None], _Bucket] = {}
     for total in totals:
         if not isinstance(total, dict):
             raise ExportError("invalid totals row")
@@ -165,27 +208,38 @@ def _group_totals(
             or (parent is not None and (not isinstance(parent, str) or not parent))
         ):
             raise ExportError("invalid totals attribution")
+        parsed_cost, partial = _parse_total_cost(total)
         attr = attribution.lookup(harness, session, root, parent)
         key = (harness, attr, sanitize_model(total.get("model")))
-        bucket = grouped.setdefault(key, dict.fromkeys(TOKEN_KEYS, 0))
+        bucket = grouped.setdefault(key, _Bucket(dict.fromkeys(TOKEN_KEYS, 0), []))
+        row_tokens = 0
         for token in TOKEN_KEYS:
             amount = total.get(token)
             if type(amount) is not int or amount < 0:
                 raise ExportError("invalid totals token count")
-            bucket[token] += amount
-    rows: list[dict[str, object]] = [
-        {
-            "day": day,
-            "agent": attr.agent,
-            "project": attr.project,
-            "harness": harness,
-            "model": model,
-            **counts,
-            "cost": None,
-            "cost_partial": False,
-        }
-        for (harness, attr, model), counts in grouped.items()
-    ]
+            bucket.counts[token] += amount
+            row_tokens += amount
+        if parsed_cost is None:
+            if row_tokens > 0:
+                bucket.has_unpriced_tokens = True
+        else:
+            bucket.costs.append(parsed_cost)
+            bucket.any_partial = bucket.any_partial or partial
+    rows: list[dict[str, object]] = []
+    for (harness, attr, model), bucket in grouped.items():
+        cost, cost_partial = _bucket_cost(bucket)
+        rows.append(
+            {
+                "day": day,
+                "agent": attr.agent,
+                "project": attr.project,
+                "harness": harness,
+                "model": model,
+                **bucket.counts,
+                "cost": cost,
+                "cost_partial": cost_partial,
+            }
+        )
     return sorted(rows, key=_row_sort_key)
 
 
@@ -283,25 +337,19 @@ def empty_report(status: str, *, zone: str | None) -> dict[str, object]:
     }
 
 
-def _valid_cost(cost: object) -> bool:
-    if type(cost) is int:
-        return cost >= 0
-    if type(cost) is float:
-        return isfinite(cost) and cost >= 0
-    return cost is None
-
-
 def _valid_row(row: object, days: frozenset[str]) -> bool:
     if not isinstance(row, dict) or row.keys() != ROW_KEYS:
         return False
     day_val, harness = row["day"], row["harness"]
+    cost, cost_partial = row["cost"], row["cost_partial"]
     if (
         not isinstance(day_val, str)
         or day_val not in days
         or not isinstance(harness, str)
         or harness not in HARNESSES
-        or not _valid_cost(row["cost"])
-        or type(row["cost_partial"]) is not bool
+        or (cost is not None and not _valid_cost(cost))
+        or type(cost_partial) is not bool
+        or (cost is None and cost_partial)
     ):
         return False
     agent, project, model = row["agent"], row["project"], row["model"]
@@ -489,12 +537,24 @@ def merge_day(
     return result
 
 
+def _row_group(
+    row: Mapping[str, object], agent_groups: Mapping[str, str] | None = None
+) -> str | None:
+    agent = row.get("agent")
+    if not isinstance(agent, str):
+        return None
+    if row.get("project") is not None:
+        return "spore"
+    return agent_groups.get(agent) if agent_groups is not None else None
+
+
 def project_read(
     saved: object,
     *,
     now: datetime,
     zone: str | None,
     override: str | None = None,
+    agent_groups: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
     _require_aware(now)
     if override is not None:
@@ -512,7 +572,23 @@ def project_read(
     if not days:
         return empty_report("missing", zone=zone)
     day_set = frozenset(days)
-    rows = sorted([r for r in saved["rows"] if r["day"] in day_set], key=_row_sort_key)
+    rows = [
+        {
+            "day": r["day"],
+            "agent": r["agent"],
+            "group": _row_group(r, agent_groups),
+            "project": r["project"],
+            "harness": r["harness"],
+            "model": r["model"],
+            "input": r["input"],
+            "output": r["output"],
+            "cache_read": r["cache_read"],
+            "cache_write": r["cache_write"],
+            "cost": r["cost"],
+            "cost_partial": r["cost_partial"],
+        }
+        for r in sorted((r for r in saved["rows"] if r["day"] in day_set), key=_row_sort_key)
+    ]
     coverage = sorted(
         [c for c in saved["coverage"] if c["day"] in day_set],
         key=lambda c: (str(c["day"]), str(c["harness"])),

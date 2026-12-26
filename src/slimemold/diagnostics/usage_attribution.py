@@ -6,7 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 from slimemold.runtime.launch_records import Kind
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import load_agents, valid_name
 from slimemold.runtime.leftover_sessions import (
     READ_ERRORS,
     LaunchKey,
@@ -207,3 +207,20 @@ def load_attribution(clock_dir: Path) -> AttributionTable:
         }
     )
     return AttributionTable(by_session, incomplete=incomplete)
+
+
+MAX_GROUP_LEN = 64
+
+
+def load_agent_groups(agents_dir: Path) -> dict[str, str]:
+    return {
+        agent.name: agent.group
+        for agent in load_agents(agents_dir, ignore_errors=True)
+        if agent.group is not None
+        and recorded_sessions.SPORE.fullmatch(agent.name) is None
+        and len(agent.group) <= MAX_GROUP_LEN
+        and agent.group.isprintable()
+        and agent.group == agent.group.strip()
+        and agent.group.lower() != "spore"
+        and recorded_sessions.SPORE.fullmatch(agent.group.lower()) is None
+    }

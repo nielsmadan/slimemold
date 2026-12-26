@@ -32,6 +32,7 @@ Reading never starts a scan, never invokes `rl`, never acquires a write lock, an
     {
       "day": "2026-03-29",
       "agent": "sample-lead",
+      "group": "spore",
       "project": "sample-project",
       "harness": "codex",
       "model": "gpt-6.3-astra",
@@ -39,7 +40,7 @@ Reading never starts a scan, never invokes `rl`, never acquires a write lock, an
       "output": 110,
       "cache_read": 200,
       "cache_write": 0,
-      "cost": null,
+      "cost": 0.012,
       "cost_partial": false
     }
   ],
@@ -85,6 +86,7 @@ Each entry in `rows` represents one `(day, agent, project, harness, model)` buck
 |---|---|---|
 | `day` | string | Closed ISO calendar date (`YYYY-MM-DD`) in `zone`, present in `days`. |
 | `agent` | string or `null` | Attributed Slime Mold agent name, or `null` when unknown or ambiguous. |
+| `group` | string or `null` | `"spore"` for a dispatched worker (`agent` and `project` are both non-null); for a permanent agent (`agent` is non-null, `project` is `null`), the immediate parent folder name under the configured `agents_dir` where the agent is defined; `null` when `agent` is `null`, when the agent is not in a subfolder, when the agent name is duplicated, when the folder name is reserved (`spore`) or invalid, or when the configuration or agent definition cannot be read. Resolved when the report is printed and not stored in `usage-report.json`. |
 | `project` | string or `null` | Attributed project name, or `null` when unknown, ambiguous, or not applicable. |
 | `harness` | string | One of `antigravity`, `claude`, `codex`, `pi`. |
 | `model` | string or `null` | Sanitized model identifier, or `null` when absent or rejected by identifier validation. |
@@ -92,8 +94,8 @@ Each entry in `rows` represents one `(day, agent, project, harness, model)` buck
 | `output` | integer (`>= 0`) | Non-overlapping output tokens (reasoning and image output subsets are not added again). |
 | `cache_read` | integer (`>= 0`) | Non-overlapping cache-read input tokens. |
 | `cache_write` | integer (`>= 0`) | Non-overlapping cache-write input tokens (5m/1h retention subsets are not added again). |
-| `cost` | finite number (`>= 0`) or `null` | Cost from a saved report when present. New rows written by this producer use `null`. |
-| `cost_partial` | boolean | Partial cost flag from a saved report. New rows written by this producer use `false`. |
+| `cost` | finite number (`>= 0`) or `null` | Aggregated list-price cost in USD from Ringleader's export, or `null` when no aggregated total had a price. Never `0` to mean unpriced. |
+| `cost_partial` | boolean | `true` when `cost` is a floor because at least one aggregated total was partial or because priced and unpriced totals with tokens were mixed; `false` when all totals with tokens were priced or none were priced (`cost` is `null`). |
 
 ### Counting and non-overlap rules
 
@@ -103,8 +105,9 @@ Ringleader counts and deduplicates incremental usage on the target closed calend
 
 Slime Mold looks up each row's native session ID, root session ID, and parent session ID in that order. Each lookup uses the row's harness and searches Slime Mold's launch and dispatch records (`launches/` and `dispatch.sqlite3`). The first match determines attribution. Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
 
-- **Permanent agents** (recorded in `launches/`): attributed as `(agent = <agent name>, project = null)`. No project is inferred for a permanent agent.
-- **Dispatched workers (spores)** (recorded in `dispatch.sqlite3`, joined with `launches/`): attributed as `(agent = <dispatching lead>, project = <request project>)`. A spore handle (`spore-<32hex>`) is never emitted as an `agent` value.
+- **Permanent agents** (recorded in `launches/`): attributed as `(agent = <agent name>, project = null)`. No project is inferred for a permanent agent. When printed, `group` is the immediate parent folder name under the configured `agents_dir` containing `<agent name>/agent.toml`, or `null` if the configuration, definition, or folder cannot be read or is ambiguous.
+- **Dispatched workers (spores)** (recorded in `dispatch.sqlite3`, joined with `launches/`): attributed as `(agent = <dispatching lead>, project = <request project>)`, with `group = "spore"`. A spore handle (`spore-<32hex>`) is never emitted as an `agent` value.
+- **Sub-agents:** attributed to the first matching session, root session or parent session record, so they inherit the `agent`, `project` and `group` of the session that started them.
 - **Unknown or conflicting sessions:** rows with no matching record, a matching orphan spore launch, or conflicting claims at the first matching ID are attributed as `(agent = null, project = null)`.
 - If reading `launches/` or `dispatch.sqlite3` encounters a damaged record during refresh, the refresh still saves token totals and sets the `attribution_incomplete` warning.
 

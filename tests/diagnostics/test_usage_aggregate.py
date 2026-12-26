@@ -509,3 +509,243 @@ def test_zone_change_in_merge_day_and_project_read() -> None:
     assert merged["zone"] == "UTC"
     assert merged["days"] == ["2026-03-29"]
     assert merged["warnings"] == []
+
+
+def test_totals_aggregate_cost_and_cost_partial() -> None:
+    day = "2026-03-29"
+    doc = _doc(
+        day,
+        [
+            {**_total("s-priced-1", 10, model="m-priced"), "cost": 0.1, "cost_partial": False},
+            {**_total("s-priced-2", 20, model="m-priced"), "cost": 0.2, "cost_partial": False},
+            {**_total("s-zero", 5, model="m-zero"), "cost": 0, "cost_partial": False},
+            {**_total("s-unpriced", 7, model="m-unpriced"), "cost": None, "cost_partial": False},
+            {**_total("s-part-1", 3, model="m-partial"), "cost": 1.25, "cost_partial": False},
+            {**_total("s-part-2", 4, model="m-partial"), "cost": None, "cost_partial": False},
+            {
+                **_total("s-part-flag", 6, model="m-partial-flag"),
+                "cost": 0.75,
+                "cost_partial": True,
+            },
+            {**_total("s-zero-unpriced-1", 8, model="m-zero-tok"), "cost": 0.5},
+            {**_total("s-zero-unpriced-2", 0, model="m-zero-tok"), "cost": None},
+            _total("s-legacy", 9, model="m-legacy"),
+        ],
+    )
+    attribution = AttributionTable(
+        {
+            ("claude", "s-priced-1"): Attribution("alpha", None),
+            ("claude", "s-priced-2"): Attribution("alpha", None),
+            ("claude", "s-zero"): Attribution("alpha", None),
+            ("claude", "s-unpriced"): Attribution("alpha", None),
+            ("claude", "s-part-1"): Attribution("alpha", None),
+            ("claude", "s-part-2"): Attribution("alpha", None),
+            ("claude", "s-part-flag"): Attribution("alpha", None),
+            ("claude", "s-zero-unpriced-1"): Attribution("alpha", None),
+            ("claude", "s-zero-unpriced-2"): Attribution("alpha", None),
+            ("claude", "s-legacy"): Attribution("alpha", None),
+        }
+    )
+    projection = project_day(
+        doc, day=day, zone="Europe/Berlin", harnesses=["claude"], attribution=attribution
+    )
+    by_model = {row["model"]: row for row in projection.rows}
+    assert by_model["m-priced"]["cost"] == pytest.approx(0.3)
+    assert by_model["m-priced"]["cost_partial"] is False
+    assert by_model["m-zero"]["cost"] == 0.0
+    assert by_model["m-zero"]["cost_partial"] is False
+    assert by_model["m-unpriced"]["cost"] is None
+    assert by_model["m-unpriced"]["cost_partial"] is False
+    assert by_model["m-partial"]["cost"] == 1.25
+    assert by_model["m-partial"]["cost_partial"] is True
+    assert by_model["m-partial-flag"]["cost"] == 0.75
+    assert by_model["m-partial-flag"]["cost_partial"] is True
+    assert by_model["m-zero-tok"]["cost"] == 0.5
+    assert by_model["m-zero-tok"]["cost_partial"] is False
+    assert by_model["m-legacy"]["cost"] is None
+    assert by_model["m-legacy"]["cost_partial"] is False
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"cost": -0.01},
+        {"cost": -1},
+        {"cost": True},
+        {"cost": False},
+        {"cost": "1.5"},
+        {"cost": float("nan")},
+        {"cost": float("inf")},
+        {"cost": float("-inf")},
+        {"cost": 10**400},
+        {"cost": None, "cost_partial": True},
+        {"cost": 0.5, "cost_partial": "yes"},
+        {"cost": 0.5, "cost_partial": None},
+    ],
+)
+def test_totals_reject_invalid_cost(patch: dict[str, object]) -> None:
+    day = "2026-03-29"
+    row = {**_total("s1", 1), **patch}
+    with pytest.raises(ExportError, match="invalid totals cost"):
+        project_day(
+            _doc(day, [row]),
+            day=day,
+            zone="Europe/Berlin",
+            harnesses=["claude"],
+            attribution=AttributionTable({}),
+        )
+
+
+def test_totals_reject_cost_sum_overflow() -> None:
+    day = "2026-03-29"
+    with pytest.raises(ExportError, match="invalid totals cost"):
+        project_day(
+            _doc(day, [{**_total("s1", 1), "cost": 1e308}, {**_total("s2", 1), "cost": 1e308}]),
+            day=day,
+            zone="Europe/Berlin",
+            harnesses=["claude"],
+            attribution=AttributionTable({}),
+        )
+
+
+def test_project_read_attaches_group_and_validates_cost_without_mutating_saved() -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    day = "2026-03-29"
+    saved: dict[str, object] = {
+        "schema_version": 1,
+        "status": "ok",
+        "generated_at": 1700000000,
+        "zone": "Europe/Berlin",
+        "days": [day],
+        "warnings": [],
+        "rows": [
+            {
+                "day": day,
+                "agent": "alpha-lead",
+                "project": "proj-a",
+                "harness": "claude",
+                "model": "m1",
+                "input": 10,
+                "output": 5,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0.42,
+                "cost_partial": False,
+            },
+            {
+                "day": day,
+                "agent": "alpha-lead",
+                "project": None,
+                "harness": "claude",
+                "model": "m1",
+                "input": 20,
+                "output": 10,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0.5,
+                "cost_partial": True,
+            },
+            {
+                "day": day,
+                "agent": "beta-keeper",
+                "project": None,
+                "harness": "claude",
+                "model": "m1",
+                "input": 30,
+                "output": 15,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": None,
+                "cost_partial": False,
+            },
+            {
+                "day": day,
+                "agent": "gamma-unlisted",
+                "project": None,
+                "harness": "claude",
+                "model": "m1",
+                "input": 4,
+                "output": 2,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": 0,
+                "cost_partial": False,
+            },
+            {
+                "day": day,
+                "agent": None,
+                "project": None,
+                "harness": "claude",
+                "model": "m1",
+                "input": 1,
+                "output": 1,
+                "cache_read": 0,
+                "cache_write": 0,
+                "cost": None,
+                "cost_partial": False,
+            },
+        ],
+        "coverage": [],
+    }
+    out = project_read(
+        saved,
+        now=now,
+        zone="Europe/Berlin",
+        agent_groups={"alpha-lead": "leads", "beta-keeper": "keepers"},
+    )
+    assert out["status"] == "ok"
+    rows = out["rows"]
+    assert isinstance(rows, list)
+    got = {(r["agent"], r["project"]): (r["group"], r["cost"], r["cost_partial"]) for r in rows}
+    assert got == {
+        ("alpha-lead", "proj-a"): ("spore", 0.42, False),
+        ("alpha-lead", None): ("leads", 0.5, True),
+        ("beta-keeper", None): ("keepers", None, False),
+        ("gamma-unlisted", None): (None, 0, False),
+        (None, None): (None, None, False),
+    }
+    saved_rows = saved["rows"]
+    assert isinstance(saved_rows, list)
+    assert all("group" not in r for r in saved_rows)
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"cost": -0.1},
+        {"cost": 10**400},
+        {"cost": True},
+        {"cost": None, "cost_partial": True},
+        {"cost_partial": "yes"},
+        {"group": "leads"},
+    ],
+)
+def test_saved_report_rejects_invalid_cost_or_extra_group_key(patch: dict[str, object]) -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    row: dict[str, object] = {
+        "day": "2026-03-29",
+        "agent": "alpha",
+        "project": None,
+        "harness": "claude",
+        "model": "m1",
+        "input": 1,
+        "output": 1,
+        "cache_read": 0,
+        "cache_write": 0,
+        "cost": 0.1,
+        "cost_partial": False,
+        **patch,
+    }
+    doc = {
+        "schema_version": 1,
+        "status": "ok",
+        "generated_at": 1700000000,
+        "zone": "Europe/Berlin",
+        "days": ["2026-03-29"],
+        "warnings": [],
+        "rows": [row],
+        "coverage": [],
+    }
+    out = project_read(doc, now=now, zone="Europe/Berlin")
+    assert out["status"] == "unreadable"
+    assert out["warnings"] == ["snapshot_unreadable"]
