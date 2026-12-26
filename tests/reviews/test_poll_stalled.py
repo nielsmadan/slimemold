@@ -531,12 +531,12 @@ def test_durable_mark_survives_one_settlement_write_failure(
     save = poll_stalled.save
     failed = False
 
-    def interrupted(path: Path, ledger: poll_stalled.Ledger) -> None:
+    def interrupted(path: Path, ledger: poll_stalled.Ledger, format_: poll_stalled.Format) -> None:
         nonlocal failed
         if ledger.marks and not failed:
             failed = True
             raise OSError("fixture write interrupted")
-        save(path, ledger)
+        save(path, ledger, format_)
 
     monkeypatch.setattr(poll_stalled, "save", interrupted)
     assert [clock.run(), clock.run()] == [0, 0]

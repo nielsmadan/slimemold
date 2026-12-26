@@ -22,7 +22,7 @@ from slimemold.diagnostics import (
     usage_config,
 )
 from slimemold.providers import pace_config
-from slimemold.reviews import poll, poll_stalled, stale_pulls, task_list, updates, work
+from slimemold.reviews import poll, poll_ready, poll_stalled, stale_pulls, task_list, updates, work
 from slimemold.spores import accept_merges
 
 COPIES = alert_copies.CONFIG
@@ -557,12 +557,14 @@ merged = ["other"]
 owners = ["example", "other"]
 review = "author"
 """
+READY = b'list_command = ["/opt/example/list-ready"]\nowner_field = "who"\nabsent_minutes = 5\n'
 SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
     "digest.toml": DIGEST,
     "pace.toml": PACE,
     "poll.toml": POLL,
+    "ready-tasks.toml": READY,
     LIST: list_bytes("example", "other"),
     "resources.toml": b'monitor = "other"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
@@ -579,6 +581,7 @@ NEXT = {
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
     "pace.toml": PACE + b"slow = 1\n",
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
+    "ready-tasks.toml": READY.replace(b"5", b"10"),
     LIST: list_bytes("other", "example"),
     "resources.toml": b'monitor = "example"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
@@ -605,6 +608,7 @@ INVALID = {
         b'dev = "dev-account"\n',
         "alerts_room: expected the name of the room that reaches the maintainer",
     ),
+    "ready-tasks.toml": (READY.replace(b"5", b"0"), poll_ready.EXPECTED),
     "resources.toml": (
         b"monitor = 3\n",
         "resources.toml must contain only monitor, a configured agent name",
@@ -639,6 +643,7 @@ READERS = {
     "resources.toml": resource_delivery.monitor_name,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     standards_config.CONFIG: standards_config.load_settings,
+    poll_ready.CONFIG: poll_ready.settings,
     poll_stalled.CONFIG: poll_stalled.settings,
     task_list.CONFIG: task_list.settings,
     updates.NAME: updates.load_settings,
@@ -948,8 +953,10 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     assert capsys.readouterr().out == lines(
         {COPIES: "unchanged", ALERT: "unchanged", "digest.toml": "unchanged"}
         | {"pace.toml": "unchanged", "poll.toml": "kept (absent from commit)"}
-        | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
         | {
+            "ready-tasks.toml": "unchanged",
+            "resources.toml": "kept (absent from commit)",
+            "stale-pulls.toml": "unchanged",
             "stalled-tasks.toml": "unchanged",
             "standards.toml": "unchanged",
             "tasks.toml": "unchanged",

@@ -27,7 +27,7 @@ LIMIT = 8 * 1024 * 1024
 RULE_LIMIT = 4096
 MICROSECOND = 1_000_000
 RECEIPT_GROWTH = len('"cb_000000000000"') - len("null")
-REVISION = re.compile(r"([0-9a-f]{64})\.(0|[1-9][0-9]{0,17})\.([a-z0-9][a-z0-9_-]{0,63})")
+REVISION = re.compile(r"([0-9a-f]{64})\.(0|[1-9][0-9]{0,17})\.(?P<owner>[a-z0-9][a-z0-9_-]{0,63})")
 OUTSIDE, TOLD, EXHAUSTED = "outside", "told", "exhausted"
 
 
@@ -235,13 +235,22 @@ def mark_of(data: object) -> Mark:
     return Mark(second(data["at"]), reason)
 
 
-def notice_of(value: object) -> Notice:
+@dataclass(frozen=True)
+class Format:
+    kind: str
+    revision: re.Pattern[str]
+
+
+STALLED = Format(KIND, REVISION)
+
+
+def notice_of(value: object, format_: Format) -> Notice:
     notice = pending_notice(value)
-    match = REVISION.fullmatch(notice.mark)
+    match = format_.revision.fullmatch(notice.mark)
     if (
         match is None
-        or notice.to != match[3]
-        or notice.kind != KIND
+        or notice.to != match["owner"]
+        or notice.kind != format_.kind
         or not task_list.KEY.fullmatch(notice.repo)
         or notice.number is not None
         or notice.key is not None
@@ -254,7 +263,7 @@ def notice_of(value: object) -> Notice:
     return notice
 
 
-def load(path: Path) -> Ledger:
+def load(path: Path, format_: Format = STALLED) -> Ledger:
     raw = read_file(path, LIMIT)
     if raw is None:
         return Ledger()
@@ -268,11 +277,11 @@ def load(path: Path) -> Ledger:
             or not isinstance(data["absent"], dict)
             or not all(map(valid_name, data["absent"]))
             or not isinstance(data["marks"], dict)
-            or not all(map(REVISION.fullmatch, data["marks"]))
+            or not all(map(format_.revision.fullmatch, data["marks"]))
             or not isinstance(data["pending"], list)
         ):
             raise ValueError
-        pending = tuple(notice_of(n) for n in data["pending"])
+        pending = tuple(notice_of(n, format_) for n in data["pending"])
         if len({n.mark for n in pending}) != len(pending):
             raise ValueError
         return Ledger(
@@ -281,15 +290,17 @@ def load(path: Path) -> Ledger:
             pending,
         )
     except (TypeError, ValueError, RecursionError):
-        raise ValueError(f"{NAME}: unreadable stalled-task ledger; nothing is sent") from None
+        raise ValueError(
+            f"{path.name}: unreadable {format_.kind} ledger; nothing is sent"
+        ) from None
 
 
-def save(path: Path, ledger: Ledger) -> None:
+def save(path: Path, ledger: Ledger, format_: Format = STALLED) -> None:
     data = asdict(ledger)
     for value in data["pending"]:
-        notice_of(value)
+        notice_of(value, format_)
     text = json.dumps({"version": 1, **data}, sort_keys=True, separators=(",", ":")) + "\n"
     reserve = RECEIPT_GROWTH * sum(n.message is None for n in ledger.pending)
     if len(text) + reserve > LIMIT:
-        raise ValueError(f"{NAME}: stalled-task ledger exceeds its size limit")
+        raise ValueError(f"{path.name}: {format_.kind} ledger exceeds its size limit")
     replace_file(path, text)
