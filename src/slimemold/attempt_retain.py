@@ -1,14 +1,12 @@
 import json
 import sqlite3
 import subprocess
-import time
 from pathlib import Path
 
 from slimemold import (
     agy_transcript,
     attempt_observed,
     attempt_origin,
-    attempt_readiness,
     attempt_start_notice,
 )
 from slimemold.attempt_members import PinnedLaunch, has_ownership_tables, stored
@@ -23,8 +21,8 @@ from slimemold.clock_io import JSON, ServiceError
 from slimemold.dispatch import table_exists, transaction
 from slimemold.events import printable
 
+RETAIN_TIMEOUT = 4.0
 UNSUPPORTED_EXIT = 2
-_SESSION_COMMAND = attempt_readiness.session_command
 
 
 def _recorded_harness(db: sqlite3.Connection, attempt: str) -> str | None:
@@ -103,33 +101,16 @@ def _error_reason(exc: Exception) -> str:
     return detail
 
 
-def _remaining(deadline: float) -> float:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise TimeoutError("hooklinesinker timed out")
-    return left
-
-
-def _call_codex(call: Call, args: tuple[str, ...], deadline: float) -> JSON:
-    left = _remaining(deadline)
-    if call is _SESSION_COMMAND:
-        return _SESSION_COMMAND(args, timeout=left)
-    return call(args)
-
-
 def _codex_retain(launch: PinnedLaunch, session: str, call: Call) -> str | None:
-    deadline = time.monotonic() + attempt_readiness.RETAIN_TIMEOUT
     live(launch, phase="session retention")
-    report = _call_codex(call, ("hooklinesinker", "sessions", "--json"), deadline)
+    report = call(("hooklinesinker", "sessions", "--json"))
     row = generation_row(report, "codex", session, harness_process(launch))
     if row is None:
         return "hooklinesinker has no matching live session"
     binding_id = _binding_id(row)
     if binding_id is None:
         return "hooklinesinker session report has no bindingId"
-    response = _call_codex(
-        call, ("hooklinesinker", "sessions", "retain", binding_id, "--json"), deadline
-    )
+    response = call(("hooklinesinker", "sessions", "retain", binding_id, "--json"))
     ok, reason = _retain_result(response, binding_id)
     return None if ok else (reason or "hooklinesinker sessions retain failed")
 
@@ -140,9 +121,8 @@ def _antigravity_retain(
     session: str,
     origin_call: attempt_observed.Call,
 ) -> str | None:
-    deadline = time.monotonic() + attempt_readiness.RETAIN_TIMEOUT
     path = agy_transcript.transcript_path(app_home, session)
-    report = origin_call(("hooklinesinker", "sessions", "--json"), _remaining(deadline))
+    report = origin_call(("hooklinesinker", "sessions", "--json"), RETAIN_TIMEOUT)
     validated = attempt_observed.require_hooklinesinker(report)
     row = attempt_observed.original_row(origin_start, validated, path, unique_pid=False)
     if row is None:
@@ -151,7 +131,7 @@ def _antigravity_retain(
     if binding_id is None:
         return "hooklinesinker session report has no bindingId"
     response = origin_call(
-        ("hooklinesinker", "sessions", "retain", binding_id, "--json"), _remaining(deadline)
+        ("hooklinesinker", "sessions", "retain", binding_id, "--json"), RETAIN_TIMEOUT
     )
     ok, reason = _retain_result(response, binding_id)
     return None if ok else (reason or "hooklinesinker sessions retain failed")

@@ -193,9 +193,6 @@ def rejected_push(reply: JSON) -> bool:
     )
 
 
-RETAIN_TIMEOUT = 4.0
-
-
 def retain_refusal(reply: JSON) -> bool:
     return (
         type(reply.get("protocol")) is int
@@ -207,20 +204,15 @@ def retain_refusal(reply: JSON) -> bool:
 
 
 def session_command(
-    args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float | None = None
+    args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float = 12
 ) -> JSON:
-    limit = (
-        timeout
-        if timeout is not None
-        else (RETAIN_TIMEOUT if args[:3] == ("hooklinesinker", "sessions", "retain") else 12.0)
-    )
     result = subprocess.run(
         args,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=limit,
+        timeout=timeout,
         check=False,
     )
     if result.returncode:
