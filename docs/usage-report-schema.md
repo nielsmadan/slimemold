@@ -101,11 +101,11 @@ Ringleader counts and deduplicates incremental usage on the target closed calend
 
 ### Attribution rules
 
-Attribution joins exact `(harness, native session ID)` strictly against Slime Mold's own records (`launches/` and `dispatch.sqlite3`). Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
+Slime Mold looks up each row's native session ID, root session ID, and parent session ID in that order. Each lookup uses the row's harness and searches Slime Mold's launch and dispatch records (`launches/` and `dispatch.sqlite3`). The first match determines attribution. Slime Mold never infers an agent or project from a working directory, repository path, or transcript folder.
 
 - **Permanent agents** (recorded in `launches/`): attributed as `(agent = <agent name>, project = null)`. No project is inferred for a permanent agent.
 - **Dispatched workers (spores)** (recorded in `dispatch.sqlite3`, joined with `launches/`): attributed as `(agent = <dispatching lead>, project = <request project>)`. A spore handle (`spore-<32hex>`) is never emitted as an `agent` value.
-- **Unknown or conflicting sessions:** sessions absent from Slime Mold's records, orphan spore launches without a dispatch request, or sessions with conflicting claims are attributed as `(agent = null, project = null)`.
+- **Unknown or conflicting sessions:** rows with no matching record, a matching orphan spore launch, or conflicting claims at the first matching ID are attributed as `(agent = null, project = null)`.
 - If reading `launches/` or `dispatch.sqlite3` encounters a damaged record during refresh, the refresh still saves token totals and sets the `attribution_incomplete` warning.
 
 ## Coverage
