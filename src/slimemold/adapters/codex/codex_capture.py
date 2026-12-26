@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from slimemold.runtime.leftover_sessions import FileVersion, companion, version
 from slimemold.sessions import session_capture, terminal
 from slimemold.sessions.session_capture import (
     Capture,
@@ -127,12 +128,41 @@ def _database(home: Path, env: Mapping[str, str]) -> tuple[Path, Path]:
     return home_real, db_path
 
 
+def _query_thread(uri: str, session_id: str) -> tuple[object, object] | None:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+        row = db.execute(
+            "SELECT rollout_path, model_provider FROM threads WHERE id = ?", (session_id,)
+        ).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def _sidecar_free_version(db_path: Path) -> FileVersion | None:
+    stamp = version(db_path.lstat())
+    if any(os.path.lexists(companion(db_path, suffix)) for suffix in ("-wal", "-shm", "-journal")):
+        return None
+    return stamp
+
+
+def _read_thread(db_path: Path, session_id: str) -> tuple[object, object] | None:
+    uri = f"{db_path.as_uri()}?mode=ro"
+    stamp = _sidecar_free_version(db_path)
+    if stamp is not None:
+        failure = None
+        try:
+            row = _query_thread(f"{uri}&immutable=1", session_id)
+        except sqlite3.Error as exc:
+            failure = exc
+            row = None
+        if _sidecar_free_version(db_path) == stamp:
+            if failure is not None:
+                raise failure
+            return row
+    return _query_thread(uri, session_id)
+
+
 def _thread_in_db(db_path: Path, session_id: str) -> tuple[str, str]:
     try:
-        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            row = db.execute(
-                "SELECT rollout_path, model_provider FROM threads WHERE id = ?", (session_id,)
-            ).fetchone()
+        row = _read_thread(db_path, session_id)
     except (OSError, ValueError, sqlite3.Error):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
     if row is None:
