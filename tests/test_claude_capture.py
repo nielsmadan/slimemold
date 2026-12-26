@@ -16,9 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import claude_capture, terminal
-from slimemold.claude_capture import Capture, Reason, Refused, capture, discard
+from slimemold import claude_capture, session_capture, terminal
+from slimemold.claude_capture import capture
 from slimemold.self_exit import Process
+from slimemold.session_capture import Capture, Reason, Refused, discard
 from test_terminal import BEGAN, STARTED, Bound, envelope, record, store
 
 SID = "0f0e0d0c-0b0a-4908-8706-050403020100"
@@ -158,7 +159,7 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fleet:
     )
     built.record = built.session(transcript)
     built.bind(ALDER)
-    monkeypatch.setattr(claude_capture, "processes", lambda: RUNNING)
+    monkeypatch.setattr(session_capture, "processes", lambda: RUNNING)
     return built
 
 
@@ -185,7 +186,7 @@ def holds(captured: Capture, expected: bytes) -> None:
 
 
 def during_copy(monkeypatch: pytest.MonkeyPatch, act: Callable[[], object]) -> None:
-    real = claude_capture.parsed
+    real = session_capture.parsed
     pending = [act]
 
     def parsed(line: bytes) -> dict[str, object] | None:
@@ -193,7 +194,7 @@ def during_copy(monkeypatch: pytest.MonkeyPatch, act: Callable[[], object]) -> N
             pending.pop()()
         return real(line)
 
-    monkeypatch.setattr(claude_capture, "parsed", parsed)
+    monkeypatch.setattr(session_capture, "parsed", parsed)
 
 
 def append(path: Path, content: bytes) -> None:
@@ -468,7 +469,7 @@ def test_rows_past_the_size_limit_are_not_written_out(
     sizes: list[int] = []
     real = claude_capture.Turns.cut
 
-    def measured(turns: claude_capture.Turns) -> claude_capture.Cut:
+    def measured(turns: claude_capture.Turns) -> session_capture.Cut:
         sizes.extend(path.stat().st_size for path in fleet.parent.rglob("*.jsonl"))
         return real(turns)
 
@@ -560,7 +561,9 @@ def test_a_file_already_at_the_copy_path_is_not_written_over(tmp_path: Path) -> 
     taken.write_text("kept")
 
     with pytest.raises(FileExistsError):
-        claude_capture.seal(io.BytesIO(FINISHED), taken)
+        session_capture.seal(
+            io.BytesIO(FINISHED), taken, claude_capture.Turns(), claude_capture.MAX_BYTES
+        )
 
     assert taken.read_text() == "kept"
 
@@ -577,14 +580,14 @@ def test_a_transcript_that_shrinks_behind_the_cut_is_refused(
 def test_a_transcript_that_shrinks_below_what_was_read_is_refused(
     fleet: Fleet, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = claude_capture.still_holds
+    real = session_capture.still_holds
 
-    def shrunk(path: Path, opened: os.stat_result, read: int, cut: claude_capture.Cut) -> bool:
+    def shrunk(path: Path, opened: os.stat_result, read: int, cut: session_capture.Cut) -> bool:
         os.truncate(fleet.transcript, opened.st_size)
         return real(path, opened, read, cut)
 
     during_copy(monkeypatch, lambda: append(fleet.transcript, lines(*[PROMPT] * 4000)))
-    monkeypatch.setattr(claude_capture, "still_holds", shrunk)
+    monkeypatch.setattr(session_capture, "still_holds", shrunk)
 
     fleet.refused(Reason.TRANSCRIPT_CHANGED)
 
@@ -614,7 +617,7 @@ def test_a_session_that_changes_during_the_copy_is_refused(
     def resumed() -> None:
         fleet.bind(("alder", "claude", SID, "live", PLACE, 101, None, STARTED))
         fleet.record = {**fleet.record, "process": {"pid": 101, "startedAt": STARTED}}
-        monkeypatch.setattr(claude_capture, "processes", lambda: {101: RUNNING[100]})
+        monkeypatch.setattr(session_capture, "processes", lambda: {101: RUNNING[100]})
 
     def unreadable() -> None:
         (fleet.root / "state/bellhop/bellhop.sqlite").unlink()
@@ -624,7 +627,7 @@ def test_a_session_that_changes_during_the_copy_is_refused(
         "transcript": lambda: fleet.reports.append([fleet.session(moved / fleet.transcript.name)]),
         "gone": lambda: fleet.reports.append([]),
         "binding": fleet.bind,
-        "process": lambda: monkeypatch.setattr(claude_capture, "processes", dict),
+        "process": lambda: monkeypatch.setattr(session_capture, "processes", dict),
         "resumed": resumed,
         "unreadable": unreadable,
     }
@@ -645,7 +648,7 @@ def test_a_process_that_exits_while_the_reporter_answers_is_refused(
             del table[100]
         return fleet.run(argv)
 
-    monkeypatch.setattr(claude_capture, "processes", lambda: dict(table))
+    monkeypatch.setattr(session_capture, "processes", lambda: dict(table))
 
     fleet.refused(Reason.SESSION_CHANGED, run=run)
 
@@ -739,7 +742,7 @@ def test_an_agent_whose_process_has_ended_is_not_running(
 ) -> None:
     fleet.bind(binding)
     table = {**RUNNING, os.getpid(): Process(1, BEGAN, "slimemold")}
-    monkeypatch.setattr(claude_capture, "processes", lambda: table)
+    monkeypatch.setattr(session_capture, "processes", lambda: table)
 
     fleet.refused(Reason.NOT_RUNNING)
 
@@ -749,7 +752,7 @@ def test_an_ended_process_is_reported_whatever_the_reporter_says(
 ) -> None:
     fleet.problems = [["an old record"]]
     table = {os.getpid(): Process(1, BEGAN, "slimemold")}
-    monkeypatch.setattr(claude_capture, "processes", lambda: table)
+    monkeypatch.setattr(session_capture, "processes", lambda: table)
 
     fleet.refused(Reason.NOT_RUNNING)
 
@@ -769,7 +772,7 @@ def test_evidence_that_cannot_be_read_is_refused(
         def failing() -> dict[int, Process]:
             raise subprocess.CalledProcessError(1, "ps")
 
-        monkeypatch.setattr(claude_capture, "processes", failing)
+        monkeypatch.setattr(session_capture, "processes", failing)
 
     fleet.refused(Reason.UNVERIFIED)
 
@@ -965,7 +968,7 @@ def test_a_copy_that_cannot_be_written_is_refused(
         raise subprocess.CalledProcessError(1, "chmod")
 
     name = "copy_through_cut" if failing == "write" else "drop_inherited_access"
-    monkeypatch.setattr(claude_capture, name, full)
+    monkeypatch.setattr(session_capture, name, full)
 
     fleet.refused(Reason.COPY_FAILED)
 

@@ -98,10 +98,10 @@ workflow call, covered by `tests/test_release.py`.
   are the only ones, and so is the one before a restart notice in `tick.py`.
   `bellhop_reason.py` asks the installed Bellhop whether it knows `unavailable`; no other code may write
   that key.
-- Fork capture: `claude_capture.py` copies a live Claude agent's transcript through its last
-  completed turn into a new private directory, without touching the session, and returns the session
-  ID, path, SHA-256 and size; the caller removes the copy with `discard`. Its refusals never carry
-  transcript content. The caller passes every harness home,
+- Fork capture: `session_capture.py` holds the shared session verification, private directory
+  creation, sealing, second look and `discard`; `claude_capture.py` (128 MiB) and `pi_capture.py`
+  (16 MiB, active branch walk over v3 entries) supply the harness-specific file lookup and cut
+  rules. Refusals never carry transcript content. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
   the copy.
 - Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
