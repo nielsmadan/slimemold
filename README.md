@@ -1940,7 +1940,7 @@ The copy goes up to the last turn the agent completed, and the second line, whic
 
 **Coming back.** While a fork of that agent opened this way still runs, the same command returns to it and says when it was made; `--fork --new` makes another one, and the command then returns to the newest that runs. Closing the terminal leaves the fork running. When Claude exits, its pane and tmux session are gone. Nothing starts it again. A Claude that gives up within three seconds counts as not started: its pane stays open and shows why, and the command names it and makes no further copy until you close that session or add `--new`. `sessions` lists a fork among the other sessions, and neither the clock nor Bellhop takes it for the agent.
 
-**You need** what [`fork start`](#fork-a-session) needs, the agent on Claude Code, started by Bellhop, and [Ringleader](https://github.com/nielsmadan/ringleader), which writes the copy and does so only for a Claude Code version it has verified on this machine: after a Claude Code update, `attach --fork` refuses and prints the command that verifies the new version, with the `PATH` the fork will use. `rl` is taken from your `PATH` or the clock's, and its record of verified versions from Ringleader's default place. Name others in the sync config:
+**You need** what [`fork start`](#fork-a-session) needs, the agent on Claude Code, started by Bellhop, and [Ringleader](https://github.com/nielsmadan/ringleader), which writes the copy only for a Claude Code version verified on this machine: after a Claude Code or Ringleader update, `attach --fork` runs that offline check once with the fork's `PATH` and continues. `rl` is taken from your `PATH` or the clock's, and its verification record from Ringleader's default place. Name others in the sync config:
 
 ```toml
 [fork]
@@ -1948,7 +1948,7 @@ ringleader = "~/example/bin/rl"
 verified = "~/example/verified-targets.json"
 ```
 
-**When it refuses.** The line says why and what to do. The launcher file, its programs and its secrets are checked before anything is copied. No new fork is made where `attach` would not [start an agent](#starting-an-agent-to-attach-to-it) either: without a terminal, from inside an agent's session, or while starts are paused. You can still return to a running one, also after the agent moved to another harness. It also refuses an agent that is not running, has completed no turn yet, runs on another harness or has a conversation over 128 MiB, and when Ringleader is missing or has not verified the installed Claude Code. The exit statuses are those of `attach`; 3 means that the fork may have been started, so repeat the command before you use `--new`.
+**When it refuses.** The line says why and what to do. The launcher file, its programs and its secrets are checked before anything is copied. No new fork is made where `attach` would not [start an agent](#starting-an-agent-to-attach-to-it) either: without a terminal, from inside an agent's session, or while starts are paused. You can still return to a running one, also after the agent moved to another harness. It also refuses an agent that is not running, has completed no turn yet, runs on another harness or has a conversation over 128 MiB, and when Ringleader is missing or its check of Claude Code fails or times out (printing the reason and the command to repeat it). The exit statuses are those of `attach`; 3 means that the fork may have been started, so repeat the command before you use `--new`.
 
 ### Restarting an agent now
 
