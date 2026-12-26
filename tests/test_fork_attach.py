@@ -12,12 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from slimemold import attach_start, claude_capture, fork_attach, fork_start
+from slimemold import attach_start, claude_capture, fork_attach, fork_start, session_capture
 from slimemold.attach_start import Stop
-from slimemold.claude_capture import Capture, Reason
 from slimemold.fork_attach import Edges, Original, Tools
 from slimemold.fork_pane import ForkRecord, PaneStart
 from slimemold.fork_start import ForkPane, Options, Receipt, Refused, project_folder
+from slimemold.session_capture import Capture, Reason
 from slimemold.terminal import Opened
 
 SOCKET = Path("/srv/tmux/fleet")
@@ -148,7 +148,7 @@ class Orchard:
 
     def capture(self, agent: str, parent: Path, homes: object, **more: object) -> Capture:
         assert (agent, homes) == ("alder", {"claude": self.home})
-        copy = parent / f"slimemold-fork-{len(self.captures)}" / claude_capture.COPY_NAME
+        copy = parent / f"slimemold-fork-{len(self.captures)}" / session_capture.COPY_NAME
         copy.parent.mkdir(mode=0o700)
         copy.write_text("{}\n")
         copy.chmod(0o400)
@@ -270,7 +270,7 @@ def test_ringleader_gets_the_sealed_copy_and_finds_the_launchers_claude_first(
     given = call["given"]
     assert isinstance(given, dict)
     assert call["action"] == "fork-checkpoint"
-    assert call["copies"] == [claude_capture.COPY_NAME]
+    assert call["copies"] == [session_capture.COPY_NAME]
     assert (given["--source-id"], given["--source-sha256"]) == (SESSION, "ab" * 32)
     assert (given["--destination-model"], given["--verified"]) == (
         MODEL,
@@ -485,7 +485,7 @@ def test_an_unverified_version_is_checked_once_and_retried_with_a_new_operation(
     ]
     assert check["path"] == f"{orchard.first}:/usr/bin:/bin"
     assert check["caller"] is None
-    assert second["copies"] == [claude_capture.COPY_NAME]
+    assert second["copies"] == [session_capture.COPY_NAME]
     assert len(orchard.captures) == 1
     assert not orchard.captures[0].parent.exists()
 
@@ -713,7 +713,7 @@ def test_a_conversation_that_cannot_be_copied_says_what_to_do(
 ) -> None:
     def refuse() -> None:
         orchard.captures.pop().parent.rename(orchard.root / "moved")
-        raise claude_capture.Refused(reason)
+        raise session_capture.Refused(reason)
 
     orchard.during_capture = refuse
 
@@ -726,7 +726,7 @@ def test_a_conversation_that_cannot_be_copied_says_what_to_do(
 def test_a_copy_left_by_a_killed_call_is_removed_by_the_next(orchard: Orchard) -> None:
     left = fork_start.private_directory(orchard.root) / "captures/slimemold-fork-left"
     left.mkdir(parents=True)
-    (left / claude_capture.COPY_NAME).touch(mode=0o400)
+    (left / session_capture.COPY_NAME).touch(mode=0o400)
 
     orchard.open()
 

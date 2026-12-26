@@ -15,11 +15,10 @@ from pathlib import Path
 from types import FrameType
 from uuid import uuid4
 
-from slimemold import claude_capture, fork_start, launch, service_policy, terminal
+from slimemold import claude_capture, fork_start, launch, service_policy, session_capture, terminal
 from slimemold.attach_start import FAILED, INTERRUPTED, PAUSED, REFUSED, UNAVAILABLE, Stop
 from slimemold.attempt_origin import unique_fields
 from slimemold.bindings import binding_store
-from slimemold.claude_capture import Capture, Reason
 from slimemold.clock_io import child_environment
 from slimemold.events import printable
 from slimemold.files import read_file, replace_file
@@ -27,6 +26,7 @@ from slimemold.fork_pane import read_record
 from slimemold.fork_start import ForkPane, Options, Refused
 from slimemold.launcher_file import LauncherFile
 from slimemold.private_terminal import binary
+from slimemold.session_capture import Capture, Reason
 from slimemold.sync import Settings
 from slimemold.terminal import Opened
 
@@ -228,7 +228,7 @@ def captured(original: Original, file: LauncherFile, directory: Path, edges: Edg
     homes = {name: profile.home for name, profile in file.harnesses.items()}
     try:
         return claude_capture.capture(original.agent, folder, homes, env=edges.env, run=edges.run)
-    except claude_capture.Refused as refusal:
+    except session_capture.Refused as refusal:
         advice = ADVICE.get(refusal.reason, "").format(agent=original.agent)
         raise Stop(REFUSED, f"{refusal}{'; ' if advice else ''}{advice}") from None
 
@@ -473,7 +473,7 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
     try:
         document = forked(source, original, home, ringleader, edges.say)
     finally:
-        claude_capture.discard(source)
+        session_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))
     now = edges.now()
     old = age(source.through, now)
