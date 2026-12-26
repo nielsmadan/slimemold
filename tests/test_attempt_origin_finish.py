@@ -342,7 +342,7 @@ def test_complete_report_cannot_stage_before_confirmed_delivery(origin: Finished
     origin.tail(*origin.report())
     origin.delivery_state = "sent"
     assert replace(origin.step(), challenge=None) == finish.Result(
-        "waiting", "waiting for the completed original worker report"
+        "waiting", f"Bellhop has not confirmed the request yet (message {MID})"
     )
     with transaction(origin.directory, initialize=False, read_only=True) as db:
         assert db.execute(
@@ -410,7 +410,7 @@ def test_late_send_pins_its_id_but_retries_only_with_a_new_challenge(
         assert db.execute(
             "SELECT message_id,report,receipt FROM attempt_origin_finish_exchanges"
         ).fetchone() == (MID, None, None)
-    assert origin.step().detail == "finish exchange deadline expired"
+    assert origin.step().detail == f"finish exchange deadline expired (message {MID})"
     assert origin.commands.count(sent) == 1
     origin.late_send = False
     fresh = origin.step(retry=expired.challenge)
@@ -510,7 +510,7 @@ def test_expired_exchange_cannot_be_renewed_by_retry(origin: FinishedOrigin) -> 
     origin.now += EXCHANGE_SECONDS
     expired = origin.step()
     assert replace(expired, challenge=None) == finish.Result(
-        "failed", "finish exchange deadline expired"
+        "failed", f"finish exchange deadline expired (message {MID})"
     )
     assert origin.step() == expired
     assert origin.receipt() is None
@@ -657,4 +657,23 @@ def test_finish_sends_nothing_when_deadline_passes_before_send(
     assert (result.state, result.detail) == ("failed", "finish exchange deadline expired")
     assert not any(
         cmd[:2] == ("bellhop", "send") and cmd[3].startswith("finish-") for cmd in origin.commands
+    )
+
+
+def test_deadline_passing_while_unconfirmed_reports_bellhop_never_confirmed(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.delivery_state = "sent"
+    origin.late_send = True
+    expired = origin.step()
+    assert (expired.state, expired.detail) == (
+        "failed",
+        f"finish exchange deadline expired; Bellhop never confirmed the request (message {MID})",
+    )
+    again = origin.step()
+    assert (again.state, again.detail) == (
+        "failed",
+        f"finish exchange deadline expired (message {MID})",
     )
