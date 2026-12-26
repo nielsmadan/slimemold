@@ -22,6 +22,7 @@ from slimemold import (
     alert_copies,
     alerts,
     digest,
+    pace_config,
     poll,
     poll_stalled,
     recipient_list,
@@ -55,6 +56,7 @@ WORK = (
     b'owner_field = "assignee"\n'
     b'extra_owners = ["unrouted"]\n'
 )
+PACE = b'[subscriptions.blue]\nprovider = "sample"\naccount = "blue"\nweekly = "week"\n'
 SUCCESS = "Synced 1 agents: example\n"
 
 
@@ -568,6 +570,7 @@ SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
     "digest.toml": DIGEST,
+    "pace.toml": PACE,
     "poll.toml": POLL,
     LIST: list_bytes("example", "other"),
     "resources.toml": b'monitor = "other"\n',
@@ -582,6 +585,7 @@ NEXT = {
     COPIES: b"agents = []\n",
     ALERT: SECOND,
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
+    "pace.toml": PACE + b"slow = 1\n",
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
     LIST: list_bytes("other", "example"),
     "resources.toml": b'monitor = "example"\n',
@@ -603,6 +607,7 @@ INVALID = {
         b"clock_recipients = []\n",
         "expected only clock_recipients, a nonempty list of agent names",
     ),
+    "pace.toml": (PACE + b"stop = 1\n", "blue: stop must be at or below slow"),
     "poll.toml": (
         b'dev = "dev-account"\n',
         "alerts_room: expected the name of the room that reaches the maintainer",
@@ -631,6 +636,7 @@ READERS = {
     COPIES: alert_copies.load_agents,
     ALERT: alerts.load_room,
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
+    pace_config.CONFIG: pace_config.load_settings,
     "poll.toml": poll.load_settings,
     LIST: recipient_list.installed,
     "resources.toml": resource_delivery.monitor_name,
@@ -943,7 +949,7 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     assert full.pin(dropped) == 0
     assert capsys.readouterr().out == lines(
         {COPIES: "unchanged", ALERT: "unchanged", "digest.toml": "unchanged"}
-        | {"poll.toml": "kept (absent from commit)"}
+        | {"pace.toml": "unchanged", "poll.toml": "kept (absent from commit)"}
         | {"resources.toml": "kept (absent from commit)", "stale-pulls.toml": "unchanged"}
         | {"stalled-tasks.toml": "unchanged", "tasks.toml": "unchanged"}
         | {"updates.toml": "unchanged", "usage.toml": "unchanged", "work.toml": "unchanged"}

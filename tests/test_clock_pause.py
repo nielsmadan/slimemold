@@ -24,8 +24,11 @@ from slimemold import (
     digest_rate_limits,
     leftover_alerts,
     leftover_coverage,
+    pace,
+    pace_config,
     resource_history,
     service_policy,
+    task_list,
     terminal,
 )
 from slimemold.cli import main
@@ -637,6 +640,69 @@ def test_turning_alerts_on_sends_nothing_from_earlier_history(alerting: Alerting
     assert alerting.messages() == []
     last = read(alerting.store).records[-1].seq
     assert json.loads(alerting.position.read_text()) == {"after": last}
+
+
+def test_a_hanging_limits_reader_leaves_the_clock_running_and_alerts_once_per_unknown_period(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = alerting.config / pace_config.CONFIG
+    settings = '[subscriptions.blue]\nprovider = "codex"\naccount = "account-3"\nweekly = "codex:primary"\n'
+    command = [sys.executable, "-c", "import time; time.sleep(30)"]
+    config.write_text(f"command = {json.dumps(command)}\n" + settings)
+    monkeypatch.setattr(task_list, "SECONDS", 0.3)
+    now = datetime(2026, 12, 26, 15, 50, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    start = time.monotonic()
+    assert main(TICK) == 0
+    assert time.monotonic() - start < 3
+    assert main(NUDGE) == 0
+    assert alerting.messages()[1] == "The usage figure for blue is unknown. See slimemold pace."
+
+    fixture = Path(__file__).with_name("fixtures") / "usage_limits.json"
+    config.write_text(f"command = {json.dumps(['cat', str(fixture)])}\n" + settings)
+    assert main(TICK) == 0
+    assert main(NUDGE) == 0
+    loaded = pace_config.load_settings(config)
+    assert loaded is not None
+    assert pace.standings(alerting.store.parent, loaded, now)["blue"].known
+    config.write_text('command = ["false"]\n' + settings)
+    assert main(TICK) == 0
+    assert main(NUDGE) == 0
+    assert pace.standings(alerting.store.parent, loaded, now)["blue"].known
+    now += 3600
+    for _ in range(2):
+        assert main(TICK) == 0
+        assert main(NUDGE) == 0
+    first, second = alerting.keys()
+    assert first != second and first.startswith("slimemold-pace-")
+    assert (
+        alerting.messages()[1::3]
+        == ["The usage figure for blue is unknown. See slimemold pace."] * 2
+    )
+
+
+def test_a_damaged_pace_file_is_reported_once_and_the_next_read_restores_it(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = alerting.config / pace_config.CONFIG
+    fixture = Path(__file__).with_name("fixtures") / "usage_limits.json"
+    config.write_text(
+        f"command = {json.dumps(['cat', str(fixture)])}\n"
+        '[subscriptions.blue]\nprovider = "codex"\naccount = "account-3"\nweekly = "codex:primary"\n'
+    )
+    now = datetime(2026, 12, 26, 15, 50, tzinfo=UTC).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    directory = alerting.store.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (directory / pace.NAME).write_text("{")
+    (directory / pace.NAME).chmod(0o600)
+    assert main(TICK) == 0
+    assert json.loads(capsys.readouterr().err)["event"] == "pace"
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+    assert pace.standings(directory, settings, now)["blue"].used == 4
+    assert main(TICK) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_turning_alerts_off_and_on_again_skips_what_failed_in_between(alerting: Alerting) -> None:

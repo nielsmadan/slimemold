@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "kind": "usage_limits",
+  "diagnostic": null,
+  "results": [
+    {
+      "provider": "claude",
+      "scope": "subscription",
+      "identity": null,
+      "status": "ok",
+      "fetched_at": "2026-12-26T15:49:53+00:00",
+      "cached": true,
+      "stale": false,
+      "data": {
+        "plan": "Example",
+        "account_label": null,
+        "windows": [
+          {
+            "key": "seven_day",
+            "label": "Weekly",
+            "used_percent": 12.0,
+            "duration_minutes": 10080,
+            "resets_at": "2027-01-02T08:00:00+00:00"
+          }
+        ]
+      },
+      "diagnostic": null,
+      "account": {
+        "id": "account-1",
+        "label": "example-1",
+        "provider": "claude",
+        "origin": "detected"
+      }
+    },
+    {
+      "provider": "codex",
+      "scope": "subscription",
+      "identity": null,
+      "status": "not_configured",
+      "fetched_at": null,
+      "cached": false,
+      "stale": false,
+      "data": null,
+      "diagnostic": {
+        "code": "opt_in_required",
+        "message": "Example diagnostic.",
+        "retry_at": null
+      },
+      "account": {
+        "id": "account-2",
+        "label": "example-2",
+        "provider": "codex",
+        "origin": "detected"
+      }
+    },
+    {
+      "provider": "codex",
+      "scope": "subscription",
+      "identity": null,
+      "status": "ok",
+      "fetched_at": "2026-12-26T15:48:18.699678+00:00",
+      "cached": true,
+      "stale": true,
+      "data": {
+        "plan": "Example",
+        "account_label": "example-3",
+        "windows": [
+          {
+            "key": "codex:primary",
+            "label": "codex primary",
+            "used_percent": 4.0,
+            "duration_minutes": 10080,
+            "resets_at": "2027-01-02T01:46:14+00:00"
+          }
+        ]
+      },
+      "diagnostic": null,
+      "account": {
+        "id": "account-3",
+        "label": "example-3",
+        "provider": "codex",
+        "origin": "added"
+      }
+    },
+    {
+      "provider": "antigravity",
+      "scope": "subscription",
+      "identity": null,
+      "status": "ok",
+      "fetched_at": "2026-12-26T15:49:32.744332+00:00",
+      "cached": true,
+      "stale": false,
+      "data": {
+        "plan": "Example",
+        "account_label": null,
+        "windows": [
+          {
+            "key": "gemini-weekly",
+            "label": "Gemini weekly",
+            "used_percent": 26.95,
+            "duration_minutes": 10080,
+            "resets_at": "2026-12-31T16:38:13+00:00"
+          },
+          {
+            "key": "gemini-5h",
+            "label": "Gemini 5-hour",
+            "used_percent": 20.3,
+            "duration_minutes": 300,
+            "resets_at": "2026-12-26T18:01:15+00:00"
+          },
+          {
+            "key": "3p-weekly",
+            "label": "Third-party weekly",
+            "used_percent": 0.0,
+            "duration_minutes": 10080,
+            "resets_at": null
+          },
+          {
+            "key": "3p-5h",
+            "label": "Third-party 5-hour",
+            "used_percent": 0.0,
+            "duration_minutes": 300,
+            "resets_at": null
+          }
+        ]
+      },
+      "diagnostic": null,
+      "account": {
+        "id": "account-4",
+        "label": "example-4",
+        "provider": "antigravity",
+        "origin": "detected"
+      }
+    },
+    {
+      "provider": "droid",
+      "scope": "subscription",
+      "identity": null,
+      "status": "uncached",
+      "fetched_at": null,
+      "cached": false,
+      "stale": false,
+      "data": null,
+      "diagnostic": {
+        "code": "cache_miss",
+        "message": "Example diagnostic.",
+        "retry_at": null
+      },
+      "account": {
+        "id": "account-5",
+        "label": "example-5",
+        "provider": "droid",
+        "origin": "detected"
+      }
+    }
+  ]
+}
