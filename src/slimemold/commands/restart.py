@@ -117,6 +117,7 @@ def restart_desk(
         services,
         Wait(console.elapsed, console.sleep),
         asked=partial(restart_record.open_slots, directory),
+        attached=_common.attached_lookup(clock.paths),
     )
 
     def clock_work(jobs: Sequence[Job], exited: Sequence[Slot]) -> None:

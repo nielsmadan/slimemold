@@ -521,3 +521,30 @@ def test_the_log_names_an_attach_start_and_a_held_nudge_by_their_outcome(
         ("attach-start", "lead-a", "running", "ok"),
         ("attach-start", "lead-a", "requested", "pending"),
     ]
+
+
+def test_the_log_reports_skipped_only_idle_restart_with_reason_and_class(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trigger = "slot:lead-a__20261227-0510"
+    with closing(connect(tmp_path / NAME)) as db:
+        event(
+            db,
+            100,
+            {
+                "event": "slot",
+                "key": "lead-a__20261227-0510",
+                "action": "restart",
+                "status": "skipped",
+                "reason": "session is working",
+            },
+            trigger,
+        )
+    [entry] = query(tmp_path, capsys, "log")["entries"]
+    assert (
+        entry["action"],
+        entry["target"],
+        entry["outcome"],
+        entry["outcome_class"],
+        entry["detail"],
+    ) == ("restart", "lead-a", "skipped", "skipped", "session is working")

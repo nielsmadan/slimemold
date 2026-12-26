@@ -6,16 +6,21 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
 
+from sessions.test_terminal import STARTED, store
 from slimemold.adapters.codex.codex_exit import CodexGeneration, UncertainGeneration
+from slimemold.commands import common as _common
+from slimemold.fleet_cycle.restart_health import read_restart_evidence
 from slimemold.runtime.events import Sink
 from slimemold.scheduler.clock_io import DeliveryFailed, Snapshot, launch_cause, notice, snapshot
 from slimemold.scheduler.journal import DAY, MAX_TICK, Intent, Journal, tick_lock
 from slimemold.scheduler.schedule import Cron, Job, Slot
 from slimemold.scheduler.tick import EXIT_WAIT, Dispatch, TickClock, Wait, tick
+from slimemold.sessions import terminal
 
 OLD = "old-session"
 NEW = "new-session"
@@ -1115,3 +1120,532 @@ def test_tick_uses_injected_timezone_through_slot_logging(case: TickCase) -> Non
         "status": "preview",
         "at": int(when),
     }
+
+
+class MultiFake(Fake):
+    def __init__(self) -> None:
+        super().__init__()
+        self.views: dict[str, Snapshot] = {}
+        self.exits_by: dict[str, bool] = {}
+
+    def inspect(self, agent: str, prior: Intent | None = None) -> Snapshot:
+        return self.views.get(agent, self.view)
+
+    def listed(self, timeout: float) -> frozenset[str]:
+        seen: set[str] = set()
+        for agent, view in list(self.views.items()):
+            if self.exits_by.get(agent, self.exits):
+                self.views[agent] = EMPTY
+            else:
+                seen.update(view.seen)
+        if not self.views:
+            return super().listed(timeout)
+        return frozenset(seen)
+
+    def launch(self, slot: Slot, intent: Intent) -> None:
+        agent = slot.job.agent
+        key = launch_cause(slot, intent)
+        self.launches.append(key)
+        self.views[agent] = Snapshot(f"new-{agent}", frozenset({f"new-{agent}"}), key, phase="idle")
+
+
+class IdleCase(TickCase):
+    backend: MultiFake
+
+    def __init__(self, base: Path, *, only_idle: bool = True) -> None:
+        super().__init__(base)
+        self.backend = MultiFake()
+        self.attached_by: dict[str, str | None] = {}
+        self.dispatch = Dispatch(
+            self.journal,
+            self.backend,
+            Wait(self.clock.read, self.clock.sleep),
+            attached=lambda agent, _sid: self.attached_by.get(agent),
+        )
+        self.write_rows(
+            [{"agent": "test", "action": "restart", "cron": "30 10 * * *", "only_idle": only_idle}]
+        )
+
+    def write_rows(self, rows: list[dict[str, object]]) -> None:
+        self.path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+
+    def slot_events(self) -> list[dict[str, object]]:
+        return [event for line in self.output if (event := json.loads(line)).get("event") == "slot"]
+
+    def preview(self, offset: int = 0) -> int:
+        start = self.clock.now
+        return tick(
+            self.path,
+            self.dispatch,
+            TickClock(lambda: self.now + offset * 60 + self.clock.now - start),
+            apply=False,
+            sink=Sink(self.emit),
+        )
+
+
+def test_only_idle_restarts_an_idle_unattached_session_as_usual(tmp_path: Path) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="idle")
+    case.backend.exits = True
+    assert case.tick() == 0
+    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert [(e["status"], e.get("session_id")) for e in case.slot_events()] == [
+        ("fired", "new-test")
+    ]
+    assert not (case.journal.root / "skipped" / f"{case.slot.key}.json").exists()
+
+
+def test_only_idle_leaves_working_session_alone_and_records_one_skip_after_window(
+    tmp_path: Path,
+) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    assert case.tick(-5) == 0
+    assert case.tick(0) == 0
+    assert case.tick(5) == 0
+    assert case.backend.notices == []
+    assert case.backend.launches == []
+    assert case.slot_events() == []
+    # Window closes at +6 minutes; next tick at +10 emits the single final skipped record.
+    assert case.tick(10) == 0
+    assert case.tick(15) == 0
+    events = case.slot_events()
+    assert len(events) == 1
+    assert (events[0]["action"], events[0]["status"], events[0]["reason"]) == (
+        "restart",
+        "skipped",
+        "session is working",
+    )
+    assert events[0]["key"] == case.slot.key
+    evidence = read_restart_evidence(case.journal.root, int(case.now) + 60 * 60)
+    assert evidence.misses == ()
+    assert evidence.warnings == ()
+
+
+def test_only_idle_restarts_when_working_first_and_idle_on_later_tick_of_window(
+    tmp_path: Path,
+) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    assert case.tick(-5) == 0
+    assert case.slot_events() == []
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="idle")
+    case.backend.exits = True
+    assert case.tick(0) == 0
+    assert case.tick(10) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert [e["status"] for e in case.slot_events()] == ["fired"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "attached", "expected_reason"),
+    [
+        ("permission", None, "session is waiting for an answer"),
+        ("waiting", None, "session is waiting for an answer"),
+        ("compacting", None, "session is compacting"),
+        ("idle", "terminal in use", "terminal in use"),
+        ("unknown", None, "session state is unknown"),
+        (None, None, "session state is unknown"),
+        (
+            "idle",
+            "terminal state unreadable: tmux unavailable",
+            "terminal state unreadable: tmux unavailable",
+        ),
+    ],
+    ids=[
+        "permission",
+        "waiting",
+        "compacting",
+        "attached",
+        "unknown",
+        "missing-phase",
+        "unreadable-terminal",
+    ],
+)
+def test_only_idle_skips_non_idle_attached_or_unknown_states_with_reason(
+    tmp_path: Path, phase: str | None, attached: str | None, expected_reason: str
+) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase=phase)
+    case.attached_by["test"] = attached
+    assert case.tick(0) == 0
+    assert case.slot_events() == []
+    assert case.tick(10) == 0
+    assert case.backend.notices == []
+    assert case.backend.launches == []
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+        ("skipped", expected_reason)
+    ]
+
+
+def test_only_idle_leaves_stopped_agent_down_across_the_whole_window(tmp_path: Path) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = EMPTY
+    assert case.tick(-5) == 0
+    # Even if it later comes up idle during the same window, the settled slot does not restart it.
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="idle")
+    assert case.tick(0) == 0
+    assert case.tick(5) == 0
+    assert case.tick(10) == 0
+    assert case.backend.notices == []
+    assert case.backend.launches == []
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [("skipped", "not running")]
+
+
+def test_only_idle_still_launches_replacement_for_an_unfinished_earlier_restart(
+    tmp_path: Path,
+) -> None:
+    case = IdleCase(tmp_path)
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="idle")
+    case.backend.exits = False
+    assert case.tick(-5) == 0
+    assert case.backend.notices == [(OLD, case.slot.key + ":notice:0", "cb_0123456789ab")]
+    # Agent starts working after the notice, then exits in the recovery window.
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    assert case.tick(0) == 0
+    assert case.backend.launches == []
+    case.backend.views["test"] = EMPTY
+    assert case.tick(20) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert [e["status"] for e in case.slot_events()][-1] == "fired"
+
+
+def test_same_agent_without_only_idle_is_unchanged(tmp_path: Path) -> None:
+    (tmp_path / "busy").mkdir()
+    (tmp_path / "down").mkdir()
+    busy = IdleCase(tmp_path / "busy", only_idle=False)
+    busy.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    busy.attached_by["test"] = "terminal in use"
+    busy.backend.exits = True
+    assert busy.tick() == 0
+    assert busy.backend.notices == [(OLD, busy.slot.key + ":notice:0", "cb_0123456789ab")]
+    assert busy.backend.launches == [f"schedule {busy.slot.key}:0"]
+
+    down = IdleCase(tmp_path / "down", only_idle=False)
+    down.backend.views["test"] = EMPTY
+    assert down.tick() == 0
+    assert down.backend.launches == [f"schedule {down.slot.key}:0"]
+
+
+def test_two_only_idle_agents_in_one_tick_restart_idle_and_skip_busy(tmp_path: Path) -> None:
+    case = IdleCase(tmp_path)
+    case.write_rows(
+        [
+            {"agent": "alder", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+            {"agent": "birch", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+        ]
+    )
+    case.backend.views["alder"] = Snapshot("old-a", frozenset({"old-a"}), "manual", phase="idle")
+    case.backend.views["birch"] = Snapshot("old-b", frozenset({"old-b"}), "manual", phase="working")
+    case.backend.exits_by["alder"] = True
+    assert case.tick(0) == 0
+    assert case.backend.launches == [f"schedule alder__{case.date:%Y%m%d-%H%M}:0"]
+    assert [(str(e["key"]).split("__")[0], e["status"]) for e in case.slot_events()] == [
+        ("alder", "fired")
+    ]
+    assert case.tick(10) == 0
+    assert [
+        (str(e["key"]).split("__")[0], e["status"], e.get("reason")) for e in case.slot_events()
+    ] == [
+        ("alder", "fired", None),
+        ("birch", "skipped", "session is working"),
+    ]
+
+
+def test_only_idle_preview_describes_rule_issued_recovery_and_expired_deferral(
+    tmp_path: Path,
+) -> None:
+    case = IdleCase(tmp_path)
+    assert case.preview(0) == 0
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+        ("preview", "restart only if idle; skip if busy or not running")
+    ]
+
+    case.output.clear()
+    case.journal.defer(case.slot, "session is working")
+    assert case.preview(10) == 0
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+        ("preview", "would skip: session is working")
+    ]
+    assert (case.journal.root / "skipped" / f"{case.slot.key}.json").exists()
+
+    case.output.clear()
+    case.journal.withdraw_skip(case.slot)
+    case.journal.save(case.slot, Intent("restart", OLD, True, "cb_0123456789ab"))
+    assert case.preview(20) == 0
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+        ("preview", "finish issued restart")
+    ]
+
+
+def test_unwritable_skip_record_never_stops_a_restart_or_fails_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = IdleCase(tmp_path)
+    case.write_rows(
+        [
+            {"agent": "alder", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+            {"agent": "birch", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+        ]
+    )
+    case.backend.views["alder"] = Snapshot("old-a", frozenset({"old-a"}), "manual", phase="working")
+    case.backend.views["birch"] = Snapshot("old-b", frozenset({"old-b"}), "manual", phase="idle")
+    case.backend.exits_by["birch"] = True
+    monkeypatch.setattr(Journal, "defer", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ro")))
+    assert case.tick(0) == 0
+    assert case.backend.launches == [f"schedule birch__{case.date:%Y%m%d-%H%M}:0"]
+    assert [(str(e["key"]).split("__")[0], e["status"]) for e in case.slot_events()] == [
+        ("birch", "fired")
+    ]
+
+
+def test_only_idle_stopped_agent_with_earlier_issued_restart_still_gets_replacement(
+    tmp_path: Path,
+) -> None:
+    case = IdleCase(tmp_path)
+    case.write_rows(
+        [{"agent": "test", "action": "restart", "cron": "10,30 10 * * *", "only_idle": True}]
+    )
+    earlier = Slot(
+        Job("test", "restart", Cron.parse("10,30 10 * * *"), only_idle=True),
+        case.slot.minute - 20,
+    )
+    case.journal.save(earlier, Intent("restart", OLD, True, "cb_0123456789ab"))
+    case.backend.views["test"] = EMPTY
+    assert case.tick(0) == 0
+    assert case.backend.launches == [f"schedule {earlier.key}:0"]
+    assert [(e["key"], e["status"]) for e in case.slot_events()] == [(earlier.key, "fired")]
+
+
+def test_prune_removes_old_skipped_records(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    case = IdleCase(tmp_path)
+    case.journal.skip(case.slot, "not running")
+    record = case.journal.file("skipped", case.slot)
+    assert record.is_file()
+    old = case.now - DAY - 60
+    os.utime(record, (old, old))
+    # Guarded unlink error does not raise.
+    monkeypatch.setattr(Path, "unlink", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ro")))
+    assert len(case.journal.prune_skipped(case.now)) == 1
+    monkeypatch.undo()
+    assert case.journal.prune_skipped(case.now) == []
+    assert not record.exists()
+    # Guarded iterdir error when skipped/ is not a directory does not raise.
+    (case.journal.root / "skipped").rmdir()
+    (case.journal.root / "skipped").write_text("not a dir")
+    assert len(case.journal.prune_skipped(case.now)) == 1
+
+
+def test_unreadable_or_unwritable_skipped_dir_never_fails_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = IdleCase(tmp_path)
+    case.write_rows(
+        [
+            {"agent": "alder", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+            {"agent": "birch", "action": "restart", "cron": "30 10 * * *", "only_idle": True},
+        ]
+    )
+    case.backend.views["alder"] = EMPTY
+    case.backend.views["birch"] = Snapshot("old-b", frozenset({"old-b"}), "manual", phase="idle")
+    case.backend.exits_by["birch"] = True
+    monkeypatch.setattr(Journal, "prune_skipped", lambda *_a, **_k: ["skipped: permission denied"])
+    monkeypatch.setattr(Journal, "skip", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ro")))
+    assert case.tick(0) == 0
+    assert case.backend.launches == [f"schedule birch__{case.date:%Y%m%d-%H%M}:0"]
+    assert {(str(e["key"]).split("__")[0], e["status"]) for e in case.slot_events()} == {
+        ("alder", "skipped"),
+        ("birch", "fired"),
+    }
+
+
+def test_only_idle_sending_recovery_rechecks_idle_only_before_new_dm(tmp_path: Path) -> None:
+    class AmbiguousPost(MultiFake):
+        def __init__(self, prior_found: bool) -> None:
+            super().__init__()
+            self.prior_found = prior_found
+
+        def post(
+            self, slot: Slot, old: str, recovering: bool, before_write: Callable[[], None]
+        ) -> str:
+            if recovering and self.prior_found:
+                return "cb_0123456789ab"
+            before_write()
+            self.posts.append(notice(slot, old))
+            return "cb_0123456789ab"
+
+    # Crash before DM landed: agent is now working, so retry defers without sending a new DM.
+    (tmp_path / "no-dm").mkdir()
+    fresh = IdleCase(tmp_path / "no-dm")
+    fresh.backend = AmbiguousPost(prior_found=False)
+    fresh.dispatch = replace(fresh.dispatch, backend=fresh.backend)
+    fresh.journal.save(fresh.slot, Intent("restart", OLD, sending=True, message=None))
+    fresh.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    assert fresh.tick(0) == 0
+    assert fresh.backend.posts == []
+    assert fresh.backend.notices == []
+    assert fresh.slot_events() == []
+    assert fresh.tick(10) == 0
+    assert [(e["status"], e["reason"]) for e in fresh.slot_events()] == [
+        ("skipped", "session is working")
+    ]
+
+    # Crash after DM landed: previous DM is found, so recovery proceeds even if now working.
+    (tmp_path / "has-dm").mkdir()
+    found = IdleCase(tmp_path / "has-dm")
+    found.backend = AmbiguousPost(prior_found=True)
+    found.dispatch = replace(found.dispatch, backend=found.backend)
+    found.journal.save(found.slot, Intent("restart", OLD, sending=True, message=None))
+    found.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    found.backend.exits = True
+    assert found.tick(0) == 0
+    assert found.backend.notices == [(OLD, found.slot.key + ":notice:0", "cb_0123456789ab")]
+    assert found.backend.launches == [f"schedule {found.slot.key}:0"]
+
+
+def test_only_idle_window_closing_mid_tick_emits_single_skipped_event(tmp_path: Path) -> None:
+    case = IdleCase(tmp_path)
+    case.journal.defer(case.slot, "session is working")
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="working")
+    # Simulate clock advancing past slot.expires (+6m) after choose() picked the slot at +5m.
+    times = iter(
+        [
+            case.now + 5 * 60,  # prune
+            case.now + 5 * 60,  # prune_skipped
+            case.now + 5 * 60,  # asked_work
+            case.now + 5 * 60,  # plan_tick started
+            case.now + 6 * 60 + 1,  # begin in_window -> False
+            case.now + 6 * 60 + 1,  # finalize_deferred
+            case.now + 6 * 60 + 1,  # slot stamp
+            case.now + 6 * 60 + 1,  # summary stamp
+        ]
+    )
+    last = case.now + 6 * 60 + 1
+    assert (
+        tick(
+            case.path,
+            case.dispatch,
+            TickClock(lambda: next(times, last)),
+            apply=True,
+            sink=Sink(case.emit),
+        )
+        == 0
+    )
+    assert json.loads(case.output[-1])["due"] == 1
+    assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+        ("skipped", "session is working")
+    ]
+
+
+@pytest.mark.parametrize("restart_first", [True, False])
+def test_overlapping_wake_still_starts_a_down_agent_after_only_idle_restart_skips(
+    tmp_path: Path, restart_first: bool
+) -> None:
+    case = IdleCase(tmp_path)
+    restart_row: dict[str, object] = {
+        "agent": "test",
+        "action": "restart",
+        "cron": "30 10 * * *",
+        "only_idle": True,
+    }
+    launch_row: dict[str, object] = {"agent": "test", "action": "launch", "cron": "30 10 * * *"}
+    case.write_rows([restart_row, launch_row] if restart_first else [launch_row, restart_row])
+    case.backend.views["test"] = EMPTY
+    assert case.tick(-5) == 0
+    assert case.tick(0) == 0
+    assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+    assert [(e["action"], e["status"], e.get("reason")) for e in case.slot_events()] == [
+        ("restart", "skipped", "not running"),
+        ("launch", "fired", None),
+    ]
+
+
+def test_attached_lookup_passes_service_env_to_terminal_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_env: list[object] = []
+
+    def fake_attached(
+        store: Path, agent: str, session_id: str, run: Callable[..., object] | None = None
+    ) -> str | None:
+        assert run is not None
+        run(["tmux", "list-panes"])
+        return None
+
+    def fake_command(
+        argv: object, timeout: float = 10, env: object = None
+    ) -> subprocess.CompletedProcess[str]:
+        seen_env.append(env)
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(terminal, "attached_reason", fake_attached)
+    monkeypatch.setattr(terminal, "command", fake_command)
+    paths = _common.ClockPaths(
+        tmp_path, tmp_path / "cfg", tmp_path / "state", {"HOME": str(tmp_path), "PATH": "/custom"}
+    )
+    assert _common.attached_lookup(paths)("alpha", "sid-a") is None
+    assert seen_env == [{"HOME": str(tmp_path), "PATH": "/custom"}]
+
+
+@pytest.mark.parametrize(
+    ("clients_out", "clients_rc", "expect_restart", "expected_reason"),
+    [
+        ("", 0, True, None),
+        ("$1 1799996399\n", 0, True, None),
+        ("$1 1799999700\n", 0, False, "terminal in use"),
+        ("$1 1799990000\n$2 1799999900\n", 0, False, "terminal in use"),
+        (
+            "$1 garbled\n",
+            0,
+            False,
+            "terminal state unreadable: tmux on /test/tmux listed clients in an unexpected form",
+        ),
+        ("", 1, False, "terminal state unreadable: tmux on /test/tmux exited 1"),
+    ],
+    ids=[
+        "no-client",
+        "old-input",
+        "fresh-input",
+        "two-clients-one-fresh",
+        "malformed",
+        "tmux-error",
+    ],
+)
+def test_only_idle_tick_checks_tmux_client_activity(
+    tmp_path: Path,
+    clients_out: str,
+    clients_rc: int,
+    expect_restart: bool,
+    expected_reason: str | None,
+) -> None:
+    now = 1_800_000_000.0
+    db = store(
+        tmp_path / "bellhop.sqlite",
+        ("test", "claude", OLD, "live", "-S /test/tmux test:%1", 100, None, STARTED),
+    )
+
+    def fake_tmux(argv: object) -> subprocess.CompletedProcess[str]:
+        assert isinstance(argv, list | tuple)
+        if argv[3] == "list-panes":
+            return subprocess.CompletedProcess(list(argv), 0, "%1 $1\n%1 $2\n", "")
+        return subprocess.CompletedProcess(list(argv), clients_rc, clients_out, "")
+
+    case = IdleCase(tmp_path)
+    case.dispatch = replace(
+        case.dispatch,
+        attached=partial(terminal.attached_reason, db, run=fake_tmux, now=lambda: now),
+    )
+    case.backend.views["test"] = Snapshot(OLD, frozenset({OLD}), "manual", phase="idle")
+    case.backend.exits = True
+    assert case.tick(0) == 0
+    if expect_restart:
+        assert case.backend.launches == [f"schedule {case.slot.key}:0"]
+        assert [e["status"] for e in case.slot_events()] == ["fired"]
+    else:
+        assert case.backend.launches == []
+        assert case.slot_events() == []
+        assert case.tick(10) == 0
+        assert [(e["status"], e["reason"]) for e in case.slot_events()] == [
+            ("skipped", expected_reason)
+        ]

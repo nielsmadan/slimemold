@@ -1,7 +1,7 @@
 import signal
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -107,9 +107,10 @@ class Wait:
 
 @dataclass(frozen=True)
 class Outcome:
-    status: Literal["start", "deferred", "awaiting_exit", "fired", "error", "preview"]
+    status: Literal["start", "deferred", "awaiting_exit", "fired", "error", "preview", "skipped"]
     reason: str | None = None
     session_id: str | None = None
+    silent: bool = False
 
     def event(self, slot: Slot) -> dict[str, object]:
         data: dict[str, object] = {
@@ -123,6 +124,26 @@ class Outcome:
         if self.session_id is not None:
             data["session_id"] = self.session_id
         return data
+
+
+class _IdleHold(Exception):
+    def __init__(self, outcome: Outcome) -> None:
+        super().__init__(outcome.reason or outcome.status)
+        self.outcome = outcome
+
+
+def phase_blocker(phase: str | None) -> str | None:
+    if phase == "idle":
+        return None
+    if phase == "working":
+        return "session is working"
+    if phase == "compacting":
+        return "session is compacting"
+    if phase in ("permission", "waiting"):
+        return "session is waiting for an answer"
+    if phase in (None, "unknown"):
+        return "session state is unknown"
+    return f"session state is unknown ({phase})"
 
 
 def classify(slot: Slot, intent: Intent, view: Snapshot) -> Outcome:
@@ -155,13 +176,21 @@ def choose(
 ) -> Slot | None:
     if job.action == "restart" and (pending := recovering(job, journal, now, localtime)):
         return pending
-    slot = next((s for s in candidates(job, now, localtime) if not journal.fired(s)), None)
+    slot = next(
+        (
+            s
+            for s in candidates(job, now, localtime)
+            if not (journal.fired(s) or (job.action == "restart" and journal.skipped(s)))
+        ),
+        None,
+    )
     if (
         slot is not None
         and job.action == "launch"
         and restart is not None
         and (
-            any(candidates(restart, now, localtime)) or recovering(restart, journal, now, localtime)
+            any(not journal.skipped(s) for s in candidates(restart, now, localtime))
+            or recovering(restart, journal, now, localtime)
         )
     ):
         return None
@@ -176,7 +205,7 @@ def due_restarts(
         for job in jobs
         if job.agent == agent and job.action == "restart"
         for slot in candidates(job, now, localtime)
-        if not journal.fired(slot)
+        if not journal.settled(slot)
     ]
 
 
@@ -194,6 +223,7 @@ class Work:
 
 Observe = Callable[[Slot, dict[str, object], float | None], None]
 Asked = Callable[[float], Sequence[Slot]]
+Attached = Callable[[str, str], str | None]
 
 
 def unobserved(slot: Slot, phase: dict[str, object], at: float | None) -> None:
@@ -202,6 +232,10 @@ def unobserved(slot: Slot, phase: dict[str, object], at: float | None) -> None:
 
 def nothing_asked(now: float) -> Sequence[Slot]:
     return ()
+
+
+def unknown_attached(agent: str, session_id: str) -> str | None:
+    return "terminal state unknown"
 
 
 @dataclass(frozen=True)
@@ -213,6 +247,7 @@ class Dispatch:
     asked: Asked = nothing_asked
     pacing: PaceChecks | None = None
     automatic: Mapping[str, int] = field(default_factory=dict)
+    attached: Attached = unknown_attached
 
     def notify(
         self, slot: Slot, intent: Intent, old: str, now: Callable[[], float]
@@ -220,11 +255,19 @@ class Dispatch:
         def sending() -> None:
             if not in_window(slot, now()):
                 raise TimeoutError("slot expired before save request")
+            if slot.job.only_idle and intent.sending:
+                # Re-verify before posting a new DM after an ambiguous pre-message crash.
+                fresh = self.inspect(slot, intent)
+                if held := self.idle_gate(slot, fresh, in_window(slot, now()), now):
+                    raise _IdleHold(held)
             self.journal.save(slot, replace(intent, sending=True))
 
         message = intent.message
         if message is None:
-            message = self.backend.post(slot, old, intent.sending, sending)
+            try:
+                message = self.backend.post(slot, old, intent.sending, sending)
+            except _IdleHold as exc:
+                return exc.outcome
             intent = replace(intent, sending=True, message=message)
             self.journal.save(slot, intent)
             self.observe(slot, {"phase": "notice-stored", "message": message}, None)
@@ -263,19 +306,59 @@ class Dispatch:
             return "outside the slot window"
         return self.backend.provider_hold(slot.job.agent)
 
-    def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
-        intent = self.journal.pending(slot)
-        if intent and intent.action != slot.job.action:
-            raise ValueError("schedule action changed during a pending slot")
-        view = self.inspect(slot, intent)
+    def idle_blocker(self, agent: str, view: Snapshot) -> str | None:
+        if view.live is None:
+            return None
+        if reason := phase_blocker(view.phase):
+            return reason
+        return self.attached(agent, view.live)
+
+    def skip_idle(self, slot: Slot, reason: str) -> Outcome:
+        try:
+            self.journal.skip(slot, reason)
+        except OSError:
+            with suppress(OSError):
+                self.journal.withdraw_pending(slot)
+        return Outcome("skipped", reason)
+
+    def defer_idle(self, slot: Slot, reason: str, now: Callable[[], float]) -> Outcome:
+        if not in_window(slot, now()):
+            return self.skip_idle(slot, reason)
+        with suppress(OSError):
+            self.journal.withdraw_pending(slot)
+        with suppress(OSError):
+            self.journal.defer(slot, reason)
+        return Outcome("deferred", reason, silent=True)
+
+    def preview(self, slot: Slot) -> Outcome:
+        if not (slot.job.action == "restart" and slot.job.only_idle):
+            return Outcome("preview")
+        if issued(self.journal.pending(slot)):
+            return Outcome("preview", "finish issued restart")
+        return Outcome("preview", "restart only if idle; skip if busy or not running")
+
+    def idle_gate(
+        self, slot: Slot, view: Snapshot, available: bool, now: Callable[[], float]
+    ) -> Outcome | None:
         if view.blocked:
-            return Outcome("deferred", view.blocked)
-        available = in_window(slot, now())
-        if not issued(intent) and (reason := self.withheld(slot, available=available)):
-            return Outcome("deferred", reason)
+            return self.defer_idle(slot, view.blocked, now)
+        if reason := self.withheld(slot, available=available):
+            if available:
+                return self.defer_idle(slot, reason, now)
+            return (
+                Outcome("deferred", reason, silent=True)
+                if self.journal.deferred(slot)
+                else self.skip_idle(slot, reason)
+            )
+        if view.live is None:
+            return self.skip_idle(slot, "not running")
+        if reason := self.idle_blocker(slot.job.agent, view):
+            return self.defer_idle(slot, reason, now)
+        self.journal.withdraw_skip(slot)
+        return None
+
+    def ensure_intent(self, slot: Slot, intent: Intent | None, view: Snapshot) -> Intent:
         if intent is None:
-            if slot.job.action == "launch" and view.live:
-                return Outcome("deferred", "previous run still active")
             intent = Intent(slot.job.action, view.live, harness=view.harness)
             if view.codex and view.live:
                 intent = replace(
@@ -284,7 +367,8 @@ class Dispatch:
             if intent.harness is not None:
                 self.journal.note_harness(slot, intent)
             self.journal.save(slot, intent)
-        elif (
+            return intent
+        if (
             intent.old
             and view.codex
             and intent.lacks_generation
@@ -294,6 +378,31 @@ class Dispatch:
                 raise UncertainGeneration("cannot establish previous Codex launch generation")
             intent = replace(intent, generation=self.backend.generation(slot.job.agent, intent.old))
             self.journal.save(slot, intent)
+        return intent
+
+    def begin(self, slot: Slot, now: Callable[[], float]) -> Work | Outcome:
+        intent = self.journal.pending(slot)
+        if intent and intent.action != slot.job.action:
+            raise ValueError("schedule action changed during a pending slot")
+        view = self.inspect(slot, intent)
+        available = in_window(slot, now())
+        if (
+            slot.job.action == "restart"
+            and slot.job.only_idle
+            and not issued(intent)
+            and not (intent is not None and intent.sending)
+        ):
+            if held := self.idle_gate(slot, view, available, now):
+                return held
+        else:
+            reason = view.blocked or (
+                None if issued(intent) else self.withheld(slot, available=available)
+            )
+            if reason is not None:
+                return Outcome("deferred", reason)
+        if intent is None and slot.job.action == "launch" and view.live:
+            return Outcome("deferred", "previous run still active")
+        intent = self.ensure_intent(slot, intent, view)
         if slot.job.action == "restart" and intent.old and intent.old == view.live:
             if not available:
                 return Outcome("awaiting_exit", "expired notice; old session still listed")
@@ -438,15 +547,48 @@ def take(slot: Slot, dispatch: Dispatch, clock: TickClock, log: Log, *, apply: b
         elif reason := dispatch.backend.provider_hold(slot.job.agent):
             result = Outcome("deferred", reason)
         else:
-            result = Outcome("preview")
+            result = dispatch.preview(slot)
     except UncertainGeneration as exc:
         result = Outcome("deferred", str(exc))
     except JOB_ERRORS as exc:
         result = Outcome("error", str(exc))
     if isinstance(result, Work):
         return result
-    log.slot(slot, result)
+    if not result.silent:
+        log.slot(slot, result)
     return None
+
+
+def finalize_deferred(dispatch: Dispatch, clock: TickClock, log: Log, *, apply: bool) -> None:
+    expired, stale, errors = dispatch.journal.expired_deferred(clock.now())
+    for problem in errors:
+        log.write({"event": "skip-record", "status": "ignored", "reason": problem})
+    if apply:
+        for key in stale:
+            dispatch.journal.withdraw_skip_key(key)
+    for entry in expired:
+        if apply:
+            try:
+                dispatch.journal.skip_key(entry.key, entry.minute, entry.reason)
+            except OSError as exc:
+                dispatch.journal.withdraw_skip_key(entry.key)
+                log.write({"event": "skip-record", "status": "ignored", "reason": str(exc)})
+            event: dict[str, object] = {
+                "event": "slot",
+                "key": entry.key,
+                "action": "restart",
+                "status": "skipped",
+                "reason": entry.reason,
+            }
+        else:
+            event = {
+                "event": "slot",
+                "key": entry.key,
+                "action": "restart",
+                "status": "preview",
+                "reason": f"would skip: {entry.reason}",
+            }
+        log.write(event, f"slot:{entry.key}")
 
 
 def plan_tick(
@@ -526,6 +668,8 @@ def tick(
             if apply:
                 for problem in dispatch.journal.prune(clock.now()):
                     log.problem("prune-error", problem)
+                for problem in dispatch.journal.prune_skipped(clock.now()):
+                    log.write({"event": "skip-record", "status": "ignored", "reason": problem})
             for problem in invalid:
                 log.problem("bad-row", problem)
             asked = asked_work(dispatch, clock, log, apply=apply)
@@ -538,6 +682,7 @@ def tick(
                     settle_asked(pending, jobs, dispatch, clock, log)
                 else:
                     settle(pending, dispatch, clock, log)
+            finalize_deferred(dispatch, clock, log, apply=apply)
             if dispatch.pacing is not None:
                 dispatch.pacing.notices(clock.now(), log.write, apply=apply)
     except BusyError as exc:

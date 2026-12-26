@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 from slimemold import __version__
@@ -171,10 +172,27 @@ def scheduled(
 
 
 def any_restarting(
-    paths: ClockPaths, jobs: Sequence[Job], agents: Sequence[str], now: float
+    paths: ClockPaths,
+    jobs: Sequence[Job],
+    agents: Sequence[str],
+    now: float,
+    *,
+    include_unissued_idle: bool = False,
 ) -> bool:
-    return restart_near(jobs, agents, now) or any(
-        restart_record.under_way(paths.state_dir, agent, now) for agent in agents
+    return restart_near(
+        jobs,
+        agents,
+        now,
+        journal=Journal(paths.state_dir),
+        include_unissued_idle=include_unissued_idle,
+    ) or any(restart_record.under_way(paths.state_dir, agent, now) for agent in agents)
+
+
+def attached_lookup(paths: ClockPaths) -> Callable[[str, str], str | None]:
+    return partial(
+        terminal.attached_reason,
+        binding_store(paths.env),
+        run=partial(terminal.command, env=paths.env),
     )
 
 
@@ -434,6 +452,7 @@ __all__ = [
     "Refused",
     "any_restarting",
     "attach_services",
+    "attached_lookup",
     "calling_agent",
     "clock_for",
     "clock_jobs",

@@ -105,7 +105,16 @@ def outcome_class(raw: str) -> str:
     )
     if raw in (*FAILURES, *RESTART_FAILED, *errors):
         return "error"
-    skipped = ("paused", "busy", "busy-lock", "disabled", "restart-window", "attached", HELD)
+    skipped = (
+        "paused",
+        "busy",
+        "busy-lock",
+        "disabled",
+        "restart-window",
+        "attached",
+        "skipped",
+        HELD,
+    )
     if raw in (*skipped, *RESTART_SKIPPED, "preview", "ignored", "interrupted"):
         return "skipped"
     fine = ("sent", "fired", "ended", "back", "worker-to-lead", "running", "found-running")

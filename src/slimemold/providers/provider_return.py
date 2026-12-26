@@ -3,7 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from slimemold.config.sync import Settings, merge_config, render_agent, schedule_rows, with_reason
+from slimemold.config.sync import Settings, merge_config, render_agent, with_reason
 from slimemold.providers import pace_move
 from slimemold.providers.bellhop_reason import reasons
 from slimemold.providers.placement import Seat, place
@@ -54,6 +54,11 @@ class Returned:
 
 
 def sides(agent: Agent, settings: Settings) -> Sides:
+    starts = (
+        agent.keepalive
+        or agent.wake is not None
+        or (agent.restart is not None and not agent.restart_only_idle)
+    )
     return Sides(
         agent.name,
         agent.strength,
@@ -61,7 +66,7 @@ def sides(agent: Agent, settings: Settings) -> Sides:
             Side(engine.provider, render_agent(agent, settings, engine)) for engine in agent.engines
         ),
         render_agent(agent, settings, None),
-        bool(schedule_rows(agent)),
+        starts,
     )
 
 

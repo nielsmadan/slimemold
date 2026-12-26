@@ -12,12 +12,35 @@ from typing import Self
 from slimemold.adapters.codex.codex_exit import CodexGeneration
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.layout import valid_name
-from slimemold.scheduler.schedule import Slot
+from slimemold.scheduler.schedule import Slot, slot_end
 
 DAY = 24 * 60 * 60
 MAX_TICK = 30 * 60
 STAMP = re.compile(r"[0-9]{8}-[0-9]{4}\.json")
 HARNESS = "old-harness"
+SKIPPED = "skipped"
+
+
+@dataclass(frozen=True)
+class Deferred:
+    key: str
+    minute: int
+    reason: str
+
+
+def decode_skip(path: Path) -> tuple[str, int, str]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    status = raw.get("status") if isinstance(raw, dict) else None
+    minute = raw.get("target_minute") if isinstance(raw, dict) else None
+    reason = raw.get("reason") if isinstance(raw, dict) else None
+    if (
+        status not in ("deferred", "skipped")
+        or type(minute) is not int
+        or not isinstance(reason, str)
+        or not reason.strip()
+    ):
+        raise ValueError(f"invalid skip record: {path}")
+    return status, minute, reason
 
 
 def message_id(value: object) -> str:
@@ -129,6 +152,29 @@ class Journal:
     def fired(self, slot: Slot) -> bool:
         return self.file("fired", slot).is_file()
 
+    def skipped(self, slot: Slot) -> bool:
+        path = self.file(SKIPPED, slot)
+        if not path.is_file():
+            return False
+        try:
+            status, _, _ = decode_skip(path)
+        except (OSError, ValueError):
+            return False
+        return status == "skipped"
+
+    def deferred(self, slot: Slot) -> bool:
+        path = self.file(SKIPPED, slot)
+        if not path.is_file():
+            return False
+        try:
+            status, _, _ = decode_skip(path)
+        except (OSError, ValueError):
+            return False
+        return status == "deferred"
+
+    def settled(self, slot: Slot) -> bool:
+        return self.fired(slot) or self.skipped(slot)
+
     def pending(self, slot: Slot) -> Intent | None:
         path = self.file("pending", slot)
         return self.noted(path.name, Intent.load(path)) if path.exists() else None
@@ -179,6 +225,25 @@ class Journal:
     def save(self, slot: Slot, intent: Intent) -> None:
         replace_file(self.file("pending", slot), intent.encode(), durable=True)
 
+    def defer(self, slot: Slot, reason: str) -> None:
+        replace_file(
+            self.file(SKIPPED, slot),
+            json.dumps({"status": "deferred", "reason": reason, "target_minute": slot.minute})
+            + "\n",
+            durable=True,
+        )
+
+    def skip(self, slot: Slot, reason: str) -> None:
+        self.skip_key(slot.key, slot.minute, reason)
+
+    def skip_key(self, key: str, minute: int, reason: str) -> None:
+        replace_file(
+            self.root / SKIPPED / f"{key}.json",
+            json.dumps({"status": "skipped", "reason": reason, "target_minute": minute}) + "\n",
+            durable=True,
+        )
+        self.withdraw_pending_key(key)
+
     def finish(self, slot: Slot, sid: str) -> None:
         replace_file(
             self.file("fired", slot),
@@ -187,13 +252,65 @@ class Journal:
         )
         self.withdraw(slot)
 
+    def withdraw_skip(self, slot: Slot) -> None:
+        self.withdraw_skip_key(slot.key)
+
+    def withdraw_skip_key(self, key: str) -> None:
+        try:
+            (self.root / SKIPPED / f"{key}.json").unlink(missing_ok=True)
+        except OSError:
+            return
+
+    def withdraw_pending(self, slot: Slot) -> None:
+        self.withdraw_pending_key(slot.key)
+
+    def withdraw_pending_key(self, key: str) -> None:
+        for kind in ("pending", HARNESS):
+            (self.root / kind / f"{key}.json").unlink(missing_ok=True)
+
     def withdraw(self, slot: Slot) -> None:
-        self.file("pending", slot).unlink(missing_ok=True)
-        self.file(HARNESS, slot).unlink(missing_ok=True)
+        self.withdraw_pending_key(slot.key)
+        self.withdraw_skip_key(slot.key)
+
+    def expired_deferred(self, now: float) -> tuple[list[Deferred], list[str], list[str]]:
+        directory = self.root / SKIPPED
+        try:
+            paths = sorted(directory.iterdir())
+        except FileNotFoundError:
+            return [], [], []
+        except OSError as exc:
+            return [], [], [f"{directory}: {exc}"]
+        expired: list[Deferred] = []
+        stale: list[str] = []
+        errors: list[str] = []
+        for path in paths:
+            agent, _, stamp = path.name.rpartition("__")
+            if not valid_name(agent) or not STAMP.fullmatch(stamp):
+                continue
+            key = path.stem
+            try:
+                status, minute, reason = decode_skip(path)
+                if status != "deferred" or slot_end(minute) > now:
+                    continue
+                if (self.root / "fired" / path.name).is_file():
+                    stale.append(key)
+                    continue
+                pending = self.root / "pending" / path.name
+                if pending.is_file() and issued(Intent.load(pending)):
+                    stale.append(key)
+                    continue
+                expired.append(Deferred(key, minute, reason))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{path}: {exc}")
+        return expired, stale, errors
 
     def prune(self, now: float) -> list[str]:
         errors = []
-        for directory in (self.root / "fired", self.root / "pending", self.root / HARNESS):
+        for directory in (
+            self.root / "fired",
+            self.root / "pending",
+            self.root / HARNESS,
+        ):
             if directory.exists():
                 for path in directory.iterdir():
                     agent, _, stamp = path.name.rpartition("__")
@@ -205,4 +322,25 @@ class Journal:
                             continue
                         except OSError as exc:
                             errors.append(f"{path}: {exc.strerror}")
+        return errors
+
+    def prune_skipped(self, now: float) -> list[str]:
+        directory = self.root / SKIPPED
+        try:
+            paths = list(directory.iterdir())
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            return [f"{directory}: {exc}"]
+        errors = []
+        for path in paths:
+            agent, _, stamp = path.name.rpartition("__")
+            if valid_name(agent) and STAMP.fullmatch(stamp):
+                try:
+                    if path.lstat().st_mtime < now - DAY:
+                        path.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    errors.append(f"{path}: {exc.strerror or exc}")
         return errors

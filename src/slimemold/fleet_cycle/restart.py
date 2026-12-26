@@ -277,7 +277,11 @@ def free_slot(
     first = int(now // 60)
     for minute in range(first, first + WINDOW + 1):
         slot = slot_at(agent, minute, localtime)
-        taken = journal.fired(slot) or journal.file("pending", slot).exists()
+        taken = (
+            journal.fired(slot)
+            or journal.file("pending", slot).exists()
+            or journal.file("skipped", slot).exists()
+        )
         if not taken and not any(job.cron.matches(slot.local) for job in mine):
             return slot
     return None

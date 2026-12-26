@@ -33,6 +33,7 @@ from slimemold.runtime.self_exit import Process
 from slimemold.runtime.store import NAME as HISTORY
 from slimemold.runtime.store import events_after
 from slimemold.scheduler.journal import Intent, Journal
+from slimemold.scheduler.schedule import Cron, Job, Slot
 from slimemold.sessions import attach_start, fork_attach, terminal
 
 SOCKET = "/srv/tmux/fleet"
@@ -994,3 +995,34 @@ def test_a_fork_opens_on_the_tmux_server_bellhop_recorded(desk: Desk) -> None:
     desk.write()
     with pytest.raises(attach_start.Stop, match="slimemold restart birch --apply"):
         fork_attach.original_socket("birch", env)
+
+
+def test_attach_starts_a_stopped_agent_during_an_unissued_only_idle_restart_window(
+    desk: Desk,
+) -> None:
+    row = {
+        "agent": "alder",
+        "action": "restart",
+        "cron": minute_now(),
+        "only_idle": True,
+    }
+    schedule(desk, json.dumps(row))
+    attach(desk, "alder")
+    assert desk.execs == opened(desk, "$1")
+    assert noted(desk) == [("alder", "requested"), ("alder", "running")]
+
+
+def test_attach_still_refuses_when_an_only_idle_restart_notice_was_issued(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = datetime.fromtimestamp(time.time())
+    cron = f"{now.minute} {now.hour} * * *"
+    row = {"agent": "alder", "action": "restart", "cron": cron, "only_idle": True}
+    schedule(desk, json.dumps(row))
+    slot = Slot(
+        Job("alder", "restart", Cron.parse(cron), only_idle=True), int(now.timestamp() // 60)
+    )
+    Journal(desk.installed.state).save(slot, Intent("restart", "0a0a-old", True, "cb_0123456789ab"))
+    assert attach(desk, "alder") == attach_start.REFUSED
+    assert "scheduled restart" in capsys.readouterr().err
+    assert desk.execs == []

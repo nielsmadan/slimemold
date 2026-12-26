@@ -96,6 +96,9 @@ def test_sync_materializes_prompts_and_launch_commands(config: Path) -> None:
         ("a", MANIFEST.replace('"provider/model"', '"local"'), "provider/model"),
         ("a", MANIFEST.replace('"high"', "1"), "effort"),
         ("a", MANIFEST + 'restart = "24:59"', "HH:MM"),
+        ("a", MANIFEST + 'restart = "05:10"\nrestart_only_idle = "yes"', "restart_only_idle"),
+        ("a", MANIFEST + "restart_only_idle = true", "needs restart"),
+        ("a", MANIFEST + "restart_only_idle = false", "needs restart"),
         ("a", MANIFEST + 'keepalive = "yes"', "keepalive"),
         ("a", MANIFEST + 'wake = "9:10"', "wake: expected HH:MM"),
         ("a", MANIFEST + 'wake = "09:10"\nkeepalive = true', "keepalive already launches"),
@@ -651,3 +654,34 @@ antigravity = "harness/antigravity"
         "CLAUDE_CONFIG_DIR": str(tmp_path / "harness/claude"),
         "ANTIGRAVITY_HOME": str(tmp_path / "harness/antigravity"),
     }
+
+
+def test_sync_renders_only_idle_restart_row_and_keeps_others_unchanged(config: Path) -> None:
+    base = config.parent
+    config.write_text('schedule_file = "jobs.schedule"\n' + config.read_text())
+    root = base / "agents"
+    save(root / "plain/agent.toml", MANIFEST + 'restart = "05:00"\n')
+    save(root / "explicit/agent.toml", MANIFEST + 'restart = "05:05"\nrestart_only_idle = false\n')
+    save(
+        root / "idle/agent.toml",
+        MANIFEST + 'restart = "05:10"\nrestart_only_idle = true\nkeepalive = true\n',
+    )
+    save(
+        root / "waking/agent.toml",
+        MANIFEST + 'restart = "05:20"\nrestart_only_idle = true\nwake = "09:00"\n',
+    )
+    save(base / "bellhop.toml", "")
+    assert main(["sync", "--config", str(config)]) == 0
+    rows = [
+        json.loads(line)
+        for line in (base / "jobs.schedule").read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert rows == [
+        {"agent": "explicit", "action": "restart", "cron": "5 5 * * *"},
+        {"agent": "idle", "action": "restart", "cron": "10 5 * * *", "only_idle": True},
+        {"agent": "idle", "action": "launch", "cron": "*/30 * * * *"},
+        {"agent": "plain", "action": "restart", "cron": "0 5 * * *"},
+        {"agent": "waking", "action": "restart", "cron": "20 5 * * *", "only_idle": True},
+        {"agent": "waking", "action": "launch", "cron": "0 9 * * *"},
+    ]

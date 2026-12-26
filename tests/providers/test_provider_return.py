@@ -15,12 +15,13 @@ from providers.test_provider_command import BACK, OUT, OWN, Switch, switch
 from slimemold.cli import main
 from slimemold.commands import clock_jobs as _cmd_clock_jobs
 from slimemold.commands import common as _cmd_common
-from slimemold.config.sync import Rendering
+from slimemold.config.sync import Rendering, load_settings
 from slimemold.diagnostics import alerts
 from slimemold.providers import provider_record, provider_return, provider_started
 from slimemold.providers.provider_plan import outage_object, outage_summary
 from slimemold.providers.provider_record import NAME, Record, load, save
 from slimemold.providers.provider_return import Side, Sides, after_return
+from slimemold.runtime.layout import load_agents
 from slimemold.scheduler.clock_io import ServiceError, Services
 
 __all__ = ["switch", "this_minute", "town"]
@@ -423,3 +424,20 @@ def test_every_change_of_an_entry_goes_into_the_history_of_its_agent(switch: Swi
     assert main(TICK) == 0
     assert named("alder") == [None, "anthropic", None, "router", None, "anthropic"]
     assert named("cedar") == [None, "anthropic", None, "anthropic"]
+
+
+def test_an_only_idle_restart_does_not_mark_an_agent_as_started_by_the_schedule(
+    switch: Switch,
+) -> None:
+    switch.write("leads/birch", OWN + 'restart = "05:10"\nrestart_only_idle = true\n')
+    switch.write("leads/alder", OWN + 'restart = "05:00"\n')
+    settings = load_settings(switch.directory / "config.toml")
+    agents = {agent.name: agent for agent in load_agents(settings.agents_dir)}
+    assert provider_return.sides(agents["birch"], settings).scheduled is False
+    assert provider_return.sides(agents["alder"], settings).scheduled is True
+    # Adding wake or keepalive means the schedule starts the agent when down.
+    switch.write(
+        "leads/birch", OWN + 'restart = "05:10"\nrestart_only_idle = true\nwake = "09:00"\n'
+    )
+    agents = {agent.name: agent for agent in load_agents(settings.agents_dir)}
+    assert provider_return.sides(agents["birch"], settings).scheduled is True

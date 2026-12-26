@@ -142,3 +142,38 @@ def test_cli_applied_tick_that_cannot_load_its_config_is_a_failed_run(
     assert (finish.kind, finish.body["exit"]) == ("run-finish", 1)
     assert main(args) == 1
     assert len(read(state / NAME).records) == 3
+
+
+def test_parse_schedule_handles_only_idle_flag_and_rejects_misuse() -> None:
+    rows = (
+        '{"agent":"idle","action":"restart","cron":"10 5 * * *","only_idle":true}\n'
+        '{"agent":"plain","action":"restart","cron":"10 5 * * *","only_idle":false}\n'
+        '{"agent":"bad-launch","action":"launch","cron":"10 5 * * *","only_idle":true}\n'
+        '{"agent":"bad-type","action":"restart","cron":"10 5 * * *","only_idle":"yes"}\n'
+        '{"agent":"bad-key","action":"restart","cron":"10 5 * * *","extra":true}\n'
+    )
+    jobs, errors = parse_schedule(rows)
+    assert [(j.agent, j.action, j.only_idle) for j in jobs] == [
+        ("idle", "restart", True),
+        ("plain", "restart", False),
+    ]
+    assert [e.split(":")[0] for e in errors] == ["line 3", "line 4", "line 5"]
+
+
+def test_cli_preview_describes_only_idle_restart_without_service_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_call(*args: object, **kwargs: object) -> None:
+        pytest.fail("service called in preview")
+
+    monkeypatch.setattr("slimemold.scheduler.clock_io.subprocess.run", no_call)
+    schedule = tmp_path / "jobs"
+    state = tmp_path / "state"
+    schedule.write_text('{"agent":"lead","action":"restart","cron":"* * * * *","only_idle":true}\n')
+    assert main(["tick", "--schedule", str(schedule), "--state-dir", str(state)]) == 0
+    slot, summary = map(json.loads, capsys.readouterr().out.splitlines())
+    assert slot["status"] == "preview"
+    assert slot["action"] == "restart"
+    assert "only if idle" in slot["reason"]
+    assert summary["errors"] == 0
+    assert not state.exists()

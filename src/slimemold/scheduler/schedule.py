@@ -66,6 +66,7 @@ class Job:
     agent: str
     action: Action
     cron: Cron
+    only_idle: bool = False
 
 
 def slot_end(minute: int) -> int:
@@ -101,14 +102,18 @@ class Slot:
 
 def parse_row(line: str) -> Job:
     row = json.loads(line)
-    if not isinstance(row, dict) or set(row) != {"agent", "action", "cron"}:
+    required = {"agent", "action", "cron"}
+    if not isinstance(row, dict) or not required <= set(row) <= required | {"only_idle"}:
         raise ValueError("expected agent, action and cron")
     name, action, expr = row["agent"], row["action"], row["cron"]
     if not isinstance(name, str) or not valid_name(name):
         raise ValueError("invalid agent name")
     if action not in ("launch", "restart") or not isinstance(expr, str):
         raise ValueError("invalid action or cron")
-    return Job(name, action, Cron.parse(expr))
+    only_idle = row.get("only_idle", False)
+    if "only_idle" in row and (action != "restart" or type(only_idle) is not bool):
+        raise ValueError("only_idle requires a boolean on a restart job")
+    return Job(name, action, Cron.parse(expr), only_idle=only_idle)
 
 
 def parse_schedule(text: str) -> tuple[list[Job], list[str]]:
