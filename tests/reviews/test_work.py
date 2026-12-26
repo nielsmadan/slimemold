@@ -1126,13 +1126,13 @@ def begun(  # noqa: PLR0913
 
 
 @pytest.mark.parametrize(
-    ("root", "alive", "readiness", "deadline", "listed"),
+    ("root", "alive", "readiness", "deadline_offset", "listed"),
     [
-        (True, True, "pending", NOW - 1, True),
-        (True, False, "pending", NOW + 60, False),
-        (False, True, "pending", NOW + 60, True),
-        (False, True, "pending", NOW - 1, False),
-        (False, True, "failed", NOW + 60, False),
+        (True, True, "pending", -1, True),
+        (True, False, "pending", 60, False),
+        (False, True, "pending", 60, True),
+        (False, True, "pending", -1, False),
+        (False, True, "failed", 60, False),
     ],
 )
 def test_a_start_that_has_not_pinned_its_processes_yet(  # noqa: PLR0913, PLR0917
@@ -1141,12 +1141,12 @@ def test_a_start_that_has_not_pinned_its_processes_yet(  # noqa: PLR0913, PLR091
     root: bool,
     alive: bool,
     readiness: str,
-    deadline: int,
+    deadline_offset: int,
     listed: bool,
 ) -> None:
     full(fleet)
     roots = [("claude", 100, SPAWNED)] if root else []
-    begun(fleet.state, "early", roots=roots, readiness=readiness, deadline=deadline)
+    begun(fleet.state, "early", roots=roots, readiness=readiness, deadline=NOW + deadline_offset)
     if not alive:
         fleet.table.pop(100)
 

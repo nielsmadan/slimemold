@@ -415,16 +415,17 @@ def test_the_digest_opens_with_the_list_work_shows(waits: Waits) -> None:
 
 
 @pytest.mark.parametrize(
-    ("since", "age"),
+    ("offset", "age"),
     [
         (None, "age unknown"),
-        (utc(NOW - 59 * 60), "under 1 hour"),
-        (utc(NOW - HOUR), "1 hour"),
-        (utc(NOW - DAY), "1 day"),
-        (utc(NOW + DAY), "under 1 hour"),
+        (-59 * 60, "under 1 hour"),
+        (-HOUR, "1 hour"),
+        (-DAY, "1 day"),
+        (DAY, "under 1 hour"),
     ],
 )
-def test_the_age_of_a_line(since: str | None, age: str) -> None:
+def test_the_age_of_a_line(offset: int | None, age: str) -> None:
+    since = None if offset is None else utc(NOW + offset)
     item = waiting.Item("task", "P-1", "Task 1", since=since)
     listed = waiting.listing(True, [], [item])
 

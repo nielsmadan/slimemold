@@ -97,8 +97,22 @@ def test_the_release_policy_runs_recipes_the_justfile_defines() -> None:
 @pytest.mark.parametrize(
     ("recipe", "arguments"),
     [
-        ("test", ["run", "--locked", "pytest", "-q"]),
-        ("coverage", ["run", "--locked", "pytest", "--cov", "--cov-report=term-missing", "-q"]),
+        ("test", ["run", "--locked", "pytest", "-n", "6", "--dist", "loadgroup", "-q"]),
+        (
+            "coverage",
+            [
+                "run",
+                "--locked",
+                "pytest",
+                "-n",
+                "6",
+                "--dist",
+                "loadgroup",
+                "--cov",
+                "--cov-report=term-missing",
+                "-q",
+            ],
+        ),
     ],
 )
 @pytest.mark.parametrize("tmpdir_name", ["temporary directory", None])
