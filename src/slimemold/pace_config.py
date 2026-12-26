@@ -56,8 +56,10 @@ def subscription(name: str, data: object) -> Subscription:
     limit = number(data, "short_limit", 90)
     if stop > slow:
         raise ValueError(f"{name}: stop must be at or below slow")
-    if short == weekly or ("short_limit" in data and short is None) or not 0 <= limit <= PERCENT:
-        raise ValueError(f"{name}: expected a distinct short window and a limit from 0 to 100")
+    if short == weekly and not weekly.endswith("*"):
+        raise ValueError(f"{name}: use distinct window keys or a shared prefix ending in *")
+    if ("short_limit" in data and short is None) or not 0 <= limit <= PERCENT:
+        raise ValueError(f"{name}: expected a short window and a limit from 0 to 100")
     return Subscription(
         required_string(data, "provider"),
         required_string(data, "account"),

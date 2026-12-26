@@ -15,7 +15,9 @@ from slimemold.pace_config import PERCENT, Settings, Subscription, load_settings
 NAME = "pace.json"
 LOCK = "pace.lock"
 LEVELS = ("ok", "slow", "stop")
-WEEK = 7 * 86400
+DAY_MINUTES = 24 * 60
+WEEK_MINUTES = 7 * DAY_MINUTES
+WEEK = WEEK_MINUTES * 60
 LIMIT = 1024 * 1024
 
 
@@ -76,14 +78,34 @@ def percent(value: object) -> float:
     return float(value)
 
 
-def window(windows: object, key: str) -> tuple[float, int]:
-    if not isinstance(windows, list):
-        raise TypeError("invalid windows")
-    matches = [w for w in windows if isinstance(w, dict) and w.get("key") == key]
+def windows(rows: list[object], key: str) -> list[dict[str, object]]:
+    prefix = key.removesuffix("*")
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(name := row.get("key"), str)
+        and (name.startswith(prefix) if key.endswith("*") else name == key)
+    ]
+
+
+def short_until(rows: list[object], sub: Subscription) -> int | None:
+    if sub.short is None:
+        return None
+    matches = [
+        row
+        for row in windows(rows, sub.short)
+        if (type(duration := row.get("duration_minutes")) is int and 0 < duration < DAY_MINUTES)
+        or (duration is None and not sub.short.endswith("*"))
+    ]
     if len(matches) != 1:
-        raise ValueError("missing or ambiguous window")
-    row = matches[0]
-    return percent(row.get("used_percent")), timestamp(row.get("resets_at"))
+        return None
+    try:
+        if percent(matches[0].get("used_percent")) >= sub.short_limit:
+            return timestamp(matches[0].get("resets_at"))
+    except (ValueError, OverflowError, OSError):
+        return None
+    return None
 
 
 def figure(results: list[object], sub: Subscription, now: float) -> Figure | None:
@@ -99,20 +121,24 @@ def figure(results: list[object], sub: Subscription, now: float) -> Figure | Non
         return None
     row = matches[0]
     data = row.get("data")
-    if row.get("scope") != "subscription" or not isinstance(data, dict):
+    if (
+        row.get("scope") != "subscription"
+        or not isinstance(data, dict)
+        or not isinstance(rows := data.get("windows"), list)
+    ):
+        return None
+    weeks = [w for w in windows(rows, sub.weekly) if w.get("duration_minutes") == WEEK_MINUTES]
+    if len(weeks) != 1:
         return None
     try:
         fetched = timestamp(row.get("fetched_at"))
         if fetched > now:
             return None
-        used, reset = window(data.get("windows"), sub.weekly)
-        full = None
-        if sub.short is not None:
-            short_used, short_reset = window(data.get("windows"), sub.short)
-            if short_used >= sub.short_limit:
-                full = short_reset
-        return Figure(used, reset, fetched, full)
-    except (ValueError, TypeError, OverflowError, OSError):
+        used = percent(weeks[0].get("used_percent"))
+        raw_reset = weeks[0].get("resets_at")
+        reset = fetched + WEEK if raw_reset is None and used == 0 else timestamp(raw_reset)
+        return Figure(used, reset, fetched, short_until(rows, sub))
+    except (ValueError, OverflowError, OSError):
         return None
 
 

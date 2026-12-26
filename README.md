@@ -836,7 +836,8 @@ max_age_minutes = 60
 [subscriptions.blue]
 provider = "codex"
 account = "account-3"
-weekly = "codex:primary"
+weekly = "codex:*"
+short = "codex:*"
 slow = 0
 stop = -14
 
@@ -850,12 +851,14 @@ short_limit = 90
 
 Name each subscription as its provider in `strengths.toml`. From the matching result of `rl usage limits --json`, take `provider`, the ID in `account.id` and the window keys in `data.windows`. Here the provider in Ringleader is `codex` and the subscription is `blue`. Only `provider`, `account` and `weekly` are required. The short window is optional. The example shows the defaults for `command`, `day_start`, `max_age_minutes`, `slow`, `stop` and `short_limit`. The default zone is `UTC`. Use an IANA zone name and a local `HH:MM` for the start of the day.
 
+Use a window's exact key or end a prefix with `*`. The same prefix can match both windows when the service can swap their slots. `weekly` takes the one match with `duration_minutes` 10080. `short` takes the one shorter than a day, or a window with no duration when named by its exact key.
+
 Each applied service tick runs the command once, with five seconds and 1 MiB of output allowed. The default reads Ringleader's saved figures. The clock saves the readings and pins privately in `pace.json` under `pace.lock` in the clock state directory. A failed command, a broken document or a missing figure leaves the last reading in place. The clock reports a damaged state file and starts it afresh, losing any pins in it.
 
 - **Room.** Count days from the start of the subscription's week, seven days before `resets_at`. Each day starts at `day_start` in `zone`. On day 1 through 7 the share is the day number times 100 divided by 7. Subtract the week's percentage used to get room in points. At or below `stop` the level is `stop`, then at or below `slow` it is `slow`, otherwise `ok`.
 - **Age.** Use `fetched_at` even if Ringleader's refresh failed. For one reset time the clock uses the highest percentage seen within `max_age_minutes`, so a redraw with a lower figure takes effect once the higher one ages out. A change of reset time starts a new count.
-- **Unknown.** With no usable figure, or one older than the limit, room is unknown and the last level stays on display. The clock sends one [alert](#alerts) per subscription when it first sees this, then only after a known figure in between. When the saved reset time passes, the new week starts at zero used and `ok` until a new figure arrives. The next reset is seven days after the last.
-- **Short window.** When configured, a short window at or above `short_limit` percent shows as full until its reset. The weekly level still follows the week's room.
+- **Unknown.** With no usable figure, or one older than the limit, room is unknown and the last level stays on display. The clock sends one [alert](#alerts) per subscription when it first sees this, then only after a known figure in between. When the saved reset time passes, the new week starts at zero used and `ok` until a new figure arrives. The next reset is seven days after the last. A week at zero with no reset starts at the time of the reading.
+- **Short window.** A short window at or above `short_limit` percent shows as full until its reset. A missing, ambiguous or unreadable short window leaves the weekly figure usable and the short window clear.
 
 ```sh
 slimemold pace

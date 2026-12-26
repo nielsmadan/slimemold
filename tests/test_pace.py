@@ -39,6 +39,7 @@ def report() -> dict[str, Any]:
 def read(
     directory: Path, settings: pace_config.Settings, now: float, doc: object
 ) -> dict[str, pace.Standing]:
+    directory.mkdir(exist_ok=True)
     path = directory / "limits.json"
     path.write_text(json.dumps(doc))
     source = replace(settings, command=("cat", str(path)))
@@ -219,14 +220,69 @@ def test_a_missing_or_bad_window_is_unknown_for_that_subscription_only(
     assert not items["green"].known and items["green"].room is None
 
 
-def test_missing_short_window_and_ambiguous_account_are_unknown(tmp_path: Path) -> None:
+def test_an_unused_week_without_a_reset_starts_at_the_fetch_time(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(CONFIG.replace("gemini-weekly", "3p-weekly"))
+    item = read(tmp_path, settings, NOW, report())["red"]
+    assert item.known and item.level == "ok" and item.used == 0
+    assert item.room == pytest.approx(100 / 7)
+    assert item.fetched_at is not None and item.resets_at == item.fetched_at + 7 * 86400
+
+
+@pytest.mark.parametrize(
+    "short",
+    [
+        None,
+        {"used_percent": 0, "resets_at": None},
+        {"used_percent": 90, "resets_at": None},
+        {"used_percent": None},
+        {"used_percent": 99, "resets_at": "bad"},
+    ],
+)
+def test_a_missing_unused_or_broken_short_window_leaves_the_week_known(
+    tmp_path: Path, short: dict[str, object] | None
+) -> None:
     settings = pace_config.parse_settings(CONFIG)
     doc = report()
-    doc["results"][3]["data"]["windows"].pop(1)
+    windows = doc["results"][3]["data"]["windows"]
+    if short is None:
+        windows.pop(1)
+    else:
+        windows[1].update(short)
+    item = read(tmp_path, settings, NOW, doc)["red"]
+    assert item.known and item.used == 26.95 and item.full_until is None
+
+
+def test_a_prefix_follows_the_weekly_and_short_windows_when_their_keys_swap(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(
+        CONFIG.replace('weekly = "codex:primary"', 'weekly = "codex:*"\nshort = "codex:*"')
+    )
+    doc = report()
+    windows = doc["results"][2]["data"]["windows"]
+    windows[0]["key"] = "codex:secondary"
+    windows.append(
+        {
+            "key": "codex:primary",
+            "duration_minutes": 300,
+            "used_percent": 97,
+            "resets_at": "2026-12-26T17:00:00Z",
+        }
+    )
+    item = read(tmp_path, settings, NOW, doc)["green"]
+    assert item.known and item.used == 4 and item.room == pytest.approx(200 / 7 - 4)
+    assert item.full_until == datetime(2026, 12, 26, 17, tzinfo=UTC).timestamp()
+    windows[1]["duration_minutes"] = None
+    assert read(tmp_path, settings, NOW, doc)["green"].full_until is None
+    windows[1]["duration_minutes"] = 10080
+    assert not read(tmp_path / "ambiguous", settings, NOW, doc)["green"].known
+
+
+def test_an_ambiguous_account_is_unknown(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(CONFIG)
+    doc = report()
     doc["results"].append(doc["results"][2])
     items = read(tmp_path, settings, NOW, doc)
     assert items["blue"].known
-    assert not items["green"].known and not items["red"].known
+    assert not items["green"].known and items["red"].known
 
 
 @pytest.mark.parametrize(
