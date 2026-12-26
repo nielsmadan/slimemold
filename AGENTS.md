@@ -49,7 +49,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
   `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `poll.py`,
   `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`, `resource_cli.py`, `rules.py`,
-  `usage_cli.py`).
+  `usage_cli.py`, `standards_cli.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`, `launch_stages.py`,
   `layout.py`, `leftover_sessions.py`, `resource_sample.py`, `self_exit.py`, `store.py`).
@@ -143,7 +143,10 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   spawns a detached bounded `rl usage daily` refresh for one closed day, joins
   `(harness, native session ID)` against `launches/` and `dispatch.sqlite3`, and atomically
   replaces `usage-report.json` with at most 30 closed days; `docs/usage-report-schema.md` pins the
-  JSON contract).
+  JSON contract); `standards_config.py`, `standards_runner.py`, `standards_store.py` and
+  `commands/standards_cli.py` implement `slimemold standards` (`standards.toml` rule, bounded check
+  runner, atomic `standards.json` store with separate check and store locks, and read-only table /
+  `--json` projection).
 - `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
   `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
