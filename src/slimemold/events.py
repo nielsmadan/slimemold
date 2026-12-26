@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 Recorder = Callable[[Mapping[str, object], str | None], None]
 CYCLE_FORCED = "cycle-forced"
+STATE_DAMAGED = "state-file-damaged"
 
 
 def printable(text: object) -> str:

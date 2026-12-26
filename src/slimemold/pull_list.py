@@ -5,8 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
-from slimemold import reviewed_merges
-from slimemold.files import replace_file
+from slimemold import reviewed_merges, state_file
 from slimemold.poll import (
     FAILED,
     WITHHELD,
@@ -345,7 +344,7 @@ def document(
     }
 
 
-def encode(stored: Mapping[str, Entry], dev: str, label: str | None) -> str:
+def payload(stored: Mapping[str, Entry], dev: str, label: str | None) -> dict[str, object]:
     repos = {
         slug: {
             "read_at": e.read_at,
@@ -355,33 +354,19 @@ def encode(stored: Mapping[str, Entry], dev: str, label: str | None) -> str:
         }
         for slug, e in stored.items()
     }
-    kept = {"version": VERSION, "dev": dev, "label": label, "repos": repos}
-    return json.dumps(kept, sort_keys=True) + "\n"
+    return {"version": VERSION, "dev": dev, "label": label, "repos": repos}
 
 
-TEXT, NUMBER, FLAG, NONE = (str,), (int,), (bool,), (type(None),)
-FIELDS: Mapping[str, tuple[type, ...]] = {
-    "number": NUMBER,
-    "url": TEXT,
-    "title": TEXT,
-    "state": TEXT,
-    "agent": TEXT + NONE,
-    "head": TEXT + NONE,
-    "checks": TEXT,
-    "conflict": FLAG + NONE,
-    "created_at": NUMBER,
-    "updated_at": NUMBER,
-    "closed_at": NUMBER + NONE,
-    "closed_by": TEXT + NONE,
-    "closing_comment": TEXT + NONE,
-    "merged_at": NUMBER + NONE,
-    "merged_by": TEXT + NONE,
-    "answers": (dict,),
-    "maintainer_text": TEXT + NONE,
-    "look_closer_text": TEXT + NONE,
-    "waiting_for": (dict,),
+def encode(stored: Mapping[str, Entry], dev: str, label: str | None) -> str:
+    return json.dumps(payload(stored, dev, label), sort_keys=True) + "\n"
+
+
+REPO = {
+    "read_at": state_file.OPT_INT,
+    "complete": state_file.BOOL,
+    "covered_from": state_file.OPT_INT,
+    "pulls": (list,),
 }
-REPO = {"read_at": NUMBER + NONE, "complete": FLAG, "covered_from": NUMBER + NONE, "pulls": (list,)}
 LIMITS = {
     "closing_comment": COMMENT_LIMIT,
     "maintainer_text": LINE_LIMIT,
@@ -389,65 +374,69 @@ LIMITS = {
 }
 
 
-def exact(data: object, kinds: Mapping[str, tuple[type, ...]]) -> dict[str, object]:
-    if not isinstance(data, dict) or data.keys() != kinds.keys():
-        raise TypeError("unexpected shape")
-    for key, value in data.items():
-        if type(value) not in kinds[key] or (isinstance(value, str) and not value.isprintable()):
-            raise TypeError(f"unexpected {key}")
-    return data
-
-
 def valid(slug: str, data: object) -> Item:
-    fields = exact(data, FIELDS)
-    answers = exact(fields["answers"], {"maintainer": FLAG + NONE, "look_closer": FLAG + NONE})
-    waiting = exact(fields["waiting_for"], {"kind": TEXT, "who": TEXT + NONE})
-    pull = Item(**{**fields, "answers": Answers(**answers), "waiting_for": Waiting(**waiting)})  # type: ignore[arg-type]
+    pull = state_file.decode_record(Item, data, printable_text=True)
     if (
         pull.number <= 0
         or pull.url != url(slug, pull.number)
         or pull.state not in STATES
         or pull.checks not in CHECKS
         or pull.waiting_for.kind not in KINDS
-        or any(len(str(fields[key] or "")) > limit for key, limit in LIMITS.items())
+        or any(len(str(getattr(pull, key) or "")) > limit for key, limit in LIMITS.items())
     ):
         raise ValueError("unexpected value")
     return pull
 
 
-class OtherAccount(ValueError):
+class OtherAccount(state_file.NonDamageError):
     pass
 
 
 def decode(data: object, dev: str) -> tuple[str | None, dict[str, Entry]]:
-    found = exact(data, {"version": NUMBER, "dev": TEXT, "label": TEXT + NONE, "repos": (dict,)})
+    found = state_file.exact(
+        data,
+        {
+            "version": state_file.INT,
+            "dev": state_file.STR,
+            "label": state_file.OPT_STR,
+            "repos": (dict,),
+        },
+        printable_text=True,
+    )
     if found["version"] != VERSION:
         raise ValueError("unknown version")
     if found["dev"] != dev:
         raise OtherAccount("written for another account")
     result = {}
-    for slug, value in found["repos"].items():  # type: ignore[attr-defined]
-        repo = exact(value, REPO)
+    for slug, value in found["repos"].items():
+        repo = state_file.exact(value, REPO, printable_text=True)
         result[slug] = Entry(
-            repo["read_at"],  # type: ignore[arg-type]
-            repo["complete"],  # type: ignore[arg-type]
-            tuple(valid(slug, p) for p in repo["pulls"]),  # type: ignore[attr-defined]
-            repo["covered_from"],  # type: ignore[arg-type]
+            repo["read_at"],
+            repo["complete"],
+            tuple(valid(slug, p) for p in repo["pulls"]),
+            repo["covered_from"],
         )
-    return found["label"], result  # type: ignore[return-value]
+    return found["label"], result
+
+
+def store(dev: str) -> state_file.StateFile[tuple[str | None, dict[str, Entry]] | None]:
+    return state_file.StateFile(
+        NAME,
+        lambda data: decode(data, dev),
+        lambda doc: None if doc is None else payload(doc[1], dev, doc[0]),
+        lambda: None,
+        "start-empty",
+        sort_keys=True,
+    )
 
 
 def labelled(path: Path, dev: str) -> tuple[str | None, dict[str, Entry]] | None:
     try:
-        return decode(json.loads(path.read_text(encoding="utf-8")), dev)
-    except FileNotFoundError:
-        return None
+        return store(dev).read(path)
     except OtherAccount:
-        raise ValueError(
+        raise OtherAccount(
             f"{path}: written for another account; the next poll rebuilds it"
         ) from None
-    except (ValueError, TypeError, AttributeError, RecursionError):
-        raise ValueError(f"{path}: unreadable pull request list") from None
 
 
 def load(path: Path, dev: str) -> dict[str, Entry] | None:
@@ -460,18 +449,18 @@ def unanswered(found: Entry) -> Entry:
     return replace(found, pulls=tuple(replace(p, **blank) for p in found.pulls))  # type: ignore[arg-type]
 
 
-def previous(path: Path, dev: str, label: str | None) -> dict[str, Entry]:
+def previous(
+    path: Path, dev: str, label: str | None, report: state_file.Reporter | None = None
+) -> dict[str, Entry]:
     try:
-        found = labelled(path, dev)
-    except (ValueError, OSError):
+        found = store(dev).open(path, report or (lambda _exc: None))
+    except OtherAccount:
         return {}
     if found is None:
         return {}
     kept_label, stored = found
-    if kept_label == label:
-        return stored
-    return {slug: unanswered(entry) for slug, entry in stored.items()}
+    return stored if kept_label == label else {s: unanswered(e) for s, e in stored.items()}
 
 
 def save(path: Path, stored: Mapping[str, Entry], dev: str, label: str | None) -> None:
-    replace_file(path, encode(stored, dev, label))
+    store(dev).save(path, (label, dict(stored)))

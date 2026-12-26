@@ -22,12 +22,14 @@ from slimemold.alert_copies import (
     load,
     load_agents,
     notes,
+    open_ledger,
     read_ledger,
     save,
     untold,
 )
 from slimemold.alerts import Alert, lock
 from slimemold.poll_delivery import DONE, FAILED, WAITING
+from slimemold.state_file import DamagedStateError
 
 NOW = 1_800_000_000
 RING = Reach("ring")
@@ -279,24 +281,37 @@ def test_copies_are_forgotten_after_the_time_they_are_remembered(tmp_path: Path)
     assert [copy.key for copy in load(path)] == ["kept", "new"]
 
 
+BEFORE_CHANGE = (
+    b'{"version": 1, "copies": ['
+    b'{"key": "slimemold-run-abc", "agent": "alder", "at": 1800000000}, '
+    b'{"key": "slimemold-forced-def", "agent": "birch", "at": 1800000100}]}\n'
+)
+
+
+def test_a_ledger_written_before_the_change_round_trips_byte_for_byte(tmp_path: Path) -> None:
+    path = tmp_path / STATE
+    path.touch(mode=0o600)
+    path.write_bytes(BEFORE_CHANGE)
+    loaded = load(path)
+    save(path, loaded)
+    assert path.read_bytes() == BEFORE_CHANGE
+
+
 @pytest.mark.parametrize(
     "text",
     [
-        "{",
-        "[]",
-        '{"copies": []}',
-        '{"version": 2, "copies": []}',
-        '{"version": 1, "copies": {}}',
-        '{"version": 1, "copies": [], "more": 1}',
-        '{"version": 1, "copies": [{"key": "a"}]}',
-        '{"version": 1, "copies": [{"key": "a", "agent": "b", "at": "c"}]}',
         '{"version": 1, "copies": [{"key": "a", "agent": "No name", "at": 1}]}',
         '{"version": 1, "copies": [{"key": "a", "agent": "b", "at": -1}]}',
     ],
 )
-def test_a_damaged_ledger_is_refused(text: str, tmp_path: Path) -> None:
+def test_a_damaged_ledger_stops_leaves_file_alone_and_reports_once(
+    text: str, tmp_path: Path
+) -> None:
     path = tmp_path / STATE
     path.touch(mode=0o600)
     path.write_text(text)
-    with pytest.raises(ValueError, match=r"unreadable alert-copies\.json"):
-        load(path)
+    reported: list[DamagedStateError] = []
+    assert open_ledger(tmp_path, 0, reported.append) is None
+    assert open_ledger(tmp_path, 0, reported.append) is None
+    assert len(reported) == 1
+    assert path.read_text() == text

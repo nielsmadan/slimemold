@@ -328,7 +328,7 @@ def test_no_message_starts_after_the_time_is_up(
 def test_a_record_over_its_size_limit_is_not_written_and_sends_nothing(
     board: Nudged, capsys: Capture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(poll_stale, "LEDGER_BYTES", 100)
+    monkeypatch.setattr(poll_stale, "STORE", replace(poll_stale.STORE, limit=100))
     assert board.run() == 1
     assert [s["status"] for s in nudge_lines(capsys)] == ["stale-nudge-error"]
     assert (board.dms, board.ledger.exists()) == ([], False)
@@ -701,48 +701,39 @@ def record(told: object = None, pending: object = None, **more: object) -> str:
     return json.dumps({"version": 1, "told": rows, "pending": waiting, **more})
 
 
+BEFORE_CHANGE = (
+    b'{"pending": [{"key": null, "kind": "stale", "mark": "1799700000-2", '
+    b'"message": "cb_0123456789ab", "number": 12, "repo": "o/read", "to": "lead-r", "tries": 1}], '
+    b'"told": {"o/read": {"12": {"agent": "lead-r", "at": 1800000000, "round": 2, '
+    b'"updated_at": 1799700000}}}, "version": 1}\n'
+)
+
+
+def test_a_record_written_before_the_change_round_trips_byte_for_byte(tmp_path: Path) -> None:
+    path = tmp_path / poll_stale.NAME
+    path.write_bytes(BEFORE_CHANGE)
+    loaded = poll_stale.load(path)
+    poll_stale.save(path, loaded)
+    assert path.read_bytes() == BEFORE_CHANGE
+
+
 @pytest.mark.parametrize(
     "text",
     [
-        "{",
-        "[]",
-        "[" * 100_000,
-        record(version=2),
-        record(version=True),
-        record(more=1),
-        record(told=[]),
         json.dumps({"version": 1, "told": {"O/Read": {"12": TOLD}}, "pending": []}),
         json.dumps({"version": 1, "told": {"o/read": {"012": TOLD}}, "pending": []}),
-        json.dumps({"version": 1, "told": {}, "pending": {}}),
-        *(
-            record({**TOLD, **bad})
-            for bad in (
-                {"agent": "Not A Name"},
-                {"at": True},
-                {"at": 0},
-                {"round": "1"},
-                {"more": 1},
-            )
-        ),
-        *(
-            record(None, {**WAITING, **bad})
-            for bad in (
-                {"to": None},
-                {"to": "Not A Name"},
-                {"kind": "review"},
-                {"repo": "o/read/x"},
-                {"number": None},
-                {"mark": "later-1"},
-                {"mark": "5"},
-                {"key": "k"},
-                {"tries": 3},
-                {"message": "bh_1"},
-            )
-        ),
-        record() + " " * poll_stale.LEDGER_BYTES,
+        record({**TOLD, "agent": "Not A Name"}),
+        record({**TOLD, "at": 0}),
+        record(None, {**WAITING, "to": None}),
+        record(None, {**WAITING, "kind": "review"}),
+        record(None, {**WAITING, "repo": "o/read/x"}),
+        record(None, {**WAITING, "mark": "later-1"}),
+        record(None, {**WAITING, "key": "k"}),
+        record(None, {**WAITING, "tries": 3}),
+        record(None, {**WAITING, "message": "bh_1"}),
     ],
 )
-def test_a_damaged_record_sends_nothing_fails_the_run_and_is_left_alone(
+def test_a_damaged_record_stops_the_round_leaves_file_alone_and_reports_once(
     board: Nudged, capsys: Capture, text: str
 ) -> None:
     assert board.run() == 0
@@ -750,10 +741,11 @@ def test_a_damaged_record_sends_nothing_fails_the_run_and_is_left_alone(
     board.later(QUIET)
     board.ledger.write_text(text)
     capsys.readouterr()
-    assert board.run() == 1
-    long = len(text) > poll_stale.LEDGER_BYTES
-    named = f"{board.ledger.name} exceeds its size limit" if long else str(board.ledger)
-    assert [str(s["error"]).partition(":")[0] for s in nudge_lines(capsys)] == [named]
+    assert board.run() == 0
+    damaged = [line for line in lines(capsys) if line["event"] == "state-file-damaged"]
+    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "stop")]
+    assert board.run() == 0
+    assert [line for line in lines(capsys) if line["event"] == "state-file-damaged"] == []
     assert board.dms == []
     assert board.ledger.read_text() == text
     assert board.preview() == 1
@@ -870,8 +862,10 @@ def test_a_damaged_record_is_reported_without_a_usable_rule_too(
         board.rule.unlink()
     else:
         board.rule.write_text(rule)
-    assert board.run() == 1
-    assert [s["status"] for s in nudge_lines(capsys)] == ["stale-nudge-error"]
+    assert board.run() == 0
+    damaged = [line for line in lines(capsys) if line["event"] == "state-file-damaged"]
+    assert [(d["file"], d["rule"]) for d in damaged] == [(poll_stale.NAME, "stop")]
+    assert board.ledger.read_text() == "{"
 
 
 @pytest.mark.parametrize("run", ["person", "limited", "no-admin-list"])

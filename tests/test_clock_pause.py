@@ -2581,6 +2581,21 @@ def test_a_damaged_setting_or_ledger_is_reported_and_the_room_still_gets_its_mes
     capsys.readouterr()
     assert main(NUDGE) == 0
     (event,) = reported(capsys)
-    assert (event["event"], event["status"]) == ("alert-copy", "error")
+    if damaged == "setting":
+        assert (event["event"], event["status"]) == ("alert-copy", "error")
+    else:
+        assert (event["event"], event["file"], event["rule"]) == (
+            "state-file-damaged",
+            "alert-copies.json",
+            "stop",
+        )
     assert (len(copying.room.keys()), copying.sent()) == (1, [])
     assert path.read_text() == "{"
+    if damaged == "ledger":
+        capsys.readouterr()
+        assert main(NUDGE) == 0
+        assert reported(capsys) == []
+        keys = copying.room.keys()
+        assert any(k.startswith("slimemold-state-alert-copies.json-") for k in keys)
+        assert main(NUDGE) == 0
+        assert copying.room.keys() == keys

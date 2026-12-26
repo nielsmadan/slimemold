@@ -1,11 +1,9 @@
-import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from slimemold import stale_pulls
 from slimemold.alerts import counted
-from slimemold.files import read_file, replace_file
 from slimemold.journal import message_id
 from slimemold.layout import valid_name
 from slimemold.poll import Repo, Settings
@@ -13,6 +11,7 @@ from slimemold.poll_delivery import MORE, TRIES
 from slimemold.poll_memory import Notice, pending_notice
 from slimemold.pull_list import Entry, Item, url
 from slimemold.stale_pulls import SLUG, days_quiet, decode_rows, encode_rows
+from slimemold.state_file import INT, Reporter, StateFile, decode_record, exact, whole
 
 NAME = "poll-stale.json"
 LOCK = "stale.lock"
@@ -192,23 +191,11 @@ def refs(notices: Sequence[Notice]) -> str:
     return ", ".join(f"{n.repo}#{n.number}" for n in notices)
 
 
-def number_of(value: object) -> int:
-    if type(value) is not int or value < 1:
-        raise ValueError
-    return value
-
-
 def told_of(data: object) -> Told:
-    if not isinstance(data, dict) or data.keys() != {"agent", "updated_at", "at", "round"}:
-        raise ValueError
-    if not isinstance(data["agent"], str) or not valid_name(data["agent"]):
-        raise ValueError
-    return Told(
-        agent=data["agent"],
-        updated_at=number_of(data["updated_at"]),
-        at=number_of(data["at"]),
-        round=number_of(data["round"]),
-    )
+    row = decode_record(Told, data)
+    if not valid_name(row.agent) or row.updated_at < 1 or row.at < 1 or row.round < 1:
+        raise ValueError("unexpected told entry")
+    return row
 
 
 def notice_of(data: object) -> Notice:
@@ -224,40 +211,23 @@ def notice_of(data: object) -> Notice:
         or not SLUG.fullmatch(n.repo.lower())
         or not 0 <= n.tries < TRIES
     ):
-        raise ValueError
-    number_of(n.number)
+        raise ValueError("unexpected notice")
+    whole(n.number, minimum=1)
     return n
 
 
 def decode(data: object) -> Ledger:
-    if not isinstance(data, dict) or data.keys() != {"version", "told", "pending"}:
-        raise ValueError
-    if type(data["version"]) is not int or data["version"] != VERSION:
-        raise ValueError
-    if not isinstance(data["pending"], list):
-        raise TypeError
+    found = exact(data, {"version": INT, "told": (dict,), "pending": (list,)})
+    if found["version"] != VERSION:
+        raise ValueError("unexpected version")
     return Ledger(
-        decode_rows(data["told"], told_of), tuple(notice_of(row) for row in data["pending"])
+        decode_rows(found["told"], told_of), tuple(notice_of(row) for row in found["pending"])
     )
 
 
-def load(path: Path) -> Ledger:
-    raw = read_file(path, LEDGER_BYTES)
-    if raw is None:
-        return Ledger()
-    try:
-        return decode(json.loads(raw))
-    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        raise ValueError(
-            f"{path}: unreadable record of stale pull requests; nothing is sent"
-        ) from None
-
-
-def awaits_receipt(path: Path) -> bool:
-    return any(n.message is not None for n in load(path).pending)
-
-
-def encode(ledger: Ledger) -> dict[str, object]:
+def encode(ledger: Ledger) -> dict[str, object] | None:
+    if not ledger.pending and not any(ledger.told.values()):
+        return None
     return {
         "version": VERSION,
         "told": encode_rows(ledger.told),
@@ -265,11 +235,20 @@ def encode(ledger: Ledger) -> dict[str, object]:
     }
 
 
+STORE = StateFile(NAME, decode, encode, Ledger, "stop", limit=LEDGER_BYTES, sort_keys=True)
+
+
+def load(path: Path) -> Ledger:
+    return STORE.read(path)
+
+
+def open_ledger(path: Path, report: Reporter) -> Ledger | None:
+    return STORE.open(path, report)
+
+
 def save(path: Path, ledger: Ledger) -> None:
-    if not ledger.pending and not any(ledger.told.values()):
-        path.unlink(missing_ok=True)
-        return
-    text = json.dumps(encode(ledger), sort_keys=True) + "\n"
-    if len(text.encode()) > LEDGER_BYTES:
-        raise ValueError(f"{path}: the record of stale pull requests exceeds its size limit")
-    replace_file(path, text)
+    STORE.save(path, ledger)
+
+
+def awaits_receipt(ledger: Ledger) -> bool:
+    return any(n.message is not None for n in ledger.pending)

@@ -11,6 +11,7 @@ from slimemold.alerts import (
     Alert,
     Retained,
     alerts,
+    damaged_alerts,
     forced_alerts,
     load_position,
     load_room,
@@ -248,6 +249,73 @@ def test_a_forced_end_missing_a_field_is_reported_by_its_row() -> None:
     body = {key: value for key, value in whole.body.items() if key != "status"}
     (alert,) = forced_alerts(Page([Record(5, replace(whole, body=body))], [], 5))
     assert alert.key == "slimemold-history-row-5"
+
+
+def test_damaged_state_events_become_deduplicated_alerts() -> None:
+    fp = "0123456789abcdef"
+    stopped = Record(
+        4,
+        Entry(
+            1_800_000_000,
+            "run_4",
+            None,
+            "event",
+            {
+                "event": "state-file-damaged",
+                "at": 1_800_000_000,
+                "file": "poll-stale.json",
+                "rule": "stop",
+                "reason": "invalid JSON",
+                "fingerprint": fp,
+            },
+        ),
+    )
+    moved = Record(
+        5,
+        Entry(
+            1_800_000_000,
+            "run_5",
+            None,
+            "event",
+            {
+                "event": "state-file-damaged",
+                "at": 1_800_000_000,
+                "file": "pulls.json",
+                "rule": "start-empty",
+                "reason": "unexpected shape",
+                "fingerprint": fp,
+                "moved_to": "pulls.json.damaged-20270115-080000",
+            },
+        ),
+    )
+    bad = Record(
+        6,
+        Entry(
+            1_800_000_000,
+            "run_6",
+            None,
+            "event",
+            {"event": "state-file-damaged", "at": 1_800_000_000, "file": "bad"},
+        ),
+    )
+    assert damaged_alerts(Page([stopped, moved, bad], [], 6)) == [
+        Alert(
+            f"slimemold-state-poll-stale.json-{fp}",
+            "poll-stale.json is damaged (invalid JSON); its round stopped and the file was left alone.",
+            4,
+        ),
+        Alert(
+            f"slimemold-state-pulls.json-{fp}",
+            "pulls.json is damaged (unexpected shape); moved aside to "
+            "pulls.json.damaged-20270115-080000 and started empty.",
+            5,
+        ),
+        Alert(
+            "slimemold-history-row-6",
+            "clock history row 6 records a damaged state file and cannot be read",
+            6,
+        ),
+    ]
 
 
 def test_no_alerts_file_means_alerting_is_off(tmp_path: Path) -> None:

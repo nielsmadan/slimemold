@@ -342,8 +342,10 @@ def test_a_list_from_a_later_build_or_a_damaged_one_reads_as_absent(
     assert fleet.show() == 1
     printed = capsys.readouterr()
     assert printed.out == ""
-    assert printed.err == f"slimemold pulls: {path}: unreadable pull request list\n"
+    assert printed.err.startswith(f"slimemold pulls: {path}: ")
     assert fleet.run() == 0
+    backups = list(fleet.state.glob(f"{pull_list.NAME}.damaged-*"))
+    assert [b.read_text() for b in backups] == [text]
     assert [r["complete"] for r in document(fleet, capsys)["repos"]] == [True, True]  # type: ignore[attr-defined]
 
 

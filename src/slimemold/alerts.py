@@ -5,7 +5,7 @@ import re
 import signal
 import subprocess
 import tomllib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -196,22 +196,55 @@ def forced_end(seq: int, body: Mapping[str, object]) -> Alert | None:
     return Alert(f"slimemold-forced-{cycle}-{session}-{seq}", text, seq)
 
 
-def forced_alerts(page: Page) -> list[Alert]:
-    read = {r.seq: forced_end(r.seq, r.entry.body) for r in page.records}
+def _event_alerts(
+    page: Page, parse: Callable[[int, Mapping[str, object]], Alert | None], what: str
+) -> list[Alert]:
+    read = {r.seq: parse(r.seq, r.entry.body) for r in page.records}
     unreadable = [
         *(seq for seq, alert in read.items() if alert is None),
         *(problem.seq for problem in page.problems),
     ]
     lost = [
-        Alert(
-            row_key(seq),
-            f"clock history row {seq} records a forced end of a session and cannot be read",
-            seq,
-        )
+        Alert(row_key(seq), f"clock history row {seq} records {what} and cannot be read", seq)
         for seq in unreadable
     ]
     found = [alert for alert in read.values() if alert is not None]
     return sorted([*found, *lost], key=lambda alert: alert.through)
+
+
+def forced_alerts(page: Page) -> list[Alert]:
+    return _event_alerts(page, forced_end, "a forced end of a session")
+
+
+FINGERPRINT = re.compile(r"[0-9a-f]{16}")
+STATE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def damaged_state_alert(seq: int, body: Mapping[str, object]) -> Alert | None:
+    name, rule = body.get("file"), body.get("rule")
+    reason, fingerprint, moved = body.get("reason"), body.get("fingerprint"), body.get("moved_to")
+    if not (
+        isinstance(name, str)
+        and STATE_NAME.fullmatch(name)
+        and rule in ("stop", "start-empty")
+        and isinstance(reason, str)
+        and isinstance(fingerprint, str)
+        and FINGERPRINT.fullmatch(fingerprint)
+        and (moved is None or (isinstance(moved, str) and STATE_NAME.fullmatch(moved)))
+    ):
+        return None
+    shown = printable(reason)[:TEXT_LIMIT]
+    if rule == "start-empty":
+        if moved is None:
+            return None
+        text = f"{name} is damaged ({shown}); moved aside to {moved} and started empty."
+    else:
+        text = f"{name} is damaged ({shown}); its round stopped and the file was left alone."
+    return Alert(f"slimemold-state-{name}-{fingerprint}", text, seq)
+
+
+def damaged_alerts(page: Page) -> list[Alert]:
+    return _event_alerts(page, damaged_state_alert, "a damaged state file")
 
 
 RETAINED = {"send_failed": "undeliverable", "send_uncertain": "uncertain"}

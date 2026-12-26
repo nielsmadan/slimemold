@@ -573,23 +573,49 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
     assert pull_list.previous(path, "dev", "Pat") == stored
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param("{", id="not-json"),
-        pytest.param(
-            '{"version": 2, "dev": "dev", "label": null, "repos": {}}', id="future-schema"
-        ),
-        pytest.param('{"version": 1, "repos": {"o/project": []}}', id="wrong-shape"),
-        pytest.param("[]", id="not-an-object"),
-    ],
+BEFORE_CHANGE = (
+    b'{"dev": "dev", "label": "Pat", "repos": {"o/read": {"complete": true, '
+    b'"covered_from": 1799000000, "pulls": [{"agent": "lead-r", '
+    b'"answers": {"look_closer": false, "maintainer": true}, "checks": "passing", '
+    b'"closed_at": null, "closed_by": null, "closing_comment": null, "conflict": false, '
+    b'"created_at": 1799700000, "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", '
+    b'"look_closer_text": "No", "maintainer_text": "Yes \\u2014 check", "merged_at": null, '
+    b'"merged_by": null, "number": 12, "state": "open", "title": "Add widget", '
+    b'"updated_at": 1799900000, "url": "https://github.com/o/read/pull/12", '
+    b'"waiting_for": {"kind": "maintainer", "who": "keeper"}}, {"agent": null, '
+    b'"answers": {"look_closer": null, "maintainer": null}, "checks": "none", '
+    b'"closed_at": 1799650000, "closed_by": "keeper", "closing_comment": "superseded", '
+    b'"conflict": null, "created_at": 1799600000, "head": null, "look_closer_text": null, '
+    b'"maintainer_text": null, "merged_at": null, "merged_by": null, "number": 9, '
+    b'"state": "closed", "title": "Old PR", "updated_at": 1799650000, '
+    b'"url": "https://github.com/o/read/pull/9", '
+    b'"waiting_for": {"kind": "nothing", "who": null}}], "read_at": 1800000000}}, "version": 1}\n'
 )
-def test_a_damaged_or_future_file_reads_as_absent(tmp_path: Path, text: str) -> None:
+
+
+def test_a_list_written_before_the_change_round_trips_byte_for_byte(tmp_path: Path) -> None:
     path = tmp_path / pull_list.NAME
-    path.write_text(text)
-    assert pull_list.previous(path, "dev", "Pat") == {}
-    with pytest.raises(ValueError, match="unreadable pull request list"):
+    path.write_bytes(BEFORE_CHANGE)
+    loaded = pull_list.labelled(path, "dev")
+    assert loaded is not None
+    label, stored = loaded
+    pull_list.save(path, stored, "dev", label)
+    assert path.read_bytes() == BEFORE_CHANGE
+
+
+def test_a_damaged_file_is_moved_aside_and_starts_empty(tmp_path: Path) -> None:
+    path = tmp_path / pull_list.NAME
+    path.write_text("{")
+    with pytest.raises(ValueError, match=r"pulls\.json:"):
         pull_list.load(path, "dev")
+    assert path.read_text() == "{"
+    reported: list[object] = []
+    assert pull_list.previous(path, "dev", "Pat", reported.append) == {}
+    assert not path.exists()
+    assert len(reported) == 1
+    backup = getattr(reported[0], "moved_to", None)
+    assert isinstance(backup, Path)
+    assert backup.read_text() == "{"
 
 
 @pytest.mark.parametrize(
@@ -597,10 +623,6 @@ def test_a_damaged_or_future_file_reads_as_absent(tmp_path: Path, text: str) -> 
     [
         ("title", "bell\x07"),
         ("state", "reopened"),
-        ("number", True),
-        ("conflict", 1),
-        ("checks", None),
-        ("answers", {"maintainer": None}),
         ("waiting_for", {"kind": "somebody", "who": None}),
     ],
 )

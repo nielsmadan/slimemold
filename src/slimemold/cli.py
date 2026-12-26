@@ -82,6 +82,7 @@ from slimemold import (
     spore_start,
     stale_pulls,
     stalled_probe,
+    state_file,
     task_list,
     terminal,
     trace_links,
@@ -100,6 +101,7 @@ from slimemold.alerts import (
     Retained,
     SenderConfigurationError,
     alerts,
+    damaged_alerts,
     forced_alerts,
     load_position,
     load_room,
@@ -130,7 +132,7 @@ from slimemold.digest import (
 from slimemold.digest import load_settings as load_digest
 from slimemold.digest import read as read_notes
 from slimemold.dispatch import Request, read_brief, record_request, transaction
-from slimemold.events import CYCLE_FORCED, STDOUT, Sink, printable, render, stamp
+from slimemold.events import CYCLE_FORCED, STATE_DAMAGED, STDOUT, Sink, printable, render, stamp
 from slimemold.files import replace_file
 from slimemold.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.github import (
@@ -1324,6 +1326,23 @@ def deliver_one_alert(paths: ClockPaths, room: str, alert: Alert, *, timeout: fl
         to_stderr(render(kept, time.time()))
 
 
+def sink_reporter(sink: Sink) -> state_file.Reporter:
+    return lambda exc: sink.write(stamp(state_file.damage_event(exc), time.time()))
+
+
+def history_reporter(
+    state_dir: Path, emit: Callable[[dict[str, object]], None] | None = None
+) -> state_file.Reporter:
+    def report(exc: state_file.DamagedStateError) -> None:
+        now = int(time.time())
+        event = state_file.damage_event(exc)
+        record_observation(state_dir / NAME, now, stamp(event, now), FINISH_WAIT)
+        if emit is not None:
+            emit(event)
+
+    return report
+
+
 def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     deadline = time.monotonic() + BATCH * (SEND_TIMEOUT + CLEANUP_TIMEOUT)
     position = paths.state_dir / "alerts.json"
@@ -1338,8 +1357,9 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     top = latest_seq(store)
     page = finished_after(store, after)
     forced = forced_alerts(events_after(store, after, CYCLE_FORCED))
+    damaged = damaged_alerts(events_after(store, after, STATE_DAMAGED))
     due = sorted(
-        (alert for alert in [*alerts(page, after), *forced] if alert.through <= top),
+        (alert for alert in [*alerts(page, after), *forced, *damaged] if alert.through <= top),
         key=lambda alert: alert.through,
     )
     faults.extend(due)
@@ -1509,7 +1529,11 @@ def deliver_copies(
     if not agents:
         return
     deadline = time.monotonic() + alert_copies.SECONDS
-    known = alert_copies.read_ledger(paths.state_dir, alert_copies.SECONDS)
+    known = alert_copies.open_ledger(
+        paths.state_dir, alert_copies.SECONDS, history_reporter(paths.state_dir, report)
+    )
+    if known is None:
+        return
     copies = alert_copies.untold(faults, agents, known)
     if not copies:
         return
@@ -3602,7 +3626,7 @@ def keep_pull_list(
         line = {"event": "poll", "status": "listing-unread", "repos": unlisted}
         sink.write(stamp(line, reading.now))
     dev, label = reading.settings.dev, reading.label
-    kept = pull_list.previous(path, dev, label)
+    kept = pull_list.previous(path, dev, label, sink_reporter(sink))
     stored = pull_list.refreshed(kept, reading)
     pull_list.save(path, stored, dev, label)
     return stored
@@ -4503,14 +4527,13 @@ def run_stale_round(
 
     try:
         looked = look()
-        if looked is None:
-            needed = poll_stale.awaits_receipt(path)
-        else:
-            needed = bool(looked[0].sure) or path.exists()
-        if not needed:
+        if not path.exists(follow_symlinks=False) and (looked is None or not looked[0].sure):
             return False
         with alerts_lock(state / poll_stale.LOCK):
-            queue = StaleQueue(path, poll_stale.load(path), sink)
+            ledger = poll_stale.open_ledger(path, sink_reporter(sink))
+            if ledger is None or (looked is None and not poll_stale.awaits_receipt(ledger)):
+                return False
+            queue = StaleQueue(path, ledger, sink)
             send = partial(send_stale, look, queue)
             return deliver_queue(queue, send, delivery, deadline, "stale-nudge-error")
     except BlockingIOError:

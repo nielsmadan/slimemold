@@ -1,4 +1,3 @@
-import json
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -9,10 +8,10 @@ from typing import Literal
 
 from slimemold.alerts import Alert, lock
 from slimemold.events import printable
-from slimemold.files import read_file, replace_file
 from slimemold.health import DAY
 from slimemold.layout import valid_name
 from slimemold.poll_delivery import FAILED
+from slimemold.state_file import INT, Reporter, StateFile, decode_record, exact
 
 CONFIG = "alert-copies.toml"
 STATE = "alert-copies.json"
@@ -87,42 +86,41 @@ def notes(path: Path, allowed: frozenset[str]) -> list[str]:
     ]
 
 
-def load(path: Path) -> tuple[Copy, ...]:
-    raw = read_file(path, STATE_LIMIT, private=True)
-    if raw is None:
-        return ()
-    try:
-        data = json.loads(raw)
-        if (
-            isinstance(data, dict)
-            and data.keys() == {"version", "copies"}
-            and type(data["version"]) is int
-            and data["version"] == VERSION
-            and isinstance(data["copies"], list)
-        ):
-            copies = tuple(Copy(**row) for row in data["copies"])
-            if all(
-                isinstance(c.key, str)
-                and isinstance(c.agent, str)
-                and valid_name(c.agent)
-                and type(c.at) is int
-                and 0 <= c.at < LATEST
-                for c in copies
-            ):
-                return copies
-    except (ValueError, TypeError, RecursionError):
-        pass
-    raise ValueError(f"unreadable {path.name}; no copy sent and the file left alone")
+def decode(data: object) -> tuple[Copy, ...]:
+    found = exact(data, {"version": INT, "copies": (list,)})
+    if found["version"] != VERSION:
+        raise ValueError("unexpected version")
+    copies = tuple(decode_record(Copy, row) for row in found["copies"])
+    if not all(valid_name(c.agent) and 0 <= c.at < LATEST for c in copies):
+        raise ValueError("unexpected copy")
+    return copies
+
+
+STORE: StateFile[tuple[Copy, ...]] = StateFile(
+    STATE,
+    decode,
+    lambda copies: {"version": VERSION, "copies": [asdict(copy) for copy in copies]},
+    lambda: (),
+    "stop",
+    limit=STATE_LIMIT,
+    private=True,
+    durable=True,
+)
+load = STORE.read
 
 
 def save(path: Path, copies: Sequence[Copy]) -> None:
-    document = {"version": VERSION, "copies": [asdict(copy) for copy in copies]}
-    replace_file(path, json.dumps(document) + "\n", durable=True)
+    STORE.save(path, tuple(copies))
 
 
 def read_ledger(state_dir: Path, wait: float) -> tuple[Copy, ...]:
     with lock(state_dir / LOCK, wait=wait):
         return load(state_dir / STATE)
+
+
+def open_ledger(state_dir: Path, wait: float, report: Reporter) -> tuple[Copy, ...] | None:
+    with lock(state_dir / LOCK, wait=wait):
+        return STORE.open(state_dir / STATE, report)
 
 
 def untold(
