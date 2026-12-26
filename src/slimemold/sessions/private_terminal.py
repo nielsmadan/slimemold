@@ -75,7 +75,7 @@ def stop_bootstrap(root: subprocess.Popen[bytes]) -> None:
 
 
 class PrivateTerminalSpawner:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         directory: Path,
         cwd: Path,
@@ -83,6 +83,7 @@ class PrivateTerminalSpawner:
         harness: str,
         *,
         executable: str | None = None,
+        managed: tuple[str, ...] | None = None,
     ) -> None:
         self._label = harness.capitalize()
         state = state_home(env)
@@ -100,7 +101,8 @@ class PrivateTerminalSpawner:
         self._env = {**child_environment(env), "XDG_STATE_HOME": str(state)}
         if (home_key := HOME_KEYS.get(harness)) is not None and home_key in env:
             self._env[home_key] = env[home_key]
-        self._fleet = binary(f"fleet-{harness}" if executable is None else executable, self._env)
+        name = f"fleet-{harness}" if executable is None else executable
+        self._launcher = managed or (binary(name, self._env),)
         self._tmux = binary("tmux", self._env)
         try:
             probe = subprocess.run(

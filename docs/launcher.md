@@ -101,6 +101,57 @@ environment to the allowed names (setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
 earlier Claude records) and executes the launcher. So tmux gets no text of the caller to interpret,
 and no secret appears in an argument or in the record.
 
+## Sandbox dispatched workers
+
+The launcher's optional sandbox table selects worker profiles by the names in
+`spores/profiles.toml`. In the sync configuration, set `launcher_file` if you keep the launcher's
+file outside its default path. Dispatched workers on the selected profiles start through the
+managed launcher in Slime Mold's installed runtime. Other profiles and standing agents continue
+to use their usual wrappers.
+
+```toml
+[spore_sandbox]
+root = "~/example/worker-checkouts"
+
+[spore_sandbox.profiles]
+pi-small = ["/opt/example/bin/confine", "--workdir", "{workdir}", "--"]
+
+[spore_sandbox.repositories]
+widgets = "https://git.example.test/team/widgets.git"
+```
+
+Create the checkout root with mode 0700, owned by the account dispatching workers, outside
+`/tmp` and `$TMPDIR`. The `--project` passed to `slimemold dispatch` selects the repository entry,
+which must exist for each sandboxed dispatch. Give the project's Git URL or the absolute path of
+a local clone with an `origin` remote. Slime Mold can use the local clone's objects while making
+an independent clone at that remote's default HEAD. Git uses the dispatching account's Git
+configuration for the clone and for checking the origin at cleanup.
+
+Before a start, Slime Mold clones that origin in full into `spore-<attempt>` under the checkout
+root. The worker starts at the origin's default HEAD and its role tells it to use the assigned
+clone. The command can use a separate `{workdir}` argument wherever it needs the absolute checkout
+path. Slime Mold appends the harness command after the listed arguments and executes the sandbox
+command after credential injection. The sandbox command must execute the harness in place.
+This keeps the process identity that startup, readiness and exit checks use. Both Codex legs run
+in the sandbox. Configure the policy to allow the harness, session tools and their child processes
+to use the installation's state, messaging sockets, temporary files, harness home and
+`/dev/null`. The policy also needs to permit process listing for worker commands that verify
+their own ancestry. Refuse connections to the dispatch terminal's tmux socket, other tmux
+servers outside the sandbox, and any socket through which an outside process can run commands
+on the worker's behalf. The launcher clears `TMUX` and `TMUX_PANE` and gives the worker a private
+`TMUX_TMPDIR` in the system temporary directory for its own server.
+
+A clone or sandbox startup failure stops the launch. The `spore start` result reports the failure.
+After a verified exit, `spore close` and `spore retire` report the checkout as `removed` or
+`retained`. Cleanup checks the recorded folder's identity and verifies that the origin still has
+the history referenced by HEAD and every local ref, including branches, tags, custom refs and
+saved stashes. A pull request's head ref on the origin can supply that history after a squash merge
+and branch deletion. Cleanup preserves staged, modified and untracked work and keeps the checkout
+during a Git operation in progress.
+Repository-ignored files are disposable. Close also treats old branch reflog entries as
+disposable after acceptance. Retirement checks those entries for unpublished work. A checkout
+stays in place if exit, its contents or the required history on the origin cannot be verified.
+
 ## Use the launcher core from an installation wrapper
 
 An installation whose wrappers need code of their own can call the parts directly.

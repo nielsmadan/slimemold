@@ -1,10 +1,11 @@
 import os
+import shutil
 import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import overload
 from uuid import UUID
@@ -23,6 +24,9 @@ from slimemold.spores import (
     attempt_start_notice,
     failed_start,
     retirement_record,
+    spore_checkout,
+    spore_diagnostics,
+    spore_sandbox,
 )
 from slimemold.spores.attempt_drop import dropped
 from slimemold.spores.attempt_members import (
@@ -81,6 +85,7 @@ class FleetLauncher:
     claude_mcp_config: Path | None = None
     observe_origin: ObserveOrigin | None = None
     origin_app_home: Path | None = None
+    sandboxed: bool = False
 
 
 type LauncherSource = Callable[[Request, str], FleetLauncher]
@@ -221,14 +226,18 @@ def launch_roots(
     return roots
 
 
-def reconcile(
-    directory: Path, attempt_id: str, agent: str, harness: str, roots: Mapping[Kind, Generation]
+def reconcile(  # noqa: PLR0913
+    directory: Path,
+    attempt_id: str,
+    agent: str,
+    harness: str,
+    roots: Mapping[Kind, Generation],
+    *,
+    sandboxed: bool = False,
 ) -> PinnedLaunch | None:
     roles = dispatch_roles(harness)
-    if roots.keys() != roles:
-        return None
-    table = processes()
-    if not all(root.live(table) for root in roots.values()):
+    table = processes() if roots.keys() == roles else None
+    if table is None or not all(root.live(table) for root in roots.values()):
         return None
     records = directory / "launches"
     started = {}
@@ -247,6 +256,13 @@ def reconcile(
                 record.owner.pid, table
             ):
                 continue
+            owner = record.owner.pid
+            root_pid = owner if record.kind == Kind.CODEX_SERVER else table[owner].parent
+            if sandboxed and root_pid != roots[record.kind].pid:
+                record_start_failure(
+                    directory, attempt_id, "the sandbox command must exec the harness in place"
+                )
+                return None
             if record.kind in started:
                 return None
             child = None if record.kind == Kind.PI else record.harness_process
@@ -312,6 +328,8 @@ def advance_startup(  # noqa: PLR0913
         status = observed_readiness(directory, start.attempt_id, start.origin, origin_call)
     else:
         status = check_readiness(directory, start.attempt_id, deadline, call)
+    if status.state == "failed":
+        status = recover_failed_checkout(directory, start.attempt_id, status)
     notice_failed = False
     retain_failed: str | None = None
     if status.state == "ready" and status.session is not None:
@@ -334,6 +352,78 @@ def advance_startup(  # noqa: PLR0913
     return StartupProgress(
         start.attempt_id, status, notice_failed=notice_failed, retain_failed=retain_failed
     )
+
+
+def failed_generations(directory: Path, attempt: str) -> set[Generation]:
+    with transaction(directory, initialize=False, read_only=True) as db:
+        known = set(spore_sandbox.wrapper_generations(db, attempt))
+        if table_exists(db, "attempt_roots"):
+            known.update(
+                Generation(pid, birth)
+                for pid, birth in db.execute(
+                    "SELECT pid, started_at FROM attempt_roots WHERE attempt_id=?", (attempt,)
+                )
+            )
+        if has_ownership_tables(db) and (pinned := stored(db, attempt)) is not None:
+            known.update(Generation(pin.pid, pin.started_at) for pin in pinned.processes)
+        if (terminal := attempt_origin.saved_terminal(db, attempt)) is not None:
+            known.update(
+                (
+                    Generation(terminal.server, terminal.server_birth_us // 1_000_000),
+                    terminal.pane.process.generation(),
+                    terminal.native.generation(),
+                )
+            )
+    return known
+
+
+def startup_has_exited(directory: Path, attempt: str, checkout: Path) -> bool:
+    probe = shutil.which("lsof", path="/usr/sbin:/usr/bin:/bin")
+    if probe is None:
+        raise ValueError("could not check working directories of failed startup processes")
+    deadline = time.monotonic() + 2
+    expected = os.fsencode(checkout)
+    known = failed_generations(directory, attempt)
+    while True:
+        table = processes()
+        if not any(root.live(table) for root in known):
+            report = subprocess.run(
+                [probe, "-nP", "-d", "cwd", "-Fn"],
+                cwd=directory,
+                env={"PATH": os.defpath, "LC_ALL": "C"},
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=2,
+            )
+            paths = [line[1:] for line in report.stdout.splitlines() if line.startswith(b"n")]
+            if paths and not any(
+                path == expected or path.startswith(expected + b"/") for path in paths
+            ):
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def recover_failed_checkout(directory: Path, attempt: str, status: Readiness) -> Readiness:
+    try:
+        checkout = spore_checkout.cleanup(
+            directory,
+            attempt,
+            os.environ,
+            exited=lambda path: startup_has_exited(directory, attempt, path),
+        )
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
+        return status
+    if checkout is None:
+        return status
+    details = [status.detail]
+    if line := spore_diagnostics.diagnostic(directory, attempt):
+        details.append(line)
+    if checkout["state"] == "retained":
+        details.append(checkout["detail"])
+    return replace(status, detail=". ".join(details))
 
 
 def observed_readiness(
@@ -394,7 +484,12 @@ def start_for_readiness(
     observed = None
     if time.time() < start.deadline:
         observed = prepared.observe(prepared.argv, start.environment(directory), start.deadline)
-    progress = attempt_origin.remember(directory, attempt_id, observed)
+    if launcher.sandboxed and observed is None:
+        progress = attempt_origin.remember(
+            directory, attempt_id, None, failure=spore_sandbox.REFUSAL
+        )
+    else:
+        progress = attempt_origin.remember(directory, attempt_id, observed)
     return StartResult(attempt_id, None, origin=progress)
 
 
@@ -442,6 +537,40 @@ def request_for(db: sqlite3.Connection, receipt: str) -> Request:
         "SELECT project,task,lead,profile,brief FROM requests WHERE receipt=?", (receipt,)
     ).fetchone()
     return Request(*row)
+
+
+def observe_launch(  # noqa: PLR0913
+    directory: Path,
+    attempt: str,
+    launch: tuple[FleetLauncher, LaunchPlan] | None,
+    key: tuple[str, str],
+    roots: dict[Kind, Generation],
+    *,
+    deadline: int,
+    sandboxed: bool,
+) -> PinnedLaunch | None:
+    agent, harness = key
+    if launch is not None:
+        if time.time() >= deadline:
+            return None
+        try:
+            roots = launch_roots(directory, attempt, *launch)
+        except (OSError, ValueError):
+            if not sandboxed:
+                raise
+            record_start_failure(directory, attempt, spore_sandbox.REFUSAL)
+            return None
+    record_refusal(directory, attempt, agent, roots)
+    pinned = reconcile(directory, attempt, agent, harness, roots, sandboxed=sandboxed)
+    if sandboxed and pinned is None:
+        table = processes() if roots else {}
+        if (
+            (launch is not None and roots.keys() != dispatch_roles(harness))
+            or not all(root.live(table) for root in roots.values())
+            or time.time() >= deadline
+        ):
+            record_start_failure(directory, attempt, spore_sandbox.REFUSAL)
+    return pinned
 
 
 def prepare_origin(  # noqa: PLR0913
@@ -513,6 +642,7 @@ def _try_start(
     deadline: int,
 ) -> StartResult | PreparedOrigin | Request:
     launch: tuple[FleetLauncher, LaunchPlan] | None = None
+    roots: dict[Kind, Generation] = {}
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
@@ -573,9 +703,14 @@ def _try_start(
                     (attempt_id,),
                 )
             }
-    if launch is not None:
-        if time.time() >= saved_deadline:
-            return StartResult(attempt_id, None)
-        roots = launch_roots(directory, attempt_id, *launch)
-    record_refusal(directory, attempt_id, agent, roots)
-    return StartResult(attempt_id, reconcile(directory, attempt_id, agent, harness, roots))
+        sandboxed = spore_checkout.recorded(db, attempt_id) is not None
+    pinned = observe_launch(
+        directory,
+        attempt_id,
+        launch,
+        (agent, harness),
+        roots,
+        deadline=saved_deadline,
+        sandboxed=sandboxed,
+    )
+    return StartResult(attempt_id, pinned)

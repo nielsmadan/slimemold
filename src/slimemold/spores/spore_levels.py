@@ -153,8 +153,14 @@ def require_level(config: Path, profile: str, now: float) -> bool:
     return False
 
 
-def selector(
-    config: Path, directory: Path, level: str, priority: str, now: float
+def selector(  # noqa: PLR0913
+    config: Path,
+    directory: Path,
+    level: str,
+    priority: str,
+    now: float,
+    *,
+    check_profile: Callable[[str], object] | None = None,
 ) -> Callable[[str | None], Choice]:
     def select(previous: str | None) -> Choice:
         root = load_settings(config / "config.toml").agents_dir
@@ -164,7 +170,7 @@ def selector(
         if level not in levels:
             raise ValueError(f"unknown level {level!r} in {LEVELS}")
         settings = pace_config.load_settings(config / pace_config.CONFIG)
-        return choose(
+        selected = choose(
             levels[level],
             pace.standings(directory, settings, now) if settings is not None else {},
             provider_record.load(config).active(now),
@@ -173,5 +179,8 @@ def selector(
             now=now,
             settings=settings,
         )
+        if check_profile is not None:
+            check_profile(selected.profile)
+        return selected
 
     return select

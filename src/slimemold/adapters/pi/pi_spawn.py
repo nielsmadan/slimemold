@@ -12,8 +12,15 @@ def terminal_socket_name(name: str) -> str:
 
 
 class PiSpawner(PrivateTerminalSpawner):
-    def __init__(self, directory: Path, cwd: Path, env: Mapping[str, str]) -> None:
-        super().__init__(directory, cwd, env, "pi")
+    def __init__(
+        self,
+        directory: Path,
+        cwd: Path,
+        env: Mapping[str, str],
+        *,
+        managed: tuple[str, ...] | None = None,
+    ) -> None:
+        super().__init__(directory, cwd, env, "pi", managed=managed)
         self._runtime = Path(env["BELLHOP_RUNTIME_DIR"])
 
     def __call__(self, argv: tuple[str, ...]) -> subprocess.Popen[bytes]:
@@ -26,7 +33,7 @@ class PiSpawner(PrivateTerminalSpawner):
             case _:
                 raise ValueError("expected a fleet-pi launch with a native session ID")
         child = self._terminal(
-            (self._fleet, *argv[1:]), self._runtime / terminal_socket_name(name), name
+            (*self._launcher, *argv[1:]), self._runtime / terminal_socket_name(name), name
         )
         Thread(target=child.wait, daemon=True).start()
         return child

@@ -40,8 +40,10 @@ from slimemold.spores import (
     attempt_shutdown,
     attempt_start,
     dispatch_observation,
+    spore_checkout,
     spore_levels,
     spore_list,
+    spore_sandbox,
     spore_start,
 )
 from slimemold.spores.dispatch import (
@@ -191,7 +193,7 @@ def run_spore_start(args: argparse.Namespace) -> int:
                 progress = attempt_start.advance_startup(
                     directory,
                     args.receipt,
-                    partial(spore_start.launcher_for, directory, env),
+                    partial(spore_start.launcher_for, directory, os.environ),
                     attempt_readiness.session_command,
                     deadline=deadline,
                     lead=lead,
@@ -442,13 +444,34 @@ def run_spore_close(args: argparse.Namespace) -> int:
             action = attempt_origin_shutdown.Action(attempt, "close", args.receipt)
             return run_managed_shutdown(directory.resolve(), home, action)
         state = attempt_shutdown.close_spore(directory, args.receipt, _common.calling_agent)
+        document: dict[str, object] = {"receipt": args.receipt, "state": state}
+        if state == "exited":
+            with transaction(directory, initialize=False, read_only=True) as db:
+                row = db.execute(
+                    "SELECT attempt_id FROM attempt_finishes WHERE receipt=?", (args.receipt,)
+                ).fetchone()
+            if row is not None:
+                document.update(checkout_report(directory, row[0], accepted=True))
     except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
         print(f"slimemold spore close: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps({"receipt": args.receipt, "state": state}))
+    print(json.dumps(document))
     if state == "requested":
         print_close_gap("close", directory, args.receipt)
     return 0
+
+
+def checkout_report(
+    directory: Path, attempt: str, *, accepted: bool = False
+) -> dict[str, dict[str, str]]:
+    try:
+        checkout = spore_checkout.cleanup(directory, attempt, os.environ, accepted=accepted)
+    except (*STORE_ERRORS, subprocess.SubprocessError) as exc:
+        checkout = {
+            "state": "retained",
+            "detail": f"checkout cleanup could not be verified ({exc})",
+        }
+    return {"checkout": checkout} if checkout is not None else {}
 
 
 def print_close_gap(command: str, directory: Path, reference: str) -> None:
@@ -506,6 +529,11 @@ def run_managed_shutdown(
                 "submission": report.submission,
                 "processes": asdict(report.processes),
                 "detail": report.detail,
+                **(
+                    checkout_report(directory, action.attempt, accepted=action.kind == "close")
+                    if report.exited
+                    else {}
+                ),
             }
         )
     )
@@ -536,6 +564,11 @@ def run_spore_retire(args: argparse.Namespace) -> int:
                 "receipt": retirement.receipt,
                 "state": retirement.state,
                 "queued": retirement.queued_at is not None,
+                **(
+                    checkout_report(directory, retirement.attempt)
+                    if retirement.exited_at is not None
+                    else {}
+                ),
             }
         )
     )
@@ -615,11 +648,15 @@ def run_dispatch(args: argparse.Namespace) -> int:
         brief = read_brief(args.brief)
         directory = _common.clock_state_dir(args.state_dir)
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "slimemold"
+        sandbox = spore_sandbox.dispatch_config(config, os.environ)
+        check_profile = partial(spore_sandbox.repository_for, sandbox, args.project)
         now = time.time()
         request: Request | LevelRequest
         require_level = False
         if args.level is not None:
-            select = spore_levels.selector(config, directory, args.level, args.priority, now)
+            select = spore_levels.selector(
+                config, directory, args.level, args.priority, now, check_profile=check_profile
+            )
             request = LevelRequest(
                 args.project, args.task, lead, args.level, brief, args.priority, select
             )
@@ -628,6 +665,8 @@ def run_dispatch(args: argparse.Namespace) -> int:
                 raise ValueError("--priority high requires --level")
             require_level = spore_levels.require_level(config, args.profile, now)
             request = Request(args.project, args.task, lead, args.profile, brief)
+            if not require_level:
+                check_profile(request.profile)
         receipt = record_dispatch(
             directory,
             request,

@@ -62,8 +62,10 @@ try:
     if program == "gh":
         assert args == ["pr", "view", "42", "--repo", "github.com/example/widgets",
                         "--json", "url,state,mergeCommit"]
+        merge = Path("merge-commit")
+        oid = merge.read_text().strip() if merge.is_file() else "b" * 40
         print(json.dumps({"url": "https://github.com/example/widgets/pull/42",
-                          "state": "MERGED", "mergeCommit": {"oid": "b" * 40}}))
+                          "state": "MERGED", "mergeCommit": {"oid": oid}}))
         raise SystemExit(0)
 
     if program == "bellhop" and args[:3] == ["integration", "export", "claude"]:
@@ -158,10 +160,11 @@ class Fleet:
     state: Path
     runtime: Path
     env: dict[str, str]
+    python: str = sys.executable
 
     def controller(self, *args: str, ok: bool = True) -> dict[str, Any]:
         result = subprocess.run(
-            [sys.executable, "-I", "-c", CONTROLLER, *args],
+            [self.python, "-I", "-c", CONTROLLER, *args],
             cwd=self.path,
             env=self.env,
             capture_output=True,
@@ -175,7 +178,7 @@ class Fleet:
             f"{result.stderr}\n--- services stderr ---\n{details}" if details else result.stderr
         )
         assert result.returncode == (0 if ok else 1), message
-        return document(result.stdout) if ok else {"error": result.stderr}
+        return document(result.stdout) if ok else {"error": result.stderr or result.stdout}
 
     def worker(self, *args: str, ok: bool = True) -> dict[str, Any]:
         staged, command, reply = (

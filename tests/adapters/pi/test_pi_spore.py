@@ -120,7 +120,7 @@ def test_an_unavailable_profile_does_not_spawn(fleet: Fleet, *, unsupported: boo
     assert not (fleet.path / "launches").exists()
 
 
-def finish_pi(f: Fleet, attempt: str) -> str:
+def finish_pi(f: Fleet, attempt: str, *, merge: str = MERGE) -> str:
     assert f.worker("spore", "claim", URL) == {
         "attempt": attempt,
         "repo": "example/widgets",
@@ -133,7 +133,7 @@ def finish_pi(f: Fleet, attempt: str) -> str:
         "finish",
         "--merged",
         URL,
-        MERGE,
+        merge,
         "--summary",
         f"Pi fixture {MODEL} {EFFORT}",
     )

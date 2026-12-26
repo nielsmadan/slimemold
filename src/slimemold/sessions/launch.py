@@ -1,12 +1,14 @@
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
+from functools import partial
 from pathlib import Path
 from typing import Never
 
@@ -27,7 +29,9 @@ from slimemold.config.launcher_file import (
     expand_home,
     read_launcher_file,
 )
+from slimemold.config.launcher_file import CONFIG as DEFAULT_CONFIG
 from slimemold.config.service_policy import service_home
+from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.launch_stages import (
     INJECTED_MARKER,
     PREPARE_MARKER,
@@ -43,13 +47,14 @@ from slimemold.sessions.launcher import (
     plan_launch,
     runtime_python,
 )
+from slimemold.spores import spore_sandbox
 from slimemold.spores.attempt_origin import unique_fields
 
 USAGE = (
     "usage: python -I -m slimemold.launch [--config FILE] {claude,codex,pi,antigravity} "
     "MODEL EFFORT PROMPT_FILE [harness arguments]"
 )
-CONFIG = ".config/slimemold/launcher.toml"
+CONFIG = DEFAULT_CONFIG
 HOLD_LOG = "slimemold/launch-holds.log"
 XDG_DEFAULTS = {
     "XDG_CONFIG_HOME": ".config",
@@ -75,6 +80,7 @@ class Handoff:
     args: str
     process: Mapping[str, str]
     origin: str | None
+    sandbox_attempt: str | None = None
 
     def encode(self) -> str:
         return json.dumps({**asdict(self), "config": str(self.config)})
@@ -92,10 +98,11 @@ class Handoff:
                 "args": str(args),
                 "process": dict(process),
                 "origin": str() | None as origin,
+                "sandbox_attempt": str() | None as sandbox_attempt,
             } if len(data) == len(fields(cls)) and all(
                 isinstance(value, str) for value in process.values()
             ):
-                return cls(Path(config), digest, args, process, origin)
+                return cls(Path(config), digest, args, process, origin, sandbox_attempt)
             case _:
                 raise ValueError("invalid launch handoff")
 
@@ -187,13 +194,17 @@ def prepare(launch: Launch, args: Sequence[str], env: Mapping[str, str]) -> Neve
     )
     if not all(path.is_absolute() for path in paths):
         raise ValueError("expected absolute XDG directories")
+    sandbox_attempt = env.get(spore_sandbox.ATTEMPT)
+    spore_sandbox.prefix(launch.file, paths.state_home, args, sandbox_attempt)
     if launch.harness == "antigravity":
         role, origin = "antigravity", antigravity_origin(launch, paths, args, env)
         # The harness runs with another HOME, which moves the XDG defaults.
         process |= dict(zip(XDG_DEFAULTS, map(str, paths[2:]), strict=True))
     else:
         role, origin = harness_plan(launch, args, env).role, None
-    handoff = Handoff(launch.config, launch.file.digest, args_digest(args), process, origin)
+    handoff = Handoff(
+        launch.config, launch.file.digest, args_digest(args), process, origin, sandbox_attempt
+    )
     prefix, stage_env = injection(launch, {**process, **passed(launch, env)}, env, role)
     command = (
         *prefix,
@@ -219,16 +230,48 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         raise ValueError("the launcher file changed during injection")
     if handoff.args != args_digest(args):
         raise ValueError("the injector changed the launch arguments")
+    state = Path(
+        handoff.process.get("XDG_STATE_HOME") or launch.account / XDG_DEFAULTS["XDG_STATE_HOME"]
+    )
+    sandbox = spore_sandbox.prefix(launch.file, state, args, handoff.sandbox_attempt)
+    names = (*launch.profile.required_secrets, *launch.profile.optional_secrets)
     if handoff.origin is not None:
         child = child_environment(launch, stage, handoff, env, "antigravity")
-        exec_antigravity(handoff.origin, args, env={**child, HOOK_PYTHON: str(launch.python)})
+        sandbox_exec = (
+            partial(
+                spore_sandbox.exec_program,
+                clock_directory(state),
+                handoff.sandbox_attempt,
+                "antigravity",
+                secret_names=names,
+            )
+            if handoff.sandbox_attempt is not None
+            else None
+        )
+        exec_antigravity(
+            handoff.origin,
+            args,
+            env={**child, HOOK_PYTHON: str(launch.python)},
+            sandbox=sandbox,
+            sandbox_exec=sandbox_exec,
+        )
     plan = harness_plan(launch, args, handoff.process)
     child = {
         **child_environment(launch, stage, handoff, env, plan.role),
         **plan.identity_env,
         **join_hints(plan),
     }
-    os.execvpe(plan.argv[0], plan.argv, child)  # noqa: S606
+    command = (*sandbox, *plan.argv)
+    if handoff.sandbox_attempt is not None:
+        spore_sandbox.exec_program(
+            clock_directory(state),
+            handoff.sandbox_attempt,
+            plan.role,
+            command,
+            child,
+            secret_names=names,
+        )
+    os.execvpe(command[0], command, child)  # noqa: S606
 
 
 def child_environment(
@@ -410,5 +453,5 @@ def stop_held(log: Path, harness: str, held: StartHeld) -> Never:
 if __name__ == "__main__":
     try:
         main(sys.argv[1:], os.environ, service_home())
-    except (ValueError, TypeError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f"slimemold launch: {error}")

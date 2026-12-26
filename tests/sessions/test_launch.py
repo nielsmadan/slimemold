@@ -818,6 +818,35 @@ def test_a_wrong_entry_is_named(data: dict[str, object], message: str) -> None:
         parse_launcher_file({**HOME, **data}, Path("/account"), "digest")
 
 
+@pytest.mark.parametrize("role", LAUNCHES)
+def test_sandbox_settings_leave_unselected_launches_unchanged(
+    site: Installation, role: str
+) -> None:
+    baseline = site.launch(role, dispatched=True)
+    site.write(
+        site.toml(
+            top="""
+[spore_sandbox]
+root = "~/worker-checkouts"
+[spore_sandbox.profiles]
+selected = ["/missing/sandbox", "{workdir}"]
+[spore_sandbox.repositories]
+example = "https://git.example.test/team/widgets.git"
+"""
+        )
+    )
+    current = site.launch(role, dispatched=True)
+    if role == "antigravity":
+        for result in (baseline, current):
+            slot = Path(result.env.pop("SLIMEMOLD_ANTIGRAVITY_STARTUP"))
+            assert slot.parent == site.app
+            result.argv[-1] = result.argv[-1].split("\n", 1)[1]
+    elif role in {"claude", "pi"}:
+        for result in (baseline, current):
+            UUID(hex=result.env.pop("SLIMEMOLD_LAUNCH_ID"))
+    assert current == baseline
+
+
 def _readme_exit_hooks(site: Installation) -> dict[str, object]:
     readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
     marker = '  ```json\n  "slimemold-exit": {'
