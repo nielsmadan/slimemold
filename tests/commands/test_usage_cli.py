@@ -750,6 +750,56 @@ def test_symlink_lock_invalid_as_clock_args_and_unhashable_report(
     assert rep["warnings"] == ["snapshot_unreadable"]
 
 
+@pytest.mark.parametrize(("cost", "cost_partial"), [(0, False), (1.25, True)])
+def test_refresh_keeps_saved_costs_on_retained_days(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    cost: float,
+    cost_partial: bool,
+) -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=BERLIN)
+    run_usage = usage_cli.run
+    monkeypatch.setattr(usage_cli, "run", lambda args: run_usage(args, now=lambda: now))
+    rl = _write_fake_rl(
+        tmp_path / "fake-rl",
+        "import json, sys\n"
+        f"doc = {_sample_daily_export()!r}\n"
+        "doc['day'] = sys.argv[sys.argv.index('--day') + 1]\n"
+        "print(json.dumps(doc))",
+    )
+    config = _write_config(tmp_path / "cfg/usage.toml", rl_path=rl)
+    state = tmp_path / "state"
+    args = ["--config", str(config), "--state-dir", str(state), "--json"]
+    old_day, new_day = "2026-03-28", "2026-03-29"
+
+    assert main(["usage", "refresh", *args, "--day", old_day]) == 0
+    capsys.readouterr()
+    report_path = state / REPORT_NAME
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    saved_row = saved["rows"][0]
+    saved_row.update(cost=cost, cost_partial=cost_partial)
+    report_path.write_text(json.dumps(saved), encoding="utf-8")
+
+    assert main(["usage", "report", *args]) == 0
+    prior = json.loads(capsys.readouterr().out)
+    assert prior["status"] == "stale"
+    assert prior["rows"] == [saved_row]
+
+    assert main(["usage", "refresh", *args, "--day", new_day]) == 0
+    refresh = json.loads(capsys.readouterr().out)
+    assert refresh["warnings"] == ["coverage_partial"]
+    assert not (state / BACKUP_NAME).exists()
+    assert main(["usage", "report", *args]) == 0
+    current = json.loads(capsys.readouterr().out)
+    assert current["status"] == "ok"
+    assert current["days"] == [old_day, new_day]
+    assert current["rows"] == [
+        saved_row,
+        {**saved_row, "day": new_day, "cost": None, "cost_partial": False},
+    ]
+
+
 @pytest.mark.parametrize("case", ["wrong_mode", "newer_schema"])
 def test_refresh_archives_unreadable_or_unrecognized_prior_report(
     tmp_path: Path,

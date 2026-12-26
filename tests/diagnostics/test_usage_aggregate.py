@@ -448,6 +448,34 @@ def test_unhashable_json_and_spore_agent_are_rejected_without_crashing() -> None
         assert out["warnings"] == ["snapshot_unreadable"]
 
 
+@pytest.mark.parametrize(
+    ("cost", "cost_partial"),
+    [
+        (-1, False),
+        (-0.5, False),
+        (float("inf"), False),
+        (float("nan"), False),
+        (True, False),
+        ("1.25", False),
+        (None, 0),
+        (0, None),
+    ],
+)
+def test_saved_report_rejects_invalid_cost_fields(cost: object, cost_partial: object) -> None:
+    day = "2026-03-29"
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("Europe/Berlin"))
+    projection = project_day(
+        _doc(day, [_total("child", 1)]),
+        day=day,
+        zone="Europe/Berlin",
+        harnesses=["claude"],
+        attribution=AttributionTable({}),
+    )
+    projection.rows[0].update(cost=cost, cost_partial=cost_partial)
+    saved = merge_day(None, projection, now=now)
+    assert project_read(saved, now=now, zone="Europe/Berlin")["status"] == "unreadable"
+
+
 def test_zone_change_in_merge_day_and_project_read() -> None:
     now = datetime(2026, 3, 30, 7, 0, tzinfo=ZoneInfo("UTC"))
     berlin = project_day(

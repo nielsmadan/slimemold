@@ -92,8 +92,8 @@ Each entry in `rows` represents one `(day, agent, project, harness, model)` buck
 | `output` | integer (`>= 0`) | Non-overlapping output tokens (reasoning and image output subsets are not added again). |
 | `cache_read` | integer (`>= 0`) | Non-overlapping cache-read input tokens. |
 | `cache_write` | integer (`>= 0`) | Non-overlapping cache-write input tokens (5m/1h retention subsets are not added again). |
-| `cost` | `null` | Always `null` — Slime Mold computes no prices. |
-| `cost_partial` | boolean | Always `false` because no partial price floor is computed. |
+| `cost` | finite number (`>= 0`) or `null` | Cost from a saved report when present. New rows written by this producer use `null`. |
+| `cost_partial` | boolean | Partial cost flag from a saved report. New rows written by this producer use `false`. |
 
 ### Counting and non-overlap rules
 

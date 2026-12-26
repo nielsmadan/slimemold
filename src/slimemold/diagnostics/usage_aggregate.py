@@ -2,6 +2,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -282,6 +283,14 @@ def empty_report(status: str, *, zone: str | None) -> dict[str, object]:
     }
 
 
+def _valid_cost(cost: object) -> bool:
+    if type(cost) is int:
+        return cost >= 0
+    if type(cost) is float:
+        return isfinite(cost) and cost >= 0
+    return cost is None
+
+
 def _valid_row(row: object, days: frozenset[str]) -> bool:
     if not isinstance(row, dict) or row.keys() != ROW_KEYS:
         return False
@@ -291,8 +300,8 @@ def _valid_row(row: object, days: frozenset[str]) -> bool:
         or day_val not in days
         or not isinstance(harness, str)
         or harness not in HARNESSES
-        or row["cost"] is not None
-        or row["cost_partial"] is not False
+        or not _valid_cost(row["cost"])
+        or type(row["cost_partial"]) is not bool
     ):
         return False
     agent, project, model = row["agent"], row["project"], row["model"]
