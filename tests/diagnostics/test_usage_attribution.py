@@ -5,7 +5,11 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from slimemold.diagnostics.usage_attribution import Attribution, load_attribution
+from slimemold.diagnostics.usage_attribution import (
+    Attribution,
+    load_agent_groups,
+    load_attribution,
+)
 from slimemold.runtime import launch_records
 from slimemold.runtime.launch_records import Kind
 from slimemold.runtime.leftover_sessions import Generation
@@ -179,3 +183,57 @@ def test_attribution_rejects_spore_lead_damaged_launch_and_cross_harness_conflic
     assert table.lookup("codex", codex_sid) == Attribution(None, None)
     assert table.lookup("claude", "claude-mismatch-sid") == Attribution(None, None)
     assert table.lookup("pi", "pi-ok") == Attribution("alpha-lead", None)
+
+
+def test_load_agent_groups_discovers_folders_and_tolerates_unreadable_or_ambiguous(
+    tmp_path: Path,
+) -> None:
+    manifest = 'harness = "claude"\nmodel = "claude-sonnet"\neffort = "medium"\n'
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "strengths.toml").write_text("not = [valid", encoding="utf-8")
+    for rel in (
+        "leads/alpha-lead/agent.toml",
+        "keepers/beta-keeper/agent.toml",
+        "solo/agent.toml",
+        "spore/reserved-agent/agent.toml",
+        "leads/dup-agent/agent.toml",
+        "keepers/dup-agent/agent.toml",
+        "z-valid/broken-dup/agent.toml",
+    ):
+        path = agents / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(manifest, encoding="utf-8")
+
+    # Broken definition sorted before a valid duplicate still marks the name ambiguous
+    broken_dup = agents / "a-broken/broken-dup/agent.toml"
+    broken_dup.parent.mkdir(parents=True, exist_ok=True)
+    broken_dup.write_text("not = [valid", encoding="utf-8")
+
+    broken = agents / "leads/broken-agent/agent.toml"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("not = [valid", encoding="utf-8")
+
+    linked_dir = agents / "keepers/linked-agent"
+    linked_dir.mkdir(parents=True, exist_ok=True)
+    (linked_dir / "agent.toml").symlink_to(agents / "leads/alpha-lead/agent.toml")
+
+    locked = agents / "locked"
+    (locked / "hidden").mkdir(parents=True, exist_ok=True)
+    (locked / "hidden/agent.toml").write_text(manifest, encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        groups = load_agent_groups(agents)
+    finally:
+        locked.chmod(0o700)
+
+    assert groups == {"alpha-lead": "leads", "beta-keeper": "keepers"}
+    assert load_agent_groups(tmp_path / "does-not-exist") == {}
+
+    unreadable_root = tmp_path / "unreadable-agents"
+    unreadable_root.mkdir()
+    unreadable_root.chmod(0o000)
+    try:
+        assert load_agent_groups(unreadable_root) == {}
+    finally:
+        unreadable_root.chmod(0o700)

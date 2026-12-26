@@ -17,7 +17,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from slimemold import __version__
-from slimemold.config import clock_install, service_policy
+from slimemold.config import clock_install, service_policy, sync
 from slimemold.diagnostics import usage_runner
 from slimemold.diagnostics.usage_aggregate import (
     ExportError,
@@ -28,7 +28,7 @@ from slimemold.diagnostics.usage_aggregate import (
     project_read,
     validate_target_day,
 )
-from slimemold.diagnostics.usage_attribution import load_attribution
+from slimemold.diagnostics.usage_attribution import load_agent_groups, load_attribution
 from slimemold.diagnostics.usage_config import CONFIG, ConfigError, Settings, load_settings
 from slimemold.diagnostics.usage_runner import RingleaderNotInstalled, RunnerError
 from slimemold.runtime._build import ARCHIVED, build_of
@@ -605,6 +605,16 @@ def _record_refresh_run(
         run.exit = exit_code
 
 
+def _load_agent_groups(paths: _Paths) -> dict[str, str]:
+    try:
+        sync_settings = sync.load_settings(
+            paths.config.with_name("config.toml"), account_home=paths.home
+        )
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return load_agent_groups(sync_settings.agents_dir)
+
+
 def _run_report(args: argparse.Namespace, now: Now) -> int:
     current = now()
     try:
@@ -632,7 +642,12 @@ def _run_report(args: argparse.Namespace, now: Now) -> int:
     if unreadable:
         doc = project_read(None, now=current, zone=settings.zone, override="unreadable")
     else:
-        doc = project_read(saved, now=current, zone=settings.zone)
+        groups = (
+            _load_agent_groups(paths)
+            if saved is not None and is_valid_saved_report(saved) and saved["zone"] == settings.zone
+            else None
+        )
+        doc = project_read(saved, now=current, zone=settings.zone, agent_groups=groups)
     print(json.dumps(doc, allow_nan=False))
     return 0
 

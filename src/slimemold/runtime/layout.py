@@ -236,26 +236,55 @@ def load_strengths(root: Path) -> dict[str, Row]:
         raise ValueError(f"{path}: {exc}") from exc
 
 
-def load_agents(root: Path) -> list[Agent]:
-    rows = load_strengths(root)
-    agents: dict[str, Agent] = {}
-    for folder, dirs, files in root.walk(on_error=raise_walk_error):
-        dirs[:] = sorted(d for d in dirs if d != ".git")
-        if "agent.toml" not in files:
-            continue
-        manifest = folder / "agent.toml"
-        if folder.name in agents:
-            raise ValueError(f"{manifest}: duplicate agent name {folder.name!r}")
-        rel = folder.relative_to(root)
-        paths = [parent / "AGENTS.md" for parent in [*reversed(rel.parents), rel]]
-        layers = [
-            (p, read_source(root / p))
-            for p in with_approval(root, paths)
-            if (root / p).exists(follow_symlinks=False)
-        ]
+def _load_one_agent(root: Path, folder: Path, rows: Mapping[str, Row] | None) -> Agent:
+    manifest = folder / "agent.toml"
+    rel = folder.relative_to(root)
+    paths = [parent / "AGENTS.md" for parent in [*reversed(rel.parents), rel]]
+    layers = [
+        (p, read_source(root / p))
+        for p in with_approval(root, paths)
+        if (root / p).exists(follow_symlinks=False)
+    ]
+    try:
+        parsed = parse_agent(folder.name, read_source(manifest), layers)
+        agent = parsed if rows is None else with_strength(parsed, rows)
+    except ValueError as exc:
+        raise ValueError(f"{manifest}: {exc}") from exc
+    return replace(agent, group=rel.parent.name or None)
+
+
+def load_agents(root: Path, *, ignore_errors: bool = False) -> list[Agent]:
+    rows: Mapping[str, Row] | None
+    if ignore_errors:
         try:
-            agent = with_strength(parse_agent(folder.name, read_source(manifest), layers), rows)
-            agents[folder.name] = replace(agent, group=rel.parent.name or None)
-        except ValueError as exc:
-            raise ValueError(f"{manifest}: {exc}") from exc
+            if not root.is_dir():
+                return []
+            rows = load_strengths(root)
+        except (OSError, ValueError, RecursionError):
+            rows = None
+    else:
+        rows = load_strengths(root)
+    agents: dict[str, Agent] = {}
+    seen: set[str] = set()
+    on_error = None if ignore_errors else raise_walk_error
+    try:
+        for folder, dirs, files in root.walk(on_error=on_error):
+            dirs[:] = sorted(d for d in dirs if d != ".git")
+            if "agent.toml" not in files:
+                continue
+            manifest = folder / "agent.toml"
+            if folder.name in seen:
+                if not ignore_errors:
+                    raise ValueError(f"{manifest}: duplicate agent name {folder.name!r}")
+                agents.pop(folder.name, None)
+                continue
+            seen.add(folder.name)
+            try:
+                agents[folder.name] = _load_one_agent(root, folder, rows)
+            except (OSError, ValueError, RecursionError):
+                if not ignore_errors:
+                    raise
+    except OSError:
+        if not ignore_errors:
+            raise
     return sorted(agents.values(), key=lambda a: a.name)
