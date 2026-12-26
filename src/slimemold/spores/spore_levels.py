@@ -1,6 +1,6 @@
 import math
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -153,6 +153,30 @@ def require_level(config: Path, profile: str, now: float) -> bool:
     return False
 
 
+def usable_for_level(
+    root: Path, level: str, exclude_harnesses: Collection[str] = ()
+) -> dict[str, str]:
+    levels = load_levels(root)
+    if not levels:
+        raise ValueError(f"--level requires {LEVELS}")
+    if level not in levels:
+        raise ValueError(f"unknown level {level!r} in {LEVELS}")
+    entries = levels[level]
+    if not exclude_harnesses:
+        return dict(entries)
+    excluded = frozenset(exclude_harnesses)
+    profiles = spore_start.profile_entries(root)
+    filtered = {
+        subscription: name
+        for subscription, name in entries.items()
+        if spore_start.parse_profile(profiles, name).harness not in excluded
+    }
+    if not filtered:
+        names = ", ".join(sorted(excluded))
+        raise ValueError(f"level {level!r} has no usable profile outside {names}")
+    return filtered
+
+
 def selector(  # noqa: PLR0913
     config: Path,
     directory: Path,
@@ -161,17 +185,15 @@ def selector(  # noqa: PLR0913
     now: float,
     *,
     check_profile: Callable[[str], object] | None = None,
+    exclude_harnesses: Collection[str] = (),
+    account_home: Path | None = None,
 ) -> Callable[[str | None], Choice]:
     def select(previous: str | None) -> Choice:
-        root = load_settings(config / "config.toml").agents_dir
-        levels = load_levels(root)
-        if not levels:
-            raise ValueError(f"--level requires {LEVELS}")
-        if level not in levels:
-            raise ValueError(f"unknown level {level!r} in {LEVELS}")
+        root = load_settings(config / "config.toml", account_home=account_home).agents_dir
+        profiles = usable_for_level(root, level, exclude_harnesses)
         settings = pace_config.load_settings(config / pace_config.CONFIG)
         selected = choose(
-            levels[level],
+            profiles,
             pace.standings(directory, settings, now) if settings is not None else {},
             provider_record.load(config).active(now),
             previous=previous,

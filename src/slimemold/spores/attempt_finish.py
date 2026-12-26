@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from slimemold.reviews.claims import parse
 from slimemold.runtime.self_exit import ancestors, processes
+from slimemold.spores import job_links
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_readiness import Call, verify_caller_session, verify_process_caller
 from slimemold.spores.dispatch import checked_id, table_exists, transaction
@@ -221,6 +222,9 @@ def finish_attempt(
     observe: Callable[[Task], Completion | None] | StoredObservation,
 ) -> str:
     task, session, launch = ready_caller(directory)
+    with transaction(directory, initialize=False, read_only=True) as db:
+        if job_links.link_for_attempt(db, task.attempt_id) is not None:
+            raise ValueError("job attempts must finish with slimemold job finish")
     report = FinishReport(report.outcome, report.summary, dict(report.evidence))
     encoded = encode_report(report)
     with finish_writer(directory, task, session, launch, call) as db:

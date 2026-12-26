@@ -12,6 +12,7 @@ from slimemold.commands import clock as _clock
 from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
+from slimemold.commands import jobs as _jobs
 from slimemold.commands import pace_cli, resource_cli, standards_cli, usage_cli
 from slimemold.commands import poll as _poll
 from slimemold.commands import providers as _providers
@@ -63,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--state-dir", type=Path, help="interactive journal directory")
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     _spores.add_dispatch(commands)
+    _jobs.add_jobs(commands)
     for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     pace_cli.add_parsers(commands, config_home)
@@ -140,6 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         "dispatch": lambda: _spores.run_dispatch(args),
         "spore": lambda: _spores.run_spore(args),
+        "job": lambda: _jobs.run_job_command(args),
         "resources": lambda: resource_cli.run(args),
         "usage": lambda: usage_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),

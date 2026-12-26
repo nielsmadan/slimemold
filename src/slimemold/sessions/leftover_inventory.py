@@ -18,7 +18,7 @@ from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_vers
 def inspect(
     directory: Path, store: Path, now: int, *, scratch_dir: Path | None = None
 ) -> dict[str, object]:
-    dispatch = read_snapshot(directory.parent, scratch_dir=scratch_dir)
+    dispatch = read_snapshot(directory.parent, scratch_dir=scratch_dir, include_jobs=True)
     if dispatch is None:
         return report("partial", {"dispatch_snapshot_unavailable"})
     return inspect_inventory(directory, store, now, dispatch, scratch_dir=scratch_dir)

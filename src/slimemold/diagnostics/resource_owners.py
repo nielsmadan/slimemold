@@ -71,7 +71,7 @@ def read_inventory(directory: Path, store: Path) -> tuple[Inventory | None, tupl
         source, bindings = snapshot_bindings(store)
     except (OSError, TypeError, ValueError, OverflowError, sqlite3.Error):
         return None, ("binding_snapshot_unavailable",)
-    dispatch = read_snapshot(directory.parent)
+    dispatch = read_snapshot(directory.parent, include_jobs=True)
     if dispatch is None:
         return None, ("dispatch_snapshot_unavailable",)
     try:

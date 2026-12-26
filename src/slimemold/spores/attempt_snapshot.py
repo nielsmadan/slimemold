@@ -2,7 +2,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,7 +21,7 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import failed_start, retirement_record
+from slimemold.spores import failed_start, job_links, retirement_record
 from slimemold.spores.attempt_members import PinnedLaunch, has_ownership_tables, stored
 from slimemold.spores.dispatch import NAME, checked_id
 
@@ -200,7 +200,17 @@ def failed_projection(
     return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
 
 
-def inventory(db: sqlite3.Connection) -> list[JSON]:
+def _attempt_rows(
+    db: sqlite3.Connection, jobs: Mapping[str, job_links.JobLink], *, include_jobs: bool
+) -> list[tuple[str, str, str, str]]:
+    rows: list[tuple[str, str, str, str]] = db.execute(
+        "SELECT a.attempt_id,r.project,r.task,r.lead FROM attempts a "
+        "JOIN requests r USING(receipt) ORDER BY a.attempt_id"
+    ).fetchall()
+    return [row for row in rows if include_jobs or row[0] not in jobs]
+
+
+def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
@@ -214,6 +224,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         if any(name.startswith("attempt_") for name in tables):
             raise ValueError("dispatch attempts table is missing")
         return []
+    jobs = job_links.all_links(db)
     starts = (
         {
             attempt: (agent, harness, marker)
@@ -254,10 +265,8 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
         else set()
     )
     result: list[JSON] = []
-    for attempt, project, task, lead in db.execute(
-        "SELECT a.attempt_id,r.project,r.task,r.lead FROM attempts a "
-        "JOIN requests r USING(receipt) ORDER BY a.attempt_id"
-    ):
+    for attempt, project, task, lead in _attempt_rows(db, jobs, include_jobs=include_jobs):
+        link = jobs.get(attempt)
         checked_id(attempt, "attempt ID")
         if not valid_name(project) or not valid_name(task) or not valid_name(lead):
             raise ValueError("invalid dispatch task identity")
@@ -292,6 +301,7 @@ def inventory(db: sqlite3.Connection) -> list[JSON]:
             "members": members(launch) if launch else {},
             "pulls": pulls.get(attempt, []),
             "dropped": attempt in drops,
+            **({"job": link.job} if link is not None else {}),
             **({"finish_receipt": finish} if finish is not None else {}),
             **failed_projection(db, attempt, launch, failed.get(attempt)),
             **retirement_projection(retirements.get(attempt), state, launch, sid),
@@ -338,11 +348,13 @@ def snapshot_query[T](
     return source, result
 
 
-def read_snapshot(directory: Path, *, scratch_dir: Path | None = None) -> Snapshot | None:
+def read_snapshot(
+    directory: Path, *, scratch_dir: Path | None = None, include_jobs: bool = False
+) -> Snapshot | None:
     try:
         source, attempts = snapshot_query(
             directory / NAME,
-            lambda db: inventory(db) if db is not None else [],
+            lambda db: inventory(db, include_jobs=include_jobs) if db is not None else [],
             scratch_dir=scratch_dir,
         )
         return {"version": token(source), "attempts": attempts}

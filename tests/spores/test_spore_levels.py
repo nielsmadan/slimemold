@@ -382,3 +382,79 @@ def test_competing_level_requests_use_one_choice(tmp_path: Path) -> None:
         results = list(pool.map(submit, PROFILES))
     assert results == [results[0]] * len(PROFILES)
     assert results[0]["profile"] == PROFILES[results[0]["subscription"]]
+
+
+def test_selector_excludes_harnesses_and_raises_plain_value_error_when_empty(fleet: Path) -> None:
+    config = fleet / "config/slimemold"
+    select = spore_levels.selector(
+        config,
+        fleet / "clock",
+        "mid",
+        "normal",
+        NOW,
+        exclude_harnesses={"antigravity"},
+    )
+    assert select(None).profile == "oak"
+    assert spore_levels.usable_for_level(fleet / "agents", "mid", {"antigravity"}) == {
+        "openai": "oak",
+        "anthropic": "spruce",
+    }
+
+    (fleet / "agents/spores/levels.toml").write_text('[agy_only]\ngoogle = "maple"\n')
+    empty_select = spore_levels.selector(
+        config,
+        fleet / "clock",
+        "agy_only",
+        "normal",
+        NOW,
+        exclude_harnesses={"antigravity"},
+    )
+    with pytest.raises(ValueError, match="antigravity") as exc_info:
+        empty_select(None)
+    assert type(exc_info.value) is ValueError
+    assert not isinstance(exc_info.value, spore_levels.Deferred)
+
+
+def test_selector_account_home_previous_excluded_and_check_profile(
+    fleet: Path, figures: dict[str, Standing]
+) -> None:
+    config = fleet / "config/slimemold"
+    (config / "config.toml").write_text(
+        'agents_dir = "~/agents"\nprompt_dir = "prompts"\nwrapper_dir = "bin"\n'
+        'bellhop_config = "bellhop.toml"\ndefault_cwd = "work"\n[homes]\n'
+    )
+    figures["google"] = figure("google", 25)
+    figures["openai"] = figure("openai", 24)
+    figures["anthropic"] = figure("anthropic", 22)
+    checked: list[str] = []
+
+    select = spore_levels.selector(
+        config,
+        fleet / "clock",
+        "mid",
+        "normal",
+        NOW,
+        check_profile=checked.append,
+        exclude_harnesses={"antigravity"},
+        account_home=fleet,
+    )
+    choice = select("google")
+    assert choice.subscription == "openai"
+    assert choice.profile == "oak"
+    assert checked == ["oak"]
+
+    def reject(_profile: str) -> None:
+        raise ValueError("missing repository")
+
+    failing_select = spore_levels.selector(
+        config,
+        fleet / "clock",
+        "mid",
+        "normal",
+        NOW,
+        check_profile=reject,
+        exclude_harnesses={"antigravity"},
+        account_home=fleet,
+    )
+    with pytest.raises(ValueError, match="missing repository"):
+        failing_select("google")

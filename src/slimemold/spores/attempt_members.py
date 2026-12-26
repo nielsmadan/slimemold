@@ -18,7 +18,7 @@ from slimemold.runtime.leftover_sessions import (
     positive_int,
 )
 from slimemold.runtime.self_exit import Process, processes
-from slimemold.spores.dispatch import checked_id, transaction
+from slimemold.spores.dispatch import checked_id, table_exists, transaction
 
 LAUNCHES = """
 CREATE TABLE attempt_launches (
@@ -203,3 +203,15 @@ def pin_launch(
             [(attempt_id, *pin) for pin in launch.processes],
         )
         return launch
+
+
+def other_process_generations(db: sqlite3.Connection, attempt_id: str) -> list[tuple[int, int]]:
+    others: list[tuple[int, int]] = []
+    for table_name in ("attempt_processes", "attempt_roots", "attempt_sandbox_wrappers"):
+        if table_exists(db, table_name):
+            rows = db.execute(
+                f"SELECT pid, started_at FROM {table_name} WHERE attempt_id != ?",  # noqa: S608
+                (attempt_id,),
+            ).fetchall()
+            others.extend((int(pid), int(started)) for pid, started in rows)
+    return others

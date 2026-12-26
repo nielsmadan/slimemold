@@ -287,7 +287,12 @@ def test_session_moves_while_finish_waits_for_a_database_lock(
 
     @contextmanager
     def contend(
-        directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
+        directory: Path,
+        *,
+        initialize: bool,
+        timeout: float = 5.0,
+        exclusive: bool = False,
+        read_only: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         nonlocal contended
         if evidence_checked and not contended:
@@ -296,7 +301,11 @@ def test_session_moves_while_finish_waits_for_a_database_lock(
                 peer.execute("SELECT receipt FROM requests").fetchall()
                 try:
                     with transaction(
-                        directory, initialize=initialize, timeout=timeout, exclusive=exclusive
+                        directory,
+                        initialize=initialize,
+                        timeout=timeout,
+                        exclusive=exclusive,
+                        read_only=read_only,
                     ) as db:
                         yield db
                 except sqlite3.OperationalError as exc:
@@ -306,7 +315,11 @@ def test_session_moves_while_finish_waits_for_a_database_lock(
                     raise
         else:
             with transaction(
-                directory, initialize=initialize, timeout=timeout, exclusive=exclusive
+                directory,
+                initialize=initialize,
+                timeout=timeout,
+                exclusive=exclusive,
+                read_only=read_only,
             ) as db:
                 yield db
 
@@ -340,10 +353,19 @@ def test_finish_times_out_without_repeated_session_checks_while_a_reader_holds_t
 
         @contextmanager
         def short_wait(
-            directory: Path, *, initialize: bool, timeout: float = 5.0, exclusive: bool = False
+            directory: Path,
+            *,
+            initialize: bool,
+            timeout: float = 5.0,
+            exclusive: bool = False,
+            read_only: bool = False,
         ) -> Iterator[sqlite3.Connection]:
             with transaction(
-                directory, initialize=initialize, timeout=min(timeout, 0.05), exclusive=exclusive
+                directory,
+                initialize=initialize,
+                timeout=min(timeout, 0.05),
+                exclusive=exclusive,
+                read_only=read_only,
             ) as db:
                 yield db
 

@@ -31,11 +31,11 @@ from slimemold.runtime.layout import (
     with_approval,
 )
 from slimemold.scheduler.clock_io import JSON, child_environment
-from slimemold.spores import spore_sandbox
+from slimemold.spores import job_links, spore_sandbox
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
-from slimemold.spores.dispatch import Request
+from slimemold.spores.dispatch import NAME, Request, transaction
 from slimemold.spores.dispatch_observation import read_report
 from slimemold.spores.origin_observer import OriginObserver, OriginProgram
 
@@ -43,7 +43,7 @@ PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
 
 
-def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
+def configured_runtime_path(config: Path, env: Mapping[str, str]) -> Path:
     value = env.get("BELLHOP_RUNTIME_DIR")
     if not value:
         try:
@@ -53,7 +53,11 @@ def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
         value = configured.get("runtime_dir", f"/tmp/bellhop-{os.getuid()}")  # noqa: S108
     if not isinstance(value, str) or not Path(value).is_absolute():
         raise ValueError("expected an absolute Bellhop runtime directory")
-    path = Path(value)
+    return Path(value)
+
+
+def runtime_directory(config: Path, env: Mapping[str, str]) -> Path:
+    path = configured_runtime_path(config, env)
     path.mkdir(mode=PRIVATE_MODE, exist_ok=True)
     info = path.lstat()
     if (
@@ -151,8 +155,15 @@ def configured_wrapper(settings: Settings, harness: str) -> Path:
     return wrapper
 
 
-def prepare_role(directory: Path, root: Path, name: str, checkout: Path | None = None) -> Path:
-    layers = with_approval(root, (Path("AGENTS.md"), Path("spores/AGENTS.md")))
+def prepare_role(
+    directory: Path,
+    root: Path,
+    name: str,
+    checkout: Path | None = None,
+    *,
+    role_file: Path = Path("spores/AGENTS.md"),
+) -> Path:
+    layers = with_approval(root, (Path("AGENTS.md"), role_file))
     prompt = "\n\n".join(f"# {path}\n\n{read_source(root / path).rstrip()}" for path in layers)
     if checkout is not None:
         prompt += (
@@ -213,35 +224,72 @@ def require_native_start(settings: Settings) -> None:
 type Spawner = type[CodexSpawner | PiSpawner | ClaudeSpawner]
 
 
+def socket_name_for(harness: str, attempt: str, name: str) -> str:
+    match harness:
+        case "codex":
+            return f"codex-{name}-{attempt[:8]}.tmux"
+        case "pi":
+            return terminal_socket_name(name)
+        case "claude":
+            return claude_socket_name(name)
+        case "antigravity":
+            return f"agy-{attempt}.tmux"
+        case _:
+            raise ValueError(f"unsupported spore start harness: {harness}")
+
+
 def terminal_for(
     harness: str, attempt: str, name: str, settings: Settings
 ) -> tuple[Spawner | None, str]:
     match harness:
         case "codex":
-            return CodexSpawner, f"codex-{name}-{attempt[:8]}.tmux"
+            return CodexSpawner, socket_name_for(harness, attempt, name)
         case "pi":
-            return PiSpawner, terminal_socket_name(name)
+            return PiSpawner, socket_name_for(harness, attempt, name)
         case "claude":
-            return ClaudeSpawner, claude_socket_name(name)
+            return ClaudeSpawner, socket_name_for(harness, attempt, name)
         case "antigravity":
             require_native_start(settings)
-            return None, f"agy-{attempt}.tmux"
+            return None, socket_name_for(harness, attempt, name)
         case _:
             raise ValueError(f"unsupported spore start harness: {harness}")
 
 
-def launcher_for(
-    directory: Path, env: Mapping[str, str], request: Request, attempt: str
+def launcher_for(  # noqa: PLR0913
+    directory: Path,
+    env: Mapping[str, str],
+    request: Request,
+    attempt: str,
+    *,
+    config_home: Path | None = None,
+    config_dir: Path | None = None,
 ) -> FleetLauncher:
-    config_home = Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    resolved_config_home = (
+        config_home
+        if config_home is not None
+        else Path(env.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    )
+    resolved_config_dir = (
+        config_dir if config_dir is not None else resolved_config_home / "slimemold"
+    )
     account = service_policy.account_home(env)
-    settings = load_settings(config_home / "slimemold/config.toml", account_home=account)
-    bellhop_config = config_home / "bellhop/config.toml"
+    settings = load_settings(resolved_config_dir / "config.toml", account_home=account)
+    bellhop_config = (
+        settings.bellhop_config
+        if config_dir is not None and config_dir != resolved_config_home / "slimemold"
+        else resolved_config_home / "bellhop/config.toml"
+    )
     if bellhop_config.resolve() != settings.bellhop_config.resolve():
         raise ValueError("bellhop_config does not match the current bellhop instance")
     root = settings.agents_dir
-    out = provider_record.load(config_home / "slimemold").active(time.time())
+    is_job = False
+    if (directory / NAME).exists(follow_symlinks=False):
+        with transaction(directory, initialize=False, read_only=True) as db:
+            is_job = job_links.link_for_attempt(db, attempt) is not None
+    out = provider_record.load(resolved_config_dir).active(time.time())
     profile = usable_profile(root, request.profile, out)
+    if is_job and profile.harness == "antigravity":
+        raise ValueError("job attempts cannot use the antigravity harness")
     harness = profile.harness
     name = f"spore-{attempt}"
     spawner, socket_name = terminal_for(harness, attempt, name, settings)
@@ -274,7 +322,13 @@ def launcher_for(
         managed = worker.launcher(sys.executable, harness) if worker is not None else None
         cwd = worker.checkout.path if worker is not None else settings.default_cwd
         spawn = spawner(directory, cwd, launch_env, managed=managed)
-    role = prepare_role(directory, root, name, worker.checkout.path if worker is not None else None)
+    role = prepare_role(
+        directory,
+        root,
+        name,
+        worker.checkout.path if worker is not None else None,
+        role_file=Path("jobs/AGENTS.md") if is_job else Path("spores/AGENTS.md"),
+    )
     relay = export_relay(role, launch_env) if harness == "claude" else None
     return FleetLauncher(
         {request.profile: profile},

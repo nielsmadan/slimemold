@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from slimemold.reviews.claims import parse
+from slimemold.spores import job_links
 from slimemold.spores.attempt_drop import lead_writer
 from slimemold.spores.attempt_finish import Completion, Diagnosis, PullRequests, Task
 from slimemold.spores.attempt_pulls import SCHEMA as PULLS
@@ -71,6 +72,8 @@ def ready_task(db: sqlite3.Connection, attempt: str, lead: str) -> Task:
 def ready_task_session(
     db: sqlite3.Connection, attempt: str, lead: str, *, action: str
 ) -> tuple[Task, str]:
+    if job_links.link_for_attempt(db, attempt) is not None:
+        raise ValueError(f"job attempts cannot be used with spore {action}")
     if not exists(db, "attempt_readiness"):
         raise ValueError("expected a ready dispatch attempt")
     row = db.execute(

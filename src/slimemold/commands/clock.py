@@ -26,6 +26,7 @@ from slimemold.diagnostics.alerts import (
 from slimemold.fleet_cycle import (
     restart_record,
 )
+from slimemold.jobs import scheduler as jobs_scheduler
 from slimemold.providers import pace, pace_config, pace_move, pace_notices
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import STDOUT, Sink, printable, render, stamp
@@ -89,7 +90,22 @@ def run_tick(
         automatic=automatic,
         attached=_common.attached_lookup(paths),
     )
-    return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
+    code = tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
+    if settings is not None:
+        try:
+            jobs_scheduler.tick_jobs(
+                config,
+                paths.state_dir,
+                env=paths.env,
+                account_home=paths.home,
+                as_clock=policy is not None,
+                apply=args.apply,
+                alert_command=paths.alert_command,
+                sink=sink,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _common.to_stderr(json.dumps(_common.error_event("jobs", exc)))
+    return code
 
 
 def run_nudge(
@@ -212,6 +228,38 @@ def service_usage(paths: _common.ClockPaths) -> None:
         _common.to_stderr(json.dumps(_common.error_event("pace", exc)))
 
 
+def _recover_job_watchers(
+    paths: _common.ClockPaths, config: Path | None, *, as_clock: bool
+) -> None:
+    try:
+        target = _common.service_paths(paths) if as_clock else paths
+        jobs_scheduler.recover_orphaned_watchers(
+            target.state_dir,
+            config,
+            env=target.env,
+            as_clock=as_clock,
+            apply=True,
+            config_dir=target.config_home / "slimemold",
+            alert_command=target.alert_command,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _common.to_stderr(json.dumps(_common.error_event("job-recover", exc)))
+
+
+def _handle_clock_pause(
+    args: argparse.Namespace,
+    paths: _common.ClockPaths,
+    policy: service_policy.ClockPolicy,
+    store: Path,
+    decision: service_policy.StartDecision,
+) -> None:
+    _common.report_pause(args.command, store, decision, apply=args.apply)
+    if args.command == "tick" and args.apply:
+        _recover_job_watchers(paths, args.config, as_clock=args.as_clock)
+    if decision.decision == "paused" and args.command == "tick" and args.apply:
+        _cycle.serve_cycle_request(policy, store)
+
+
 def run_clock(args: argparse.Namespace) -> int:
     paths = _common.clock_paths(args)
     store = paths.state_dir / NAME
@@ -226,9 +274,7 @@ def run_clock(args: argparse.Namespace) -> int:
         else:
             decision = service_policy.pause_decision(policy.pause_marker)
             if decision.decision != "allowed":
-                _common.report_pause(args.command, store, decision, apply=args.apply)
-                if decision.decision == "paused" and args.command == "tick" and args.apply:
-                    _cycle.serve_cycle_request(policy, store)
+                _handle_clock_pause(args, paths, policy, store, decision)
                 return 0
         try:
             paths = _common.service_paths(paths)

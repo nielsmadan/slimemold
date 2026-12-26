@@ -11,6 +11,7 @@
     "providers",
     "reviews",
     "diagnostics",
+    "jobs",
     "commands"
   ],
   "adapter_subfolders": [
@@ -581,6 +582,15 @@
       "providers",
       "reviews"
     ],
+    "jobs": [
+      "runtime",
+      "scheduler",
+      "config",
+      "spores",
+      "sessions",
+      "fleet_cycle",
+      "diagnostics"
+    ],
     "commands": [
       "runtime",
       "scheduler",
@@ -591,7 +601,8 @@
       "fleet_cycle",
       "providers",
       "reviews",
-      "diagnostics"
+      "diagnostics",
+      "jobs"
     ]
   },
   "allowed_exceptions": [

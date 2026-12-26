@@ -59,6 +59,7 @@ from slimemold.diagnostics.health import (
 from slimemold.fleet_cycle import (
     cycle_record,
 )
+from slimemold.jobs import alerts as jobs_alerts
 from slimemold.providers import (
     pace,
     pace_config,
@@ -429,7 +430,8 @@ def deliver_alerts(paths: _common.ClockPaths, store: Path, faults: list[Alert]) 
         return
     if after is None:
         save_position(position, latest_seq(store))
-        deliver_pace_alerts(paths, room, BATCH, deadline)
+        slots = deliver_pace_alerts(paths, room, BATCH, deadline)
+        _deliver_job_alerts(paths, room, slots, deadline, faults)
         return
     top = latest_seq(store)
     page = finished_after(store, after)
@@ -451,10 +453,12 @@ def deliver_alerts(paths: _common.ClockPaths, store: Path, faults: list[Alert]) 
     end = max([after, *seen, *(alert.through for alert in due)])
     if len(due) <= BATCH and end > after:
         save_position(position, end)
+    slots = 0
     if len(due) < BATCH:
         slots = deliver_pace_alerts(paths, room, BATCH - len(due), deadline)
         if slots:
-            deliver_leftover_alerts(paths, room, slots, deadline, faults)
+            slots = deliver_leftover_alerts(paths, room, slots, deadline, faults)
+    _deliver_job_alerts(paths, room, slots, deadline, faults)
 
 
 def deliver_pace_alerts(paths: _common.ClockPaths, room: str, slots: int, deadline: float) -> int:
@@ -476,14 +480,15 @@ def deliver_pace_alerts(paths: _common.ClockPaths, room: str, slots: int, deadli
 
 def deliver_leftover_alerts(
     paths: _common.ClockPaths, room: str, slots: int, deadline: float, faults: list[Alert]
-) -> None:
-    if not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_alerts.CONFIG):
-        return
-    if service_policy.installed_start_decision().decision != "allowed":
-        return
+) -> int:
+    if (
+        not leftover_alerts.enabled(paths.config_home / "slimemold" / leftover_alerts.CONFIG)
+        or service_policy.installed_start_decision().decision != "allowed"
+    ):
+        return slots
     timeout = min(leftover_alerts.SCAN_TIMEOUT, alert_time_left(deadline))
     if timeout <= 0:
-        return
+        return 0
     try:
         report = leftover_alerts.observe(
             paths.state_dir / "launches", binding_store(paths.env), paths.env, timeout
@@ -500,7 +505,7 @@ def deliver_leftover_alerts(
         paths, room, report, deadline, faults, complete=candidates is not None
     )
     if candidates is None:
-        return
+        return slots
     state = paths.state_dir / leftover_alerts.STATE
     handled = leftover_alerts.load_handled(state)
     new = [candidate for candidate in candidates if candidate.key not in handled]
@@ -509,13 +514,37 @@ def deliver_leftover_alerts(
         if len(handled) >= leftover_alerts.MAX_KEYS:
             raise ValueError("leftover alert state is full; kept existing keys")
         if service_policy.installed_start_decision().decision != "allowed":
-            return
+            return slots
         timeout = alert_time_left(deadline)
         if timeout <= 0:
-            return
+            return 0
         deliver_one_alert(paths, room, alert, timeout=timeout)
         handled.add(alert.key)
         leftover_alerts.save_handled(state, handled)
+        slots -= 1
+    return slots
+
+
+def _deliver_job_alerts(
+    paths: _common.ClockPaths,
+    room: str,
+    slots: int,
+    deadline: float,
+    faults: list[Alert],
+) -> None:
+    try:
+        jobs_alerts.deliver_pending(
+            paths.state_dir,
+            room=room,
+            env=paths.env,
+            alert_command=paths.alert_command,
+            slots=slots,
+            deadline=deadline,
+            faults=faults,
+            now=int(time.time()),
+        )
+    except (*STORE_ERRORS, subprocess.SubprocessError, RuntimeError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("job-alert", exc)))
 
 
 def deliver_leftover_coverage(  # noqa: PLR0913
