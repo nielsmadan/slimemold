@@ -657,6 +657,67 @@ def test_clock_retries_source_gaps_in_saved_usage(
     assert tick(180) == ("done" if recover else "throttled")
 
 
+@pytest.mark.parametrize("dirty_claude_tokens", [150, 250, 300])
+def test_refresh_preserves_clean_harness_when_source_gaps_alternate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dirty_claude_tokens: int,
+) -> None:
+    now = datetime(2026, 3, 30, 7, 0, tzinfo=BERLIN)
+    state = tmp_path / "state"
+    rl = tmp_path / "rl"
+    cfg = _write_config(tmp_path / "cfg/usage.toml", rl_path=rl)
+    args = ["--config", str(cfg), "--state-dir", str(state), "--json"]
+    run = usage_cli.run
+    monkeypatch.setattr(usage_cli, "run", lambda args: run(args, now=lambda: now))
+
+    def refresh(gapped_harness: str, claude_tokens: int, ag_tokens: int) -> dict[str, object]:
+        doc = _sample_daily_export()
+        coverage = doc["coverage"]
+        totals = doc["totals"]
+        assert isinstance(coverage, list) and isinstance(totals, list)
+        antigravity, claude = coverage
+        antigravity.update(complete=True, reason=None, day_missing_usage=0, gaps={})
+        gapped = antigravity if gapped_harness == "antigravity" else claude
+        gapped.update(complete=False, reason="source_changed", gaps={"source_changed": 1})
+        totals[0]["input"] = claude_tokens
+        totals.append({**totals[0], "harness": "antigravity", "input": ag_tokens})
+        _write_fake_rl(rl, f"import json; print(json.dumps({doc!r}))")
+        assert main(["usage", "refresh", *args]) == 0
+        capsys.readouterr()
+        assert main(["usage", "report", *args]) == 0
+        report: dict[str, object] = json.loads(capsys.readouterr().out)
+        return report
+
+    first = refresh("antigravity", 250, 100)
+    first_coverage = first["coverage"]
+    assert isinstance(first_coverage, list)
+    assert [(c["harness"], c["reason"]) for c in first_coverage] == [
+        ("antigravity", "source_changed"),
+        ("claude", None),
+    ]
+
+    second = refresh("claude", dirty_claude_tokens, 80)
+    second_rows = second["rows"]
+    assert isinstance(second_rows, list)
+    assert [(r["harness"], r["input"]) for r in second_rows] == [
+        ("antigravity", 80),
+        ("claude", 250),
+    ]
+    assert second["coverage"] == [
+        {**first_coverage[0], "complete": True, "reason": None},
+        first_coverage[1],
+    ]
+    assert second["warnings"] == []
+    assert (
+        schedule_refresh_with(
+            cfg, state, home=tmp_path, env={}, now=now, spawner=lambda _argv, _env: None
+        )
+        == "done"
+    )
+
+
 def test_as_clock_pause_marker_hides_report_and_skips_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

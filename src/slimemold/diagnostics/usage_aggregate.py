@@ -512,6 +512,7 @@ def merge_day(
     kept_coverage: list[dict[str, object]] = []
     incomplete_days: set[str] = set()
     incoming_rows = projection.rows
+    incoming_coverage = projection.coverage
     if (
         previous is not None
         and is_valid_saved_report(previous)
@@ -526,10 +527,24 @@ def merge_day(
             c["harness"] for c in projection.coverage if c["reason"] in SOURCE_GAP_REASONS
         }
         if source_gap_harnesses:
+            clean_coverage = [
+                c
+                for c in previous["coverage"]
+                if c["day"] == projection.day
+                and c["harness"] in source_gap_harnesses
+                and c["reason"] not in SOURCE_GAP_REASONS
+            ]
+            clean_harnesses = {c["harness"] for c in clean_coverage}
+            kept_coverage.extend(clean_coverage)
+            incoming_coverage = [
+                c for c in incoming_coverage if c["harness"] not in clean_harnesses
+            ]
             prior_rows = [r for r in previous["rows"] if r["day"] == projection.day]
             prior_totals = _token_totals_by_harness(prior_rows)
             new_totals = _token_totals_by_harness(incoming_rows)
-            keep_harnesses = {h for h in source_gap_harnesses if prior_totals[h] > new_totals[h]}
+            keep_harnesses = clean_harnesses | {
+                h for h in source_gap_harnesses if prior_totals[h] > new_totals[h]
+            }
             kept_rows.extend(r for r in prior_rows if r["harness"] in keep_harnesses)
             incoming_rows = [r for r in incoming_rows if r["harness"] not in keep_harnesses]
             if keep_harnesses:
@@ -541,7 +556,7 @@ def merge_day(
     days = sorted([*retained_days, projection.day])
     rows = sorted([*kept_rows, *incoming_rows], key=_row_sort_key)
     coverage = sorted(
-        [*kept_coverage, *projection.coverage],
+        [*kept_coverage, *incoming_coverage],
         key=lambda c: (str(c["day"]), str(c["harness"])),
     )
     stale = yesterday not in days

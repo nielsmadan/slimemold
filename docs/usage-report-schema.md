@@ -125,7 +125,7 @@ Each entry in `coverage` describes one `(day, harness)`:
 
 The report's `complete` field reflects gaps and missing figures dated to the requested day. A positive `gaps.source_unavailable` or `gaps.source_changed` count in Ringleader's coverage makes the harness incomplete regardless of the gap's date or the value of `day_complete`. If both counts are positive, the report uses `source_unavailable`. For an export that omits `gaps`, coverage is derived from the existing day fields and reason.
 
-When a refresh reports either source gap, its coverage entry describes the latest read. Rows can come from an earlier read of the same harness and day if that read measured more tokens across the four token columns.
+When a refresh reports either source gap, any earlier read of the same harness and day without a source gap supplies both the rows and coverage. When both reads have a source gap, the report uses the latest coverage and keeps the earlier rows only if they measured more tokens across the four token columns. A read without a source gap replaces both the rows and coverage.
 
 ### Fixed `coverage[].reason` vocabulary
 
