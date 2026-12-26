@@ -556,15 +556,17 @@ def test_list_covers_old_rows_all_outcomes_and_omits_sensitive_fields(tmp_path: 
         "SECRET_BRIEF_",
         "SECRET_CHALLENGE_",
         "SECRET_TOKEN_",
-        "91234",
-        "91235",
-        "92345",
-        "93456",
-        "94567",
-        "95678",
-        "96789",
     ):
         assert forbidden not in serialized
+    # Random ids can contain a pid's digits by chance, so they are left out of this search.
+    without_ids = json.dumps(
+        [
+            {key: value for key, value in row.items() if key not in ("receipt", "attempt")}
+            for row in doc["dispatches"]
+        ]
+    )
+    for pid in (91234, 91235, 92345, 93456, 94567, 95678, 96789):
+        assert str(pid) not in without_ids
 
     by_task = {row["task"]: row for row in doc["dispatches"]}
     assert by_task["old-task"] == {
