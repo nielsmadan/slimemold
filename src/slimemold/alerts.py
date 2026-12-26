@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -63,17 +64,27 @@ def load_room(path: Path) -> str | None:
     return room
 
 
+class DamagedPosition(ValueError):
+    def __init__(self, message: str, key: str) -> None:
+        super().__init__(message)
+        self.key = key
+
+
 def load_position(path: Path) -> int | None:
     try:
-        text = path.read_text()
+        raw = path.read_bytes()
     except FileNotFoundError:
         return None
     try:
-        after = json.loads(text)["after"]
-    except (ValueError, KeyError, TypeError):
+        after = json.loads(raw.decode("utf-8"))["after"]
+    except (ValueError, KeyError, TypeError, RecursionError):
         after = None
     if type(after) is not int:
-        raise ValueError(f"{path}: unreadable alert position; nothing sent and the file left alone")
+        sample = f"{path.stat().st_mtime_ns}:".encode() + raw
+        token = hashlib.sha256(sample).hexdigest()[:32]
+        raise DamagedPosition(
+            f"{path}: unreadable alert position", f"slimemold-alerts-reset-{token}"
+        )
     return after
 
 
@@ -88,6 +99,15 @@ class Alert:
     key: str
     text: str
     through: int
+
+
+def reset_alert(key: str, after: int) -> Alert:
+    return Alert(
+        key,
+        "The clock's alert position (alerts.json) was damaged and has been reset. "
+        "Failures from just before may not have been reported.",
+        after,
+    )
 
 
 def failed_run(job: str, at: int, exit: int, error: str | None) -> str:

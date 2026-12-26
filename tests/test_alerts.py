@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import subprocess
 from dataclasses import replace
@@ -9,6 +10,7 @@ import pytest
 from slimemold.alerts import (
     CLEANUP_TIMEOUT,
     Alert,
+    DamagedPosition,
     Retained,
     alerts,
     forced_alerts,
@@ -284,13 +286,36 @@ def test_a_saved_position_is_read_back_and_a_missing_one_is_none(tmp_path: Path)
     assert load_position(path) == 7
 
 
-@pytest.mark.parametrize("text", ["", '{"after": 1', "[]", '{"after": "7"}', '{"after": true}'])
-def test_a_damaged_position_is_an_error_and_is_left_alone(text: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b'{"after": 1',
+        b"\xff\xfe",
+        b"{}",
+        b"[]",
+        b'{"after": "7"}',
+        b'{"after": true}',
+        b"[" * 2000 + b"]" * 2000,
+    ],
+)
+def test_a_damaged_position_raises_with_a_key_from_its_bytes_and_mtime(
+    raw: bytes, tmp_path: Path
+) -> None:
     path = tmp_path / "alerts.json"
-    path.write_text(text)
-    with pytest.raises(ValueError, match="unreadable alert position"):
+    path.write_bytes(raw)
+    with pytest.raises(DamagedPosition, match="unreadable alert position") as first:
         load_position(path)
-    assert path.read_text() == text
+    with pytest.raises(DamagedPosition) as repeat:
+        load_position(path)
+    assert first.value.key.startswith("slimemold-alerts-reset-")
+    assert repeat.value.key == first.value.key
+    assert path.read_bytes() == raw
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+    with pytest.raises(DamagedPosition) as redamaged:
+        load_position(path)
+    assert redamaged.value.key != first.value.key
 
 
 def test_only_an_ok_reply_with_exit_zero_counts_as_sent() -> None:

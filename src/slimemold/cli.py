@@ -96,12 +96,14 @@ from slimemold.alerts import (
     CLEANUP_TIMEOUT,
     SEND_TIMEOUT,
     Alert,
+    DamagedPosition,
     Retained,
     SenderConfigurationError,
     alerts,
     forced_alerts,
     load_position,
     load_room,
+    reset_alert,
     save_position,
     send,
 )
@@ -1308,7 +1310,15 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     if room is None:
         position.unlink(missing_ok=True)
         return
-    after = load_position(position)
+    try:
+        after = load_position(position)
+    except DamagedPosition as exc:
+        top = latest_seq(store)
+        alert = reset_alert(exc.key, top)
+        faults.append(alert)
+        deliver_one_alert(paths, room, alert, timeout=alert_time_left(deadline))
+        save_position(position, top)
+        return
     if after is None:
         save_position(position, latest_seq(store))
         return
