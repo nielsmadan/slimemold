@@ -1,7 +1,8 @@
+import os
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
 
 from slimemold import session_capture, terminal
 from slimemold.session_capture import (
@@ -12,7 +13,6 @@ from slimemold.session_capture import (
     Reason,
     Refused,
     inside,
-    open_regular,
 )
 
 MAX_BYTES = 128 * 1024 * 1024
@@ -20,7 +20,7 @@ THINKING = ("thinking", "redacted_thinking")
 TRANSCRIPT_MESSAGE = "the session has no usable transcript in the Claude home"
 
 
-def transcript_file(live: Live, home: Path) -> tuple[Path, BinaryIO]:
+def transcript_path(live: Live, home: Path) -> Path:
     name = f"{live.session_id}.jsonl"
     reported = live.transcript
     if reported is None:
@@ -28,13 +28,15 @@ def transcript_file(live: Live, home: Path) -> tuple[Path, BinaryIO]:
     try:
         path = reported.resolve(strict=True)
         if not (
-            reported.is_absolute() and reported.name == name == path.name and inside(path, home)
+            reported.is_absolute()
+            and reported.name == name == path.name
+            and inside(path, home)
+            and stat.S_ISREG(os.lstat(path).st_mode)
         ):
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
-        source = open_regular(path)
     except (OSError, ValueError):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
-    return path, source
+    return path
 
 
 def block_ids(message: terminal.Record, kind: str, key: str) -> set[str]:
@@ -97,13 +99,14 @@ class Turns:
         return last.cut
 
 
-def capture(
+def capture(  # noqa: PLR0913
     agent: str,
     parent: Path,
     homes: Mapping[str, Path],
     *,
     env: Mapping[str, str],
     run: terminal.Run,
+    allow: Callable[[str, Path], None],
 ) -> Capture:
     harness = Harness(
         name="claude",
@@ -111,7 +114,7 @@ def capture(
         transcript_message=TRANSCRIPT_MESSAGE,
         require_transcript_path=True,
         max_bytes=MAX_BYTES,
-        open_transcript=transcript_file,
+        locate_transcript=transcript_path,
         tracker=lambda _: Turns(),
     )
-    return session_capture.capture(agent, parent, homes, harness, env=env, run=run)
+    return session_capture.capture(agent, parent, homes, harness, env=env, run=run, allow=allow)

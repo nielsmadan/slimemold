@@ -100,10 +100,10 @@ workflow call, covered by `tests/test_release.py`.
   that key.
 - Fork capture: `session_capture.py` holds the shared session verification, private directory
   creation, sealing, second look and `discard`; `claude_capture.py` (128 MiB) and `pi_capture.py`
-  (16 MiB, active branch walk over v3 entries) supply the harness-specific file lookup and cut
+  (128 MiB, active branch walk over v3 entries) supply the harness-specific file lookup and cut
   rules. Refusals never carry transcript content. The caller passes every harness home,
   Antigravity's included, and a destination whose permission bits keep other users from replacing
-  the copy.
+  the copy. The required `allow` callback runs after locating the transcript and before opening it.
 - Fork start: `fork_start.py` is `slimemold fork start`: it checks Ringleader's receipt, writes the
   notice and the record (`fork-starts/`), opens the pane and finds it again by a mark in a pane
   option. The record is written before the pane, under one lock, so a crash leads to a refusal and

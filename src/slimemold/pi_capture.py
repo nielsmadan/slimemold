@@ -1,8 +1,8 @@
 import os
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
 
 from slimemold import session_capture, terminal
 from slimemold.session_capture import (
@@ -13,10 +13,9 @@ from slimemold.session_capture import (
     Reason,
     Refused,
     inside,
-    open_regular,
 )
 
-MAX_BYTES = 16 * 1024 * 1024
+MAX_BYTES = 128 * 1024 * 1024
 SESSION_VERSION = 3
 TRANSCRIPT_MESSAGE = "the session has no usable transcript in the Pi home"
 
@@ -120,17 +119,41 @@ class Turns:
         return chosen
 
 
-def open_in_home(candidate: Path, home_real: Path) -> tuple[Path, BinaryIO]:
-    if not candidate.is_absolute() or candidate.name in ("", ".", ".."):
+def locate_in_home(candidate: Path, home_real: Path) -> Path:
+    raw = str(candidate)
+    if (
+        "\x00" in raw
+        or not candidate.is_absolute()
+        or candidate.name in ("", ".", "..")
+        or ".." in candidate.parts
+    ):
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
+    os.fsencode(raw)
+    try:
+        info = os.lstat(candidate)
+    except FileNotFoundError:
+        ancestor = candidate.parent
+        while True:
+            try:
+                os.lstat(ancestor)
+                break
+            except FileNotFoundError:
+                if ancestor == ancestor.parent:
+                    raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
+                ancestor = ancestor.parent
+        ancestor_real = ancestor.resolve(strict=True)
+        if ancestor_real.is_dir() and inside(ancestor_real, home_real):
+            raise Refused(Reason.NO_COMPLETED_TURN) from None
+        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
+    if not stat.S_ISREG(info.st_mode):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     parent_real = candidate.parent.resolve(strict=True)
     if not inside(parent_real, home_real):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
-    path = parent_real / candidate.name
-    return path, open_regular(path)
+    return parent_real / candidate.name
 
 
-def find_in_sessions(sessions: Path, suffix: str) -> Path:
+def find_in_sessions(sessions: Path, suffix: str) -> Path | None:
     found: Path | None = None
     pending = [sessions]
     while pending:
@@ -143,36 +166,42 @@ def find_in_sessions(sessions: Path, suffix: str) -> Path:
                     if found is not None:
                         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
                     found = Path(entry.path)
-    if found is None:
-        raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
     return found
 
 
-def transcript_file(live: Live, home: Path) -> tuple[Path, BinaryIO]:
+def transcript_path(live: Live, home: Path) -> Path:
     try:
         home_real = home.resolve(strict=True)
         if not home_real.is_dir():
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
         if live.transcript is not None:
-            return open_in_home(live.transcript, home_real)
+            return locate_in_home(live.transcript, home_real)
         if not live.session_id or "/" in live.session_id or "\x00" in live.session_id:
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
-        sessions = (home_real / "sessions").resolve(strict=True)
+        sessions_raw = home_real / "sessions"
+        try:
+            os.lstat(sessions_raw)
+        except FileNotFoundError:
+            raise Refused(Reason.NO_COMPLETED_TURN) from None
+        sessions = sessions_raw.resolve(strict=True)
         if not (sessions.is_dir() and inside(sessions, home_real)):
             raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE)
         found = find_in_sessions(sessions, f"_{live.session_id}.jsonl")
-        return open_in_home(found, home_real)
+        if found is None:
+            raise Refused(Reason.NO_COMPLETED_TURN)
+        return locate_in_home(found, home_real)
     except (OSError, ValueError):
         raise Refused(Reason.TRANSCRIPT_PATH, message=TRANSCRIPT_MESSAGE) from None
 
 
-def capture(
+def capture(  # noqa: PLR0913
     agent: str,
     parent: Path,
     homes: Mapping[str, Path],
     *,
     env: Mapping[str, str],
     run: terminal.Run,
+    allow: Callable[[str, Path], None],
 ) -> Capture:
     harness = Harness(
         name="pi",
@@ -180,7 +209,7 @@ def capture(
         transcript_message=TRANSCRIPT_MESSAGE,
         require_transcript_path=False,
         max_bytes=MAX_BYTES,
-        open_transcript=transcript_file,
+        locate_transcript=transcript_path,
         tracker=lambda live: Turns(live.session_id),
     )
-    return session_capture.capture(agent, parent, homes, harness, env=env, run=run)
+    return session_capture.capture(agent, parent, homes, harness, env=env, run=run, allow=allow)
