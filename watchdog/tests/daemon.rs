@@ -264,6 +264,143 @@ fn a_stale_job_and_overdue_restarts_alert_independently() {
     );
 }
 
+fn clock_report(now: i64, last_success: i64, failed_runs: &[i64]) -> Value {
+    let stopped = now - last_success > 600;
+    let failed = failed_runs.last().is_some_and(|run| *run > last_success);
+    let runs: Vec<Value> = failed_runs
+        .iter()
+        .map(|at| json!({"started_at": at, "exit": 1}))
+        .collect();
+    json!({
+        "schema_version": 1,
+        "version": "0.2.0",
+        "generated_at": now,
+        "jobs": [{
+            "name": "clock-tick",
+            "expected_interval_secs": 300,
+            "last_run_at": failed_runs.last().copied().unwrap_or(last_success).max(last_success),
+            "last_success_at": last_success,
+            "launchd_last_exit": i32::from(failed),
+            "failed_runs": runs,
+            "missed_slots": [],
+            "healthy": !stopped && !failed,
+            "reason": if stopped { json!("no successful run") } else if failed { json!("launchd reports exit 1") } else { Value::Null },
+        }]
+    })
+}
+
+fn watch(fake: &Fake, now: i64, last_success: i64, failed_runs: &[i64]) -> Verdict {
+    let report = clock_report(now, last_success, failed_runs);
+    let code = i32::from(report["jobs"][0]["healthy"] == json!(false));
+    health_report(fake, "0.2.0", &report, code);
+    step(&fake.config(), now).unwrap().verdict
+}
+
+fn alert_messages(fake: &Fake) -> Vec<String> {
+    alerts(fake)
+        .iter()
+        .map(|alert| alert["message"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const STOPPED: &str = "0.2.0: job clock-tick is unhealthy: no successful run";
+
+fn passed_deploy() -> Fake {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+    let end = DEPLOYED + DAY;
+    assert_eq!(watch(&fake, end, end - 100, &[]), Verdict::Passed);
+    fake
+}
+
+#[test]
+fn a_clock_that_stops_after_the_window_alerts_once_until_it_runs_again() {
+    let fake = passed_deploy();
+    let stopped = DEPLOYED + 3 * DAY;
+    for now in [stopped + 900, stopped + 1_200] {
+        assert_eq!(watch(&fake, now, stopped, &[]), Verdict::Passed);
+    }
+    assert_eq!(alert_messages(&fake), [STOPPED]);
+    watch(&fake, stopped + 1_500, stopped + 1_400, &[]);
+    watch(&fake, stopped + 2_400, stopped + 1_400, &[]);
+    assert_eq!(alert_messages(&fake), [STOPPED, STOPPED]);
+    assert_eq!(state(&fake).last_good.as_deref(), Some("0.2.0"));
+}
+
+#[test]
+fn a_failed_run_after_the_window_alerts() {
+    let fake = passed_deploy();
+    let now = DEPLOYED + 3 * DAY;
+    watch(&fake, now, now - 400, &[now - 100]);
+    assert_eq!(
+        alert_messages(&fake),
+        ["0.2.0: job clock-tick is unhealthy: launchd reports exit 1"]
+    );
+}
+
+#[test]
+fn an_earlier_failed_run_does_not_hide_a_clock_that_stops_in_the_window() {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    let before = [DEPLOYED - 3_600];
+    watch(&fake, DEPLOYED, DEPLOYED - 100, &before);
+    watch(&fake, DEPLOYED + 900, DEPLOYED, &before);
+    assert_eq!(alert_messages(&fake), [STOPPED]);
+}
+
+#[test]
+fn a_clock_that_goes_on_failing_does_not_alert_for_every_run() {
+    let fake = Fake::new("0.2.0");
+    fake.selfcheck("0.2.0", "selfcheck_pass", 0);
+    watch(&fake, DEPLOYED, DEPLOYED - 100, &[]);
+    let runs: Vec<i64> = (1..=20).map(|run| DEPLOYED + 300 * run).collect();
+    for count in 1..=runs.len() {
+        watch(&fake, runs[count - 1] + 10, DEPLOYED, &runs[..count]);
+    }
+    assert_eq!(
+        alert_messages(&fake),
+        [
+            format!(
+                "0.2.0: failed job runs: clock-tick exited 1 at {}; no last good version to roll back to",
+                runs[0]
+            ),
+            STOPPED.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_clock_gets_time_to_run_after_a_pause() {
+    let fake = passed_deploy();
+    let config = fake.config();
+    let paused = DEPLOYED + 3 * DAY;
+    killswitch::pause(&config, "niels", None, paused).unwrap();
+    watch(&fake, paused + 3_600, paused, &[]);
+    killswitch::resume(&config).unwrap();
+    watch(&fake, paused + 3_900, paused, &[]);
+    assert_eq!(alert_messages(&fake), Vec::<String>::new());
+    watch(&fake, paused + 4_600, paused, &[]);
+    assert_eq!(alert_messages(&fake), [STOPPED]);
+}
+
+#[test]
+fn an_undelivered_alert_is_raised_again_while_it_holds() {
+    for recovers in [false, true] {
+        let fake = passed_deploy();
+        let sender = fs::read_to_string(fake.path("alert")).unwrap();
+        fake.write_script("alert", "#!/bin/sh\nexit 1\n");
+        let stopped = DEPLOYED + 3 * DAY;
+        watch(&fake, stopped + 900, stopped, &[]);
+        fake.write_script("alert", &sender);
+        let success = if recovers { stopped + 1_100 } else { stopped };
+        watch(&fake, stopped + 1_200, success, &[]);
+        watch(&fake, stopped + 1_500, success, &[]);
+        let expected: &[&str] = if recovers { &[] } else { &[STOPPED] };
+        assert_eq!(alert_messages(&fake), expected);
+    }
+}
+
 #[test]
 fn late_health_diagnostics_do_not_erase_or_repeat_a_withheld_rollback() {
     let version = "0.2.0";

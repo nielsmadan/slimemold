@@ -31,7 +31,7 @@ pub fn run(config: &Config) -> ! {
             Err(err) => {
                 log(now, &format!("error: {err}"));
                 if let Some(failure) = error_alert(last_error.as_deref(), &err) {
-                    for line in alert(config, &failure, now) {
+                    for line in alert(config, &failure, now).log {
                         log(now, &line);
                     }
                 }
@@ -84,12 +84,15 @@ pub fn step(config: &Config, now: i64) -> Result<Report, String> {
         }
     };
     save(&locked, &locked.state, &state)?;
-    log.extend(
-        recovery
-            .iter()
-            .chain(&actions)
-            .flat_map(|action| perform(config, action, now)),
-    );
+    let performed: Vec<Performed> = recovery
+        .iter()
+        .chain(&actions)
+        .map(|action| perform(config, action, now))
+        .collect();
+    if performed.iter().any(|done| !done.delivered) {
+        save(&locked, &state, &verdict::unreported(&state, &locked.state))?;
+    }
+    log.extend(performed.into_iter().flat_map(|done| done.log));
     Ok(Report { verdict, log })
 }
 
@@ -145,17 +148,28 @@ fn health(config: &Config) -> HealthResult {
     }
 }
 
-fn perform(config: &Config, action: &Action, now: i64) -> Vec<String> {
+struct Performed {
+    log: Vec<String>,
+    delivered: bool,
+}
+
+fn perform(config: &Config, action: &Action, now: i64) -> Performed {
     match action {
-        Action::Info { message } => vec![message.clone()],
+        Action::Info { message } => Performed {
+            log: vec![message.clone()],
+            delivered: true,
+        },
         Action::Alert(alert_) => alert(config, alert_, now),
     }
 }
 
-fn alert(config: &Config, alert: &Alert, now: i64) -> Vec<String> {
+fn alert(config: &Config, alert: &Alert, now: i64) -> Performed {
     let line = format!("ALERT {}: {}", alert.event.name(), alert.message);
     let Some(argv) = &config.commands.alert else {
-        return vec![line];
+        return Performed {
+            log: vec![line],
+            delivered: true,
+        };
     };
     let payload = json!({
         "schema_version": ALERT_SCHEMA,
@@ -166,17 +180,18 @@ fn alert(config: &Config, alert: &Alert, now: i64) -> Vec<String> {
         "at": now,
     })
     .to_string();
-    match runner::run(argv, Some(&payload), config.command_timeout()) {
-        Ok(out) if out.code == Some(0) => vec![line],
-        Ok(out) => vec![
-            line,
-            format!(
-                "alert command failed ({}): {}",
-                contract::exit_text(out.code),
-                contract::clip(out.stderr.trim(), 500)
-            ),
-        ],
-        Err(err) => vec![line, format!("alert command failed: {err}")],
+    let failure = match runner::run(argv, Some(&payload), config.command_timeout()) {
+        Ok(out) if out.code == Some(0) => None,
+        Ok(out) => Some(format!(
+            "alert command failed ({}): {}",
+            contract::exit_text(out.code),
+            contract::clip(out.stderr.trim(), 500)
+        )),
+        Err(err) => Some(format!("alert command failed: {err}")),
+    };
+    Performed {
+        delivered: failure.is_none(),
+        log: std::iter::once(line).chain(failure).collect(),
     }
 }
 
