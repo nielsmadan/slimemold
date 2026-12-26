@@ -33,8 +33,17 @@ class AttributionTable:
     by_session: Mapping[tuple[str, str], Attribution]
     incomplete: bool = False
 
-    def lookup(self, harness: str, session_id: str) -> Attribution:
-        return self.by_session.get((harness, session_id), Attribution(None, None))
+    def lookup(
+        self,
+        harness: str,
+        session_id: str,
+        root_session_id: str | None = None,
+        parent_session_id: str | None = None,
+    ) -> Attribution:
+        for candidate in (session_id, root_session_id, parent_session_id):
+            if candidate is not None and (match := self.by_session.get((harness, candidate))):
+                return match
+        return Attribution(None, None)
 
 
 @dataclass(frozen=True)
@@ -189,9 +198,12 @@ def load_attribution(clock_dir: Path) -> AttributionTable:
         elif member.session is not None and valid_name(agent):
             claims[harness, member.session].add(Attribution(agent, None))
 
-    resolved = {
-        key: next(iter(values))
-        for key, values in claims.items()
-        if key not in doubtful and len(values) == 1
-    }
-    return AttributionTable(resolved, incomplete=incomplete)
+    by_session = dict.fromkeys(doubtful, Attribution(None, None))
+    by_session.update(
+        {
+            key: next(iter(values)) if len(values) == 1 else Attribution(None, None)
+            for key, values in claims.items()
+            if key not in doubtful
+        }
+    )
+    return AttributionTable(by_session, incomplete=incomplete)
