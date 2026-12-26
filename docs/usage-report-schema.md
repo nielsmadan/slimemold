@@ -119,11 +119,13 @@ Each entry in `coverage` describes one `(day, harness)`:
 |---|---|---|
 | `day` | string | Closed ISO calendar date (`YYYY-MM-DD`) in `zone`, present in `days`. |
 | `harness` | string | One of `antigravity`, `claude`, `codex`, `pi`. |
-| `complete` | boolean | `true` when Ringleader reports `day_complete: true` for the harness and the day has zero responses with missing usage figures. |
+| `complete` | boolean | `true` when Ringleader reports `day_complete: true` for the harness the day has zero responses with missing usage figures, and the harness has zero reported `source_changed` or `source_unavailable` gaps. |
 | `reason` | string or `null` | `null` when `complete` is `true`; otherwise one code from the fixed vocabulary below. |
 | `excluded_sessions` | integer (`>= 0`) or `null` | Number of distinct sessions skipped for this harness by Ringleader's exclusion list, or `null` when an excluded folder could not be listed to count its sessions ("some"). |
 
-The report's `complete` field reflects gaps and missing figures dated to the requested day, as well as any configured root Ringleader could not read as a whole. Ringleader shows gaps and missing figures with unknown dates separately in `rl usage daily`.
+The report's `complete` field reflects gaps and missing figures dated to the requested day. A positive `gaps.source_unavailable` or `gaps.source_changed` count in Ringleader's coverage makes the harness incomplete regardless of the gap's date or the value of `day_complete`. If both counts are positive, the report uses `source_unavailable`. For an export that omits `gaps`, coverage is derived from the existing day fields and reason.
+
+When a refresh reports either source gap, its coverage entry describes the latest read. Rows can come from an earlier read of the same harness and day if that read measured more tokens across the four token columns.
 
 ### Fixed `coverage[].reason` vocabulary
 
@@ -132,7 +134,7 @@ The report's `complete` field reflects gaps and missing figures dated to the req
 - **Real gaps** (every code below except `missing_usage`): files, roots, records, or timestamps could not be read or attributed to the day in full. Real gaps always take precedence over `missing_usage`.
 - **`missing_usage`** ("some answers have no figures"): the harness emitted one or more responses without native token counts (for example, Antigravity `PLANNER_RESPONSE` steps that omit usage fields), with no other gap. Measured numbers stay and are shown as totals with this note.
 
-For a reading gap, the report uses Ringleader's reason when it is in this vocabulary and uses `incomplete` for an unfamiliar reason. Ringleader selects a reason in this order:
+For other reading gaps, the report uses Ringleader's reason when it is in this vocabulary and uses `incomplete` for an unfamiliar reason. Ringleader selects a reason in this order:
 
 1. `source_unavailable`
 2. `invalid_root`

@@ -897,7 +897,7 @@ antigravity = "~/stores/antigravity-app-data"
 
 `at` (`HH:MM`) is the local time in `zone` (default `UTC`) from which the day's refresh of yesterday's closed calendar day is due. `[roots]` maps each configured harness (`antigravity`, `claude`, `codex`, `pi`) to an absolute path or non-empty list of absolute paths (paths starting with `~/` expand against the account home). For Codex, pass the Codex home directory, not its `sessions` subdirectory. Optional keys are `paused` (boolean, default `false`), `timeout_seconds` (1–1800, default `300`), `max_output_bytes` (1 MiB–512 MiB, default 256 MiB), and `ringleader` (command name, `~/…`, or absolute path, default `"rl"`). A dangling `usage.toml` link is reported as unreadable rather than unconfigured.
 
-On an applied service tick (`slimemold tick --as-clock --apply`) at or after `at` in `zone`, when yesterday has not yet been saved and no refresh is already running, Slime Mold spawns `slimemold usage refresh --as-clock` as its own detached process and returns immediately, so a large export never delays notifications or overlapping ticks. A dedicated non-blocking lock (`usage.lock`) ensures at most one refresh runs at a time, and failed attempts back off for an hour (at most three attempts per day).
+On an applied service tick (`slimemold tick --as-clock --apply`) at or after `at` in `zone`, Slime Mold starts a refresh if yesterday is missing from the report or its saved coverage has a source gap. It runs `slimemold usage refresh --as-clock` in a detached process so a large export cannot delay the tick. The `usage.lock` file allows one refresh at a time. The clock waits an hour between attempts and makes at most three per day.
 
 Run a refresh by hand or read the saved report:
 
@@ -909,6 +909,8 @@ slimemold usage report --as-clock --json
 ```
 
 `usage refresh` requires Ringleader (`rl` with `rl usage daily`). Without Ringleader installed, it reports that `rl` is missing and leaves any existing saved report untouched. It invokes `rl usage daily` once for one closed day (no backfill), lets Ringleader apply its own exclusion list without passing `--exclude-id`, discards `rl` stderr, enforces time and output bounds, attributes sessions strictly by joining `(harness, native session ID)` against Slime Mold's own `launches/` and `dispatch.sqlite3` records (never inferring from folders), aggregates non-overlapping counts without adding Codex cumulative snapshots, and atomically replaces `usage-report.json`. No session ID, path, `rl` stderr, or error text enters the report, logs, or history.
+
+A positive `source_changed` or `source_unavailable` gap count marks that harness's coverage incomplete. If that harness already has a higher token total for the same day, the refresh keeps its saved rows and records the latest incomplete coverage. A subsequent read with no source gap replaces the saved rows. The clock retries only yesterday.
 
 `usage report` is strictly read-only: it never starts a scan, never invokes `rl`, and never writes state. Each row includes its `group` (`"spore"` for dispatched workers, or the permanent agent's folder under `agents_dir` when readable) and its list-price `cost` from Ringleader when present. A missing, stale, paused, unconfigured, or unreadable report is an explicit visible state, never zeros. See [the daily token-usage report schema](docs/usage-report-schema.md) for the complete JSON contract.
 
