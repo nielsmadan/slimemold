@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Never
 
 from slimemold.antigravity_launch import exec_antigravity, prepare_antigravity
-from slimemold.clock_io import child_environment
 from slimemold.launcher import StartHeld
+from slimemold.scheduler.clock_io import child_environment
 
 MARKER = "--fleet-core-injected"
 HOOK_PYTHON = "AC_ANTIGRAVITY_HOOK_PYTHON"

@@ -15,13 +15,13 @@ MESSAGE = "literal; $(exit 4)\nsecond line"
 
 POLICY = """
 from pathlib import Path
-from slimemold import service_policy
+from slimemold.config import service_policy
 path = Path(__file__).resolve().parents[4] / "policy"
 service_policy.installed_start_decision = lambda: service_policy.StartDecision(path.read_text().strip(), "private test policy")
 """
 
 INJECT = """
-from slimemold.origin_observer import injected_arguments, matches_injected_stage
+from slimemold.spores.origin_observer import injected_arguments, matches_injected_stage
 with (ROOT / 'events').open('a') as log:
     print('injected', file=log)
 command = sys.argv[1:]

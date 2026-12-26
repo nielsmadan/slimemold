@@ -4,7 +4,7 @@
 [its file, wrappers and exits](../README.md#the-launcher). It runs in three processes, each
 replacing the one before, and the code is the same for every harness:
 
-1. **Start** (`start` in `launch.py`) resolves the runtime's directory once and executes that
+1. **Start** (`start` in `sessions/launch.py`, entered via the top-level `launch.py` shim) resolves the runtime's directory once and executes that
    runtime's own Python on the packaged `launch.py`.
 2. **Prepare** checks that it runs isolated in the resolved runtime, reads the launcher file, asks
    the clock policy, checks the arguments, the home, the programs on `PATH` and the store, and executes the injector with
@@ -35,7 +35,7 @@ the original session, never after a resume, a fork or a reload. A failed join be
 the worker. So does a missing `callboard`. A session without the two hints is left alone. What Codex does
 with its hint is up to a hook of the installation.
 
-The stages pass the arguments on unread, and `plan_launch` in `launcher.py` alone turns them into
+The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
 session, there are three forms for a [forked session](../README.md#fork-a-session), each with no
 identity and no join hints:
@@ -95,7 +95,7 @@ identity and no join hints:
   as running. Tested on Pi 1.11.0.
 
 `slimemold fork start` is the caller. It writes the notice and a private record, then opens a pane
-that runs `fork_pane.py`, which reads the command from the record, reduces the tmux server's
+that runs `fork_pane.py` (shim to `sessions/fork_pane.py`), which reads the command from the record, reduces the tmux server's
 environment to the allowed names (setting `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or
 `PI_CODING_AGENT_DIR` from the record's `home_variable`, defaulting to `CLAUDE_CONFIG_DIR` for
 earlier Claude records) and executes the launcher. So tmux gets no text of the caller to interpret,

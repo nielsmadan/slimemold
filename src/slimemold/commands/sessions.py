@@ -1,0 +1,170 @@
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Mapping
+from functools import partial
+from pathlib import Path
+from uuid import uuid4
+
+from slimemold.commands import common as _common
+from slimemold.commands import cycle as _cycle
+from slimemold.config import recipient_list, service_policy
+from slimemold.config.sync import load_settings
+from slimemold.fleet_cycle import (
+    cycle_request_start,
+    restart_record,
+)
+from slimemold.runtime.bindings import binding_store
+from slimemold.runtime.events import printable
+from slimemold.runtime.layout import load_agents
+from slimemold.runtime.store import (
+    NAME,
+    STORE_ERRORS,
+)
+from slimemold.scheduler.clock_io import (
+    ServiceError,
+)
+from slimemold.scheduler.journal import Journal
+from slimemold.scheduler.schedule import Job, parse_schedule
+from slimemold.sessions import attach_start, fork_attach, terminal
+
+
+def attach_note(store: Path, now: Callable[[], float], event: Mapping[str, object]) -> None:
+    try:
+        _cycle.note_forced(store, now, event)
+    except STORE_ERRORS as exc:
+        print(
+            f"slimemold attach: the run history was not written: {printable(exc)}", file=sys.stderr
+        )
+
+
+def attach_edges(store: Path) -> attach_start.Edges:
+    return attach_start.Edges(
+        say=print,
+        note=partial(attach_note, store, time.time),
+        now=time.time,
+        elapsed=time.monotonic,
+        sleep=time.sleep,
+    )
+
+
+def attach_jobs(
+    paths: _common.ClockPaths, policy: service_policy.ClockPolicy, agent: str
+) -> list[Job]:
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    clock_starts = agent in recipient_list.permitted(config, settings, policy)
+    if settings.schedule_file is None or not clock_starts:
+        return []
+    return parse_schedule(settings.schedule_file.read_text(encoding="utf-8"))[0]
+
+
+def attach_started(agent: str, ready: terminal.Ready) -> terminal.Place:
+    paths = _common.service_clock_paths()
+    try:
+        policy = service_policy.installed_policy()
+    except service_policy.POLICY_ERRORS as exc:
+        raise attach_start.Stop(
+            attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
+        ) from None
+    gate = _common.hand_gate(paths, policy)
+    if reason := gate.refusal(paused=False):
+        raise attach_start.Stop(attach_start.gate_code(gate.typed, gate.caller, gate.pause), reason)
+    yours, clocks = binding_store(os.environ), binding_store(paths.env)
+    if yours.resolve() != clocks.resolve():
+        raise _common.Refused(
+            f"this shell reads Bellhop's sessions from {yours}, but the clock starts agents "
+            f"through {clocks}; run attach without a different HOME or XDG_STATE_HOME"
+        )
+    clock = _common.attach_services(paths, policy, agent)
+    with _common.cycle_lock(paths):
+        if cycle_request_start.pending(paths.state_dir):
+            raise _common.Refused("the clock is starting the fleet after a shutdown on request")
+        try:
+            jobs = attach_jobs(paths, policy, agent)
+        except recipient_list.Damaged as exc:
+            raise _common.Refused(printable(exc)) from None
+        except (OSError, ValueError) as exc:
+            raise _common.Refused(
+                f"the clock's schedule could not be read ({printable(exc)})"
+            ) from None
+        if restart_record.under_way(paths.state_dir, agent, time.time()):
+            raise _common.Refused(
+                "an interrupted `slimemold restart` of it is not finished; the clock goes on "
+                "with it, or run that command again"
+            )
+        records = attach_start.Records(clock.services, jobs, Journal(paths.state_dir))
+        edges = attach_edges(paths.state_dir / NAME)
+        return attach_start.start(agent, records, ready, edges, run_id=uuid4().hex)
+
+
+def attach_stop(exc: BaseException) -> attach_start.Stop:
+    if isinstance(exc, attach_start.Stop):
+        return exc
+    if isinstance(exc, _common.CycleBusy):
+        reason = (
+            "a cycle command, another attach start or a restart is running; try again in a moment"
+        )
+        return attach_start.Stop(attach_start.REFUSED, reason)
+    if isinstance(exc, KeyboardInterrupt):
+        reason = "interrupted before anything was started"
+        return attach_start.Stop(attach_start.INTERRUPTED, reason)
+    return attach_start.Stop(attach_start.REFUSED, str(exc))
+
+
+def start_for_attach(agent: str, ready: terminal.Ready) -> terminal.Place | int:
+    try:
+        return attach_started(agent, ready)
+    except (attach_start.Stop, _common.Refused, KeyboardInterrupt) as exc:
+        stop = attach_stop(exc)
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"slimemold attach: {printable(exc)}", file=sys.stderr)
+        return 1
+    head = f"{agent}: " if stop.under_way else f"{agent} was not started: "
+    print(f"slimemold attach: {head}{printable(stop)}", file=sys.stderr)
+    return stop.code
+
+
+def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
+    paths = _common.service_clock_paths()
+    try:
+        policy = service_policy.installed_policy()
+    except service_policy.POLICY_ERRORS as exc:
+        raise attach_start.Stop(
+            attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
+        ) from None
+    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+
+    def look() -> fork_attach.Original:
+        gate = _common.hand_gate(paths, policy)
+        if reason := gate.refusal(paused=False):
+            code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
+            raise attach_start.Stop(code, reason)
+        if all(known.name != agent for known in load_agents(settings.agents_dir)):
+            raise _common.Refused(
+                "it is not a configured agent, and only those can be forked by name"
+            )
+        return fork_attach.original(agent, settings.bellhop_config)
+
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or paths.home / ".local/share")
+    tools = fork_attach.tools(settings, paths.home, data_home)
+    search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
+    forwarded = {
+        key: os.environ[key] for key in ("XDG_DATA_HOME", "CODEX_SQLITE_HOME") if key in os.environ
+    }
+    env = {**paths.env, **forwarded, "PATH": search}
+    edges = fork_attach.Edges(paths.home, env, partial(terminal.command, env=env), print)
+    return fork_attach.open_fork(agent, tools, edges, look, new=new)
+
+
+def fork_for_attach(agent: str, new: bool) -> terminal.Opened | int:
+    try:
+        return fork_attached(agent, new=new)
+    except (attach_start.Stop, _common.Refused, KeyboardInterrupt) as exc:
+        stop = attach_stop(exc)
+        print(f"slimemold attach: no fork of {agent}: {printable(stop)}", file=sys.stderr)
+        return stop.code
+    except (*STORE_ERRORS, ServiceError, subprocess.SubprocessError) as exc:
+        print(f"slimemold attach: no fork of {agent}: {printable(exc)}", file=sys.stderr)
+        return 1

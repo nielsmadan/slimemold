@@ -1,1 +1,1 @@
-src/slimemold/_build.py export-subst
+src/slimemold/runtime/_build.py export-subst

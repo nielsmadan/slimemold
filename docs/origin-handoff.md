@@ -225,7 +225,7 @@ The controller uses a single bounded control connection to the recorded private 
 
 ## Disposable QA
 
-Run `timeout 90 uv run --locked pytest -q tests/test_attempt_origin.py tests/test_attempt_origin_shutdown.py tests/test_managed_origin_exit.py tests/test_origin_control.py tests/test_origin_observer*.py tests/test_origin_terminal.py` for the consumer, barrier, lifecycle, restart ownership and failed-observation cleanup tests. No installed native CLI, sign-in or live hooks are needed. Exec continuity, native terminal ownership and handoff cleanup cases need Darwin; the unsupported-platform refusal has a separate test. The guarded-input regressions use a private tmux and a scripted prompt in both macOS and Linux tests. On Linux only the tests substitute procfs process reads; this does not add Linux native support.
+Run `timeout 90 uv run --locked pytest -q tests/spores/test_attempt_origin.py tests/spores/test_attempt_origin_shutdown.py tests/spores/test_managed_origin_exit.py tests/spores/test_origin_control.py tests/spores/test_origin_observer*.py tests/spores/test_origin_terminal.py` for the consumer, barrier, lifecycle, restart ownership and failed-observation cleanup tests. No installed native CLI, sign-in or live hooks are needed. Exec continuity, native terminal ownership and handoff cleanup cases need Darwin; the unsupported-platform refusal has a separate test. The guarded-input regressions use a private tmux and a scripted prompt in both macOS and Linux tests. On Linux only the tests substitute procfs process reads; this does not add Linux native support.
 
 For native QA, use a private 0700 synthetic home (short enough for a tmux socket), fake credential injection and provisioning, a local loopback model, the native CLI and its independently resolved image, and tmux 3.2 or newer. Create the home under a trusted parent and use a `PATH` of trusted tool directories. A synthetic home limits test state; it is not an OS sandbox. Keep the same `XDG_STATE_HOME` across calls and use a new home for each fault case. Never point native QA at a personal home, an installed fleet wrapper, or a live worker.
 
@@ -248,7 +248,7 @@ A warning-free, confirmed status for the exact saved ID and target generation is
 Run the synthetic matrix:
 
 ```sh
-timeout 90 uv run --locked pytest -q tests/test_attempt_observed.py tests/test_attempt_receipt.py
+timeout 90 uv run --locked pytest -q tests/spores/test_attempt_observed.py tests/spores/test_attempt_receipt.py
 ```
 
 If a controller dies before saving the send result, the next call uses the original cursor, exact message text and same Bellhop key to recover the stored receipt without a second push. Once the ID is durable, the controller only calls status for it. This relies on reusing the same Bellhop store and its idempotency contract. A valid ID returned just after the deadline is retained for diagnosis without crediting its delivery or answer. A missing or replaced transcript or changed prefix cannot establish an answer; the controller never moves the boundary forward. This is intentionally specific to the tested native transcript format. It is not authentication against a local writer who can forge the harness transcript or edit controller state. The startup exchange alone establishes neither settlement nor finish, exit, or production admission.
@@ -261,6 +261,6 @@ The controller saves the first verified report and the transcript prefix through
 
 A missing or mismatched acceptance cannot issue a receipt. Another plain `finish` call keeps the challenge and cursor, and can recover a lost send via the same Bellhop key. A late send ID is kept for diagnosis, without counting its report. If the exchange failed or expired, the lead can explicitly run `finish --retry CHALLENGE` with the last result's `challenge` to replace that unfinished exchange with a fresh challenge and cursor. Repeating the same reissue picks up the same successor; a token from an older exchange cannot replace the current one. The old report and challenge no longer count. A valid report already staged before expiry can instead finish later with matching lead evidence. Ambiguous turns never move the cursor or silently start a replacement. The controller issues one receipt against the stored worker report; an identical concurrent finish returns that receipt and a conflict cannot replace it. A fresh lead controller can recover that receipt with no live transport. The receipt is for close only; a retirement recorded first prevents finish, and a committed finish prevents later drops even from older drop writers. Neither operation creates legacy readiness.
 
-Use `tests/test_attempt_origin_finish.py` for synthetic cases including unconfirmed delivery, deadline races, explicit retry, dropped and merged reports and retirement during observation.
+Use `tests/spores/test_attempt_origin_finish.py` for synthetic cases including unconfirmed delivery, deadline races, explicit retry, dropped and merged reports and retirement during observation.
 
 This path stops at the 64 MiB native transcript limit, including when a staged report awaits lead evidence; retry does not fix it.

@@ -6,11 +6,14 @@ from uuid import uuid4
 
 import pytest
 
-from dispatch_fixture import Worker
-from pty_driver import Driver
-from slimemold import bellhop_reason, cli, github, service_policy
-from slimemold.antigravity_startup import HOOK_PYTHON, STARTUP_FILE
-from slimemold.launch_records import AGENT, LAUNCH
+from fixtures.dispatch_fixture import Worker
+from fixtures.pty_driver import Driver
+from slimemold.adapters.antigravity.antigravity_startup import HOOK_PYTHON, STARTUP_FILE
+from slimemold.commands import poll as _cmd_poll
+from slimemold.config import service_policy
+from slimemold.providers import bellhop_reason
+from slimemold.reviews import github
+from slimemold.runtime.launch_records import AGENT, LAUNCH
 
 REAL_TOOLS = (
     "agy",
@@ -70,7 +73,7 @@ def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) 
 
 @pytest.fixture(autouse=True)
 def no_review_search(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "review_requests", lambda reviewer, token: github.Requests(()))
+    monkeypatch.setattr(_cmd_poll, "review_requests", lambda reviewer, token: github.Requests(()))
 
 
 @pytest.fixture(autouse=True)

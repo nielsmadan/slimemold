@@ -9,7 +9,7 @@ INSTALLATION_LITERALS = re.compile(
     re.IGNORECASE,
 )
 ALLOWED_LINES = {
-    "slimemold/alerts.py": {'SENDER = "stagedoor"'},
+    "slimemold/diagnostics/alerts.py": {'SENDER = "stagedoor"'},
 }
 
 

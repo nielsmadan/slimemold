@@ -16,7 +16,7 @@ PROMPT = 'Synthetic "instructions"\nsecond line 🐈\n'
 
 POLICY = """
 import runpy, sys
-from slimemold import service_policy
+from slimemold.config import service_policy
 which = sys.argv.pop(1)
 service_policy.installed_start_decision = lambda: service_policy.StartDecision(which, 'fixture policy')
 runpy.run_module('slimemold', run_name='__main__')
