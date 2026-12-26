@@ -903,20 +903,126 @@ def test_history_alert_deadline_retries_from_the_first_unsent_key(
     assert json.loads(alerting.position.read_text()) == {"after": read(alerting.store).last}
 
 
-def test_a_damaged_position_sends_nothing_and_is_kept_for_repair(
+@pytest.mark.parametrize("damaged", ["not json", '{"other": 1}'])
+def test_a_damaged_position_sends_one_alert_resets_and_resumes_usual_alerts(
+    damaged: str, alerting: Alerting
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.failed_tick()
+    alerting.position.write_text(damaged)
+    assert main(NUDGE) == 0
+    reset_to = read(alerting.store).records[-1].seq
+    assert json.loads(alerting.position.read_text()) == {"after": reset_to}
+    assert len(alerting.keys()) == 1
+    assert alerting.keys()[0].startswith("slimemold-alerts-reset-")
+    assert alerting.messages()[1] == (
+        "The clock's alert position (alerts.json) was damaged and has been reset. "
+        "Failures from just before may not have been reported."
+    )
+    assert main(NUDGE) == 0
+    assert len(alerting.keys()) == 1
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys()[1:] == [f"slimemold-run-{later}"]
+
+
+def test_a_second_damage_with_the_same_content_sends_a_new_key(alerting: Alerting) -> None:
+    assert main(NUDGE) == 0
+    alerting.position.write_text("")
+    first = alerting.position.stat()
+    assert main(NUDGE) == 0
+    alerting.position.write_text("")
+    os.utime(alerting.position, ns=(first.st_atime_ns, first.st_mtime_ns + 1))
+    assert main(NUDGE) == 0
+    assert len(alerting.keys()) == 2
+    assert alerting.keys()[0] != alerting.keys()[1]
+
+
+def test_a_failed_send_for_a_damaged_position_retries_under_the_same_key_and_then_stops(
     alerting: Alerting, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(NUDGE) == 0
-    good = alerting.position.read_text()
-    failed = alerting.failed_tick()
-    alerting.position.write_text(good[:5])
+    alerting.position.write_text("not json")
+    alerting.sender(f"{alerting.record.splitlines()[0]}\necho no route >&2\nexit 3")
     capsys.readouterr()
     assert main(NUDGE) == 0
-    assert "unreadable alert position" in json.loads(capsys.readouterr().err)["error"]
-    assert (alerting.position.read_text(), alerting.messages()) == (good[:5], [])
-    alerting.position.write_text(good)
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("alert", "error")
+    assert alerting.position.read_text() == "not json"
+    assert len(alerting.keys()) == 1
+    first_key = alerting.keys()[0]
+    assert first_key.startswith("slimemold-alerts-reset-")
+
+    alerting.sender(alerting.record)
     assert main(NUDGE) == 0
-    assert alerting.keys() == [f"slimemold-run-{failed}"]
+    reset_to = read(alerting.store).records[-1].seq
+    assert json.loads(alerting.position.read_text()) == {"after": reset_to}
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [first_key, first_key]
+    later = alerting.failed_tick()
+    assert main(NUDGE) == 0
+    assert alerting.keys() == [first_key, first_key, f"slimemold-run-{later}"]
+
+
+def test_a_damaged_position_with_a_permanent_send_refusal_resets_and_does_not_repeat(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.position.write_text("not json")
+    refusal = {"code": "send_failed", "message": "telegram said no", "permanent": True}
+    alerting.sender(f"echo '{json.dumps({'ok': False, 'error': refusal})}'\nexit 3")
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    reset_to = read(alerting.store).records[-1].seq
+    reported = json.loads(capsys.readouterr().err)
+    assert (reported["event"], reported["status"]) == ("alert", "undeliverable")
+    assert reported["key"].startswith("slimemold-alerts-reset-")
+    assert json.loads(alerting.position.read_text()) == {"after": reset_to}
+    alerting.sender(alerting.record)
+    assert main(NUDGE) == 0
+    assert alerting.messages() == []
+
+
+def test_a_damaged_position_alert_is_copied_to_fault_agents(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.position.write_text("not json")
+    copied: list[str] = []
+    monkeypatch.setattr(
+        "slimemold.cli.copy_faults",
+        lambda paths, faults, report, *, as_clock: copied.extend(alert.key for alert in faults),
+    )
+    assert main(NUDGE) == 0
+    assert copied == alerting.keys()
+    assert copied[0].startswith("slimemold-alerts-reset-")
+
+
+def test_an_io_error_reading_the_position_sends_nothing_and_leaves_it_alone(
+    alerting: Alerting, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(NUDGE) == 0
+    alerting.position.unlink()
+    alerting.position.mkdir()
+    capsys.readouterr()
+    assert main(NUDGE) == 0
+    error = json.loads(capsys.readouterr().err)
+    assert (error["event"], error["status"]) == ("alert", "error")
+    assert alerting.messages() == []
+    assert alerting.position.is_dir()
+
+    alerting.position.rmdir()
+    alerting.position.write_text("not json")
+    alerting.position.chmod(0o000)
+    try:
+        capsys.readouterr()
+        assert main(NUDGE) == 0
+        error = json.loads(capsys.readouterr().err)
+        assert (error["event"], error["status"]) == ("alert", "error")
+        assert alerting.messages() == []
+    finally:
+        alerting.position.chmod(0o600)
+    assert alerting.position.read_text() == "not json"
 
 
 def test_a_failed_run_with_a_damaged_start_is_alerted_as_an_unreadable_row(
