@@ -9,7 +9,7 @@ from typing import Literal
 
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import failed_start, retirement_record
+from slimemold.spores import failed_start, job_links, retirement_record
 from slimemold.spores.attempt_exit import verify_exit
 from slimemold.spores.attempt_members import PinnedLaunch, stored
 from slimemold.spores.attempt_pulls import exists
@@ -35,15 +35,28 @@ def close_spore(directory: Path, finish_receipt: str, caller: Callable[[], str])
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_finishes'"
         ).fetchone():
             raise ValueError("unknown dispatch finish receipt")
-        row = db.execute(
-            "SELECT q.lead, l.harness FROM attempt_finishes f "
+        finished = db.execute(
+            "SELECT a.attempt_id, q.lead FROM attempt_finishes f "
             "JOIN attempts a USING(attempt_id) JOIN requests q ON q.receipt=a.receipt "
-            "JOIN attempt_launches l USING(attempt_id) WHERE f.receipt=?",
+            "WHERE f.receipt=?",
             (finish_receipt,),
         ).fetchone()
-    if row is None:
+        if finished is None:
+            raise ValueError("unknown dispatch finish receipt")
+        attempt_id, owner = finished
+        is_job = job_links.link_for_attempt(db, attempt_id) is not None
+        launch_row = (
+            db.execute(
+                "SELECT harness FROM attempt_launches WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+            if not is_job and exists(db, "attempt_launches")
+            else None
+        )
+    if is_job:
+        raise ValueError("job attempts cannot be closed with spore close")
+    if launch_row is None:
         raise ValueError("unknown dispatch finish receipt")
-    owner, harness = row
+    harness = launch_row[0]
     if owner != lead:
         raise ValueError("only the dispatching lead can close this receipt")
     if harness not in ("codex", "pi", "claude"):

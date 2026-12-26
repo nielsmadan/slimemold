@@ -87,7 +87,7 @@ def outcome(record: Record) -> tuple[str, str]:
     return raw, outcome_class(raw)
 
 
-FAILURES = ("error", "overdue", "ring-failed", "refused", "failed")
+FAILURES = ("error", "overdue", "ring-failed", "refused", "failed", "forced", "missed")
 RESTART_OK = ("restarted", "started", "already-restarted")
 RESTART_FAILED = ("not-restarted", "not-back")
 RESTART_SKIPPED = ("not-reached", "not-running", "left-out")
@@ -118,7 +118,16 @@ def outcome_class(raw: str) -> str:
     )
     if raw in (*skipped, *RESTART_SKIPPED, "preview", "ignored", "interrupted"):
         return "skipped"
-    fine = ("sent", "fired", "ended", "back", "worker-to-lead", "running", "found-running")
+    fine = (
+        "sent",
+        "fired",
+        "ended",
+        "back",
+        "worker-to-lead",
+        "running",
+        "found-running",
+        "succeeded",
+    )
     if raw in (*fine, *RESTART_OK):
         return "ok"
     return "pending"

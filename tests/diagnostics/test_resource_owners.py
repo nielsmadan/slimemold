@@ -298,8 +298,9 @@ def test_dispatch_snapshot_changed_during_attribution_is_withheld(
 ) -> None:
     fleet.pi(10, 1, "managed", "native")
 
-    def snapshot(directory: Path) -> Snapshot | None:
-        seen = read_snapshot(directory)
+    def snapshot(directory: Path, *, include_jobs: bool = False) -> Snapshot | None:
+        assert include_jobs is True
+        seen = read_snapshot(directory, include_jobs=include_jobs)
         record_request(directory, Request("project", "task", "lead", "profile", "Fixture"))
         return seen
 

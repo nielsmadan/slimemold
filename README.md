@@ -2034,6 +2034,96 @@ The `readiness` field is `unobserved` when no readiness row exists, `pending` wh
 
 After collecting health evidence, compare `read_version(clock_dir)` with the original snapshot’s entire version. A failed read or different token gives incomplete coverage. The recheck reads file metadata only and is meaningful after a successful snapshot. Treat the token fields as opaque and compare for equality. An atomic replacement changes the file identity. Commits from older writers, in-place rewrites, and WAL changes also invalidate the token. The reader opens SQLite only on private copies, leaving source files and sidecars untouched. The producer returns unavailable if SQLite cannot checkpoint the entire copied WAL, including when a reset leaves unused frames at its end. The database and WAL together must fit within the 64 MiB snapshot limit. Restore a WAL database and its matching sidecars together with writers stopped.
 
+## Jobs
+
+Jobs run autonomous dispatched workers on a cron schedule, on new items from a trigger command, or by hand with `slimemold job run`. They reuse [spore levels](#spore-task-requests), [the launcher](#the-launcher), sandboxed checkouts, readiness, close, [alerts](#alerts), and [run history](#run-history), without adding a separate daemon or changing the clock script. Job attempts use `requests.lead = "job-<name>"` and are hidden from lead-facing readers (`worker-idle`, `work`, `poll`).
+
+### Defining jobs
+
+Put job definitions under `jobs/` inside `agents_dir` (defined in `config.toml`). Without `jobs/`, nothing changes.
+
+```text
+<agents_dir>/
+  jobs/
+    AGENTS.md
+    <name>/
+      job.toml
+      brief.md
+```
+
+- `jobs/AGENTS.md` is required whenever `jobs/` exists and supplies the shared role layer for every job worker. It must be a non-empty regular file (not a symlink).
+- Each subdirectory `<name>` is a lowercase fleet name up to 60 characters and cannot collide with a permanent agent named `job-<name>`.
+- `brief.md` is a non-empty UTF-8 regular file up to 16 KiB.
+- A bad `job.toml`, `brief.md`, or unavailable level stops only that job and alerts once per distinct error without blocking valid jobs or failing the clock tick.
+
+Fields in `job.toml`:
+
+```toml
+level = "mid"
+project = "widgets"
+priority = "normal"
+limit = 30
+cron = "0 9 * * 1-5"
+
+[trigger]
+command = ["/usr/local/bin/check-inbox", "--json"]
+every = 5
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `level` | yes | Level from `spores/levels.toml`; Antigravity profiles are excluded in this version (a level whose only usable profiles are Antigravity is rejected) |
+| `project` | yes | Lowercase project name; selects `[spore_sandbox.repositories.<project>]` when sandboxed |
+| `priority` | no | `"normal"` (default) or `"high"` (dispatches through `slow` / `stop` pacing holds) |
+| `limit` | yes | Positive integer time limit in minutes (`>= 1`) from startup readiness |
+| `cron` | one of `cron` or `[trigger]` | Five-field local-time cron schedule |
+| `[trigger].command` | with `[trigger]` | Non-empty argv list executed directly without a shell |
+| `[trigger].every` | with `[trigger]` | Positive integer polling interval in minutes (`>= 1`) |
+
+### Running, triggers, and results
+
+**One process per run.** `slimemold job run <name>` starts a single run, waits for readiness, monitors the worker until it finishes or hits `limit`, cleans up the checkout, and exits `0` on `succeeded` (or on `--resume` with `"status": "already_watched"` when another live watcher owns the run), `2` if the job is already running (`skipped` / busy) or `paused` / `unavailable` (`--as-clock`), `3` if deferred by subscription pacing, `1` on `failed`/`forced`/error, or `130` on interrupt. When `slimemold tick --apply` (including `--as-clock`) finds a scheduled slot or trigger due, it creates the run in `dispatch.sqlite3` and spawns a detached watcher (`slimemold job run <name> --resume <run_id> ...`). If a watcher dies mid-run, the next applied tick restarts a watcher from `dispatch.sqlite3` alone—even while the clock is paused or after `job.toml` changes or is removed.
+
+**Triggers.** On `[trigger].every`, the clock runs `command` directly with closed stdin, only `PATH`, `HOME`, and `LANG` in its environment, a 30-second timeout, and a 1 MiB stdout cap. Due trigger jobs run after cron schedules within a shared 60-second per-tick budget, ordered oldest-checked first (by `last_checked_at`, then job name); triggers deferred by the budget keep their `last_checked_at` and run first on the next tick. While starts are paused, or while a job has an active run or live pinned processes from a prior attempt (or process liveness cannot be verified), trigger commands are not run and no `skipped` row or history event is recorded (`last_checked_at` stays unchanged). The command must print a JSON array of objects, each with a unique non-empty printable string `"id"` (`NaN` and `Infinity` are rejected). Items not already recorded in `job_trigger_items` are written to `<state_dir>/jobs/<name>/inputs/<run_id>.json` and passed in the worker's start prompt. Items are marked handed over only when the worker files a result via `slimemold job finish` (including with `--failed`), which also clears any prior failure count. If two runs carrying an item end `failed` or `forced` without filing a result, the item is recorded in `job_trigger_items` and given up, noted in the run reason and alert.
+
+**Result and auto-close.** A job worker writes its output to a regular UTF-8 file (non-empty, up to 512 KiB, not a symlink) and runs:
+
+```sh
+slimemold job finish --result /path/to/result.md [--failed] [--state-dir PATH] [--json]
+```
+
+If the worker runs in a sandboxed checkout, write `--result` outside the git checkout (for example under `$TMPDIR`), and grant the sandbox policy read access to `<state_dir>/jobs/` so the worker can read `Trigger input file` and `Last result file` (alongside the paths needed by `slimemold` commands). `job finish` records the result text and close request in `dispatch.sqlite3`. The watcher materializes the file at `<state_dir>/jobs/<name>/results/<run_id>.md`, waits for the worker to exit gracefully (nudging an idle Claude worker after 30 seconds, capped by both 120 seconds and the run's limit plus grace, or 60 seconds after finishing if an overdue run was not yet warned), cleans up the checkout (`accepted = true` only on success), and passes that file path to the next run as `Last result file`. When a result was filed, it always stands (`succeeded` or `failed`) even if close must force-end the worker or force-end leaves processes behind, cannot confirm exit, or is refused (`end_kind` records `forced_close`, `still_running`, `not_observed`, or `refused`). Clean forced closes emit `"forced_close": true` and `"end_kind": "forced_close"` without alerting on success; `still_running`, `not_observed`, and `refused` skip checkout cleanup and alert even when `state` is `succeeded`.
+
+**Limits, overlap, catch-up, and retries.**
+
+- **Time limit & forced end.** Once `started_at + limit * 60` passes, the watcher sends one warning message giving the worker 60 seconds to finish. If no finish was filed after grace, the watcher verifies process ownership and Bellhop bindings, closes the private tmux pane, and terminates the detached Codex app-server and surviving verified `(pid, started_at)` processes (`SIGTERM`, then `SIGKILL` after grace). Any uncertainty fails closed and terminates nothing.
+- **Never twice.** At most one active run (`starting`, `running`, `finishing`) per job may exist, and scheduled, triggered, and manual starts also check pinned processes of prior attempts (recent 10 plus any with `end_kind` in `still_running`, `not_observed`, `refused`), failing closed if the process table cannot be read. A due schedule slot or manual `job run` blocked by live prior processes is recorded as `skipped` (exit `2` for manual `job run`) without alerting; a due schedule slot while a run is active is also recorded as `skipped`, while triggers wait silently without running their command or recording a `skipped` row.
+- **Late rather than lost.** Missed schedule slots during downtime, pause, or pacing holds remain pending and run once conditions clear. If another slot arrives first, the superseded slot is recorded and alerted as `missed` (collapsing multi-slot gaps into one `missed` row) and the latest slot runs.
+- **Start retry.** If startup fails before readiness, the watcher verifies try 1 processes exited (force-ending pinned processes if needed), cleans up try 1's checkout, and retries once as try 2 within the 300-second startup deadline before failing.
+
+**Alerts and inspection.** Faults (`failed`, `forced`, `missed`, or any run with `end_kind` in `still_running`, `not_observed`, `refused`) and definition, availability, or trigger errors emit alerts through `alerts.toml` (`slimemold-job-<run_id>` for runs, `slimemold-job-{def,avail,trigger}-<job>-<digest>` for definition, availability, and trigger errors; nothing on clean `succeeded`, `forced_close` `succeeded`, or `skipped`) immediately when `alerts.toml` is configured, with pending/retry delivery on `slimemold nudge --as-clock --apply`. Job lifecycle events (`job-started`, `job-finished`, `job-start-retry`, `job-limit-warned`, `job-definition-error`, `job-trigger-error`, and `job-schedule` / `job-trigger` on availability errors) are appended to `history.sqlite3`, and `slimemold spore list --json` tags job attempts with `"kind": "job"`, `"job"`, and `"job_run"`.
+
+```sh
+slimemold job list [--config PATH] [--state-dir PATH] [--json]
+slimemold job show <name|run_id> [--limit N] [--config PATH] [--state-dir PATH] [--json]
+slimemold job run <name> [--config PATH] [--state-dir PATH] [--json] [--resume RUN_ID] [--as-clock]
+```
+
+`job list` and `job show` are read-only and never create or initialize `dispatch.sqlite3` if it is absent. `job list --json` and `job show <name> --json` omit `"result"` (keeping `"result_path"`) and avoid loading `result_text` blobs; pass a 32-hex run ID to `job show <run_id> --json` to read `"result"`.
+
+#### Rolling back past jobs
+
+Without a `jobs/` directory under `agents_dir`, nothing changes. `dispatch.sqlite3` keeps `PRAGMA user_version = 1` with additive `job_*` tables only (`job_runs`, `job_run_attempts`, `job_schedule_state`, `job_trigger_state`, `job_trigger_items`, `job_trigger_item_failures`, `job_error_alerts`) and leaves all existing tables unchanged.
+
+If you roll back to an older Slime Mold build while a job run is in progress:
+
+- The older build ignores `jobs/` and all `job_*` tables, so no new job runs start, a killed watcher is not restarted, and `limit` enforcement does not run.
+- `slimemold job finish` does not exist on the older binary, so an in-flight worker trying to file its result will fail.
+- `poll_idle` (`worker-idle`) on the older build still excludes `job-<name>` unless a real permanent agent or configured recipient shares that literal name.
+- `slimemold spore list` on the older build shows the attempt under `caller.agent = "job-<name>"`.
+- `attempt_close_nudge` in `nudge --as-clock --apply` still nudges an already-finished Claude worker via `attempt_shutdowns` and `attempt_finishes`.
+- `leftover-alerts` (if enabled) may flag a finished-unclosed job session after 6 hours because the watcher is no longer present to clean up or record its exit.
+
 ## Open work
 
 `slimemold work --json` prints one JSON document that says, for every permanent agent of the installation, what it has open: its tasks from a task source, its open pull requests from the [pull request list](#pull-request-list), the workers it dispatched that are running, and whether its session is alive. It is meant for a view that reads nothing else. It writes no state, takes no lock and sends nothing. Every source is read when the command runs. The poll collects [what waits for the maintainer](#what-waits-for-the-maintainer) beforehand and the clock saves the [subscription figures](#subscription-pacing) on each tick.

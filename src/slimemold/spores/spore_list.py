@@ -2,7 +2,7 @@ import sqlite3
 from pathlib import Path
 
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import attempt_origin_acceptance, failed_start, retirement_record
+from slimemold.spores import attempt_origin_acceptance, failed_start, job_links, retirement_record
 from slimemold.spores.attempt_snapshot import snapshot_query
 from slimemold.spores.dispatch import NAME
 
@@ -212,6 +212,8 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
     failed, ready = _readiness(db, tables, origin_starts)
     retired, exits = _retirements_and_exits(db, tables)
     pulls = _pulls(db, tables)
+    job_map = job_links.links_by_receipt(db)
+    job_outcomes = job_links.run_outcomes(db)
 
     rows: list[JSON] = []
     for project, task, lead, profile, receipt in db.execute(
@@ -242,6 +244,18 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
         else:
             outcome = "starting"
 
+        exited_at = exits.get(attempt) if attempt is not None else None
+        job_link = job_map.get(receipt)
+        job_fields: JSON = {}
+        if job_link is not None:
+            job_fields = {
+                "kind": "job",
+                "job": job_link.job,
+                "job_run": job_link.run_id,
+            }
+            if job_link.run_id in job_outcomes:
+                outcome, exited_at = job_outcomes[job_link.run_id]
+
         rows.append(
             {
                 "project": project,
@@ -264,9 +278,10 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
                 "dispatched_at": dispatched_at,
                 "started_at": started_times.get(attempt) if attempt is not None else None,
                 "accepted_at": accepted[1] if accepted is not None else None,
-                "exited_at": exits.get(attempt) if attempt is not None else None,
+                "exited_at": exited_at,
                 "outcome": outcome,
                 "pulls": pulls.get(attempt, []) if attempt is not None else [],
+                **job_fields,
             }
         )
     return rows

@@ -362,3 +362,30 @@ def saved_terminal(db: sqlite3.Connection, attempt: str) -> TerminalWitness | No
     )
     validate_terminal(start, terminal, start.process)
     return terminal
+
+
+def other_origin_generations(db: sqlite3.Connection, attempt_id: str) -> list[tuple[int, int]]:
+    others: list[tuple[int, int]] = []
+    if table_exists(db, TABLE):
+        rows = db.execute(
+            f"SELECT pid, started_at FROM {TABLE} "  # noqa: S608
+            "WHERE attempt_id != ? AND pid IS NOT NULL AND started_at IS NOT NULL",
+            (attempt_id,),
+        ).fetchall()
+        others.extend((int(pid), int(started)) for pid, started in rows)
+    if table_exists(db, TERMINALS):
+        rows = db.execute(
+            "SELECT server_pid, server_birth_us, pane_pid, pane_birth_us, "
+            "native_pid, native_birth_us "
+            "FROM attempt_origin_terminals WHERE attempt_id != ?",
+            (attempt_id,),
+        ).fetchall()
+        for server_pid, server_birth, pane_pid, pane_birth, native_pid, native_birth in rows:
+            others.extend(
+                (
+                    (int(server_pid), int(server_birth) // 1_000_000),
+                    (int(pane_pid), int(pane_birth) // 1_000_000),
+                    (int(native_pid), int(native_birth) // 1_000_000),
+                )
+            )
+    return others

@@ -13,6 +13,7 @@ from slimemold.spores import (
     attempt_observed,
     attempt_origin,
     attempt_receipt,
+    job_links,
     retirement_record,
 )
 from slimemold.spores.attempt_members import recover_launch
@@ -35,6 +36,10 @@ CREATE TABLE IF NOT EXISTS attempt_start_engines (
 NOTICE_BODY = (
     "The startup check is done. Send your plan to your lead and begin with the brief in this "
     "turn; if you have begun already, just go on."
+)
+JOB_NOTICE_BODY = (
+    "The startup check is done. Begin with the brief in this turn and finish with "
+    "slimemold job finish --result <file>; if you have begun already, just go on."
 )
 SEND_TIMEOUT = 10
 
@@ -63,13 +68,14 @@ def stored_engine(db: sqlite3.Connection, attempt: str) -> tuple[str, str] | Non
     return (row[0], row[1])
 
 
-def notice_body(engine: tuple[str, str] | None = None) -> str:
+def notice_body(engine: tuple[str, str] | None = None, *, is_job: bool = False) -> str:
+    base = JOB_NOTICE_BODY if is_job else NOTICE_BODY
     if engine is None:
-        return NOTICE_BODY
+        return base
     model, effort = engine
     if not model or not effort:
-        return NOTICE_BODY
-    return f"{NOTICE_BODY} You were started with model {model} and reasoning effort {effort}."
+        return base
+    return f"{base} You were started with model {model} and reasoning effort {effort}."
 
 
 def notice_key(attempt: str) -> str:
@@ -243,7 +249,8 @@ def send_start_notice(  # noqa: PLR0913
         with transaction(directory, initialize=False, read_only=True) as db:
             if notice_sent(db, attempt) or attempt_ended(db, attempt):
                 return True
-            body = notice_body(stored_engine(db, attempt))
+            is_job = job_links.link_for_attempt(db, attempt) is not None
+            body = notice_body(stored_engine(db, attempt), is_job=is_job)
         sent, mid = (
             _send_native(directory, attempt, session, body, origin_call)
             if origin

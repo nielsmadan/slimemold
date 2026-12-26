@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from slimemold.spores import job_links
 from slimemold.spores.attempt_finish import Completion, Dropped, Task, origin_finish_receipt
 from slimemold.spores.dispatch import checked_id, transaction
 from slimemold.spores.retirement_record import require_not_retired
@@ -61,6 +62,8 @@ def record_drop(directory: Path, attempt: str, reason: str, caller: Callable[[],
         )
         if row is None:
             raise ValueError("unknown dispatch attempt")
+        if job_links.link_for_attempt(db, attempt) is not None:
+            raise ValueError("job attempts cannot be dropped with spore drop")
         if lead != row[0]:
             raise ValueError("only the dispatching lead can drop this attempt")
 

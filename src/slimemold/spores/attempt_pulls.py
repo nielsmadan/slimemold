@@ -9,7 +9,7 @@ from pathlib import Path
 
 from slimemold.reviews import claims, github
 from slimemold.reviews.poll import Repo, Settings, watched
-from slimemold.spores import retirement_record
+from slimemold.spores import job_links, retirement_record
 from slimemold.spores.attempt_finish import Task, finish_writer, origin_finish_receipt, ready_caller
 from slimemold.spores.attempt_readiness import Call
 from slimemold.spores.dispatch import table_exists, transaction
@@ -203,13 +203,15 @@ def claim_pulls(  # noqa: PLR0913
     check_state: bool = False,
     on_settled: Callable[[sqlite3.Connection], None] | None = None,
 ) -> frozenset[Pull]:
-    repos = {pull: check_scope(settings, pull[0], task) for pull in pulls}
     with transaction(directory, initialize=False, read_only=True) as db:
+        if job_links.link_for_attempt(db, task.attempt_id) is not None:
+            raise ValueError("job attempts cannot claim pull requests")
         initial_holders = {pull: pull_holder(db, *pull) for pull in pulls}
         unheld = [pull for pull, held in initial_holders.items() if held is None]
         if unheld:
             require_claimable(db, task, refusal)
         since = started(db, task) if unheld else 0
+    repos = {pull: check_scope(settings, pull[0], task) for pull in pulls}
     shared = [pull for pull in pulls if repos[pull].owners]
     held_shared = [pull for pull in shared if initial_holders[pull] == task]
     states = {

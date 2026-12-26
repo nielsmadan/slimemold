@@ -13,6 +13,7 @@ from slimemold.spores import (
     attempt_finish,
     attempt_pulls,
     failed_start,
+    job_links,
     retirement_record,
 )
 from slimemold.spores.attempt_exit import remaining_processes
@@ -54,6 +55,8 @@ class Target:
 
 
 def retirement_target(db: sqlite3.Connection, attempt: str, lead: str) -> Target:
+    if job_links.link_for_attempt(db, attempt) is not None:
+        raise ValueError("job attempts cannot be retired with spore retire")
     failure = None
     if attempt_pulls.exists(db, "attempt_readiness"):
         failure = db.execute(

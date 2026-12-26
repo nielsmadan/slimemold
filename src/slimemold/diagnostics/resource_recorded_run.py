@@ -195,7 +195,7 @@ def launch_pins(
 def dispatch_reference(
     launch_dir: Path, inventory: Inventory, launch: LaunchKey
 ) -> tuple[str, str] | None:
-    snapshot = read_snapshot(launch_dir.parent)
+    snapshot = read_snapshot(launch_dir.parent, include_jobs=True)
     if snapshot is None or snapshot["version"] != inventory.dispatch_version:
         return None
     found = [row for row in snapshot["attempts"] if row.get("launch_key") == list(launch)]

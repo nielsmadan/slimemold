@@ -49,7 +49,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
 
 - `src/slimemold/cli.py` and `commands/`: `cli.py` is the parser and dispatch entry point only.
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
-  `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `poll.py`,
+  `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `jobs.py`, `poll.py`,
   `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`, `resource_cli.py`, `rules.py`,
   `usage_cli.py`, `standards_cli.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
@@ -150,6 +150,15 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `commands/standards_cli.py` implement `slimemold standards` (`standards.toml` rule, bounded check
   runner, atomic `standards.json` store with separate check and store locks, and read-only table /
   `--json` projection).
+- `jobs/`: scheduled (`cron`) and command-triggered (`[trigger]`) autonomous agent jobs over
+  `dispatch.sqlite3` (`job_*` additive tables; `spores/job_links.py` keeps `spores/` acyclic):
+  `definitions.py` loads `jobs/AGENTS.md` and `jobs/<name>/{job.toml,brief.md}` (excluding
+  Antigravity profiles), `store.py` owns the `job_*` schema and fenced watcher updates,
+  `finish.py` records `slimemold job finish`, `force_end.py` handles fail-closed limit
+  termination, `runner.py` drives the single-run watcher lifecycle, `triggers.py` runs bounded
+  trigger commands, `alerts.py` records history events and delivers fault alerts, and
+  `scheduler.py` wires orphaned watcher recovery, schedule catch-up, and trigger polling into
+  `commands/clock.py`.
 - `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
   `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
@@ -158,7 +167,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   and example config live beside it.
 - `tests/`: mirrors the workflow folders (`runtime/`, `scheduler/`, `config/`, `spores/`,
   `sessions/`, `adapters/{claude,codex,pi,antigravity}/`, `fleet_cycle/`, `providers/`, `reviews/`,
-  `diagnostics/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
+  `diagnostics/`, `jobs/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
   suites (`test_layout_rules.py`, `test_kept_entrypoints.py`, `test_installation_independence.py`,
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are

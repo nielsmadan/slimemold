@@ -23,6 +23,7 @@ from slimemold.spores import (
     attempt_retain,
     attempt_start_notice,
     failed_start,
+    job_links,
     retirement_record,
     spore_checkout,
     spore_diagnostics,
@@ -47,6 +48,7 @@ from slimemold.spores.attempt_readiness import (
     saved_exchange,
 )
 from slimemold.spores.dispatch import Request, begin_attempt, table_exists, transaction
+from slimemold.spores.job_links import JobLink
 from slimemold.spores.origin_terminal import TerminalWitness
 
 STARTS = """
@@ -106,7 +108,13 @@ class PreparedOrigin:
     observe: ObserveOrigin
 
 
-def wrapper_args(request: Request, profile: Engine, role: Path) -> tuple[tuple[str, ...], str]:
+def wrapper_args(
+    request: Request,
+    profile: Engine,
+    role: Path,
+    *,
+    job: JobLink | None = None,
+) -> tuple[tuple[str, ...], str]:
     if (
         not role.is_absolute()
         or not valid_name(role.stem)
@@ -120,6 +128,22 @@ def wrapper_args(request: Request, profile: Engine, role: Path) -> tuple[tuple[s
     ):
         raise ValueError("invalid dispatch launcher profile")
     args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
+    if job is not None:
+        lines = [
+            f"Your assigned Callboard handle is {role.stem}.",
+            f"Job {job.job} (run {job.run_id}):",
+            request.brief.rstrip(),
+        ]
+        if job.last_result_path is not None:
+            lines.append(f"Last result file: {job.last_result_path}")
+        if job.input_path is not None:
+            lines.append(f"Trigger input file: {job.input_path}")
+        lines.append(
+            "Write your result to a file outside the git checkout (for example under $TMPDIR) "
+            "and run `slimemold job finish --result <file>` "
+            "(or add `--failed` if the job failed)."
+        )
+        return args, "\n".join(lines)
     message = (
         f"Your assigned Callboard handle is {role.stem}.\n"
         f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
@@ -135,10 +159,11 @@ def plan(  # noqa: PLR0913
     runtime: Path,
     *,
     claude_mcp_config: Path | None = None,
+    job: JobLink | None = None,
 ) -> LaunchPlan:
     if profile.harness not in ("codex", "pi", "claude"):
         raise ValueError("invalid dispatch launcher profile")
-    args, message = wrapper_args(request, profile, role)
+    args, message = wrapper_args(request, profile, role, job=job)
     if profile.harness == "claude":
         if (
             claude_mcp_config is None
@@ -645,10 +670,13 @@ def _try_start(
     roots: dict[Kind, Generation] = {}
     with transaction(directory, initialize=False) as db:
         require_attempt(db, attempt_id)
+        job_link = job_links.link_for_attempt(db, attempt_id)
         existing = stored(db, attempt_id) if has_ownership_tables(db) else None
         if attempt_origin.stored(db, attempt_id) is not None or (
             launcher is not None and launcher.observe_origin is not None
         ):
+            if job_link is not None:
+                raise ValueError("job attempts cannot use the antigravity harness")
             marked = recorded_start(db, attempt_id, initialize=False) is not None
             return prepare_origin(
                 db,
@@ -684,6 +712,7 @@ def _try_start(
                 launcher.role,
                 launcher.runtime,
                 claude_mcp_config=launcher.claude_mcp_config,
+                job=job_link,
             )
             launch = (launcher, launch_plan)
             agent, harness = launcher.role.stem, profile.harness

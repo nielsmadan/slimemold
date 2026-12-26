@@ -201,8 +201,9 @@ def test_a_spore_that_exits_during_snapshot_copy_keeps_its_native_id(
     config, worker, _ = setup(tmp_path, monkeypatch)
     ready(worker)
 
-    def read_then_exit(directory: Path) -> Snapshot | None:
-        snapshot = read_snapshot(directory)
+    def read_then_exit(directory: Path, *, include_jobs: bool = False) -> Snapshot | None:
+        assert include_jobs is True
+        snapshot = read_snapshot(directory, include_jobs=include_jobs)
         del worker.table[worker.native]
         return snapshot
 
@@ -218,7 +219,7 @@ def test_a_managed_only_listing_does_not_copy_the_dispatch_store(
     ready(worker)
     run.states = envelope()
 
-    def unexpected(_: Path) -> None:
+    def unexpected(_: Path, *, include_jobs: bool = False) -> None:
         pytest.fail("a dispatch snapshot cannot identify any row in a managed-only listing")
 
     monkeypatch.setattr(terminal, "read_snapshot", unexpected)

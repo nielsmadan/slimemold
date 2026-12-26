@@ -815,7 +815,11 @@ def session_listing(
     view = observed(agents, env, run)
     if not any(item.unique for item in view.unmanaged):
         return view.rows(), view.problems
-    snapshot = read_snapshot(clock) if clock is not None and version is not None else None
+    snapshot = (
+        read_snapshot(clock, include_jobs=True)
+        if clock is not None and version is not None
+        else None
+    )
     unavailable = [*view.problems, "dispatch session identities unavailable"]
     if clock is None or snapshot is None or snapshot["version"] != version:
         return view.rows(), unavailable
