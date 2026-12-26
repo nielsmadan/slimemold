@@ -12,6 +12,7 @@ from slimemold.files import read_file
 RECORD_BYTES = 64 * 1024
 LOCALE = "LC_"
 FOREIGN = ("SLIMEMOLD_", "BELLHOP_", "CALLBOARD_")
+HOME_VARIABLES = frozenset({"CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"})
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,7 @@ class PaneStart:
     cwd: str
     command: tuple[str, ...]
     names: tuple[str, ...]
+    home_variable: str = "CLAUDE_CONFIG_DIR"
 
 
 @dataclass(frozen=True)
@@ -53,9 +55,18 @@ def read_record(path: Path) -> ForkRecord | None:
             "socket_file": [int(device), int(inode)],
             "server": str(server),
             "mark": str(mark),
-            "pane": {"home": str(home), "cwd": str(cwd), "command": command, "names": names},
-        }:
-            pane = PaneStart(home, cwd, texts(command), texts(names))
+            "pane": {
+                "home": str(home),
+                "cwd": str(cwd),
+                "command": command,
+                "names": names,
+                **rest,
+            },
+        } if set(rest) <= {"home_variable"}:
+            home_variable = rest.get("home_variable", "CLAUDE_CONFIG_DIR")
+            if not isinstance(home_variable, str) or home_variable not in HOME_VARIABLES:
+                raise ValueError("not a usable fork record")
+            pane = PaneStart(home, cwd, texts(command), texts(names), home_variable)
             return ForkRecord(receipt, socket, (device, inode), server, mark, pane)
         case _:
             raise ValueError("not a usable fork record")
@@ -65,9 +76,14 @@ def allowed(name: str, names: Sequence[str]) -> bool:
     return (name in names or name.startswith(LOCALE)) and not name.startswith(FOREIGN)
 
 
-def pane_environment(env: Mapping[str, str], names: Sequence[str], home: str) -> dict[str, str]:
+def pane_environment(
+    env: Mapping[str, str],
+    names: Sequence[str],
+    home: str,
+    variable: str = "CLAUDE_CONFIG_DIR",
+) -> dict[str, str]:
     kept = {name: value for name, value in env.items() if allowed(name, names)}
-    return {**kept, "CLAUDE_CONFIG_DIR": home}
+    return {**kept, variable: home}
 
 
 def main(path: Path, env: Mapping[str, str]) -> Never:
@@ -76,7 +92,7 @@ def main(path: Path, env: Mapping[str, str]) -> Never:
         raise ValueError("the fork's record is missing")
     pane = record.pane
     os.chdir(pane.cwd)
-    child = pane_environment(env, pane.names, pane.home)
+    child = pane_environment(env, pane.names, pane.home, pane.home_variable)
     os.execve(pane.command[0], pane.command, child)  # noqa: S606
 
 

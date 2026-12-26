@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { closeSync, constants as fsConstants, mkdtempSync, openSync, rmSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -92,6 +92,7 @@ type SporeCloseState = {
 
 const sporeAgent = /^spore-[0-9a-f]{32}$/;
 const sporeLaunch = Symbol.for('slimemold.pi.sporeLaunch');
+const forkExactModelChecked = Symbol.for('slimemold.pi.forkExactModelChecked');
 const owner = process as typeof process & {
   [sporeLaunch]?: {
     id: string;
@@ -99,6 +100,7 @@ const owner = process as typeof process & {
     env: { HOME?: string; XDG_STATE_HOME?: string; SLIMEMOLD_PI_RETIRE?: string };
     close: SporeCloseState;
   };
+  [forkExactModelChecked]?: { checked: boolean };
 };
 
 function registerLaunch(pi: ExtensionAPI, python: string) {
@@ -256,9 +258,66 @@ export function registerJoin(pi: ExtensionAPI) {
   });
 }
 
+function writeForkReady(path: string, pid: number) {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW;
+  const fd = openSync(path, flags, 0o600);
+  try {
+    writeSync(fd, `${pid}\n`);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function registerExactModel(
+  pi: ExtensionAPI,
+  fail: (message: string) => void = message => {
+    if (process.stdout.isTTY) {
+      process.stdout.write('\x1b[?1049l\x1b[?25h\r\n');
+      process.stderr.write(`${message}\r\n`);
+    } else {
+      process.stderr.write(`${message}\n`);
+    }
+    process.exit(1);
+  },
+  // Pi copies flag values onto the new runner and re-evaluates the module on /reload.
+  state: { checked: boolean } = (owner[forkExactModelChecked] ??= { checked: false }),
+) {
+  if (typeof pi.registerFlag === 'function') {
+    pi.registerFlag('slimemold-exact-model', {
+      type: 'string',
+      description: 'Exit if Pi resolved a different provider/model than requested',
+    });
+    pi.registerFlag('slimemold-fork-ready', {
+      type: 'string',
+      description: 'Path to write the Pi PID once the exact-model check passes',
+    });
+  }
+  pi.on('session_start', (_event, ctx) => {
+    if (state.checked) return;
+    state.checked = true;
+    const expected = typeof pi.getFlag === 'function' ? pi.getFlag('slimemold-exact-model') : undefined;
+    if (typeof expected !== 'string' || !expected) return;
+    const actual = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : 'none';
+    if (actual !== expected) {
+      fail(`slimemold: Pi resolved model ${actual} instead of ${expected}`);
+      return;
+    }
+    const ready = typeof pi.getFlag === 'function' ? pi.getFlag('slimemold-fork-ready') : undefined;
+    if (typeof ready === 'string' && ready) {
+      try {
+        writeForkReady(ready, process.pid);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        fail(`slimemold: could not write fork readiness marker: ${detail}`);
+      }
+    }
+  });
+}
+
 export default function (pi: ExtensionAPI) {
   const python = process.env.SLIMEMOLD_PYTHON || resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../bin/python');
   if (!isAbsolute(python)) throw new Error('SLIMEMOLD_PYTHON must be absolute');
+  registerExactModel(pi);
   registerLaunch(pi, python);
   registerJoin(pi);
   register(pi, python, async () => {

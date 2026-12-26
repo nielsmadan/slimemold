@@ -37,23 +37,48 @@ with its hint is up to a hook of the installation.
 
 The stages pass the arguments on unread, and `plan_launch` in `launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
-session, there is one for a [forked Claude session](../README.md#fork-a-session). It is chosen by
-`--resume` right after the harness and takes these arguments in this order and no others:
+session, there are two forms for a [forked session](../README.md#fork-a-session), each with no
+identity and no join hints:
 
-```text
-claude --resume UUID --model MODEL --effort EFFORT --append-system-prompt-file NOTICE --system-prompt-snapshot off -- MESSAGE
-```
+- **Claude** is chosen by `--resume` right after the harness and takes these arguments in this order
+  and no others:
 
-It executes `claude` itself, not `claude_host`: a person closes a fork, and nothing waits for its
-exit. The plan has no identity and no join hints. `--system-prompt-snapshot off` keeps the notice in
-every request; with snapshots on, a compaction can lose it. The launcher adds `--fallback-model ""`,
-because a `fallbackModel` in Claude's settings otherwise sends the conversation to that model after
-a 404 or repeated 529 answers. Both were tested on Claude Code 2.1.355.
+  ```text
+  claude --resume UUID --model MODEL --effort EFFORT --append-system-prompt-file NOTICE --system-prompt-snapshot off -- MESSAGE
+  ```
+
+  It executes `claude` itself, not `claude_host`: a person closes a fork, and nothing waits for its
+  exit. `--system-prompt-snapshot off` keeps the notice in every request; with snapshots on, a
+  compaction can lose it. The launcher adds `--fallback-model ""`, because a `fallbackModel` in
+  Claude's settings otherwise sends the conversation to that model after a 404 or repeated 529
+  answers. Both were tested on Claude Code 2.1.355.
+
+- **Pi** is chosen by `--session` right after the harness and takes these arguments in this order
+  and no others:
+
+  ```text
+  pi --session PATH --provider PROVIDER --model MODEL --thinking EFFORT --append-system-prompt NOTICE -- MESSAGE
+  ```
+
+  `PATH` must be an absolute `.jsonl` file path without traversal, and `MESSAGE` cannot begin with
+  `@` (Pi parses `@file` arguments even after `--`). The launcher executes `pi` with Slime Mold's Pi
+  extension (`-e adapters/pi.ts`), `--slimemold-exact-model <provider>/<model>`, and
+  `--slimemold-fork-ready <notice>.ready`, with no `SLIMEMOLD_LAUNCH_*` and no `SLIMEMOLD_SPORE_*`.
+  Passing `--provider` and `--model` separately preserves `/` and `:` in model IDs and keeps Pi from
+  falling back to another provider when credentials are missing; `--slimemold-exact-model` tells the
+  extension to compare `pi.getFlag("slimemold-exact-model")` against the resolved
+  `${provider}/${id}` on the process's first `session_start` (whatever the reason, treating a missing
+  model as a mismatch) and exit before the first request if Pi fuzzy-matched an unknown ID or
+  stripped a `:<level>` suffix or `<provider>/` prefix. Once the check passes, the extension writes
+  the Pi PID to `--slimemold-fork-ready`, and `fork start` waits for that marker before counting Pi
+  as running. Tested on Pi 1.11.0.
 
 `slimemold fork start` is the caller. It writes the notice and a private record, then opens a pane
 that runs `fork_pane.py`, which reads the command from the record, reduces the tmux server's
-environment to the allowed names and executes the launcher. So tmux gets no text of the caller to
-interpret, and no secret appears in an argument or in the record.
+environment to the allowed names (setting `CLAUDE_CONFIG_DIR` or `PI_CODING_AGENT_DIR` from the
+record's `home_variable`, defaulting to `CLAUDE_CONFIG_DIR` for earlier Claude records) and executes
+the launcher. So tmux gets no text of the caller to interpret, and no secret appears in an argument
+or in the record.
 
 ## Use the launcher core from an installation wrapper
 
