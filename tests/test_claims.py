@@ -89,7 +89,7 @@ def test_a_claim_records_the_calling_agent_once(
         (
             "enki",
             "https://github.com/o/project/pull/3",
-            "belong to lead; only its dispatched worker claims one: no dispatch attempt is on record",
+            "belong to lead; only a dispatched worker can claim one: no dispatch attempt is on record",
         ),
         ("enki", "https://github.com/o/other/pull/3", "o/other is not a repository the poll"),
         ("enki", "https://github.com/o/shared/pull/0", "expected https://github.com/"),

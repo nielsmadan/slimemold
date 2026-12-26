@@ -918,7 +918,7 @@ slimemold pr claim https://github.com/owner/slimemold/pull/12
 
 The agent is found the way `slimemold exit` finds its caller: the one live Bellhop binding among the command's parent processes. So the command works only as a direct tool call in a fleet session, and no argument or variable can name another agent. The claim is kept in `claims.json` in the clock's state directory, and from then on the pull request's findings go to that agent. Claiming again is harmless. A claim is refused when another agent or another agent's dispatched attempt holds it, when the repository is not in `poll.toml`, and when `claims.json` or an existing `dispatch.sqlite3` cannot be read (an unreadable `claims.json` also stops `poll`). A claim routes findings; it approves nothing.
 
-A worker that a listed owner dispatched uses [`slimemold spore claim`](#claiming-pull-requests) to record both its attempt and its dispatching owner. In a repository with a `lead` the pull requests are the lead's, and the same command is [`spore claim`](#spore-task-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
+A dispatched worker uses [`slimemold spore claim`](#claiming-pull-requests) to record both its attempt and its dispatching lead. In a repository with a `lead` the pull requests are the lead's, and `pr claim` is [`spore claim`](#claiming-pull-requests) under another name: it records the pull request for the calling dispatched worker in the dispatch store, routes nothing, and is refused for every other caller.
 
 GitHub withdraws a review request as soon as the person reviews or comments. So a pull request stays that person's from then on, and under `alone` it never falls back to an agent's review.
 
@@ -1135,7 +1135,7 @@ With `--apply`, each finding is sent once:
 - **Stale pull requests:** one DM per agent and run lists up to 15 of its own. See [Asking the agent](#asking-the-agent).
 - **Other findings to an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
 - **To the room:** a pull request waiting for `maintainer` is one message under its key, so the [alert sender](#alerts) can deduplicate retries. So is the report that the poll has not reached GitHub for an hour, which can also be [copied to agents](#copies-for-agents).
-- **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) goes to that worker's session, not to its lead. See [A spore's own pull request](#a-spores-own-pull-request).
+- **To a spore:** a review asking for changes, failed checks or a conflict on a pull request that a dispatched worker [claimed](#claiming-pull-requests) can go straight to that worker's session. See [A spore's own pull request](#a-spores-own-pull-request).
 - **Memory:** `poll.json` in the clock's state directory holds what was reported and what still waits to be sent. The first run with no memory remembers what is already true and sends nothing. A file that cannot be read stops the run and is left as it is. Dependency, idle-worker, waiting-task and stale notifications can send on their first qualifying observation.
 - **Order:** a message is sent first and remembered after. A crash in between can repeat one DM; it cannot lose one.
 - **Still true:** before each run sends, every finding that is still waiting is checked against what GitHub shows now. One that no longer holds (a new head commit, checks passing again, a review that came in, a pull request that became `maintainer`'s alone) is withdrawn, and one that cannot be checked in this run waits without counting as a failure. A withdrawn finding that was never delivered is found again if its cause returns. A finding also follows the config: it is withdrawn when its repository or its recipient is no longer in `poll.toml`. A new lead is told of what is still open (a conflict, failed checks) on the following run, and a red default branch reaches whoever is now responsible and was not told yet; a merge notice the old lead never got is not sent on.
@@ -1157,12 +1157,12 @@ The token comes from the environment, `GH_TOKEN_<OWNER>` (the owner in capitals,
 
 ### A spore's own pull request
 
-In a watched repository, a finding the dispatching lead or owner would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. For a shared repository, the poll looks for the owner and PR together in the dispatch snapshot. If it finds no match or the snapshot is unavailable, the owner receives the finding directly. A finding already tracked in the worker delivery ledger continues through worker handling. Merges and review requests follow their usual routes. Bot update notifications go directly to the repository lead or selected owner. So a [claim](#claiming-pull-requests) decides who hears about a pull request: while its Pi or Codex worker runs, the lead sees these findings only as `sent` rows in the history.
+In a watched repository, a finding the repository lead or claimant would get as the author (`changes`, `red` or `conflict`) is first looked up in the dispatch store. For a shared repository, the poll looks for the claimant and PR together in the dispatch snapshot. If it finds no match or the snapshot is unavailable, the claimant receives the finding directly. A finding already tracked in the worker delivery ledger continues through worker handling. Merges and review requests follow their usual routes. Bot update notifications go directly to the repository lead or selected owner. If the dispatcher is neither the repository’s lead nor a listed owner, these findings and merge notices go to the repository lead in a single-lead repository and to the dispatcher in a shared one.
 
 The worker is written to only when all of this holds in the same run:
 
-- **A harness that can be written to by session:** Pi and Codex. A Claude worker's findings go to its lead at once: Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked. An Antigravity worker's findings also go to its lead at once.
-- **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the dispatching agent is the configured `lead` or the claiming member of `owners`, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
+- **A harness that can be written to by session:** Pi and Codex. For Claude and Antigravity, the poll sends findings directly to the repository lead or claimant. Claude's messaging frame names no session, so a message could land in a conversation that replaced the one that was checked.
+- **One holder, of this lead:** among the attempts that claimed the pull request, exactly one was neither dropped nor has finished; the dispatching agent is the configured `lead` or a listed owner who holds the claim, and its readiness is verified. An ended attempt keeps its claim and does not stand in its successor's way.
 - **Still the same processes:** every process pinned at its launch runs with the same start time, and each child still has its pinned parent.
 - **One route:** the worker's Callboard handle routes to its verified native session and no other handle does; `hooklinesinker sessions` reports that session under the pinned harness process; `bellhop agents --read-only` has no agent named like the handle or the session; and `bellhop sessions --read-only --session <id>` lists the session once, reachable, unbound and on its harness's own transport.
 - **Nothing moved meanwhile:** the dispatch store is unchanged since it was read, and the worker's Callboard handle still routes to its session, alone. Other writes to Callboard do not matter.
@@ -1323,7 +1323,7 @@ For Codex, pass `slimemold.codex_spawn.CodexSpawner(directory, cwd, env)` as the
 
 Pi uses the configured `fleet-pi` wrapper and the same tmux 3.2 or newer requirement. Its private tmux server is the launcher root, and the Pi process is the only pinned worker process. The wrapper loads Slime Mold's Pi adapter and starts the native session with the attempt UUID. Retry a lost reply with the same receipt. If the launcher generation was recorded, the retry can verify the original Pi session.
 
-Claude uses the configured `fleet-claude` wrapper and the same private tmux requirement. The wrapper must run the Claude host adapter described above (`python -I -m slimemold.claude_host`) and forward the native arguments. Select a profile with `harness = "claude"` and the model and effort supported by the installed launcher and available subscription. Slime Mold forwards the values unchanged. It exports Bellhop's packaged `bellhop-mcp.json` into the launch's private state before admitting the start and passes that file with `--mcp-config` and the attempt UUID with `--session-id`. If the Bellhop export is unavailable, the request remains retryable before admission. If the fleet launcher refuses the subscription after admission, the original attempt stays pending under the saved deadline. The controller does not switch subscriptions or providers. The worker explicitly joins its assigned Callboard handle and answers the normal startup challenge. A Claude launch pins both its adapter host and its native child; readiness verifies the child's native session and process generation. Claude pull-request notices continue to go to the dispatching lead.
+Claude uses the configured `fleet-claude` wrapper and the same private tmux requirement. The wrapper must run the Claude host adapter described above (`python -I -m slimemold.claude_host`) and forward the native arguments. Select a profile with `harness = "claude"` and the model and effort supported by the installed launcher and available subscription. Slime Mold forwards the values unchanged. It exports Bellhop's packaged `bellhop-mcp.json` into the launch's private state before admitting the start and passes that file with `--mcp-config` and the attempt UUID with `--session-id`. If the Bellhop export is unavailable, the request remains retryable before admission. If the fleet launcher refuses the subscription after admission, the original attempt stays pending under the saved deadline. The controller does not switch subscriptions or providers. The worker explicitly joins its assigned Callboard handle and answers the normal startup challenge. A Claude launch pins both its adapter host and its native child; readiness verifies the child's native session and process generation. For Claude pull-request notices, see [A spore's own pull request](#a-spores-own-pull-request).
 
 A controller refuses an earlier start that has no saved readiness exchange.
 
@@ -1567,10 +1567,11 @@ slimemold spore claim https://github.com/owner/widgets/pull/12
 It prints `{"attempt": "...", "repo": "owner/widgets", "number": 12, "status": "claimed"}`, with
 the repository in lower case. The caller is found as for `spore finish`, and the claim is kept in
 the clock store's `dispatch.sqlite3`, bound to the attempt. The pull request must be in the
-task's own repository: the one in the installed `poll.toml` whose name is the task's project and
-whose `lead` or one of its `owners` dispatched it. For shared repositories the same command
-records the dispatching owner in `claims.json` for the poll. Before a first claim, GitHub must
-confirm the pull request was opened by the configured `dev` account at or after the attempt’s
+watched repository whose name matches the task's project. The installed `poll.toml` must name
+that repository and rejects duplicate repository names across owners. The dispatching lead can
+accept the merge even when another agent leads or owns the repository. For shared repositories
+the same command records the dispatching lead in `claims.json` for the poll. Before a first claim,
+GitHub must confirm the pull request was opened by the configured `dev` account at or after the attempt’s
 earliest recorded launcher start; if the evidence is unavailable, try again. This time comparison
 relies on the machine and GitHub clocks agreeing. It uses the same GitHub token environment
 variables as the poll. If GitHub reports that the repository has no pull request of that number,
@@ -1579,7 +1580,7 @@ by any agent is refused. This check cannot distinguish a lead’s own
 pull request or another worker’s pull request opened after the attempt started, so a worker can
 still claim one by mistake.
 If interrupted while recording a shared claim, the same ready worker can retry to complete it, or its
-dispatching owner can record it with `slimemold pr claim`. Other owners are refused by `pr claim`
+dispatching lead can record it with `slimemold pr claim`. Other agents are refused by `pr claim`
 while the attempt holds it; if `claims.json` already names another owner (for example from an older
 build), the retry is refused and that owner receives the findings. A claim interrupted under an older
 build may need the manual correction below.
@@ -1597,8 +1598,7 @@ agent use one command for "this pull request is mine". There its `--config` only
 the repository has a lead, and `--state-dir` is not used.
 
 The claims are what the worker says is its own. They do not show that the list is complete,
-and there is no command to give one back. A manual correction of a shared-repository claim must account for both the attempt row and the dispatching owner’s entry in `claims.json`. While the worker runs, the poll sends it the findings about a
-pull request it claimed ([A spore's own pull request](#a-spores-own-pull-request)).
+and there is no command to give one back. A manual correction of a shared-repository claim must account for both the attempt row and the dispatching lead’s entry in `claims.json`. See [A spore's own pull request](#a-spores-own-pull-request) for who receives the findings.
 
 ### Reading dispatch attempts for health
 
