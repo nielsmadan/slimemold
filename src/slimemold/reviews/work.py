@@ -10,7 +10,7 @@ from typing import Any
 
 from slimemold.providers import pace, pace_config
 from slimemold.providers.provider_plan import outage_object
-from slimemold.reviews import task_list
+from slimemold.reviews import poll, task_list
 from slimemold.reviews.pull_list import plain
 from slimemold.runtime.files import read_file
 from slimemold.runtime.layout import Agent, required_string, valid_name
@@ -28,15 +28,18 @@ KEYS = frozenset(
         "owner_field",
         "hold_field",
         "link_field",
+        "step_field",
         "in_progress_states",
         "blocked_states",
         "maintainer_tag",
         "stale_after_days",
         "extra_owners",
+        "projects",
     )
 )
 SCHEMA = 1
 MAX_ROWS = 5_000
+MAX_WAITS = 20
 UNOWNED_SHOWN = 50
 TITLE = 140
 HOLD = 200
@@ -78,11 +81,13 @@ class Settings:
     owner_field: str | None
     hold_field: str | None
     link_field: str | None
+    step_field: str | None
     in_progress: frozenset[str]
     blocked: frozenset[str]
     maintainer_tag: str | None
     stale_after_days: int | None
     extra_owners: tuple[str, ...]
+    projects: tuple[tuple[str, str], ...] = ()
 
 
 def word_list(data: Mapping[str, object], key: str) -> list[str]:
@@ -90,6 +95,22 @@ def word_list(data: Mapping[str, object], key: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(word, str) and word for word in value):
         raise ValueError(f"{key}: expected a list of words")
     return value
+
+
+def project_table(data: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    value = data.get("projects")
+    if value is None:
+        return ()
+    if not isinstance(value, dict) or not all(
+        isinstance(name, str)
+        and name
+        and plain(name, TITLE) == name
+        and isinstance(owner, str)
+        and valid_name(owner)
+        for name, owner in value.items()
+    ):
+        raise ValueError("projects: expected a table of project names to agent names")
+    return tuple(value.items())
 
 
 def settings(path: Path) -> Settings | None:
@@ -101,14 +122,18 @@ def settings(path: Path) -> Settings | None:
     data = tomllib.loads(raw.decode())
     if data.keys() - KEYS:
         raise ValueError("invalid work settings")
-    owner, hold, link, tag = (
+    owner, hold, link, step, tag = (
         required_string(data, key) if key in data else None
-        for key in ("owner_field", "hold_field", "link_field", "maintainer_tag")
+        for key in ("owner_field", "hold_field", "link_field", "step_field", "maintainer_tag")
     )
     in_progress, blocked = (
         frozenset(word_list(data, key)) for key in ("in_progress_states", "blocked_states")
     )
-    days, extras = data.get("stale_after_days"), word_list(data, "extra_owners")
+    days, extras, configured_projects = (
+        data.get("stale_after_days"),
+        word_list(data, "extra_owners"),
+        project_table(data),
+    )
     if (
         (days is not None and (type(days) is not int or days < 1))
         or not all(map(valid_name, extras))
@@ -120,11 +145,13 @@ def settings(path: Path) -> Settings | None:
         owner,
         hold,
         link,
+        step,
         in_progress,
         blocked,
         tag,
         days,
         tuple(dict.fromkeys(extras)),
+        configured_projects,
     )
 
 
@@ -153,6 +180,40 @@ def timestamp(value: object) -> int | None:
 
 
 @dataclass(frozen=True)
+class Wait:
+    key: str
+    title: str
+    state: str | None
+
+
+def whole_step(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def wait_entry(item: object) -> Wait | None:
+    if not isinstance(item, dict):
+        return None
+    key = text(item.get("key"))
+    raw_title, raw_state = item.get("title"), item.get("state")
+    if key is None or not isinstance(raw_title, str) or not isinstance(raw_state, str | None):
+        return None
+    return Wait(key, plain(raw_title, TITLE), text(raw_state))
+
+
+def waits_list(value: object) -> tuple[Wait, ...] | None:
+    if not isinstance(value, list):
+        return None
+    found: list[Wait] = []
+    for item in value:
+        entry = wait_entry(item)
+        if entry is not None:
+            found.append(entry)
+            if len(found) == MAX_WAITS:
+                break
+    return tuple(found)
+
+
+@dataclass(frozen=True)
 class Task:
     key: str
     title: str
@@ -163,6 +224,16 @@ class Task:
     updated_at: int | None
     for_maintainer: bool
     stale: bool | None
+    step: int | None = None
+    waits_for: tuple[Wait, ...] | None = None
+    project: str | None = None
+
+
+def task_dict(task: Task) -> dict[str, object]:
+    data = asdict(task)
+    if data["waits_for"] is not None:
+        data["waits_for"] = list(data["waits_for"])
+    return data
 
 
 @dataclass(frozen=True)
@@ -236,6 +307,9 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         updated,
         config.maintainer_tag is not None and config.maintainer_tag in tags,
         None if days is None else stale(task_phase, hold, updated, days, now),
+        whole_step(fields.get(config.step_field)) if config.step_field else None,
+        waits_list(row.get("waits")),
+        text(row.get("project")),
     )
     bad_update = stamp is not None and updated is None
     return uid, Parsed(
@@ -472,7 +546,7 @@ def unowned(found: Sequence[Task] | None, days: int | None) -> dict[str, object]
             pulls=None,
             workers=None,
         ),
-        "tasks": [asdict(t) for t in shown[:UNOWNED_SHOWN]],
+        "tasks": [task_dict(t) for t in shown[:UNOWNED_SHOWN]],
     }
 
 
@@ -510,7 +584,7 @@ def owner_entry(owner: Owner, sources: Sources, days: int | None) -> dict[str, o
             pulls=None if pulls is None else len(pulls),
             workers=None if workers is None else len(workers),
         ),
-        "tasks": [asdict(t) for t in found or ()],
+        "tasks": [task_dict(t) for t in found or ()],
         "pulls": pulls or [],
         "workers": [asdict(w) for w in workers or ()],
     }
@@ -561,6 +635,34 @@ def document(  # noqa: PLR0913
     }
 
 
+def read_projects(config: Settings | None, poll_path: Path) -> list[dict[str, object]]:
+    if config is None or not config.projects:
+        return []
+    try:
+        poll_settings = poll.load_settings(poll_path)
+    except (OSError, ValueError, RecursionError):
+        poll_readable = False
+        poll_settings = None
+    else:
+        poll_readable = not (poll_settings is None and poll_path.is_symlink())
+    return [
+        {
+            "name": name,
+            "owner": owner,
+            "repos": (
+                None
+                if not poll_readable
+                else (
+                    []
+                    if poll_settings is None
+                    else [repo.slug for repo in poll_settings.repos if repo.owned_by(owner)]
+                )
+            ),
+        }
+        for name, owner in config.projects
+    ]
+
+
 def report(  # noqa: PLR0913
     agents: Sequence[Agent],
     config_dir: Path,
@@ -602,6 +704,7 @@ def report(  # noqa: PLR0913
         ]
     return {
         **result,
+        "projects": read_projects(config, config_dir / "poll.toml"),
         "waiting_for_maintainer": waiting(),
         "providers": outage_object(config_dir, now),
         "subscriptions": subscriptions,

@@ -163,7 +163,15 @@ class Fleet:
         printing = "import sys; sys.stdout.write(open(sys.argv[1]).read())"
         chosen = {**WORK, **changes}
         chosen["list_command"] = list(command or (sys.executable, "-c", printing, str(self.listed)))
-        lines = [f"{k} = {json.dumps(v)}" for k, v in chosen.items() if v is not None]
+        lines = [
+            f"{k} = {json.dumps(v)}"
+            for k, v in chosen.items()
+            if v is not None and not isinstance(v, dict)
+        ]
+        for k, v in chosen.items():
+            if isinstance(v, dict):
+                lines.append(f"[{k}]")
+                lines.extend(f"{json.dumps(name)} = {json.dumps(val)}" for name, val in v.items())
         (self.root / "work.toml").write_text("\n".join(lines) + "\n")
 
     def pulls(
@@ -236,6 +244,9 @@ def shown(number: int, **fields: object) -> dict[str, object]:
         "updated_at": None,
         "for_maintainer": False,
         "stale": None,
+        "step": None,
+        "waits_for": None,
+        "project": None,
     }
     return {**base, **fields}
 
@@ -374,6 +385,7 @@ def test_the_whole_document_with_all_four_sources(
                 shown(5, state="ready", phase="other", updated_at=NOW, stale=False),
             ],
         },
+        "projects": [],
         "waiting_for_maintainer": {
             "complete": False,
             "problems": ["Nothing has been collected yet."],
@@ -1541,3 +1553,201 @@ def test_clock_paths_stays_in_temporary_home_when_xdg_is_unset(
     assert paths.home == trial
     assert paths.config_home == trial / ".config"
     assert paths.state_dir == trial / ".local/state/slimemold/clock"
+
+
+def test_task_step_values_and_invalid_inputs(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks(
+        task(1, fields={"who": "lead", "step": 2}),
+        task(2, fields={"who": "lead"}),
+        task(3, fields={"who": "lead", "step": 0}),
+        task(4, fields={"who": "lead", "step": -3}),
+        task(5, fields={"who": "lead", "step": "2"}),
+        task(6, fields={"who": "lead", "step": 1.5}),
+        task(7, fields={"who": "lead", "step": 2.0}),
+        task(8, fields={"who": "lead", "step": True}),
+        task(9, fields={"who": "lead", "step": False}),
+        step_field="step",
+    )
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    steps = [item["step"] for item in owners(document)["lead"]["tasks"]]
+    assert steps == [2, None, 0, -3, None, None, None, None, None]
+
+
+def test_step_is_null_without_step_field_in_config(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks(task(1, fields={"who": "lead", "step": 1}))
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert owners(document)["lead"]["tasks"][0]["step"] is None
+
+
+def test_waits_for_missing_empty_malformed_cleaned_and_capped(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    long_title = "x" * 200
+    many: list[object] = [
+        {"key": "", "title": "Skipped", "state": "doing"},
+        *({"key": f"W-{n}", "title": f"Wait {n}", "state": "doing"} for n in range(25)),
+    ]
+    fleet.tasks(
+        task(1, fields={"who": "lead"}),
+        task(2, fields={"who": "lead"}, waits=None),
+        task(3, fields={"who": "lead"}, waits="bad"),
+        task(4, fields={"who": "lead"}, waits=[]),
+        task(
+            5,
+            fields={"who": "lead"},
+            waits=[
+                "not-a-dict",
+                {"key": "", "title": "Blank key", "state": "doing"},
+                {"key": 7, "title": "Int key", "state": "doing"},
+                {"key": "P-9", "title": 42, "state": "doing"},
+                {"key": "P-9", "title": "Bad state", "state": 9},
+                {
+                    "uid": "ignored",
+                    "key": "P-9\n",
+                    "title": f"Fix\t{long_title}",
+                    "state": "in\nprogress",
+                    "reason": "unfinished",
+                },
+                {"key": "P-10", "title": "No state"},
+            ],
+        ),
+        task(6, fields={"who": "lead"}, waits=many),
+    )
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    lead_tasks = owners(document)["lead"]["tasks"]
+    assert lead_tasks[0]["waits_for"] is None
+    assert lead_tasks[1]["waits_for"] is None
+    assert lead_tasks[2]["waits_for"] is None
+    assert lead_tasks[3]["waits_for"] == []
+    assert lead_tasks[4]["waits_for"] == [
+        {
+            "key": "P-9",
+            "title": ("Fix " + long_title)[: work.TITLE - 1] + "…",
+            "state": "in progress",
+        },
+        {"key": "P-10", "title": "No state", "state": None},
+    ]
+    assert len(lead_tasks[5]["waits_for"]) == 20
+    assert [w["key"] for w in lead_tasks[5]["waits_for"]] == [f"W-{n}" for n in range(20)]
+
+
+def test_task_project_cleaned_missing_and_invalid(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    long_project = "p" * 200
+    fleet.tasks(
+        task(1, fields={"who": "lead"}, project="widgets"),
+        task(2, fields={"who": "lead"}),
+        task(3, fields={"who": "lead"}, project=123),
+        task(4, fields={"who": "lead"}, project="   \n "),
+        task(5, fields={"who": "lead"}, project=f"my\t{long_project}"),
+    )
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    projects = [item["project"] for item in owners(document)["lead"]["tasks"]]
+    assert projects == [
+        "widgets",
+        None,
+        None,
+        None,
+        ("my " + long_project)[: work.TITLE - 1] + "…",
+    ]
+
+
+def test_top_level_projects_repos_order_and_unknown_owner(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (fleet.root / "poll.toml").write_text(
+        'dev = "dev"\n'
+        'maintainer = "keeper"\n'
+        'alerts_room = "alerts"\n'
+        '\n[repo."acme/widgets"]\n'
+        'lead = "lead"\n'
+        'review = "maintainer"\n'
+        '\n[repo."acme/shared"]\n'
+        'owners = ["birch", "lead"]\n'
+        'review = "maintainer"\n'
+        '\n[repo."acme/widgets-site"]\n'
+        'lead = "lead"\n'
+        'review = "maintainer"\n'
+    )
+    fleet.tasks(
+        projects={
+            "widgets": "lead",
+            "empty": "cedar",
+            "mystery": "nobody-known",
+        }
+    )
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert document["projects"] == [
+        {
+            "name": "widgets",
+            "owner": "lead",
+            "repos": ["acme/widgets", "acme/shared", "acme/widgets-site"],
+        },
+        {"name": "empty", "owner": "cedar", "repos": []},
+        {"name": "mystery", "owner": "nobody-known", "repos": []},
+    ]
+
+
+def test_top_level_projects_without_table_or_poll_file(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks()
+    assert fleet.run(capsys)["projects"] == []
+
+    (fleet.root / "poll.toml").unlink()
+    fleet.tasks(projects={"widgets": "lead"})
+    assert fleet.run(capsys)["projects"] == [{"name": "widgets", "owner": "lead", "repos": []}]
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "dangling"])
+def test_top_level_projects_repos_null_when_poll_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], damage: str
+) -> None:
+    poll_path = fleet.root / "poll.toml"
+    if damage == "corrupt":
+        poll_path.write_text("not = [valid\n")
+    else:
+        poll_path.unlink()
+        poll_path.symlink_to(fleet.root / "missing-poll.toml")
+    fleet.tasks(projects={"widgets": "lead"})
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "ok"
+    assert document["projects"] == [{"name": "widgets", "owner": "lead", "repos": None}]
+
+
+@pytest.mark.parametrize(
+    "bad_projects",
+    [
+        'projects = ["widgets"]\n',
+        '[projects]\n"" = "lead"\n',
+        '[projects]\n"  widgets  " = "lead"\n',
+        '[projects]\nwidgets = "Not Valid"\n',
+        "[projects]\nwidgets = 123\n",
+    ],
+)
+def test_invalid_projects_table_makes_work_config_unreadable(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], bad_projects: str
+) -> None:
+    fleet.tasks()
+    with (fleet.root / "work.toml").open("a") as handle:
+        handle.write(bad_projects)
+
+    document = fleet.run(capsys)
+    assert document["sources"]["tasks"]["status"] == "unreadable"
+    assert document["projects"] == []

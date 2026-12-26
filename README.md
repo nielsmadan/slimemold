@@ -2023,7 +2023,8 @@ slimemold work --json
    "session": {"state": "idle", "since": 1766390000, "title": "Fix the list"},
    "counts": {"in_progress": 0, "blocked": 1, "for_maintainer": 0, "pulls": 1, "workers": 1, "stale": 0},
    "tasks": [{"key": "P-12", "title": "Document retries", "state": "blocked", "phase": "blocked",
-     "hold_reason": "waits for P-9", "link": "https://example.com/retries", "updated_at": 1766300000, "for_maintainer": false, "stale": false}],
+     "hold_reason": "waits for P-9", "link": "https://example.com/retries", "updated_at": 1766300000, "for_maintainer": false, "stale": false,
+     "step": 1, "waits_for": [{"key": "P-9", "title": "Add retries", "state": "doing"}], "project": "widgets"}],
    "pulls": [{"repo": "owner/project", "number": 12, "url": "https://github.com/owner/project/pull/12",
      "title": "Add the list", "state": "open", "agent": "lead-a", "head": "<sha>", "checks": "passing",
      "conflict": false, "created_at": 1766300000, "updated_at": 1766390000, "closed_at": null,
@@ -2036,10 +2037,14 @@ slimemold work --json
  "unowned": {"count": 1,
    "counts": {"in_progress": 0, "blocked": 0, "for_maintainer": 1, "pulls": null, "workers": null, "stale": 0},
    "tasks": [{"key": "P-15", "title": "Choose a name", "state": "ready", "phase": "other",
-     "hold_reason": null, "link": null, "updated_at": 1766399000, "for_maintainer": true, "stale": false}]}}
+     "hold_reason": null, "link": null, "updated_at": 1766399000, "for_maintainer": true, "stale": false,
+     "step": null, "waits_for": [], "project": "widgets"}]},
+ "projects": [{"name": "widgets", "owner": "lead-a", "repos": ["owner/project"]}]}
 ```
 
-Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
+Times are Unix seconds, and an absent value is `null`. Shown text is cleaned as in the pull request list; titles, project names and `waits_for` fields are cut to 140 characters and hold reasons to 200. A task's `link` is never cut or cleaned: it is exactly what the tracker holds, or `null` when that is empty, is not text, is over 500 characters, or contains whitespace or an unprintable character, which includes control, direction and invisible ones. It can be any text, such as a URL or a file path, so check it before opening it.
+
+`projects` lists each entry of `[projects]` in `work.toml` in the order written there, including projects without open tasks, or `[]` when the table or `work.toml` is absent or unreadable. Each entry carries `name`, `owner`, and `repos`: the repositories of `poll.toml` whose `lead` is that owner or whose `owners` name it, in `poll.toml`'s order (`[]` when none match or `poll.toml` is absent, and `null` when `poll.toml` cannot be read).
 
 `providers` says which [providers are out](#when-a-provider-runs-out). The list `out` gives each with `provider`, `until`, `since` and `by`. The fields `moved` and `waiting` name the agents on their alternative and those that cannot start. `nightly` gives the [nightly places](#moving-agents-at-night) when present. The `status` of `providers` is `ok`, or `unreadable` with `null` for the outage fields.
 
@@ -2063,7 +2068,7 @@ When some repositories of the pull request list have never been read, or a read 
 `owners` lists every agent of the sync config, by name, and then the `extra_owners` of `work.toml` in their order. An agent with nothing open is still listed. `kind` is `managed` or `extra`. `group` is the name of the directory the agent's definition directory sits in under `agents_dir` (`leads` for `agents_dir/leads/lead-a`), and `null` directly under `agents_dir` and for an extra owner. An extra owner that has an agent's name is skipped, and one warning names it.
 
 - **`session`.** `state` uses the words [`slimemold sessions`](#at-the-terminal) prints: `working`, `idle`, `compacting`, `permission`, `not running` and `unknown`. Any other word shows as `unknown`. `since` is the reporter's `observedAt`: the time of its latest report of that state, which for a working session is the last report and not when the work began. `since` and `title` can be `null`. An extra owner's session is looked up by its name among the sessions without an agent definition, which that command lists after the agents. With none under that name it is `not running`, or `unknown` when reading the processes, session reporter or Callboard roster reported a problem; with more than one it is `unknown`.
-- **`tasks`.** What the task command returns, in its order, and nothing else. `state` is the tracker's own word and `phase` is its reading through `work.toml`: `in_progress`, `blocked`, `other`, or `unknown` when the tracker gives no state. `for_maintainer` is `true` when the task carries `maintainer_tag`. `stale` is `null` when no threshold is configured or `updated_at` is unknown, and otherwise `true` once the update is at least `stale_after_days` days old. A blocked task that has a hold reason is never stale.
+- **`tasks`.** What the task command returns, in its order, and nothing else. `state` is the tracker's own word and `phase` is its reading through `work.toml`: `in_progress`, `blocked`, `other`, or `unknown` when the tracker gives no state. `for_maintainer` is `true` when the task carries `maintainer_tag`. `stale` is `null` when no threshold is configured or `updated_at` is unknown, and otherwise `true` once the update is at least `stale_after_days` days old. A blocked task that has a hold reason is never stale. `step` is a whole number from `step_field`, or `null` when absent or not a whole number; lower numbers come first and equal numbers run side by side. `waits_for` lists up to 20 unfinished tasks this one waits for, each with `key`, `title` and `state` (`[]` for none, `null` when the list command says nothing about it). `project` is the task's project name, or `null` without one.
 - **`pulls`.** The owner's `open` and `draft` rows of [`slimemold pulls --json`](#pull-request-list), each with its `repo`, those whose `agent` is this owner. A row has every member it has there, so a member added to that list appears here too. `waiting_for`, `stale` and `parked` mean what they mean there; why `stale` is `null` is said only in that list's `warnings`, which are not repeated here.
 - **`workers`.** The workers this owner dispatched that have started and not exited. `state` is `starting` while the startup check is pending, `running` once it has passed, and `closing` when a finish or retirement is recorded or a failed start still has processes. `since` is the start of its earliest process, or `null` before one is recorded. A worker none of whose processes still run is left out, whether or not its exit was recorded. A dropped task whose worker still runs stays listed.
 - **`counts`.** `in_progress`, `blocked` and `stale` count tasks. `stale` is also `null` when no threshold is configured. `for_maintainer` counts the tasks tagged for the maintainer and the pull requests whose `waiting_for.kind` is `maintainer`. Without a task source it counts the pull requests alone; when tasks or pulls are unreadable it is `null`.
@@ -2079,25 +2084,31 @@ list_command = ["/usr/local/bin/team-list", "open"]
 owner_field = "assignee"
 hold_field = "hold_reason"
 link_field = "link"
+step_field = "step"
 in_progress_states = ["doing"]
 blocked_states = ["blocked", "waiting"]
 maintainer_tag = "for-maintainer"
 stale_after_days = 5
 extra_owners = ["liaison"]
+
+[projects]
+widgets = "lead-a"
 ```
 
-Only `list_command` is required. `owner_field`, `hold_field` and `link_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason or has no link. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field` therefore cannot read a file that has it: add the key after deploying this build, and remove it before rolling back.
+Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field` or `[projects]` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
 ```json
 {"schema_version": 1, "tasks": [
   {"uid": "9f1c", "key": "P-12", "title": "Document retries", "state": "blocked",
-   "updated": "2026-12-20T09:30:00+01:00",
-   "fields": {"assignee": "lead-a", "hold_reason": "waits for P-9", "link": "https://example.com/retries"}, "tags": ["for-maintainer"]}]}
+   "project": "widgets", "updated": "2026-12-20T09:30:00+01:00",
+   "fields": {"assignee": "lead-a", "hold_reason": "waits for P-9", "link": "https://example.com/retries", "step": 1},
+   "tags": ["for-maintainer"],
+   "waits": [{"key": "P-9", "title": "Add retries", "state": "doing"}]}]}
 ```
 
-Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `state` (a string), `updated` (an RFC 3339 time with an offset), `fields` (an object) and `tags` (an array) are optional, `null` in any of them is the same as leaving it out, and other members are ignored. A missing `updated` means the age is unknown; one that cannot be read is also counted in one warning. One malformed row, or two different rows with one `uid`, makes the whole list unreadable. Any tracker that prints this shape works, including one that prints only `uid`, `key` and `title`: what it lacks shows as `null` or `unknown`.
+Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `state` (a string), `project` (a string), `updated` (an RFC 3339 time with an offset), `fields` (an object), `tags` (an array) and `waits` (an array of objects with strings `key` and `title`, and optional string `state`) are optional, `null` in any of them is the same as leaving it out, and other members are ignored. A missing `updated` means the age is unknown; one that cannot be read is also counted in one warning. A `step` that is not a whole number, an unusable `project`, or an unusable entry of `waits` gives `null` or is skipped without making the whole list unreadable. One malformed row, or two different rows with one `uid`, makes the whole list unreadable. Any tracker that prints this shape works, including one that prints only `uid`, `key` and `title`: what it lacks shows as `null` or `unknown`.
 
 ### What waits for the maintainer
 
