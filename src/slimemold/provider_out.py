@@ -1,10 +1,12 @@
 import hashlib
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from slimemold import pace_move
 from slimemold.bellhop_reason import reasons
+from slimemold.events import printable
 from slimemold.files import read_file, replace_file
 from slimemold.layout import STRENGTHS, Agent, Engine, load_agents, load_strengths
 from slimemold.placement import Seat, place
@@ -30,34 +32,56 @@ class Synced:
     agents: Sequence[Agent]
     before: Record
     after: Record
+    nightly: pace_move.State = field(default_factory=pace_move.State)
+    warning: str | None = None
 
 
 def providers(agent: Agent) -> tuple[str, ...]:
     return tuple(engine.provider for engine in agent.engines)
 
 
-def choices(agents: Sequence[Agent], before: Record, out: Collection[str]) -> dict[str, Choice]:
-    seats = [
+def seats(agents: Sequence[Agent]) -> list[Seat]:
+    return [
         Seat(agent.name, agent.own.provider, agent.strength, providers(agent)) for agent in agents
     ]
-    places = place(seats, out, before.moved, changed=set(out) != set(before.out))
+
+
+def choices(
+    agents: Sequence[Agent],
+    before: Record,
+    out: Collection[str],
+    nightly: pace_move.State | None = None,
+) -> dict[str, Choice]:
+    planned = nightly.destinations if nightly else {}
+    places = place(
+        seats(agents),
+        out,
+        before.moved,
+        changed=set(out) != set(before.out),
+        nightly=planned,
+    )
+    effective = {**planned, **places}
     return {
-        agent.name: agent.on(places.get(agent.name, agent.own.provider))
+        agent.name: agent.on(effective.get(agent.name, agent.own.provider))
         or Waiting(providers(agent))
         for agent in agents
     }
 
 
 def rendered(
-    agents: Sequence[Agent], found: Mapping[str, Choice], out: Mapping[str, Outage]
+    agents: Sequence[Agent],
+    found: Mapping[str, Choice],
+    out: Mapping[str, Outage],
+    nightly: pace_move.State | None = None,
 ) -> Record:
     chosen = {agent.name: (agent.own, found[agent.name]) for agent in agents}
+    planned = nightly.destinations if nightly else {}
     return Record(
         out,
         {
             name: found.provider
             for name, (own, found) in chosen.items()
-            if isinstance(found, Engine) and found != own
+            if isinstance(found, Engine) and planned.get(name, own.provider) in out
         },
         {
             name: list(found.providers)
@@ -130,7 +154,9 @@ class Source:
     account_home: Path | None = None
 
 
-def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -> Synced:
+def rendered_with(
+    source: Source, change: Change, *, deliberate: bool = False, hold: tuple[str, int] | None = None
+) -> Synced:
     config = source.config
     directory = config.absolute().parent
     with lock(directory):
@@ -141,8 +167,17 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
         found = digest(config, settings, agents)
         if not deliberate:
             unchanged(directory, found)
-        chosen = choices(agents, before, out)
-        after = rendered(agents, chosen, out)
+        saved = pace_move.load(directory)
+        nightly = saved.for_seats(seats(agents))
+        warning = None
+        if deliberate and saved != pace_move.State():
+            try:
+                if not pace_move.enabled(directory):
+                    nightly = pace_move.State()
+            except (OSError, ValueError, RecursionError, OverflowError) as exc:
+                warning = f"Keeping the nightly places because pace.toml could not be read ({printable(exc)})."
+        chosen = choices(agents, before, out, nightly)
+        after = rendered(agents, chosen, out, nightly)
         after = replace(after, returned=returned(agents, before, after, starts=not deliberate))
 
         def engine(agent: Agent) -> Engine | None:
@@ -151,6 +186,11 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
 
         places = {name: getattr(side, "provider", None) for name, side in chosen.items()}
         rendering = render(settings, agents, engine, reasons(after))
+        if hold is not None:
+            provider, reset = hold
+            saved = replace(saved, held={**saved.held, provider: reset})
+            nightly = replace(nightly, held=saved.held)
+            pace_move.save(directory, saved)
         if before != after:
             # Until the entries are written, an agent on either list may be without a command.
             both = {**after.waiting, **before.waiting}
@@ -163,7 +203,10 @@ def rendered_with(source: Source, change: Change, *, deliberate: bool = False) -
             replace_file(directory / SYNCED, found + "\n")
         if before != after or after.empty:
             save(directory, after)
-        return Synced(agents, before, after)
+        finished = replace(nightly, unfinished=False)
+        if finished != saved:
+            pace_move.save(directory, finished)
+        return Synced(agents, before, after, finished, warning)
 
 
 def rowless(agents_dir: Path, agents: Sequence[Agent]) -> list[str]:
@@ -177,21 +220,27 @@ def sync_available(config: Path, clock: Callable[[], float]) -> Synced:
 
 
 def take_out(source: Source, provider: str, until: int, by: str) -> Synced:
+    return take_out_all(source, {provider: until}, by)
+
+
+def take_out_all(source: Source, providers: Mapping[str, int], by: str) -> Synced:
     def change(record: Record, now: float) -> Mapping[str, Outage]:
-        if until <= now:
-            raise ValueError(f"{spoken(until)} has passed")
         active = record.active(now)
-        since = active[provider].since if provider in active else int(now)
-        return {**active, provider: Outage(until, since, by)}
+        for provider, until in providers.items():
+            if until <= now:
+                raise ValueError(f"{spoken(until)} has passed")
+            since = active[provider].since if provider in active else int(now)
+            active[provider] = Outage(until, since, by)
+        return active
 
     return rendered_with(source, change)
 
 
-def bring_back(source: Source, provider: str) -> Synced:
+def bring_back(source: Source, provider: str, *, hold_until: int | None = None) -> Synced:
     def change(record: Record, now: float) -> Mapping[str, Outage]:
         return {name: outage for name, outage in record.active(now).items() if name != provider}
 
-    return rendered_with(source, change)
+    return rendered_with(source, change, hold=(provider, hold_until) if hold_until else None)
 
 
 def note_started(directory: Path, agents: Collection[str]) -> None:

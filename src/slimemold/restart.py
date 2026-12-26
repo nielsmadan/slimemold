@@ -391,7 +391,7 @@ class Group:
         self.desk.console.say(words(done))
         record_result(self.desk, self.current.id, done)
 
-    def run(self, names: Sequence[str]) -> None:
+    def ask(self, names: Sequence[str], mark: Callable[[Slot], None] | None = None) -> list[Work]:
         try:
             bindings, table = self.desk.look()
             self.items = {item.agent: item for item in listed(bindings)[0]}
@@ -399,8 +399,11 @@ class Group:
         except LOOK_ERRORS as exc:
             for agent in names:
                 self.finish(agent, "not restarted", f"the bindings could not be read: {exc}")
-            return
-        work = [begun for agent in names if (begun := self.begin(agent)) is not None]
+            return []
+        return [begun for agent in names if (begun := self.begin(agent, mark)) is not None]
+
+    def run(self, names: Sequence[str]) -> None:
+        work = self.ask(names)
         staying: list[Work] = []
         for left in self.exits(work, staying):
             self.settle(left)
@@ -470,7 +473,7 @@ class Group:
             return "the time of its provider is over"
         return None
 
-    def begin(self, agent: str) -> Work | None:
+    def begin(self, agent: str, mark: Callable[[Slot], None] | None = None) -> Work | None:
         desk, console = self.desk, self.desk.console
         if quicker := self.overtaken(agent):
             self.finish(agent, *quicker)
@@ -487,7 +490,11 @@ class Group:
         self.current = restart_record.with_begun(self.current, slot, desk.journal, console.now())
         try:
             restart_record.save(desk.journal.root, self.current)
-            found = self.settled_notice(slot)
+            if mark is not None:
+                mark(slot)
+                found = self.notified(slot)
+            else:
+                found = self.settled_notice(slot)
         except (UncertainGeneration, *JOB_ERRORS) as exc:
             self.log.slot(slot, Outcome("error", str(exc)))
             self.finish(agent, "not restarted", f"it was not asked: {exc}")
@@ -814,6 +821,38 @@ def carry_out(desk: Desk, scope: Scope, current: Round) -> tuple[Done, ...]:
     if finished(desk, current, tuple(results.values()), everyone=scope.everyone):
         (desk.journal.root / restart_record.NAME).unlink(missing_ok=True)
     return tuple(results.values())
+
+
+def ask_once(
+    desk: Desk, scope: Scope, current: Round, mark: Callable[[Slot], None]
+) -> tuple[Done, ...]:
+    group = Group(desk, current, fired_names(desk.journal), scope=scope)
+    for done in scope.settled:
+        record_result(desk, current.id, done)
+    try:
+        with tick_lock(desk.journal.root):
+            if stop := desk.barred():
+                not_reached(group, scope.names, stop)
+            else:
+                for work in group.ask(scope.names, mark):
+                    check_once(group, work)
+    finally:
+        group.log.publish()
+    return (*scope.settled, *group.done.values())
+
+
+def check_once(group: Group, work: Work) -> None:
+    try:
+        result = group.dispatch.reconcile(work, group.desk.console.now)
+    except JOB_ERRORS as exc:
+        result = Outcome("error", str(exc))
+    group.log.slot(work.slot, result)
+    if result.session_id is not None:
+        group.satisfy(work.slot, result.session_id)
+        status: Result = "started" if work.intent.old is None else "restarted"
+        group.finish(work.slot.job.agent, status, None, result.session_id)
+    elif result.status != "awaiting_exit":
+        group.finish(work.slot.job.agent, "not back", result.reason)
 
 
 def exited_since(desk: Desk, current: Round) -> list[Slot]:

@@ -58,6 +58,7 @@ from slimemold import (
     pace,
     pace_cli,
     pace_config,
+    pace_move,
     pace_notices,
     poll_idle,
     poll_memory,
@@ -120,6 +121,7 @@ from slimemold.attempt_snapshot import read_snapshot, read_version
 from slimemold.bindings import BINDINGS_FILE, binding_store
 from slimemold.clock_io import (
     BOARD_SECONDS,
+    CLOCK,
     JSON,
     ServiceError,
     Services,
@@ -588,6 +590,7 @@ def run_tick(
     schedule: Path | None = args.schedule
     returned = 0
     settings: SyncSettings | None = None
+    automatic: Mapping[str, int] = {}
     recipients: frozenset[str] | None = None if policy is None else frozenset()
     if schedule is None:
         settings = load_settings(config, account_home=paths.home)
@@ -606,12 +609,13 @@ def run_tick(
             raise ValueError("bellhop_config does not match the current bellhop instance")
     services = Services(paths.env, recipients, config.parent)
     if args.apply and settings is not None:
-        returned = return_from_outage(paths, settings, services, config.parent, sink)
+        returned, automatic = return_from_outage(paths, settings, services, config.parent, sink)
     dispatch = Dispatch(
         Journal(paths.state_dir),
         services,
         asked=partial(restart_record.open_slots, paths.state_dir),
         pacing=pace_notices.for_tick(config, paths.state_dir, services, settings),
+        automatic=automatic,
     )
     return tick(schedule, dispatch, apply=args.apply, sink=sink) or returned
 
@@ -625,7 +629,7 @@ BACK_PROMPT = (
 
 def return_from_outage(
     paths: ClockPaths, settings: SyncSettings, services: Services, directory: Path, sink: Sink
-) -> int:
+) -> tuple[int, Mapping[str, int]]:
     def note(status: str, **more: object) -> None:
         sink.write(stamp({"event": "provider-return", "status": status, **more}, time.time()))
 
@@ -635,8 +639,14 @@ def return_from_outage(
         except (ServiceError, ValueError, OSError):
             return {}
 
+    tonight = None
+    with contextlib.suppress(ValueError, OSError, RecursionError, OverflowError):
+        pacing = pace_config.load_settings(directory / pace_config.CONFIG)
+        tonight = pace_move.tonight(pacing, paths.state_dir, time.time(), sink)
     try:
-        found = provider_return.put_back(directory, settings.bellhop_config, time.time, messages)
+        found = provider_return.put_back(
+            directory, settings.bellhop_config, time.time, messages, tonight=tonight
+        )
         if found is not None:
             left = found.after.moved.keys() | found.after.waiting.keys()
             before = found.before.moved.keys() | found.before.waiting.keys()
@@ -645,13 +655,13 @@ def return_from_outage(
             note(status, providers=providers, agents=sorted(before - left))
         due = provider_record.load(directory).returned
         failed = bool(due) and start_returned(paths, services, directory, due, note)
-        return counted_failure(directory) if failed else 0
+        return (counted_failure(directory) if failed else 0), pace_move.load(directory).asked
     except (provider_record.Busy, CycleBusy) as exc:
         note("busy", reason=str(exc))
-        return 0
+        return 0, {}
     except (ServiceError, ValueError, OSError) as exc:
         note("error", error=printable(exc))
-        return counted_failure(directory)
+        return counted_failure(directory), {}
 
 
 def counted_failure(directory: Path) -> int:
@@ -987,6 +997,14 @@ def service_usage(paths: ClockPaths) -> None:
                 time.time,
                 report=lambda exc: to_stderr(json.dumps(error_event("pace", exc))),
             )
+            if pacing.move is not None:
+                now = time.time()
+                items = pace.standings(paths.state_dir, pacing, now)
+                full = pace_move.full(items, now)
+                pace_move.clear_changed(
+                    config, {name for name, item in items.items() if item.known}, full
+                )
+                automatic_outages(paths, full, STDOUT)
     except (OSError, ValueError, RecursionError) as exc:
         to_stderr(json.dumps(error_event("pace", exc)))
 
@@ -1179,11 +1197,17 @@ def listed_waiting(paths: ClockPaths, now: datetime) -> dict[str, object] | None
 
 
 def outage_line(paths: ClockPaths, now: datetime) -> str | None:
+    directory = paths.config_home / "slimemold"
     try:
-        record = provider_record.load(paths.config_home / "slimemold")
+        record = provider_record.load(directory)
     except ValueError:
         return "provider-out.json is unreadable, so no agent can start."
-    return provider_plan.outage_summary(record, now.timestamp())
+    outage = provider_plan.outage_summary(record, now.timestamp())
+    try:
+        nightly = pace_move.load(directory).summary()
+    except ValueError:
+        nightly = "The nightly move record is unreadable."
+    return "\n".join(line for line in (outage, nightly) if line) or None
 
 
 def warn_ignored_digest(config_path: Path, settings: DigestSettings, old: Path) -> None:
@@ -2357,7 +2381,7 @@ def apply_restart(args: argparse.Namespace) -> int:
             "ending": ending,
             "asked_by": asked_by(processes()),
         }
-        done = restart_round(view, console, ending, request)
+        done = restart_round(view, console, ending, [request])
     console.say(restart.verdict(done.results))
     if args.json:
         print(json.dumps(restart.document(view.scope, done.results, restart_id=done.id, held=None)))
@@ -2383,7 +2407,9 @@ def restart_round(
     view: RestartView,
     console: cycle_shutdown.Console,
     ending: str | None,
-    request: Mapping[str, object],
+    requests: Sequence[Mapping[str, object]],
+    *,
+    mark: Callable[[Slot], None] | None = None,
 ) -> RoundDone:
     paths = view.paths
     clock = clock_for(paths, view.policy, view.settings, view.known.allowed)
@@ -2394,11 +2420,16 @@ def restart_round(
         uuid4().hex,
         everyone=view.scope.everyone,
     )
-    with recorded(paths.state_dir / NAME, "restart", service=False) as run:
+    with recorded(paths.state_dir / NAME, "restart", service=mark is not None) as run:
         sink = Sink(unspoken, run.record)
-        sink.write(stamp({**request, "restart": current.id}, console.now()))
+        for request in requests:
+            sink.write(stamp({**request, "restart": current.id}, console.now()))
         desk = restart_desk(view, clock, console, sink, ending)
-        results = restart.carry_out(desk, view.scope, current)
+        results = (
+            restart.carry_out(desk, view.scope, current)
+            if mark is None
+            else restart.ask_once(desk, view.scope, current, mark)
+        )
         run.exit = restart.exit_code(results)
     return RoundDone(current.id, results, run.exit or int(run.failure is not None))
 
@@ -2437,8 +2468,9 @@ def provider_fleet(settings: SyncSettings, bindings: Path, directory: Path) -> p
     live = terminal.bound_sessions(bindings)
     bound = cycle_shutdown.listed(live)[0]
     profiles = settings.agents_dir / "spores/profiles.toml"
+    agents = load_agents(settings.agents_dir)
     return provider_plan.Fleet(
-        load_agents(settings.agents_dir),
+        agents,
         spore_start.valid_profiles(spore_start.profile_entries(settings.agents_dir))
         if profiles.exists()
         else {},
@@ -2458,6 +2490,7 @@ def provider_fleet(settings: SyncSettings, bindings: Path, directory: Path) -> p
             if name not in live
         },
         provider_started.load(directory),
+        pace_move.load(directory).for_seats(provider_out.seats(agents)),
     )
 
 
@@ -2481,24 +2514,26 @@ class ProviderView:
     settings: SyncSettings
     fleet: provider_plan.Fleet
     caller: provider_switch.Caller
+    automatic: bool = False
 
 
-def provider_view(args: argparse.Namespace) -> ProviderView:
-    paths = service_clock_paths()
+def provider_view(provider: str | None, *, clock: ClockPaths | None = None) -> ProviderView:
+    paths = clock or service_clock_paths()
     policy = service_policy.installed_policy()
     config = paths.config_home / "slimemold/config.toml"
     settings = load_settings(config, account_home=paths.home)
     allowed = recipient_list.permitted(config, settings, policy)
     bindings = binding_store(paths.env)
     fleet = provider_fleet(settings, bindings, config.parent)
-    provider_plan.check_provider(args.provider, fleet, provider_record.load(config.parent))
+    if provider is not None:
+        provider_plan.check_provider(provider, fleet, provider_record.load(config.parent))
     caller = provider_switch.Caller(
-        cycle_caller(bindings),
+        CLOCK if clock is not None else cycle_caller(bindings),
         allowed,
         restart_record.load(paths.state_dir),
         Journal(paths.state_dir),
     )
-    return ProviderView(paths, policy, config, settings, fleet, caller)
+    return ProviderView(paths, policy, config, settings, fleet, caller, clock is not None)
 
 
 def force_refused(args: argparse.Namespace, caller: provider_switch.Caller) -> str | None:
@@ -2513,7 +2548,7 @@ def force_refused(args: argparse.Namespace, caller: provider_switch.Caller) -> s
 def show_provider_plan(args: argparse.Namespace) -> int:
     now = time.time()
     until = provider_plan.until_time(args.until, now) if args.provider_action == "out" else None
-    view = provider_view(args)
+    view = provider_view(args.provider)
     directory = view.config.parent
     record = provider_record.load(directory)
     plan = provider_switch.planned(view.fleet, record, view.caller, (args.provider, until), now)
@@ -2528,56 +2563,146 @@ def show_provider_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def restart_after_switch(
+    view: ProviderView,
+    synced: provider_out.Synced,
+    requests: Mapping[str, int | None],
+    console: cycle_shutdown.Console,
+    ending: str | None = None,
+) -> tuple[provider_plan.Fleet, RoundDone]:
+    # Whoever started before the entries were written may be on the old provider.
+    paths, caller = view.paths, view.caller
+    fleet = provider_fleet(view.settings, binding_store(paths.env), view.config.parent)
+    record = synced.after
+    pending: dict[str, provider_record.Outage] = {}
+    state = pace_move.State()
+    if view.automatic:
+        state = pace_move.load(view.config.parent)
+        pending = pace_move.unserved(record, state, console.now())
+        record = replace(record, out=pending)
+    scope = provider_switch.scope_of(fleet, record, caller, console.now)
+    requested = list(scope.names)
+    more = False
+    if pending:
+        first = min(outage.since for outage in pending.values())
+        scope, more = provider_switch.next_group(scope, caller.journal, state.asked, first)
+        if not requests:
+            scope = replace(scope, settled=())
+    for provider in requests:
+        for line in provider_switch.outcome_lines(fleet, synced, provider):
+            console.say(line)
+    known = restart.Known(fleet.agents, caller.allowed, frozenset(fleet.sessions))
+    joins = restart_record.continues(caller.earlier, console.now(), everyone=False)
+    scope = replace(scope, earlier=caller.earlier if joins else None)
+    who = {**asked_by(processes()), "agent": caller.agent}
+    events = [
+        {
+            "event": "provider-request",
+            "action": "out" if until is not None else "back",
+            "provider": provider,
+            "until": until,
+            "agents": requested,
+            "ending": ending,
+            "asked_by": who,
+        }
+        for provider, until in requests.items()
+    ]
+    round_view = RestartView(
+        paths,
+        view.policy,
+        view.settings,
+        known,
+        caller.earlier,
+        scope,
+        provider_switch.FORCED,
+    )
+    mark = partial(pace_move.note_asked, view.config.parent) if view.automatic else None
+    done = restart_round(round_view, console, ending, events, mark=mark)
+    if pending and not more and done.status == 0:
+        pace_move.note_served(
+            view.config.parent, {name: out.since for name, out in pending.items()}
+        )
+    provider_out.note_started(
+        view.config.parent,
+        provider_switch.dealt_with(fleet, synced.after, caller, done.results),
+    )
+    if scope.names:
+        console.say(restart.verdict(done.results))
+    return fleet, done
+
+
+def automatic_outages(paths: ClockPaths, full: Mapping[str, int], sink: Sink) -> int:
+    directory = paths.config_home / "slimemold"
+
+    def due() -> tuple[dict[str, int], bool]:
+        now = time.time()
+        record = provider_record.load(directory)
+        active = record.active(now)
+        state = pace_move.load(directory)
+        return {
+            name: reset
+            for name, reset in full.items()
+            if now < reset and name not in active and state.held.get(name) != reset
+        }, bool(pace_move.unserved(record, state, now))
+
+    try:
+        if not any(due()):
+            return 0
+        with restart_turn(paths):
+            view = provider_view(None, clock=paths)
+            new, pending = due()
+            outages = {p: reset for p, reset in new.items() if p in view.fleet.providers}
+            if not outages and not pending:
+                return 0
+            clock_for(paths, view.policy, view.settings, view.caller.allowed)
+            if outages:
+                source = provider_out.Source(view.config, time.time, paths.home)
+                synced = provider_out.take_out_all(source, outages, CLOCK)
+            else:
+                record = provider_record.load(directory)
+                synced = provider_out.Synced(view.fleet.agents, record, record, view.fleet.nightly)
+            console = replace(cycle_console(0), say=unspoken)
+            _, done = restart_after_switch(view, synced, outages, console)
+            return int(done.status != 0)
+    except (CycleBusy, provider_record.Busy, BusyError) as exc:
+        sink.write(
+            stamp({"event": "provider-out", "status": "busy", "reason": str(exc)}, time.time())
+        )
+        return 0
+    except (*STORE_ERRORS, ServiceError, Refused, subprocess.SubprocessError) as exc:
+        sink.write(
+            stamp(
+                {"event": "provider-out", "status": "error", "error": printable(exc)}, time.time()
+            )
+        )
+        return counted_failure(directory)
+
+
 def apply_provider(args: argparse.Namespace) -> int:
     console = replace(cycle_console(0), say=to_stderr if args.json else say_now)
     out = args.provider_action == "out"
     until = provider_plan.until_time(args.until, console.now()) if out else None
     ending = "force" if args.force else None
     with restart_turn(service_clock_paths()):
-        view = provider_view(args)
+        view = provider_view(args.provider)
         paths, caller = view.paths, view.caller
         if reason := force_refused(args, caller):
             raise Refused(reason)
         clock_for(paths, view.policy, view.settings, caller.allowed)
         source = provider_out.Source(view.config, console.now, paths.home)
         if until is None:
-            synced = provider_out.bring_back(source, args.provider)
+            try:
+                hold = pace_move.hold_until(
+                    view.config.parent, paths.state_dir, args.provider, console.now()
+                )
+            except (OSError, ValueError, RecursionError, OverflowError) as exc:
+                hold = None
+                console.say(f"Could not note the hold for {args.provider} ({printable(exc)}).")
+            synced = provider_out.bring_back(source, args.provider, hold_until=hold)
         else:
             by = caller.agent or service_policy.service_user()
             synced = provider_out.take_out(source, args.provider, until, by)
-        # Whoever started before the entries were written may be on the old provider.
-        fleet = provider_fleet(view.settings, binding_store(paths.env), view.config.parent)
-        scope = provider_switch.scope_of(fleet, synced.after, caller, console.now)
-        for line in provider_switch.outcome_lines(fleet, synced, args.provider):
-            console.say(line)
-        known = restart.Known(fleet.agents, caller.allowed, frozenset(fleet.sessions))
-        joins = restart_record.continues(caller.earlier, console.now(), everyone=False)
-        scope = replace(scope, earlier=caller.earlier if joins else None)
-        request = {
-            "event": "provider-request",
-            "action": args.provider_action,
-            "provider": args.provider,
-            "until": until,
-            "agents": list(scope.names),
-            "ending": ending,
-            "asked_by": {**asked_by(processes()), "agent": caller.agent},
-        }
-        round_view = RestartView(
-            paths,
-            view.policy,
-            view.settings,
-            known,
-            caller.earlier,
-            scope,
-            provider_switch.FORCED,
-        )
-        done = restart_round(round_view, console, ending, request)
-        provider_out.note_started(
-            view.config.parent,
-            provider_switch.dealt_with(fleet, synced.after, caller, done.results),
-        )
-    if scope.names:
-        console.say(restart.verdict(done.results))
+        fleet, done = restart_after_switch(view, synced, {args.provider: until}, console, ending)
     if args.json:
         print(
             json.dumps(
@@ -5107,9 +5232,13 @@ def run_sync(args: argparse.Namespace) -> int:
         return 1
     if notice:
         print(notice)
+    if synced.warning:
+        print(synced.warning)
     names = [agent.name for agent in synced.agents]
     print(f"Synced {len(names)} agents: {', '.join(names)}")
-    for line in provider_plan.sync_lines(synced.agents, synced.before, synced.after):
+    for line in provider_plan.sync_lines(
+        synced.agents, synced.before, synced.after, synced.nightly
+    ):
         print(line)
     if rowless := provider_out.rowless(settings.agents_dir, synced.agents):
         print(

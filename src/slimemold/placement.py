@@ -61,9 +61,18 @@ def joined(
 
 
 def place(
-    seats: Sequence[Seat], out: Collection[str], previous: Mapping[str, str], *, changed: bool
+    seats: Sequence[Seat],
+    out: Collection[str],
+    previous: Mapping[str, str],
+    *,
+    changed: bool,
+    nightly: Mapping[str, str] | None = None,
 ) -> dict[str, str | None]:
-    displaced = sorted((seat for seat in seats if seat.own in out), key=lambda seat: seat.agent)
+    planned = nightly or {}
+    displaced = sorted(
+        (seat for seat in seats if planned.get(seat.agent, seat.own) in out),
+        key=lambda seat: seat.agent,
+    )
     rows: dict[str, list[Seat]] = {}
     for seat in displaced:
         if seat.row is not None:

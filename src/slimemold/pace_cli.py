@@ -5,9 +5,9 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from slimemold import pace, pace_config
+from slimemold import pace, pace_config, pace_move, provider_return
 from slimemold.events import printable
-from slimemold.provider_record import UNTIL
+from slimemold.provider_record import UNTIL, load
 
 
 def add_parsers(
@@ -18,11 +18,13 @@ def add_parsers(
     actions = parser.add_subparsers(dest="pace_action")
     pin = actions.add_parser("pin", help="hold a subscription at a level until a local time")
     unpin = actions.add_parser("unpin", help="use the subscription's own level again")
+    move = actions.add_parser("move", help="preview the nightly move with the figures of now")
+    move.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     for action in (pin, unpin):
         action.add_argument("subscription")
     pin.add_argument("level", choices=pace.LEVELS)
     pin.add_argument("--until", required=True, metavar="'YYYY-MM-DD HH:MM'")
-    for command in (parser, pin, unpin):
+    for command in (parser, pin, unpin, move):
         default = None if command is parser else argparse.SUPPRESS
         command.add_argument("--config", type=Path, default=default, help="pace.toml to read")
         command.add_argument(
@@ -66,9 +68,39 @@ def line(item: pace.Standing, zone: ZoneInfo, now: float) -> str:
     return "  ".join(parts)
 
 
+def preview(
+    args: argparse.Namespace, directory: Path, settings: pace_config.Settings | None, now: float
+) -> int:
+    tonight = pace_move.tonight(settings, directory, now, preview=True)
+    if tonight is None:
+        print(json.dumps({"enabled": False}) if args.json else "The nightly move is off.")
+        return 0
+    root = args.config.absolute().parent
+    seats = [one.seat for one in provider_return.kept(root)]
+    out = load(root).active(now)
+    _, event = tonight.decide(seats, pace_move.load(root), out)
+    if args.json:
+        print(json.dumps({"enabled": True, **event}))
+        return 0
+    print("Room after the coming day's share")
+    for name, points in tonight.room.items():
+        figure = "unknown" if points is None else f"{points:+.1f} points"
+        print(f"  {name}  {figure}{'  out' if name in out else ''}")
+    changes = event["changes"]
+    if isinstance(changes, dict) and changes:
+        print("At the next start")
+        for name, change in changes.items():
+            print(f"  {name}  {change['from']} -> {change['to']}")
+    else:
+        print("No agent would change.")
+    return 0
+
+
 def run(args: argparse.Namespace, directory: Path, now: float) -> int:
     try:
         settings = pace_config.load_settings(args.config)
+        if args.pace_action == "move":
+            return preview(args, directory, settings, now)
         if args.json and not args.pace_action:
             print(
                 json.dumps(

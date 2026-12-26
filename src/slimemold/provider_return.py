@@ -1,8 +1,9 @@
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from slimemold import pace_move
 from slimemold.bellhop_reason import reasons
 from slimemold.files import read_file, replace_file
 from slimemold.layout import Agent, valid_name
@@ -120,12 +121,26 @@ def kept(directory: Path) -> tuple[Sides, ...]:
 
 
 def after_return(
-    record: Record, fleet: Sequence[Sides], now: float, messages: Counted
+    record: Record,
+    fleet: Sequence[Sides],
+    now: float,
+    messages: Counted,
+    nightly: pace_move.State | None = None,
 ) -> tuple[Record, list[str]]:
     out = record.active(now)
-    places = place([found.seat for found in fleet], out, record.moved, changed=True)
+    seats = [found.seat for found in fleet]
+    planned = nightly.for_seats(seats).destinations if nightly else {}
+    places = place(
+        seats,
+        out,
+        record.moved,
+        changed=record.unfinished or out.keys() != record.out.keys(),
+        nightly=planned,
+    )
+    effective = {**planned, **places}
     chosen = {
-        found.agent: found.on(places.get(found.agent, found.sides[0].provider)) for found in fleet
+        found.agent: found.on(effective.get(found.agent, found.sides[0].provider))
+        for found in fleet
     }
     waiting = {
         found.agent: [side.provider for side in found.sides]
@@ -161,6 +176,14 @@ def to_do(record: Record, now: float) -> bool:
     return record.unfinished or record.active(now).keys() != record.out.keys()
 
 
+def needs_render(
+    record: Record, now: float, nightly: pace_move.State, tonight: pace_move.Tonight | None
+) -> bool:
+    return (
+        to_do(record, now) or nightly.unfinished or (tonight is not None and tonight.due(nightly))
+    )
+
+
 def first_failure(directory: Path, now: float) -> bool:
     path = directory / FAILED
     current = str(int(now) // TRY_EVERY).encode()
@@ -171,28 +194,46 @@ def first_failure(directory: Path, now: float) -> bool:
 
 
 def put_back(
-    directory: Path, bellhop: Path, clock: Callable[[], float], messages: Counted
+    directory: Path,
+    bellhop: Path,
+    clock: Callable[[], float],
+    messages: Counted,
+    *,
+    tonight: pace_move.Tonight | None = None,
 ) -> Returned | None:
-    if not to_do(load(directory), clock()):
+    if not needs_render(load(directory), clock(), pace_move.load(directory), tonight):
         return None
     with lock(directory, LOCK_SECONDS):
         before = load(directory)
-        if not to_do(before, clock()):
+        now = clock()
+        nightly = pace_move.load(directory)
+        if not needs_render(before, now, nightly, tonight):
             return None
         fleet = kept(directory)
-        after, entries = after_return(before, fleet, clock(), messages)
+        if tonight is not None and tonight.due(nightly):
+            nightly = tonight.apply(
+                directory, [one.seat for one in fleet], nightly, before.active(now), now
+            )
+        returning = to_do(before, now)
+        if not returning and not nightly.unfinished:
+            return None
+        after, entries = after_return(before, fleet, now, messages, nightly)
         if bellhop.is_symlink():
             raise ValueError(f"refusing to replace symlink: {bellhop}")
         existing = bellhop.read_bytes().decode("utf-8")
         merged = merge_config(existing, entries)
+        effective = {**nightly.destinations, **after.moved}
         places = {
             found.agent: None
             if found.agent in after.waiting
-            else after.moved.get(found.agent, found.sides[0].provider)
+            else effective.get(found.agent, found.sides[0].provider)
             for found in fleet
         }
         if merged != existing:
             with changing(directory, places, clock):
                 replace_file(bellhop, merged)
-        save(directory, after)
-        return Returned(before, after)
+        if before != after:
+            save(directory, after)
+        if nightly.unfinished:
+            pace_move.save(directory, replace(nightly, unfinished=False))
+        return Returned(before, after) if returning else None

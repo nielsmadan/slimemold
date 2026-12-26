@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from slimemold import pace_move
 from slimemold.cycle_force import FORCE_AFTER
 from slimemold.cycle_record import Asked
 from slimemold.layout import STRENGTHS, Agent, Engine
@@ -30,6 +31,7 @@ class Fleet:
     sessions: Mapping[str, Session]
     starting: Mapping[str, Session] = field(default_factory=dict)
     history: History = field(default_factory=dict)
+    nightly: pace_move.State = field(default_factory=pace_move.State)
 
     @property
     def providers(self) -> list[str]:
@@ -122,16 +124,23 @@ def check_provider(name: str, fleet: Fleet, record: Record) -> None:
         )
 
 
-def in_force(agent: Agent, record: Record) -> Choice | None:
+def in_force(agent: Agent, record: Record, nightly: pace_move.State | None = None) -> Choice | None:
     if agent.name in record.waiting:
         return Waiting(tuple(record.waiting[agent.name]))
-    return agent.on(record.moved.get(agent.name))
+    planned = nightly.places.get(agent.name) if nightly else None
+    return agent.on(record.moved.get(agent.name, planned.provider if planned else None))
 
 
-def changes(agents: Sequence[Agent], record: Record, out: Collection[str]) -> list[Change]:
-    chosen = choices(agents, record, out)
+def changes(
+    agents: Sequence[Agent],
+    record: Record,
+    out: Collection[str],
+    nightly: pace_move.State | None = None,
+) -> list[Change]:
+    chosen = choices(agents, record, out, nightly)
     found = [
-        Change(agent, in_force(agent, record) or agent.own, chosen[agent.name]) for agent in agents
+        Change(agent, in_force(agent, record, nightly) or agent.own, chosen[agent.name])
+        for agent in agents
     ]
     return [
         change
@@ -185,7 +194,9 @@ def change_object(change: Change, session: Session | None) -> dict[str, object]:
 
 def affected(fleet: Fleet, record: Record) -> list[tuple[Agent, Choice]]:
     return [
-        (agent, found) for agent in fleet.agents if (found := in_force(agent, record)) is not None
+        (agent, found)
+        for agent in fleet.agents
+        if (found := in_force(agent, record, fleet.nightly)) is not None
     ]
 
 
@@ -205,6 +216,7 @@ def outage_summary(record: Record, now: float) -> str | None:
 def outage_object(directory: Path, now: float) -> dict[str, object]:
     try:
         record = load(directory)
+        nightly = pace_move.load(directory)
     except ValueError:
         return {"status": "unreadable", "out": None, "moved": None, "waiting": None}
     return {
@@ -215,6 +227,7 @@ def outage_object(directory: Path, now: float) -> dict[str, object]:
         ],
         "moved": dict(record.moved),
         "waiting": sorted(record.waiting),
+        **nightly.report(),
     }
 
 
@@ -246,6 +259,7 @@ def document(fleet: Fleet, record: Record, now: float) -> dict[str, object]:
             for agent, found in affected(fleet, record)
         ],
         "profiles": profile_object(fleet.profiles, active),
+        **fleet.nightly.report(),
     }
 
 
@@ -263,12 +277,14 @@ def outage_line(name: str, outage: Outage, *, active: bool) -> str:
 
 def status_lines(fleet: Fleet, record: Record, now: float) -> list[str]:
     active = record.active(now)
+    nightly = fleet.nightly.summary()
     return [
         *([] if record.out else ["No provider is out."]),
         *(
             outage_line(name, outage, active=name in active)
             for name, outage in sorted(record.out.items())
         ),
+        *([nightly] if nightly else []),
         *(
             f"{agent.name} ({session_words(fleet.sessions.get(agent.name))}): "
             + (
@@ -307,12 +323,22 @@ def change_line(change: Change, session: Session | None) -> str:
     return f"{head}{why}{'' if session is None else '; its session is left alone'}"
 
 
-def sync_lines(agents: Sequence[Agent], before: Record, after: Record) -> list[str]:
+def sync_lines(
+    agents: Sequence[Agent], before: Record, after: Record, nightly: pace_move.State | None = None
+) -> list[str]:
+    places = nightly.destinations if nightly else {}
     left = after.moved.keys() | after.waiting.keys()
-    returned = (before.moved.keys() | before.waiting.keys()) - left
+    returned = (before.moved.keys() | before.waiting.keys()) - left - places.keys()
     moved = [f"{name} ({provider})" for name, provider in after.moved.items()]
+    away = [f"{name} ({provider})" for name, provider in places.items() if name not in left]
+    displaced = (
+        "On another provider during the outage"
+        if places.keys() & after.moved.keys()
+        else "On another provider while their own is out"
+    )
     groups = (
-        ("On another provider while their own is out", moved),
+        (displaced, moved),
+        ("On another provider after the nightly move", away),
         ("Cannot start while a provider is out", after.waiting),
         ("Back on their own provider", returned & {agent.name for agent in agents}),
     )

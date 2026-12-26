@@ -142,6 +142,21 @@ def action(record: Record) -> Document:
             result[field] = reference
     if body.get("event") == "poll":
         result.update(poll_subject(body))
+    if body.get("event") == "pace-move":
+        result.update(
+            {
+                key: body.get(key)
+                for key in ("night", "decided", "room_after_next_day", "out", "changes")
+            }
+        )
+    if body.get("event") == "provider-request" and isinstance(who := body.get("asked_by"), dict):
+        result.update(
+            {
+                "provider": body.get("provider"),
+                "until": body.get("until"),
+                "by": who.get("agent") or who.get("user"),
+            }
+        )
     return result
 
 
