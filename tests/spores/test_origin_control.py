@@ -1,5 +1,6 @@
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -150,15 +151,15 @@ def private_terminal(draft: str = "", name: str = "fixture") -> Iterator[Fixture
         launcher = PrivateTerminalSpawner(
             home / "state/slimemold/clock", home, env, "fixture", executable=sys.executable
         )
-        socket = home / "origin.sock"
+        sock = home / "origin.sock"
         terminal = launcher._owned_terminal(
-            (sys.executable, "-I", "-c", NATIVE_STUB, draft), socket, name
+            (sys.executable, "-I", "-c", NATIVE_STUB, draft), sock, name
         )
         root = terminal.root
         try:
             wait_for((home / "ready").is_file)
             pane = read_pane(
-                socket, terminal.source, root.pid, launcher._client, time.monotonic() + 1
+                sock, terminal.source, root.pid, launcher._client, time.monotonic() + 1
             )
             image = (
                 proc_image(pane.process.pid)
@@ -167,7 +168,7 @@ def private_terminal(draft: str = "", name: str = "fixture") -> Iterator[Fixture
             )
             assert image is not None
             witness = TerminalWitness(
-                socket, terminal.source, identity(root.pid).birth_us, pane, pane.process, image
+                sock, terminal.source, identity(root.pid).birth_us, pane, pane.process, image
             )
             fixture = Fixture(home, tmux, env, launcher, root, witness)
             wait_for(lambda: fixture.fmt("#{cursor_x}|#{cursor_y}") == b"2|1")
@@ -175,6 +176,24 @@ def private_terminal(draft: str = "", name: str = "fixture") -> Iterator[Fixture
         finally:
             if root.poll() is None:
                 stop_bootstrap(root)
+
+
+def test_start_waits_for_a_server_that_does_not_listen_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = PrivateTerminalSpawner._client
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp, socket.socket(socket.AF_UNIX) as bound:
+        early = [Path(temp) / "bound"]
+        bound.bind(str(early[0]))
+
+        def first_query_comes_early(
+            self: PrivateTerminalSpawner, sock: Path, command: tuple[str, ...], deadline: float
+        ) -> subprocess.CompletedProcess[bytes]:
+            return client(self, early.pop() if early else sock, command, deadline)
+
+        monkeypatch.setattr(PrivateTerminalSpawner, "_client", first_query_comes_early)
+        with private_terminal() as terminal:
+            assert observe(terminal.witness) == Processes("live", "live", "live")
 
 
 GREY_HINT = " \x1b[90mAuto mode: safe commands approved\x1b[39m"
