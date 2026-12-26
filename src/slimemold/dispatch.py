@@ -3,12 +3,12 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from slimemold.layout import valid_name
+from slimemold.layout import LEVELS, valid_name
 
 NAME = "dispatch.sqlite3"
 MAX_BRIEF_BYTES = 16 * 1024
@@ -32,6 +32,16 @@ CREATE TABLE IF NOT EXISTS request_callers (
     effort TEXT
 ) STRICT
 """
+CHOICES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS request_choices (
+    receipt TEXT PRIMARY KEY REFERENCES requests(receipt),
+    level TEXT NOT NULL,
+    subscription TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK (priority IN ('normal', 'high')),
+    reason TEXT NOT NULL
+) STRICT
+"""
+USE_LEVEL = f"{LEVELS} is configured, use --level"
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,24 @@ class Request:
     lead: str
     profile: str
     brief: str
+
+
+@dataclass(frozen=True)
+class Choice:
+    profile: str
+    subscription: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class LevelRequest:
+    project: str
+    task: str
+    lead: str
+    level: str
+    brief: str
+    priority: str
+    choose: Callable[[str | None], Choice]
 
 
 @dataclass(frozen=True)
@@ -125,19 +153,84 @@ def _optional_text(value: str | None) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def record_request(
-    directory: Path,
-    request: Request,
-    *,
-    caller: CallerEngine | None = None,
-    now: int | None = None,
-) -> str:
-    for label in ("project", "task", "lead", "profile"):
+def _validate(request: Request | LevelRequest) -> None:
+    selector = "level" if isinstance(request, LevelRequest) else "profile"
+    for label in ("project", "task", "lead", selector):
         if not valid_name(getattr(request, label)):
             raise ValueError(f"{label} must be a lowercase fleet name")
     check_brief_size(len(request.brief.encode("utf-8")))
     if not request.brief.strip() or "\0" in request.brief:
         raise ValueError("the brief must contain text")
+
+
+def _replay(
+    db: sqlite3.Connection, request: Request | LevelRequest, *, require_level: bool
+) -> dict[str, str] | None:
+    row = db.execute(
+        "SELECT lead, profile, brief, receipt FROM requests WHERE project = ? AND task = ?",
+        (request.project, request.task),
+    ).fetchone()
+    if row is None:
+        return None
+    lead, profile, brief, saved = row
+    receipt = checked_id(saved, "receipt")
+    choice = None
+    if (require_level or isinstance(request, LevelRequest)) and table_exists(db, "request_choices"):
+        choice = db.execute(
+            "SELECT level, subscription, priority, reason FROM request_choices WHERE receipt = ?",
+            (receipt,),
+        ).fetchone()
+    if isinstance(request, Request):
+        matches = choice is None and profile == request.profile
+    else:
+        matches = choice is not None and choice[0] == request.level
+    if lead != request.lead or brief != request.brief or not matches:
+        if require_level:
+            raise ValueError(USE_LEVEL)
+        raise ValueError("a different request already holds this project and task key")
+    if choice is None or isinstance(request, Request):
+        return {"receipt": receipt}
+    level, subscription, priority, reason = choice
+    return {
+        "receipt": receipt,
+        "profile": profile,
+        "level": level,
+        "subscription": subscription,
+        "priority": priority,
+        "reason": reason,
+    }
+
+
+def _select(
+    db: sqlite3.Connection, request: LevelRequest, initial: Choice | None
+) -> dict[str, str]:
+    db.execute(CHOICES_SCHEMA)
+    last = db.execute(
+        "SELECT subscription FROM request_choices ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    selected = (
+        initial
+        if initial is not None and last is None
+        else request.choose(last[0] if last else None)
+    )
+    return {
+        "profile": selected.profile,
+        "level": request.level,
+        "subscription": selected.subscription,
+        "priority": request.priority,
+        "reason": selected.reason,
+    }
+
+
+def record_dispatch(
+    directory: Path,
+    request: Request | LevelRequest,
+    *,
+    caller: CallerEngine | None = None,
+    now: int | None = None,
+    require_level: bool = False,
+) -> dict[str, str]:
+    _validate(request)
     dispatched_at = int(time.time()) if now is None else now
     if type(dispatched_at) is not int or dispatched_at <= 0:
         raise ValueError("invalid dispatch timestamp")
@@ -148,28 +241,53 @@ def record_request(
         _optional_text(engine.effort),
     )
 
-    with transaction(directory, initialize=True) as db:
-        key = (request.project, request.task)
-        details = (request.lead, request.profile, request.brief)
-        row = db.execute(
-            "SELECT lead, profile, brief, receipt FROM requests WHERE project = ? AND task = ?", key
-        ).fetchone()
-        if row is not None:
-            if row[:3] != details:
-                raise ValueError("a different request already holds this project and task key")
-            return checked_id(row[3], "receipt")
+    initial = None
+    if not (directory / NAME).exists(follow_symlinks=False):
+        if require_level:
+            raise ValueError(USE_LEVEL)
+        if isinstance(request, LevelRequest):
+            initial = request.choose(None)
+    with transaction(directory, initialize=not require_level, read_only=require_level) as db:
+        if existing := _replay(db, request, require_level=require_level):
+            return existing
+        if require_level:
+            raise ValueError(USE_LEVEL)
+        choice = _select(db, request, initial) if isinstance(request, LevelRequest) else {}
+        profile = choice["profile"] if isinstance(request, LevelRequest) else request.profile
         receipt = uuid.uuid4().hex
         db.execute(
             "INSERT INTO requests(project, task, lead, profile, brief, receipt) VALUES (?,?,?,?,?,?)",
-            (*key, *details, receipt),
+            (request.project, request.task, request.lead, profile, request.brief, receipt),
         )
+        if choice:
+            db.execute(
+                "INSERT INTO request_choices(receipt, level, subscription, priority, reason) "
+                "VALUES (?,?,?,?,?)",
+                (
+                    receipt,
+                    choice["level"],
+                    choice["subscription"],
+                    choice["priority"],
+                    choice["reason"],
+                ),
+            )
         db.execute(CALLERS_SCHEMA)
         db.execute(
             "INSERT INTO request_callers(receipt, dispatched_at, harness, model, effort) "
             "VALUES (?,?,?,?,?)",
             (receipt, dispatched_at, *recorded_caller),
         )
-        return receipt
+        return {"receipt": receipt, **choice}
+
+
+def record_request(
+    directory: Path,
+    request: Request,
+    *,
+    caller: CallerEngine | None = None,
+    now: int | None = None,
+) -> str:
+    return record_dispatch(directory, request, caller=caller, now=now)["receipt"]
 
 
 def begin_attempt(directory: Path, receipt: str, *, lead: str | None = None) -> Attempt:

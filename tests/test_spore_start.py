@@ -143,6 +143,11 @@ def test_a_worker_is_not_started_while_the_provider_of_its_profile_is_out(tmp_pa
         ValueError, match=r"openai is out until .*; profiles that can be used: large"
     ):
         launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
+    (config / "agents/spores/levels.toml").write_text('[low]\nopenai="normal"\nanthropic="large"\n')
+    with pytest.raises(
+        ValueError, match=r"openai is out until .*Dispatch the task again under a new task key"
+    ):
+        launcher_for(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path)}, REQUEST, "attempt")
 
 
 def test_launcher_for_resolves_tilde_against_account_home_when_home_is_foreign(
