@@ -30,6 +30,7 @@ from slimemold.poll import (
 
 URL = "https://api.github.com/graphql"
 TIMEOUT = 10
+MAX_REPLY_BYTES = 16 * 1024 * 1024
 QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
@@ -159,7 +160,12 @@ def post(body: bytes, token: str) -> bytes:
     try:
         request = urllib.request.Request(URL, data=body, headers=headers)
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
-            return bytes(response.read())
+            reply = bytes(response.read(MAX_REPLY_BYTES + 1))
+            if len(reply) > MAX_REPLY_BYTES:
+                raise Unreachable("GitHub reply exceeds 16 MiB")
+            if getattr(response, "length", None):
+                raise http.client.IncompleteRead(reply)
+            return reply
     except urllib.error.HTTPError as exc:
         with suppress(Exception):
             exc.close()

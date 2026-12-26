@@ -660,6 +660,37 @@ def test_post_reports_a_body_cut_short_as_unreachable(monkeypatch: pytest.Monkey
         github.post(b"{}", "secret")
 
 
+def test_post_limits_reply_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    reply = b"x" * github.MAX_REPLY_BYTES
+    sizes: list[int | None] = []
+
+    class Response(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            sizes.append(size)
+            return super().read(size)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: closing(Response(reply)))
+    assert github.post(b"{}", "secret") == reply
+    assert sizes == [github.MAX_REPLY_BYTES + 1]
+    monkeypatch.setattr(
+        urllib.request, "urlopen", lambda *_, **__: closing(io.BytesIO(reply + b"x"))
+    )
+    with pytest.raises(github.Unreachable, match="GitHub reply exceeds 16 MiB"):
+        github.post(b"{}", "secret")
+
+
+def test_post_detects_short_http_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Socket:
+        def makefile(self, *_: object, **__: object) -> io.BytesIO:
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n{}")
+
+    response = http.client.HTTPResponse(Socket())  # type: ignore[arg-type]
+    response.begin()
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_, **__: closing(response))
+    with pytest.raises(github.Unreachable, match="IncompleteRead"):
+        github.post(b"{}", "secret")
+
+
 def test_post_sends_the_token_as_a_bearer_header(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, object] = {}
 
@@ -687,7 +718,7 @@ def test_poll_reports_one_repo_as_unreachable_and_reads_the_next(
         payload = json.loads(request.data)  # type: ignore[arg-type]
         asked = payload["variables"]["name"]
         if asked == "cut":
-            raise http.client.IncompleteRead(b"{")
+            return closing(io.BytesIO(b"x" * (github.MAX_REPLY_BYTES + 1)))
         if "fragment Checks" in payload["query"]:
             found = {
                 k: {
@@ -715,6 +746,7 @@ def test_poll_reports_one_repo_as_unreachable_and_reads_the_next(
     monkeypatch.setenv("GH_TOKEN_O", "secret")
     assert main(["poll", "--config", str(config)]) == 0
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert "GitHub reply exceeds 16 MiB" in str(lines[0])
     assert [(line["status"], line["repo"], line.get("kind")) for line in lines] == [
         ("unreachable", "o/cut", None),
         ("preview", "o/n", "red"),
