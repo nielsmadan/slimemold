@@ -1,9 +1,8 @@
 import json
-import os
 import tomllib
-import uuid
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from slimemold import service_policy
@@ -212,206 +211,41 @@ def render_schedule(agents: list[Agent]) -> str:
 
 def existing_parent(path: Path) -> tuple[Path, tuple[str, ...]]:
     missing: list[str] = []
-    while not path.exists():
-        if path.is_symlink():
-            raise ValueError(f"cannot compare through dangling symlink: {path}")
-        missing.append(path.name)
-        path = path.parent
-    return path, tuple(reversed(missing))
-
-
-@dataclass
-class ProbeContents:
-    directories: dict[tuple[str, ...], tuple[int, int]] = field(default_factory=dict)
-    created_directories: list[tuple[str, ...]] = field(default_factory=list)
-    files: list[tuple[tuple[str, ...], str, tuple[int, int]]] = field(default_factory=list)
-
-
-def open_probe_parent(
-    root_fd: int, missing: tuple[str, ...], contents: ProbeContents, *, create: bool
-) -> int:
-    directory = os.dup(root_fd)
-    try:
-        for index, part in enumerate(missing):
-            parts = missing[: index + 1]
-            created = False
-            if create:
-                try:
-                    os.mkdir(part, mode=0o700, dir_fd=directory)
-                    created = True
-                except FileExistsError:
-                    pass
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            try:
-                info = os.fstat(child)
-                identity = (info.st_dev, info.st_ino)
-                if created:
-                    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                        raise ValueError("probe directory is not private")
-                    contents.created_directories.append(parts)
-                elif identity not in contents.directories.values():
-                    raise ValueError("unrecognized probe directory")
-                if not create and contents.directories.get(parts) != identity:
-                    raise ValueError("probe directory changed")
-                contents.directories[parts] = identity
-            except BaseException:
-                os.close(child)
-                raise
-            os.close(directory)
-            directory = child
-        return directory
-    except BaseException:
-        os.close(directory)
-        raise
-
-
-def probe_output_entries(
-    root_fd: int, outputs: list[tuple[str, Path, tuple[str, ...]]], contents: ProbeContents
-) -> None:
-    seen: dict[tuple[int, int], tuple[str, Path]] = {}
-    for role, path, missing in outputs:
-        directory = open_probe_parent(root_fd, missing, contents, create=True)
+    while True:
         try:
-            try:
-                fd = os.open(
-                    path.name,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                    0o600,
-                    dir_fd=directory,
-                )
-            except FileExistsError:
-                info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                other = seen.get((info.st_dev, info.st_ino))
-                if other is None:
-                    raise
-                other_role, other_path = other
-                raise ValueError(
-                    f"output collision: {other_role} {other_path} and {role} {path}"
-                ) from None
-            else:
-                try:
-                    info = os.fstat(fd)
-                finally:
-                    os.close(fd)
-                identity = (info.st_dev, info.st_ino)
-                contents.files.append((missing, path.name, identity))
-                seen[identity] = (role, path)
-        finally:
-            os.close(directory)
+            path.stat()
+            return path, tuple(reversed(missing))
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise ValueError(f"cannot compare through dangling symlink: {path}") from None
+            missing.append(path.name)
+            path = path.parent
 
 
-def cleanup_probe(root_fd: int, contents: ProbeContents) -> None:
-    for missing, name, identity in reversed(contents.files):
-        directory = open_probe_parent(root_fd, missing, contents, create=False)
-        try:
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if (info.st_dev, info.st_ino) != identity:
-                raise ValueError("probe file changed")
-            os.unlink(name, dir_fd=directory)
-        finally:
-            os.close(directory)
-    for parts in reversed(contents.created_directories):
-        directory = open_probe_parent(root_fd, parts[:-1], contents, create=False)
-        try:
-            info = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
-            if (info.st_dev, info.st_ino) != contents.directories[parts]:
-                raise ValueError("probe directory changed")
-            os.rmdir(parts[-1], dir_fd=directory)
-        finally:
-            os.close(directory)
+def normalize_part(part: str) -> str:
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", part).casefold())
 
 
-def finish_probe(
-    parent_fd: int,
-    root_fd: int,
-    scratch: str,
-    info: os.stat_result,
-    contents: ProbeContents,
-) -> None:
-    cleanup_probe(root_fd, contents)
-    current = os.stat(scratch, dir_fd=parent_fd, follow_symlinks=False)
-    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-        raise ValueError(f"probe directory changed: {scratch}")
-    os.rmdir(scratch, dir_fd=parent_fd)
-
-
-def run_probe(
-    parent: Path, parent_fd: int, outputs: list[tuple[str, Path, tuple[str, ...]]]
-) -> None:
-    scratch = f".sm-{uuid.uuid4().hex}"
-    os.mkdir(scratch, mode=0o700, dir_fd=parent_fd)
-    try:
-        root_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-    except OSError as exc:
-        raise ValueError(f"cannot verify probe directory {parent / scratch}: {exc}") from exc
-    try:
-        try:
-            info = os.fstat(root_fd)
-        except OSError as exc:
-            raise ValueError(f"cannot verify probe directory {parent / scratch}: {exc}") from exc
-        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ValueError(f"probe directory is not private: {parent / scratch}")
-        contents = ProbeContents()
-        try:
-            probe_output_entries(root_fd, outputs, contents)
-        except BaseException as exc:
-            try:
-                finish_probe(parent_fd, root_fd, scratch, info, contents)
-            except (OSError, ValueError) as cleanup_error:
-                raise ValueError(f"{exc}; probe cleanup incomplete: {cleanup_error}") from exc
-            raise
-        else:
-            finish_probe(parent_fd, root_fd, scratch, info, contents)
-    finally:
-        os.close(root_fd)
-
-
-def check_output_group(parent: Path, outputs: list[tuple[str, Path, tuple[str, ...]]]) -> None:
-    try:
-        exact: dict[tuple[str, ...], tuple[str, Path]] = {}
-        for role, path, missing in outputs:
-            entry = (*missing, path.name)
-            if entry in exact:
-                other_role, other_path = exact[entry]
-                raise ValueError(f"output collision: {other_role} {other_path} and {role} {path}")
-            exact[entry] = (role, path)
-        names = [path.name for _, path, _ in outputs]
-        if all(not missing for _, _, missing in outputs):
-            try:
-                if set(names) <= set(os.listdir(parent)):
-                    return
-            except OSError:
-                pass
-        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            run_probe(parent, parent_fd, outputs)
-        finally:
-            os.close(parent_fd)
-    except (OSError, ValueError) as exc:
-        if isinstance(exc, ValueError) and str(exc).startswith("output collision:"):
-            raise
-        destinations = ", ".join(f"{role} {path}" for role, path, _ in outputs)
-        raise ValueError(f"cannot compare output destinations: {destinations}: {exc}") from exc
+def output_key(path: Path) -> tuple[str, ...]:
+    parent, missing = existing_parent(path.parent)
+    if ".." in missing or path.name == "..":
+        raise ValueError(f"unresolved parent traversal: {path}")
+    resolved = parent.resolve(strict=True)
+    return tuple(normalize_part(part) for part in (*resolved.parts, *missing, path.name))
 
 
 def check_output_collisions(outputs: list[tuple[str, Path]]) -> None:
-    groups: dict[tuple[int, int], list[tuple[str, Path, tuple[str, ...]]]] = {}
-    parents: dict[tuple[int, int], Path] = {}
+    seen: dict[tuple[str, ...], tuple[str, Path]] = {}
     destinations = ", ".join(f"{role} {path}" for role, path in outputs)
     for role, path in outputs:
         try:
-            parent, missing = existing_parent(path.parent)
-            if ".." in missing:
-                raise ValueError(f"unresolved parent traversal: {path}")
-            info = parent.stat()
+            key = output_key(path)
         except (OSError, ValueError) as exc:
             raise ValueError(f"cannot compare output destinations: {destinations}: {exc}") from exc
-        identity = (info.st_dev, info.st_ino)
-        parents[identity] = parent
-        groups.setdefault(identity, []).append((role, path, missing))
-    for identity, group in groups.items():
-        if len(group) > 1:
-            check_output_group(parents[identity], group)
+        if key in seen:
+            other_role, other_path = seen[key]
+            raise ValueError(f"output collision: {other_role} {other_path} and {role} {path}")
+        seen[key] = (role, path)
 
 
 @dataclass(frozen=True)
