@@ -4,12 +4,13 @@ import math
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from slimemold import task_list
 from slimemold.digest import TaskBoard, TaskSettings, cut, done_part, task_settings
 from slimemold.files import read_file, replace_file
+from slimemold.work import updated_time
 
 CONFIG = "digest-tasks.toml"
 STATE = "digest-tasks.json"
@@ -39,6 +40,7 @@ class Task:
     line: str
     order: int | float
     number: int | float
+    updated: datetime | None = None
 
 
 def tasks(rows: list[object], config: TaskSettings) -> dict[str, Task]:
@@ -69,7 +71,12 @@ def tasks(rows: list[object], config: TaskSettings) -> dict[str, Task]:
             if type(value) is int or (type(value) is float and math.isfinite(value))
             else math.inf
         )
-        item = Task(line, order, int(key.split("-")[1]) if safe_key else math.inf)
+        item = Task(
+            line,
+            order,
+            int(key.split("-")[1]) if safe_key else math.inf,
+            updated_time(row.get("updated")),
+        )
         if result.setdefault(hashlib.sha256(uid.encode()).hexdigest(), item) != item:
             raise ValueError("conflicting tasks")
     return result
@@ -143,11 +150,24 @@ def prepare(
         seen = previous.seen if previous is not None else tuple(finished)
         known = set(seen)
         news = [uid for uid in finished if uid not in known]
-        lines, held = done_part([finished[uid].line for uid in news])
-        shown = tuple(news[: len(news) - len(held)])
+        earliest = datetime.min.replace(tzinfo=UTC)
+        ordered_news = [
+            uid
+            for _, uid in sorted(
+                enumerate(news),
+                key=lambda pair: (
+                    finished[pair[1]].updated is not None,
+                    finished[pair[1]].updated or earliest,
+                    pair[0],
+                ),
+                reverse=True,
+            )
+        ]
+        lines = done_part([finished[uid].line for uid in ordered_news])
+        staged = tuple(ordered_news)
         # Bind the saved message to this day's exact batch before the sender can see it.
-        batch = hashlib.sha256((day + "".join(shown)).encode()).hexdigest() if shown else None
-        memory = Memory(seen, batch, shown)
+        batch = hashlib.sha256((day + "".join(staged)).encode()).hexdigest() if staged else None
+        memory = Memory(seen, batch, staged)
         if memory != previous:
             save(path, memory)
         ordered = sorted(plan.values(), key=lambda t: (t.order, t.number))

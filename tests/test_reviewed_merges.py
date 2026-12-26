@@ -234,19 +234,31 @@ def test_each_page_uses_optional_field_until_one_falls_back(clock: Clock) -> Non
 def test_overflow_retries_verbatim_and_carries_only_unlisted_merges(clock: Clock) -> None:
     clock.enable()
     assert clock.poll() == 0
-    clock.pages = [[merge(n, block()) for n in range(1, 60)]]
+    clock.pages = [[merge(n, block()) for n in range(1, 650)]]
     assert clock.poll() == 0
     clock.failure = RuntimeError("sender offline")
     lines = clock.digest(2)
-    shown = [int(ref[1:]) for ref in lines[3].removeprefix("project: ").split(", ")]
-    assert len(lines[3]) <= 200 and lines[4] == f"{59 - len(shown)} more follow in the next digest."
-    clock.pages = [[merge(60, block())]]
+    merge_lines = [line for line in lines[3:-1] if line.startswith("project: ")]
+    shown = [
+        int(ref[1:]) for line in merge_lines for ref in line.removeprefix("project: ").split(", ")
+    ]
+    assert all(len(line) <= 200 for line in merge_lines)
+    assert 0 < len(shown) < 649
+    assert lines[-1] == f"{649 - len(shown)} more follow in the next digest."
+    clock.pages = [[merge(650, block())]]
     assert clock.poll() == 0
     clock.failure = None
     assert clock.digest(3) == lines
     assert clock.deliveries[0] == clock.deliveries[1]
-    remaining = list(range(len(shown) + 1, 61))
-    assert clock.digest(4)[2:] == [HEADING, "project: " + ", ".join(f"#{n}" for n in remaining)]
+    remaining = list(range(len(shown) + 1, 651))
+    day4 = clock.digest(4)
+    day4_shown = [
+        int(ref[1:])
+        for line in day4[3:]
+        if line.startswith("project: ")
+        for ref in line.removeprefix("project: ").split(", ")
+    ]
+    assert day4_shown == remaining
     assert clock.digest(5) == ["Slime Mold, Tuesday 2027-01-05"]
 
 

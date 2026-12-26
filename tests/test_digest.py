@@ -27,6 +27,7 @@ from slimemold.digest import (
     section,
     waiting_line,
 )
+from slimemold.stale_pulls import Standing
 from slimemold.updates import Entry, Leftover
 
 NOW = datetime(2027, 1, 15, 8, 5)
@@ -74,7 +75,7 @@ def test_a_file_that_cannot_be_read_is_told_apart_from_an_empty_one(tmp_path: Pa
 
 
 def test_the_digest_says_what_was_finished_the_plan_and_what_comes_next() -> None:
-    done, _ = done_part(["First lead, start and pause"])
+    done = done_part(["First lead, start and pause"])
     drafted = draft(
         SETTINGS,
         Progress("2027-01-14", {}),
@@ -140,15 +141,14 @@ def test_old_seen_entries_are_dropped_while_merges_and_recovery_survive() -> Non
 def test_done_part_counts_items_that_do_not_fit() -> None:
     done = [f"Finished item {n:02} " + "with a long description " * 4 for n in range(1, 12)]
     done.insert(0, "y" * 500)
-    lines, held = done_part(done)
+    lines = done_part(done)
     shown = [line[2:] for line in lines if line.startswith("- ")]
     assert shown == ["y" * 199 + "…", *done[1 : len(shown)]] and 1 < len(shown) < len(done)
-    assert lines[1 + len(shown)] == f"{len(done) - len(shown)} more follow in the next digest."
-    assert held == done[len(shown) :]
+    assert lines[1 + len(shown)] == f"and {len(done) - len(shown)} more"
 
 
 def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
-    done, _ = done_part([f"Done {n} " + "d" * 300 for n in range(40)])
+    done = done_part([f"Done {n} " + "d" * 300 for n in range(40)])
     all_sources = Sources(
         {f"agent-{n:02}-{'a' * 55}": "## Next\n" + "w" * 900 for n in range(20)},
         {
@@ -164,12 +164,12 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     assert drafted.pending is not None
     parts = [part.splitlines() for part in drafted.pending.text.split("\n\n")]
     assert [(part[0][:12], len(part), part[-1]) for part in parts[1:]] == [
-        ("Tasks closed", 5, "37 more follow in the next digest."),
+        ("Tasks closed", 5, "and 37 more"),
         ("The plan, in", 6, "and 36 more open items"),
         ("Next:", 14, "and 8 more"),
         ("Dependency u", 4, "and 18 more repositories"),
     ]
-    assert [len("\n".join(part)) for part in parts[1:]] == [679, 846, 1156, 194]
+    assert [len("\n".join(part)) for part in parts[1:]] == [656, 846, 1156, 194]
     assert parts[3][1] == f"agent-00-{'a' * 55}: {'w' * 27}…"
     assert len(drafted.pending.text) < 3500
 
@@ -189,7 +189,7 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     merges = sections[5].splitlines()
     ids = pending.seen[reviewed_merges.SEEN]
     total = sum(len(q.waiting) for q in queues.values())
-    assert len(sections[5]) <= 450 and all(len(line) <= 200 for line in merges)
+    assert len(sections[5]) > 450 and all(len(line) <= 200 for line in merges)
     assert 0 < len(ids) < total
     assert merges[-1] == f"{total - len(ids)} more follow in the next digest."
     following = draft(
@@ -197,6 +197,179 @@ def test_every_part_keeps_its_place_however_long_the_others_are() -> None:
     ).pending
     assert following is not None
     assert set(ids) < set(following.seen[reviewed_merges.SEEN])
+
+
+def test_normal_day_shows_sixty_merges_across_five_repositories() -> None:
+    queues = {
+        f"o/repo-{n}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-15T00:00:00Z",
+            tuple(reviewed_merges.Item(100 + i, "2027-01-14", False) for i in range(1, 13)),
+        )
+        for n in range(1, 6)
+    }
+    sources = Sources(
+        notes={
+            "agent-1": "## Next\nWatch CI and triage open tasks.\n",
+            "agent-2": "## Next\nFinish the release notes.\n",
+            "agent-3": "## Next\nReview pending PRs.\n",
+        },
+        updates={"o/repo-1": Entry(AT, (Leftover("o/repo-1", 9, "major"),))},
+        maintainer_label="Pat",
+        merges=queues,
+        tasks=TaskBoard(
+            done_part([f"P-{n} Close task {n} (ann)" for n in range(1, 15)]),
+            tuple(f"P-{n} Open task {n} (lee)" for n in range(20, 30)),
+        ),
+    )
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
+    assert pending is not None
+    assert len(pending.text) < 3500
+    assert len(pending.seen[reviewed_merges.SEEN]) == 60
+    assert "more follow in the next digest." not in pending.text
+
+
+def test_backlog_of_171_merges_drains_without_losing_or_repeating_one() -> None:
+    counts = (45, 38, 34, 30, 24)
+    assert sum(counts) == 171
+    queues = {
+        f"o/project-{idx}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-15T00:00:00Z",
+            tuple(
+                reviewed_merges.Item(100 + i, f"2027-01-{10 + (i % 5):02}", False)
+                for i in range(1, count + 1)
+            ),
+        )
+        for idx, count in enumerate(counts, 1)
+    }
+    expected = {f"{repo}#{item.number}" for repo, rec in queues.items() for item in rec.waiting}
+    sources = Sources(
+        notes={f"agent-{n}": "## Next\n" + "status update " * 20 for n in range(3)},
+        updates={
+            f"o/project-{n}": Entry(AT, (Leftover(f"o/project-{n}", 1, "major"),))
+            for n in range(1, 4)
+        },
+        maintainer_label="Pat",
+        merges=queues,
+        tasks=TaskBoard(
+            done_part([f"P-{n} Closed task {n} " + "x" * 90 for n in range(1, 20)]),
+            tuple(f"P-{n} Open task {n} " + "y" * 70 for n in range(1, 12)),
+        ),
+    )
+    progress = Progress(None, {})
+    collected: list[str] = []
+    days = 0
+    for day in range(15, 22):
+        pending = draft(SETTINGS, progress, sources, NOW.replace(day=day)).pending
+        assert pending is not None
+        assert len(pending.text) < 3500
+        previously_seen = set(progress.seen.get(reviewed_merges.SEEN, ()))
+        now_seen = pending.seen.get(reviewed_merges.SEEN, ())
+        newly_shown = [ref for ref in now_seen if ref not in previously_seen]
+        if not newly_shown:
+            break
+        days += 1
+        assert len(newly_shown) == len(set(newly_shown))
+        collected.extend(newly_shown)
+        progress = Progress(f"2027-01-{day:02}", pending.seen)
+    assert days <= 3
+    assert len(collected) == 171 and set(collected) == expected
+
+
+def test_full_day_with_no_free_space_keeps_merges_at_its_450_share() -> None:
+    queues = {
+        f"o/project-{n:02}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-01T00:00:00Z",
+            tuple(reviewed_merges.Item(n * 100 + i, "2027-01-01", False) for i in range(1, 41)),
+        )
+        for n in range(10)
+    }
+    sources = Sources(
+        notes={f"agent-{n:02}": "## Next\n" + "w" * 500 for n in range(20)},
+        updates={
+            f"o/repo-{n:02}": Entry(AT, (Leftover(f"o/repo-{n:02}", 1, "major"),))
+            for n in range(20)
+        },
+        maintainer_label="Pat",
+        merges=queues,
+        tasks=TaskBoard(
+            done_part(tuple(f"{n:03}" for n in range(400))),
+            tuple(f"{n:03}." for n in range(400)),
+        ),
+        rate_limited=tuple(f"{'agent-' * 9}{n:02}" for n in range(9)),
+        standing=tuple(Standing("o/gadgets", n, 4, "alder", AT, None) for n in range(100, 140)),
+        outage="Outage notice: " + "z" * 390,
+        recovery_notices=(
+            "Wake of agent-1 failed. " + "r" * 95,
+            "Wake of agent-2 failed. " + "r" * 95,
+        ),
+    )
+    pending = draft(SETTINGS, Progress(None, {}), sources, NOW).pending
+    assert pending is not None
+    assert len(pending.text) <= 3500
+    merges_section = next(
+        s for s in pending.text.split("\n\n") if s.startswith("Merged without review")
+    )
+    assert len(merges_section) <= 450
+    assert merges_section.splitlines()[-1].endswith("more follow in the next digest.")
+
+
+def test_merges_expand_into_free_space_in_one_and_two_message_waiting_modes() -> None:
+    queues = {
+        f"o/repo-{n}": reviewed_merges.Repository(
+            "Pat",
+            "2027-01-15T00:00:00Z",
+            tuple(reviewed_merges.Item(100 + i, "2027-01-14", False) for i in range(1, 21)),
+        )
+        for n in range(1, 6)
+    }
+
+    def waiting_items(count: int) -> dict[str, object]:
+        return {
+            "complete": True,
+            "problems": [],
+            "items": [
+                {
+                    "kind": "pull",
+                    "key": f"owner/project-{n}#1",
+                    "title": f"Update dependency {n} to latest major version",
+                    "url": f"https://github.com/owner/project-{n}/pull/1",
+                    "owner": "lead-a",
+                    "since": "2026-12-20T08:00:00Z",
+                    "reason": None,
+                }
+                for n in range(1, count + 1)
+            ],
+        }
+
+    base = Sources(
+        notes={"agent-1": "## Next\nKeep builds green.\n"},
+        maintainer_label="Pat",
+        merges=queues,
+        tasks=TaskBoard(
+            done_part(["P-1 Ship it"]),
+            ("P-2 Next task",),
+        ),
+    )
+
+    one_msg = draft(
+        SETTINGS, Progress(None, {}), replace(base, waiting=waiting_items(3)), NOW
+    ).pending
+    assert one_msg is not None and one_msg.follow_up is None
+    assert len(one_msg.text) < 3500
+    assert len(one_msg.seen[reviewed_merges.SEEN]) == 100
+    assert "Waiting for you:" in one_msg.text
+    assert "more follow in the next digest." not in one_msg.text
+
+    two_msg = draft(
+        SETTINGS, Progress(None, {}), replace(base, waiting=waiting_items(35)), NOW
+    ).pending
+    assert two_msg is not None and two_msg.follow_up is not None
+    assert len(two_msg.text) <= 3500 and len(two_msg.follow_up) < 3500
+    assert len(two_msg.seen[reviewed_merges.SEEN]) == 100
+    assert "more follow in the next digest." not in two_msg.follow_up
 
 
 def test_a_part_keeps_room_for_its_heading_and_its_count_of_what_is_left_out() -> None:
@@ -421,7 +594,7 @@ def test_rate_limit_sessions_are_optional_and_validated(tmp_path: Path) -> None:
 
 
 def test_rate_limit_notices_fit_without_changing_busy_digest() -> None:
-    done, _ = done_part([f"finished {n} " + "x" * 180 for n in range(50)])
+    done = done_part([f"finished {n} " + "x" * 180 for n in range(50)])
     busy = Sources(
         {f"agent{n}": "## Next\n" + "z" * 500 for n in range(20)},
         tasks=TaskBoard(done, tuple(f"{n} " + "y" * 180 for n in range(50))),
