@@ -1313,7 +1313,7 @@ From a bound fleet session, record the brief and model profile for one project t
 slimemold dispatch --project widgets --task fix-title --profile routine --brief brief.md
 ```
 
-The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Use `--state-dir DIR` for fixture requests.
+The JSON receipt identifies a waiting request. Run the command again with the same project, task, bound agent, profile and brief text to recover the same receipt. A different request for that project and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state directory. Each new dispatch also records its timestamp and the calling session's harness, model and reasoning effort from Bellhop and `hooklinesinker sessions --json` (under a short timeout) in the optional `request_callers` table; if HooklineSinker is missing, slow or does not report the session, the dispatch still succeeds with those fields left null, and repeating an existing dispatch keeps what was recorded the first time. Use `--state-dir DIR` for fixture requests.
 
 The dispatching lead can start a Codex, Pi or Claude request and advance its startup check from the same bound agent, including after a session restart.
 
@@ -1615,6 +1615,35 @@ the repository has a lead, and `--state-dir` is not used.
 
 The claims are what the worker says is its own. They do not show that the list is complete,
 and there is no command to give one back. A manual correction of a shared-repository claim must account for both the attempt row and the dispatching lead’s entry in `claims.json`. See [A spore's own pull request](#a-spores-own-pull-request) for who receives the findings.
+
+### Listing dispatches
+
+```sh
+slimemold spore list --json [--state-dir DIR]
+```
+
+Prints one JSON document with `schema_version` (`1`) and `dispatches`, one entry per recorded request in `dispatch.sqlite3` (ordered by insertion). The command is read-only: it never creates or modifies the store, and a missing store returns `{"schema_version": 1, "dispatches": []}`. Brief text, challenges, tokens and process IDs are omitted.
+
+Each entry carries:
+
+- `project`, `task`, `receipt` — the request identity.
+- `attempt` — the attempt ID, or `null` if the dispatch was never started.
+- `caller` — `{"agent", "harness", "model", "effort"}` for the session that ran `slimemold dispatch`.
+- `profile` — the requested profile name.
+- `worker` — `{"harness", "model", "effort"}` recorded when the attempt started.
+- `dispatched_at`, `started_at`, `accepted_at`, `exited_at` — Unix timestamps in seconds from stored records (`request_callers`, process/origin start records, acceptance records, and origin shutdown or retirement records).
+- `outcome` — the stored state, derived solely from `dispatch.sqlite3` without inspecting live processes:
+  - `waiting`: request recorded in `requests` with no row in `attempts`.
+  - `starting`: row in `attempts`, startup check neither verified nor failed, and no end recorded.
+  - `ready`: startup check verified (`attempt_readiness` or `attempt_receipt_exchanges` has `delivered=1`, `answered=1`, `failure IS NULL`) with no acceptance, drop or retirement recorded; this records that startup completed, not that the worker process is still alive.
+  - `merged`: acceptance recorded with outcome `merged` (`attempt_acceptances` or `attempt_origin_merges`).
+  - `diagnosed`: acceptance recorded with outcome `diagnosed` (`attempt_acceptances` or `attempt_origin_diagnoses`).
+  - `dropped`: drop decision recorded in `attempt_drops`.
+  - `failed`: startup failure recorded (`attempt_readiness.failure`, `attempt_origin_starts.failure` or `attempt_receipt_exchanges.failure`).
+  - `retired`: retirement recorded in the attempt retirement tables without acceptance, drop or startup failure.
+- `pulls` — pull requests claimed by the attempt as `{"repo", "number"}` ordered by repository and number.
+
+`null` means the value was not recorded or does not apply; nothing is guessed from agent configuration or current profiles. Older requests recorded before `request_callers` existed have `dispatched_at` and caller `harness`/`model`/`effort` as `null` (with `started_at` still shown where an attempt started); older attempts recorded before `attempt_start_engines` existed have worker `model` and `effort` as `null`; harnesses whose HooklineSinker report carries no effort (such as Codex and Antigravity, where effort is part of the model name) have caller `effort` as `null`.
 
 ### Reading dispatch attempts for health
 

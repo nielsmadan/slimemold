@@ -1,6 +1,7 @@
 import os
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -22,6 +23,15 @@ CREATE TABLE requests (
     PRIMARY KEY (project, task)
 ) STRICT
 """
+CALLERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS request_callers (
+    receipt TEXT PRIMARY KEY REFERENCES requests(receipt),
+    dispatched_at INTEGER NOT NULL CHECK (dispatched_at > 0),
+    harness TEXT,
+    model TEXT,
+    effort TEXT
+) STRICT
+"""
 
 
 @dataclass(frozen=True)
@@ -31,6 +41,13 @@ class Request:
     lead: str
     profile: str
     brief: str
+
+
+@dataclass(frozen=True)
+class CallerEngine:
+    harness: str | None = None
+    model: str | None = None
+    effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,13 +121,32 @@ def transaction(
         yield db
 
 
-def record_request(directory: Path, request: Request) -> str:
+def _optional_text(value: str | None) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def record_request(
+    directory: Path,
+    request: Request,
+    *,
+    caller: CallerEngine | None = None,
+    now: int | None = None,
+) -> str:
     for label in ("project", "task", "lead", "profile"):
         if not valid_name(getattr(request, label)):
             raise ValueError(f"{label} must be a lowercase fleet name")
     check_brief_size(len(request.brief.encode("utf-8")))
     if not request.brief.strip() or "\0" in request.brief:
         raise ValueError("the brief must contain text")
+    dispatched_at = int(time.time()) if now is None else now
+    if type(dispatched_at) is not int or dispatched_at <= 0:
+        raise ValueError("invalid dispatch timestamp")
+    engine = caller or CallerEngine()
+    recorded_caller = (
+        _optional_text(engine.harness),
+        _optional_text(engine.model),
+        _optional_text(engine.effort),
+    )
 
     with transaction(directory, initialize=True) as db:
         key = (request.project, request.task)
@@ -126,6 +162,12 @@ def record_request(directory: Path, request: Request) -> str:
         db.execute(
             "INSERT INTO requests(project, task, lead, profile, brief, receipt) VALUES (?,?,?,?,?,?)",
             (*key, *details, receipt),
+        )
+        db.execute(CALLERS_SCHEMA)
+        db.execute(
+            "INSERT INTO request_callers(receipt, dispatched_at, harness, model, effort) "
+            "VALUES (?,?,?,?,?)",
+            (receipt, dispatched_at, *recorded_caller),
         )
         return receipt
 
