@@ -81,8 +81,10 @@ class Worker:
             launch_records.started(launch, record, self.table)
         pin_launch(directory, self.attempt, ("worker", harness, token), members)
         self.people: list[JSON] = [{"kind": "agent", "handle": "worker", "route": self.sid}]
+        self.binding_id = f"binding-{self.attempt}"
         self.report: JSON = {
             "protocol": 1,
+            "bindingId": self.binding_id,
             "remoteHost": None,
             "running": True,
             "agent": harness,
@@ -108,29 +110,45 @@ class Worker:
         ]
         self.you_from = "session"
         self.keys: list[str] = []
+        self.retained: list[str] = []
         self.challenge = ""
         self.confirmation = "confirmed"
         self.target = self.sid
 
     def call(self, args: tuple[str, ...]) -> JSON:
         ok = {"schema_version": 1, "status": "ok"}
-        if args == ("callboard", "who", "--json"):
-            return {**ok, "participants": self.people, "you": "worker", "you_from": self.you_from}
-        if args == ("hooklinesinker", "sessions", "--json"):
-            return {"protocol": 1, "sessions": [self.report], "problems": []}
-        if args == ("bellhop", "agents", "--json"):
-            return {**ok, "agents": []}
-        if args == ("bellhop", "whoami", "--json"):
-            return {
+        canned: dict[tuple[str, ...], JSON] = {
+            ("callboard", "who", "--json"): {
+                **ok,
+                "participants": self.people,
+                "you": "worker",
+                "you_from": self.you_from,
+            },
+            ("hooklinesinker", "sessions", "--json"): {
+                "protocol": 1,
+                "sessions": [self.report],
+                "problems": [],
+            },
+            ("bellhop", "agents", "--json"): {**ok, "agents": []},
+            ("bellhop", "whoami", "--json"): {
                 **ok,
                 "session": {"session_id": self.sid, "harness": self.harness, "agent": None},
-            }
-        if args == ("bellhop", "sessions", "--session", self.sid, "--json"):
-            return {
+            },
+            ("bellhop", "sessions", "--session", self.sid, "--json"): {
                 **ok,
                 "sessions": self.routes,
                 "warnings": ["stopped checking routes after 5s; 1 skipped"],
-            }
+            },
+        }
+        if args in canned:
+            return canned[args]
+        if (
+            len(args) == 5
+            and args[:3] == ("hooklinesinker", "sessions", "retain")
+            and args[4] == "--json"
+        ):
+            self.retained.append(args[3])
+            return {"protocol": 1, "bindingId": args[3], "retained": True, "problems": []}
         rest = args[4:] if args[4] != "--from" else args[6:]
         assert (
             args[:3] == ("bellhop", "send", "--key")

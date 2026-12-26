@@ -193,6 +193,16 @@ def rejected_push(reply: JSON) -> bool:
     )
 
 
+def retain_refusal(reply: JSON) -> bool:
+    return (
+        type(reply.get("protocol")) is int
+        and reply["protocol"] == 1
+        and isinstance(reply.get("bindingId"), str)
+        and reply.get("retained") is False
+        and isinstance(reply.get("problems"), list)
+    )
+
+
 def session_command(
     args: tuple[str, ...], *, env: Mapping[str, str] | None = None, timeout: float = 12
 ) -> JSON:
@@ -210,6 +220,11 @@ def session_command(
             with suppress(json.JSONDecodeError):
                 reply = json.loads(result.stdout)
                 if isinstance(reply, dict) and rejected_push(reply):
+                    return reply
+        if result.returncode == 1 and args[:3] == ("hooklinesinker", "sessions", "retain"):
+            with suppress(json.JSONDecodeError):
+                reply = json.loads(result.stdout)
+                if isinstance(reply, dict) and retain_refusal(reply):
                     return reply
         result.check_returncode()
     try:
