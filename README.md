@@ -1647,7 +1647,7 @@ After collecting health evidence, compare `read_version(clock_dir)` with the ori
 slimemold work --json
 ```
 
-`--config` names the [sync config](#sync-agent-definitions) (default `~/.config/slimemold/config.toml`). `poll.toml`, `work.toml` and [`stale-pulls.toml`](#stale-pull-requests) are read beside it. `--state-dir` names the clock state directory, which holds `pulls.json`, `parked.json` and `dispatch.sqlite3`, and `--as-clock` reads the clock's own config and state. The command exits 0 with the document even when sources are missing or unreadable. It exits 1 with one line on stderr when the sync config or its agent definitions cannot be read, or when `--as-clock` is combined with another location.
+`--config` names the [sync config](#sync-agent-definitions) (default `~/.config/slimemold/config.toml`). `poll.toml`, `work.toml` and [`stale-pulls.toml`](#stale-pull-requests) are read beside it. `--state-dir` names the clock state directory, which holds `pulls.json`, `parked.json` and `dispatch.sqlite3`, and `--as-clock` reads the clock's own config and state. When it cannot find or read the clock's LaunchAgent, `warnings` says so, since the document may then differ from what the clock sees. The command exits 0 with the document even when sources are missing or unreadable. It exits 1 with one line on stderr when the sync config or its agent definitions cannot be read, or when `--as-clock` is combined with another location.
 
 ```json
 {"schema_version": 1, "generated_at": 1766400000, "stale_after_days": 5, "warnings": [],

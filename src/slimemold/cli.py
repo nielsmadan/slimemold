@@ -540,9 +540,13 @@ def clock_paths(args: argparse.Namespace) -> ClockPaths:
 
 
 def service_paths(paths: ClockPaths) -> ClockPaths:
+    return installed_paths(paths) or paths
+
+
+def installed_paths(paths: ClockPaths) -> ClockPaths | None:
     installation = clock_install.discover(paths.home, os.getuid())
     if installation is None:
-        return paths
+        return None
     env = {**paths.env, "PATH": clock_install.service_path(installation.path)}
     return replace(paths, env=env, alert_command=installation.alert_command)
 
@@ -3760,9 +3764,11 @@ def run_waiting(args: argparse.Namespace) -> int:
 def run_work(args: argparse.Namespace) -> int:
     try:
         paths = clock_paths(args)
+        clock = None
         if args.as_clock:
             with contextlib.suppress(OSError, ValueError):
-                paths = service_paths(paths)
+                clock = installed_paths(paths)
+        paths = clock or paths
         config = args.config or paths.config_home / "slimemold/config.toml"
         agents = load_agents(load_settings(config, account_home=paths.home).agents_dir)
     except (ValueError, OSError, RecursionError) as exc:
@@ -3778,6 +3784,7 @@ def run_work(args: argparse.Namespace) -> int:
         listing=partial(listed_pulls, config.with_name("poll.toml"), paths.state_dir),
         waiting=partial(work_waiting, config.with_name("poll.toml"), paths.state_dir),
         now=int(time.time()),
+        clock_unseen=args.as_clock and clock is None,
     )
     print(json.dumps(document))
     return 0

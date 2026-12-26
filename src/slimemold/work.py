@@ -56,6 +56,7 @@ WARNINGS = {
     ("workers", UNREADABLE): "The dispatched workers could not be read.",
     ("sessions", UNREADABLE): "Session state could not be read.",
 }
+NO_CLOCK = "The clock's LaunchAgent could not be found or read."
 BAD_CONFIG = "The task source's config could not be read."
 PARTIAL_PULLS = "Some repositories of the pull request list have not been read in full."
 
@@ -512,8 +513,9 @@ def owner_entry(owner: Owner, sources: Sources, days: int | None) -> dict[str, o
     }
 
 
-def warnings(sources: Sources, skipped: Sequence[str]) -> list[str]:
-    found = [
+def warnings(sources: Sources, skipped: Sequence[str], *, clock_unseen: bool) -> list[str]:
+    found = [NO_CLOCK] if clock_unseen else []
+    found += [
         source.note or WARNINGS[name, source.status]
         for name, source in sources.named()
         if source.status != OK
@@ -530,12 +532,14 @@ def warnings(sources: Sources, skipped: Sequence[str]) -> list[str]:
     return found
 
 
-def document(
+def document(  # noqa: PLR0913
     owners: Sequence[Owner],
     sources: Sources,
     skipped: Sequence[str],
     days: int | None,
     now: int,
+    *,
+    clock_unseen: bool,
 ) -> dict[str, object]:
     listed = sources.tasks.value
     names = {owner.name for owner in owners}
@@ -544,7 +548,7 @@ def document(
         "schema_version": SCHEMA,
         "generated_at": now,
         "stale_after_days": days,
-        "warnings": warnings(sources, skipped),
+        "warnings": warnings(sources, skipped, clock_unseen=clock_unseen),
         "sources": {
             name: {"status": source.status, "read_at": source.read_at}
             for name, source in sources.named()
@@ -565,6 +569,7 @@ def report(  # noqa: PLR0913
     listing: Callable[[], Mapping[str, Any]],
     waiting: Callable[[], Mapping[str, object]],
     now: int,
+    clock_unseen: bool,
 ) -> dict[str, object]:
     found_tasks, config = read_tasks(config_dir / CONFIG, task_env, now)
     configured = config.extra_owners if config else ()
@@ -583,7 +588,7 @@ def report(  # noqa: PLR0913
     skipped = [name for name in configured if name in agent_names]
     days = config.stale_after_days if config else None
     return {
-        **document(owners, sources, skipped, days, now),
+        **document(owners, sources, skipped, days, now, clock_unseen=clock_unseen),
         "waiting_for_maintainer": waiting(),
         "providers": outage_object(config_dir, now),
     }

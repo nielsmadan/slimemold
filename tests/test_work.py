@@ -1398,6 +1398,7 @@ def unreadable_launch_agent(home: Path, uid: int) -> None:
 
 
 INSTALLED = "/opt/fixture/bin:/usr/bin"
+NO_CLOCK = "The clock's LaunchAgent could not be found or read."
 
 
 def installed(home: Path, uid: int) -> clock_install.ClockInstallation:
@@ -1405,20 +1406,21 @@ def installed(home: Path, uid: int) -> clock_install.ClockInstallation:
 
 
 @pytest.mark.parametrize(
-    ("discover", "path"),
+    ("discover", "path", "warnings"),
     [
-        (lambda home, uid: None, os.defpath),
-        (unreadable_launch_agent, os.defpath),
-        (installed, INSTALLED),
+        (lambda home, uid: None, os.defpath, [NO_CLOCK]),
+        (unreadable_launch_agent, os.defpath, [NO_CLOCK]),
+        (installed, INSTALLED, []),
     ],
     ids=["no launch agent", "unreadable launch agent", "installed"],
 )
-def test_as_clock_reads_the_service_accounts_config_and_state(
+def test_as_clock_reads_the_service_accounts_config_and_state(  # noqa: PLR0913, PLR0917
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     discover: Any,
     path: str,
+    warnings: list[str],
 ) -> None:
     home = tmp_path / "home"
     (home / ".config").mkdir(parents=True)
@@ -1439,6 +1441,7 @@ def test_as_clock_reads_the_service_accounts_config_and_state(
     assert main(["work", "--as-clock"]) == 0
 
     document = json.loads(capsys.readouterr().out)
+    assert document["warnings"] == warnings
     assert [s["status"] for s in document["sources"].values()] == [
         "ok",
         "ok",
@@ -1448,6 +1451,16 @@ def test_as_clock_reads_the_service_accounts_config_and_state(
     assert [t["key"] for t in document["unowned"]["tasks"]] == [path]
     assert owners(document)["lead"]["counts"]["pulls"] == 1
     assert fleet.reporter.environments == [{"HOME": str(home), "PATH": path, "LANG": "en_US.UTF-8"}]
+
+
+def test_without_as_clock_no_launch_agent_is_looked_for(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looked: list[Path] = []
+    monkeypatch.setattr(clock_install, "discover", lambda home, uid: looked.append(home))
+
+    assert NO_CLOCK not in fleet.run(capsys)["warnings"]
+    assert looked == []
 
 
 def test_a_command_given_an_environment_runs_in_it() -> None:
