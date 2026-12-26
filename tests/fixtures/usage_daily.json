@@ -1,0 +1,600 @@
+{
+  "closed_day_and_exact_keys": {
+    "approved_models": [
+      "sample-claude",
+      "sample-pi"
+    ],
+    "bindings": [
+      {
+        "harness": "claude",
+        "session_id": "shared-id",
+        "agent": "demo-claude",
+        "project": "demo-project"
+      },
+      {
+        "harness": "pi",
+        "session_id": "shared-id",
+        "agent": "demo-pi",
+        "project": "demo-project"
+      }
+    ],
+    "document": {
+      "version": 1,
+      "kind": "usage_daily",
+      "day": "2026-03-29",
+      "zone": "Europe/Berlin",
+      "filter": null,
+      "complete": true,
+      "coverage": [
+        {
+          "harness": "claude",
+          "root": "/synthetic/claude",
+          "admission": "exclusive",
+          "complete": true,
+          "diagnostics": []
+        },
+        {
+          "harness": "pi",
+          "root": "/synthetic/pi",
+          "admission": "exclusive",
+          "complete": true,
+          "diagnostics": []
+        }
+      ],
+      "excluded_ids": [],
+      "increments": [
+        {
+          "harness": "claude",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 7,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": 3,
+            "cache_write_1h_input_tokens": 2,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-claude",
+          "provider": null,
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/claude/one.jsonl",
+          "record_line": 2,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "claude_message_usage",
+          "native_event_id": "request-a"
+        },
+        {
+          "harness": "claude",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 7,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": 3,
+            "cache_write_1h_input_tokens": 2,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-claude",
+          "provider": null,
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/claude/one.jsonl",
+          "record_line": 3,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "claude_message_usage",
+          "native_event_id": "request-a"
+        },
+        {
+          "harness": "claude",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 7,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": 3,
+            "cache_write_1h_input_tokens": 2,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785660000,
+          "record_timestamp_ms": 1774785660000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-claude",
+          "provider": null,
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/claude/one.jsonl",
+          "record_line": 4,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "claude_message_usage",
+          "native_event_id": "request-b"
+        },
+        {
+          "harness": "pi",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 0,
+            "output_tokens": 7,
+            "cache_read_input_tokens": 2,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": 2,
+            "reasoning_output_tokens": 4,
+            "image_output_tokens": 2,
+            "total_tokens": 14
+          },
+          "timestamp_ms": 1774821599900,
+          "record_timestamp_ms": 1774821600100,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-pi",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/pi/one.jsonl",
+          "record_line": 2,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "pi_message_usage",
+          "native_event_id": "entry-edge"
+        }
+      ],
+      "observations": [],
+      "unallocated": [],
+      "unknown_folder_facts": 0
+    },
+    "expected": {
+      "rows": [
+        {
+          "day": "2026-03-29",
+          "harness": "claude",
+          "agent": "demo-claude",
+          "project": "demo-project",
+          "model": "sample-claude",
+          "input": 20,
+          "output": 8,
+          "cache_read": 14,
+          "cache_write": 10,
+          "cost": null,
+          "cost_partial": false
+        },
+        {
+          "day": "2026-03-29",
+          "harness": "pi",
+          "agent": "demo-pi",
+          "project": "demo-project",
+          "model": "sample-pi",
+          "input": 0,
+          "output": 7,
+          "cache_read": 2,
+          "cache_write": 5,
+          "cost": null,
+          "cost_partial": false
+        }
+      ],
+      "incomplete_harnesses": []
+    }
+  },
+  "unattributed_partial": {
+    "approved_models": [
+      "sample-pi"
+    ],
+    "bindings": [
+      {
+        "harness": "pi",
+        "session_id": "ambiguous-id",
+        "agent": "demo-pi-a",
+        "project": "demo-project"
+      },
+      {
+        "harness": "pi",
+        "session_id": "ambiguous-id",
+        "agent": "demo-pi-b",
+        "project": "other-demo-project"
+      }
+    ],
+    "document": {
+      "version": 1,
+      "kind": "usage_daily",
+      "day": "2026-03-29",
+      "zone": "Europe/Berlin",
+      "filter": null,
+      "complete": true,
+      "coverage": [
+        {
+          "harness": "pi",
+          "root": "/synthetic/pi",
+          "admission": "exclusive",
+          "complete": true,
+          "diagnostics": []
+        }
+      ],
+      "excluded_ids": [],
+      "increments": [
+        {
+          "harness": "pi",
+          "session_id": "ambiguous-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 0,
+            "output_tokens": null,
+            "cache_read_input_tokens": 0,
+            "cache_write_input_tokens": 0,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774789200000,
+          "record_timestamp_ms": 1774789200000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "SYNTHETIC_PRODUCER_CANARY",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/pi/one.jsonl",
+          "record_line": 2,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "pi_message_usage",
+          "native_event_id": "entry-partial"
+        }
+      ],
+      "observations": [],
+      "unallocated": [
+        {
+          "harness": "pi",
+          "session_id": "ambiguous-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": null,
+            "output_tokens": 99,
+            "cache_read_input_tokens": null,
+            "cache_write_input_tokens": null,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": null,
+          "record_timestamp_ms": null,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-pi",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/pi/one.jsonl",
+          "record_line": 3,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "pi_usage_entry",
+          "native_event_id": "entry-untimed"
+        }
+      ],
+      "unknown_folder_facts": 0
+    },
+    "expected": {
+      "rows": [
+        {
+          "day": "2026-03-29",
+          "harness": "pi",
+          "agent": null,
+          "project": null,
+          "model": null,
+          "input": 0,
+          "output": null,
+          "cache_read": 0,
+          "cache_write": 0,
+          "cost": null,
+          "cost_partial": false
+        }
+      ],
+      "incomplete_harnesses": [
+        "pi"
+      ]
+    }
+  },
+  "ambiguous_counters": {
+    "approved_models": [
+      "sample-claude",
+      "sample-codex"
+    ],
+    "bindings": [
+      {
+        "harness": "claude",
+        "session_id": "shared-id",
+        "agent": "demo-claude",
+        "project": "demo-project"
+      },
+      {
+        "harness": "codex",
+        "session_id": "codex-counter",
+        "agent": "demo-codex",
+        "project": "demo-project"
+      }
+    ],
+    "document": {
+      "version": 1,
+      "kind": "usage_daily",
+      "day": "2026-03-29",
+      "zone": "Europe/Berlin",
+      "filter": null,
+      "complete": true,
+      "coverage": [
+        {
+          "harness": "claude",
+          "root": "/synthetic/claude",
+          "admission": "exclusive",
+          "complete": true,
+          "diagnostics": []
+        },
+        {
+          "harness": "codex",
+          "root": "/synthetic/codex",
+          "admission": "exclusive",
+          "complete": true,
+          "diagnostics": []
+        }
+      ],
+      "excluded_ids": [],
+      "increments": [
+        {
+          "harness": "claude",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 7,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-claude",
+          "provider": null,
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/claude/one.jsonl",
+          "record_line": 2,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "claude_message_usage",
+          "native_event_id": "request-conflict"
+        },
+        {
+          "harness": "claude",
+          "session_id": "shared-id",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 12,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 7,
+            "cache_write_input_tokens": 5,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-claude",
+          "provider": null,
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/claude/one.jsonl",
+          "record_line": 3,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "claude_message_usage",
+          "native_event_id": "request-conflict"
+        },
+        {
+          "harness": "codex",
+          "session_id": "codex-counter",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 12,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 4,
+            "cache_write_input_tokens": null,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": 1,
+            "image_output_tokens": null,
+            "total_tokens": 14
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-codex",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/codex/one.jsonl",
+          "record_line": 3,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "codex_last_token_usage",
+          "native_event_id": null
+        },
+        {
+          "harness": "codex",
+          "session_id": "codex-counter",
+          "kind": "incremental",
+          "tokens": {
+            "input_tokens": 12,
+            "output_tokens": 2,
+            "cache_read_input_tokens": 4,
+            "cache_write_input_tokens": null,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": 1,
+            "image_output_tokens": null,
+            "total_tokens": 14
+          },
+          "timestamp_ms": 1774785660000,
+          "record_timestamp_ms": 1774785660000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-codex",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/codex/one.jsonl",
+          "record_line": 5,
+          "counter_scope": null,
+          "counter_series": null,
+          "native_field": "codex_last_token_usage",
+          "native_event_id": null
+        }
+      ],
+      "observations": [
+        {
+          "harness": "codex",
+          "session_id": "codex-counter",
+          "kind": "cumulative",
+          "tokens": {
+            "input_tokens": 120,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 40,
+            "cache_write_input_tokens": null,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785600000,
+          "record_timestamp_ms": 1774785600000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-codex",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/codex/one.jsonl",
+          "record_line": 3,
+          "counter_scope": "reported_session_in_source",
+          "counter_series": {
+            "harness": "codex",
+            "session_id": "codex-counter",
+            "source": "/synthetic/codex/one.jsonl",
+            "scope": "reported_session_in_source"
+          },
+          "native_field": "codex_total_token_usage",
+          "native_event_id": null
+        },
+        {
+          "harness": "codex",
+          "session_id": "codex-counter",
+          "kind": "cumulative",
+          "tokens": {
+            "input_tokens": 8,
+            "output_tokens": 3,
+            "cache_read_input_tokens": 2,
+            "cache_write_input_tokens": null,
+            "cache_write_5m_input_tokens": null,
+            "cache_write_1h_input_tokens": null,
+            "reasoning_output_tokens": null,
+            "image_output_tokens": null,
+            "total_tokens": null
+          },
+          "timestamp_ms": 1774785660000,
+          "record_timestamp_ms": 1774785660000,
+          "folder": "/synthetic/SYNTHETIC_PRODUCER_CANARY",
+          "model": "sample-codex",
+          "provider": "synthetic",
+          "effort": null,
+          "provider_effort": null,
+          "source": "/synthetic/codex/one.jsonl",
+          "record_line": 5,
+          "counter_scope": "reported_session_in_source",
+          "counter_series": {
+            "harness": "codex",
+            "session_id": "codex-counter",
+            "source": "/synthetic/codex/one.jsonl",
+            "scope": "reported_session_in_source"
+          },
+          "native_field": "codex_total_token_usage",
+          "native_event_id": null
+        }
+      ],
+      "unallocated": [],
+      "unknown_folder_facts": 0
+    },
+    "expected": {
+      "rows": [],
+      "incomplete_harnesses": [
+        "claude",
+        "codex"
+      ]
+    }
+  },
+  "unavailable_source": {
+    "approved_models": [],
+    "bindings": [],
+    "document": {
+      "version": 1,
+      "kind": "usage_daily",
+      "day": "2026-03-29",
+      "zone": "Europe/Berlin",
+      "filter": null,
+      "complete": false,
+      "coverage": [
+        {
+          "harness": "pi",
+          "root": "/synthetic/pi",
+          "admission": "exclusive",
+          "complete": false,
+          "diagnostics": [
+            {
+              "code": "malformed_record",
+              "source": "/synthetic/pi/SYNTHETIC_PRODUCER_CANARY.jsonl",
+              "record_line": 2
+            }
+          ]
+        }
+      ],
+      "excluded_ids": [],
+      "increments": [],
+      "observations": [],
+      "unallocated": [],
+      "unknown_folder_facts": 0
+    },
+    "expected": {
+      "rows": [],
+      "incomplete_harnesses": [
+        "pi"
+      ]
+    }
+  }
+}

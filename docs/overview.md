@@ -6,6 +6,7 @@ scheduler clock, nudge, run history, health and self-check; and the deploy watch
 (`watchdog/`), a separate Rust service that judges each deploy and holds the kill switch.
 
 - [README](../README.md): what Slime Mold is and the user-facing contract of every command.
+- [Daily usage fixture](usage-fixture.md): the synthetic-only report projection and read boundary.
 - [Health contract](health-contract.md): the commands and documents the watchdog reads; the only
   interface between the two parts.
 - [Launcher](launcher.md): the stages of a start, and the API for wrappers with code of their own;
