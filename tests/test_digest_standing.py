@@ -95,7 +95,7 @@ def full(rows: list[Standing], *, merges: bool = True, limited: int = 0) -> Sour
         "Pat" if merges else None,
         {f"o/m{n}": repository for n in range(9)} if merges else {},
         tasks=TaskBoard(
-            done_part(tuple(f"{n:03}" for n in range(400)))[0],
+            done_part(tuple(f"{n:03}" for n in range(400))),
             tuple(f"{n:03}." for n in range(400)),
         ),
         rate_limited=tuple(f"agent{n}" for n in range(limited)),
@@ -111,7 +111,10 @@ CROWD = [row(n, 4) for n in range(100, 200)]
 
 
 def test_the_fullest_day_fits_with_every_part_at_its_share() -> None:
-    assert sizes(full(CROWD)) == [32, 683, 623, 759, 221, 250, 435]
+    part_sizes = sizes(full(CROWD))
+    assert part_sizes[:6] == [32, 660, 623, 759, 221, 250]
+    assert part_sizes[6] > digest.MERGES_ROOM
+    assert len(text(full(CROWD))) < digest.MESSAGE_LIMIT
     ceilings = [
         digest.DONE_ROOM,
         digest.OPEN_ROOM - 200 - 150,
@@ -142,9 +145,11 @@ def test_the_rate_limit_lines_get_only_what_the_other_parts_leave() -> None:
     crowded = replace(crowded, notes={})
     assert text(crowded).count("Last Claude turn was rate-limited") == 2
     busiest = replace(full(CROWD), rate_limited=names)
-    assert text(busiest).startswith(text(full(CROWD)))
+    assert text(busiest).split("\n\n")[:6] == text(full(CROWD)).split("\n\n")[:6]
     assert text(busiest).count("Last Claude turn was rate-limited") == 2
     assert len(text(busiest)) < 3500
+    without_merges = replace(full(CROWD, merges=False), rate_limited=names)
+    assert text(without_merges).startswith(text(full(CROWD, merges=False)))
 
 
 class Daily(Nudged):

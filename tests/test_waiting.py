@@ -600,7 +600,7 @@ def test_wake_problems_stay_whole_beside_any_list(waits: Waits, count: int) -> N
     ]
     notices = tuple(f"Wake of agent-{n} failed. {'x' * 85}" for n in range(2))
     tasks = TaskBoard(
-        done_part(tuple(f"Done {n}" for n in range(30)))[0], tuple(["1. Open task"] * 40)
+        done_part(tuple(f"Done {n}" for n in range(30))), tuple(["1. Open task"] * 40)
     )
     sources = Sources(
         {f"agent-{n}": "## Next\n" + "work " * 80 for n in range(6)},

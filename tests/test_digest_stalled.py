@@ -323,10 +323,8 @@ def test_shared_progress_budget_keeps_whole_lines_and_counts_all_overflow() -> N
         "and 9 more tasks",
     ]
     assert "and 97 more" in progress
-    assert (left, rest) == (
-        base.partition(HEADING)[0],
-        base.partition(HEADING)[2].partition("\n\n")[2],
-    )
+    assert left == base.partition(HEADING)[0]
+    assert rest.startswith("Merged without review")
     assert len(progress) <= 300 and len(both) <= 3500
     task_only = text(replace(crowded, standing=(), stalled=tasks))
     tasks_part = next(part for part in task_only.split("\n\n") if part.startswith(HEADING))

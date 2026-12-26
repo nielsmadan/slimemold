@@ -358,16 +358,15 @@ def unlisted_updates(
     return {slug: others(slug, entry) for slug, entry in listing.items()}
 
 
-def done_part(titles: Sequence[str], room: int = DONE_ROOM) -> tuple[list[str], list[str]]:
+def done_part(titles: Sequence[str], room: int = DONE_ROOM) -> list[str]:
     if not titles:
-        return ["No task was closed since the last digest."], []
-    lines, kept = part(
+        return ["No task was closed since the last digest."]
+    return part(
         "Tasks closed since the last digest:",
         [f"- {cut(name, LINE)}" for name in titles],
         room,
-        "{count} more follow in the next digest.",
-    )
-    return lines, list(titles[kept:])
+        "and {count} more",
+    )[0]
 
 
 def plan_part(items: Sequence[str], room: int = OPEN_ROOM) -> list[str]:
@@ -492,10 +491,10 @@ def progress_part(sources: Sources, now: datetime, scale: float = 1.0) -> list[s
 
 
 def merges_part(
-    sources: Sources, reported: Sequence[str]
-) -> tuple[list[str], list[str], list[str]]:
+    sources: Sources, reported: Sequence[str], room: int = MERGES_ROOM
+) -> tuple[list[str], list[str], list[str], int]:
     if sources.maintainer_label is None:
-        return [], list(reported), []
+        return [], list(reported), [], 0
     done = set(reported)
     kept = []
     groups: dict[tuple[str, bool], list[reviewed_merges.Item]] = {}
@@ -508,30 +507,35 @@ def merges_part(
                     (repo, item.unreadable or record.label != sources.maintainer_label), []
                 ).append(item)
     if not groups:
-        return [], kept, []
+        return [], kept, [], 0
     heading = f"Merged without review by {sources.maintainer_label} after an independent review"
     lines, shown = [heading], []
-    room = MERGES_ROOM - len(heading) - MORE - 1
+    left = room - len(heading) - MORE - 1
     for (repo, unreadable), items in sorted(
         groups.items(), key=lambda pair: (pair[1][0].day, pair[0])
     ):
         name = cut(repo.partition("/")[2], 100)
-        line = f"{name}: " + ("no readable summary on " if unreadable else "")
-        named: list[str] = []
-        for item in items:
-            fragment = (", " if named else "") + f"#{item.number}"
-            if len(line) + len(fragment) > min(LINE, room):
+        prefix = f"{name}: " + ("no readable summary on " if unreadable else "")
+        index = 0
+        while index < len(items):
+            line = prefix
+            named: list[str] = []
+            while index < len(items):
+                fragment = (", " if named else "") + f"#{items[index].number}"
+                if len(line) + len(fragment) > min(LINE, left):
+                    break
+                line += fragment
+                named.append(items[index].ref(repo))
+                index += 1
+            if not named:
                 break
-            line += fragment
-            named.append(item.ref(repo))
-        if named:
             lines.append(line)
             shown.extend(named)
-            room -= len(line) + 1
+            left -= len(line) + 1
     remaining = sum(map(len, groups.values())) - len(shown)
     if remaining:
         lines.append(f"{remaining} more follow in the next digest.")
-    return lines, kept, shown
+    return lines, kept, shown, remaining
 
 
 def compose(parts: Sequence[Sequence[str]], now: datetime) -> str:
@@ -551,11 +555,24 @@ def recovery_part(notices: Sequence[str], room: int) -> str:
     return ""
 
 
+def rate_limit_part(rate_limited: Sequence[str], room: int) -> str:
+    notices = [f"{name}: Last Claude turn was rate-limited" for name in rate_limited]
+    for count in range(len(notices), 0, -1):
+        more = len(notices) - count
+        lines = [
+            *notices[:count],
+            *([f"and {more} more last turns were rate-limited"] if more else []),
+        ]
+        if lines and len(body := "\n".join(lines)) <= room:
+            return "\n\n" + body
+    return ""
+
+
 def fitted_messages(
     sources: Sources,
     merges: list[str],
     now: datetime,
-) -> tuple[str, ...]:
+) -> tuple[list[str], list[list[str]], str]:
     updates = unlisted_updates(sources.updates, sources.waiting)
 
     def build(scale: float) -> list[list[str]]:
@@ -592,7 +609,7 @@ def fitted_messages(
         parts = build(1.0)
         composed = compose(parts, now)
         room = min(RECOVERY_ROOM, MESSAGE_LIMIT - len(composed) - 2)
-        return (composed + recovery_part(sources.recovery_notices, room),)
+        return [], parts, recovery_part(sources.recovery_notices, room)
 
     recovery = recovery_part(sources.recovery_notices, RECOVERY_ROOM)
 
@@ -603,17 +620,16 @@ def fitted_messages(
     lead = waiting_part(sources.waiting, now, waiting_budget)
     for scale in (1.0, 0.8, 0.6):
         built = build(scale)
-        if len(candidate := whole(lead, built)) <= MESSAGE_LIMIT:
-            return (candidate,)
+        if len(whole(lead, built)) <= MESSAGE_LIMIT:
+            return [], [lead, *built], recovery
 
     smallest = build(SCALES[-1])
     report_fitting = (
-        text
+        built
         for built in map(build, SCALES)
-        if len(text := compose(built, now) + recovery) <= MESSAGE_LIMIT
+        if len(compose(built, now) + recovery) <= MESSAGE_LIMIT
     )
-    report = next(report_fitting, compose(smallest, now) + recovery)
-    return (compose([lead], now), report)
+    return [compose([lead], now)], next(report_fitting, smallest), recovery
 
 
 def draft(
@@ -632,22 +648,22 @@ def draft(
     current = Progress(None if progress is None else progress.sent, based)
     if not due(settings, current, now):
         return current
-    merges, acknowledged, shown = merges_part(sources, previous_refs)
+    merges, acknowledged, shown, remaining = merges_part(sources, previous_refs)
     based = {key: value for key, value in based.items() if key != reviewed_merges.SEEN}
     if acknowledged:
         based[reviewed_merges.SEEN] = acknowledged
-    messages = list(fitted_messages(sources, merges, now))
-    notices = [f"{name}: Last Claude turn was rate-limited" for name in sources.rate_limited]
-    room = min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(messages[-1]) - 2)
-    for count in range(len(notices), 0, -1):
-        more = len(notices) - count
-        lines = [
-            *notices[:count],
-            *([f"and {more} more last turns were rate-limited"] if more else []),
-        ]
-        if lines and len("\n".join(lines)) <= room:
-            messages[-1] += "\n\n" + "\n".join(lines)
-            break
+    prefix_messages, report_parts, recovery = fitted_messages(sources, merges, now)
+    report = compose(report_parts, now) + recovery
+    rate_limit = rate_limit_part(
+        sources.rate_limited, min(RATE_LIMIT_ROOM, MESSAGE_LIMIT - 1 - len(report) - 2)
+    )
+    if remaining:
+        free = (MESSAGE_LIMIT - 1) - len(report) - len(rate_limit)
+        expanded_room = len("\n".join(merges)) + free
+        if expanded_room > MERGES_ROOM:
+            merges, acknowledged, shown, _ = merges_part(sources, previous_refs, expanded_room)
+            report = compose([*report_parts[:-1], merges], now) + recovery
+    messages = [*prefix_messages, report + rate_limit]
     reported: dict[str, Sequence[str]] = dict(based)
     if shown:
         reported[reviewed_merges.SEEN] = [*acknowledged, *shown]

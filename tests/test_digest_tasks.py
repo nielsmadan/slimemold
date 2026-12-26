@@ -219,31 +219,76 @@ def test_only_safe_fields_reach_the_message(daily: Daily) -> None:
         task(4, "Safe") | {"key": "unsafe\nkey"},
     ]
     daily.finished.write_text(document(rows))
-    expected = ["- P-1 a bc", "- P-2", "- P-3 use " + "x" * 135 + "… (ok-2)", "- Safe"]
+    expected = ["- Safe", "- P-3 use " + "x" * 135 + "… (ok-2)", "- P-2", "- P-1 a bc"]
     assert daily.run(2).split("\n\n")[1].splitlines()[1:] == expected
     assert json.loads(daily.memory.read_bytes()) == {
-        "seen": [uid(i) for i in range(1, 5)],
+        "seen": [uid(i) for i in (4, 3, 2, 1)],
         "batch": None,
         "staged": [],
     }
 
 
-def test_overflow_counts_every_task_and_only_remembers_printed_uids(daily: Daily) -> None:
+def test_overflow_shows_newest_first_counts_the_rest_and_does_not_carry_over(daily: Daily) -> None:
     daily.run(1)
     rows = [task(i, "x" * 140) for i in range(16)]
     daily.finished.write_text(document(rows))
     daily.plan.write_text(document(rows))
-    seen = []
-    for day in range(2, 6):
-        _, finished, plan = daily.run(day).split("\n\n")
-        assert len(finished) <= 700 and len(plan) <= 1000
-        assert plan.splitlines()[-1] == "and 10 more open items"
-        printed = [line.split()[1] for line in finished.splitlines() if line.startswith("- ")]
-        seen.extend(printed)
-        if day < 5:
-            assert finished.splitlines()[-1] == f"{16 - len(seen)} more follow in the next digest."
-        assert len(json.loads(daily.memory.read_bytes())["seen"]) == len(seen)
-    assert seen == [f"P-{i}" for i in range(16)]
+    _, finished, plan = daily.run(2).split("\n\n")
+    assert len(finished) <= 700 and len(plan) <= 1000
+    assert plan.splitlines()[-1] == "and 10 more open items"
+    printed = [line.split()[1] for line in finished.splitlines() if line.startswith("- ")]
+    assert printed == [f"P-{i}" for i in range(15, 15 - len(printed), -1)]
+    assert 0 < len(printed) < 16
+    assert finished.splitlines()[-1] == f"and {16 - len(printed)} more"
+    assert set(json.loads(daily.memory.read_bytes())["seen"]) == {uid(i) for i in range(16)}
+    assert daily.run(3).split("\n\n")[1] == "No task was closed since the last digest."
+
+
+def test_stored_pending_backlog_from_earlier_version_is_shown_newest_first_and_cleared(
+    daily: Daily,
+) -> None:
+    # Seed digest-tasks.json as written by the previous version: 4 already reported, 164 pending.
+    daily.memory.write_text(
+        json.dumps({"seen": [uid(i) for i in range(1, 5)], "batch": None, "staged": []}) + "\n"
+    )
+    (daily.state / digest_tasks.DAY).write_text("2026-01-01\n")
+    rows = [
+        task(i, f"Closed task {i:03} " + "d" * 110)
+        | {"updated": f"2026-01-01T{i // 60:02}:{i % 60:02}:00Z"}
+        for i in range(1, 169)
+    ]
+    # Put an older-numbered task with the latest updated timestamp to prove timestamp wins.
+    rows[9] = task(10, "Recently closed older task " + "d" * 100) | {
+        "updated": "2026-01-02T07:55:00Z"
+    }
+    daily.finished.write_text(document(rows))
+    finished = daily.run(2).split("\n\n")[1]
+    lines = finished.splitlines()
+    printed = [line.split()[1] for line in lines if line.startswith("- ")]
+    assert printed[0] == "P-10"
+    assert printed[1:] == [f"P-{i}" for i in range(168, 168 - (len(printed) - 1), -1)]
+    assert lines[-1] == f"and {164 - len(printed)} more"
+    stored = json.loads(daily.memory.read_bytes())
+    assert set(stored.keys()) == {"seen", "batch", "staged"}
+    assert stored["batch"] is None and stored["staged"] == []
+    assert set(stored["seen"]) == {uid(i) for i in range(1, 169)}
+    assert daily.run(3).split("\n\n")[1] == "No task was closed since the last digest."
+
+
+def test_closed_tasks_order_valid_timestamps_first_and_tiebreak_by_reverse_command_order(
+    daily: Daily,
+) -> None:
+    daily.run(1)
+    rows = [
+        task(1, "No timestamp first"),
+        task(2, "Tied timestamp first") | {"updated": "2026-01-02T05:00:00Z"},
+        task(3, "Malformed timestamp") | {"updated": "not-a-timestamp"},
+        task(4, "Tied timestamp second") | {"updated": "2026-01-02T05:00:00Z"},
+        task(5, "Newest timestamp") | {"updated": "2026-01-02T06:00:00Z"},
+        task(6, "No timestamp second"),
+    ]
+    daily.finished.write_text(document(rows))
+    assert closed(daily.run(2)) == ["P-5", "P-4", "P-2", "P-6", "P-3", "P-1"]
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -364,7 +409,7 @@ def test_lost_initialized_memory_holds_unreported_work_until_restored(
     fail = daily.home / "fail"
     fail.touch()
     pending = daily.run(2)
-    assert "5 more follow in the next digest." in pending
+    assert "and 5 more" in pending
     daily.memory.unlink()
     fail.unlink()
     capsys.readouterr()
@@ -374,11 +419,11 @@ def test_lost_initialized_memory_holds_unreported_work_until_restored(
     assert daily.run(3).endswith(digest_tasks.UNREADABLE)
     assert not daily.memory.exists()
     daily.memory.write_bytes(backup)
-    delivered = [daily.run(day) for day in (4, 5, 6)]
-    assert [
-        line.split()[1] for body in delivered for line in body.splitlines() if line.startswith("- ")
-    ] == [f"P-{i}" for i in range(10)]
-    assert json.loads(daily.memory.read_bytes())["seen"] == [uid(i) for i in range(10)]
+    day4 = daily.run(4)
+    assert closed(day4) == ["P-9", "P-8", "P-7", "P-6", "P-5"]
+    assert "and 5 more" in day4
+    assert set(json.loads(daily.memory.read_bytes())["seen"]) == {uid(i) for i in range(10)}
+    assert daily.run(5).split("\n\n")[1] == "No task was closed since the last digest."
 
 
 def test_saved_message_can_retry_with_a_damaged_day_record(daily: Daily) -> None:
@@ -436,13 +481,12 @@ def test_switching_to_the_installed_file_repeats_and_loses_no_task(
     assert daily.run(2) == ""
     assert (daily.state / digest_tasks.DAY).read_bytes() == reserved
     daily.finished.write_text(document([*rows, task(16)]))
-    printed += closed(daily.run(3))
+    assert closed(daily.run(3)) == ["P-16"]
     (daily.config / digest_tasks.CONFIG).unlink()
     capsys.readouterr()
-    for day in range(4, 8):
-        printed += closed(daily.run(day))
+    assert daily.run(4).split("\n\n")[1] == "No task was closed since the last digest."
     assert capsys.readouterr().err == ""
-    assert sorted(printed, key=lambda key: int(key[2:])) == [f"P-{i}" for i in range(17)]
+    assert set(json.loads(daily.memory.read_bytes())["seen"]) == {uid(i) for i in range(17)}
 
 
 def test_a_digest_saved_before_the_switch_goes_out_unchanged(daily: Daily) -> None:
