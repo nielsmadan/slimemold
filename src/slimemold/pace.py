@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -47,7 +48,7 @@ class Entry:
     source: str
     figures: tuple[Figure, ...] = ()
     level: str = "ok"
-    known: bool = False
+    unknown_since: int | None = None
     pending: str | None = None
 
 
@@ -73,9 +74,9 @@ def timestamp(value: object) -> int:
 
 
 def percent(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= PERCENT:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < math.inf:
         raise ValueError("invalid percentage")
-    return float(value)
+    return float(min(value, PERCENT))
 
 
 def windows(rows: list[object], key: str) -> list[dict[str, object]]:
@@ -250,9 +251,10 @@ def update(
     entry = replace(old, figures=recent(old.figures, sample, now - settings.max_age_minutes * 60))
     current = standing(name, entry, settings, now)
     if current.known:
-        return replace(entry, level=current.level, known=True, pending=None)
-    pending = uuid4().hex if previous is None or previous.known else previous.pending
-    return replace(entry, known=False, pending=pending)
+        return replace(entry, level=current.level, unknown_since=None, pending=None)
+    since = current.fetched_at if current.fetched_at is not None else old.unknown_since
+    pending = uuid4().hex if old.unknown_since is None else old.pending
+    return replace(entry, unknown_since=int(now) if since is None else since, pending=pending)
 
 
 def decode_entry(data: dict[str, Any]) -> Entry:
@@ -261,7 +263,7 @@ def decode_entry(data: dict[str, Any]) -> Entry:
     if (
         not isinstance(entry.source, str)
         or entry.level not in LEVELS
-        or type(entry.known) is not bool
+        or (entry.unknown_since is not None and type(entry.unknown_since) is not int)
     ):
         raise ValueError("invalid pace entry")
     if entry.pending is not None and not isinstance(entry.pending, str):
@@ -366,7 +368,7 @@ def set_pin(directory: Path, name: str, pin: Pin | None) -> None:
         save(directory, state)
 
 
-def pending(config: Path, directory: Path) -> list[Alert]:
+def pending(config: Path, directory: Path, now: float) -> list[Alert]:
     settings = load_settings(config)
     if settings is None:
         return []
@@ -378,7 +380,11 @@ def pending(config: Path, directory: Path) -> list[Alert]:
             0,
         )
         for name, sub in settings.subscriptions.items()
-        if (entry := entry_for(state, name, sub)) is not None and entry.pending is not None
+        if (entry := entry_for(state, name, sub)) is not None
+        and entry.pending is not None
+        and entry.unknown_since is not None
+        and now - entry.unknown_since >= settings.alert_after_minutes * 60
+        and not standing(name, entry, settings, now).known
     ]
 
 

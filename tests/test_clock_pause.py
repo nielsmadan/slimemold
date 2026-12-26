@@ -650,11 +650,19 @@ def test_a_hanging_limits_reader_leaves_the_clock_running_and_alerts_once_per_un
     command = [sys.executable, "-c", "import time; time.sleep(30)"]
     config.write_text(f"command = {json.dumps(command)}\n" + settings)
     monkeypatch.setattr(task_list, "SECONDS", 0.3)
-    now = datetime(2026, 12, 26, 15, 50, tzinfo=UTC).timestamp()
+    now = datetime(2026, 12, 26, 14, 50, tzinfo=UTC).timestamp()
     monkeypatch.setattr(time, "time", lambda: now)
     start = time.monotonic()
     assert main(TICK) == 0
     assert time.monotonic() - start < 3
+    assert main(NUDGE) == 0
+    assert alerting.messages() == []
+    now += 3599
+    config.write_text('command = ["false"]\n' + settings)
+    assert main(TICK) == 0
+    assert main(NUDGE) == 0
+    assert alerting.messages() == []
+    now += 1
     assert main(NUDGE) == 0
     assert alerting.messages()[1] == "The usage figure for blue is unknown. See slimemold pace."
 
@@ -679,6 +687,38 @@ def test_a_hanging_limits_reader_leaves_the_clock_running_and_alerts_once_per_un
         alerting.messages()[1::3]
         == ["The usage figure for blue is unknown. See slimemold pace."] * 2
     )
+
+
+def test_a_later_alert_waits_for_the_figure_to_reach_that_age_and_only_goes_to_the_room(
+    alerting: Alerting, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = Path(__file__).with_name("fixtures") / "usage_limits.json"
+    config = alerting.config / pace_config.CONFIG
+    config.write_text(
+        f"command = {json.dumps(['cat', str(fixture)])}\n"
+        'alert_after_minutes = 120\n[subscriptions.blue]\nprovider = "codex"\n'
+        'account = "account-3"\nweekly = "codex:primary"\n'
+    )
+    copied: list[object] = []
+    monkeypatch.setattr(
+        "slimemold.cli.copy_faults", lambda paths, faults, *a, **kw: copied.extend(faults)
+    )
+    fetched = datetime(2026, 12, 26, 15, 48, 18, tzinfo=UTC).timestamp()
+    now = fetched + 3601
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert main(TICK) == 0
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+    assert pace.standings(alerting.store.parent, settings, now)["blue"].known is False
+    now = fetched + 7199
+    assert main(NUDGE) == 0
+    assert alerting.messages() == []
+    now += 1
+    assert main(NUDGE) == 0
+    assert alerting.messages()[1::3] == [
+        "The usage figure for blue is unknown. See slimemold pace."
+    ]
+    assert copied == []
 
 
 def test_a_damaged_pace_file_is_reported_once_and_the_next_read_restores_it(

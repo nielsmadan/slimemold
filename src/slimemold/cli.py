@@ -1362,7 +1362,7 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
         return
     if after is None:
         save_position(position, latest_seq(store))
-        deliver_pace_alerts(paths, room, BATCH, deadline, faults)
+        deliver_pace_alerts(paths, room, BATCH, deadline)
         return
     top = latest_seq(store)
     page = finished_after(store, after)
@@ -1385,19 +1385,16 @@ def deliver_alerts(paths: ClockPaths, store: Path, faults: list[Alert]) -> None:
     if len(due) <= BATCH and end > after:
         save_position(position, end)
     if len(due) < BATCH:
-        slots = deliver_pace_alerts(paths, room, BATCH - len(due), deadline, faults)
+        slots = deliver_pace_alerts(paths, room, BATCH - len(due), deadline)
         if slots:
             deliver_leftover_alerts(paths, room, slots, deadline, faults)
 
 
-def deliver_pace_alerts(
-    paths: ClockPaths, room: str, slots: int, deadline: float, faults: list[Alert]
-) -> int:
+def deliver_pace_alerts(paths: ClockPaths, room: str, slots: int, deadline: float) -> int:
     try:
         pending = pace.pending(
-            paths.config_home / "slimemold" / pace_config.CONFIG, paths.state_dir
+            paths.config_home / "slimemold" / pace_config.CONFIG, paths.state_dir, time.time()
         )
-        faults.extend(pending)
         for alert in pending[:slots]:
             timeout = alert_time_left(deadline)
             if timeout <= 0:

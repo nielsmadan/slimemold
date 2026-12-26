@@ -33,6 +33,7 @@ class Settings:
     zone: ZoneInfo
     day_start: time = time(5)
     max_age_minutes: int = 60
+    alert_after_minutes: int = 60
     command: tuple[str, ...] = COMMAND
 
 
@@ -73,7 +74,14 @@ def subscription(name: str, data: object) -> Subscription:
 
 def parse_settings(text: str) -> Settings:
     data = tomllib.loads(text)
-    if data.keys() - {"command", "zone", "day_start", "max_age_minutes", "subscriptions"}:
+    if data.keys() - {
+        "command",
+        "zone",
+        "day_start",
+        "max_age_minutes",
+        "alert_after_minutes",
+        "subscriptions",
+    }:
         raise ValueError("unknown keys in pace config")
     rows = data.get("subscriptions")
     if not isinstance(rows, dict) or not rows:
@@ -81,6 +89,9 @@ def parse_settings(text: str) -> Settings:
     age = data.get("max_age_minutes", 60)
     if type(age) is not int or age < 1:
         raise ValueError("max_age_minutes must be a positive whole number")
+    alert_after = data.get("alert_after_minutes", age)
+    if type(alert_after) is not int or alert_after < age:
+        raise ValueError("alert_after_minutes must be a whole number at least max_age_minutes")
     try:
         zone = ZoneInfo(required_string(data, "zone") if "zone" in data else "UTC")
     except (ZoneInfoNotFoundError, ValueError) as exc:
@@ -90,6 +101,7 @@ def parse_settings(text: str) -> Settings:
         zone,
         time.fromisoformat(daily_time(data, "day_start") or "05:00"),
         age,
+        alert_after,
         task_list.argv(data["command"], "command: expected a list of words")
         if "command" in data
         else COMMAND,

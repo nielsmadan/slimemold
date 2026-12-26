@@ -202,8 +202,6 @@ def test_an_old_figure_keeps_its_last_level_until_the_week_resets(tmp_path: Path
         {"used_percent": True},
         {"used_percent": "0"},
         {"used_percent": -1},
-        {"used_percent": 101},
-        {"used_percent": 1e300},
         {"resets_at": None},
         {"resets_at": "2027-01-02T08:00:00"},
         {"key": "other"},
@@ -218,6 +216,14 @@ def test_a_missing_or_bad_window_is_unknown_for_that_subscription_only(
     items = read(tmp_path, settings, NOW, doc)
     assert items["blue"].known and items["red"].known
     assert not items["green"].known and items["green"].room is None
+
+
+def test_usage_above_one_hundred_counts_as_full(tmp_path: Path) -> None:
+    doc = report()
+    doc["results"][0]["data"]["windows"][0]["used_percent"] = 101.5
+    item = read(tmp_path, pace_config.parse_settings(CONFIG), NOW, doc)["blue"]
+    assert item.known and item.level == "stop" and item.used == 100
+    assert item.room == pytest.approx(100 / 7 - 100)
 
 
 def test_an_unused_week_without_a_reset_starts_at_the_fetch_time(tmp_path: Path) -> None:
@@ -384,6 +390,7 @@ def test_no_configuration_explains_how_to_start_and_writes_nothing(
         "zone = 'Not/A/Zone'\n",
         "day_start = '05:90'\n",
         "max_age_minutes = 0\n",
+        "alert_after_minutes = 59\n",
         "command = []\n",
         "other = 1\n",
         "[subscriptions.test]\naccount = 'blue'\n",
