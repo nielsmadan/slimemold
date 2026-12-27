@@ -839,6 +839,7 @@ def test_a_linked_task_shows_the_state_of_the_pull_request_it_names(
         task(9, fields={"who": "lead", "where": "https://example.com/o/project/pull/13"}),
         task(10, fields={"where": "https://github.com/o/project/pull/13"}),
         task(11),
+        task(12, fields={"where": "https://github.com/o/project/pull/0013"}),
     )
 
     document = fleet.run(capsys)
@@ -857,6 +858,7 @@ def test_a_linked_task_shows_the_state_of_the_pull_request_it_names(
     assert {t["key"]: t["pull_state"] for t in document["unowned"]["tasks"]} == {
         "P-10": "draft",
         "P-11": None,
+        "P-12": "draft",
     }
 
 
