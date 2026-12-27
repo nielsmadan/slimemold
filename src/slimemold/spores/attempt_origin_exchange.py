@@ -260,6 +260,8 @@ class OriginExchange[R](ABC):
         exchange: Exchange,
         cursor: Cursor,
         observed: ObservedReport | None = None,
+        *,
+        deadline: int | None = None,
     ) -> R:
         with transaction(self.directory, initialize=False, exclusive=True, timeout=0) as db:
             current = self._current(db, before)
@@ -275,7 +277,7 @@ class OriginExchange[R](ABC):
                 return self.succeeded(current)
             if current != before:
                 return self._waiting(f"{self.action} exchange changed; retry")
-            if self.clock() >= current.deadline:
+            if self.clock() >= (current.deadline if deadline is None else deadline):
                 if before.exchange.message_id is None and exchange.message_id is not None:
                     save_exchange(db, self.table, before, exchange, cursor)
                 return self._expired(exchange, fresh=True)
@@ -346,11 +348,21 @@ class OriginExchange[R](ABC):
             return self.succeeded(state)
         if reason := state.exchange.failure or state.rejection:
             return self.reply("failed", reason, state.report)
-        deadline = (
-            int(self.clock()) + RECHECK_SECONDS if state.proof is not None else state.deadline
-        )
-        if self.clock() >= deadline:
+        now = self.clock()
+        late = state.proof is None and now >= state.deadline
+        if late and state.exchange.message_id is None:
             return self._expired(state.exchange)
+        recheck = late or state.proof is not None
+        deadline = int(now) + RECHECK_SECONDS if recheck else state.deadline
+        result = self._read(state, deadline)
+        return self._expired(state.exchange) if late and self._unanswered(state) else result
+
+    def _unanswered(self, before: State) -> bool:
+        with transaction(self.directory, initialize=False, read_only=True) as db:
+            current = self.saved(db, before.ready)
+        return current == before
+
+    def _read(self, state: State, deadline: int) -> R:
         origin, session = state.ready.origin, state.ready.origin.session
         if session is None:
             raise ValueError("the original session is unavailable")
@@ -382,7 +394,7 @@ class OriginExchange[R](ABC):
             return self._send(native, state, session, baseline)
         if cursor is None:
             raise ValueError(f"the {self.action} message has no pre-send transcript boundary")
-        return self._receive(native, state, path, cursor, exchange.message_id)
+        return self._receive(native, state, path, cursor, exchange.message_id, deadline=deadline)
 
     def _resume(
         self, native: Controller, state: State, baseline: agy_transcript.Snapshot, deadline: int
@@ -411,21 +423,33 @@ class OriginExchange[R](ABC):
         fresh = observed_receipt(state.ready.origin, exchange, receipt, key=state.key)
         return self._commit(state, fresh, cursor)
 
-    def _receive(self, native: Controller, state: State, path: Path, cursor: Cursor, mid: str) -> R:
+    def _receive(  # noqa: PLR0913
+        self,
+        native: Controller,
+        state: State,
+        path: Path,
+        cursor: Cursor,
+        mid: str,
+        *,
+        deadline: int,
+    ) -> R:
         origin, exchange = state.ready.origin, state.exchange
-        receipt = native.request(state.deadline, ("bellhop", "status", mid, "--json"))
+        receipt = native.request(deadline, ("bellhop", "status", mid, "--json"))
         fresh = observed_receipt(origin, exchange, receipt, key=state.key)
         if not fresh.delivered:
             return self._commit(state, fresh, cursor)
         current = agy_transcript.snapshot(path)
         envelope = f"[bellhop {mid} from slimemold] {state.body}"
-        text = agy_transcript.completed_reply(
-            current.suffix(cursor) if current else None, envelope, bellhop_waiting=True
-        )
-        if current is None or text is None:
+        tail = current.suffix(cursor) if current else None
+        text = agy_transcript.completed_reply(tail, envelope, bellhop_waiting=True)
+        if current is None or tail is None or text is None:
             return self._commit(state, fresh, cursor)
+        if deadline > state.deadline:
+            replied = agy_transcript.last_row_at(tail)
+            if replied is None or replied >= state.deadline:
+                return self._expired(fresh)
         if (
-            not native.bound(origin, path, finish_deadline=state.deadline)
+            not native.bound(origin, path, finish_deadline=deadline)
             or agy_transcript.snapshot(path) != current
         ):
             return self._waiting("current original root or report changed during observation")
@@ -433,7 +457,7 @@ class OriginExchange[R](ABC):
             observed = ObservedReport(self._parsed(state, text), current.cursor())
         except (ValueError, RecursionError) as exc:
             return self._reject(state, str(exc))
-        return self._commit(state, fresh, cursor, observed)
+        return self._commit(state, fresh, cursor, observed, deadline=deadline)
 
     def _parsed(self, state: State, text: str) -> str:
         attempt = state.ready.task.attempt_id

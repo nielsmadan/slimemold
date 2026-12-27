@@ -95,7 +95,7 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
     def body(self, original: Ready, challenge: str) -> str:
         attempt = original.task.attempt_id
         return (
-            f"Claim check for {original.origin.key[0]}. Name every open or merged pull request "
+            "Claim check. Name every open or merged pull request "
             "you opened for this task. Do not call tools in this reply. "
             f"Return one plain-text line: CLAIM_REPORT {attempt} {challenge} "
             "followed by a space and a JSON object with one field, pulls, holding an array of "
@@ -142,10 +142,17 @@ class ClaimController(attempt_origin_exchange.OriginExchange[Result]):
             require_claimable(db, state.ready.task)
         return super()._send(native, state, session, baseline)
 
-    def _receive(
-        self, native: Controller, state: State, path: Path, cursor: Cursor, mid: str
+    def _receive(  # noqa: PLR0913
+        self,
+        native: Controller,
+        state: State,
+        path: Path,
+        cursor: Cursor,
+        mid: str,
+        *,
+        deadline: int,
     ) -> Result:
-        result = super()._receive(native, state, path, cursor, mid)
+        result = super()._receive(native, state, path, cursor, mid, deadline=deadline)
         with transaction(self.directory, initialize=False, read_only=True) as db:
             current = self.saved(db, state.ready)
         if (
