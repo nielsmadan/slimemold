@@ -87,6 +87,8 @@ class Stored:
     tasks: Part = Part()
     collected_at: float | None = None
     gone: Mapping[str, int] = field(default_factory=dict)
+    search_started_at: float | None = None
+    tasks_started_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -695,6 +697,14 @@ def part_from(data: object) -> Part:
     return Part(items, read_at, tuple(problems))
 
 
+def finite_float(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError
+    return float(value)
+
+
 def load(path: Path) -> Stored | None:
     try:
         raw = read_file(path, LIMIT)
@@ -704,11 +714,10 @@ def load(path: Path) -> Stored | None:
         if data["version"] != VERSION or not isinstance(data["maintainer"], str):
             raise ValueError
         search, listed, tasks = (part_from(data[name]) for name in ("search", "listed", "tasks"))
-        collected_at, raw_gone = data.get("collected_at"), data.get("gone")
-        if collected_at is not None and (
-            type(collected_at) not in (int, float) or not math.isfinite(collected_at)
-        ):
-            raise ValueError
+        collected_at = finite_float(data.get("collected_at"))
+        search_started_at = finite_float(data.get("search_started_at"))
+        tasks_started_at = finite_float(data.get("tasks_started_at"))
+        raw_gone = data.get("gone")
         if raw_gone is not None and (
             not isinstance(raw_gone, dict)
             or not all(isinstance(k, str) and type(v) is int for k, v in raw_gone.items())
@@ -720,8 +729,10 @@ def load(path: Path) -> Stored | None:
             search,
             listed,
             tasks,
-            None if collected_at is None else float(collected_at),
+            collected_at,
             gone,
+            search_started_at,
+            tasks_started_at,
         )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError(f"{path}: unreadable list of what waits") from None
@@ -736,6 +747,14 @@ def save(path: Path, stored: Stored) -> None:
         "tasks": asdict(stored.tasks),
         **({} if stored.collected_at is None else {"collected_at": stored.collected_at}),
         **({"gone": dict(sorted(stored.gone.items()))} if stored.gone else {}),
+        **(
+            {}
+            if stored.search_started_at is None
+            else {"search_started_at": stored.search_started_at}
+        ),
+        **(
+            {} if stored.tasks_started_at is None else {"tasks_started_at": stored.tasks_started_at}
+        ),
     }
     replace_file(path, json.dumps(data) + "\n", durable=True)
 

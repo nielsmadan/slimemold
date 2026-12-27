@@ -420,7 +420,12 @@ def waiting_round(
         return True
 
 
-FreshReads = tuple[Mapping[str, Snapshot], Mapping[str, int], frozenset[str]]
+FreshReads = tuple[
+    Mapping[str, Snapshot],
+    Mapping[str, int],
+    frozenset[str],
+    Mapping[str, pull_list.Entry],
+]
 
 
 def bounded_send(deadline: float) -> Callable[[bytes, str], bytes]:
@@ -468,7 +473,7 @@ def fetch_waiting_repos(
         before = waiting.Stored(settings.maintainer)
     repos = waiting.target_repos(settings, before, pulls, extra_keys=extra_keys)
     if not repos:
-        return {}, {}, frozenset()
+        return {}, {}, frozenset(), pulls
 
     def read_one(repo: PollRepo, token: str) -> tuple[int, Snapshot]:
         if time.monotonic() >= deadline:
@@ -504,7 +509,7 @@ def fetch_waiting_repos(
             read_at[repo.slug], snapshots[repo.slug] = fut.result()
         except (Unreachable, ValueError, ReadDeadline):
             failed.add(repo.slug)
-    return snapshots, read_at, frozenset(failed)
+    return snapshots, read_at, frozenset(failed), pulls
 
 
 def overlaid_pulls(
@@ -517,7 +522,7 @@ def overlaid_pulls(
     set[str],
     dict[str, Snapshot],
 ]:
-    snapshots, read_at, failed = fresh
+    snapshots, read_at, failed, before_pulls = fresh
     stored, memory = None, None
     with contextlib.suppress(OSError, ValueError):
         stored = pull_list.load(state / pull_list.NAME, settings.dev)
@@ -554,7 +559,10 @@ def overlaid_pulls(
         for slug, snap_at in read_at.items()
         if (entry := disk_pulls.get(slug)) is not None
         and entry.read_at is not None
-        and entry.read_at > snap_at
+        and (
+            entry.read_at > snap_at
+            or (entry.read_at == snap_at and entry != before_pulls.get(slug))
+        )
     }
     usable = {
         slug for slug, snap in snapshots.items() if snap.has_listing and slug not in newer_on_disk
@@ -587,6 +595,37 @@ def overlaid_pulls(
     return part, base, disk_pulls, before_listed, usable, lag_snaps
 
 
+def started_between(ours: float, theirs: float | None, now: float) -> float | None:
+    # A start in the future comes from a clock that was set back, and must not block later reads.
+    return theirs if theirs is not None and ours < theirs <= now else None
+
+
+def updated_gone(
+    before: waiting.Stored,
+    settings: PollSettings,
+    disk_pulls: Mapping[str, pull_list.Entry],
+    fresh: tuple[Mapping[str, Snapshot], Mapping[str, int], set[str], set[str]],
+    current: tuple[waiting.Part, waiting.Part],
+) -> dict[str, int]:
+    snapshots, read_at, usable, before_listed = fresh
+    search, listed = current
+    gone = waiting.prune_gone(before.gone, settings, disk_pulls)
+    read_low = {s.lower(): s for s in usable if not snapshots[s].truncated}
+    had = {
+        i.key.lower()
+        for i in (*before.search.items, *before.listed.items)
+        if i.kind == waiting.PULL
+    } | before_listed
+    after = {i.key.lower() for i in (*search.items, *listed.items)}
+    for key in after:
+        if key.partition("#")[0] in read_low:
+            gone.pop(key, None)
+    for key in had - after:
+        if (slug := read_low.get(key.partition("#")[0])) is not None:
+            gone[key] = read_at[slug]
+    return gone
+
+
 def collect_waiting(
     config: Path,
     delivery: _common.PollDelivery,
@@ -604,8 +643,10 @@ def collect_waiting(
         prior.tasks if prior and prior.maintainer == settings.maintainer else waiting.Part()
     )
     guard = GITHUB_TIMEOUT + task_list.SECONDS if started_at is None else 0.5
+    search_started_at = time.time()
     answers, bad, unanswered = fetch_search(settings, sink, deadline, guard=guard)
-    tasks = waiting.read_tasks(config.parent, paths.env, prior_tasks, int(time.time()))
+    tasks_started_at = time.time()
+    tasks = waiting.read_tasks(config.parent, paths.env, prior_tasks, int(tasks_started_at))
     fresh: FreshReads | None = None
     if started_at is not None:
         search_keys = (waiting.ref(f.repo, f.number) for a in answers for f in a.found)
@@ -623,49 +664,58 @@ def collect_waiting(
             before = None
         if before is None or before.maintainer != settings.maintainer:
             before = waiting.Stored(settings.maintainer)
-        now = int(time.time())
-        snapshots, read_at, _ = fresh or ({}, {}, frozenset())
+        saved_at = time.time()
+        now = int(saved_at)
+        snapshots, read_at, _, _ = fresh or ({}, {}, frozenset(), {})
         if fresh is None:
             listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
             disk_pulls: Mapping[str, pull_list.Entry] = pulls
-            before_listed: set[str] = set()
-            usable: set[str] = set()
-            lag_snaps: dict[str, Snapshot] = {}
+            before_listed, usable, lag_snaps = set[str](), set[str](), dict[str, Snapshot]()
         else:
             listed, pulls, disk_pulls, before_listed, usable, lag_snaps = overlaid_pulls(
                 settings, paths.state_dir, now, fresh
             )
-        search = waiting.search_part(
-            answers, failed=unanswered, before=before.search, now=now, context=(settings, pulls)
+        newer_search = started_between(search_started_at, before.search_started_at, saved_at)
+        keep_search = newer_search is not None
+        if newer_search is not None:
+            later = {slug: s for slug, s in lag_snaps.items() if read_at[slug] > newer_search}
+            search = waiting.drop_lagging(before.search, later, settings.maintainer)
+        else:
+            search = waiting.search_part(
+                answers, failed=unanswered, before=before.search, now=now, context=(settings, pulls)
+            )
+            search = waiting.drop_lagging(
+                replace(search, items=waiting.owned(search.items, settings, pulls)),
+                lag_snaps,
+                settings.maintainer,
+            )
+        gone = updated_gone(
+            before,
+            settings,
+            disk_pulls,
+            (snapshots, read_at, usable, before_listed),
+            (search, listed),
         )
-        search = waiting.drop_lagging(
-            replace(search, items=waiting.owned(search.items, settings, pulls)),
-            lag_snaps,
-            settings.maintainer,
-        )
-        gone = waiting.prune_gone(before.gone, settings, disk_pulls)
-        read_low = {s.lower(): s for s in usable if not snapshots[s].truncated}
-        had = {
-            i.key.lower()
-            for i in (*before.search.items, *before.listed.items)
-            if i.kind == waiting.PULL
-        } | before_listed
-        after = {i.key.lower() for i in (*search.items, *listed.items)}
-        for key in after:
-            if key.partition("#")[0] in read_low:
-                gone.pop(key, None)
-        for key in had - after:
-            if (slug := read_low.get(key.partition("#")[0])) is not None:
-                gone[key] = read_at[slug]
         listed = waiting.without_gone(listed, gone)
-        search = waiting.without_gone(search, gone, check_since=True)
+        if not keep_search:
+            search = waiting.without_gone(search, gone, check_since=True)
+        keep_tasks = (
+            started_between(tasks_started_at, before.tasks_started_at, saved_at) is not None
+        )
+        next_collected_at = (
+            before.collected_at
+            if started_at is None
+            else started_between(started_at, before.collected_at, saved_at) or started_at
+        )
         stored = waiting.Stored(
             settings.maintainer,
             search,
             listed,
-            tasks,
-            before.collected_at if started_at is None else started_at,
+            before.tasks if keep_tasks else tasks,
+            next_collected_at,
             gone,
+            before.search_started_at if keep_search else search_started_at,
+            before.tasks_started_at if keep_tasks else tasks_started_at,
         )
         waiting.save(path, stored)
         clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)

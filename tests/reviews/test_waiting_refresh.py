@@ -1098,17 +1098,22 @@ def test_requests_dir_repairs_mode_and_rejects_symlinks_and_non_finite_collected
     assert said["event"] == "waiting-collect"
     assert said["status"] == "error"
 
-    # Non-finite collected_at fails closed in waiting.load.
+    # Non-finite or boolean float timestamps fail closed in waiting.load.
     bad_json = waits.fleet.state / waiting.NAME
-    bad_json.write_text(
-        '{"version":1,"maintainer":"keeper",'
-        '"search":{"items":[],"read_at":null,"problems":[]},'
-        '"listed":{"items":[],"read_at":null,"problems":[]},'
-        '"tasks":{"items":[],"read_at":null,"problems":[]},'
-        '"collected_at":NaN}\n'
-    )
-    with pytest.raises(ValueError):
-        waiting.load(bad_json)
+    for field_name, bad_val in (
+        ("collected_at", "NaN"),
+        ("search_started_at", "Infinity"),
+        ("tasks_started_at", "true"),
+    ):
+        bad_json.write_text(
+            '{"version":1,"maintainer":"keeper",'
+            '"search":{"items":[],"read_at":null,"problems":[]},'
+            '"listed":{"items":[],"read_at":null,"problems":[]},'
+            '"tasks":{"items":[],"read_at":null,"problems":[]},'
+            f'"{field_name}":{bad_val}}}\n'
+        )
+        with pytest.raises(ValueError):
+            waiting.load(bad_json)
 
 
 SAME_ITEM_CASES: dict[str, dict[str, Any]] = {
@@ -1172,3 +1177,240 @@ def test_poll_and_collect_agree_across_pull_request_kinds(
     assert collect_cmd(waits, capsys, at=NOW + 5)[0] == 0
     from_collect = waits.shown(capsys, at=NOW + 5)
     assert from_poll["items"] == from_collect["items"], (name, keys(from_poll), keys(from_collect))
+
+
+def test_newer_task_snapshot_survives_old_poll(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll()
+    read = waiting.read_tasks
+
+    def overlap(*args: Any) -> waiting.Part:
+        old = read(*args)
+        monkeypatch.setattr(waiting, "read_tasks", read)
+        waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+        bind_direct(waits, {})
+        assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+        assert keys(waits.shown(capsys, at=NOW + 20)) == ["P-2"]
+        waits.clock = NOW + 21
+        return old
+
+    monkeypatch.setattr(waiting, "read_tasks", overlap)
+    waits.poll(at=NOW + 10)
+    shown = waits.shown(capsys, at=NOW + 21)
+    assert keys(shown) == ["P-2"]
+    assert shown["complete"] is True
+
+
+def test_newer_search_snapshot_survives_old_poll(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+    waits.poll()
+
+    def overlap(reviewer: str, token: str) -> Requests:
+        old = waits.search(reviewer, token)
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        waits.answer = Requests((requested(41, ago=HOUR, repo="other/unwatched"),))
+        bind_direct(waits, {})
+        assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+        assert keys(waits.shown(capsys, at=NOW + 20)) == ["other/unwatched#41"]
+        waits.clock = NOW + 21
+        return old
+
+    monkeypatch.setattr(_cmd_poll, "review_requests", overlap)
+    waits.poll(at=NOW + 10)
+    shown = waits.shown(capsys, at=NOW + 21)
+    assert keys(shown) == ["other/unwatched#41"]
+    assert shown["complete"] is True
+
+
+def test_failed_older_search_and_task_reads_do_not_clobber_newer_results(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll()
+    real_tasks = waiting.read_tasks
+
+    def fail_old_search(_reviewer: str, _token: str) -> Requests:
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        waits.answer = Requests((requested(42, ago=HOUR, repo="other/unwatched"),))
+        waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+        bind_direct(waits, {})
+        assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+        monkeypatch.setattr(waiting, "read_tasks", fail_old_tasks)
+        raise Unreachable("older search failed")
+
+    def fail_old_tasks(_dir: Path, _env: Any, before: waiting.Part, _now: int) -> waiting.Part:
+        monkeypatch.setattr(waiting, "read_tasks", real_tasks)
+        waits.clock = NOW + 21
+        return replace(before, problems=(waiting.TASKS_UNREAD,))
+
+    monkeypatch.setattr(_cmd_poll, "review_requests", fail_old_search)
+    waits.poll(at=NOW + 10)
+    shown = waits.shown(capsys, at=NOW + 21)
+    assert keys(shown) == ["other/unwatched#42", "P-2"]
+    assert shown["complete"] is True
+    assert shown["problems"] == []
+
+
+def test_later_starter_saving_last_wins_for_search_tasks_and_collected_at_monotonic(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll(at=NOW)
+    real_tasks = waiting.read_tasks
+
+    # Later starter (NOW + 20) starts reading, meanwhile an earlier starter (NOW + 10) saves first.
+    def search_overlap(reviewer: str, token: str) -> Requests:
+        newer = waits.search(reviewer, token)
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+        waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+        monkeypatch.setattr(time, "time", lambda: float(NOW + 10))
+        waits.poll(at=NOW + 10)
+        mid = waiting.load(waits.fleet.state / waiting.NAME)
+        assert mid is not None
+        assert mid.search_started_at == float(NOW + 10)
+        assert mid.tasks_started_at == float(NOW + 10)
+        monkeypatch.setattr(time, "time", lambda: float(NOW + 20))
+        return newer
+
+    def task_overlap(*args: Any) -> waiting.Part:
+        monkeypatch.setattr(waiting, "read_tasks", real_tasks)
+        waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+        return real_tasks(*args)
+
+    waits.answer = Requests((requested(43, ago=HOUR, repo="other/unwatched"),))
+    monkeypatch.setattr(_cmd_poll, "review_requests", search_overlap)
+    monkeypatch.setattr(waiting, "read_tasks", task_overlap)
+    bind_direct(waits, {})
+    assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+    shown = waits.shown(capsys, at=NOW + 21)
+    assert keys(shown) == ["other/unwatched#43", "P-2"]
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.collected_at == float(NOW + 20)
+    assert stored.search_started_at == float(NOW + 20)
+    assert stored.tasks_started_at == float(NOW + 20)
+
+    # Same-timestamp tie (NOW + 20 == NOW + 20) still lets the new task and search read win.
+    waits.fleet.tasks(task(3, who="lead", tags=("for-keeper",)))
+    waits.answer = Requests((requested(44, ago=HOUR, repo="other/unwatched"),))
+    assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+    assert keys(waits.shown(capsys, at=NOW + 21)) == ["other/unwatched#44", "P-3"]
+
+    # An older collect (started_at = NOW + 15) saving later (at NOW + 21) never moves
+    # collected_at backwards.
+    def advance_clock_before_save(reviewer: str, token: str) -> Requests:
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        monkeypatch.setattr(time, "time", lambda: float(NOW + 21))
+        return waits.search(reviewer, token)
+
+    monkeypatch.setattr(_cmd_poll, "review_requests", advance_clock_before_save)
+    assert collect_cmd(waits, capsys, at=NOW + 15)[0] == 0
+    stored_after = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored_after is not None
+    assert stored_after.collected_at == float(NOW + 20)
+
+
+def test_same_second_older_collector_snapshot_does_not_overwrite_newer_poll(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(pull(10, "Old PR", waiting_for=for_keeper))
+    waits.poll(at=NOW)
+
+    # During collect's direct read (at NOW + 10), an overlapping poll saves a newer pulls.json
+    # in the same second (read_at = NOW + 10) where #10 is merged and #20 is waiting.
+    def fetch_during_overlap(_slug: str, _token: str, **_: object) -> poll.Snapshot:
+        pull_list.save(
+            waits.fleet.state / pull_list.NAME,
+            {
+                "o/project": pull_list.Entry(
+                    NOW + 10, True, (pull(20, "New PR", waiting_for=for_keeper),)
+                ),
+                "o/other": pull_list.Entry(NOW + 10, True, ()),
+            },
+            "dev",
+            None,
+        )
+        return listed_snap(open_pull(10, author="dev", title="Old PR"))
+
+    waits.patch.setattr(_cmd_poll, "fetch", fetch_during_overlap)
+    code, said = collect_cmd(waits, capsys, at=NOW + 10)
+    assert code == 0
+    assert said["complete"] is True
+    assert keys(waits.shown(capsys, at=NOW + 10)) == ["o/project#20"]
+
+
+def test_same_second_unchanged_pulls_entry_lets_direct_read_win(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for_keeper = pull_list.Waiting("maintainer", "keeper")
+    pull_list.save(
+        waits.fleet.state / pull_list.NAME,
+        {
+            "o/project": pull_list.Entry(
+                NOW + 10, True, (pull(10, "Merged PR", waiting_for=for_keeper),)
+            ),
+            "o/other": pull_list.Entry(NOW + 10, True, ()),
+        },
+        "dev",
+        None,
+    )
+    waits.poll(at=NOW + 10)
+    assert keys(waits.shown(capsys, at=NOW + 10)) == ["o/project#10"]
+
+    # Same second (NOW + 10) and pulls.json did NOT change during the direct read:
+    # the direct read wins and removes merged #10.
+    bind_direct(waits, {"o/project": listed_snap()})
+    code, said = collect_cmd(waits, capsys, at=NOW + 10)
+    assert code == 0
+    assert said["complete"] is True
+    assert keys(waits.shown(capsys, at=NOW + 10)) == []
+
+
+def test_direct_read_after_a_kept_newer_search_still_drops_the_merged_one(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.answer = Requests((requested(10, ago=HOUR, repo="o/project"),))
+    waits.poll(at=NOW)
+    assert keys(waits.shown(capsys, at=NOW)) == ["o/project#10"]
+
+    def overlap(reviewer: str, token: str) -> Requests:
+        old = waits.search(reviewer, token)
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        monkeypatch.setattr(time, "time", lambda: float(NOW + 11))
+        waits.poll(at=NOW + 11)
+        monkeypatch.setattr(time, "time", lambda: float(NOW + 14))
+        return old
+
+    bind_direct(waits, {"o/project": listed_snap()})
+    monkeypatch.setattr(_cmd_poll, "review_requests", overlap)
+    code, said = collect_cmd(waits, capsys, at=NOW + 10)
+    assert code == 0
+    assert said["status"] == "collected"
+    assert keys(waits.shown(capsys, at=NOW + 15)) == []
+
+
+def test_a_start_from_the_future_does_not_block_later_reads(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    bind_direct(waits, {})
+    assert collect_cmd(waits, capsys, at=NOW + HOUR)[0] == 0
+
+    waits.answer = Requests((requested(41, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+    assert collect_cmd(waits, capsys, at=NOW)[0] == 0
+    assert keys(waits.shown(capsys, at=NOW + 1)) == ["other/unwatched#41", "P-2"]
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.collected_at == float(NOW)
+    assert stored.search_started_at == float(NOW)
+    assert stored.tasks_started_at == float(NOW)
