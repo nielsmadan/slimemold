@@ -271,9 +271,21 @@ def exit_pi(f: Fleet, checkout: Path, *command: str) -> dict[str, str]:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS sandbox-exec")
-@pytest.mark.parametrize("outcome", ["squash", "second-branch", "retire"])
-def test_sandboxed_pi_dispatch_through_exit(confined: Confined, outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("outcome", "injector"),
+    [
+        ("squash", 'exec "$@"'),
+        ("second-branch", 'exec "$@"'),
+        ("retire", 'exec "$@"'),
+        ("squash", '"$@"\nexit $?'),
+    ],
+    ids=["squash", "second-branch", "retire", "injector-stays-as-parent"],
+)
+def test_sandboxed_pi_dispatch_through_exit(  # noqa: PLR0915
+    confined: Confined, outcome: str, injector: str
+) -> None:
     f = confined.fleet
+    (f.path / "inject").write_text(f"export FIXTURE_STAGE=injected\n{injector}\n")
     request = dispatch(f)
     start = f.controller("spore", "start", request)
     attempt = str(start["attempt"])
