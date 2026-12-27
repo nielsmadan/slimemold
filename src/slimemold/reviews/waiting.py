@@ -43,9 +43,6 @@ SNOOZE_MAX_DAYS = 7
 SNOOZE_MAX_SECONDS = SNOOZE_MAX_DAYS * 24 * HOUR
 LOCK_WAIT = 5.0
 PULL, TASK, WAIT = "pull", "task", "wait"
-PULL_LINK = re.compile(
-    r"https://github\.com/([^/\s]+/[^/\s]+)/pull/([0-9]+)(?:[/?#]\S*)?", re.IGNORECASE
-)
 
 NOT_CONFIGURED = "The GitHub poll is not configured, so nothing is collected."
 BAD_POLL_CONFIG = "The poll's config could not be read."
@@ -120,11 +117,6 @@ def moment(epoch: int) -> str:
 
 def ref(slug: str, number: int) -> str:
     return f"{slug}#{number}"
-
-
-def linked_pull(link: str | None) -> str | None:
-    found = PULL_LINK.fullmatch(link) if link else None
-    return None if found is None else ref(found[1], int(found[2])).lower()
 
 
 def web_link(link: str | None) -> str | None:
@@ -557,7 +549,11 @@ def key_matches(kind: str, item_key: str, given: str) -> bool:
 def all_items(stored: Stored) -> list[Item]:
     pulls = merged((*stored.search.items, *stored.listed.items))
     listed = {item.key.lower() for item in pulls}
-    tasks = {item.key: item for item in stored.tasks.items if linked_pull(item.url) not in listed}
+    tasks = {
+        item.key: item
+        for item in stored.tasks.items
+        if pull_list.linked_pull(item.url) not in listed
+    }
     return ordered([*pulls, *tasks.values()])
 
 

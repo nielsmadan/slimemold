@@ -247,6 +247,7 @@ def shown(number: int, **fields: object) -> dict[str, object]:
         "step": None,
         "waits_for": None,
         "project": None,
+        "pull_state": None,
     }
     return {**base, **fields}
 
@@ -816,6 +817,51 @@ def test_pull_rows_say_which_are_stale_and_which_are_parked(
     ]
 
 
+def test_a_linked_task_shows_the_state_of_the_pull_request_it_names(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.pulls(
+        pull(13, "Draft", state="draft"),
+        pull(12, "Unowned", agent=None),
+        pull(11, "Closed", state="closed", closed_at=NOW - 10),
+        pull(10, "Merged", state="merged", merged_at=NOW - 10),
+        pull(9, "Long gone", state="closed", closed_at=NOW - 20 * DAY),
+    )
+    fleet.tasks(
+        task(1, fields={"who": "lead", "where": "https://github.com/o/project/pull/13"}),
+        task(2, fields={"who": "lead", "where": "https://github.com/O/Project/pull/12/files"}),
+        task(3, fields={"who": "lead", "where": "https://github.com/o/project/pull/11"}),
+        task(4, fields={"who": "lead", "where": "https://github.com/o/project/pull/10#issue-1"}),
+        task(5, fields={"who": "lead", "where": "https://github.com/o/project/pull/9"}),
+        task(6, fields={"who": "lead", "where": "https://github.com/o/project/pull/7"}),
+        task(7, fields={"who": "lead", "where": "https://github.com/none/watched/pull/13"}),
+        task(8, fields={"who": "lead", "where": "https://github.com/o/other/pull/13"}),
+        task(9, fields={"who": "lead", "where": "https://example.com/o/project/pull/13"}),
+        task(10, fields={"where": "https://github.com/o/project/pull/13"}),
+        task(11),
+        task(12, fields={"where": "https://github.com/o/project/pull/0013"}),
+    )
+
+    document = fleet.run(capsys)
+
+    assert {t["key"]: t["pull_state"] for t in owners(document)["lead"]["tasks"]} == {
+        "P-1": "draft",
+        "P-2": "open",
+        "P-3": "closed",
+        "P-4": "merged",
+        "P-5": None,
+        "P-6": None,
+        "P-7": None,
+        "P-8": None,
+        "P-9": None,
+    }
+    assert {t["key"]: t["pull_state"] for t in document["unowned"]["tasks"]} == {
+        "P-10": "draft",
+        "P-11": None,
+        "P-12": "draft",
+    }
+
+
 def test_an_agent_is_grouped_by_the_directory_it_sits_in(
     fleet: Fleet, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -924,6 +970,19 @@ def test_a_pull_request_list_that_cannot_be_read(
     assert lead["counts"]["for_maintainer"] is None
     assert lead["counts"]["in_progress"] == 1
     assert document["unowned"]["counts"]["for_maintainer"] == 1
+
+
+def test_a_linked_task_state_is_unknown_when_the_list_cannot_be_read(
+    fleet: Fleet, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fleet.tasks(task(1, fields={"who": "lead", "where": "https://github.com/o/project/pull/13"}))
+    fleet.pulls(pull(13, "Draft", state="draft"))
+    damaged(fleet.state / pull_list.NAME)
+
+    document = fleet.run(capsys)
+
+    assert document["sources"]["pulls"]["status"] == "unreadable"
+    assert owners(document)["lead"]["tasks"][0]["pull_state"] is None
 
 
 def test_an_unconfigured_tracker_and_an_unread_list_leave_nothing_to_count(

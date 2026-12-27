@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -38,6 +39,9 @@ CHECKS = ("passing", "failing", "running", "none", "unknown")
 OPEN = ("draft", "open")
 STATES = (*OPEN, "closed", "merged")
 KINDS = ("maintainer", "reviewer", "checks", "conflict", "merge", "author", "nobody", "nothing")
+PULL_LINK = re.compile(
+    r"https://github\.com/([^/\s]+/[^/\s]+)/pull/([0-9]+)(?:[/?#]\S*)?", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -138,6 +142,11 @@ def epoch(value: str) -> int:
 
 def url(slug: str, number: int) -> str:
     return f"https://github.com/{slug}/pull/{number}"
+
+
+def linked_pull(link: str | None) -> str | None:
+    found = PULL_LINK.fullmatch(link) if link else None
+    return None if found is None else f"{found[1]}#{int(found[2])}".lower()
 
 
 def checks(state: str | None) -> str:

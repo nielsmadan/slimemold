@@ -621,3 +621,19 @@ def test_older_build_beside_new_snooze_file_reads_waiting_json_unchanged(
     }
     old_view: dict[str, Any] = waiting.document(stored, NOW)
     assert [item["key"] for item in old_view["items"]] == ["o/project#30", "P-1"]
+
+
+def test_a_snoozed_task_keeps_the_state_of_its_linked_pull_request(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.pulls(pull(20, "Draft", state="draft", agent="lead"))
+    waits.fleet.tasks(task(1, tags=("for-keeper",), where="https://github.com/o/project/pull/20"))
+    waits.answer = Requests(())
+    waits.poll()
+
+    code, _ = snooze_cmd(waits, capsys, "P-1", utc(NOW + HOUR))
+
+    assert code == 0
+    assert [(i["kind"], i["pull_state"]) for i in waits.shown(capsys)["snoozed"]] == [
+        ("task", "draft")
+    ]

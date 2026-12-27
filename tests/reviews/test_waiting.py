@@ -161,6 +161,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "owner": "lead",
                 "since": utc(NOW),
                 "reason": None,
+                "pull_state": None,
             },
             {
                 "kind": "wait",
@@ -184,6 +185,34 @@ def test_each_kind_of_item_is_listed_oldest_first(
         "snoozed": [],
     }
     assert waits.asked == [("keeper", "secret")]
+
+
+def test_a_waiting_task_shows_the_state_of_the_pull_request_it_links(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(
+        pull(20, "Draft", state="draft", agent="lead"),
+        pull(21, "Merged", state="merged", merged_at=NOW - 10),
+        pull(22, "Waits", waiting_for=keeper),
+    )
+    waits.fleet.tasks(
+        task(1, tags=("for-keeper",), where="https://github.com/o/project/pull/20"),
+        task(2, tags=("for-keeper",), where="https://github.com/O/Project/pull/21#discussion_r7"),
+        task(3, tags=("for-keeper",), where="https://example.com/three"),
+        task(4, state="blocked", why="waits for Ada", where="https://github.com/o/project/pull/20"),
+    )
+    waits.answer = Requests((requested(22),))
+
+    waits.poll()
+
+    items = waits.shown(capsys)["items"]
+    assert {i["key"]: i["pull_state"] for i in items if i["kind"] == "task"} == {
+        "P-1": "draft",
+        "P-2": "merged",
+        "P-3": None,
+    }
+    assert all("pull_state" not in i for i in items if i["kind"] != "task")
 
 
 def test_a_search_hit_and_a_waiting_pull_request_are_one_entry(
