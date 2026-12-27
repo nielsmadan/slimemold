@@ -31,7 +31,14 @@ from slimemold.adapters.codex.codex_transport import (
     tool_command,
 )
 from slimemold.runtime.bindings import binding_db, binding_store
-from slimemold.runtime.launch_records import Kind, harness_env, identity, session_id, watch_child
+from slimemold.runtime.launch_records import (
+    CODEX_PERMANENT,
+    Kind,
+    harness_env,
+    identity,
+    session_id,
+    watch_child,
+)
 from slimemold.runtime.self_exit import Owner, Process, ancestors, caller, peer_pid, processes
 from slimemold.spores.attempt_readiness import RouteMismatch, harness_process
 from slimemold.spores.attempt_shutdown import (
@@ -169,6 +176,7 @@ class Launch:
     agent: str | None = None
     on_session: Callable[[str], None] | None = None
     recorded_session: str | None = None
+    permanent_origin: bool = False
 
     def stop(self) -> None:
         if not self.closing:
@@ -230,7 +238,12 @@ class Launch:
         return self.draining.session if self.draining is not None else None
 
     def bound_session(self) -> str | None:
-        if self.dispatch is not None or self.agent is None or self.child.poll() is not None:
+        if (
+            not self.permanent_origin
+            or self.dispatched
+            or self.agent is None
+            or self.child.poll() is not None
+        ):
             return None
         with binding_db(self.db) as conn:
             rows = conn.execute(
@@ -269,13 +282,16 @@ class Launch:
 
     def poll_session(self) -> None:
         if (
-            self.dispatch is not None
+            not self.permanent_origin
+            or self.dispatched
             or self.on_session is None
             or self.closing
             or self.recorded_session is not None
         ):
             return
         try:
+            if self.dispatch is not None and not self.dispatch.untracked():
+                return
             sid = self.bound_session()
         except (*IO_ERRORS, TypeError):
             return
@@ -444,7 +460,8 @@ class Launch:
                     dispatch_stream = None
                 timeout = None
                 watching = (
-                    self.dispatch is None
+                    self.permanent_origin
+                    and not self.dispatched
                     and self.agent is not None
                     and self.on_session is not None
                     and self.recorded_session is None
@@ -502,7 +519,15 @@ def run_server(binary: str, args: Sequence[str], path: Path, channel: Path) -> i
         control_listener(channel) as listener,
         subprocess.Popen(server_args(args, channel), executable=binary, env=env) as child,
     ):
-        launch = Launch(child, path, binding_store(env), env, dispatch_host(path, os.environ))
+        dispatch = dispatch_host(path, os.environ)
+        launch = Launch(
+            child,
+            path,
+            binding_store(env),
+            env,
+            dispatch,
+            permanent_origin=dispatch is not None and os.environ.get(CODEX_PERMANENT) == "1",
+        )
         launch_identity = identity(os.environ, Kind.CODEX_SERVER)
         with (
             forward_stop(launch.stop),

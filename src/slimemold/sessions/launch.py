@@ -31,7 +31,7 @@ from slimemold.config.launcher_file import (
 )
 from slimemold.config.launcher_file import CONFIG as DEFAULT_CONFIG
 from slimemold.config.service_policy import service_home
-from slimemold.runtime.launch_records import clock_directory
+from slimemold.runtime.launch_records import CODEX_PERMANENT, clock_directory
 from slimemold.runtime.launch_stages import (
     INJECTED_MARKER,
     PREPARE_MARKER,
@@ -261,6 +261,16 @@ def finish(harness: str, params: Sequence[str], env: Mapping[str, str]) -> Never
         **plan.identity_env,
         **join_hints(plan),
     }
+    child.pop(CODEX_PERMANENT, None)
+    if (
+        plan.role == "codex-server"
+        and plan.identity_env
+        and plan.dispatch_handle is None
+        and handoff.sandbox_attempt is None
+        and plan.prompt_file.parent.parent.name != "spores"
+        and not plan.prompt_file.stem.startswith("spore-")
+    ):
+        child[CODEX_PERMANENT] = "1"
     command = (*sandbox, *plan.argv)
     if handoff.sandbox_attempt is not None:
         spore_sandbox.exec_program(

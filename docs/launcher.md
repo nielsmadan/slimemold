@@ -200,6 +200,11 @@ The API returns a `LaunchPlan` with these fields:
 | `dispatch_handle` | For Pi or Codex server, the `spore-<32 lowercase hex digits>` prompt stem when its grandparent directory is named `spores`; otherwise `None`. Reserve that naming/layout combination for dispatch role files. This is a startup hint, not proof of dispatch ownership. Wrappers with a custom role layout need their own trusted dispatch context. |
 | `runtime_dir` | Set `BELLHOP_RUNTIME_DIR` to this resolved directory, or leave it unset if `None`. This is the directory the core used to validate the Codex endpoint. Do not let the injector replace it. |
 
+For a Codex server known to be a permanent launch, a custom wrapper also sets
+`SLIMEMOLD_CODEX_PERMANENT=1` for the host, separately from `identity_env`. Do not inherit this
+marker from the caller or set it for a worker or an ambiguous origin. The host strips it before
+starting the native child.
+
 The wrapper owns harness homes, the executable search path, caller terminal metadata, Git identity,
 credential selection and injection, and any hold log. Build an explicit environment for the child.
 Preserve the account `HOME` and configured `XDG_STATE_HOME` used by the same Bellhop and clock

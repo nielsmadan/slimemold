@@ -1,4 +1,5 @@
 import ctypes
+import io
 import json
 import os
 import select
@@ -11,7 +12,7 @@ import sysconfig
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
@@ -27,8 +28,11 @@ from slimemold.adapters.codex.codex_exit import CodexGeneration, capture, teardo
 from slimemold.adapters.codex.codex_pane import pane_root
 from slimemold.adapters.codex.codex_tool import respond
 from slimemold.adapters.codex.codex_transport import control_path, native_tool, paired_pipes
+from slimemold.cli import main
 from slimemold.runtime.self_exit import Process
-from slimemold.spores.dispatch import Request, record_request
+from slimemold.sessions import terminal
+from slimemold.spores.attempt_start import ROOTS, STARTS
+from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 REMOTE = Path("/fixture/codex-a-42.sock")
@@ -71,7 +75,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> host.Launch:
     monkeypatch.setattr(host, "accept_pinned_shutdown", pytest.fail)
     monkeypatch.setattr("slimemold.adapters.codex.codex_exit.paired_terminal", lambda *_: 21)
     monkeypatch.setattr(host, "native_tool", lambda p, s: p == 50 and s == 42)
-    return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)})
+    return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)}, permanent_origin=True)
 
 
 @contextmanager
@@ -701,6 +705,7 @@ def test_poll_session_refuses_unverified_or_foreign_bindings(
     elif breach == "missing_pane":
         monkeypatch.setattr(host, "pane_root", lambda *_: None)
     elif breach == "dispatched":
+        launch.permanent_origin = False
         launch.dispatch = DispatchHost(tmp_path / "clock", ("a", "codex", "00000042"))
 
     launch.poll_session()
@@ -728,8 +733,24 @@ def wait_until(check: Callable[[], object], *, timeout: float = 5) -> object:
     return check()
 
 
+def recorded_live_thread() -> bool:
+    output = io.StringIO()
+    with redirect_stdout(output):
+        assert main(["sessions", "--recorded", "--json"]) == 0
+    rows = json.loads(output.getvalue())["sessions"]
+    return any(row["session_id"] == "thread-e2e" and row["running"] is True for row in rows)
+
+
+def set_permanent_origin(monkeypatch: pytest.MonkeyPatch, permanent: bool) -> None:
+    if permanent:
+        monkeypatch.setenv("SLIMEMOLD_CODEX_PERMANENT", "1")
+    else:
+        monkeypatch.delenv("SLIMEMOLD_CODEX_PERMANENT", raising=False)
+
+
+@pytest.mark.parametrize("existing_store,permanent", [(False, True), (True, True), (False, False)])
 def test_run_server_records_binding_inserted_after_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_store: bool, permanent: bool
 ) -> None:
     db = tmp_path / "bellhop/bellhop.sqlite"
     db.parent.mkdir()
@@ -739,20 +760,33 @@ def test_run_server_records_binding_inserted_after_start(
             "CREATE TABLE bindings(agent,harness,state,session_id,pid,app_server_pid,app_server_socket,process_started_at,tmux_target,detail);"
         )
     server = tmp_path / "codex"
-    server.write_text("#!/bin/sh\nsleep 10\n")
+    server.write_text('#!/bin/sh\n[ -z "${SLIMEMOLD_CODEX_PERMANENT+x}" ] || exit 9\nsleep 10\n')
     server.chmod(0o755)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
+    set_permanent_origin(monkeypatch, permanent)
     monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
     monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
 
+    if existing_store:
+        record_request(
+            tmp_path / "slimemold/clock", Request("project", "task", "lead", "profile", "fixture")
+        )
     launches = tmp_path / "slimemold/clock/launches"
     observed: list[tuple[Path, str | None]] = []
+    listed: list[bool] = []
+    monkeypatch.setattr(
+        terminal,
+        "command",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, json.dumps({"protocol": 1, "sessions": [], "problems": []}), ""
+        ),
+    )
 
     with tempfile.TemporaryDirectory(prefix="codex-host-", dir="/tmp") as socket_dir:
         sockets = Path(socket_dir)
-        endpoint, channel = sockets / "codex.sock", sockets / "control.sock"
+        endpoint, channel = sockets / "codex-cedar-deadbeef.sock", sockets / "control.sock"
         args = ["app-server", "--listen", f"unix://{endpoint}"]
 
         def drive() -> None:
@@ -774,11 +808,13 @@ def test_run_server_records_binding_inserted_after_start(
                         (child_pid, str(endpoint), child_stamp),
                     )
                 wait_until(
-                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
+                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e",
+                    timeout=5 if permanent else 1,
                 )
                 observed.append(
                     (member_file, json.loads(member_file.read_text()).get("session_id"))
                 )
+                listed.append(recorded_live_thread())
             finally:
                 os.kill(child_pid, signal.SIGTERM)
 
@@ -788,8 +824,49 @@ def test_run_server_records_binding_inserted_after_start(
         driver.join(timeout=5)
 
     assert not driver.is_alive() and code == -signal.SIGTERM
-    assert len(observed) == 1 and observed[0][1] == "thread-e2e"
+    expected = "thread-e2e" if permanent else None
+    assert len(observed) == 1 and observed[0][1] == expected
+    assert listed == [permanent]
     member_file = observed[0][0]
     assert wait_until(lambda: json.loads(member_file.read_text()).get("ended_at") is not None)
     final = json.loads(member_file.read_text())
-    assert (final["session_id"], final["ended_at"] is not None) == ("thread-e2e", True)
+    assert (final["session_id"], final["ended_at"] is not None) == (expected, True)
+
+
+def test_tracked_dispatch_does_not_record_through_permanent_path(
+    launch: host.Launch, tmp_path: Path
+) -> None:
+    directory = tmp_path / "clock"
+    receipt = record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
+    attempt = begin_attempt(directory, receipt).id
+    with transaction(directory, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?, ?, ?, ?)", (attempt, "a", "codex", attempt[:8])
+        )
+    launch.dispatch = DispatchHost(directory, ("a", "codex", attempt[:8]))
+    launch.agent = "a"
+    seen: list[str] = []
+    launch.on_session = seen.append
+    launch.poll_session()
+    assert seen == []
+
+
+@pytest.mark.parametrize("damage", ["unknown_origin", "incomplete"])
+def test_unavailable_dispatch_evidence_does_not_record(
+    launch: host.Launch, tmp_path: Path, damage: str
+) -> None:
+    directory = tmp_path / "clock"
+    if damage == "unknown_origin":
+        launch.permanent_origin = False
+    if damage == "incomplete":
+        record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
+        with transaction(directory, initialize=False) as db:
+            db.execute(STARTS)
+    launch.dispatch = DispatchHost(directory, ("a", "codex", "00000042"))
+    launch.agent = "a"
+    seen: list[str] = []
+    launch.on_session = seen.append
+    launch.poll_session()
+    assert seen == []

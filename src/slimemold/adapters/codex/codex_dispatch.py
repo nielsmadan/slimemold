@@ -45,6 +45,17 @@ class DispatchHost:
     directory: Path
     key: LaunchKey
 
+    def untracked(self) -> bool:
+        directory = self.directory.resolve()
+        store = store_identity(directory)
+        if store is None:
+            return True
+        with transaction(directory, initialize=False, read_only=True, timeout=0) as db:
+            roots = recorded_roots(db, self.key)
+        if store_identity(directory) != store:
+            raise ValueError("dispatch store changed during lookup")
+        return roots is None
+
     def pair(
         self, members: Mapping[Kind, tuple[int, int]], table: Mapping[int, Process]
     ) -> "DispatchPair | None":
