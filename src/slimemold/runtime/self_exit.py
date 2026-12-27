@@ -35,6 +35,11 @@ class Owner:
 EXIT_TTL_SECONDS = 120
 SESSION_PATTERN = r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
 SHELLS = {"/bin/bash", "/bin/zsh", "/bin/sh"}
+SIDE_SESSION = "SLIMEMOLD_SIDE_SESSION"
+SIDE_SESSION_REFUSED = (
+    "this is a side session; the person at the terminal closes it with the harness's own "
+    "exit command"
+)
 
 
 def processes(*, timeout: float = 3) -> dict[int, Process]:
@@ -147,6 +152,8 @@ def write_antigravity_request(
 
 
 def request_exit(env: Mapping[str, str]) -> str:
+    if env.get(SIDE_SESSION):
+        raise ValueError(SIDE_SESSION_REFUSED)
     db = binding_store(env)
     pid = os.getpid()
     try:
