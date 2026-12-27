@@ -171,7 +171,7 @@ class FinishController(attempt_origin_exchange.OriginExchange[Result]):
     def body(self, original: Ready, challenge: str) -> str:
         attempt = original.task.attempt_id
         return (
-            f"Finish check for {original.origin.key[0]}. Author your own completion report using "
+            "Finish check. Author your own completion report using "
             "the outcome and evidence from your assigned work. Do not call tools in this reply. "
             f"Return one plain-text line: FINISH_REPORT {attempt} {challenge} "
             "followed by a space and a JSON object with outcome (diagnosed, merged or dropped), "

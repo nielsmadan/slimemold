@@ -3,6 +3,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -129,6 +130,14 @@ def completed_reply(
     ):
         return reply.rstrip("\r\n")
     return None
+
+
+def last_row_at(tail: bytes) -> float | None:
+    try:
+        created = datetime.fromisoformat(str(record(tail.splitlines()[-1])["created_at"]))
+    except (IndexError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+    return created.timestamp() if created.tzinfo is not None else None
 
 
 def matching_request(content: str, envelope: str, *, bellhop_waiting: bool) -> bool:

@@ -3,6 +3,7 @@ import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from uuid import uuid4
@@ -517,6 +518,81 @@ def test_expired_exchange_cannot_be_renewed_by_retry(origin: FinishedOrigin) -> 
     assert origin.receipt() is None
 
 
+def stored_deadline(origin: FinishedOrigin) -> int:
+    with transaction(origin.directory, initialize=False, read_only=True) as db:
+        return int(db.execute("SELECT deadline FROM attempt_origin_finish_exchanges").fetchone()[0])
+
+
+def replied_at(origin: FinishedOrigin, seconds: float) -> JSON:
+    at = datetime.fromtimestamp(stored_deadline(origin) + seconds, UTC)
+    return {"created_at": at.isoformat().replace("+00:00", "Z")}
+
+
+@pytest.mark.parametrize(
+    ("seconds", "state"), [(-59, "finished"), (-1, "finished"), (0, "failed"), (30, "failed")]
+)
+def test_a_reply_read_after_the_deadline_counts_only_if_it_came_in_time(
+    origin: FinishedOrigin, seconds: float, state: str
+) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    user, model = origin.report()
+    origin.tail(user, model | replied_at(origin, seconds))
+    origin.now += 10 * EXCHANGE_SECONDS
+    result = origin.step()
+    assert (result.state, origin.receipt()) == (state, result.receipt)
+    if state == "failed":
+        assert result.detail == f"finish exchange deadline expired (message {MID})"
+
+
+def test_a_punctual_report_read_late_stays_staged_until_the_lead_accepts(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.step()
+    user, model = origin.report()
+    origin.tail(user, model | replied_at(origin, -30))
+    origin.now += 10 * EXCHANGE_SECONDS
+    staged = origin.step()
+    assert (staged.state, staged.detail) == (
+        "waiting",
+        "missing completion evidence for this task attempt",
+    )
+    origin.accept()
+    assert origin.step().state == "finished"
+
+
+def test_a_punctual_malformed_reply_read_late_is_refused_for_its_form(
+    origin: FinishedOrigin,
+) -> None:
+    origin.enter()
+    origin.step()
+    user, model = origin.report()
+    wrong = str(model["content"]).replace(origin.attempt, f"spore-{origin.attempt}")
+    origin.tail(user, model | {"content": wrong} | replied_at(origin, -30))
+    origin.now += 10 * EXCHANGE_SECONDS
+    result = origin.step()
+    assert (result.state, result.detail) == (
+        "failed",
+        "native reply is not a finish report for this challenge",
+    )
+
+
+def test_a_late_read_of_another_receipt_or_session_stays_expired(origin: FinishedOrigin) -> None:
+    origin.enter()
+    origin.accept()
+    origin.step()
+    user, model = origin.report()
+    origin.tail(user, model | replied_at(origin, -30))
+    origin.now += 10 * EXCHANGE_SECONDS
+    origin.wrong_receipt = True
+    assert origin.step().detail == f"finish exchange deadline expired (message {MID})"
+    assert origin.receipt() is None
+    origin.wrong_receipt = False
+    assert origin.step().state == "finished"
+
+
 @pytest.mark.parametrize("invalid", ["tool-call", "wrong-challenge", "duplicate-key"])
 def test_only_a_strict_report_in_a_completed_native_turn_can_finish(
     origin: FinishedOrigin, invalid: str
@@ -570,17 +646,19 @@ def test_retry_disowns_an_observation_of_the_previous_challenge(
     commit = finish.FinishController._commit
     paused, resume = Event(), Event()
 
-    def race(
+    def race(  # noqa: PLR0913
         self: finish.FinishController,
         state: State,
         exchange: Exchange,
         cursor: Cursor,
         observed: ObservedReport | None = None,
+        *,
+        deadline: int | None = None,
     ) -> finish.Result:
         if observed is not None and not paused.is_set():
             paused.set()
             assert resume.wait(4)
-        return commit(self, state, exchange, cursor, observed)
+        return commit(self, state, exchange, cursor, observed, deadline=deadline)
 
     monkeypatch.setattr(finish.FinishController, "_commit", race)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -609,17 +687,19 @@ def test_in_flight_report_cannot_replace_the_first_receipt(
     commit = finish.FinishController._commit
     paused, resume = Event(), Event()
 
-    def race(
+    def race(  # noqa: PLR0913
         self: finish.FinishController,
         state: State,
         exchange: Exchange,
         cursor: Cursor,
         observed: ObservedReport | None = None,
+        *,
+        deadline: int | None = None,
     ) -> finish.Result:
         if not paused.is_set():
             paused.set()
             assert resume.wait(4)
-        return commit(self, state, exchange, cursor, observed)
+        return commit(self, state, exchange, cursor, observed, deadline=deadline)
 
     monkeypatch.setattr(finish.FinishController, "_commit", race)
     with ThreadPoolExecutor(max_workers=1) as pool:

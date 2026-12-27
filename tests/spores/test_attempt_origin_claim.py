@@ -1,7 +1,9 @@
 import json
 import os
 import sys
+import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -628,6 +630,23 @@ def test_a_claim_report_may_end_in_a_line_break_but_not_go_on_after_it(task: Cod
     task.site.new_exchange()
     task.ask("--retry", refused["challenge"])
     task.worker(task.line(PULL) + "\n")
+    assert task.claim()["state"] == "claimed"
+    assert task.held() == {PULL: task.attempt}
+
+
+def test_a_punctual_claim_read_after_the_deadline_is_recorded(
+    task: CodeTask, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task.ask()
+    assert f"spore-{task.attempt}" not in task.site.sends[-1][5]
+    replied = datetime.now(UTC).isoformat()
+    task.worker(task.line(PULL), extra={"created_at": replied})
+    late = time.time() + 10 * attempt_origin_exchange.EXCHANGE_SECONDS
+    monkeypatch.setattr(
+        attempt_origin_claim,
+        "ClaimController",
+        partial(attempt_origin_claim.ClaimController, clock=lambda: late),
+    )
     assert task.claim()["state"] == "claimed"
     assert task.held() == {PULL: task.attempt}
 
