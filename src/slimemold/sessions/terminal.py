@@ -16,6 +16,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Protocol
+from uuid import UUID
 
 from slimemold.config import service_policy
 from slimemold.config.sync import load_settings
@@ -27,6 +28,7 @@ from slimemold.runtime.leftover_sessions import (
     Generation,
     StoreVersion,
     dispatch_attempt,
+    generation,
     readable_store,
     retried,
     store_version,
@@ -775,25 +777,48 @@ DispatchLabel = tuple[Generation, str]
 DispatchLabels = Mapping[tuple[str, str], DispatchLabel]
 
 
+def origin_claim(raw: Record) -> tuple[tuple[str, str], Generation] | None:
+    origin = raw.get("origin")
+    if not isinstance(origin, dict):
+        return None
+    session = origin.get("session")
+    try:
+        pin = generation(origin.get("process"))
+        canonical = None if not isinstance(session, str) else str(UUID(session))
+    except ValueError:
+        return None
+    if not isinstance(session, str) or canonical != session:
+        return None
+    return ("antigravity", session), pin
+
+
 def dispatch_labels(snapshot: Snapshot, table: Table) -> DispatchLabels:
     claims: Counter[tuple[str, str]] = Counter()
     found: dict[tuple[str, str], DispatchLabel] = {}
     for raw in snapshot["attempts"]:
         attempt = dispatch_attempt(raw)
         task = text(raw, "task")
-        if (
-            attempt.state not in ("live", "finish_requested")
-            or attempt.key is None
-            or attempt.session is None
-            or task is None
-        ):
+        if task is None:
             continue
-        harness = attempt.key[1]
-        key = (harness, attempt.session)
+        claim: tuple[tuple[str, str], Generation | None] | None = None
+        if (
+            attempt.state in ("live", "finish_requested")
+            and attempt.key is not None
+            and attempt.session is not None
+        ):
+            harness = attempt.key[1]
+            role = Kind.CODEX_SERVER if harness == "codex" else Kind(harness)
+            member = attempt.members[role]
+            claim = (
+                (harness, attempt.session),
+                member.owner if role == Kind.PI else member.child,
+            )
+        elif (origin := origin_claim(raw)) is not None:
+            claim = origin
+        if claim is None:
+            continue
+        key, pin = claim
         claims[key] += 1
-        role = Kind.CODEX_SERVER if harness == "codex" else Kind(harness)
-        member = attempt.members[role]
-        pin = member.owner if role == Kind.PI else member.child
         if pin is not None and pin.live(table):
             found[key] = (pin, task)
     return {key: label for key, label in found.items() if claims[key] == 1}

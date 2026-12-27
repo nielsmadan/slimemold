@@ -2350,7 +2350,7 @@ slimemold waiting unsnooze owner/project#12  # bring back a snoozed waiting item
 
 An unmanaged row requires a running local report and a matching process ID and start time, with no overlapping live Bellhop conversation, process or pane. It uses the unique local Callboard handle if available, otherwise the reported tmux session name or conversation ID. A session can be listed without being attachable, including one running outside tmux. Local sessions opened over SSH count; remote machines, stale process reports and sessions the reporter does not know about are not included.
 
-A dispatched worker appears as `spore` under its `project/task` when one verified dispatch matches the reported harness, native session ID, and live pinned harness process. Without a unique match, the row keeps its unmanaged name and kind. The task label is for `sessions` and does not change attach names or which agents the cycle can stop or start.
+A dispatched worker appears as `spore` under its `project/task` when one verified dispatch matches the reported harness, native session ID, and the live process it pins: the pinned harness process for a Codex, Pi or Claude worker, or the native session and its process recorded when a configured Antigravity worker's startup check settled. Without a unique match, the row keeps its unmanaged name and kind. The task label is for `sessions` and does not change attach names or which agents the cycle can stop or start.
 
 | `state` | Meaning |
 |---|---|
