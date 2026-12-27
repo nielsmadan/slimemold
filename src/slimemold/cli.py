@@ -20,6 +20,7 @@ from slimemold.commands import restart as _restart
 from slimemold.commands import sessions as _sessions
 from slimemold.commands import spores as _spores
 from slimemold.commands import sync as _sync
+from slimemold.commands import watches as _watches
 from slimemold.commands import work as _work
 from slimemold.fleet_cycle import (
     cycle,
@@ -65,6 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     nudge.add_argument("--apply", action="store_true", help="send the nudge; default previews")
     _spores.add_dispatch(commands)
     _jobs.add_jobs(commands)
+    _watches.add_watches(commands)
     for module in (resource_cli, usage_cli, terminal, cycle, restart, fork_start):
         module.add_parsers(commands)
     pace_cli.add_parsers(commands, config_home)
@@ -143,6 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "dispatch": lambda: _spores.run_dispatch(args),
         "spore": lambda: _spores.run_spore(args),
         "job": lambda: _jobs.run_job_command(args),
+        "watch": lambda: _watches.run_watch_command(args),
         "resources": lambda: resource_cli.run(args),
         "usage": lambda: usage_cli.run(args),
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),

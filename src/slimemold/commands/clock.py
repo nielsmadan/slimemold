@@ -48,6 +48,7 @@ from slimemold.scheduler.nudge import (
 )
 from slimemold.scheduler.tick import Dispatch, tick
 from slimemold.sessions import terminal
+from slimemold.watches import scheduler as watches_scheduler
 
 
 def run_tick(
@@ -105,6 +106,40 @@ def run_tick(
             )
         except Exception as exc:  # noqa: BLE001
             _common.to_stderr(json.dumps(_common.error_event("jobs", exc)))
+        try:
+            watch_jobs = _common.scheduled(settings.schedule_file)
+            base_gate = watches_scheduler.default_send_gate(
+                config,
+                paths.state_dir,
+                settings,
+                services,
+                watch_jobs,
+                as_clock=policy is not None,
+                now_fn=time.time,
+            )
+
+            def _watch_gate(owner: str) -> str | None:
+                if reason := base_gate(owner):
+                    return reason
+                if restart_record.under_way(paths.state_dir, owner, time.time()):
+                    return _common.RESTART_WINDOW
+                return None
+
+            watches_scheduler.tick_watches(
+                config,
+                paths.state_dir,
+                services=services,
+                settings=settings,
+                service_env=paths.env,
+                token_env=os.environ,
+                as_clock=policy is not None,
+                apply=args.apply,
+                jobs=watch_jobs,
+                sink=sink,
+                send_gate=_watch_gate,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _common.to_stderr(json.dumps(_common.error_event("watches", exc)))
     return code
 
 

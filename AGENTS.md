@@ -51,10 +51,11 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
   `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `jobs.py`, `poll.py`,
   `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`, `resource_cli.py`, `rules.py`,
-  `usage_cli.py`, `standards_cli.py`).
+  `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
-  `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`, `launch_stages.py`,
-  `layout.py`, `leftover_sessions.py`, `resource_sample.py`, `self_exit.py`, `store.py`).
+  `bounded_run.py`, `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`,
+  `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `resource_sample.py`, `self_exit.py`,
+  `store.py`).
   `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
   injected argument vector, which `spores/origin_observer.py` must recognize.
 - `config/`: `sync.py` renders launch entries; `service_policy.py` reads
@@ -162,6 +163,13 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   trigger commands, `alerts.py` records history events and delivers fault alerts, and
   `scheduler.py` wires orphaned watcher recovery, schedule catch-up, and trigger polling into
   `commands/clock.py`.
+- `watches/`: default-off temporary built-in watches (`pr-merged`, `release-published`, and
+  `installed-version`) over dedicated private `<state_dir>/watches.sqlite3` + `watches.lock`:
+  `config.py` parses local `watches.toml`, `caller.py` verifies live Bellhop bindings, process
+  ancestry, configured named agents, and non-worker status, `store.py` manages the private watch
+  registry and terminal verdicts, `checks.py` runs bounded read-only checks without raw output or
+  ambient credentials, and `scheduler.py` integrates bounded clock evaluation and keyed Bellhop
+  delivery/receipt reconciliation into `commands/clock.py`.
 - `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
   `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared
@@ -170,7 +178,7 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   and example config live beside it.
 - `tests/`: mirrors the workflow folders (`runtime/`, `scheduler/`, `config/`, `spores/`,
   `sessions/`, `adapters/{claude,codex,pi,antigravity}/`, `fleet_cycle/`, `providers/`, `reviews/`,
-  `diagnostics/`, `jobs/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
+  `diagnostics/`, `jobs/`, `watches/`, `commands/`), plus shared helpers in `tests/fixtures/` and root cross-cutting
   suites (`test_layout_rules.py`, `test_kept_entrypoints.py`, `test_installation_independence.py`,
   `test_release.py`, `test_tool_isolation.py`). `tests/adapters/pi/pi-adapter.test.mjs` and
   `tests/adapters/pi/pi-join.test.mjs` run from `tests/adapters/test_lifecycle_recovery.py` and are
