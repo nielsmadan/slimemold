@@ -741,9 +741,16 @@ def recorded_live_thread() -> bool:
     return any(row["session_id"] == "thread-e2e" and row["running"] is True for row in rows)
 
 
-@pytest.mark.parametrize("existing_store", [False, True])
+def set_permanent_origin(monkeypatch: pytest.MonkeyPatch, permanent: bool) -> None:
+    if permanent:
+        monkeypatch.setenv("SLIMEMOLD_CODEX_PERMANENT", "1")
+    else:
+        monkeypatch.delenv("SLIMEMOLD_CODEX_PERMANENT", raising=False)
+
+
+@pytest.mark.parametrize("existing_store,permanent", [(False, True), (True, True), (False, False)])
 def test_run_server_records_binding_inserted_after_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_store: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_store: bool, permanent: bool
 ) -> None:
     db = tmp_path / "bellhop/bellhop.sqlite"
     db.parent.mkdir()
@@ -753,12 +760,12 @@ def test_run_server_records_binding_inserted_after_start(
             "CREATE TABLE bindings(agent,harness,state,session_id,pid,app_server_pid,app_server_socket,process_started_at,tmux_target,detail);"
         )
     server = tmp_path / "codex"
-    server.write_text("#!/bin/sh\nsleep 10\n")
+    server.write_text('#!/bin/sh\n[ -z "${SLIMEMOLD_CODEX_PERMANENT+x}" ] || exit 9\nsleep 10\n')
     server.chmod(0o755)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
-    monkeypatch.setenv("SLIMEMOLD_CODEX_PERMANENT", "1")
+    set_permanent_origin(monkeypatch, permanent)
     monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
     monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
 
@@ -801,7 +808,8 @@ def test_run_server_records_binding_inserted_after_start(
                         (child_pid, str(endpoint), child_stamp),
                     )
                 wait_until(
-                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e"
+                    lambda: json.loads(member_file.read_text()).get("session_id") == "thread-e2e",
+                    timeout=5 if permanent else 1,
                 )
                 observed.append(
                     (member_file, json.loads(member_file.read_text()).get("session_id"))
@@ -816,12 +824,13 @@ def test_run_server_records_binding_inserted_after_start(
         driver.join(timeout=5)
 
     assert not driver.is_alive() and code == -signal.SIGTERM
-    assert len(observed) == 1 and observed[0][1] == "thread-e2e"
-    assert listed == [True]
+    expected = "thread-e2e" if permanent else None
+    assert len(observed) == 1 and observed[0][1] == expected
+    assert listed == [permanent]
     member_file = observed[0][0]
     assert wait_until(lambda: json.loads(member_file.read_text()).get("ended_at") is not None)
     final = json.loads(member_file.read_text())
-    assert (final["session_id"], final["ended_at"] is not None) == ("thread-e2e", True)
+    assert (final["session_id"], final["ended_at"] is not None) == (expected, True)
 
 
 def test_tracked_dispatch_does_not_record_through_permanent_path(
