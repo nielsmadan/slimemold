@@ -1,10 +1,13 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
+from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
@@ -24,9 +27,10 @@ from slimemold.cli import main
 from slimemold.fleet_cycle import cycle
 from slimemold.runtime.self_exit import Process
 from slimemold.sessions import terminal
+from slimemold.spores import attempt_origin
 from slimemold.spores.attempt_exit import verify_exit
 from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot
-from slimemold.spores.dispatch import NAME, Request, record_request
+from slimemold.spores.dispatch import NAME, Request, begin_attempt, record_request
 
 
 def setup(
@@ -45,6 +49,70 @@ def setup(
 def ready(worker: Worker) -> None:
     assert worker.check().state == "waiting"
     assert worker.answer().state == "ready"
+
+
+ORIGIN_PID = 500
+
+
+def origin_fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE, agents=(ALDER,))
+    return config, tmp_path / "state/slimemold/clock"
+
+
+def origin_dispatch(directory: Path, task: str = "work") -> str:
+    receipt = record_request(directory, Request("project", task, "lead", "profile", "Fixture"))
+    return begin_attempt(directory, receipt).id
+
+
+def add_origin(
+    directory: Path,
+    attempt: str,
+    sid: str,
+    *,
+    pid: int | None = ORIGIN_PID,
+    broken: str | None = None,
+) -> None:
+    began = int(BEGAN.timestamp())
+    live = broken != "pending"
+    session = sid if live and broken != "failure" else None
+    failure = "no verified original native session by deadline" if broken == "failure" else None
+    with closing(sqlite3.connect(directory / NAME)) as db, db:
+        db.execute(attempt_origin.SCHEMA)
+        db.execute(
+            "INSERT INTO attempt_origin_starts VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                attempt,
+                "left-worker" if broken == "identity" else f"spore-{attempt}",
+                "antigravity",
+                attempt,
+                began + 60,
+                pid if live else None,
+                began if live else None,
+                session,
+                failure,
+            ),
+        )
+
+
+def origin_report(sid: str, *, began: datetime = BEGAN) -> dict[str, object]:
+    return {
+        "protocol": 1,
+        "agent": "antigravity",
+        "remoteHost": None,
+        "running": True,
+        "session": {"id": sid},
+        "process": {"pid": ORIGIN_PID, "host": "fixture-host", "startedAt": began.isoformat()},
+    }
+
+
+def origin_run(
+    monkeypatch: pytest.MonkeyPatch, report: dict[str, object]
+) -> tuple[Answers, dict[int, Process]]:
+    table = RUNNING | {ORIGIN_PID: Process(1, BEGAN, "agy")}
+    run = Answers(envelope(report), main="%1 90 $4 alder\n")
+    monkeypatch.setattr(terminal, "command", run)
+    monkeypatch.setattr(terminal, "processes", lambda: dict(table))
+    return run, table
 
 
 def listing(
@@ -288,6 +356,122 @@ def test_cycle_observation_does_not_turn_a_spore_into_a_bound_agent(
         ],
         [],
     )
+
+
+def test_an_origin_worker_is_listed_by_task_in_json_and_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config, directory = origin_fleet(tmp_path, monkeypatch)
+    attempt = origin_dispatch(directory)
+    sid = str(UUID(attempt))
+    add_origin(directory, attempt, sid)
+    origin_run(monkeypatch, origin_report(sid))
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task"), shown["session_id"], shown["managed"]) == (
+        "project/work",
+        "project/work",
+        sid,
+        False,
+    )
+    assert main(["sessions", "--config", str(config)]) == 0
+    printed = capsys.readouterr()
+    assert printed.out.splitlines()[-1].split() == [
+        "project/work",
+        "antigravity",
+        "unknown",
+        "spore",
+    ]
+    assert printed.err == ""
+
+
+def test_an_origin_worker_that_exits_during_listing_keeps_its_native_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config, directory = origin_fleet(tmp_path, monkeypatch)
+    attempt = origin_dispatch(directory)
+    sid = str(UUID(attempt))
+    add_origin(directory, attempt, sid)
+    run, table = origin_run(monkeypatch, origin_report(sid))
+    gone = False
+
+    def report_then_exit(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal gone
+        result = run(argv)
+        if argv[0] == "hooklinesinker" and not gone:
+            gone = True
+            del table[ORIGIN_PID]
+        return result
+
+    monkeypatch.setattr(terminal, "command", report_then_exit)
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown["session_id"], shown.get("task")) == (sid, sid, None)
+    assert listing(config, capsys) == ([], [])
+
+
+def test_a_reused_origin_process_number_gets_no_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config, directory = origin_fleet(tmp_path, monkeypatch)
+    attempt = origin_dispatch(directory)
+    sid = str(UUID(attempt))
+    add_origin(directory, attempt, sid)
+    run, table = origin_run(monkeypatch, origin_report(sid))
+    later = BEGAN + timedelta(seconds=1)
+    table[ORIGIN_PID] = Process(2, later, "replacement")
+    run.states = envelope(origin_report(sid, began=later))
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown["session_id"], shown.get("task")) == (sid, sid, None)
+
+
+def test_two_origin_records_for_one_native_session_relabel_neither(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config, directory = origin_fleet(tmp_path, monkeypatch)
+    attempt = origin_dispatch(directory)
+    sid = str(UUID(attempt))
+    add_origin(directory, attempt, sid)
+    other = origin_dispatch(directory, task="other")
+    add_origin(directory, other, sid, pid=ORIGIN_PID + 100)
+    origin_run(monkeypatch, origin_report(sid))
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task")) == (sid, None)
+
+
+@pytest.mark.parametrize("broken", ["identity", "pending", "failure", "non-uuid", "non-canonical"])
+def test_an_origin_record_that_cannot_be_read_withholds_the_label_without_a_problem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    broken: str,
+) -> None:
+    config, directory = origin_fleet(tmp_path, monkeypatch)
+    attempt = origin_dispatch(directory)
+    sid = str(UUID(attempt))
+    if broken == "non-uuid":
+        sid = "not-a-uuid"
+    elif broken == "non-canonical":
+        sid = sid.upper()
+    add_origin(
+        directory,
+        attempt,
+        sid,
+        broken=broken,
+    )
+    origin_run(monkeypatch, origin_report(sid))
+
+    ([shown], []) = listing(config, capsys)
+    assert (shown["name"], shown.get("task")) == (sid, None)
 
 
 def attachable_spore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
