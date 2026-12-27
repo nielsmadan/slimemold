@@ -610,6 +610,14 @@ def test_older_build_beside_new_snooze_file_reads_waiting_json_unchanged(
     assert stored is not None
     data = json.loads(raw_before)
     assert data["version"] == waiting.VERSION
-    assert set(data) == {"version", "maintainer", "search", "listed", "tasks"}
+    assert set(data) == {
+        "version",
+        "maintainer",
+        "search",
+        "listed",
+        "tasks",
+        "search_started_at",
+        "tasks_started_at",
+    }
     old_view: dict[str, Any] = waiting.document(stored, NOW)
     assert [item["key"] for item in old_view["items"]] == ["o/project#30", "P-1"]

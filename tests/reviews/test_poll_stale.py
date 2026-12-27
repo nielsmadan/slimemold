@@ -824,13 +824,17 @@ def test_the_preview_shows_each_message_and_writes_nothing(board: Nudged, capsys
     board.rule.unlink()
     assert board.run() == 0
     board.rule.write_text("quiet_days = 3\n")
-    held = {p.name: p.read_bytes() for p in board.state.iterdir()}
+    held = {
+        p.relative_to(board.state): p.read_bytes() for p in board.state.rglob("*") if p.is_file()
+    }
     capsys.readouterr()
     assert board.preview() == 0
     assert [(s["status"], s["to"], s["triggers"], s["text"]) for s in nudge_lines(capsys)] == [
         ("preview", ["lead-r"], [f"poll:o/read#12:stale:{STARTED - QUIET}-1"], ONE)
     ]
-    assert {p.name: p.read_bytes() for p in board.state.iterdir()} == held
+    assert {
+        p.relative_to(board.state): p.read_bytes() for p in board.state.rglob("*") if p.is_file()
+    } == held
     board.recipients("alder")
     assert board.preview() == 0
     assert [(s["status"], s["target"], s["triggers"]) for s in nudge_lines(capsys)] == [

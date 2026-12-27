@@ -114,7 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "waiting":
         if args.as_clock and (args.config or args.state_dir):
             parser.error("--as-clock uses installed policy and fixed config/state locations")
-        if not args.key.strip():
+        if args.waiting_command in ("snooze", "unsnooze") and not args.key.strip():
             parser.error("key must not be empty")
     if args.command == "exit":
         try:

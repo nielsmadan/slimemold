@@ -1,10 +1,15 @@
+import contextlib
 import json
+import math
+import os
 import re
+import stat
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from slimemold.diagnostics.alerts import counted
 from slimemold.diagnostics.health import INTERVAL
@@ -18,6 +23,16 @@ CONFIG = "waiting.toml"
 NAME = "waiting.json"
 SNOOZES = "waiting-snoozes.json"
 LOCK = "waiting.lock"
+REQUESTS_DIR = "waiting-requests"
+REQUESTS_MODE = 0o700
+COLLECT_LOCK = "waiting-collect.lock"
+COLLECT_WORKERS = 4
+COLLECT_DEADLINE = 20.0
+COLLECT_LOCK_WAIT = 20.0
+REFRESH_TIMEOUT = 28.0
+PICKUP_TIMEOUT = 12.0
+REFRESH_POLL = 0.05
+STALE_REQUEST_SECONDS = 120.0
 VERSION = 1
 SNOOZE_VERSION = 1
 LIMIT = 4 * 1024 * 1024
@@ -70,6 +85,10 @@ class Stored:
     search: Part = Part()
     listed: Part = Part()
     tasks: Part = Part()
+    collected_at: float | None = None
+    gone: Mapping[str, int] = field(default_factory=dict)
+    search_started_at: float | None = None
+    tasks_started_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -152,18 +171,33 @@ def task_items(
     )
 
 
-def read_tasks(config_dir: Path, env: Mapping[str, str], before: Part, now: int) -> Part:
+@dataclass(frozen=True)
+class TaskRead:
+    at: int
+    found: work.Tasks | None = None
+    wanted: tuple[str, ...] | None = None
+    failed: bool = False
+
+
+def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
     found, _ = work.read_tasks(config_dir / work.CONFIG, env, now)
-    if found.status == work.UNCONFIGURED:
-        return Part(read_at=now)
     if found.value is None:
-        return replace(before, problems=(TASKS_UNREAD,))
+        return TaskRead(now, failed=found.status != work.UNCONFIGURED)
     try:
         wanted: tuple[str, ...] | None = names(config_dir / CONFIG)
     except (OSError, ValueError, RecursionError):
         wanted = None
-    problems = (NAMES_UNREAD,) if wanted is None else ()
-    return Part(task_items(found.value, wanted, before.items, now), now, problems)
+    return TaskRead(now, found.value, wanted)
+
+
+def tasks_part(read: TaskRead, before: Part) -> Part:
+    if read.failed:
+        return replace(before, problems=(TASKS_UNREAD,))
+    if read.found is None:
+        return Part(read_at=read.at)
+    problems = (NAMES_UNREAD,) if read.wanted is None else ()
+    items = task_items(read.found, read.wanted, before.items, read.at)
+    return Part(items, read.at, problems)
 
 
 def search_tokens(
@@ -323,6 +357,15 @@ def read_in_full(entry: pull_list.Entry | None, now: int) -> bool:
     return entry.complete and now - entry.read_at <= STALE_AFTER
 
 
+def listed_part(settings: Settings, stored: Mapping[str, pull_list.Entry], now: int) -> Part:
+    entries = [stored.get(repo.slug) for repo in settings.repos]
+    whole = all(read_in_full(entry, now) for entry in entries)
+    oldest = min((e.read_at for e in entries if e and e.read_at is not None), default=None)
+    return Part(
+        listed_items(settings, stored), oldest if whole else None, () if whole else (PULLS_PARTIAL,)
+    )
+
+
 def read_listed(
     settings: Settings, path: Path, now: int
 ) -> tuple[Part, Mapping[str, pull_list.Entry]]:
@@ -332,11 +375,150 @@ def read_listed(
         stored = None
     if stored is None:
         return Part(problems=(PULLS_UNREAD,)), {}
-    entries = [stored.get(repo.slug) for repo in settings.repos]
-    whole = all(read_in_full(entry, now) for entry in entries)
-    problems = () if whole else (PULLS_PARTIAL,)
-    oldest = min((e.read_at for e in entries if e and e.read_at is not None), default=None)
-    return Part(listed_items(settings, stored), oldest if whole else None, problems), stored
+    return listed_part(settings, stored, now), stored
+
+
+def target_repos(
+    settings: Settings,
+    before: Stored,
+    pulls: Mapping[str, pull_list.Entry],
+    extra_keys: Iterable[str] = (),
+) -> tuple[poll.Repo, ...]:
+    gone = prune_gone(before.gone, settings, pulls)
+    present = {
+        key.partition("#")[0].lower()
+        for key in (
+            *(i.key for i in (*before.search.items, *before.listed.items) if i.kind == PULL),
+            *(i.key for i in listed_items(settings, pulls) if i.key.lower() not in gone),
+            *(k for k in extra_keys if k.lower() in gone),
+        )
+    }
+    return tuple(repo for repo in settings.repos if repo.slug.lower() in present)
+
+
+def still_waiting(pull: poll.Pull | None, maintainer: str) -> bool:
+    if (
+        pull is None
+        or pull.draft
+        or pull.checks in (*poll.FAILED, *pull_list.RUNNING, poll.CANCELLED)
+    ):
+        return False
+    wanted = maintainer.lower()
+    if pull.requested_cut or any(name.lower() == wanted for name in pull.requested):
+        return True
+    return not poll.decided_on_head(
+        pull, next((r for r in pull.reviews if r.author.lower() == wanted), None)
+    )
+
+
+def drop_lagging(part: Part, snapshots: Mapping[str, poll.Snapshot], maintainer: str) -> Part:
+    by_repo = {
+        s.lower(): {p.number: p for p in snap.pulls}
+        for s, snap in snapshots.items()
+        if not snap.truncated
+    }
+    if not by_repo:
+        return part
+    return replace(
+        part,
+        items=tuple(
+            item
+            for item in part.items
+            if (pulls := by_repo.get(item.key.partition("#")[0].lower())) is None
+            or (
+                (num := item.key.partition("#")[2]).isdigit()
+                and still_waiting(pulls.get(int(num)), maintainer)
+            )
+        ),
+    )
+
+
+def prune_gone(
+    gone: Mapping[str, int], settings: Settings, pulls: Mapping[str, pull_list.Entry]
+) -> dict[str, int]:
+    repos = {repo.slug.lower(): repo.slug for repo in settings.repos}
+    return {
+        k.lower(): at
+        for k, at in gone.items()
+        if (slug := repos.get(k.partition("#")[0].lower())) is not None
+        and ((e := pulls.get(slug)) is None or e.read_at is None or e.read_at <= at)
+    }
+
+
+def without_gone(part: Part, gone: Mapping[str, int], *, check_since: bool = False) -> Part:
+    if not gone:
+        return part
+    return replace(
+        part,
+        items=tuple(
+            item
+            for item in part.items
+            if (at := gone.get(item.key.lower())) is None
+            or (
+                check_since
+                and item.since is not None
+                and (ts := work.timestamp(item.since)) is not None
+                and ts > at
+            )
+        ),
+    )
+
+
+def open_requests_dir(directory: Path) -> int:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError(f"refusing to use request folder: {directory}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def ensure_requests_dir(state: Path) -> Path:
+    state.mkdir(mode=REQUESTS_MODE, parents=True, exist_ok=True)
+    directory = state / REQUESTS_DIR
+    with contextlib.suppress(FileExistsError):
+        directory.mkdir(mode=REQUESTS_MODE)
+    fd = open_requests_dir(directory)
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != REQUESTS_MODE:
+            os.fchmod(fd, REQUESTS_MODE)
+    finally:
+        os.close(fd)
+    return directory
+
+
+def write_request(directory: Path, now: float) -> Path:
+    fd = open_requests_dir(directory)
+    try:
+        for name in os.listdir(fd):
+            with contextlib.suppress(OSError):
+                info = os.lstat(name, dir_fd=fd)
+                if stat.S_ISREG(info.st_mode) and now - info.st_mtime > STALE_REQUEST_SECONDS:
+                    os.unlink(name, dir_fd=fd)
+        name = f"{uuid4().hex}.req"
+        os.close(
+            os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        )
+    finally:
+        os.close(fd)
+    return directory / name
+
+
+def drain_requests(directory: Path) -> None:
+    try:
+        fd = open_requests_dir(directory)
+    except FileNotFoundError:
+        return
+    try:
+        for name in os.listdir(fd):
+            with contextlib.suppress(OSError):
+                if not stat.S_ISDIR(os.lstat(name, dir_fd=fd).st_mode):
+                    os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def merged(items: Iterable[Item]) -> list[Item]:
@@ -530,6 +712,14 @@ def part_from(data: object) -> Part:
     return Part(items, read_at, tuple(problems))
 
 
+def finite_float(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError
+    return float(value)
+
+
 def load(path: Path) -> Stored | None:
     try:
         raw = read_file(path, LIMIT)
@@ -539,13 +729,49 @@ def load(path: Path) -> Stored | None:
         if data["version"] != VERSION or not isinstance(data["maintainer"], str):
             raise ValueError
         search, listed, tasks = (part_from(data[name]) for name in ("search", "listed", "tasks"))
-        return Stored(data["maintainer"], search, listed, tasks)
+        collected_at = finite_float(data.get("collected_at"))
+        search_started_at = finite_float(data.get("search_started_at"))
+        tasks_started_at = finite_float(data.get("tasks_started_at"))
+        raw_gone = data.get("gone")
+        if raw_gone is not None and (
+            not isinstance(raw_gone, dict)
+            or not all(isinstance(k, str) and type(v) is int for k, v in raw_gone.items())
+        ):
+            raise ValueError
+        gone = {k.lower(): v for k, v in (raw_gone or {}).items()}
+        return Stored(
+            data["maintainer"],
+            search,
+            listed,
+            tasks,
+            collected_at,
+            gone,
+            search_started_at,
+            tasks_started_at,
+        )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError(f"{path}: unreadable list of what waits") from None
 
 
 def save(path: Path, stored: Stored) -> None:
-    replace_file(path, json.dumps({"version": VERSION, **asdict(stored)}) + "\n", durable=True)
+    data: dict[str, object] = {
+        "version": VERSION,
+        "maintainer": stored.maintainer,
+        "search": asdict(stored.search),
+        "listed": asdict(stored.listed),
+        "tasks": asdict(stored.tasks),
+        **({} if stored.collected_at is None else {"collected_at": stored.collected_at}),
+        **({"gone": dict(sorted(stored.gone.items()))} if stored.gone else {}),
+        **(
+            {}
+            if stored.search_started_at is None
+            else {"search_started_at": stored.search_started_at}
+        ),
+        **(
+            {} if stored.tasks_started_at is None else {"tasks_started_at": stored.tasks_started_at}
+        ),
+    }
+    replace_file(path, json.dumps(data) + "\n", durable=True)
 
 
 def utc_stamp(value: object) -> bool:

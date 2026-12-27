@@ -166,11 +166,11 @@ def token_for(slug: str, env: Mapping[str, str]) -> str:
     return env[key]
 
 
-def post(body: bytes, token: str) -> bytes:
+def post(body: bytes, token: str, *, timeout: float = TIMEOUT) -> bytes:
     headers = {"Authorization": f"bearer {token}", "User-Agent": "slimemold"}
     try:
         request = urllib.request.Request(URL, data=body, headers=headers)
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:  # noqa: S310
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             reply = bytes(response.read(MAX_REPLY_BYTES + 1))
             if len(reply) > MAX_REPLY_BYTES:
                 raise Unreachable("GitHub reply exceeds 16 MiB")

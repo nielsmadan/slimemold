@@ -645,7 +645,9 @@ def test_the_token_is_never_printed_or_remembered(
     world.pulls = (pull(checks="FAILURE"),)
     world.run()
     printed = capsys.readouterr()
-    kept = "".join(path.read_text(errors="replace") for path in world.state.iterdir())
+    kept = "".join(
+        path.read_text(errors="replace") for path in world.state.rglob("*") if path.is_file()
+    )
     assert "secret" not in printed.out + printed.err + kept
     assert len(world.dms) == 1
 

@@ -2277,7 +2277,39 @@ The names are optional. Put them in `waiting.toml` beside `poll.toml`, a file wr
 maintainer_names = ["Ada", "the maintainer"]
 ```
 
-Only `slimemold poll --apply` collects the list, because only the poll holds a GitHub token. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list at the next round after the maintainer has reviewed it or it was closed, and a task after it is done or lost the tag. The first-seen time goes with the item.
+`slimemold poll --apply` collects the list on every round, and `slimemold waiting collect` rebuilds it on demand; both need the poll's GitHub tokens. Each round sends one search per distinct token (one, unless repositories have tokens of their own), reads the task command of `work.toml` beside `poll.toml`, and stores the result as `waiting.json` in the clock state directory. `work` and the digest only read that file. A pull request leaves the list once the maintainer has reviewed it or it was closed, and a task once it is done or lost the tag. The first-seen time goes with the item.
+
+To rebuild the list at once instead of waiting for the next poll:
+
+```sh
+slimemold waiting refresh
+slimemold waiting collect
+```
+
+`slimemold waiting refresh` takes `--as-clock`, `--config` and `--state-dir`, needs no GitHub token, writes a request file into `waiting-requests` (mode `0700`) in the clock state directory and waits for a collection that started after the call. It prints one JSON object with `event: "waiting-refresh"` within 30 seconds:
+
+- `status: "refreshed"` (exit `0`), with `refreshed_at` (UTC, `Z`), `complete` and `problems` as in `work --json`. A failed GitHub read still returns `refreshed` with `complete: false` and the reason in `problems` as long as `waiting.json` was written.
+- `status: "pending"` (exit `1`) with `reason: "not-picked-up"` (no service took the request within 12 seconds) or `"still-running"`.
+- `status: "refused"` (exit `1`) with `reason: "not-configured"` when the poll is off.
+- `status: "error"` (exit `1`) with `error`. Wrong arguments exit `2`.
+
+`slimemold waiting collect` takes the same flags, needs the same GitHub tokens in its environment as `slimemold poll`, and prints one JSON object (`event: "waiting-collect"`). It runs one collector at a time (sharing `waiting-collect.lock`), clears `waiting-requests` before starting, reads the review-request search, the task command and each watched repository that currently has a pull request on the list (in parallel, a few at a time), leaves `pulls.json`, `poll.json` and every other poll state untouched, sends nothing to anyone, and ends snoozes by the poll's rules. Where a watched repository was just read directly, that reading overrides a lagging search index and an older row in `pulls.json` (and an overlapping poll that read the repository earlier will not bring the removed row back). Someone with tokens in their shell can run `waiting collect` directly.
+
+For callers without GitHub tokens (such as a web view calling `waiting refresh`), keep a small loop running under your service manager (for example a launchd agent or a systemd user service) that watches `waiting-requests`, loads the tokens and runs `waiting collect`:
+
+```sh
+#!/bin/sh
+REQ="${XDG_STATE_HOME:-$HOME/.local/state}/slimemold/clock/waiting-requests"
+mkdir -p -m 700 "$REQ"
+while :; do
+  if [ -n "$(find "$REQ" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+    your-token-wrapper slimemold waiting collect --as-clock >/dev/null || true
+  fi
+  sleep 1
+done
+```
+
+`slimemold poll --apply` also creates `waiting-requests` (mode `0700`) so a service can watch it before the first request. A folder trigger (such as launchd `WatchPaths`) works too, though a request can be answered `not-picked-up` because such a trigger may start later than the 12 seconds.
 
 `complete` is `false`, with the reason in `problems`, when the list may lack something: the search failed, was answered in part or found more than its 100 oldest; the task list, the names, the pull request list or the snoozed list could not be read; a repository of `poll.toml` is missing from the pull request list, or was not read in full within 20 minutes; the last successful read is more than 20 minutes old; nothing has been collected yet; or the poll is off. A failed read keeps what the last one found; where one of several tokens fails, the list holds what the others returned. An empty list with `complete` `false` does not mean that nothing waits.
 
@@ -2292,7 +2324,7 @@ Both commands accept `--as-clock`, `--config` and `--state-dir`, share `waiting.
 
 Snoozes are stored in `waiting-snoozes.json` in the clock state directory, apart from `waiting.json`. Active snoozes move from `items` into `snoozed` (each entry carrying the item's fields plus `until` and `snoozed_at`), after tasks linked to a listed pull request have already been hidden. A snooze ends by itself when `until` has passed, when the item's `since` or `reason` has changed, or when the item has left the list; changes and departures are judged only on parts that were read in full, so a failed or cut read never ends a snooze. `slimemold poll --apply` clears ended snoozes from `waiting-snoozes.json`, while `work` and the digest only judge and never write. Each snooze, undo and automatic end (`expired`, `changed`, `left`) is recorded in run history. If `waiting-snoozes.json` cannot be read, `work --json` keeps all items in `items`, leaves `snoozed` empty, adds a problem and sets `complete` to `false`. Damaged JSON is treated as empty by `snooze`, `unsnooze` and the poll and replaced on the next write; a newer version or an unopenable file is left untouched and returns `error`.
 
-To go back to an older build there is nothing to remove or change: it opens none of `waiting.toml`, `waiting.json` or `waiting-snoozes.json`. A digest saved before the change is sent with the text it has.
+To go back to an older build there is nothing to remove or change: it ignores the extra fields in `waiting.json`, `pulls.json` is unchanged, and an older build opens none of `waiting.toml`, `waiting-snoozes.json` or `waiting-requests`. A digest saved before the change is sent with the text it has.
 
 ## At the terminal
 
@@ -2306,6 +2338,8 @@ slimemold attach lead-a     # attach to that session's tmux session, starting th
 slimemold attach lead-a --fork  # attach to a copy of it, and leave the agent to its work
 slimemold attach lead-a --side --topic "backups"  # open a fresh side session beside it
 slimemold attach            # pick one from a list that narrows as you type
+slimemold waiting refresh  # ask for a fresh waiting list and wait for the result
+slimemold waiting collect  # rebuild the waiting list from GitHub and the task source
 slimemold waiting snooze owner/project#12 --until 2026-12-26T08:00:00Z  # put off a waiting item
 slimemold waiting unsnooze owner/project#12  # bring back a snoozed waiting item
 ```
