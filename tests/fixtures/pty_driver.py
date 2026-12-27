@@ -137,7 +137,7 @@ class Driver:
         except BaseException as exc:  # noqa: BLE001
             self.error = exc
 
-    def pump(self, wait: float = 0.05) -> None:
+    def pump(self, wait: float = 0.05) -> bool:
         ready, _, _ = select.select([self.master], [], [], wait)
         if ready:
             data = os.read(self.master, 65536)
@@ -147,6 +147,7 @@ class Driver:
             ready_text = self.unfed[: cut.start()] if cut else self.unfed
             self.unfed = self.unfed[len(ready_text) :]
             self.screen.feed(ready_text)
+        return bool(ready)
 
     def until(self, check: Callable[[], bool]) -> None:
         deadline = time.monotonic() + DEADLINE
@@ -166,7 +167,8 @@ class Driver:
         while self.thread.is_alive():
             assert time.monotonic() < deadline, f"timed out; screen:\n{self.screen.text()}"
             self.pump()
-        self.pump(0.1)
+        while self.pump(0.1):
+            assert time.monotonic() < deadline, "the output does not end"
         if self.error is not None:
             raise self.error
         return self.result
