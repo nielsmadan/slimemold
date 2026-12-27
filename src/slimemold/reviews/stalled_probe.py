@@ -81,7 +81,10 @@ class Evidence:
             return poll_stalled.Session(terminal.UNKNOWN)
         since = self.idle_since(native)
         return poll_stalled.Session(
-            "idle" if since is not None else terminal.UNKNOWN, since, present=True
+            "idle" if since is not None else terminal.UNKNOWN,
+            since,
+            present=True,
+            session_id=binding.session_id,
         )
 
     def busy_owners(self, snapshot: Snapshot, hours: int) -> frozenset[str]:
