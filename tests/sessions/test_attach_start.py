@@ -1044,3 +1044,83 @@ def test_attach_still_refuses_when_an_only_idle_restart_notice_was_issued(
     assert attach(desk, "alder") == attach_start.REFUSED
     assert "scheduled restart" in capsys.readouterr().err
     assert desk.execs == []
+
+
+ROUTING = (
+    'list_command = ["/bin/true"]\narea_field = "area"\n'
+    'triage_recipient = "birch"\nallowed_tags = []\n[recipients]\n'
+)
+
+
+def routes(desk: Desk, **projects: str) -> None:
+    (desk.installed.home / ".config/slimemold/tasks.toml").write_text(
+        ROUTING + "".join(f"{project} = {agent!r}\n" for project, agent in projects.items())
+    )
+
+
+def test_a_fork_of_a_project_names_the_agent_it_routes_to(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes(desk, forge="birch")
+    main(["attach", "forge", "--fork"])
+    [(agent, _, _, _, new)] = forked
+    assert (agent, new) == ("birch", False)
+    assert capsys.readouterr().err == ("slimemold attach: project 'forge' goes to agent 'birch'\n")
+
+
+def test_a_fork_takes_the_agent_name_over_a_project_of_the_same_name(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes(desk, birch="alder")
+    main(["attach", "birch", "--fork"])
+    [(agent, _, _, _, _)] = forked
+    assert agent == "birch"
+    assert capsys.readouterr().err == ""
+
+
+def test_a_fork_of_an_unknown_name_names_its_closest_names(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes(desk, widgets="birch", widgy="birch", widgit="birch", widgery="birch")
+    assert main(["attach", "widgat", "--fork"]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no fork of widgat: it is not a configured agent, "
+        "and only those can be forked by name; close names: widgit, widgets, widgy\n"
+    )
+    assert forked == []
+
+
+def test_a_fork_of_an_unknown_name_without_a_routing_file_fails_as_today(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["attach", "nobody", "--fork"]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no fork of nobody: it is not a configured agent, "
+        "and only those can be forked by name\n"
+    )
+    assert forked == []
+
+
+def test_a_fork_of_an_unknown_name_says_a_routing_that_cannot_be_read(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    (desk.installed.home / ".config/slimemold/tasks.toml").write_text("not [toml\n")
+    assert main(["attach", "aldr", "--fork"]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no fork of aldr: it is not a configured agent, "
+        "and only those can be forked by name; close names: alder; "
+        "the project routing in tasks.toml could not be read\n"
+    )
+    assert forked == []
+
+
+def test_a_fork_of_a_project_without_a_configured_agent_names_the_agent(
+    desk: Desk, forked: list[Asked], capsys: pytest.CaptureFixture[str]
+) -> None:
+    routes(desk, ghostly="nobody")
+    assert main(["attach", "ghostly", "--fork"]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no fork of ghostly: project 'ghostly' goes to agent 'nobody', "
+        "which is not a configured agent\n"
+    )
+    assert forked == []
