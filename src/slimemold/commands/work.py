@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 import sys
@@ -13,12 +14,9 @@ from slimemold.commands import common as _common
 from slimemold.commands import poll as _poll
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import lock as alerts_lock
-from slimemold.reviews import (
-    waiting,
-    work,
-)
+from slimemold.reviews import waiting, work
 from slimemold.reviews.poll import load_settings as load_poll
-from slimemold.runtime.events import STDOUT, printable, stamp
+from slimemold.runtime.events import STDOUT, Sink, printable, stamp
 from slimemold.runtime.layout import load_agents
 from slimemold.runtime.store import (
     FINISH_WAIT,
@@ -26,6 +24,7 @@ from slimemold.runtime.store import (
     STORE_ERRORS,
     record_observation,
 )
+from slimemold.scheduler.clock_io import Services
 from slimemold.sessions import terminal
 
 
@@ -38,7 +37,7 @@ def parse_rfc3339_offset(value: str) -> datetime:
 
 def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     parser = commands.add_parser(
-        "waiting", help="put off or bring back items waiting for the maintainer"
+        "waiting", help="refresh, put off or bring back items waiting for the maintainer"
     )
     actions = parser.add_subparsers(dest="waiting_command", required=True)
     snooze = actions.add_parser(
@@ -53,7 +52,13 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
     unsnooze = actions.add_parser("unsnooze", help="bring back a snoozed item")
     unsnooze.add_argument("key", help="item key from the waiting list")
-    for command in (snooze, unsnooze):
+    refresh = actions.add_parser(
+        "refresh", help="request a fresh waiting list and wait for the result"
+    )
+    collect = actions.add_parser(
+        "collect", help="rebuild the waiting list from GitHub and the task source"
+    )
+    for command in (snooze, unsnooze, refresh, collect):
         command.add_argument(
             "--as-clock", action="store_true", help="use the clock's own config and state"
         )
@@ -202,8 +207,172 @@ def run_waiting_unsnooze(args: argparse.Namespace) -> int:
     return 0
 
 
+def collector_running(state: Path) -> bool:
+    try:
+        fd = os.open(state / waiting.COLLECT_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+def waiting_json(event: str, status: str, now: int, **extra: object) -> int:
+    STDOUT.write(stamp({"event": event, "status": status, **extra}, now))
+    return 0 if status in ("refreshed", "collected", "busy") else 1
+
+
+def load_waiting_quiet(path: Path) -> waiting.Stored | None:
+    try:
+        return waiting.load(path)
+    except ValueError:
+        return None
+
+
+def waiting_status_json(
+    event: str, status: str, config: Path, state: Path, refreshed_epoch: int
+) -> int:
+    now = int(time.time())
+    doc = waiting.current(config, state, now)
+    if doc is None:
+        return waiting_json(event, "refused", now, reason="not-configured")
+    return waiting_json(
+        event,
+        status,
+        now,
+        refreshed_at=waiting.moment(refreshed_epoch),
+        complete=doc["complete"],
+        problems=doc["problems"],
+    )
+
+
+def refresh_done(config: Path, state: Path, maintainer: str, requested_at: float) -> int | None:
+    stored = load_waiting_quiet(state / waiting.NAME)
+    if (
+        stored is None
+        or stored.maintainer != maintainer
+        or stored.collected_at is None
+        or stored.collected_at < requested_at
+    ):
+        return None
+    return waiting_status_json(
+        "waiting-refresh", "refreshed", config, state, int(stored.collected_at)
+    )
+
+
+def wait_for_refresh(
+    config: Path, state: Path, maintainer: str, req_path: Path, requested_at: float
+) -> int:
+    deadline = time.monotonic() + waiting.REFRESH_TIMEOUT
+    idle_since: float | None = None
+    while True:
+        try:
+            if (code := refresh_done(config, state, maintainer, requested_at)) is not None:
+                return code
+            queued, running = req_path.exists(), collector_running(state)
+            if not queued and not running:
+                code = refresh_done(config, state, maintainer, requested_at)
+                return (
+                    code
+                    if code is not None
+                    else waiting_json(
+                        "waiting-refresh",
+                        "error",
+                        int(time.time()),
+                        error="collector ended without updating the waiting list",
+                    )
+                )
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                req_path.unlink(missing_ok=True)
+            return waiting_json("waiting-refresh", "error", int(time.time()), error=printable(exc))
+        mono = time.monotonic()
+        idle_since = (
+            (mono if idle_since is None else idle_since) if (queued and not running) else None
+        )
+        remaining = deadline - mono
+        if (idle_since is not None and mono - idle_since >= waiting.PICKUP_TIMEOUT) or (
+            remaining <= 0
+        ):
+            reason = "not-picked-up" if (queued and not running) else "still-running"
+            if reason == "not-picked-up":
+                with contextlib.suppress(OSError):
+                    req_path.unlink(missing_ok=True)
+            return waiting_json("waiting-refresh", "pending", int(time.time()), reason=reason)
+        time.sleep(min(waiting.REFRESH_POLL, remaining))
+
+
+def run_waiting_refresh(args: argparse.Namespace) -> int:
+    try:
+        paths = _common.clock_paths(args)
+        config = args.config or paths.config_home / "slimemold/poll.toml"
+        settings = load_poll(config)
+        if settings is None:
+            return waiting_json(
+                "waiting-refresh", "refused", int(time.time()), reason="not-configured"
+            )
+        requested_at = time.time()
+        req_path = waiting.write_request(waiting.ensure_requests_dir(paths.state_dir), requested_at)
+    except (OSError, ValueError, RecursionError) as exc:
+        return waiting_json("waiting-refresh", "error", int(time.time()), error=printable(exc))
+    return wait_for_refresh(config, paths.state_dir, settings.maintainer, req_path, requested_at)
+
+
+def run_waiting_collect(args: argparse.Namespace) -> int:
+    try:
+        paths = _common.clock_paths(args)
+        if args.as_clock:
+            with contextlib.suppress(OSError, ValueError):
+                paths = _common.installed_paths(paths) or paths
+        state = paths.state_dir
+        config = args.config or paths.config_home / "slimemold/poll.toml"
+        req_dir = waiting.ensure_requests_dir(state)
+        lock = alerts_lock(state / waiting.COLLECT_LOCK, wait=waiting.COLLECT_LOCK_WAIT)
+    except BlockingIOError:
+        return waiting_json("waiting-collect", "busy", int(time.time()))
+    except (OSError, ValueError) as exc:
+        return waiting_json("waiting-collect", "error", int(time.time()), error=printable(exc))
+
+    def record_ended(row: Mapping[str, object], _trigger: str | None = None) -> None:
+        if row.get("event") == "waiting-snooze":
+            note_waiting_history(state, int(time.time()), row)
+
+    with lock:
+        try:
+            waiting.drain_requests(req_dir)
+            started_at = time.time()
+            settings = load_poll(config)
+            if settings is None:
+                return waiting_json(
+                    "waiting-collect", "refused", int(time.time()), reason="not-configured"
+                )
+            deadline = time.monotonic() + waiting.COLLECT_DEADLINE
+            delivery = _common.PollDelivery(
+                settings, Services(paths.env), (), paths, args.as_clock, []
+            )
+            _poll.collect_waiting(
+                config,
+                delivery,
+                Sink(emit=lambda _line: None, record=record_ended),
+                deadline,
+                started_at=started_at,
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            return waiting_json("waiting-collect", "error", int(time.time()), error=printable(exc))
+    return waiting_status_json("waiting-collect", "collected", config, state, int(started_at))
+
+
 def run_waiting(args: argparse.Namespace) -> int:
-    commands = {"snooze": run_waiting_snooze, "unsnooze": run_waiting_unsnooze}
+    commands = {
+        "snooze": run_waiting_snooze,
+        "unsnooze": run_waiting_unsnooze,
+        "refresh": run_waiting_refresh,
+        "collect": run_waiting_collect,
+    }
     return commands[args.waiting_command](args)
 
 

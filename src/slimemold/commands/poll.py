@@ -1,13 +1,15 @@
 import argparse
+import concurrent.futures
 import contextlib
 import json
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
@@ -23,6 +25,7 @@ from slimemold.diagnostics.digest import (
 )
 from slimemold.reviews import claims as pull_claims
 from slimemold.reviews import (
+    github,
     poll_memory,
     poll_updates,
     poll_worker,
@@ -33,6 +36,7 @@ from slimemold.reviews import (
     updates,
     waiting,
 )
+from slimemold.reviews import poll as _poll_model
 from slimemold.reviews.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.reviews.github import (
     Requests,
@@ -42,9 +46,8 @@ from slimemold.reviews.github import (
     review_requests,
     token_for,
 )
-from slimemold.reviews.poll import Repo as PollRepo
-from slimemold.reviews.poll import Settings as PollSettings
 from slimemold.reviews.poll import (
+    ReadDeadline,
     Snapshot,
     describe,
     resolve_cancelled,
@@ -52,6 +55,8 @@ from slimemold.reviews.poll import (
     survey,
     watched,
 )
+from slimemold.reviews.poll import Repo as PollRepo
+from slimemold.reviews.poll import Settings as PollSettings
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.reviews.poll_memory import Reader, advance
 from slimemold.runtime.events import STDOUT, Sink, printable, stamp
@@ -349,6 +354,12 @@ def run_poll_job(
     if settings is None:
         sink.write(stamp({"event": "poll", "status": "disabled"}, time.time()))
         return 0
+    requests_failed = False
+    try:
+        waiting.ensure_requests_dir(paths.state_dir)
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "waiting-error", exc)
+        requests_failed = True
     jobs: Sequence[Job] = ()
     recipients = None
     if policy is not None or sync.exists():
@@ -382,19 +393,24 @@ def run_poll_job(
     owners_failed = _poll_rounds.run_owner_rounds(
         config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
-    return int(bool(result) or waiting_failed or idle_failed or stale_failed or owners_failed)
+    return int(
+        bool(result)
+        or requests_failed
+        or waiting_failed
+        or idle_failed
+        or stale_failed
+        or owners_failed
+    )
 
 
 def waiting_round(
     config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
 ) -> bool:
-    state = delivery.paths.state_dir
     if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
         sink.write(stamp({"event": "poll", "status": "waiting-skipped"}, time.time()))
         return False
     try:
-        with alerts_lock(state / waiting.LOCK):
-            return collect_waiting(config, delivery, sink, deadline)
+        return collect_waiting(config, delivery, sink, deadline)
     except BlockingIOError:
         return False
     except Exception as exc:  # noqa: BLE001
@@ -404,44 +420,255 @@ def waiting_round(
         return True
 
 
-def collect_waiting(
-    config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
-) -> bool:
-    settings, paths = delivery.settings, delivery.paths
-    path = paths.state_dir / waiting.NAME
-    try:
-        before = waiting.load(path)
-    except ValueError as exc:
-        _poll_rounds.update_error(sink, "waiting-unread", exc)
-        before = None
-    if before is None or before.maintainer != settings.maintainer:
-        before = waiting.Stored(settings.maintainer)
-    now = int(time.time())
+FreshReads = tuple[Mapping[str, Snapshot], Mapping[str, int], frozenset[str]]
+
+
+def bounded_send(deadline: float) -> Callable[[bytes, str], bytes]:
+    def send(body: bytes, token: str) -> bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unreachable("out of time")
+        return github.post(body, token, timeout=min(GITHUB_TIMEOUT, max(0.5, remaining)))
+
+    return send
+
+
+def fetch_search(
+    settings: PollSettings, sink: Sink, deadline: float, *, guard: float
+) -> tuple[list[Requests], bool, bool]:
     tokens, missing = waiting.search_tokens(settings, os.environ)
     answers: list[Requests] = []
     bad, unanswered = False, bool(missing)
+    extra: dict[str, Any] = (
+        {"send": bounded_send(deadline)} if review_requests is github.review_requests else {}
+    )
     for token in tokens:
-        if time.monotonic() + GITHUB_TIMEOUT + task_list.SECONDS > deadline:
+        if time.monotonic() + guard > deadline:
             unanswered = True
             break
         try:
-            answers.append(review_requests(settings.maintainer, token))
+            answers.append(review_requests(settings.maintainer, token, **extra))
         except (Unreachable, ValueError) as exc:
             _poll_rounds.update_error(sink, "waiting-search-failed", exc)
             unanswered, bad = True, bad or isinstance(exc, ValueError)
-    listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
-    search = waiting.search_part(
-        answers,
-        failed=unanswered,
-        before=before.search,
+    return answers, bad, unanswered
+
+
+def fetch_waiting_repos(
+    settings: PollSettings, state: Path, deadline: float, *, extra_keys: Iterable[str] = ()
+) -> FreshReads:
+    before, pulls, memory = None, {}, None
+    with contextlib.suppress(ValueError):
+        before = waiting.load(state / waiting.NAME)
+    with contextlib.suppress(OSError, ValueError):
+        pulls = pull_list.load(state / pull_list.NAME, settings.dev) or {}
+    with contextlib.suppress(OSError, ValueError):
+        memory = poll_memory.load(state / poll_memory.NAME)
+    if before is None or before.maintainer != settings.maintainer:
+        before = waiting.Stored(settings.maintainer)
+    repos = waiting.target_repos(settings, before, pulls, extra_keys=extra_keys)
+    if not repos:
+        return {}, {}, frozenset()
+
+    def read_one(repo: PollRepo, token: str) -> tuple[int, Snapshot]:
+        if time.monotonic() >= deadline:
+            raise Unreachable("out of time")
+        started = int(time.time())
+        extra: dict[str, object] = {"send": bounded_send(deadline)} if fetch is github.fetch else {}
+        snap = judging(repo, fetch)(
+            repo.slug, token, expired=lambda: time.monotonic() >= deadline, listing=True, **extra
+        )
+        cancelled = (
+            memory.repos[repo.slug].cancelled
+            if memory and repo.slug in memory.repos
+            else frozenset()
+        )
+        return started, resolve_cancelled(snap, cancelled)[0]
+
+    snapshots, read_at, failed = {}, {}, set()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=waiting.COLLECT_WORKERS)
+    try:
+        futures: dict[concurrent.futures.Future[tuple[int, Snapshot]], PollRepo] = {}
+        for repo in repos:
+            try:
+                futures[executor.submit(read_one, repo, token_for(repo.slug, os.environ))] = repo
+            except ValueError:
+                failed.add(repo.slug)
+        done, _ = concurrent.futures.wait(futures, timeout=max(0.0, deadline - time.monotonic()))
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+    for fut, repo in futures.items():
+        try:
+            if fut not in done:
+                raise ReadDeadline
+            read_at[repo.slug], snapshots[repo.slug] = fut.result()
+        except (Unreachable, ValueError, ReadDeadline):
+            failed.add(repo.slug)
+    return snapshots, read_at, frozenset(failed)
+
+
+def overlaid_pulls(
+    settings: PollSettings, state: Path, now: int, fresh: FreshReads
+) -> tuple[
+    waiting.Part,
+    dict[str, pull_list.Entry],
+    Mapping[str, pull_list.Entry],
+    set[str],
+    set[str],
+    dict[str, Snapshot],
+]:
+    snapshots, read_at, failed = fresh
+    stored, memory = None, None
+    with contextlib.suppress(OSError, ValueError):
+        stored = pull_list.load(state / pull_list.NAME, settings.dev)
+    if stored is None and not snapshots:
+        return waiting.Part(problems=(waiting.PULLS_UNREAD,)), {}, {}, set(), set(), {}
+    disk_pulls: Mapping[str, pull_list.Entry] = stored or {}
+    base = dict(disk_pulls)
+    try:
+        claims, targets, _ = poll_claim_inputs(settings, state)
+        memory = poll_memory.load(state / poll_memory.NAME)
+    except (OSError, ValueError):
+        claims, targets = {}, {}
+    seen = {
+        repo.slug: _poll_model.with_claims(
+            memory.repos.get(repo.slug, _poll_model.RepoMemory())
+            if memory
+            else _poll_model.RepoMemory(),
+            claims.get(repo.slug, {}),
+        ).pulls
+        for repo in settings.repos
+    }
+    reading = pull_list.Reading(
+        settings=settings,
+        seen=seen,
+        claims=claims,
+        finding_targets=targets or {},
+        snapshots=snapshots,
+        read_at=read_at,
+        label=None,
         now=now,
-        context=(settings, pulls),
     )
-    search = replace(search, items=waiting.owned(search.items, settings, pulls))
-    tasks = waiting.read_tasks(config.parent, paths.env, before.tasks, now)
-    stored = waiting.Stored(settings.maintainer, search, listed, tasks)
-    waiting.save(path, stored)
-    clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)
+    newer_on_disk = {
+        slug
+        for slug, snap_at in read_at.items()
+        if (entry := disk_pulls.get(slug)) is not None
+        and entry.read_at is not None
+        and entry.read_at > snap_at
+    }
+    usable = {
+        slug for slug, snap in snapshots.items() if snap.has_listing and slug not in newer_on_disk
+    }
+    before_listed = {
+        i.key.lower()
+        for i in waiting.listed_items(settings, base)
+        if i.key.partition("#")[0] in usable
+    }
+    for repo in settings.repos:
+        if repo.slug in usable:
+            base[repo.slug] = pull_list.entry(
+                reading, repo, snapshots[repo.slug], base.get(repo.slug)
+            )
+        elif (
+            (
+                repo.slug in failed
+                or (repo.slug in snapshots and not snapshots[repo.slug].has_listing)
+            )
+            and repo.slug not in newer_on_disk
+            and repo.slug in base
+        ):
+            base[repo.slug] = replace(base[repo.slug], complete=False)
+    part = (
+        waiting.Part(waiting.listed_items(settings, base), None, (waiting.PULLS_UNREAD,))
+        if stored is None and len(base) < len(settings.repos)
+        else waiting.listed_part(settings, base, now)
+    )
+    lag_snaps = {slug: snap for slug, snap in snapshots.items() if slug not in newer_on_disk}
+    return part, base, disk_pulls, before_listed, usable, lag_snaps
+
+
+def collect_waiting(
+    config: Path,
+    delivery: _common.PollDelivery,
+    sink: Sink,
+    deadline: float,
+    *,
+    started_at: float | None = None,
+) -> bool:
+    settings, paths = delivery.settings, delivery.paths
+    path = paths.state_dir / waiting.NAME
+    prior = None
+    with contextlib.suppress(ValueError):
+        prior = waiting.load(path)
+    prior_tasks = (
+        prior.tasks if prior and prior.maintainer == settings.maintainer else waiting.Part()
+    )
+    guard = GITHUB_TIMEOUT + task_list.SECONDS if started_at is None else 0.5
+    answers, bad, unanswered = fetch_search(settings, sink, deadline, guard=guard)
+    tasks = waiting.read_tasks(config.parent, paths.env, prior_tasks, int(time.time()))
+    fresh: FreshReads | None = None
+    if started_at is not None:
+        search_keys = (waiting.ref(f.repo, f.number) for a in answers for f in a.found)
+        fresh = fetch_waiting_repos(settings, paths.state_dir, deadline, extra_keys=search_keys)
+    waiting_lock = (
+        alerts_lock(paths.state_dir / waiting.LOCK)
+        if started_at is None
+        else alerts_lock(paths.state_dir / waiting.LOCK, wait=waiting.LOCK_WAIT)
+    )
+    with waiting_lock:
+        try:
+            before = waiting.load(path)
+        except ValueError as exc:
+            _poll_rounds.update_error(sink, "waiting-unread", exc)
+            before = None
+        if before is None or before.maintainer != settings.maintainer:
+            before = waiting.Stored(settings.maintainer)
+        now = int(time.time())
+        snapshots, read_at, _ = fresh or ({}, {}, frozenset())
+        if fresh is None:
+            listed, pulls = waiting.read_listed(settings, paths.state_dir / pull_list.NAME, now)
+            disk_pulls: Mapping[str, pull_list.Entry] = pulls
+            before_listed: set[str] = set()
+            usable: set[str] = set()
+            lag_snaps: dict[str, Snapshot] = {}
+        else:
+            listed, pulls, disk_pulls, before_listed, usable, lag_snaps = overlaid_pulls(
+                settings, paths.state_dir, now, fresh
+            )
+        search = waiting.search_part(
+            answers, failed=unanswered, before=before.search, now=now, context=(settings, pulls)
+        )
+        search = waiting.drop_lagging(
+            replace(search, items=waiting.owned(search.items, settings, pulls)),
+            lag_snaps,
+            settings.maintainer,
+        )
+        gone = waiting.prune_gone(before.gone, settings, disk_pulls)
+        read_low = {s.lower(): s for s in usable if not snapshots[s].truncated}
+        had = {
+            i.key.lower()
+            for i in (*before.search.items, *before.listed.items)
+            if i.kind == waiting.PULL
+        } | before_listed
+        after = {i.key.lower() for i in (*search.items, *listed.items)}
+        for key in after:
+            if key.partition("#")[0] in read_low:
+                gone.pop(key, None)
+        for key in had - after:
+            if (slug := read_low.get(key.partition("#")[0])) is not None:
+                gone[key] = read_at[slug]
+        listed = waiting.without_gone(listed, gone)
+        search = waiting.without_gone(search, gone, check_since=True)
+        stored = waiting.Stored(
+            settings.maintainer,
+            search,
+            listed,
+            tasks,
+            before.collected_at if started_at is None else started_at,
+            gone,
+        )
+        waiting.save(path, stored)
+        clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)
     return bad
 
 
