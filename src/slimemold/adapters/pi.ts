@@ -208,15 +208,18 @@ type JoinReply = {
   status?: string;
   participant?: { handle?: string; kind?: string; route?: string };
   error?: { code?: string };
+  requested_route?: string;
 };
 
-async function joinCallboard(pi: ExtensionAPI, handle: string, session: string) {
+async function joinCallboard(
+  pi: ExtensionAPI, handle: string, session: string, claim = ['--native-session', session],
+): Promise<string> {
   const failed = (reason: string) => `Automatic registration ${reason}. Tell the dispatcher.`;
   let code: number;
   let stdout: string;
   try {
     ({ code, stdout } = await pi.exec(
-      'callboard', ['join', handle, '--native-session', session, '--json'], { timeout: 8000 },
+      'callboard', ['join', handle, ...claim, '--json'], { timeout: 8000 },
     ));
   } catch {
     return failed('could not run Callboard');
@@ -231,6 +234,11 @@ async function joinCallboard(pi: ExtensionAPI, handle: string, session: string) 
     return `This session joined as \`${handle}\`. Wait for the startup challenge.`;
   }
   const error = reply?.schema_version === 1 && reply.status === 'error' ? reply.error?.code : undefined;
+  // The refusal names our route only after Callboard matched it to this process, so another
+  // extension joined this very session first. A plain join moves it to its handle.
+  if (claim.length && error === 'handle_taken' && reply?.requested_route === session) {
+    return joinCallboard(pi, handle, session, []);
+  }
   if (code === 2 && error === 'usage') {
     return failed('failed because this Callboard CLI rejected --native-session');
   }
