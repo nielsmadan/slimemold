@@ -207,7 +207,7 @@ def unstartable(commit: Mapping[str, object]) -> bool:
 
 
 def from_a_tag_push(suite: Mapping[str, object]) -> bool:
-    # GitHub leaves runs of other events, such as workflow_dispatch, out of a commit's checks.
+    # GitHub leaves some events, such as workflow_dispatch, out of a commit's checks.
     branch, run = suite.get("branch"), suite["workflowRun"]
     return (
         isinstance(branch, dict)
