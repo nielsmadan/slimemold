@@ -1186,7 +1186,7 @@ def test_newer_task_snapshot_survives_old_poll(
     waits.poll()
     read = waiting.read_tasks
 
-    def overlap(*args: Any) -> waiting.Part:
+    def overlap(*args: Any) -> waiting.TaskRead:
         old = read(*args)
         monkeypatch.setattr(waiting, "read_tasks", read)
         waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
@@ -1243,10 +1243,10 @@ def test_failed_older_search_and_task_reads_do_not_clobber_newer_results(
         monkeypatch.setattr(waiting, "read_tasks", fail_old_tasks)
         raise Unreachable("older search failed")
 
-    def fail_old_tasks(_dir: Path, _env: Any, before: waiting.Part, _now: int) -> waiting.Part:
+    def fail_old_tasks(_dir: Path, _env: Any, now: int) -> waiting.TaskRead:
         monkeypatch.setattr(waiting, "read_tasks", real_tasks)
         waits.clock = NOW + 21
-        return replace(before, problems=(waiting.TASKS_UNREAD,))
+        return waiting.TaskRead(now, failed=True)
 
     monkeypatch.setattr(_cmd_poll, "review_requests", fail_old_search)
     waits.poll(at=NOW + 10)
@@ -1279,7 +1279,7 @@ def test_later_starter_saving_last_wins_for_search_tasks_and_collected_at_monoto
         monkeypatch.setattr(time, "time", lambda: float(NOW + 20))
         return newer
 
-    def task_overlap(*args: Any) -> waiting.Part:
+    def task_overlap(*args: Any) -> waiting.TaskRead:
         monkeypatch.setattr(waiting, "read_tasks", real_tasks)
         waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
         return real_tasks(*args)
@@ -1374,8 +1374,13 @@ def test_same_second_unchanged_pulls_entry_lets_direct_read_win(
     assert keys(waits.shown(capsys, at=NOW + 10)) == []
 
 
+@pytest.mark.parametrize(("poll_at", "direct_at"), [(11, 14), (10.2, 10.8)])
 def test_direct_read_after_a_kept_newer_search_still_drops_the_merged_one(
-    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    waits: Waits,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    poll_at: float,
+    direct_at: float,
 ) -> None:
     waits.answer = Requests((requested(10, ago=HOUR, repo="o/project"),))
     waits.poll(at=NOW)
@@ -1384,9 +1389,9 @@ def test_direct_read_after_a_kept_newer_search_still_drops_the_merged_one(
     def overlap(reviewer: str, token: str) -> Requests:
         old = waits.search(reviewer, token)
         monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
-        monkeypatch.setattr(time, "time", lambda: float(NOW + 11))
-        waits.poll(at=NOW + 11)
-        monkeypatch.setattr(time, "time", lambda: float(NOW + 14))
+        monkeypatch.setattr(time, "time", lambda: NOW + poll_at)
+        waits.poll(at=int(NOW + poll_at))
+        monkeypatch.setattr(time, "time", lambda: NOW + direct_at)
         return old
 
     bind_direct(waits, {"o/project": listed_snap()})
@@ -1414,3 +1419,65 @@ def test_a_start_from_the_future_does_not_block_later_reads(
     assert stored.collected_at == float(NOW)
     assert stored.search_started_at == float(NOW)
     assert stored.tasks_started_at == float(NOW)
+
+
+def test_a_failed_task_read_that_started_later_keeps_the_newest_saved_tasks(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll()
+    real_tasks = waiting.read_tasks
+
+    def overlap(reviewer: str, token: str) -> Requests:
+        monkeypatch.setattr(_cmd_poll, "review_requests", waits.search)
+        waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+        bind_direct(waits, {})
+        assert collect_cmd(waits, capsys, at=NOW + 20)[0] == 0
+        monkeypatch.setattr(waiting, "read_tasks", failing)
+        waits.clock = NOW + 21
+        return waits.search(reviewer, token)
+
+    def failing(_dir: Path, _env: Any, now: int) -> waiting.TaskRead:
+        monkeypatch.setattr(waiting, "read_tasks", real_tasks)
+        return waiting.TaskRead(now, failed=True)
+
+    monkeypatch.setattr(_cmd_poll, "review_requests", overlap)
+    waits.poll(at=NOW + 10)
+    shown = waits.shown(capsys, at=NOW + 22)
+    assert keys(shown) == ["P-2"]
+    assert shown["complete"] is False
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.tasks.problems == (waiting.TASKS_UNREAD,)
+    assert stored.tasks_started_at == float(NOW + 20)
+
+
+def test_a_failed_read_does_not_block_a_good_one_that_started_before_it(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.answer = Requests((requested(40, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll()
+    real_tasks = waiting.read_tasks
+
+    def failing_search(_reviewer: str, _token: str) -> Requests:
+        raise Unreachable("later search failed")
+
+    def failing_tasks(_dir: Path, _env: Any, now: int) -> waiting.TaskRead:
+        return waiting.TaskRead(now, failed=True)
+
+    def overlap(*args: Any) -> waiting.TaskRead:
+        good = real_tasks(*args)
+        monkeypatch.setattr(waiting, "read_tasks", failing_tasks)
+        monkeypatch.setattr(_cmd_poll, "review_requests", failing_search)
+        waits.poll(at=NOW + 20)
+        waits.clock = NOW + 21
+        return good
+
+    waits.answer = Requests((requested(41, ago=HOUR, repo="other/unwatched"),))
+    waits.fleet.tasks(task(2, who="lead", tags=("for-keeper",)))
+    monkeypatch.setattr(waiting, "read_tasks", overlap)
+    waits.poll(at=NOW + 10)
+    shown = waits.shown(capsys, at=NOW + 22)
+    assert keys(shown) == ["other/unwatched#41", "P-2"]
+    assert shown["complete"] is True

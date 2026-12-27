@@ -171,18 +171,33 @@ def task_items(
     )
 
 
-def read_tasks(config_dir: Path, env: Mapping[str, str], before: Part, now: int) -> Part:
+@dataclass(frozen=True)
+class TaskRead:
+    at: int
+    found: work.Tasks | None = None
+    wanted: tuple[str, ...] | None = None
+    failed: bool = False
+
+
+def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
     found, _ = work.read_tasks(config_dir / work.CONFIG, env, now)
-    if found.status == work.UNCONFIGURED:
-        return Part(read_at=now)
     if found.value is None:
-        return replace(before, problems=(TASKS_UNREAD,))
+        return TaskRead(now, failed=found.status != work.UNCONFIGURED)
     try:
         wanted: tuple[str, ...] | None = names(config_dir / CONFIG)
     except (OSError, ValueError, RecursionError):
         wanted = None
-    problems = (NAMES_UNREAD,) if wanted is None else ()
-    return Part(task_items(found.value, wanted, before.items, now), now, problems)
+    return TaskRead(now, found.value, wanted)
+
+
+def tasks_part(read: TaskRead, before: Part) -> Part:
+    if read.failed:
+        return replace(before, problems=(TASKS_UNREAD,))
+    if read.found is None:
+        return Part(read_at=read.at)
+    problems = (NAMES_UNREAD,) if read.wanted is None else ()
+    items = task_items(read.found, read.wanted, before.items, read.at)
+    return Part(items, read.at, problems)
 
 
 def search_tokens(
