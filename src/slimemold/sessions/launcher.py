@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from slimemold.adapters.codex.codex_host import HOOK_TRUST
 from slimemold.runtime.launch_records import AGENT, LAUNCH
 from slimemold.runtime.layout import valid_name
+from slimemold.runtime.self_exit import SIDE_SESSION
 
 Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi"]
 Hold = Literal["paused", "unavailable"]
@@ -173,7 +174,7 @@ def fork_arguments(
     )
 
 
-def _claude_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
     match args:
         case (
             "--resume",
@@ -189,8 +190,31 @@ def _claude_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
             "--",
             message,
         ) if message.strip():
-            native = _native_uuid(session)
+            native: UUID | None = _native_uuid(session)
+            argv_args: Sequence[str] = args
+            identity: Mapping[str, str] = MappingProxyType({})
+        case (
+            "--side",
+            "--name",
+            name,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--append-system-prompt-file",
+            notice,
+            "--",
+            message,
+        ) if valid_name(name) and message.strip():
+            native = None
+            argv_args = args[1:]
+            identity = MappingProxyType({SIDE_SESSION: "1"})
         case _:
+            if args and args[0] == "--side":
+                raise ValueError(
+                    "expected --side, --name, --model, --effort, --append-system-prompt-file "
+                    "and a message for a side session, in this order"
+                )
             raise ValueError(
                 "expected --resume, --model, --effort, --append-system-prompt-file, "
                 "--system-prompt-snapshot off and a message for a fork, in this order"
@@ -199,13 +223,16 @@ def _claude_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
     prompt = _prompt_path(notice)
     _read_prompt(prompt, None)
     return LaunchPlan(
-        "claude",
-        ("claude", *_NO_FALLBACK, *args),
-        MappingProxyType({}),
-        prompt,
-        native,
-        None,
-        runtime_dir,
+        "claude", ("claude", *_NO_FALLBACK, *argv_args), identity, prompt, native, None, runtime_dir
+    )
+
+
+def claude_side_arguments(
+    name: str, model: str, effort: str, notice: Path, message: str
+) -> tuple[str, ...]:
+    return (
+        *("--side", "--name", name, "--model", model, "--effort", effort),
+        *("--append-system-prompt-file", str(notice), "--", message),
     )
 
 
@@ -224,7 +251,17 @@ def fork_ready_path(notice: Path) -> Path:
     return notice.with_name(f"{notice.name}.ready")
 
 
-def _pi_fork(python: Path, args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+def pi_side_arguments(
+    name: str, target: tuple[str, str], effort: str, notice: Path, message: str
+) -> tuple[str, ...]:
+    provider, model = target
+    return (
+        *("--side", "--name", name, "--provider", provider, "--model", model),
+        *("--thinking", effort, "--append-system-prompt", str(notice), "--", message),
+    )
+
+
+def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
     match args:
         case (
             "--session",
@@ -248,7 +285,31 @@ def _pi_fork(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
                 or session_path.suffix != ".jsonl"
             ):
                 raise ValueError("expected an absolute Pi session path for a fork")
+            argv_args: Sequence[str] = args
+            identity: Mapping[str, str] = MappingProxyType({})
+        case (
+            "--side",
+            "--name",
+            name,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--thinking",
+            effort,
+            "--append-system-prompt",
+            notice,
+            "--",
+            message,
+        ) if valid_name(name) and message.strip() and not message.startswith("@"):
+            argv_args = args[1:]
+            identity = MappingProxyType({SIDE_SESSION: "1"})
         case _:
+            if args and args[0] == "--side":
+                raise ValueError(
+                    "expected --side, --name, --provider, --model, --thinking, "
+                    "--append-system-prompt and a message for a side session, in this order"
+                )
             raise ValueError(
                 "expected --session, --provider, --model, --thinking, --append-system-prompt "
                 "and a message for a fork, in this order"
@@ -267,8 +328,8 @@ def _pi_fork(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
     )
     return LaunchPlan(
         "pi",
-        (*_adapter("pi", python), *exact, *args),
-        MappingProxyType({}),
+        (*_adapter("pi", python), *exact, *argv_args),
+        identity,
         prompt,
         None,
         None,
@@ -300,68 +361,61 @@ def codex_fork_arguments(fork: CodexFork) -> tuple[str, ...]:
     )
 
 
-def _codex_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
-    match args:
-        case (
-            "resume",
-            session,
-            "--provider",
-            provider,
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--cd",
-            cwd,
-            "--notice-file",
-            notice,
-            "--",
-            message,
-        ) if message.strip():
-            migration_target: str | None = None
-            native = _native_uuid(session)
-        case (
-            "resume",
-            session,
-            "--provider",
-            provider,
-            "--model",
-            model,
-            "--effort",
-            effort,
-            "--cd",
-            cwd,
-            "--notice-file",
-            notice,
-            "--dismiss-migration",
-            migration_target,
-            "--",
-            message,
-        ) if message.strip():
-            native = _native_uuid(session)
-        case _:
-            raise ValueError(
-                "expected resume, session UUID, --provider, --model, --effort, --cd, "
-                "--notice-file, optional --dismiss-migration and a message for a fork, in this order"
-            )
-    _require_model_and_effort(provider, effort)
+@dataclass(frozen=True)
+class CodexSide:
+    model: str
+    effort: str
+    cwd: Path
+    notice: Path
+    message: str
+    migration_target: str | None = None
+
+
+def codex_side_arguments(side: CodexSide) -> tuple[str, ...]:
+    migration = (
+        ("--dismiss-migration", side.migration_target) if side.migration_target is not None else ()
+    )
+    return (
+        *("--side", "--model", side.model, "--effort", side.effort),
+        *("--cd", str(side.cwd), "--notice-file", str(side.notice)),
+        *migration,
+        *("--", side.message),
+    )
+
+
+def _codex_interactive_plan(  # noqa: PLR0913
+    model: str,
+    effort: str,
+    cwd: str,
+    notice: str,
+    message: str,
+    *,
+    migration_target: str | None,
+    runtime_dir: Path | None,
+    provider: str | None = None,
+    session: str | None = None,
+) -> LaunchPlan:
+    native = _native_uuid(session) if session is not None else None
+    if provider is not None:
+        _require_model_and_effort(provider, effort)
     _require_model_and_effort(model, effort)
     if migration_target is not None:
         _require_model_and_effort(migration_target, effort)
     cwd_path = Path(cwd)
     if not cwd.isprintable() or not cwd_path.is_absolute() or ".." in cwd_path.parts:
-        raise ValueError("expected an absolute working directory without traversal for a fork")
+        kind = "side session" if session is None else "fork"
+        raise ValueError(f"expected an absolute working directory without traversal for a {kind}")
     prompt = _prompt_path(notice)
     limit = os.sysconf("SC_ARG_MAX")
     if limit <= 0:
         raise ValueError("cannot determine the platform argument size limit")
     prompt_text = _read_prompt(prompt, limit)
     overrides = (
-        ("model_provider", _toml_string(provider)),
+        *(("model_provider", _toml_string(provider)) for _ in (0,) if provider is not None),
         ("model_reasoning_effort", _toml_string(effort)),
         ("developer_instructions", _toml_string(prompt_text)),
         ("check_for_update_on_startup", "false"),
-        ("tui.resume_cwd", _toml_string("current")),
+        *(("tui.resume_cwd", _toml_string("current")) for _ in (0,) if session is not None),
         ("notice.hide_rate_limit_model_nudge", "true"),
         *(
             (
@@ -375,30 +429,79 @@ def _codex_fork(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
         ),
     )
     config_args = tuple(arg for key, value in overrides for arg in ("-c", f"{key}={value}"))
-    argv = (
-        "codex",
-        "resume",
-        HOOK_TRUST,
-        "--no-daemon",
-        "-C",
-        cwd,
-        "-m",
-        model,
-        *config_args,
-        "--",
-        session,
-        message,
-    )
+    prefix = ("codex", "resume") if session is not None else ("codex",)
+    tail = ("--", session, message) if session is not None else ("--", message)
+    argv = (*prefix, HOOK_TRUST, "--no-daemon", "-C", cwd, "-m", model, *config_args, *tail)
     if sum(len(os.fsencode(arg)) + 1 for arg in argv) > limit:
         raise ValueError("Codex launch arguments exceed the platform size limit")
-    return LaunchPlan(
-        "codex",
-        argv,
-        MappingProxyType({}),
-        prompt,
-        native,
-        None,
-        runtime_dir,
+    identity: Mapping[str, str] = (
+        MappingProxyType({SIDE_SESSION: "1"}) if session is None else MappingProxyType({})
+    )
+    return LaunchPlan("codex", argv, identity, prompt, native, None, runtime_dir)
+
+
+def _codex_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
+    session: str | None
+    provider: str | None
+    match args:
+        case ("resume", raw_session, "--provider", raw_provider, *rest):
+            session, provider = raw_session, raw_provider
+            err = (
+                "expected resume, session UUID, --provider, --model, --effort, --cd, "
+                "--notice-file, optional --dismiss-migration and a message for a fork, in this order"
+            )
+        case ("--side", *rest):
+            session = provider = None
+            err = (
+                "expected --side, --model, --effort, --cd, --notice-file, optional "
+                "--dismiss-migration and a message for a side session, in this order"
+            )
+        case _:
+            raise ValueError(
+                "expected resume, session UUID, --provider, --model, --effort, --cd, "
+                "--notice-file, optional --dismiss-migration and a message for a fork, in this order"
+            )
+    match rest:
+        case (
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--cd",
+            cwd,
+            "--notice-file",
+            notice,
+            "--",
+            message,
+        ) if message.strip():
+            migration_target: str | None = None
+        case (
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--cd",
+            cwd,
+            "--notice-file",
+            notice,
+            "--dismiss-migration",
+            migration_target,
+            "--",
+            message,
+        ) if message.strip():
+            pass
+        case _:
+            raise ValueError(err)
+    return _codex_interactive_plan(
+        model,
+        effort,
+        cwd,
+        notice,
+        message,
+        migration_target=migration_target,
+        runtime_dir=runtime_dir,
+        provider=provider,
+        session=session,
     )
 
 
@@ -509,17 +612,17 @@ def prepare_launch(
     return plan_launch(python, harness, args, runtime_dir=runtime_dir)
 
 
-def _fork_plan(
+def _pane_plan(
     python: Path, harness: str, args: Sequence[str], runtime_dir: Path | None
 ) -> LaunchPlan | None:
     if not args:
         return None
-    if harness == "claude" and args[0] == "--resume":
-        return _claude_fork(args, runtime_dir)
-    if harness == "codex" and args[0] == "resume":
-        return _codex_fork(args, runtime_dir)
-    if harness == "pi" and args[0] == "--session":
-        return _pi_fork(python, args, runtime_dir)
+    if harness == "claude" and args[0] in ("--resume", "--side"):
+        return _claude_pane(args, runtime_dir)
+    if harness == "codex" and args[0] in ("resume", "--side"):
+        return _codex_pane(args, runtime_dir)
+    if harness == "pi" and args[0] in ("--session", "--side"):
+        return _pi_pane(python, args, runtime_dir)
     return None
 
 
@@ -532,8 +635,8 @@ def plan_launch(
         if not runtime_dir.is_absolute():
             raise ValueError("expected an absolute Bellhop runtime directory")
         runtime_dir = runtime_dir.resolve()
-    if (fork := _fork_plan(python, harness, args, runtime_dir)) is not None:
-        return fork
+    if (special := _pane_plan(python, harness, args, runtime_dir)) is not None:
+        return special
     match args:
         case (model, effort, prompt_arg, *tail):
             pass

@@ -32,7 +32,7 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.runtime.self_exit import Process, ancestors, processes
-from slimemold.sessions import attach_picker, recorded_sessions
+from slimemold.sessions import attach_picker, recorded_sessions, side_records
 from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
 
 PROTOCOL = 1
@@ -114,11 +114,14 @@ class Row:
     context_percent: int | None = None
     managed: bool = True
     task: str | None = None
+    side_of: str | None = None
 
     @property
     def kind(self) -> str:
         if self.task is not None:
             return "spore"
+        if self.side_of is not None:
+            return "side"
         return "managed" if self.managed else "unmanaged"
 
 
@@ -134,6 +137,11 @@ class Unmanaged:
 @dataclass(frozen=True)
 class ToStart:
     agent: str
+
+
+@dataclass(frozen=True)
+class SidePlace:
+    place: Place
 
 
 @dataclass(frozen=True)
@@ -154,6 +162,7 @@ class Opened:
 
 
 ForkAgent = Callable[[str, bool], Opened | int]
+SideAgent = Callable[[str, str | None], Opened | int]
 LINE_MILLISECONDS = "8000"
 
 
@@ -806,15 +815,65 @@ def spore_row(item: Unmanaged, label: DispatchLabel | None, table: Table) -> Row
     return item.row
 
 
-def session_listing(
-    agents: Sequence[Agent], env: Mapping[str, str], run: Run
+def merge_side_sessions(
+    agents: Sequence[Agent],
+    managed: Sequence[Row],
+    outside: Sequence[Row],
+    env: Mapping[str, str],
+    problems: Sequence[str],
 ) -> tuple[list[Row], list[str]]:
+    agent_names = {agent.name for agent in agents}
+    live, side_problems = side_records.live_side_sessions(env, agents=agent_names)
+    live = [item for item in live if item.meta.name not in agent_names]
+    all_problems = [*problems, *side_problems]
+    if not live:
+        return [*managed, *outside], all_problems
+    matched: set[int] = set()
+    side_rows: list[Row] = []
+    for item in live:
+        meta, pane = item.meta, item.pane
+        place = Target(item.record.socket, pane.session, pane.pane)
+        idx = next(
+            (
+                i
+                for i, entry in enumerate(outside)
+                if i not in matched and same_pane(entry.tmux, item.record.socket, pane.pane)
+            ),
+            None,
+        )
+        base = (
+            outside[idx]
+            if idx is not None
+            else Row(meta.name, meta.harness, UNKNOWN, True, managed=False)
+        )
+        if idx is not None:
+            matched.add(idx)
+        side_rows.append(
+            replace(
+                base,
+                name=meta.name,
+                harness=meta.harness,
+                attachable=True,
+                tmux=place,
+                title=meta.topic,
+                managed=False,
+                task=None,
+                side_of=meta.agent,
+            )
+        )
+    remaining = [entry for i, entry in enumerate(outside) if i not in matched]
+    return [*managed, *sorted([*remaining, *side_rows], key=row_order)], all_problems
+
+
+def _base_listing(
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run
+) -> tuple[list[Row], list[Row], list[str]]:
     root = state_home(env)
     clock = clock_directory(root) if root is not None else None
     version = read_version(clock) if clock is not None else None
     view = observed(agents, env, run)
     if not any(item.unique for item in view.unmanaged):
-        return view.rows(), view.problems
+        return view.managed, [item.row for item in view.unmanaged], view.problems
     snapshot = (
         read_snapshot(clock, include_jobs=True)
         if clock is not None and version is not None
@@ -822,19 +881,30 @@ def session_listing(
     )
     unavailable = [*view.problems, "dispatch session identities unavailable"]
     if clock is None or snapshot is None or snapshot["version"] != version:
-        return view.rows(), unavailable
+        return view.managed, [item.row for item in view.unmanaged], unavailable
     labels = dispatch_labels(snapshot, view.seen.table)
     candidates = [(item, spore_label(item, labels)) for item in view.unmanaged]
     if not any(label is not None for _, label in candidates):
-        return view.rows(), view.problems
+        return view.managed, [item.row for item in view.unmanaged], view.problems
     try:
         current = processes()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return view.rows(), [*view.problems, f"dispatch process verification unavailable: {exc}"]
+        return (
+            view.managed,
+            [item.row for item in view.unmanaged],
+            [*view.problems, f"dispatch process verification unavailable: {exc}"],
+        )
     if read_version(clock) != version:
-        return view.rows(), unavailable
+        return view.managed, [item.row for item in view.unmanaged], unavailable
     outside = sorted((spore_row(item, label, current) for item, label in candidates), key=row_order)
-    return [*view.managed, *outside], view.problems
+    return view.managed, outside, view.problems
+
+
+def session_listing(
+    agents: Sequence[Agent], env: Mapping[str, str], run: Run
+) -> tuple[list[Row], list[str]]:
+    managed, outside, problems = _base_listing(agents, env, run)
+    return merge_side_sessions(agents, managed, outside, env, problems)
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -861,6 +931,15 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
     attach.add_argument(
         "--new", action="store_true", help="with --fork, make another copy even if one is open"
+    )
+    attach.add_argument(
+        "--side",
+        action="store_true",
+        help="open a fresh side session of the named agent instead",
+    )
+    attach.add_argument(
+        "--topic",
+        help="with --side, short topic for the side session",
     )
 
 
@@ -969,7 +1048,7 @@ def picked(open_now: Sequence[Row], startable: Sequence[Row], now: float) -> Row
 def picked_live(
     open_now: Sequence[Row], startable: Sequence[Row], now: float
 ) -> Row | ToStart | None:
-    offered = [item for item in (*open_now, *startable) if item.managed]
+    offered = [item for item in (*open_now, *startable) if item.managed or item.side_of is not None]
     if not offered:
         print(
             "slimemold attach: no session to pick from; name one to attach to it", file=sys.stderr
@@ -990,7 +1069,7 @@ def picked_live(
 
 
 def can_start(item: Row) -> bool:
-    return item.managed and item.task is None and item.state == NOT_RUNNING
+    return item.managed and item.task is None and item.side_of is None and item.state == NOT_RUNNING
 
 
 def choice(listed: Sequence[Row], name: str | None) -> Row | ToStart | None:
@@ -1330,27 +1409,32 @@ def menu_target(item: Unmanaged, env: Mapping[str, str], run: Run) -> tuple[str,
     return verified_unmanaged_target(item.row.name, route, env, run, expected=item)
 
 
-def attachment(
-    args: argparse.Namespace, env: Mapping[str, str], run: Run
-) -> Place | ToStart | None:
-    name: str | None = args.name
-    agents = configured_agents(args, env)
-    if name is not None:
-        if all(agent.name != name for agent in agents):
-            return unmanaged_target(name, env, run)
-        seen, problems = looked(env, run)
-        view = Inventory(seen, rows(agents, seen, {}), [], problems)
-    else:
-        view = observed(agents, env, run)
-    if name is None:
-        print_problems(view.problems)
-    chosen = choice(view.rows(), name)
-    if chosen is None:
-        if name is not None:
-            print_problems(view.problems)
+def _side_target(name: str, env: Mapping[str, str]) -> SidePlace | None:
+    live_side = side_records.find_live_side(name, env)
+    if live_side is None:
         return None
+    return SidePlace((live_side.record.socket, f"={live_side.pane.session}"))
+
+
+def _resolve_chosen(
+    chosen: Row | ToStart,
+    name: str | None,
+    view: Inventory,
+    env: Mapping[str, str],
+    run: Run,
+) -> Place | SidePlace | ToStart | None:
     if isinstance(chosen, ToStart):
         return chosen
+    if chosen.side_of is not None:
+        live = side_records.find_live_side(chosen.name, env)
+        if (
+            live is not None
+            and chosen.tmux is not None
+            and (live.record.socket, live.pane.pane) == (chosen.tmux.socket, chosen.tmux.pane)
+        ):
+            return SidePlace((live.record.socket, f"={live.pane.session}"))
+        print(f"slimemold attach: {chosen.name} {CHANGED}; run it again", file=sys.stderr)
+        return None
     outside = next((item for item in view.unmanaged if item.row is chosen), None)
     if outside is not None:
         return menu_target(outside, env, run)
@@ -1359,6 +1443,31 @@ def attachment(
         print(f"slimemold attach: {chosen.name} {found}; run it again", file=sys.stderr)
         return None
     return found
+
+
+def attachment(
+    args: argparse.Namespace, env: Mapping[str, str], run: Run
+) -> Place | SidePlace | ToStart | None:
+    name: str | None = args.name
+    agents = configured_agents(args, env)
+    if name is not None:
+        if all(agent.name != name for agent in agents):
+            return _side_target(name, env) or unmanaged_target(name, env, run)
+        seen, problems = looked(env, run)
+        view = Inventory(seen, rows(agents, seen, {}), [], problems)
+        listed, all_problems = view.rows(), view.problems
+    else:
+        view = observed(agents, env, run)
+        listed, all_problems = merge_side_sessions(
+            agents, view.managed, [item.row for item in view.unmanaged], env, view.problems
+        )
+        print_problems(all_problems)
+    chosen = choice(listed, name)
+    if chosen is None:
+        if name is not None:
+            print_problems(all_problems)
+        return None
+    return _resolve_chosen(chosen, name, view, env, run)
 
 
 def bound_target(
@@ -1399,22 +1508,52 @@ def verified_start(
     return Verified((place.socket, session), cause) if reach and session else None
 
 
+def attach_opened(opened: Opened | int) -> int:
+    if isinstance(opened, int):
+        return opened
+    print(opened.line, flush=True)
+    # Without -E, tmux copies the caller's SSH_AUTH_SOCK into the session.
+    return attach_to(opened.place, opened.tmux, ("-E", *saying(opened.line)))
+
+
 def attach_fork(args: argparse.Namespace, fork: ForkAgent) -> int:
     if not args.fork or args.name is None or args.config is not None:
         reason = "--fork needs an agent's name and takes no --config; --new needs --fork"
         print(f"slimemold attach: {reason}", file=sys.stderr)
         return 2
-    opened = fork(args.name, args.new)
-    if isinstance(opened, int):
-        return opened
-    print(opened.line, flush=True)
-    # Without -E, tmux copies the caller's SSH_AUTH_SOCK into the fork's session.
-    return attach_to(opened.place, opened.tmux, ("-E", *saying(opened.line)))
+    return attach_opened(fork(args.name, args.new))
 
 
-def run_attach(args: argparse.Namespace, start: StartAgent, fork: ForkAgent) -> int:
+def attach_side(args: argparse.Namespace, side: SideAgent) -> int:
+    if args.name is None or args.config is not None:
+        reason = "--side needs an agent's name and takes no --config"
+        print(f"slimemold attach: {reason}", file=sys.stderr)
+        return 2
+    return attach_opened(side(args.name, args.topic))
+
+
+def _special_attach(args: argparse.Namespace, fork: ForkAgent, side: SideAgent) -> int | None:
+    if args.side and (args.fork or args.new):
+        print("slimemold attach: --side cannot be used with --fork or --new", file=sys.stderr)
+        return 2
+    if args.topic is not None and not args.side:
+        print("slimemold attach: --topic needs --side", file=sys.stderr)
+        return 2
+    if args.side:
+        return attach_side(args, side)
     if args.fork or args.new:
         return attach_fork(args, fork)
+    return None
+
+
+def run_attach(
+    args: argparse.Namespace,
+    start: StartAgent,
+    fork: ForkAgent,
+    side: SideAgent,
+) -> int:
+    if (special := _special_attach(args, fork, side)) is not None:
+        return special
     try:
         chosen = attachment(args, os.environ, command)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -1422,6 +1561,8 @@ def run_attach(args: argparse.Namespace, start: StartAgent, fork: ForkAgent) -> 
         return 1
     if chosen is None:
         return 1
+    if isinstance(chosen, SidePlace):
+        return attach_to(chosen.place, then=("-E",))
     if isinstance(chosen, ToStart):
         agent = chosen.agent
         outcome = start(agent, lambda left: verified_start(agent, os.environ, command, left))
@@ -1432,7 +1573,7 @@ def run_attach(args: argparse.Namespace, start: StartAgent, fork: ForkAgent) -> 
 
 
 def saying(line: str) -> tuple[str, ...]:
-    return (";", "display-message", "-d", LINE_MILLISECONDS, line)
+    return (";", "display-message", "-d", LINE_MILLISECONDS, line.replace("#", "##"))
 
 
 def attach_to(place: Place, program: str = "tmux", then: Sequence[str] = ()) -> int:

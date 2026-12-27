@@ -148,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fork": lambda: fork_start.run(args, os.environ, sys.stdin.buffer),
         "sessions": lambda: terminal.run_sessions(args),
         "attach": lambda: terminal.run_attach(
-            args, _sessions.start_for_attach, _sessions.fork_for_attach
+            args, _sessions.start_for_attach, _sessions.fork_for_attach, _sessions.side_for_attach
         ),
         "cycle": lambda: _cycle.run_cycle(args),
         "restart": lambda: _restart.run_restart(args),

@@ -273,7 +273,7 @@ def _cached_codex_migration(path: Path, model: str) -> str | None:
     return None
 
 
-def _codex_migration_target(home: Path, model: str) -> str | None:
+def codex_migration_target(home: Path, model: str) -> str | None:
     return _cached_codex_migration(home / "models_cache.json", model)
 
 
@@ -291,7 +291,7 @@ def _codex_args(receipt: Receipt, effort: str, notice: Path, message: str) -> tu
             cwd=receipt.cwd,
             notice=notice,
             message=message,
-            migration_target=_codex_migration_target(receipt.home, receipt.model),
+            migration_target=codex_migration_target(receipt.home, receipt.model),
         )
     )
 
@@ -473,7 +473,7 @@ def launcher_path(account: Path) -> Path:
     return named or account / launch.CONFIG
 
 
-def launcher_file(path: Path, account: Path) -> LauncherFile:
+def launcher_file(path: Path, account: Path, kind: str = "fork") -> LauncherFile:
     try:
         return read_launcher_file(path, account)
     except FileNotFoundError:
@@ -481,7 +481,7 @@ def launcher_file(path: Path, account: Path) -> LauncherFile:
             f"there is no launcher file at {path}; name yours as launcher_file in ~/{SYNC_CONFIG}"
         )
     except LAUNCHER_ERRORS as error:
-        raise unusable_launcher(error) from None
+        raise unusable_launcher(error, kind) from None
     raise Refused("launcher_unusable", reason)
 
 
@@ -527,11 +527,11 @@ class Server:
         return [pane for pane in self.marked_panes(mark) if not pane.dead]
 
 
-def with_tmux(env: Mapping[str, str], config: Path) -> Mapping[str, str]:
+def with_tmux(env: Mapping[str, str], config: Path, kind: str = "fork") -> Mapping[str, str]:
     path = env.get("PATH", os.defpath)
     if shutil.which("tmux", path=path):
         return env
-    file = launcher_file(config, service_home())
+    file = launcher_file(config, service_home(), kind)
     search = os.pathsep.join((path, *map(str, (*file.path_first, *file.path_last))))
     if shutil.which("tmux", path=search) is None:
         raise Refused(
@@ -541,8 +541,8 @@ def with_tmux(env: Mapping[str, str], config: Path) -> Mapping[str, str]:
     return {**env, "PATH": search}
 
 
-def unusable_launcher(error: Exception) -> Refused:
-    return Refused("launcher_unusable", f"the launcher cannot start this fork: {error}")
+def unusable_launcher(error: Exception, kind: str = "fork") -> Refused:
+    return Refused("launcher_unusable", f"the launcher cannot start this {kind}: {error}")
 
 
 def fork_client(env: Mapping[str, str]) -> TerminalClient:
@@ -579,14 +579,17 @@ def start_lock(directory: Path) -> AbstractContextManager[None]:
     return file_lock(directory / "lock", LOCK_SECONDS)
 
 
-def private_directory(account: Path) -> Path:
+def private_directory(
+    account: Path, name: str = DIRECTORY, *, state_root: Path | None = None
+) -> Path:
     try:
-        directory = clock_directory(account / ".local/state") / DIRECTORY
+        base = account / ".local/state" if state_root is None else state_root
+        directory = clock_directory(base) / name
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         check_directory(directory)
     except (OSError, ValueError):
         raise Refused(
-            "state_unusable", f"cannot use a private {DIRECTORY} folder in the clock's state"
+            "state_unusable", f"cannot use a private {name} folder in the clock's state"
         ) from None
     return directory
 
@@ -660,11 +663,11 @@ def global_environment(server: Server) -> dict[str, str]:
     return {name: value for name, sep, value in (line.partition("=") for line in lines) if sep}
 
 
-def held(error: StartHeld) -> Refused:
+def held(error: StartHeld, kind: str = "fork") -> Refused:
     if error.decision == "paused":
-        reason = f"the clock is paused, and no fork starts while it is ({error.reason})"
+        reason = f"the clock is paused, and no {kind} starts while it is ({error.reason})"
         return Refused("paused", reason, error.exit_code)
-    return Refused("start_unavailable", f"no fork can start: {error.reason}", error.exit_code)
+    return Refused("start_unavailable", f"no {kind} can start: {error.reason}", error.exit_code)
 
 
 @dataclass(frozen=True)
@@ -674,7 +677,9 @@ class Ready:
     path: str
 
 
-def ready(config: Path, server: Server, home: Path, harness: str = "claude") -> Ready:
+def ready(
+    config: Path, server: Server, home: Path, harness: str = "claude", *, kind: str = "fork"
+) -> Ready:
     spec = LAUNCHER_HARNESSES[harness]
     account = service_home()
     prefix = Path(sys.prefix).resolve()
@@ -682,8 +687,8 @@ def ready(config: Path, server: Server, home: Path, harness: str = "claude") -> 
         python = runtime_python(prefix, Path(__file__), isolated=True)
         check_start(python, account)
     except StartHeld as error:
-        raise held(error) from None
-    file = launcher_file(config, account)
+        raise held(error, kind) from None
+    file = launcher_file(config, account, kind)
     try:
         started = launch.Launch(python, account, config, file, spec.launcher_harness)
         profile = started.profile
@@ -700,7 +705,7 @@ def ready(config: Path, server: Server, home: Path, harness: str = "claude") -> 
         if file.injector is None:
             launch.secrets(started, spec.launcher_harness, env)
     except LAUNCHER_ERRORS as error:
-        raise unusable_launcher(error) from None
+        raise unusable_launcher(error, kind) from None
     return Ready(python, names, path)
 
 
@@ -749,6 +754,14 @@ def notice_path(directory: Path, receipt: Receipt) -> Path:
     return directory / f"{receipt.operation}.notice.md"
 
 
+def write_json_record(directory: Path, filename: str, fields: Mapping[str, object]) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        publish_record(fd, filename, fields)
+    finally:
+        os.close(fd)
+
+
 def write_record(directory: Path, receipt: Receipt, options: Options, server: Server) -> ForkRecord:
     notice = notice_path(directory, receipt)
     record = ForkRecord(
@@ -761,22 +774,21 @@ def write_record(directory: Path, receipt: Receipt, options: Options, server: Se
     )
     try:
         replace_file(notice, options.notice, durable=True)
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            publish_record(fd, record_path(directory, receipt).name, record.fields())
-        finally:
-            os.close(fd)
+        write_json_record(directory, record_path(directory, receipt).name, record.fields())
     except OSError:
         raise Refused("state_unusable", "could not write the fork's record") from None
     return record
 
 
-def failed_start() -> Refused:
-    return Refused(
-        "start_failed",
-        "the fork ended while it was starting; if its tmux session is still there, it shows why. "
-        "This fork cannot be started again, so make a new one",
-    )
+def failed_start(kind: str = "fork") -> Refused:
+    if kind == "fork":
+        message = (
+            "the fork ended while it was starting; if its tmux session is still there, it shows "
+            "why. This fork cannot be started again, so make a new one"
+        )
+    else:
+        message = f"the {kind} ended while it was starting; if its tmux session is still there, it shows why"
+    return Refused("start_failed", message)
 
 
 def harness_processes(root: int, name: str) -> dict[tuple[int, datetime], timedelta]:
@@ -803,6 +815,7 @@ def _ready_pid(path: Path) -> int | None:
 class RunningCheck:
     spec: HarnessSpec = HARNESSES["claude-code"]
     ready: Path | None = None
+    kind: str = "fork"
 
 
 def await_harness(
@@ -820,7 +833,7 @@ def await_harness(
         if check.ready is not None:
             pid = _ready_pid(check.ready)
             found = {item: age for item, age in found.items() if item[0] == pid}
-        only_pane(server, record, failed_start())
+        only_pane(server, record, failed_start(check.kind))
         now = time.monotonic()
         stayed = any(item in found for item in seen)
         if any(age.total_seconds() >= START_SECONDS for age in found.values()):
@@ -829,7 +842,7 @@ def await_harness(
             return
         if not stayed:
             if now >= deadline:
-                raise ValueError(f"{check.spec.label} did not stay in the fork's pane")
+                raise ValueError(f"{check.spec.label} did not stay in the {check.kind}'s pane")
             seen, since = found, now
         sleep(POLL)
 
@@ -861,14 +874,14 @@ def placed(
     return "started", server, record, only_pane(server, record, failed_start())
 
 
-def pane_of(record: ForkRecord, env: Mapping[str, str]) -> ForkPane | None:
+def pane_of(record: ForkRecord, env: Mapping[str, str], *, release: bool = True) -> ForkPane | None:
     server = running_server(Path(record.socket), env)
     if server is None or (record.socket_file, record.server) != (server.file, server.identity):
         return None
     panes = server.marked_panes(record.mark)
     if len(panes) > 1:
         raise ValueError("more than one pane carries the fork's mark")
-    if panes and not panes[0].dead:
+    if release and panes and not panes[0].dead:
         keep_no_longer(server, panes[0])
     return panes[0] if panes else None
 

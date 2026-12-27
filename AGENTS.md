@@ -114,7 +114,10 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   before the pane under one lock; `fork_pane.py` is what the pane runs first). `fork_attach.py` is
   `slimemold attach NAME --fork` (capture, Ringleader's copy, fork start and attach under one lock;
   a `.source` file beside the fork's record locates a running fork again; `earlier_sessions.py`
-  finds ended sessions from `launches/` for fallback). `launch.py` is the one
+  finds ended sessions from `launches/` for fallback). `side_session.py` is
+  `slimemold attach NAME --side [--topic TEXT]` (fresh empty side session beside the agent, using
+  the launcher's `--side` forms, with records and read-only discovery in `side_records.py`).
+  `launch.py` is the one
   route that starts a harness ([docs](docs/launcher.md)), `launcher.py` holds the start check and
   the arguments of Claude, Codex and Pi, `launch_retention.py` prunes launch records,
   `leftover_inventory.py` inspects leftover sessions, and `private_terminal.py` manages private

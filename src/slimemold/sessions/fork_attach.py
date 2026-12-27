@@ -332,7 +332,13 @@ def _bellhop_codex_sqlite_home(entry: Mapping[str, object]) -> str:
     return value if isinstance(value, str) else ""
 
 
-def original(agent: str, bellhop_config: Path, *, engines: tuple[Engine, ...] = ()) -> Original:
+def original(
+    agent: str,
+    bellhop_config: Path,
+    *,
+    engines: tuple[Engine, ...] = (),
+    side: bool = False,
+) -> Original:
     try:
         entry = tomllib.loads(bellhop_config.read_text(encoding="utf-8"))["agents"][agent]
         harness = entry["harness"]
@@ -340,8 +346,13 @@ def original(agent: str, bellhop_config: Path, *, engines: tuple[Engine, ...] = 
             raise TypeError("harness must be a string")
         codex_sqlite_home = _bellhop_codex_sqlite_home(entry)
         if harness not in HARNESSES:
-            if not any(item.harness in HARNESSES for item in engines):
-                raise Stop(REFUSED, f"it runs on {harness}, and {SUPPORTED_HARNESSES}")
+            if side or not any(item.harness in HARNESSES for item in engines):
+                action = (
+                    "only agents on Claude Code, Codex and Pi can open a side session"
+                    if side
+                    else SUPPORTED_HARNESSES
+                )
+                raise Stop(REFUSED, f"it runs on {harness}, and {action}")
             prompt_raw = entry["command"][3]
             if not isinstance(prompt_raw, str):
                 raise TypeError("prompt must be a string")
@@ -378,10 +389,11 @@ def original(agent: str, bellhop_config: Path, *, engines: tuple[Engine, ...] = 
         ) from None
     if effort not in attach_harness.spec.efforts:
         if harness == "codex" and effort == "persistent":
+            noun = "side session" if side else "fork"
             raise Stop(
                 REFUSED,
-                "its effort in Bellhop's config is persistent, which is not allowed for a Codex "
-                "fork because it lets the fork work on by itself",
+                f"its effort in Bellhop's config is persistent, which is not allowed for a Codex "
+                f"{noun} because it lets the {noun} work on by itself",
             )
         raise Stop(
             REFUSED,
@@ -1051,7 +1063,7 @@ def _server_runs(socket: Path, env: Mapping[str, str]) -> bool:
         return False
 
 
-def original_socket(agent: str, env: Mapping[str, str]) -> Path:
+def original_socket(agent: str, env: Mapping[str, str], *, kind: str = "fork") -> Path:
     try:
         rows = _all_binding_sockets(binding_store(env))
     except (OSError, ValueError, sqlite3.Error):
@@ -1069,8 +1081,8 @@ def original_socket(agent: str, env: Mapping[str, str]) -> Path:
         if mine[1] is None:
             raise Stop(
                 REFUSED,
-                "Bellhop records no tmux pane for its session; a fork opens beside it, so restart "
-                f"it with `slimemold restart {agent} --apply` first",
+                f"Bellhop records no tmux pane for its session; a {kind} opens beside it, so "
+                f"restart it with `slimemold restart {agent} --apply` first",
             )
         if _server_runs(mine[1], env):
             return mine[1]

@@ -41,7 +41,11 @@ Codex, whose command line takes none.
 
 The stages pass the arguments on unread, and `plan_launch` in `sessions/launcher.py` alone turns them into
 a command, an identity and join hints. Besides the form that Bellhop uses, which starts a new
-session, there are three forms for a [forked session](../README.md#fork-a-session), each with no
+session, there are three forms for a [forked session](../README.md#fork-a-session) and three matching
+`--side` forms for a [side session](../README.md#opening-a-fresh-side-session-of-an-agent) (the same
+options without `--resume` / `resume` / `--session`, without `--system-prompt-snapshot off` on
+Claude, with `--name NAME` on Claude and Pi, no `--provider` on Codex, and
+`SLIMEMOLD_SIDE_SESSION=1` in the pane environment so `slimemold exit` refuses), each with no
 identity and no join hints:
 
 - **Claude** is chosen by `--resume` right after the harness and takes these arguments in this order
