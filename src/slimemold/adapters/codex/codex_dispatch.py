@@ -49,7 +49,7 @@ class DispatchHost:
         directory = self.directory.resolve()
         store = store_identity(directory)
         if store is None:
-            return False
+            return True
         with transaction(directory, initialize=False, read_only=True, timeout=0) as db:
             roots = recorded_roots(db, self.key)
         if store_identity(directory) != store:

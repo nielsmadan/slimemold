@@ -120,6 +120,7 @@ def test_codex_server_gets_the_prompt_and_its_secrets(site: Installation) -> Non
         **secrets("FIXTURE_GIT_TOKEN"),
         "SLIMEMOLD_LAUNCH_AGENT": "tester",
         "SLIMEMOLD_LAUNCH_ID": "0123abcd",
+        "SLIMEMOLD_CODEX_PERMANENT": "1",
     }
 
 
@@ -286,13 +287,28 @@ print(hook.stdout, hook.stderr)
 
 
 def test_dispatched_workers_get_their_join_hints(site: Installation) -> None:
+    site.injected["SLIMEMOLD_CODEX_PERMANENT"] = "1"
     pi = site.launch("pi", dispatched=True).env
     assert (pi["SLIMEMOLD_SPORE_HANDLE"], pi["SLIMEMOLD_SPORE_SESSION"]) == (HANDLE, SESSION)
     assert "SLIMEMOLD_CODEX_SPORE_STARTUP" not in pi
     codex = site.launch("codex-server", dispatched=True).env
     assert codex["SLIMEMOLD_CODEX_SPORE_STARTUP"] == "1"
+    assert "SLIMEMOLD_CODEX_PERMANENT" not in codex
     ui = site.launch("codex-ui", dispatched=True).env
     assert not {name for name in ui if "SPORE" in name}
+
+
+@pytest.mark.parametrize("role", ["spores/revision/cedar.md", "spore-" + "a" * 32 + ".md"])
+def test_ambiguous_codex_origin_does_not_get_permanent_marker(
+    site: Installation, role: str
+) -> None:
+    prompt = site.file(role, "fixture")
+    socket = f"unix://{site.socket_dir}/codex-{prompt.stem}-0123abcd.sock"
+    site.injected["SLIMEMOLD_CODEX_PERMANENT"] = "1"
+    done = site.run("codex", "model", "high", str(prompt), "app-server", "--listen", socket)
+    assert done.returncode == 0, done.stderr
+    env = json.loads(done.stdout)["env"]
+    assert "SLIMEMOLD_CODEX_PERMANENT" not in env
 
 
 @pytest.mark.parametrize("launch", LAUNCHES)

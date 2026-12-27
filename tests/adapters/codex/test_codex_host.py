@@ -75,7 +75,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> host.Launch:
     monkeypatch.setattr(host, "accept_pinned_shutdown", pytest.fail)
     monkeypatch.setattr("slimemold.adapters.codex.codex_exit.paired_terminal", lambda *_: 21)
     monkeypatch.setattr(host, "native_tool", lambda p, s: p == 50 and s == 42)
-    return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)})
+    return host.Launch(child, REMOTE, db, {"XDG_STATE_HOME": str(tmp_path)}, permanent_origin=True)
 
 
 @contextmanager
@@ -705,6 +705,7 @@ def test_poll_session_refuses_unverified_or_foreign_bindings(
     elif breach == "missing_pane":
         monkeypatch.setattr(host, "pane_root", lambda *_: None)
     elif breach == "dispatched":
+        launch.permanent_origin = False
         launch.dispatch = DispatchHost(tmp_path / "clock", ("a", "codex", "00000042"))
 
     launch.poll_session()
@@ -740,8 +741,9 @@ def recorded_live_thread() -> bool:
     return any(row["session_id"] == "thread-e2e" and row["running"] is True for row in rows)
 
 
+@pytest.mark.parametrize("existing_store", [False, True])
 def test_run_server_records_binding_inserted_after_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_store: bool
 ) -> None:
     db = tmp_path / "bellhop/bellhop.sqlite"
     db.parent.mkdir()
@@ -756,12 +758,14 @@ def test_run_server_records_binding_inserted_after_start(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_AGENT", "cedar")
     monkeypatch.setenv("SLIMEMOLD_LAUNCH_ID", "deadbeef")
+    monkeypatch.setenv("SLIMEMOLD_CODEX_PERMANENT", "1")
     monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
     monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
 
-    record_request(
-        tmp_path / "slimemold/clock", Request("project", "task", "lead", "profile", "fixture")
-    )
+    if existing_store:
+        record_request(
+            tmp_path / "slimemold/clock", Request("project", "task", "lead", "profile", "fixture")
+        )
     launches = tmp_path / "slimemold/clock/launches"
     observed: list[tuple[Path, str | None]] = []
     listed: list[bool] = []
@@ -840,11 +844,13 @@ def test_tracked_dispatch_does_not_record_through_permanent_path(
     assert seen == []
 
 
-@pytest.mark.parametrize("damage", ["missing", "incomplete"])
+@pytest.mark.parametrize("damage", ["unknown_origin", "incomplete"])
 def test_unavailable_dispatch_evidence_does_not_record(
     launch: host.Launch, tmp_path: Path, damage: str
 ) -> None:
     directory = tmp_path / "clock"
+    if damage == "unknown_origin":
+        launch.permanent_origin = False
     if damage == "incomplete":
         record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
         with transaction(directory, initialize=False) as db:
