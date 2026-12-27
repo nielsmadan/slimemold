@@ -32,11 +32,12 @@ class Checks:
     statuses: tuple[tuple[CommitStatus, str], ...]
     runs: Mapping[str, int]
     suite_running: bool = False
+    tag_failed: bool = False
 
 
 def judged_without(ignored: CommitStatus | None, failed: str, checks: Checks) -> str | None:
-    """What a commit whose overall state is `failed` would show without the `ignored` status
-    or when only cancelled checks are unsuccessful."""
+    """What a commit whose overall state is `failed` would show without the `ignored` status,
+    without the runs of a tag, or when only cancelled checks are unsuccessful."""
     left_out = ignored is not None and any(
         status == ignored and state in FAILED for status, state in checks.statuses
     )
@@ -47,7 +48,7 @@ def judged_without(ignored: CommitStatus | None, failed: str, checks: Checks) ->
     if any(state not in (*PASSED, *UNFINISHED, CANCELLED) for state in rest):
         return failed
     has_cancelled = CANCELLED in rest
-    if not left_out and not has_cancelled:
+    if not left_out and not checks.tag_failed and not has_cancelled:
         return failed
     if checks.suite_running or any(state in UNFINISHED for state in rest):
         return "PENDING"

@@ -3,6 +3,7 @@ import json
 import re
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
@@ -13,6 +14,8 @@ from functools import partial
 from slimemold.reviews import reviewed_merges
 from slimemold.reviews.poll import (
     FAILED,
+    PASSED,
+    UNFINISHED,
     WITHHELD,
     Checks,
     Closed,
@@ -37,7 +40,7 @@ query($owner: String!, $name: String!) {
     defaultBranchRef { name target { ... on Commit {
       oid
       statusCheckRollup { state }
-      checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
+      checkSuites(first: 20) { nodes { ...Suite } }
       associatedPullRequests(first: 1) { nodes { number } }
     } } }
     open: pullRequests(states: OPEN, first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -54,7 +57,7 @@ query($owner: String!, $name: String!) {
           nodes { state author { login } commit { oid } }
         }
         commits(last: 1) { nodes { commit {
-          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { status conclusion workflowRun { event } } }
+          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { ...Suite } }
         } } }
       }
     }
@@ -64,6 +67,7 @@ query($owner: String!, $name: String!) {
     }
   }
 }
+fragment Suite on CheckSuite { status conclusion branch { prefix } workflowRun { event } }
 """
 UPDATE_FIELDS = """
         title
@@ -119,11 +123,18 @@ fragment Checks on Commit {
   statusCheckRollup { contexts {
     checkRunCount statusContextCount checkRunCountsByState { state count }
   } }
+  checkSuites(first: 20) { nodes {
+    branch { prefix }
+    workflowRun { event }
+    checkRuns(first: 50, filterBy: {checkType: LATEST}) { totalCount nodes { status conclusion } }
+  } }
 }
 """
 SUITES_PAGE = 20
 CHECKS = ("SUCCESS", "FAILURE", "ERROR", "PENDING", "EXPECTED")
 OWN_EVENTS = ("push", "pull_request")
+TAGS = "refs/tags/"
+KNOWN = (*PASSED, *UNFINISHED)
 MERGEABLE = ("MERGEABLE", "CONFLICTING", "UNKNOWN")
 Post = Callable[[bytes, str], bytes]
 
@@ -190,13 +201,25 @@ def unstartable(commit: Mapping[str, object]) -> bool:
     return any(
         suite is not None
         and (suite["status"], suite["conclusion"]) == ("COMPLETED", "STARTUP_FAILURE")
-        and own_workflow(suite["workflowRun"])
+        and own_workflow(suite)
         for suite in suites
     )
 
 
-def own_workflow(run: object) -> bool:
-    return isinstance(run, dict) and run["event"] in OWN_EVENTS
+def from_a_tag_push(suite: Mapping[str, object]) -> bool:
+    # GitHub leaves some events, such as workflow_dispatch, out of a commit's checks.
+    branch, run = suite.get("branch"), suite["workflowRun"]
+    return (
+        isinstance(branch, dict)
+        and branch["prefix"] == TAGS
+        and isinstance(run, dict)
+        and run["event"] == "push"
+    )
+
+
+def own_workflow(suite: Mapping[str, object]) -> bool:
+    run = suite["workflowRun"]
+    return isinstance(run, dict) and run["event"] in OWN_EVENTS and not from_a_tag_push(suite)
 
 
 class Unreadable:
@@ -225,7 +248,7 @@ class Red:
 
 
 def red_commits(found: Mapping[str, object]) -> dict[str, Red]:
-    """The commits whose overall state is a failure that a commit status could explain."""
+    """The commits whose overall state is a failure that a closer look could explain."""
     target = found["defaultBranchRef"]["target"]  # type: ignore[index]
     heads = (node["commits"]["nodes"][0]["commit"] for node in found["open"]["nodes"])  # type: ignore[index]
     red = {}
@@ -240,9 +263,7 @@ def red_commits(found: Mapping[str, object]) -> dict[str, Red]:
         red[str(commit["oid"])] = Red(
             rolled["state"],
             any(
-                suite is not None
-                and suite["status"] != "COMPLETED"
-                and own_workflow(suite["workflowRun"])
+                suite is not None and suite["status"] != "COMPLETED" and own_workflow(suite)
                 for suite in nodes
             ),
             len(nodes) >= SUITES_PAGE,
@@ -261,6 +282,20 @@ query($owner: String!, $name: String!{variables}) {{
 }}{CHECKS_PAGE}"""
 
 
+def tag_runs(commit: Mapping[str, object]) -> Counter[str]:
+    connection = commit.get("checkSuites")
+    suites = (None if connection is None else connection["nodes"]) or ()  # type: ignore[index]
+    found: Counter[str] = Counter()
+    for suite in suites:
+        if suite is None or not from_a_tag_push(suite):
+            continue
+        runs = suite["checkRuns"]
+        if len(runs["nodes"]) != runs["totalCount"]:
+            raise Unexpected("the list of checks is cut off")
+        found.update(str(run["conclusion"] or run["status"]) for run in runs["nodes"])
+    return found
+
+
 def commit_checks(commit: Mapping[str, object], oid: str, red: Red) -> Checks:
     if commit["oid"] != oid:
         raise Unexpected("statuses are for another commit")
@@ -277,7 +312,11 @@ def commit_checks(commit: Mapping[str, object], oid: str, red: Red) -> Checks:
         or sum(runs.values()) != counted["checkRunCount"]
     ):
         raise Unexpected("the list of checks is cut off")
-    return Checks(statuses, runs, red.suite_running)
+    tagged = tag_runs(commit)
+    if any(count > runs.get(state, 0) for state, count in tagged.items()):
+        raise Unexpected("a tag has checks that the commit does not count")
+    own = {state: count - tagged[state] for state, count in runs.items()}
+    return Checks(statuses, own, red.suite_running, any(state not in KNOWN for state in tagged))
 
 
 def leave_out(
@@ -287,7 +326,8 @@ def leave_out(
     ask: "Ask",
     expired: Callable[[], bool] = lambda: False,
 ) -> Snapshot:
-    """Judge the red commits again without the `ignored` status; unread ones stay red."""
+    """Judge the red commits again without the `ignored` status and the runs of tags; unread ones
+    stay red."""
     if not red:
         return found
 
