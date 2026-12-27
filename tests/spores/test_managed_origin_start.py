@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -21,7 +22,13 @@ from slimemold.config import service_policy
 from slimemold.runtime.bindings import BINDINGS_FILE
 from slimemold.runtime.self_exit import Process
 from slimemold.scheduler.clock_io import JSON
-from slimemold.spores import attempt_finish, attempt_origin, attempt_origin_shutdown, spore_start
+from slimemold.spores import (
+    attempt_finish,
+    attempt_observed,
+    attempt_origin,
+    attempt_origin_shutdown,
+    spore_start,
+)
 from slimemold.spores.attempt_readiness import saved_exchange
 from slimemold.spores.attempt_start import ObserveOrigin, recorded_start
 from slimemold.spores.dispatch import begin_attempt, transaction
@@ -252,11 +259,11 @@ class Site:
         }
         return envelope | ({"message": message} if args[1] == "send" else {"messages": [message]})
 
-    def append_reply(self, report: JSON | None = None) -> None:
+    def append_reply(self, report: JSON | None = None, *, startup_line: str | None = None) -> None:
         sent = self.sends[-1]
         body = sent[5]
         if report is None:
-            reply = body[body.index("STARTUP_ANSWER ") :]
+            reply = startup_line if startup_line is not None else body.splitlines()[-1]
         else:
             attempt, _, _ = self.launches[0]
             challenge = sent[3].rsplit("-", 1)[-1]
@@ -428,6 +435,61 @@ def test_original_reply_only_credits_the_configured_origin(
         assert attempt_origin.saved_terminal(db, attempt) == witness
         assert saved_exchange(db, attempt) is None
         assert recorded_start(db, attempt, initialize=False) is None
+
+
+@pytest.mark.parametrize("reply", ["exact", "miscopied", "silent"])
+def test_startup_answer_line_and_deadline_detail(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reply: str,
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    receipt = site.dispatch(capsys)
+    args = ["spore", "start", receipt]
+    now = float(int(time.time()))
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(
+        attempt_observed, "Controller", partial(attempt_observed.Controller, clock=lambda: now)
+    )
+
+    assert cli.main(args) == 0
+    attempt, deadline, _ = site.launches[0]
+    assert json.loads(capsys.readouterr().out)["state"] == "waiting"
+    (send,) = site.sends
+    challenge = send[3].rsplit("-", 1)[-1]
+    assert send[5].splitlines()[-1] == f"STARTUP_ANSWER {challenge}"
+    assert f"spore-{attempt}" not in send[5]
+
+    now += 5
+    if reply == "exact":
+        site.append_reply()
+        assert cli.main(args) == 0
+        ready = json.loads(capsys.readouterr().out)
+        assert (ready["state"], ready["session"]) == ("ready", site.session)
+        return
+    if reply == "miscopied":
+        site.append_reply(startup_line=f"STARTUP_ANSWER {challenge[:18]}{attempt[-12:]}")
+    assert cli.main(args) == 0
+    pending = json.loads(capsys.readouterr().out)
+    assert (pending["state"], pending["session"]) == ("waiting", None)
+    if reply == "miscopied":
+        with site.transcript.open("a") as stream:
+            stream.write(
+                '{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",'
+                '"content":"A later turn"}\n'
+            )
+
+    now = float(deadline)
+    assert cli.main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    failure_detail = {
+        "miscopied": "deadline-expired: incorrect startup reply",
+        "silent": "deadline-expired",
+    }[reply]
+    assert (failed["state"], failed["detail"]) == ("failed", failure_detail)
+    assert site.sends == [send]
 
 
 @pytest.mark.parametrize(

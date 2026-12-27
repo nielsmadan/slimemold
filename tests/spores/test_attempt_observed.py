@@ -139,7 +139,7 @@ class Case:
                 "type": "PLANNER_RESPONSE",
                 "source": "MODEL",
                 "status": "DONE",
-                "content": f"STARTUP_ANSWER {self.handle} {challenge}",
+                "content": f"STARTUP_ANSWER {challenge}",
             },
         )
 
@@ -185,6 +185,34 @@ def test_exact_completed_model_reply_on_fresh_controller(case: Case) -> None:
     assert result.exchange.message_id == MID
     assert [cmd[1] for cmd in case.commands if cmd[0] == "bellhop"] == ["send", "status", "status"]
     assert case.run() == result
+
+
+def test_legacy_startup_reply_is_still_accepted(case: Case) -> None:
+    case.report_row["running"] = False
+    reserved = case.run()
+    challenge = reserved.exchange.challenge
+    reply = f"STARTUP_ANSWER {case.handle} {challenge}"
+    body = (
+        f"Startup check for {case.handle}. "
+        f"Reply in plain text with exactly this line, without using any tools: {reply}"
+    )
+    with transaction(case.directory, initialize=False) as db:
+        db.execute(
+            "UPDATE attempt_answer_cursors SET body=?, reply=? WHERE attempt_id=?",
+            (body, reply, case.attempt),
+        )
+    case.report_row["running"] = True
+    sent = case.run()
+    assert case.sent is not None and case.sent[5] == body
+    user, model = case.turn(challenge)
+    case.tail(user, model | {"content": reply})
+    ready = case.run()
+    assert (ready.state, ready.deadline, ready.exchange.challenge, ready.exchange.message_id) == (
+        "ready",
+        DEADLINE,
+        challenge,
+        sent.exchange.message_id,
+    )
 
 
 def test_uncertain_send_recovers_same_id_and_original_boundary(case: Case) -> None:
@@ -250,7 +278,7 @@ def test_uncertain_send_does_not_retry_from_a_rewritten_prefix(case: Case) -> No
     "variant",
     [
         "wrong-reply",
-        "wrong-handle",
+        "extra-handle",
         "wrong-id",
         "user-echo",
         "tool-echo",
@@ -279,9 +307,9 @@ def test_rejects_nonmatching_native_rows(case: Case, variant: str) -> None:
     request = str(user["content"])
     changed = {
         "wrong-reply": (user, model | {"content": str(model["content"]) + "x"}),
-        "wrong-handle": (
+        "extra-handle": (
             user,
-            model | {"content": str(model["content"]).replace(case.handle, "another")},
+            model | {"content": str(model["content"]).replace(" ", f" {case.handle} ", 1)},
         ),
         "wrong-id": (user | {"content": request.replace(MID, "bh_aaaaaaaaaaaa")}, model),
         "user-echo": (user, model | {"type": "USER_INPUT", "source": "USER_EXPLICIT"}),
@@ -326,6 +354,7 @@ def test_rejects_nonmatching_native_rows(case: Case, variant: str) -> None:
         True,
         False,
     )
+    assert result.wrong_reply == (variant in ("wrong-reply", "extra-handle"))
 
 
 def test_old_reply_is_not_read_as_suffix(case: Case) -> None:
@@ -337,7 +366,7 @@ def test_old_reply_is_not_read_as_suffix(case: Case) -> None:
             "type": "PLANNER_RESPONSE",
             "source": "MODEL",
             "status": "DONE",
-            "content": f"STARTUP_ANSWER {case.handle} {challenge}",
+            "content": f"STARTUP_ANSWER {challenge}",
         }
     )
     case.path.write_bytes(case.prefix)
