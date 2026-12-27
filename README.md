@@ -2221,6 +2221,8 @@ step_field = "step"
 in_progress_states = ["doing"]
 blocked_states = ["blocked", "waiting"]
 maintainer_tag = "for-maintainer"
+decision_tag = "needs-decision"
+parked_tag = "on-hold"
 stale_after_days = 5
 extra_owners = ["liaison"]
 
@@ -2228,7 +2230,7 @@ extra_owners = ["liaison"]
 widgets = "lead-a"
 ```
 
-Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field` or `[projects]` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
+Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag` and `parked_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag` or `parked_tag` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
@@ -2251,13 +2253,13 @@ Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `sta
 "waiting_for_maintainer": {"complete": true, "problems": [], "items": [
   {"kind": "pull", "key": "owner/project#12", "title": "Add the list",
    "url": "https://github.com/owner/project/pull/12", "owner": "lead-a",
-   "since": "2026-12-20T08:30:00Z", "reason": null},
+   "since": "2026-12-20T08:30:00Z", "reason": null, "needs": null},
   {"kind": "wait", "key": "P-12", "title": "Document retries", "url": null, "owner": "lead-b",
-   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose"}],
+   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose", "needs": "decision"}],
  "snoozed": [
   {"kind": "pull", "key": "owner/project#15", "title": "Defer cleanup",
    "url": "https://github.com/owner/project/pull/15", "owner": "lead-a",
-   "since": "2026-12-22T09:00:00Z", "reason": null,
+   "since": "2026-12-22T09:00:00Z", "reason": null, "needs": null,
    "until": "2026-12-26T08:00:00Z", "snoozed_at": "2026-12-25T18:00:00Z"}]}
 ```
 
@@ -2269,7 +2271,7 @@ Items are ordered oldest first, and one without a time comes last. `key` is uniq
 | `task` | A task with `maintainer_tag` in the [task source](#task-source), in any state its command lists | when the clock first saw it waiting |
 | `wait` | A task in one of `blocked_states`, without that tag, whose hold reason contains one of the maintainer's names | when the clock first saw it waiting |
 
-`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. A task whose link is a pull request already in the list is left out.
+`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. `needs` is present on every item, including in `snoozed`: always `null` for pull requests, and `null` everywhere when neither `decision_tag` nor `parked_tag` is configured in `work.toml`. When at least one of those keys is configured, `task` and `wait` items carry `"parked"` if the task has `parked_tag` (which wins if both tags are present), else `"decision"` if it has `decision_tag`, else `"action"`. A changed tag appears after the next poll or `waiting collect`. A task whose link is a pull request already in the list is left out.
 
 The names are optional. Put them in `waiting.toml` beside `poll.toml`, a file written by hand that [rules installation](#installing-clock-rules) refuses. Without it there are no `wait` items. A name matches as a whole word, in any case:
 

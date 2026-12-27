@@ -24,7 +24,7 @@ from slimemold.diagnostics.digest import (
     load_settings,
     waiting_part,
 )
-from slimemold.reviews import github, poll, pull_list, waiting
+from slimemold.reviews import github, poll, pull_list, waiting, work
 from slimemold.reviews.github import Requested, Requests, Unreachable
 from slimemold.reviews.poll import Snapshot
 from slimemold.reviews.poll import load_settings as load_poll
@@ -152,6 +152,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "owner": "lead",
                 "since": utc(NOW - 2 * DAY),
                 "reason": None,
+                "needs": None,
             },
             {
                 "kind": "task",
@@ -161,6 +162,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "owner": "lead",
                 "since": utc(NOW),
                 "reason": None,
+                "needs": None,
             },
             {
                 "kind": "wait",
@@ -170,6 +172,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "owner": None,
                 "since": utc(NOW),
                 "reason": "waits for ada's answer",
+                "needs": None,
             },
             {
                 "kind": "pull",
@@ -179,6 +182,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "owner": "lead",
                 "since": None,
                 "reason": None,
+                "needs": None,
             },
         ],
         "snoozed": [],
@@ -970,3 +974,298 @@ def test_search_treats_odd_commit_or_unknown_rollup_as_withheld_for_that_pr_only
         (3, poll.WITHHELD),
         (4, "SUCCESS"),
     ]
+
+
+def test_needs_marks_tasks_and_waits_with_both_tags_and_keeps_pulls_null(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, who="lead", tags=("for-keeper", "needs-choice", "on-hold")),
+        task(3, who="lead", tags=("for-keeper",)),
+        task(4, state="blocked", why="waits for Ada", tags=("needs-choice",)),
+        task(5, state="blocked", why="waits for Ada", tags=("needs-choice", "on-hold")),
+        task(6, state="blocked", why="waits for Ada"),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    waits.answer = Requests((requested(30, ago=HOUR),))
+
+    waits.poll()
+    capsys.readouterr()
+    assert main(["work", "--json", "--config", str(waits.fleet.config)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    shown = report["waiting_for_maintainer"]
+
+    assert {item["key"]: (item["kind"], item["needs"]) for item in shown["items"]} == {
+        "o/project#30": ("pull", None),
+        "P-1": ("task", "decision"),
+        "P-2": ("task", "parked"),
+        "P-3": ("task", "action"),
+        "P-4": ("wait", "decision"),
+        "P-5": ("wait", "parked"),
+        "P-6": ("wait", "action"),
+    }
+    for owner in report["owners"]:
+        for entry in owner["tasks"]:
+            assert "needs" not in entry
+
+    with_tags = waiting_part(shown, datetime.fromtimestamp(waits.clock, UTC), MESSAGE_LIMIT)
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, who="lead", tags=("for-keeper", "needs-choice", "on-hold")),
+        task(3, who="lead", tags=("for-keeper",)),
+        task(4, state="blocked", why="waits for Ada", tags=("needs-choice",)),
+        task(5, state="blocked", why="waits for Ada", tags=("needs-choice", "on-hold")),
+        task(6, state="blocked", why="waits for Ada"),
+    )
+    waits.poll(at=NOW + 10)
+    without_tags = waiting_part(
+        waits.shown(capsys), datetime.fromtimestamp(waits.clock, UTC), MESSAGE_LIMIT
+    )
+    assert with_tags == without_tags
+    text = "\n".join(with_tags)
+    assert "P-1" in text and "P-2" in text and "P-3" in text
+    for label in ("decision", "action", "parked"):
+        assert label not in text
+
+
+def test_needs_with_one_or_neither_tag_configured(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = (
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, who="lead", tags=("for-keeper", "on-hold")),
+        task(3, state="blocked", why="waits for Ada"),
+    )
+    waits.answer = Requests((requested(30, ago=HOUR),))
+
+    waits.fleet.tasks(*rows, decision_tag="needs-choice")
+    waits.poll(at=NOW)
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": None,
+        "P-1": "decision",
+        "P-2": "action",
+        "P-3": "action",
+    }
+
+    waits.fleet.tasks(*rows, parked_tag="on-hold")
+    waits.poll(at=NOW + 10)
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": None,
+        "P-1": "action",
+        "P-2": "parked",
+        "P-3": "action",
+    }
+
+    waits.fleet.tasks(*rows)
+    waits.poll(at=NOW + 20)
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": None,
+        "P-1": None,
+        "P-2": None,
+        "P-3": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'decision_tag = ""',
+        'decision_tag = "   "',
+        "decision_tag = 123",
+        'parked_tag = ""',
+        'parked_tag = "   "',
+        'parked_tag = ["on-hold"]',
+    ],
+)
+def test_invalid_decision_or_parked_tag_rejected(tmp_path: Path, line: str) -> None:
+    path = tmp_path / work.CONFIG
+    path.write_text(f'list_command = ["/bin/true"]\n{line}\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        work.settings(path)
+
+
+def test_needs_on_snoozed_items_and_tag_change_waits_for_next_poll(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, state="blocked", why="waits for Ada", tags=("on-hold",)),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    waits.answer = Requests((requested(30, ago=HOUR),))
+    waits.poll(at=NOW)
+
+    poll_cfg = str(waits.fleet.root / "poll.toml")
+    state_dir = str(waits.fleet.state)
+    for key in ("o/project#30", "P-1", "P-2"):
+        assert (
+            main(
+                [
+                    "waiting",
+                    "snooze",
+                    key,
+                    "--until",
+                    utc(NOW + DAY),
+                    "--config",
+                    poll_cfg,
+                    "--state-dir",
+                    state_dir,
+                ]
+            )
+            == 0
+        )
+
+    shown = waits.shown(capsys)
+    assert shown["items"] == []
+    assert {item["key"]: item["needs"] for item in shown["snoozed"]} == {
+        "o/project#30": None,
+        "P-1": "decision",
+        "P-2": "parked",
+    }
+
+    # Changing the tag in the task source does not show until the next poll.
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "on-hold")),
+        task(2, state="blocked", why="waits for Ada"),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["snoozed"]} == {
+        "o/project#30": None,
+        "P-1": "decision",
+        "P-2": "parked",
+    }
+
+    # Next poll updates the mark and keeps the snooze intact.
+    waits.poll(at=NOW + 60)
+    after = waits.shown(capsys)
+    assert after["items"] == []
+    assert {item["key"]: item["needs"] for item in after["snoozed"]} == {
+        "o/project#30": None,
+        "P-1": "parked",
+        "P-2": "action",
+    }
+
+    # Unreadable snooze file still preserves needs on the returned items.
+    (waits.fleet.state / waiting.SNOOZES).write_text("{bad json\n")
+    broken = waits.shown(capsys)
+    assert broken["complete"] is False
+    assert waiting.SNOOZES_UNREAD in broken["problems"]
+    assert {item["key"]: item["needs"] for item in broken["items"]} == {
+        "o/project#30": None,
+        "P-1": "parked",
+        "P-2": "action",
+    }
+
+
+def test_waiting_json_rollback_both_directions_and_corrupt_task_needs(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, state="blocked", why="waits for Ada", tags=("on-hold",)),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    waits.poll(at=NOW)
+
+    path = waits.fleet.state / waiting.NAME
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["task_needs"] == {"P-1": "decision", "P-2": "parked"}
+    for part_name in ("search", "listed", "tasks"):
+        assert set(raw[part_name].keys()) == {"items", "read_at", "problems"}
+        for entry in raw[part_name]["items"]:
+            assert "needs" not in entry
+            assert isinstance(waiting.Item(**entry), waiting.Item)
+        assert isinstance(waiting.part_from(raw[part_name]), waiting.Part)
+
+    # Reading an older waiting.json without task_needs succeeds with needs=None.
+    old_payload = {k: v for k, v in raw.items() if k != "task_needs"}
+    path.write_text(json.dumps(old_payload) + "\n", encoding="utf-8")
+    loaded = waiting.load(path)
+    assert loaded is not None
+    assert loaded.tasks.needs == {}
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["items"]} == {
+        "P-1": None,
+        "P-2": None,
+    }
+
+    # Corrupt task_needs is rejected as unreadable.
+    for bad_needs in (
+        ["decision"],
+        {"P-1": "urgent"},
+        {"P-1": "decision", "P-2": "urgent"},
+        {"P-1": 1},
+        {"P-1": None},
+    ):
+        path.write_text(json.dumps({**old_payload, "task_needs": bad_needs}) + "\n")
+        with pytest.raises(ValueError):
+            waiting.load(path)
+
+    # When neither tag is configured, task_needs is omitted from waiting.json.
+    waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
+    waits.poll(at=NOW + 60)
+    assert "task_needs" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_failed_task_read_keeps_items_and_needs_together(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(2, who="lead", tags=("for-keeper", "on-hold")),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    waits.poll(at=NOW)
+    assert {item["key"]: item["needs"] for item in waits.shown(capsys)["items"]} == {
+        "P-1": "decision",
+        "P-2": "parked",
+    }
+
+    monkeypatch.setattr(
+        waiting, "read_tasks", lambda _cfg, _env, at: waiting.TaskRead(at, failed=True)
+    )
+    waits.poll(at=NOW + 60)
+    after = waits.shown(capsys)
+    assert after["complete"] is False
+    assert waiting.TASKS_UNREAD in after["problems"]
+    assert {item["key"]: item["needs"] for item in after["items"]} == {
+        "P-1": "decision",
+        "P-2": "parked",
+    }
+
+
+def test_overlapping_older_poll_does_not_bring_old_needs_mark_back(
+    waits: Waits, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    waits.fleet.tasks(
+        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        decision_tag="needs-choice",
+        parked_tag="on-hold",
+    )
+    waits.poll(at=NOW)
+    real_tasks = waiting.read_tasks
+
+    def overlap(config_dir: Path, env: dict[str, str], at: int) -> waiting.TaskRead:
+        old_read = real_tasks(config_dir, env, at)
+        monkeypatch.setattr(waiting, "read_tasks", real_tasks)
+        # Newer poll starts later (NOW + 20) with updated tag and saves first.
+        waits.fleet.tasks(
+            task(1, who="lead", tags=("for-keeper", "on-hold")),
+            decision_tag="needs-choice",
+            parked_tag="on-hold",
+        )
+        waits.poll(at=NOW + 20)
+        waits.clock = NOW + 25
+        return old_read
+
+    monkeypatch.setattr(waiting, "read_tasks", overlap)
+    waits.poll(at=NOW + 10)
+
+    shown = waits.shown(capsys, at=NOW + 25)
+    assert shown["complete"] is True
+    assert [(item["key"], item["needs"]) for item in shown["items"]] == [("P-1", "parked")]
