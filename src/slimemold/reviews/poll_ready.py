@@ -25,7 +25,7 @@ EXPECTED = (
 BELLHOP_ID = re.compile(r"bh_[0-9a-f]{12}")
 BELLHOP_KEY = re.compile(r"slimemold-ready-[0-9a-f]{32}")
 FREE_KEYS = frozenset({"version", "free", "receipts"})
-RECEIPT_KEYS = frozenset({"to", "repo", "mark", "session", "key", "message", "tries"})
+RECEIPT_KEYS = frozenset({"to", "repo", "mark", "session", "key", "message", "text", "tries"})
 
 
 @dataclass(frozen=True)
@@ -104,7 +104,8 @@ class Receipt:
     mark: str
     session: str
     key: str
-    message: str
+    message: str | None
+    text: str
     tries: int = 0
 
     def notice(self) -> Notice:
@@ -208,7 +209,7 @@ def settled(
 
 def body(notices: Sequence[Notice], waiting: int, *, running: bool = False) -> str:
     heading = (
-        "From the clock: prerequisites cleared; these tasks are ready for you to start."
+        "From the clock: these tasks have no outstanding prerequisites and are ready to start."
         if running
         else "From the clock: these tasks are ready for you to start."
     )
@@ -225,7 +226,13 @@ def receipt_of(value: object) -> Receipt:
     if not isinstance(value, dict) or value.keys() != RECEIPT_KEYS:
         raise ValueError
     to, repo, mark = value["to"], value["repo"], value["mark"]
-    session, key, message, tries = value["session"], value["key"], value["message"], value["tries"]
+    session, key, message, text, tries = (
+        value["session"],
+        value["key"],
+        value["message"],
+        value["text"],
+        value["tries"],
+    )
     if (
         not isinstance(to, str)
         or not isinstance(repo, str)
@@ -234,8 +241,9 @@ def receipt_of(value: object) -> Receipt:
         or not session.strip()
         or not isinstance(key, str)
         or not BELLHOP_KEY.fullmatch(key)
-        or not isinstance(message, str)
-        or not BELLHOP_ID.fullmatch(message)
+        or not (message is None or (isinstance(message, str) and BELLHOP_ID.fullmatch(message)))
+        or not isinstance(text, str)
+        or not text
         or type(tries) is not int
         or not 0 <= tries < TRIES
     ):
@@ -243,7 +251,7 @@ def receipt_of(value: object) -> Receipt:
     match = FORMAT.revision.fullmatch(mark)
     if match is None or to != match["owner"] or not task_list.KEY.fullmatch(repo):
         raise ValueError
-    return Receipt(to, repo, mark, session, key, message, tries)
+    return Receipt(to, repo, mark, session, key, message, text, tries)
 
 
 def load_free(path: Path) -> tuple[frozenset[str] | None, tuple[Receipt, ...]]:

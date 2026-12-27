@@ -1,6 +1,7 @@
 import hashlib
 import json
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -244,6 +245,15 @@ def test_service_policy_and_pause_hold_without_marking(
     assert len(clock.dms) == 1
 
 
+RUNNING_HEAD = (
+    "From the clock: these tasks have no outstanding prerequisites and are ready to start."
+)
+NO_LIVE_SESSION = ServiceError(
+    "bellhop send: no live session",
+    {"status": "error", "error": {"code": "no_route", "message": "no live session"}},
+)
+
+
 class Bellhop:
     def __init__(self, patch: pytest.MonkeyPatch) -> None:
         self.sent: list[tuple[str, str, str]] = []
@@ -251,6 +261,7 @@ class Bellhop:
         self.refuse: Exception | None = None
         self.status_error: Exception | None = None
         self.messages: dict[str, dict[str, object]] = {}
+        self.by_key: dict[str, tuple[str, str, dict[str, object]]] = {}
         self.counter = 0
 
         def call(_services: Services, *args: str, timeout: float = 10) -> JSON:
@@ -264,6 +275,16 @@ class Bellhop:
                 raise self.refuse
             session, text = args[3], args[4]
             key = args[args.index("--key") + 1]
+            self.sent.append((session, text, key))
+            if key in self.by_key:
+                prev_session, prev_text, existing = self.by_key[key]
+                if (prev_session, prev_text) != (session, text):
+                    return {
+                        "status": "ok",
+                        "message": existing,
+                        "warnings": [f"{key} is already stored for another target"],
+                    }
+                return {"status": "ok", "message": existing}
             self.counter += 1
             msg_id = f"bh_{self.counter:012x}"
             msg: dict[str, object] = {
@@ -274,7 +295,7 @@ class Bellhop:
                 "detail": None,
             }
             self.messages[msg_id] = msg
-            self.sent.append((session, text, key))
+            self.by_key[key] = (session, text, msg)
             return {"status": "ok", "message": msg}
         if args[:2] == ("bellhop", "status"):
             if self.status_error is not None:
@@ -333,10 +354,7 @@ def test_running_owner_hears_once_via_session_only_when_cross_project_prereq_cle
     assert clock.preview() == 0
     [preview] = [row for row in lines(capsys) if row.get("kind") == poll_ready.KIND]
     assert preview["to"] == ["lead"]
-    assert (
-        preview["text"]
-        == "From the clock: prerequisites cleared; these tasks are ready for you to start.\n- P-1"
-    )
+    assert preview["text"] == f"{RUNNING_HEAD}\n- P-1"
     assert (clock.dms, bellhop.sent) == ([], [])
     assert (clock.ledger_path.read_bytes(), free_path(clock).read_bytes()) == before
 
@@ -431,12 +449,7 @@ def test_first_deploy_and_preexisting_v1_ledger_stay_rollback_compatible(
     )
     assert clock.run() == 0
     assert clock.dms == []
-    assert [(s, t) for s, t, _ in bellhop.sent] == [
-        (
-            "lead",
-            "From the clock: prerequisites cleared; these tasks are ready for you to start.\n- P-4",
-        )
-    ]
+    assert [(s, t) for s, t, _ in bellhop.sent] == [("lead", f"{RUNNING_HEAD}\n- P-4")]
 
     clock.gone("lead")
     assert clock.run() == 0
@@ -452,7 +465,7 @@ def test_owner_disappearing_between_probe_and_delivery_never_wakes(
 ) -> None:
     seed_baseline(clock)
     clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
-    bellhop.refuse = ServiceError("no live session")
+    bellhop.refuse = NO_LIVE_SESSION
     assert clock.run() == 0
     assert (clock.dms, bellhop.sent) == ([], [])
     assert [n.tries for n in ledger(clock).pending] == [1]
@@ -474,7 +487,7 @@ def test_session_only_pre_storage_exhaustion_matches_journal_outcome(
 ) -> None:
     seed_baseline(clock)
     clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
-    bellhop.refuse = ServiceError("no live session")
+    bellhop.refuse = NO_LIVE_SESSION
     assert [clock.run(), clock.run(), clock.run()] == [0, 0, 1]
     assert (clock.dms, bellhop.sent) == ([], [])
     assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.EXHAUSTED]
@@ -557,6 +570,476 @@ def test_temporary_bellhop_status_error_keeps_receipt_without_resend_or_wake(
     assert clock.run() == 0
     assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
     assert (len(bellhop.sent), ledger(clock).receipts, clock.dms) == (1, (), [])
+
+
+def test_lost_answer_after_storage_resumes_pinned_key_without_duplicate_or_cold_wake(
+    clock: Clock, bellhop: Bellhop
+) -> None:
+    seed_baseline(clock)
+    p1 = clock.item(1, depends_on=[prereq("OTHER-1")], waits=[])
+    p2 = clock.item(2, depends_on=[prereq("OTHER-2")], waits=[])
+    clock.tasks(p1)
+    real = bellhop._call
+    drop_answers = True
+
+    def flaky(*args: str, timeout: float = 10) -> JSON:
+        reply = real(*args, timeout=timeout)
+        if args[:2] == ("bellhop", "send") and drop_answers:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return reply
+
+    bellhop._call = flaky  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert clock.dms == []
+    pinned = ledger(clock).receipts
+    assert len(pinned) == 1
+    assert pinned[0].message is None
+    assert pinned[0].text == f"{RUNNING_HEAD}\n- P-1"
+    pinned_key = pinned[0].key
+    assert poll_stalled.load(clock.ledger_path, poll_ready.FORMAT).pending == ()
+
+    clock.tasks(p1, p2)
+    clock.gone("lead")
+    assert clock.run() == 0
+    clock.now += 120
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert clock.dms == [("lead", "From the clock: these tasks are ready for you to start.\n- P-2")]
+    assert ledger(clock).receipts == pinned
+
+    drop_answers = False
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert {k for _, _, k in bellhop.sent} == {pinned_key}
+    assert ledger(clock).receipts == ()
+    assert len(clock.dms) == 1
+    u1 = hashlib.sha256(str(p1["uid"]).encode()).hexdigest()
+    assert ledger(clock).marks[f"{u1}.lead"].reason == poll_stalled.TOLD
+
+
+def test_pinned_replay_keeps_pin_on_pause_and_resumes_same_key(
+    clock: Clock, bellhop: Bellhop, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    fail_once = True
+
+    def flaky(*args: str, timeout: float = 10) -> JSON:
+        nonlocal fail_once
+        if args[:2] == ("bellhop", "send") and fail_once:
+            fail_once = False
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(*args, timeout=timeout)
+
+    bellhop._call = flaky  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert (bellhop.sent, len(ledger(clock).receipts)) == ([], 1)
+    pinned_key = ledger(clock).receipts[0].key
+
+    marker = tmp_path / "paused"
+    marker.touch()
+    monkeypatch.setattr(service_policy, "require_protected_directory", lambda *_: None)
+    clock.service(frozenset({"lead"}), marker)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert (bellhop.sent, len(ledger(clock).receipts), clock.dms) == ([], 1, [])
+
+    marker.unlink()
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert len(bellhop.messages) == 1
+    assert [k for _, _, k in bellhop.sent] == [pinned_key]
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+
+
+@pytest.mark.parametrize("cause", ["recipient-removed", "reassigned"])
+def test_unsent_pin_retires_as_unconfirmed_on_recipient_removal_or_reassignment(
+    clock: Clock, bellhop: Bellhop, capsys: pytest.CaptureFixture[str], cause: str
+) -> None:
+    seed_baseline(clock)
+    p1 = clock.item(1, depends_on=[prereq("OTHER-1")], waits=[])
+    p2 = clock.item(2, owner="birch", depends_on=[prereq("OTHER-2")], waits=[])
+    clock.tasks(p1)
+    real = bellhop._call
+    fail_once = True
+
+    def flaky(*args: str, timeout: float = 10) -> JSON:
+        nonlocal fail_once
+        if args[:2] == ("bellhop", "send") and fail_once:
+            fail_once = False
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(*args, timeout=timeout)
+
+    bellhop._call = flaky  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert (bellhop.sent, len(ledger(clock).receipts)) == ([], 1)
+    lines(capsys)
+
+    if cause == "recipient-removed":
+        clock.recipients("birch")
+        clock.tasks(p1, p2)
+    else:
+        clock.tasks(clock.item(1, owner="birch", depends_on=[prereq("OTHER-1")], waits=[]), p2)
+
+    assert clock.run() == 0
+    events = lines(capsys)
+    unconfirmed = [r for r in events if r.get("status") == "unconfirmed"]
+    assert [r["task"] for r in unconfirmed] == ["P-1"]
+    assert not [r for r in events if r.get("status") == "sent" and r.get("task") == "P-1"]
+    assert ledger(clock).receipts == ()
+    assert [(s, t) for s, t, _ in bellhop.sent] == [("birch", f"{RUNNING_HEAD}\n- P-2")]
+    assert clock.dms == []
+
+
+def test_mixed_batch_unsent_pin_retires_unconfirmed_without_blocking_or_cold_wake(
+    clock: Clock, bellhop: Bellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_baseline(clock)
+    p1 = clock.item(1, depends_on=[prereq("OTHER-1")], waits=[])
+    p2 = clock.item(2, depends_on=[prereq("OTHER-2")], waits=[])
+    p3 = clock.item(3, depends_on=[prereq("OTHER-3")], waits=[])
+    clock.tasks(p1, p2)
+    real = bellhop._call
+    fail_once = True
+
+    def flaky(*args: str, timeout: float = 10) -> JSON:
+        nonlocal fail_once
+        if args[:2] == ("bellhop", "send") and fail_once:
+            fail_once = False
+            raise subprocess.TimeoutExpired(args, timeout)
+        return real(*args, timeout=timeout)
+
+    bellhop._call = flaky  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(ledger(clock).receipts) == 2
+    lines(capsys)
+
+    clock.tasks(p2, p3)
+    assert clock.run() == 0
+    events = lines(capsys)
+    unconfirmed = [r for r in events if r.get("status") == "unconfirmed"]
+    assert sorted(str(r["task"]) for r in unconfirmed) == ["P-1", "P-2"]
+    assert ledger(clock).receipts == ()
+    assert [(s, t) for s, t, _ in bellhop.sent] == [("lead", f"{RUNNING_HEAD}\n- P-3")]
+    assert clock.dms == []
+
+    clock.gone("lead")
+    assert clock.run() == 0
+    clock.now += 120
+    assert clock.run() == 0
+    assert clock.dms == []
+
+
+@pytest.mark.parametrize("mode", ["empty-ok", "internal-error"])
+def test_incomplete_or_internal_error_after_storage_keeps_saved_key(
+    clock: Clock, bellhop: Bellhop, mode: str
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    corrupt_once = True
+
+    def broken(*args: str, timeout: float = 10) -> JSON:
+        nonlocal corrupt_once
+        reply = real(*args, timeout=timeout)
+        if args[:2] == ("bellhop", "send") and corrupt_once:
+            corrupt_once = False
+            if mode == "empty-ok":
+                return {"status": "ok"}
+            raise ServiceError(
+                "bellhop send: internal error",
+                {"status": "error", "error": {"code": "internal_error", "message": "boom"}},
+            )
+        return reply
+
+    bellhop._call = broken  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert len(ledger(clock).receipts) == 1
+    saved_key = ledger(clock).receipts[0].key
+
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert {k for _, _, k in bellhop.sent} == {saved_key}
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+
+def test_partial_send_missing_state_retains_verified_id_and_settles_on_read(
+    clock: Clock, bellhop: Bellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    partial_once = True
+
+    def partial(*args: str, timeout: float = 10) -> JSON:
+        nonlocal partial_once
+        reply = real(*args, timeout=timeout)
+        if args[:2] == ("bellhop", "send") and partial_once:
+            partial_once = False
+            msg = dict(reply["message"])
+            msg.pop("state", None)
+            return {"status": "ok", "message": msg}
+        return reply
+
+    bellhop._call = partial  # type: ignore[method-assign]
+    bellhop.state = "read"
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert len(bellhop.sent) == 1
+    saved = ledger(clock).receipts
+    assert len(saved) == 1 and saved[0].message == "bh_000000000001"
+    saved_key = saved[0].key
+    lines(capsys)
+
+    assert clock.run() == 0
+    events = lines(capsys)
+    assert len(bellhop.messages) == 1
+    assert [(s, k) for s, _, k in bellhop.sent] == [("lead", saved_key)]
+    assert [r["task"] for r in events if r.get("status") == "sent"] == ["P-1"]
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+
+@pytest.mark.parametrize("phase", ["send", "status"])
+def test_ambiguous_sent_outcome_unknown_settles_once_as_unconfirmed(
+    clock: Clock, bellhop: Bellhop, capsys: pytest.CaptureFixture[str], phase: str
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+
+    def wrapped(*args: str, timeout: float = 10) -> JSON:
+        reply = real(*args, timeout=timeout)
+        if phase == "send" and args[:2] == ("bellhop", "send"):
+            msg = dict(reply["message"])
+            msg["state"] = "sent"
+            msg["detail"] = "outcome unknown: bridge dropped"
+            return {"status": "ok", "message": msg}
+        return reply
+
+    bellhop._call = wrapped  # type: ignore[method-assign]
+    bellhop.state = "pending" if phase == "status" else "sent"
+    assert clock.run() == 0
+    if phase == "status":
+        assert len(ledger(clock).receipts) == 1
+        bellhop.messages["bh_000000000001"]["state"] = "sent"
+        bellhop.messages["bh_000000000001"]["detail"] = "outcome unknown: bridge dropped"
+        lines(capsys)
+        assert clock.run() == 0
+
+    events = lines(capsys)
+    unconfirmed = [r for r in events if r.get("status") == "unconfirmed"]
+    assert len(unconfirmed) == 1 and unconfirmed[0]["task"] == "P-1"
+    assert not [r for r in events if r.get("status") == "sent" and r.get("task") == "P-1"]
+    assert len(bellhop.messages) == 1
+    assert len({k for _, _, k in bellhop.sent}) == 1
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+
+
+def test_status_unknown_id_settles_unconfirmed_while_empty_or_duplicate_holds(
+    clock: Clock, bellhop: Bellhop, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    bellhop.state = "pending"
+    assert clock.run() == 0
+    assert len(ledger(clock).receipts) == 1
+    stored_id = ledger(clock).receipts[0].message
+    assert stored_id == "bh_000000000001"
+
+    real = bellhop._call
+    mode = "empty"
+
+    def custom_status(*args: str, timeout: float = 10) -> JSON:
+        if args[:2] == ("bellhop", "status"):
+            if mode == "empty":
+                return {"status": "ok", "messages": []}
+            if mode == "duplicate":
+                row = bellhop.messages[stored_id]
+                return {"status": "ok", "messages": [row, row]}
+            if mode == "mismatched":
+                row = dict(bellhop.messages[stored_id])
+                row["key"] = "slimemold-ready-" + "0" * 32
+                return {"status": "ok", "messages": [row]}
+            if mode == "unrelated-with-warning":
+                other = {
+                    "id": "bh_999999999999",
+                    "target": {"kind": "session", "session_id": "other"},
+                    "key": "slimemold-ready-" + "9" * 32,
+                    "state": "sent",
+                    "detail": None,
+                }
+                return {
+                    "status": "ok",
+                    "messages": [other],
+                    "warnings": [f"unknown message id {stored_id}"],
+                }
+            if mode == "pruned":
+                return {
+                    "status": "ok",
+                    "messages": [],
+                    "warnings": [f"unknown message id {stored_id}"],
+                }
+        return real(*args, timeout=timeout)
+
+    bellhop._call = custom_status  # type: ignore[method-assign]
+    for current in ("empty", "duplicate", "mismatched", "unrelated-with-warning"):
+        mode = current
+        assert clock.run() == 0
+        assert (len(bellhop.sent), len(ledger(clock).receipts), clock.dms) == (1, 1, [])
+
+    lines(capsys)
+    mode = "pruned"
+    assert clock.run() == 0
+    events = lines(capsys)
+    unconfirmed = [r for r in events if r.get("status") == "unconfirmed"]
+    assert len(unconfirmed) == 1 and unconfirmed[0]["task"] == "P-1"
+    assert not [r for r in events if r.get("status") == "sent" and r.get("task") == "P-1"]
+    assert (len(bellhop.sent), ledger(clock).receipts, clock.dms) == (1, (), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+
+@pytest.mark.parametrize("bad_shape", ["list-state", "dict-state", "list-error-code"])
+def test_unhashable_state_or_error_code_retains_pin_without_error(
+    clock: Clock, bellhop: Bellhop, bad_shape: str
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    corrupt_once = True
+
+    def malformed(*args: str, timeout: float = 10) -> JSON:
+        nonlocal corrupt_once
+        reply = real(*args, timeout=timeout)
+        if args[:2] == ("bellhop", "send") and corrupt_once:
+            corrupt_once = False
+            if bad_shape == "list-error-code":
+                raise ServiceError(
+                    "bellhop send: weird error",
+                    {"status": "error", "error": {"code": ["no_route"], "message": "weird"}},
+                )
+            msg = dict(reply["message"])
+            msg["state"] = ["sent"] if bad_shape == "list-state" else {"state": "sent"}
+            return {"status": "ok", "message": msg}
+        return reply
+
+    bellhop._call = malformed  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert len(ledger(clock).receipts) == 1
+    saved = ledger(clock).receipts[0]
+    if bad_shape == "list-error-code":
+        assert saved.message is None
+    else:
+        assert saved.message == "bh_000000000001"
+
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert {k for _, _, k in bellhop.sent} == {saved.key}
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+
+def test_unrelated_reuse_warning_keeps_key_while_matching_conflict_retries(
+    clock: Clock, bellhop: Bellhop
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    mode = "unrelated"
+
+    def warned(*args: str, timeout: float = 10) -> JSON:
+        nonlocal mode
+        if args[:2] == ("bellhop", "send") and mode == "unrelated":
+            mode = "done"
+            reply = real(*args, timeout=timeout)
+            return {
+                **reply,
+                "warnings": [
+                    "key 'other-key' is already stored for bh_999999999999 with another target or text"
+                ],
+            }
+        return real(*args, timeout=timeout)
+
+    bellhop._call = warned  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
+
+    clock.tasks(
+        clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]),
+        clock.item(2, depends_on=[prereq("OTHER-2")], waits=[]),
+    )
+    conflict_once = True
+
+    def conflicted(*args: str, timeout: float = 10) -> JSON:
+        nonlocal conflict_once
+        if args[:2] == ("bellhop", "send") and conflict_once:
+            conflict_once = False
+            key = args[args.index("--key") + 1]
+            stored = {
+                "id": "bh_abcdef012345",
+                "target": {"kind": "session", "session_id": "other"},
+                "key": key,
+                "state": "sent",
+                "detail": None,
+            }
+            return {
+                "status": "ok",
+                "message": stored,
+                "warnings": [
+                    f"key '{key}' is already stored for bh_abcdef012345 with another target or text"
+                ],
+            }
+        return real(*args, timeout=timeout)
+
+    bellhop._call = conflicted  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert [n.tries for n in ledger(clock).pending] == [1]
+    assert ledger(clock).receipts == ()
+
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 2
+    assert (ledger(clock).receipts, ledger(clock).pending, clock.dms) == ((), (), [])
+
+
+def test_pinned_replay_recovers_stored_reply_without_routing_to_new_session(
+    clock: Clock, bellhop: Bellhop
+) -> None:
+    seed_baseline(clock)
+    clock.tasks(clock.item(1, depends_on=[prereq("OTHER-1")], waits=[]))
+    real = bellhop._call
+    drop_once = True
+
+    def flaky(*args: str, timeout: float = 10) -> JSON:
+        nonlocal drop_once
+        reply = real(*args, timeout=timeout)
+        if args[:2] == ("bellhop", "send") and drop_once:
+            drop_once = False
+            raise subprocess.TimeoutExpired(args, timeout)
+        return reply
+
+    bellhop._call = flaky  # type: ignore[method-assign]
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    saved_key = ledger(clock).receipts[0].key
+
+    with closing(sqlite3.connect(clock.binding_db)) as db, db:
+        db.execute("UPDATE bindings SET session_id='lead-new' WHERE agent='lead'")
+    clock.native["lead"] = {**clock.native["lead"], "session": {"id": "lead-new"}}
+
+    assert clock.run() == 0
+    assert len(bellhop.messages) == 1
+    assert [(s, k) for s, _, k in bellhop.sent] == [("lead", saved_key), ("lead", saved_key)]
+    assert (ledger(clock).receipts, clock.dms) == ((), [])
+    assert [m.reason for m in ledger(clock).marks.values()] == [poll_stalled.TOLD]
 
 
 def test_running_owner_disallowed_or_unknown_recipient_gets_no_message(
