@@ -230,7 +230,7 @@ class Launch:
         return self.draining.session if self.draining is not None else None
 
     def bound_session(self) -> str | None:
-        if self.dispatch is not None or self.agent is None or self.child.poll() is not None:
+        if self.dispatched or self.agent is None or self.child.poll() is not None:
             return None
         with binding_db(self.db) as conn:
             rows = conn.execute(
@@ -269,13 +269,15 @@ class Launch:
 
     def poll_session(self) -> None:
         if (
-            self.dispatch is not None
+            self.dispatched
             or self.on_session is None
             or self.closing
             or self.recorded_session is not None
         ):
             return
         try:
+            if self.dispatch is not None and not self.dispatch.untracked():
+                return
             sid = self.bound_session()
         except (*IO_ERRORS, TypeError):
             return
@@ -444,7 +446,7 @@ class Launch:
                     dispatch_stream = None
                 timeout = None
                 watching = (
-                    self.dispatch is None
+                    not self.dispatched
                     and self.agent is not None
                     and self.on_session is not None
                     and self.recorded_session is None

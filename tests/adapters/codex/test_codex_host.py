@@ -1,4 +1,5 @@
 import ctypes
+import io
 import json
 import os
 import select
@@ -11,7 +12,7 @@ import sysconfig
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Thread
@@ -27,8 +28,11 @@ from slimemold.adapters.codex.codex_exit import CodexGeneration, capture, teardo
 from slimemold.adapters.codex.codex_pane import pane_root
 from slimemold.adapters.codex.codex_tool import respond
 from slimemold.adapters.codex.codex_transport import control_path, native_tool, paired_pipes
+from slimemold.cli import main
 from slimemold.runtime.self_exit import Process
-from slimemold.spores.dispatch import Request, record_request
+from slimemold.sessions import terminal
+from slimemold.spores.attempt_start import ROOTS, STARTS
+from slimemold.spores.dispatch import Request, begin_attempt, record_request, transaction
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
 REMOTE = Path("/fixture/codex-a-42.sock")
@@ -728,6 +732,14 @@ def wait_until(check: Callable[[], object], *, timeout: float = 5) -> object:
     return check()
 
 
+def recorded_live_thread() -> bool:
+    output = io.StringIO()
+    with redirect_stdout(output):
+        assert main(["sessions", "--recorded", "--json"]) == 0
+    rows = json.loads(output.getvalue())["sessions"]
+    return any(row["session_id"] == "thread-e2e" and row["running"] is True for row in rows)
+
+
 def test_run_server_records_binding_inserted_after_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -747,12 +759,23 @@ def test_run_server_records_binding_inserted_after_start(
     monkeypatch.setattr(host, "pane_root", lambda *_: os.getpid())
     monkeypatch.setattr(host, "SHUTDOWN_POLL", 0.05)
 
+    record_request(
+        tmp_path / "slimemold/clock", Request("project", "task", "lead", "profile", "fixture")
+    )
     launches = tmp_path / "slimemold/clock/launches"
     observed: list[tuple[Path, str | None]] = []
+    listed: list[bool] = []
+    monkeypatch.setattr(
+        terminal,
+        "command",
+        lambda args: subprocess.CompletedProcess(
+            args, 0, json.dumps({"protocol": 1, "sessions": [], "problems": []}), ""
+        ),
+    )
 
     with tempfile.TemporaryDirectory(prefix="codex-host-", dir="/tmp") as socket_dir:
         sockets = Path(socket_dir)
-        endpoint, channel = sockets / "codex.sock", sockets / "control.sock"
+        endpoint, channel = sockets / "codex-cedar-deadbeef.sock", sockets / "control.sock"
         args = ["app-server", "--listen", f"unix://{endpoint}"]
 
         def drive() -> None:
@@ -779,6 +802,7 @@ def test_run_server_records_binding_inserted_after_start(
                 observed.append(
                     (member_file, json.loads(member_file.read_text()).get("session_id"))
                 )
+                listed.append(recorded_live_thread())
             finally:
                 os.kill(child_pid, signal.SIGTERM)
 
@@ -789,7 +813,45 @@ def test_run_server_records_binding_inserted_after_start(
 
     assert not driver.is_alive() and code == -signal.SIGTERM
     assert len(observed) == 1 and observed[0][1] == "thread-e2e"
+    assert listed == [True]
     member_file = observed[0][0]
     assert wait_until(lambda: json.loads(member_file.read_text()).get("ended_at") is not None)
     final = json.loads(member_file.read_text())
     assert (final["session_id"], final["ended_at"] is not None) == ("thread-e2e", True)
+
+
+def test_tracked_dispatch_does_not_record_through_permanent_path(
+    launch: host.Launch, tmp_path: Path
+) -> None:
+    directory = tmp_path / "clock"
+    receipt = record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
+    attempt = begin_attempt(directory, receipt).id
+    with transaction(directory, initialize=False) as db:
+        db.execute(STARTS)
+        db.execute(ROOTS)
+        db.execute(
+            "INSERT INTO attempt_starts VALUES (?, ?, ?, ?)", (attempt, "a", "codex", attempt[:8])
+        )
+    launch.dispatch = DispatchHost(directory, ("a", "codex", attempt[:8]))
+    launch.agent = "a"
+    seen: list[str] = []
+    launch.on_session = seen.append
+    launch.poll_session()
+    assert seen == []
+
+
+@pytest.mark.parametrize("damage", ["missing", "incomplete"])
+def test_unavailable_dispatch_evidence_does_not_record(
+    launch: host.Launch, tmp_path: Path, damage: str
+) -> None:
+    directory = tmp_path / "clock"
+    if damage == "incomplete":
+        record_request(directory, Request("project", "task", "lead", "profile", "fixture"))
+        with transaction(directory, initialize=False) as db:
+            db.execute(STARTS)
+    launch.dispatch = DispatchHost(directory, ("a", "codex", "00000042"))
+    launch.agent = "a"
+    seen: list[str] = []
+    launch.on_session = seen.append
+    launch.poll_session()
+    assert seen == []
