@@ -106,10 +106,6 @@ def completed(row: JSON, kind: str, source: str) -> bool:
     return (row.get("type"), row.get("source"), row.get("status")) == (kind, source, "DONE")
 
 
-def answered(tail: bytes | None, envelope: str, reply: str) -> bool:
-    return completed_reply(tail, envelope) == reply
-
-
 def completed_reply(
     tail: bytes | None, envelope: str, *, bellhop_waiting: bool = False
 ) -> str | None:

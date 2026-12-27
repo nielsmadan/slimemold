@@ -82,6 +82,7 @@ class Progress:
     session: str | None
     process: Generation | None
     exchange: Exchange
+    wrong_reply: bool = False
 
 
 def saved_deadline(db: sqlite3.Connection, attempt: str) -> int | None:

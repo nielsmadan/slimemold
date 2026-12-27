@@ -27,7 +27,7 @@ from slimemold.spores.attempt_receipt import (
     require_message,
     save,
 )
-from slimemold.spores.dispatch import checked_id, transaction
+from slimemold.spores.dispatch import checked_id, table_exists, transaction
 from slimemold.spores.retirement_record import require_not_retired
 
 SCHEMA = """
@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS attempt_answer_cursors (
     inode INTEGER,
     length INTEGER,
     digest TEXT
+) STRICT
+"""
+WRONG_REPLY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS attempt_wrong_startup_replies (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempt_answer_cursors(attempt_id)
 ) STRICT
 """
 SENDER = "slimemold"
@@ -88,10 +93,10 @@ def load_prompt(db: sqlite3.Connection, origin: OriginStart) -> tuple[Exchange, 
             exchange = replace(exchange, deadline=origin.deadline)
         return exchange, Prompt(body, reply, cursor)
     exchange = create_exchange(db, origin.attempt, deadline=origin.deadline)
-    reply = f"STARTUP_ANSWER {origin.key[0]} {exchange.challenge}"
+    reply = f"STARTUP_ANSWER {exchange.challenge}"
     body = (
-        f"Startup check for {origin.key[0]}. "
-        f"Reply in plain text with exactly this line, without using any tools: {reply}"
+        "Startup check. Reply in plain text with exactly the line below, without using any tools."
+        f"\n\n{reply}"
     )
     db.execute(
         "INSERT INTO attempt_answer_cursors (attempt_id,body,reply) VALUES (?,?,?)",
@@ -105,16 +110,24 @@ class State:
     origin: OriginStart
     exchange: Exchange
     prompt: Prompt
+    wrong_reply: bool
 
     def progress(self) -> Progress:
-        return progress(self.origin, self.exchange)
+        return replace(progress(self.origin, self.exchange), wrong_reply=self.wrong_reply)
 
 
 def load_state(db: sqlite3.Connection, attempt: str) -> State:
     require_not_retired(db, attempt)
     origin = origin_for(db, attempt)
     exchange, prompt = load_prompt(db, origin)
-    return State(origin, exchange, prompt)
+    wrong_reply = (
+        table_exists(db, "attempt_wrong_startup_replies")
+        and db.execute(
+            "SELECT 1 FROM attempt_wrong_startup_replies WHERE attempt_id=?", (attempt,)
+        ).fetchone()
+        is not None
+    )
+    return State(origin, exchange, prompt, wrong_reply)
 
 
 @dataclass(frozen=True)
@@ -122,6 +135,7 @@ class Observation:
     exchange: Exchange
     send: tuple[str, ...] | None = None
     cursor: Cursor | None = None
+    wrong_reply: bool = False
 
 
 def pin_cursor(db: sqlite3.Connection, attempt: str, cursor: Cursor) -> None:
@@ -271,10 +285,10 @@ class Controller:
             report is not None and original_row(origin, report, path, unique_pid=False) is not None
         )
 
-    def inspect(self, origin: OriginStart, exchange: Exchange, prompt: Prompt) -> Exchange:
+    def inspect(self, origin: OriginStart, exchange: Exchange, prompt: Prompt) -> Observation:
         mid, cursor = exchange.message_id, prompt.cursor
         if mid is None or cursor is None:
-            return exchange
+            return Observation(exchange)
         deadline = effective_deadline(origin, exchange)
         receipt = self.request_startup(deadline, ("bellhop", "status", mid, "--json"))
         msg = require_message(receipt, sends=False)
@@ -282,20 +296,21 @@ class Controller:
             raise UnreadableReport("unexpected startup message state")
         fresh = observed_receipt(origin, replace(exchange, delivered=False), receipt)
         if fresh.failure is not None or not fresh.delivered:
-            return fresh
+            return Observation(fresh)
         if not exchange.delivered and not exchange.answered:
             fresh = replace(fresh, deadline=with_late_grace(deadline, self.clock()))
         current = agy_transcript.snapshot(cursor.path)
         envelope = f"[bellhop {mid} from {SENDER}] {prompt.body}"
-        if current is None or not agy_transcript.answered(
-            current.suffix(cursor), envelope, prompt.reply
-        ):
-            return fresh
+        tail = current.suffix(cursor) if current is not None else None
+        reply = agy_transcript.completed_reply(tail, envelope)
+        if current is None or reply is None:
+            return Observation(fresh)
+        matches = reply == prompt.reply
         if not self.bound(origin, cursor.path):
-            return replace(fresh, deadline=deadline)
+            return Observation(replace(fresh, deadline=deadline) if matches else fresh)
         if agy_transcript.snapshot(cursor.path) != current:
-            return fresh
-        return replace(fresh, answered=True)
+            return Observation(fresh)
+        return Observation(replace(fresh, answered=matches), wrong_reply=not matches)
 
     def observe(self, state: State) -> Observation:
         origin, exchange, prompt = state.origin, state.exchange, state.prompt
@@ -309,7 +324,7 @@ class Controller:
             ):
                 return Observation(exchange)
             if exchange.message_id is not None:
-                return Observation(self.inspect(origin, exchange, prompt))
+                return self.inspect(origin, exchange, prompt)
         except JoinMismatch:
             return Observation(replace(exchange, failure=Failure.JOIN))
         baseline = agy_transcript.snapshot(path)
@@ -352,7 +367,12 @@ class Controller:
                     pin_cursor(db, attempt, observed.cursor)
                     prompt = replace(prompt, cursor=observed.cursor)
             saved = save(db, attempt, current.exchange, updated)
-            return State(current.origin, saved, prompt), send
+            wrong_reply = current.wrong_reply
+            if observed.wrong_reply and not wrong_reply and current.origin.failure is None:
+                db.execute(WRONG_REPLY_SCHEMA)
+                db.execute("INSERT INTO attempt_wrong_startup_replies VALUES (?)", (attempt,))
+                wrong_reply = True
+            return State(current.origin, saved, prompt, wrong_reply), send
 
     def record_send(self, before: State, receipt: JSON | None) -> Progress:
         attempt = before.origin.attempt
@@ -383,7 +403,7 @@ class Controller:
                 and (failure := expired(origin, updated, self.clock()) or exchange.failure)
             ):
                 updated = replace(updated, failure=failure, delivered=exchange.delivered)
-            return progress(origin, save(db, attempt, exchange, updated))
+            return replace(current, exchange=save(db, attempt, exchange, updated)).progress()
 
     def step(self, attempt: str) -> Progress:
         checked_id(attempt, "attempt ID")

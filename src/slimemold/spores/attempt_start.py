@@ -47,6 +47,7 @@ from slimemold.spores.attempt_readiness import (
     record_start_failure,
     saved_exchange,
 )
+from slimemold.spores.attempt_receipt import Failure
 from slimemold.spores.dispatch import Request, begin_attempt, table_exists, transaction
 from slimemold.spores.job_links import JobLink
 from slimemold.spores.origin_terminal import TerminalWitness
@@ -467,6 +468,8 @@ def observed_readiness(
     if progress.state == "ready":
         return Readiness("ready", "original session answered the startup check", progress.session)
     detail = progress.exchange.failure or "waiting for verified startup delivery and reply"
+    if progress.exchange.failure == Failure.DEADLINE and progress.wrong_reply:
+        detail = f"{detail}: incorrect startup reply"
     return Readiness(progress.state, detail, None)
 
 
