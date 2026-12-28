@@ -1,5 +1,6 @@
 import contextlib
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import FrameType
 from typing import Literal
@@ -26,7 +27,8 @@ from slimemold.scheduler.supervisor_state import (
     SupervisorBusyError,
     SupervisorLock,
     SupervisorState,
-    cleanup_orphans,
+    acquire_lane_lock,
+    is_lane_locked,
     load_state,
     save_state,
     write_startup_error_locked,
@@ -37,8 +39,11 @@ _READ_CHUNK_BYTES = 16384
 _MAX_READS_PER_TURN = 16
 _MAX_EXIT_DRAIN_READS = 64
 _MAX_LINE_BUFFER_BYTES = 65536
+_MAX_STATUS_BYTES = 4096
 _WAKEUP_DRAIN_BYTES = 64
 _WAKEUP_SENTINEL = object()
+_LANE_HELD = object()
+_SECRET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 @dataclass(frozen=True)
@@ -51,9 +56,11 @@ class StepSpec:
     capture_output: bool = True
     when_exists: Path | None = None
     preserve_on_drain: bool = False
-    secret_env_builder: Callable[["StepSpec"], tuple[tuple[str, ...], Mapping[str, str]]] | None = (
-        None
-    )
+    use_injector_fds: bool = False
+    secret_env_builder: (
+        Callable[["StepSpec", int | None, int | None], tuple[tuple[str, ...], Mapping[str, str]]]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,7 @@ class SupervisorTiming:
     term_grace_secs: float = 5.0
     shutdown_grace_secs: float = 10.0
     drain_limit_secs: float = 300.0
+    conflict_poll_secs: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -107,6 +115,7 @@ class SupervisorSpec:
     log_backups: int = DEFAULT_BACKUPS
     timing: SupervisorTiming = SupervisorTiming()
     conflict_check: Callable[[], str | None] | None = None
+    runtime_conflict_check: Callable[[], str | None] | None = None
     paused_check: Callable[[], bool] | None = None
 
 
@@ -123,10 +132,13 @@ class _RunningChild:
     deadline_mono: float | None
     process_start: int | None
     pipe_fd: int | None
+    owns_pipe_fd: bool = False
+    status_fd: int | None = None
+    has_status_pipe: bool = False
     line_buffer: bytearray = field(default_factory=bytearray)
+    status_buffer: bytearray = field(default_factory=bytearray)
     state: Literal["running", "stopping_term", "stopping_kill"] = "running"
     cancel_reason: str | None = None
-    cancel_handle: process_group.CancelHandle | None = None
     kill_at_mono: float | None = None
 
 
@@ -156,12 +168,10 @@ class _AlwaysOnLaneState:
     skipped_logged: bool = False
 
 
-@dataclass
-class _PendingGroupKill:
-    kill_at_mono: float
-    pgid: int
-    handle: process_group.CancelHandle
-    expected_start: int | None = None
+@dataclass(frozen=True)
+class _PipeWatch:
+    kind: Literal["log", "status"]
+    child: _RunningChild
 
 
 @dataclass(frozen=True)
@@ -291,6 +301,8 @@ def _validate_timing(timing: SupervisorTiming) -> None:
         raise ValueError("timing.shutdown_grace_secs must be >= 0")
     if timing.drain_limit_secs < 0:
         raise ValueError("timing.drain_limit_secs must be >= 0")
+    if timing.conflict_poll_secs <= 0:
+        raise ValueError("timing.conflict_poll_secs must be > 0")
 
 
 def _register_step(step: StepSpec, owner: str, step_owners: dict[str, str]) -> None:
@@ -371,7 +383,7 @@ class _Supervisor:
             for lane in spec.always_on_lanes
         ]
         self._jobs: dict[str, JobSnapshot] = self._initial_jobs()
-        self._pending_group_kills: list[_PendingGroupKill] = []
+        self._held_lanes: set[str] = set()
         self._installed_entrypoint = (
             process_group.executable_identity(spec.entrypoint)
             if spec.entrypoint is not None
@@ -380,6 +392,12 @@ class _Supervisor:
         self._pause_snapshot = _stat_pause_marker(spec.pause_marker)
         self._config_snapshot: tuple[tuple[object, ...], ...] | None = None
         self._config_error: StartupError | None = None
+        self._conflict_error: StartupError | None = None
+        self._conflict_lock = threading.Lock()
+        self._wake_closed = False
+        self._pending_conflict: tuple[bool, str | None] = (False, None)
+        self._stop_conflict = threading.Event()
+        self._conflict_thread: threading.Thread | None = None
         self._last_plist_notice: tuple[str, ...] | None = None
         self._drain_reason: str | None = None
         self._drain_deadline: float | None = None
@@ -473,6 +491,8 @@ class _Supervisor:
             active=active,
             jobs=dict(self._jobs),
             config_error=self._config_error,
+            conflict_error=self._conflict_error,
+            held_lanes=tuple(sorted(self._held_lanes)),
             recent_failures=tuple(self._recent_failures),
         )
         save_state(self._spec.state_dir, state)
@@ -496,12 +516,94 @@ class _Supervisor:
                 self._write_log_bytes(child.step.log_name, data)
         finally:
             if child.pipe_fd is not None:
-                with contextlib.suppress(KeyError, ValueError):
-                    self._selector.unregister(child.pipe_fd)
+                fd = child.pipe_fd
                 child.pipe_fd = None
+                with contextlib.suppress(KeyError, ValueError):
+                    self._selector.unregister(fd)
+                if child.owns_pipe_fd:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
             if child.proc.stdout is not None:
                 with contextlib.suppress(OSError):
                     child.proc.stdout.close()
+
+    def _close_status_pipe(self, child: _RunningChild) -> None:
+        if child.status_fd is not None:
+            fd = child.status_fd
+            child.status_fd = None
+            with contextlib.suppress(KeyError, ValueError):
+                self._selector.unregister(fd)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _drain_status_pipe(self, child: _RunningChild, *, max_reads: int) -> None:
+        if child.status_fd is None:
+            return
+        for _ in range(max_reads):
+            try:
+                chunk = os.read(child.status_fd, _MAX_STATUS_BYTES)
+            except BlockingIOError:
+                break
+            except OSError:
+                self._close_status_pipe(child)
+                return
+            if not chunk:
+                self._close_status_pipe(child)
+                return
+            remaining = _MAX_STATUS_BYTES - len(child.status_buffer)
+            if remaining > 0:
+                child.status_buffer.extend(chunk[:remaining])
+
+    def _finalize_child_output(self, child: _RunningChild, returncode: int) -> bool:
+        self._drain_child_pipe(child, max_reads=_MAX_EXIT_DRAIN_READS)
+        self._close_child_pipe(child)
+        self._drain_status_pipe(child, max_reads=_MAX_EXIT_DRAIN_READS)
+        self._close_status_pipe(child)
+        if not child.has_status_pipe:
+            return True
+        raw = child.status_buffer.decode("ascii", errors="ignore")
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if lines == ["OK"]:
+            return True
+        last = lines[-1] if lines else ""
+        if last.startswith("MISSING:"):
+            names = [
+                name
+                for name in last.removeprefix("MISSING:").split(",")
+                if _SECRET_NAME_PATTERN.fullmatch(name) is not None
+            ]
+            self._emit_event(
+                {
+                    "event": "job-missing-secrets",
+                    "job": child.lane_name,
+                    "step": child.step.name,
+                    "missing": names,
+                    "exit": returncode,
+                },
+                log_name=child.step.log_name,
+            )
+            return False
+        if last == "EXEC_ERROR":
+            self._emit_event(
+                {
+                    "event": "job-exec-failed",
+                    "job": child.lane_name,
+                    "step": child.step.name,
+                    "exit": returncode,
+                },
+                log_name=child.step.log_name,
+            )
+            return False
+        self._emit_event(
+            {
+                "event": "job-injector-failed",
+                "job": child.lane_name,
+                "step": child.step.name,
+                "exit": returncode,
+            },
+            log_name=child.step.log_name,
+        )
+        return False
 
     def _flush_complete_lines(self, child: _RunningChild) -> None:
         buf = child.line_buffer
@@ -543,20 +645,63 @@ class _Supervisor:
             if not data:
                 return
 
-    def _spawn_step(
+    def _mark_lane_held(self, lane_name: str) -> None:
+        if lane_name not in self._held_lanes:
+            self._held_lanes.add(lane_name)
+            self._state_dirty = True
+            self._emit_event({"event": "supervisor-lane-busy", "job": lane_name})
+
+    def _clear_lane_held(self, lane_name: str, mono: float | None = None) -> None:
+        if lane_name not in self._held_lanes:
+            return
+        self._held_lanes.discard(lane_name)
+        self._state_dirty = True
+        self._emit_event({"event": "supervisor-lane-cleared", "job": lane_name})
+        if mono is not None:
+            if lane_name in self._timed_by_name:
+                self._timed_by_name[lane_name].next_due = mono
+            for always in self._always_on:
+                if always.spec.name == lane_name:
+                    always.next_start = mono
+
+    def _refresh_held_lanes(self, mono: float) -> None:
+        for lane_name in list(self._held_lanes):
+            try:
+                locked = is_lane_locked(self._spec.state_dir, lane_name)
+            except (OSError, ValueError):
+                continue
+            if not locked:
+                self._clear_lane_held(lane_name, mono)
+
+    def _open_step_popen(
         self,
-        lane_name: str,
-        lane_kind: Literal["timed", "always_on"],
         step: StepSpec,
-        mono: float,
-    ) -> _RunningChild | None:
+        lock_fd: int,
+    ) -> tuple[subprocess.Popen[bytes], int | None, int | None]:
+        log_r: int | None = None
+        log_w: int | None = None
+        status_r: int | None = None
+        status_w: int | None = None
         try:
-            if step.secret_env_builder is not None:
-                argv, env = step.secret_env_builder(step)
+            if step.use_injector_fds:
+                status_r, status_w = os.pipe()
+                if step.capture_output:
+                    log_r, log_w = os.pipe()
+                if step.secret_env_builder is None:
+                    raise ValueError("use_injector_fds requires secret_env_builder")
+                argv, env = step.secret_env_builder(step, log_w, status_w)
+                stdout_target = subprocess.DEVNULL
+                stderr_target = subprocess.DEVNULL
+                pass_fds = tuple(fd for fd in (lock_fd, log_w, status_w) if fd is not None)
             else:
-                argv, env = step.argv, step.env
-            stdout_target = subprocess.PIPE if step.capture_output else subprocess.DEVNULL
-            stderr_target = subprocess.STDOUT if step.capture_output else subprocess.DEVNULL
+                argv, env = (
+                    step.secret_env_builder(step, None, None)
+                    if step.secret_env_builder is not None
+                    else (step.argv, step.env)
+                )
+                stdout_target = subprocess.PIPE if step.capture_output else subprocess.DEVNULL
+                stderr_target = subprocess.STDOUT if step.capture_output else subprocess.DEVNULL
+                pass_fds = (lock_fd,)
             proc = subprocess.Popen(
                 list(argv),
                 env=dict(env),
@@ -565,7 +710,101 @@ class _Supervisor:
                 stderr=stderr_target,
                 start_new_session=True,
                 close_fds=True,
+                pass_fds=pass_fds,
             )
+            return proc, log_r, status_r
+        except BaseException:
+            for fd in (log_r, status_r):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            raise
+        finally:
+            for fd in (log_w, status_w):
+                if fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+    def _register_spawned_child(
+        self,
+        lane_name: str,
+        lane_kind: Literal["timed", "always_on"],
+        step: StepSpec,
+        mono: float,
+        spawned: tuple[subprocess.Popen[bytes], int | None, int | None],
+    ) -> _RunningChild:
+        proc, log_r, status_r = spawned
+        pipe_fd: int | None = None
+        owns_pipe_fd = False
+        if log_r is not None:
+            pipe_fd = log_r
+            owns_pipe_fd = True
+            os.set_blocking(pipe_fd, False)
+        elif step.capture_output:
+            if proc.stdout is None:
+                raise RuntimeError("subprocess stdout pipe missing")
+            pipe_fd = proc.stdout.fileno()
+            os.set_blocking(pipe_fd, False)
+        if status_r is not None:
+            os.set_blocking(status_r, False)
+        table = process_group.process_table(read_processes=self._read_processes)
+        entry = table.get(proc.pid) if table is not None else None
+        process_start = int(entry.start.timestamp()) if entry is not None else None
+        deadline = mono + step.timeout_secs if step.timeout_secs > 0 else None
+        child = _RunningChild(
+            lane_name=lane_name,
+            lane_kind=lane_kind,
+            step=step,
+            proc=proc,
+            pid=proc.pid,
+            pgid=proc.pid,
+            started_at=int(time.time()),
+            started_mono=mono,
+            deadline_mono=deadline,
+            process_start=process_start,
+            pipe_fd=pipe_fd,
+            owns_pipe_fd=owns_pipe_fd,
+            status_fd=status_r,
+            has_status_pipe=status_r is not None,
+        )
+        if pipe_fd is not None:
+            self._selector.register(pipe_fd, selectors.EVENT_READ, _PipeWatch("log", child))
+        if status_r is not None:
+            self._selector.register(status_r, selectors.EVENT_READ, _PipeWatch("status", child))
+        return child
+
+    def _abort_spawned_child(
+        self, spawned: tuple[subprocess.Popen[bytes], int | None, int | None]
+    ) -> None:
+        proc, log_r, status_r = spawned
+        process_group.signal_group(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
+        for fd in (log_r, status_r):
+            if fd is not None:
+                with contextlib.suppress(KeyError, ValueError):
+                    self._selector.unregister(fd)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+
+    def _spawn_step(
+        self,
+        lane_name: str,
+        lane_kind: Literal["timed", "always_on"],
+        step: StepSpec,
+        mono: float,
+    ) -> _RunningChild | object | None:
+        lock_fd: int | None = None
+        try:
+            lock_fd = acquire_lane_lock(self._spec.state_dir, lane_name)
+            if lock_fd is None:
+                self._mark_lane_held(lane_name)
+                return _LANE_HELD
+            self._clear_lane_held(lane_name)
+            spawned = self._open_step_popen(step, lock_fd)
         except (OSError, ValueError, RuntimeError, LookupError) as exc:
             self._emit_event(
                 {
@@ -577,40 +816,15 @@ class _Supervisor:
                 log_name=step.log_name,
             )
             return None
+        finally:
+            if lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(lock_fd)
 
         try:
-            fd: int | None = None
-            if step.capture_output:
-                if proc.stdout is None:
-                    raise RuntimeError("subprocess stdout pipe missing")
-                fd = proc.stdout.fileno()
-                os.set_blocking(fd, False)
-            table = process_group.process_table(read_processes=self._read_processes)
-            entry = table.get(proc.pid) if table is not None else None
-            process_start = int(entry.start.timestamp()) if entry is not None else None
-            deadline = mono + step.timeout_secs if step.timeout_secs > 0 else None
-            child = _RunningChild(
-                lane_name=lane_name,
-                lane_kind=lane_kind,
-                step=step,
-                proc=proc,
-                pid=proc.pid,
-                pgid=proc.pid,
-                started_at=int(time.time()),
-                started_mono=mono,
-                deadline_mono=deadline,
-                process_start=process_start,
-                pipe_fd=fd,
-            )
-            if fd is not None:
-                self._selector.register(fd, selectors.EVENT_READ, child)
+            return self._register_spawned_child(lane_name, lane_kind, step, mono, spawned)
         except (OSError, ValueError, RuntimeError) as exc:
-            process_group.signal_group(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=1.0)
-            if proc.stdout is not None:
-                with contextlib.suppress(OSError):
-                    proc.stdout.close()
+            self._abort_spawned_child(spawned)
             self._emit_event(
                 {
                     "event": "job-start-failed",
@@ -621,20 +835,30 @@ class _Supervisor:
                 log_name=step.log_name,
             )
             return None
-        return child
 
     def _begin_cancel(self, child: _RunningChild, reason: str, mono: float) -> None:
         if child.state != "running":
             return
         child.state = "stopping_term"
         child.cancel_reason = reason
-        # Direct unreaped children cannot have their PID reused; expected_start is only for orphans.
-        child.cancel_handle = process_group.start_cancel(
-            child.pgid,
-            read_processes=self._read_processes,
-            same_session_only=True,
-            expected_start=None,
+        # Scan other descendant groups before signalling so fast exit/reparenting cannot hide them.
+        others = process_group.other_descendant_groups(
+            child.pid, read_processes=self._read_processes
         )
+        # Signal only the group of our own still-unreaped child; report any other groups left alone.
+        process_group.signal_group(child.pgid, signal.SIGTERM)
+        if others:
+            self._emit_event(
+                {
+                    "event": "job-other-groups-left",
+                    "job": child.lane_name,
+                    "step": child.step.name,
+                    "pid": child.pid,
+                    "groups": list(others),
+                },
+                log_name=child.step.log_name,
+                also_supervisor_log=True,
+            )
         child.kill_at_mono = mono + self._spec.timing.term_grace_secs
         if reason == "timeout":
             self._emit_event(
@@ -648,21 +872,9 @@ class _Supervisor:
                 log_name=child.step.log_name,
             )
 
-    def _finish_child_cancel(self, child: _RunningChild, mono: float) -> None:
-        handle = child.cancel_handle
-        ok = False
-        if handle is not None:
-            ok = process_group.finish_cancel(
-                child.pgid,
-                handle,
-                read_processes=self._read_processes,
-                same_session_only=True,
-            )
-        if not ok and child.proc.poll() is None:
-            process_group.signal_group(child.pgid, signal.SIGKILL)
-        if not ok and handle is not None and handle.groups:
-            child.kill_at_mono = mono + max(self._spec.timing.poll_secs, 0.5)
-            return
+    def _finish_child_cancel(self, child: _RunningChild, _mono: float) -> None:
+        # Child is still unreaped, so child.pgid cannot have been reused.
+        process_group.signal_group(child.pgid, signal.SIGKILL)
         child.state = "stopping_kill"
         child.kill_at_mono = None
 
@@ -838,7 +1050,7 @@ class _Supervisor:
             last_status=outcome.status,
             restarts=prev.restarts if outcome.restarts is None else outcome.restarts,
         )
-        is_failure = outcome.status in ("timeout", "start_failed", "drain_killed") or (
+        is_failure = outcome.status in ("failed", "timeout", "start_failed", "drain_killed") or (
             outcome.status != "cancelled" and outcome.exit_code not in (None, 0)
         )
         if record_failure and is_failure:
@@ -921,7 +1133,10 @@ class _Supervisor:
                 continue
 
             child = self._spawn_step(lane.spec.name, "timed", step, mono)
-            if child is None:
+            if child is _LANE_HELD:
+                lane.next_due = mono + self._spec.timing.poll_secs
+                return
+            if not isinstance(child, _RunningChild):
                 now = int(time.time())
                 self._record_step_finished(
                     step.name,
@@ -939,13 +1154,12 @@ class _Supervisor:
                     lane.run_primary_finished_at = now
                     lane.run_primary_duration_secs = 0.0
                 lane.step_index += 1
-                if self._drain_reason is not None:
+                if self._drain_reason is not None or self._conflict_error is not None:
                     break
                 continue
 
             lane.active = child
             self._record_step_started(lane.spec.name, child)
-            # Persist immediately so a SIGKILL right after spawn leaves a verifiable orphan record.
             self._persist_state_safe()
             return
 
@@ -966,7 +1180,9 @@ class _Supervisor:
         if target is None:
             lane.wait_started_at = None
             return False
-        target_busy = target.active is not None or mono >= target.next_due
+        target_busy = target.active is not None or (
+            wait_target_name not in self._held_lanes and mono >= target.next_due
+        )
         if not target_busy:
             lane.wait_started_at = None
             return False
@@ -989,10 +1205,14 @@ class _Supervisor:
         return True
 
     def _schedule_timed(self, mono: float) -> None:
-        if self._drain_reason is not None:
+        if self._drain_reason is not None or self._conflict_error is not None:
             return
         for lane in self._timed:
-            if lane.active is not None or mono < lane.next_due:
+            if (
+                lane.active is not None
+                or mono < lane.next_due
+                or lane.spec.name in self._held_lanes
+            ):
                 continue
             if (
                 lane.spec.skip_while_paused
@@ -1045,10 +1265,14 @@ class _Supervisor:
             self._advance_timed_lane(lane, mono)
 
     def _schedule_always_on(self, mono: float) -> None:
-        if self._drain_reason is not None:
+        if self._drain_reason is not None or self._conflict_error is not None:
             return
         for lane in self._always_on:
-            if lane.active is not None or mono < lane.next_start:
+            if (
+                lane.active is not None
+                or mono < lane.next_start
+                or lane.spec.name in self._held_lanes
+            ):
                 continue
             step = lane.spec.step
             if step.when_exists is not None and not step.when_exists.exists():
@@ -1069,7 +1293,10 @@ class _Supervisor:
                 continue
             lane.skipped_logged = False
             child = self._spawn_step(lane.spec.name, "always_on", step, mono)
-            if child is None:
+            if child is _LANE_HELD:
+                lane.next_start = mono + self._spec.timing.poll_secs
+                continue
+            if not isinstance(child, _RunningChild):
                 lane.restarts += 1
                 delay = lane.backoff
                 lane.backoff = min(lane.spec.backoff_max, delay * 2)
@@ -1090,35 +1317,15 @@ class _Supervisor:
             self._record_step_started(lane.spec.name, child, restarts=lane.restarts)
             self._persist_state_safe()
 
-    def _queue_remaining_group_kill(self, child: _RunningChild, mono: float) -> None:
-        handle = child.cancel_handle
-        if child.state != "stopping_term" or handle is None:
-            return
-        if child.process_start is not None:
-            safe_handle = replace(handle, expected_start=child.process_start)
-            expected_start: int | None = child.process_start
-        else:
-            safe_handle = replace(handle, signal_leader=False)
-            expected_start = None
-        if process_group.groups_alive(safe_handle):
-            self._pending_group_kills.append(
-                _PendingGroupKill(
-                    kill_at_mono=child.kill_at_mono if child.kill_at_mono is not None else mono,
-                    pgid=child.pgid,
-                    handle=safe_handle,
-                    expected_start=expected_start,
-                )
-            )
-
     def _handle_timed_exit(
         self, lane: _TimedLaneState, child: _RunningChild, returncode: int, mono: float
     ) -> None:
-        self._drain_child_pipe(child, max_reads=_MAX_EXIT_DRAIN_READS)
-        self._close_child_pipe(child)
-        self._queue_remaining_group_kill(child, mono)
+        output_ok = self._finalize_child_output(child, returncode)
 
         now = int(time.time())
         status = _exit_status(child.cancel_reason, returncode)
+        if not output_ok and child.cancel_reason is None and status == "ok":
+            status = "failed"
         duration = round(max(0.0, mono - child.started_mono), 3)
         self._record_step_finished(
             child.step.name,
@@ -1140,20 +1347,23 @@ class _Supervisor:
         if self._drain_reason is not None:
             self._finalize_timed_lane_snapshot(lane, now)
             return
+        if self._conflict_error is not None:
+            self._finish_timed_lane_run(lane, mono)
+            return
         self._advance_timed_lane(lane, mono)
 
     def _handle_always_on_exit(
         self, lane: _AlwaysOnLaneState, child: _RunningChild, returncode: int, mono: float
     ) -> None:
-        self._drain_child_pipe(child, max_reads=_MAX_EXIT_DRAIN_READS)
-        self._close_child_pipe(child)
-        self._queue_remaining_group_kill(child, mono)
+        output_ok = self._finalize_child_output(child, returncode)
 
         now = int(time.time())
         status = _exit_status(child.cancel_reason, returncode)
+        if not output_ok and child.cancel_reason is None and status == "ok":
+            status = "failed"
         ran_for = mono - child.started_mono
         lane.active = None
-        if self._drain_reason is None:
+        if self._drain_reason is None and self._conflict_error is None:
             lane.restarts += 1
             delay = lane.spec.backoff_initial if ran_for >= lane.spec.stable_secs else lane.backoff
             lane.backoff = min(lane.spec.backoff_max, delay * 2)
@@ -1170,17 +1380,36 @@ class _Supervisor:
         if lane.spec.step.name != lane.spec.name:
             self._record_step_finished(lane.spec.step.name, outcome, record_failure=False)
 
+    def _child_exited_nowait(self, child: _RunningChild) -> bool:
+        if child.proc.returncode is not None:
+            return True
+        try:
+            return os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+        except ChildProcessError:
+            return True
+
+    def _try_reap_child(self, child: _RunningChild) -> int | None:
+        if not self._child_exited_nowait(child):
+            return None
+        if child.state == "stopping_term":
+            other_alive = process_group.other_group_members_alive(
+                child.pgid, read_processes=self._read_processes
+            )
+            if other_alive is not False:
+                return None
+        return child.proc.wait()
+
     def _reap_children(self, mono: float) -> None:
         for always in self._always_on:
             child = always.active
             if child is not None:
-                rc = child.proc.poll()
+                rc = self._try_reap_child(child)
                 if rc is not None:
                     self._handle_always_on_exit(always, child, rc, mono)
         for timed in self._timed:
             child = timed.active
             if child is not None:
-                rc = child.proc.poll()
+                rc = self._try_reap_child(child)
                 if rc is not None:
                     self._handle_timed_exit(timed, child, rc, mono)
 
@@ -1214,27 +1443,7 @@ class _Supervisor:
             ):
                 self._finish_child_cancel(child, mono)
 
-        self._advance_pending_kills(mono)
         self._check_shutdown_grace(mono)
-
-    def _advance_pending_kills(self, mono: float) -> None:
-        remaining_kills: list[_PendingGroupKill] = []
-        for item in self._pending_group_kills:
-            if not process_group.groups_alive(item.handle):
-                continue
-            if mono >= item.kill_at_mono:
-                ok = process_group.finish_cancel(
-                    item.pgid,
-                    item.handle,
-                    read_processes=self._read_processes,
-                    same_session_only=True,
-                    expected_start=item.expected_start,
-                )
-                if ok:
-                    continue
-                item.kill_at_mono = mono + max(self._spec.timing.poll_secs, 0.5)
-            remaining_kills.append(item)
-        self._pending_group_kills = remaining_kills
 
     def _check_shutdown_grace(self, mono: float) -> None:
         if self._drain_reason is None:
@@ -1244,25 +1453,22 @@ class _Supervisor:
             return
         if self._shutdown_deadline is None:
             self._shutdown_deadline = mono + self._spec.timing.shutdown_grace_secs
-        if mono >= self._shutdown_deadline and (active or self._pending_group_kills):
+        if mono >= self._shutdown_deadline and active:
             self._force_shutdown_kill(active, mono)
             self._shutdown_forced = True
 
     def _force_shutdown_kill(self, active: list[_RunningChild], mono: float) -> None:
         for child in active:
-            if child.state == "stopping_term":
-                self._finish_child_cancel(child, mono)
-            elif child.proc.poll() is None:
+            if child.proc.returncode is None:
                 process_group.signal_group(child.pgid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                child.proc.wait(timeout=0.05)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    child.proc.wait(timeout=0.5)
         now = int(time.time())
         for always in self._always_on:
             active_child = always.active
             if active_child is not None and active_child.proc.returncode is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    self._drain_child_pipe(active_child, max_reads=_MAX_EXIT_DRAIN_READS)
-                    self._close_child_pipe(active_child)
+                    self._finalize_child_output(active_child, active_child.proc.returncode)
                 outcome = _StepOutcome(
                     started_at=active_child.started_at,
                     finished_at=now,
@@ -1279,8 +1485,7 @@ class _Supervisor:
             active_child = timed.active
             if active_child is not None and active_child.proc.returncode is not None:
                 with contextlib.suppress(OSError, ValueError):
-                    self._drain_child_pipe(active_child, max_reads=_MAX_EXIT_DRAIN_READS)
-                    self._close_child_pipe(active_child)
+                    self._finalize_child_output(active_child, active_child.proc.returncode)
                 duration = round(max(0.0, mono - active_child.started_mono), 3)
                 outcome = _StepOutcome(
                     started_at=active_child.started_at,
@@ -1300,17 +1505,6 @@ class _Supervisor:
                     timed.run_primary_duration_secs = duration
                 self._finalize_timed_lane_snapshot(timed, now)
                 timed.active = None
-        for item in self._pending_group_kills:
-            if not process_group.groups_alive(item.handle):
-                continue
-            process_group.finish_cancel(
-                item.pgid,
-                item.handle,
-                read_processes=self._read_processes,
-                same_session_only=True,
-                expected_start=item.expected_start,
-            )
-        self._pending_group_kills.clear()
         self._shutdown_forced = True
         self._emit_event(
             {
@@ -1320,15 +1514,60 @@ class _Supervisor:
             }
         )
 
+    def _conflict_worker(self) -> None:
+        check = self._spec.runtime_conflict_check
+        if check is None:
+            return
+        while not self._stop_conflict.wait(self._spec.timing.conflict_poll_secs):
+            try:
+                result = check()
+            except (OSError, ValueError):
+                continue
+            with self._conflict_lock:
+                self._pending_conflict = (True, result)
+                if not self._wake_closed:
+                    with contextlib.suppress(OSError):
+                        os.write(self._wake_w, b"c")
+
+    def _apply_conflict_state(self, mono: float) -> None:
+        with self._conflict_lock:
+            changed, message = self._pending_conflict
+            self._pending_conflict = (False, None)
+        if not changed:
+            return
+        if message is not None:
+            prev_msg = self._conflict_error.message if self._conflict_error is not None else None
+            self._conflict_error = StartupError(at=int(time.time()), message=message)
+            self._state_dirty = True
+            if message != prev_msg:
+                self._emit_event({"event": "supervisor-conflict", "error": message})
+            for always in self._always_on:
+                if always.active is not None:
+                    self._begin_cancel(always.active, "conflict", mono)
+            return
+        if self._conflict_error is not None:
+            self._conflict_error = None
+            self._state_dirty = True
+            self._emit_event({"event": "supervisor-conflict-cleared"})
+            for always in self._always_on:
+                if always.active is None:
+                    always.next_start = mono
+
     def _idle_wake_deadlines(self) -> list[float]:
+        if self._conflict_error is not None:
+            return []
         deadlines: list[float] = []
         for timed in self._timed:
-            if timed.active is None:
+            if timed.active is None and timed.spec.name not in self._held_lanes:
                 if timed.wait_started_at is not None:
                     deadlines.append(timed.wait_started_at + timed.spec.wait_for_lane_limit_secs)
                 else:
                     deadlines.append(timed.next_due)
-        deadlines.extend(always.next_start for always in self._always_on if always.active is None)
+        deadlines.extend(
+            always.next_start
+            for always in self._always_on
+            if always.active is None and always.spec.name not in self._held_lanes
+        )
         return deadlines
 
     def _next_timeout(self, mono: float) -> float:
@@ -1339,7 +1578,6 @@ class _Supervisor:
                 deadlines.append(child.deadline_mono)
             elif child.state == "stopping_term" and child.kill_at_mono is not None:
                 deadlines.append(child.kill_at_mono)
-        deadlines.extend(item.kill_at_mono for item in self._pending_group_kills)
         if self._drain_reason is not None:
             if self._drain_deadline is not None and any(c.state == "running" for c in active):
                 deadlines.append(self._drain_deadline)
@@ -1361,9 +1599,11 @@ class _Supervisor:
         while True:
             mono = time.monotonic()
             self._check_signals(mono)
+            self._apply_conflict_state(mono)
             self._check_entrypoint(mono)
             self._check_config(mono)
             self._check_pause_marker(mono)
+            self._refresh_held_lanes(mono)
             self._reap_children(mono)
             self._advance_cancels(mono)
             self._schedule_always_on(mono)
@@ -1371,8 +1611,7 @@ class _Supervisor:
             if self._state_dirty:
                 self._persist_state_safe()
             if self._drain_reason is not None and (
-                self._shutdown_forced
-                or (not self._all_active_children() and not self._pending_group_kills)
+                self._shutdown_forced or not self._all_active_children()
             ):
                 self._persist_state_safe()
                 break
@@ -1381,8 +1620,11 @@ class _Supervisor:
             for key, _ in ready:
                 if key.data is _WAKEUP_SENTINEL:
                     self._drain_wakeup_pipe()
-                elif isinstance(key.data, _RunningChild):
-                    self._drain_child_pipe(key.data, max_reads=_MAX_READS_PER_TURN)
+                elif isinstance(key.data, _PipeWatch):
+                    if key.data.kind == "log":
+                        self._drain_child_pipe(key.data.child, max_reads=_MAX_READS_PER_TURN)
+                    else:
+                        self._drain_status_pipe(key.data.child, max_reads=_MAX_READS_PER_TURN)
 
     def run(self) -> int:
         in_main = threading.current_thread() is threading.main_thread()
@@ -1391,9 +1633,19 @@ class _Supervisor:
             prev_int = signal.signal(signal.SIGINT, self._on_signal)
             prev_chld = signal.signal(signal.SIGCHLD, self._on_chld)
             prev_wakeup = signal.set_wakeup_fd(self._wake_w, warn_on_full_buffer=False)
+        if self._spec.runtime_conflict_check is not None:
+            self._conflict_thread = threading.Thread(
+                target=self._conflict_worker,
+                name="clock-conflict-check",
+                daemon=True,
+            )
+            self._conflict_thread.start()
         try:
             self._run_loop()
         finally:
+            self._stop_conflict.set()
+            if self._conflict_thread is not None:
+                self._conflict_thread.join(timeout=2.0)
             if in_main:
                 with contextlib.suppress(ValueError, OSError):
                     signal.set_wakeup_fd(prev_wakeup)
@@ -1401,11 +1653,12 @@ class _Supervisor:
                 signal.signal(signal.SIGTERM, prev_term)
                 signal.signal(signal.SIGINT, prev_int)
             remaining = self._all_active_children()
-            if not self._shutdown_forced and (remaining or self._pending_group_kills):
+            if not self._shutdown_forced and remaining:
                 self._force_shutdown_kill(remaining, time.monotonic())
             for child in self._all_active_children():
                 with contextlib.suppress(OSError, ValueError):
                     self._close_child_pipe(child)
+                    self._close_status_pipe(child)
                 if child.state != "running":
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         child.proc.wait(timeout=0.05)
@@ -1416,8 +1669,10 @@ class _Supervisor:
             self._selector.close()
             with contextlib.suppress(OSError):
                 os.close(self._wake_r)
-            with contextlib.suppress(OSError):
-                os.close(self._wake_w)
+            with self._conflict_lock:
+                self._wake_closed = True
+                with contextlib.suppress(OSError):
+                    os.close(self._wake_w)
             with contextlib.suppress(OSError, ValueError):
                 self._persist_state()
             with contextlib.suppress(OSError, ValueError):
@@ -1456,33 +1711,11 @@ def run_supervisor(
                         backups=spec.log_backups,
                     )
                     log.write_line(
-                        events.render({"event": "supervisor-conflict", "message": conflict}, now)
+                        events.render({"event": "supervisor-conflict", "error": conflict}, now)
                     )
                 print(f"slimemold clock: {conflict}", file=sys.stderr)
                 write_startup_error_locked(spec.state_dir, conflict, now)
                 return 1
-
-        def _log_orphan_event(event: Mapping[str, object]) -> None:
-            with contextlib.suppress(OSError, ValueError):
-                RotatingLog(
-                    spec.log_dir / SUPERVISOR_LOG,
-                    max_bytes=spec.log_max_bytes,
-                    backups=spec.log_backups,
-                ).write_line(events.render(event, time.time()))
-
-        try:
-            cleanup_orphans(
-                spec.state_dir,
-                term_grace_secs=spec.timing.term_grace_secs,
-                log=_log_orphan_event,
-                read_processes=read_processes,
-            )
-        except RuntimeError as exc:
-            now = int(time.time())
-            _log_orphan_event({"event": "supervisor-start-error", "error": str(exc)})
-            print(f"slimemold clock: {exc}", file=sys.stderr)
-            write_startup_error_locked(spec.state_dir, str(exc), now)
-            return 1
 
         prior_failures: tuple[JobFailure, ...] = ()
         with contextlib.suppress(OSError, ValueError):

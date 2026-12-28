@@ -65,6 +65,11 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         "collect", help="rebuild the waiting list from GitHub and the task source"
     )
     serve = actions.add_parser("serve", help="run a collector command when a refresh is requested")
+    serve.add_argument(
+        "--exit-with-parent",
+        action="store_true",
+        help="exit when the parent process is gone",
+    )
     serve.add_argument("collector", nargs=argparse.REMAINDER, help="-- <command> [args...]")
     for command in (snooze, unsnooze, answer, refresh, collect, serve):
         command.add_argument(
@@ -386,7 +391,12 @@ def run_waiting_serve(args: argparse.Namespace) -> int:
     except (OSError, ValueError) as exc:
         print(f"slimemold waiting serve: {printable(exc)}", file=sys.stderr)
         return 2
-    return waiting_serve.serve(paths.state_dir, command, paths.env, Path(sys.argv[0]).absolute())
+    serve_fn = (
+        waiting_serve.serve_with_parent
+        if getattr(args, "exit_with_parent", False)
+        else waiting_serve.serve
+    )
+    return serve_fn(paths.state_dir, command, paths.env, Path(sys.argv[0]).absolute())
 
 
 def run_waiting(args: argparse.Namespace) -> int:

@@ -10,7 +10,7 @@ import pytest
 from slimemold.cli import main
 from slimemold.commands.common import BUILD as INSTALLED
 from slimemold.config import clock_service
-from slimemold.config.clock_install import ClockInstallation
+from slimemold.config.clock_install import ClockInstallation, MultipleClockAgentsError
 from slimemold.config.service_policy import StartDecision
 from slimemold.diagnostics.health import DAY, JOBS, Launchd, Observations, document, launchd_state
 from slimemold.runtime._build import Build
@@ -969,6 +969,8 @@ def test_supervised_running_launchd_is_healthy_with_null_launchd_exit_and_superv
         "launchd_last_exit": None,
         "startup_error": None,
         "config_error": None,
+        "conflict_error": None,
+        "held_lanes": [],
         "jobs": {
             "tick": {
                 "running": False,
@@ -1015,6 +1017,8 @@ def test_supervised_stopped_launchd_emits_warning_and_exposes_supervisor_fields(
         "launchd_last_exit": 1,
         "startup_error": None,
         "config_error": None,
+        "conflict_error": None,
+        "held_lanes": [],
         "jobs": {},
     }
 
@@ -1747,3 +1751,78 @@ def test_supervised_config_error_surfaces_in_health_warnings_and_supervisor_doc(
     jobs = doc["jobs"]
     assert isinstance(jobs, list)
     assert all(j["healthy"] is True for j in jobs)
+
+
+def test_health_fails_on_multiple_clock_agents_without_guessing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+
+    def raise_multiple(_home: Path, _uid: int) -> ClockInstallation | None:
+        raise MultipleClockAgentsError(
+            "multiple installed clock LaunchAgents match: "
+            "org.example.slimemold-clock.plist, org.example.slimemold-tick.plist"
+        )
+
+    def fail_if_called(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"launchctl should not run: {argv}")
+
+    monkeypatch.setattr("slimemold.config.clock_install.discover", raise_multiple)
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fail_if_called)
+
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert any(
+        "multiple installed clock LaunchAgents match" in warning for warning in result["warnings"]
+    )
+    tick, nudge = result["jobs"]
+    assert tick["healthy"] is False
+    assert "multiple installed clock LaunchAgents match" in tick["reason"]
+    assert nudge["healthy"] is True
+
+
+def test_supervised_conflict_error_and_held_lanes_surface_in_health() -> None:
+    entries = [*run("run_t", NOW - 60), *run("run_n", NOW - 55, job="clock-nudge")]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=43210,
+        started_at=NOW - 600,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={},
+        conflict_error=StartupError(
+            at=NOW - 5,
+            message="conflicting LaunchAgents are loaded: org.example.slimemold-tick",
+        ),
+        held_lanes=("poll",),
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    warnings = doc["warnings"]
+    assert isinstance(warnings, list)
+    assert (
+        "supervisor conflict: conflicting LaunchAgents are loaded: org.example.slimemold-tick"
+        in warnings
+    )
+    assert "supervisor lanes waiting for existing lock holder: poll" in warnings
+    sup_doc = doc["supervisor"]
+    assert isinstance(sup_doc, dict)
+    assert sup_doc["conflict_error"] == {
+        "at": NOW - 5,
+        "message": "conflicting LaunchAgents are loaded: org.example.slimemold-tick",
+    }
+    assert sup_doc["held_lanes"] == ["poll"]
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    tick, nudge = jobs
+    assert tick["healthy"] is False
+    assert "supervisor conflict:" in tick["reason"]
+    assert nudge["healthy"] is True

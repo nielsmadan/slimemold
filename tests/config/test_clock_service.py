@@ -20,6 +20,7 @@ from slimemold.config.clock_service import (
     read_clock_service_config,
     render_plist,
     validate_label,
+    writable_command_warnings,
     write_plist,
 )
 from slimemold.config.launcher_file import SYSTEM_PATH, Injector
@@ -857,107 +858,205 @@ def _launchctl_legacy_stdout() -> str:
     )
 
 
-def test_conflicting_launchd_labels_allows_own_supervised_and_unloaded_others(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    system = tmp_path / "system-agents"
-    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", system)
-    _write_agent_plist(
-        home / "Library/LaunchAgents" / f"{LABEL_CLOCK}.plist", LABEL_CLOCK, supervised=True
-    )
-    _write_agent_plist(system / f"{LABEL_TICK}.plist", LABEL_TICK, supervised=False)
+def _launchctl_list_stdout(*labels: str) -> str:
+    rows = ["PID\tStatus\tLabel"]
+    for idx, label in enumerate(labels, start=100):
+        rows.append(f"{idx}\t0\t{label}")
+    return "\n".join(rows) + "\n"
 
+
+def test_conflicting_launchd_labels_allows_own_supervised_and_unloaded_others() -> None:
     asked: list[Sequence[str]] = []
 
     def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         asked.append(argv)
-        if argv[2].endswith(f"/{LABEL_CLOCK}"):
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout("com.apple.Finder", LABEL_CLOCK))
+        if argv == ["/bin/launchctl", "print", f"gui/{SERVICE_UID}/{LABEL_CLOCK}"]:
             return completed(0, stdout=_launchctl_supervised_stdout())
         return completed(113)
 
-    assert conflicting_launchd_labels(home, SERVICE_UID, own_label=LABEL_CLOCK, runner=runner) == ()
+    assert conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=runner) == ()
     assert asked == [
+        ["/bin/launchctl", "list"],
         ["/bin/launchctl", "print", f"gui/{SERVICE_UID}/{LABEL_CLOCK}"],
-        ["/bin/launchctl", "print", f"gui/{SERVICE_UID}/{LABEL_TICK}"],
     ]
 
 
-def test_conflicting_launchd_labels_detects_stale_legacy_own_label_and_untrusted_plist(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    system = tmp_path / "system-agents"
-    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", system)
-    real_plist = tmp_path / "external" / f"{LABEL_TICK}.plist"
-    _write_agent_plist(real_plist, LABEL_TICK, supervised=True)
-    agents = home / "Library/LaunchAgents"
-    agents.mkdir(parents=True)
-    (agents / f"{LABEL_TICK}.plist").symlink_to(real_plist)
-
+def test_conflicting_launchd_labels_detects_stale_legacy_own_label() -> None:
     def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_TICK))
         return completed(0, stdout=_launchctl_legacy_stdout())
 
-    assert conflicting_launchd_labels(home, SERVICE_UID, own_label=LABEL_TICK, runner=runner) == (
+    assert conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_TICK, runner=runner) == (
         LABEL_TICK,
     )
 
 
-def test_conflicting_launchd_labels_detects_loaded_legacy_and_other_agents(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_conflicting_launchd_labels_detects_loaded_without_plist_and_replaces(
+    tmp_path: Path,
 ) -> None:
-    home = tmp_path / "home"
-    system = tmp_path / "system-agents"
-    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", system)
-    _write_agent_plist(
-        home / "Library/LaunchAgents" / f"{LABEL_TICK}.plist", LABEL_TICK, supervised=False
-    )
-    _write_agent_plist(system / f"{LABEL_TICK}.plist", LABEL_TICK, supervised=False)
     other = "org.other.slimemold-clock"
-    _write_agent_plist(system / f"{other}.plist", other, supervised=True)
+    replaced = "org.example.slimemold-resources"
 
-    loaded = {f"gui/{SERVICE_UID}/{LABEL_TICK}", f"gui/{SERVICE_UID}/{other}"}
-
+    # Notice: no plist files exist anywhere on disk; launchctl list alone finds them.
     def runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return completed(0 if argv[2] in loaded else 113)
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(
+                0,
+                stdout=_launchctl_list_stdout(
+                    "com.apple.Finder",
+                    LABEL_CLOCK,
+                    LABEL_TICK,
+                    other,
+                    replaced,
+                ),
+            )
+        if argv == ["/bin/launchctl", "print", f"gui/{SERVICE_UID}/{LABEL_CLOCK}"]:
+            return completed(0, stdout=_launchctl_supervised_stdout())
+        return completed(0, stdout=_launchctl_legacy_stdout())
 
-    assert conflicting_launchd_labels(home, SERVICE_UID, own_label=LABEL_TICK, runner=runner) == (
-        LABEL_TICK,
-        other,
-    )
-    assert conflicting_launchd_labels(home, SERVICE_UID, own_label=None, runner=runner) == (
-        LABEL_TICK,
-        other,
-    )
+    assert conflicting_launchd_labels(
+        SERVICE_UID,
+        own_label=LABEL_CLOCK,
+        replaces=(replaced, "org.example.unloaded"),
+        runner=runner,
+    ) == (replaced, LABEL_TICK, other)
+    assert conflicting_launchd_labels(
+        SERVICE_UID, own_label=None, replaces=(replaced,), runner=runner
+    ) == (LABEL_CLOCK, replaced, LABEL_TICK, other)
+
+    cfg = parse_clock_service_config({"replaces": [replaced, replaced]}, tmp_path / "home", "d1")
+    assert cfg.replaces == (replaced,)
+    with pytest.raises(ValueError, match="replaces: invalid launchd label"):
+        parse_clock_service_config({"replaces": ["bad/label"]}, tmp_path / "home", "d2")
+    with pytest.raises(ValueError, match="replaces: expected a list"):
+        parse_clock_service_config({"replaces": replaced}, tmp_path / "home", "d3")
 
 
-def test_conflicting_launchd_labels_fails_closed_on_launchctl_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    home = tmp_path / "home"
-    system = tmp_path / "system-agents"
-    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", system)
-    _write_agent_plist(system / f"{LABEL_TICK}.plist", LABEL_TICK, supervised=False)
-
+def test_conflicting_launchd_labels_fails_closed_on_launchctl_error() -> None:
     with pytest.raises(ValueError, match="launchctl exited 3"):
         conflicting_launchd_labels(
-            home,
             SERVICE_UID,
             own_label=LABEL_CLOCK,
             runner=lambda argv: completed(3),
+        )
+
+    with pytest.raises(ValueError, match="empty output"):
+        conflicting_launchd_labels(
+            SERVICE_UID,
+            own_label=LABEL_CLOCK,
+            runner=lambda argv: completed(0, stdout=""),
+        )
+
+    with pytest.raises(ValueError, match="unexpected header"):
+        conflicting_launchd_labels(
+            SERVICE_UID,
+            own_label=LABEL_CLOCK,
+            runner=lambda argv: completed(0, stdout="wrong\theader\n"),
         )
 
     def broken(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         raise OSError("launchctl missing")
 
     with pytest.raises(ValueError, match="launchctl missing"):
-        conflicting_launchd_labels(home, SERVICE_UID, own_label=LABEL_CLOCK, runner=broken)
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=broken)
 
     def timed_out(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(argv, 5)
 
-    with pytest.raises(ValueError, match="could not ask launchd"):
-        conflicting_launchd_labels(home, SERVICE_UID, own_label=LABEL_CLOCK, runner=timed_out)
+    with pytest.raises(ValueError, match="could not list launchd jobs"):
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=timed_out)
+
+    def print_fails(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK))
+        return completed(9)
+
+    with pytest.raises(ValueError, match="launchctl exited 9"):
+        conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=print_fails)
+
+
+def test_writable_command_warnings_checks_injector_program_and_secret_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "service-home"
+    home.mkdir()
+    inj = tmp_path / "writable-dir" / "inject"
+    inj.parent.mkdir()
+    inj.write_text("#!/bin/sh\n", encoding="utf-8")
+    inj.chmod(0o755)
+    prog = tmp_path / "bin" / "slimemold"
+    prog.parent.mkdir()
+    prog.write_text("#!/bin/sh\n", encoding="utf-8")
+    prog.chmod(0o755)
+    secret_job = tmp_path / "secret-tool"
+    secret_job.write_text("#!/bin/sh\n", encoding="utf-8")
+    secret_job.chmod(0o755)
+    plain_job = tmp_path / "plain-tool"
+    plain_job.write_text("#!/bin/sh\n", encoding="utf-8")
+    plain_job.chmod(0o755)
+
+    cfg = parse_clock_service_config(
+        {
+            "injector": {"command": [str(inj)]},
+            "jobs": {"poll": {"required_secrets": ["GH_TOKEN"]}},
+            "timed_jobs": [
+                {
+                    "name": "secret-extra",
+                    "argv": [str(secret_job)],
+                    "interval_secs": 60,
+                    "timeout_secs": 10,
+                    "required_secrets": ["EXTRA_TOKEN"],
+                },
+                {
+                    "name": "plain-extra",
+                    "argv": [str(plain_job)],
+                    "interval_secs": 60,
+                    "timeout_secs": 10,
+                },
+            ],
+        },
+        home,
+        "d1",
+    )
+
+    warnings = writable_command_warnings(cfg, home=home, program=prog)
+    assert any("[injector].command" in w and str(inj) in w for w in warnings)
+    assert any("program" in w and str(prog) in w for w in warnings)
+    assert any("timed_jobs[secret-extra].argv" in w and str(secret_job) in w for w in warnings)
+    assert not any("plain-extra" in w for w in warnings)
+
+    # When everything is owned by root and not group/world writable, no warnings are emitted.
+    real_stat = os.stat
+    home_resolved = home.resolve()
+
+    def protected_stat(path: os.PathLike[str] | str) -> os.stat_result:
+        p = Path(path)
+        info = real_stat(p)
+        if p.resolve(strict=False) == home_resolved:
+            return file_info(info, SERVICE_UID, info.st_mode & ~0o022)
+        return file_info(info, 0, info.st_mode & ~0o022)
+
+    monkeypatch.setattr(os, "stat", protected_stat)
+    assert writable_command_warnings(cfg, home=home, program=prog) == ()
+
+    # When only a parent directory of the injector is writable by the service account, warn on it.
+    writable_parent = inj.parent.resolve()
+
+    def parent_writable_stat(path: os.PathLike[str] | str) -> os.stat_result:
+        p = Path(path)
+        info = real_stat(p)
+        if p.resolve(strict=False) in (home_resolved, writable_parent):
+            return file_info(info, SERVICE_UID, info.st_mode & ~0o022)
+        return file_info(info, 0, info.st_mode & ~0o022)
+
+    monkeypatch.setattr(os, "stat", parent_writable_stat)
+    parent_warnings = writable_command_warnings(cfg, home=home, program=prog)
+    assert len(parent_warnings) == 1
+    assert "parent directory" in parent_warnings[0]
+    assert str(inj.parent) in parent_warnings[0]
 
 
 def test_session_type_defaults_to_background_and_validates_overrides(tmp_path: Path) -> None:

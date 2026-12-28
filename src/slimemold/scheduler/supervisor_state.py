@@ -6,14 +6,14 @@ import math
 import os
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
 from typing import NoReturn, Self, TypeGuard
 
-from slimemold.runtime import files, process_group
-from slimemold.runtime.self_exit import processes
+from slimemold.runtime import files
+from slimemold.runtime.layout import valid_name
 
 SCHEMA_VERSION = 1
 LOCK_FILENAME = "clock-supervisor.lock"
@@ -24,9 +24,6 @@ RECENT_FAILURES_MAX = 200
 _LOCK_READ_BYTES = 64
 _LOCK_RETRY_ATTEMPTS = 4
 _LOCK_RETRY_SLEEP_SECS = 0.017
-_CLEANUP_POLL_SECS = 0.05
-_POST_KILL_WAIT_CAP_SECS = 1.0
-_POST_KILL_WAIT_MIN_SECS = 0.2
 
 
 class SupervisorBusyError(RuntimeError):
@@ -83,6 +80,8 @@ class SupervisorState:
     jobs: Mapping[str, JobSnapshot]
     startup_error: StartupError | None = None
     config_error: StartupError | None = None
+    conflict_error: StartupError | None = None
+    held_lanes: tuple[str, ...] = ()
     recent_failures: tuple[JobFailure, ...] = ()
 
 
@@ -227,23 +226,25 @@ def job_failure_to_dict(failure: JobFailure) -> dict[str, object]:
     }
 
 
+def active_child_to_dict(child: ActiveChild) -> dict[str, object]:
+    return {
+        "job": child.job,
+        "step": child.step,
+        "pid": child.pid,
+        "pgid": child.pgid,
+        "started_at": child.started_at,
+        "process_start": child.process_start,
+    }
+
+
 def state_to_dict(state: SupervisorState) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": state.schema_version,
         "pid": state.pid,
         "started_at": state.started_at,
         "updated_at": state.updated_at,
-        "active": [
-            {
-                "job": child.job,
-                "step": child.step,
-                "pid": child.pid,
-                "pgid": child.pgid,
-                "started_at": child.started_at,
-                "process_start": child.process_start,
-            }
-            for child in state.active
-        ],
+        "active": [active_child_to_dict(child) for child in state.active],
+        "held_lanes": list(state.held_lanes),
         "jobs": {name: job_snapshot_to_dict(snap) for name, snap in state.jobs.items()},
         "recent_failures": [job_failure_to_dict(item) for item in state.recent_failures],
     }
@@ -251,6 +252,8 @@ def state_to_dict(state: SupervisorState) -> dict[str, object]:
         payload["startup_error"] = startup_error_to_dict(state.startup_error)
     if state.config_error is not None:
         payload["config_error"] = startup_error_to_dict(state.config_error)
+    if state.conflict_error is not None:
+        payload["conflict_error"] = startup_error_to_dict(state.conflict_error)
     return payload
 
 
@@ -271,6 +274,9 @@ def state_from_dict(raw: object) -> SupervisorState:
         if not isinstance(name, str):
             _invalid("invalid supervisor state job key: expected str")
         jobs[name] = _parse_job_snapshot(value)
+    held_raw = raw.get("held_lanes", [])
+    if not isinstance(held_raw, list) or not all(isinstance(item, str) for item in held_raw):
+        _invalid("invalid supervisor state field 'held_lanes': expected list of strings")
     recent_raw = raw.get("recent_failures", [])
     if not isinstance(recent_raw, list):
         _invalid("invalid supervisor state field 'recent_failures': expected list")
@@ -283,6 +289,8 @@ def state_from_dict(raw: object) -> SupervisorState:
         jobs=jobs,
         startup_error=_parse_startup_error(raw.get("startup_error"), "startup_error"),
         config_error=_parse_startup_error(raw.get("config_error"), "config_error"),
+        conflict_error=_parse_startup_error(raw.get("conflict_error"), "conflict_error"),
+        held_lanes=tuple(held_raw),
         recent_failures=tuple(_parse_job_failure(item) for item in recent_raw),
     )
 
@@ -461,6 +469,7 @@ def write_startup_error_locked(state_dir: Path, message: str, now: int) -> None:
         active=existing.active if existing is not None else (),
         jobs=dict(existing.jobs) if existing is not None else {},
         startup_error=StartupError(at=now, message=message),
+        held_lanes=existing.held_lanes if existing is not None else (),
         recent_failures=existing.recent_failures if existing is not None else (),
     )
     save_state(state_dir, updated)
@@ -478,129 +487,61 @@ def record_startup_error(state_dir: Path, message: str, now: int) -> None:
         lock.release()
 
 
-def _wait_groups_exit(
-    pending: list[tuple[ActiveChild, process_group.CancelHandle]],
-    limit_secs: float,
-) -> None:
-    if limit_secs <= 0:
-        return
-    deadline = time.monotonic() + limit_secs
-    while any(process_group.groups_alive(handle) for _, handle in pending):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return
-        time.sleep(min(_CLEANUP_POLL_SECS, remaining))
+def lane_lock_filename(lane_name: str) -> str:
+    if not valid_name(lane_name):
+        raise ValueError(f"invalid lane name for lock file: {lane_name!r}")
+    return f"clock-lane-{lane_name}.lock"
 
 
-def _kill_remaining_orphans(
-    pending: list[tuple[ActiveChild, process_group.CancelHandle]],
-    term_grace_secs: float,
-    *,
-    read_processes: process_group.ProcessReader,
-) -> list[ActiveChild]:
-    still_alive: list[tuple[ActiveChild, process_group.CancelHandle]] = []
-    unresolved: list[tuple[ActiveChild, process_group.CancelHandle]] = []
-    for child, handle in pending:
-        if not process_group.groups_alive(handle):
-            continue
-        still_alive.append((child, handle))
-        killed = False
-        with contextlib.suppress(ValueError):
-            killed = process_group.finish_cancel(
-                child.pgid,
-                handle,
-                read_processes=read_processes,
-                same_session_only=True,
-                expected_start=child.process_start,
-            )
-        if not killed:
-            unresolved.append((child, handle))
-    if still_alive:
-        post_kill_wait = min(
-            _POST_KILL_WAIT_CAP_SECS, max(_POST_KILL_WAIT_MIN_SECS, term_grace_secs)
-        )
-        _wait_groups_exit(still_alive, post_kill_wait)
-    return [child for child, handle in unresolved if process_group.groups_alive(handle)]
-
-
-def _emit_orphan_event(
-    log: Callable[[dict[str, object]], None] | None,
-    event: str,
-    child: ActiveChild,
-    *,
-    reason: str | None = None,
-) -> None:
-    if log is None:
-        return
-    payload: dict[str, object] = {
-        "event": event,
-        "job": child.job,
-        "step": child.step,
-        "pid": child.pid,
-        "pgid": child.pgid,
-    }
-    if reason is not None:
-        payload["reason"] = reason
-    log(payload)
-
-
-def cleanup_orphans(
-    state_dir: Path,
-    *,
-    term_grace_secs: float = 5.0,
-    log: Callable[[dict[str, object]], None] | None = None,
-    read_processes: process_group.ProcessReader = processes,
-) -> int:
+def acquire_lane_lock(state_dir: Path, lane_name: str) -> int | None:
+    filename = lane_lock_filename(lane_name)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    uid = os.getuid()
+    dir_fd = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        previous = load_state(state_dir)
-    except ValueError as exc:
-        if (state_dir / STATE_FILENAME).is_symlink():
-            raise
-        if log is not None:
-            log({"event": "supervisor-state-corrupt", "error": str(exc)})
-        return 0
-    if previous is None or not previous.active:
-        return 0
-
-    pending: list[tuple[ActiveChild, process_group.CancelHandle]] = []
-    unresolved: list[ActiveChild] = []
-    for child in previous.active:
-        if child.process_start is None or child.pid <= 0 or child.pgid <= 0:
-            _emit_orphan_event(log, "supervisor-orphan-skipped", child, reason="unverified")
-            continue
-        handle = process_group.start_cancel(
-            child.pgid,
-            read_processes=read_processes,
-            same_session_only=True,
-            expected_start=child.process_start,
-        )
-        if not handle.signal_leader:
-            if handle.groups is None:
-                unresolved.append(child)
-                _emit_orphan_event(
-                    log,
-                    "supervisor-orphan-skipped",
-                    child,
-                    reason="process-table-unavailable",
-                )
-            continue
-        pending.append((child, handle))
-        _emit_orphan_event(log, "supervisor-orphan-cancel", child)
-
-    if pending:
-        _wait_groups_exit(pending, term_grace_secs)
-        for child in _kill_remaining_orphans(
-            pending, term_grace_secs, read_processes=read_processes
-        ):
-            unresolved.append(child)
-            _emit_orphan_event(
-                log,
-                "supervisor-orphan-skipped",
-                child,
-                reason="process-table-unavailable",
+        dir_info = os.fstat(dir_fd)
+        if dir_info.st_uid != uid:
+            raise ValueError(f"state directory not owned by current user: {state_dir}")
+        try:
+            fd = os.open(
+                filename,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=dir_fd,
             )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(
+                    f"refusing symlink lane lock file: {state_dir / filename}"
+                ) from exc
+            if exc.errno == errno.EISDIR:
+                raise ValueError(
+                    f"refusing non-regular lane lock file: {state_dir / filename}"
+                ) from exc
+            raise
+    finally:
+        os.close(dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+            raise ValueError(f"refusing unusable lane lock file: {state_dir / filename}")
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
-    if unresolved:
-        raise RuntimeError("cannot verify orphaned supervisor children: process table unavailable")
 
-    return len(pending)
+def is_lane_locked(state_dir: Path, lane_name: str) -> bool:
+    fd = acquire_lane_lock(state_dir, lane_name)
+    if fd is None:
+        return True
+    os.close(fd)
+    return False

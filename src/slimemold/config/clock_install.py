@@ -16,6 +16,10 @@ MAX_PLIST_BYTES = 64 * 1024
 LABEL_ENDINGS = ("slimemold-tick", "slimemold-clock")
 
 
+class MultipleClockAgentsError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class ClockInstallation:
     label: str
@@ -256,7 +260,7 @@ def discover(home: Path, uid: int) -> ClockInstallation | None:
             if clock is not None:
                 found[target] = clock
     if len(found) > 1:
-        raise ValueError("multiple installed clock LaunchAgents match")
+        raise MultipleClockAgentsError("multiple installed clock LaunchAgents match")
     return next(iter(found.values()), None)
 
 
@@ -286,7 +290,7 @@ def discover_label(label: str, home: Path, uid: int) -> ClockInstallation | None
         if clock is not None:
             found[target] = clock
     if len(found) > 1:
-        raise ValueError(f"multiple installed clock LaunchAgents match {label}")
+        raise MultipleClockAgentsError(f"multiple installed clock LaunchAgents match {label}")
     return next(iter(found.values()), None)
 
 

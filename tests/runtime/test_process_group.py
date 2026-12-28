@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,51 +91,6 @@ time.sleep(10)
 """
 
 
-def test_two_phase_cancel_cleans_stubborn_parent_and_detached_group(tmp_path: Path) -> None:
-    parent_file = tmp_path / "parent"
-    child_file = tmp_path / "child"
-    term_file = tmp_path / "term"
-    helper_file = tmp_path / "helper"
-
-    proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            _STUBBORN_PARENT,
-            str(parent_file),
-            str(child_file),
-            str(term_file),
-            str(helper_file),
-            _DETACHED_GRANDCHILD,
-        ],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        grandchild_pid = _eventually(
-            lambda: int(child_file.read_text(encoding="utf-8") or "0") if child_file.exists() else 0
-        )
-        handle = process_group.start_cancel(proc.pid)
-        assert handle.groups is not None
-        assert grandchild_pid in handle.groups
-        _eventually(term_file.exists)
-        helper_pid = _eventually(
-            lambda: (
-                int(helper_file.read_text(encoding="utf-8") or "0") if helper_file.exists() else 0
-            )
-        )
-        assert proc.poll() is None
-
-        assert process_group.finish_cancel(proc.pid, handle) is True
-        proc.wait(timeout=2)
-        _eventually(lambda: not _alive(grandchild_pid) and not _alive(helper_pid))
-    finally:
-        process_group.signal_group(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=2)
-
-
 def test_cancel_blocking_cleans_process_tree(tmp_path: Path) -> None:
     parent_file = tmp_path / "parent"
     child_file = tmp_path / "child"
@@ -171,8 +126,8 @@ def test_cancel_blocking_cleans_process_tree(tmp_path: Path) -> None:
         proc.wait(timeout=2)
 
 
-def test_same_session_only_kills_same_session_subpgid_and_spares_detached(
-    tmp_path: Path,
+def test_other_descendant_groups_liveness_and_signal_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     same_file = tmp_path / "same"
     detached_file = tmp_path / "detached"
@@ -190,8 +145,7 @@ Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8")
 time.sleep(10)
 """
     leader_code = """
-import signal, subprocess, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
+import subprocess, sys, time
 subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]], start_new_session=False)
 subprocess.Popen([sys.executable, "-c", sys.argv[3], sys.argv[4]], start_new_session=True)
 time.sleep(10)
@@ -211,6 +165,7 @@ time.sleep(10)
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    same_pid = 0
     detached_pid = 0
     try:
         same_pid = _eventually(
@@ -225,165 +180,38 @@ time.sleep(10)
         )
         table = process_group.process_table()
         assert table is not None and proc.pid in table
+
         same_groups = process_group.descendant_groups(proc.pid, table, same_session_only=True)
         assert same_pid in same_groups
         assert detached_pid not in same_groups
 
-        expected_start = int(table[proc.pid].start.timestamp())
-        assert (
-            process_group.cancel_blocking(
-                proc.pid, 0.1, same_session_only=True, expected_start=expected_start
-            )
-            is True
-        )
-        proc.wait(timeout=2)
-        _eventually(lambda: not _alive(same_pid))
-        time.sleep(0.05)
-        assert _alive(detached_pid)
+        other_groups = process_group.other_descendant_groups(proc.pid)
+        assert other_groups is not None
+        assert proc.pid not in other_groups
+        assert same_pid in other_groups
+        assert detached_pid in other_groups
+
+        assert process_group.other_group_members_alive(proc.pid) is False
+        assert process_group.other_group_members_alive(0) is False
+
+        # When ps fails, both helpers return None.
+        def fail_ps(*, timeout: float = 3.0) -> dict[int, Process]:
+            raise OSError(f"blocked ({timeout})")
+
+        assert process_group.other_descendant_groups(proc.pid, read_processes=fail_ps) is None
+        assert process_group.other_group_members_alive(proc.pid, read_processes=fail_ps) is None
     finally:
-        if detached_pid > 0:
-            process_group.signal_group(detached_pid, signal.SIGKILL)
-        process_group.signal_group(proc.pid, signal.SIGKILL)
+        for pid in (detached_pid, same_pid, proc.pid):
+            if pid > 0:
+                process_group.signal_group(pid, signal.SIGKILL)
         proc.wait(timeout=2)
-
-
-def test_expected_start_mismatch_refuses_to_signal_live_process() -> None:
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(10)"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        table = process_group.process_table()
-        assert table is not None and proc.pid in table
-        actual_start = int(table[proc.pid].start.timestamp())
-
-        assert (
-            process_group.cancel_blocking(proc.pid, 0.05, expected_start=actual_start + 60) is True
-        )
-        time.sleep(0.05)
-        assert proc.poll() is None
-        assert _alive(proc.pid)
-
-        assert process_group.cancel_blocking(proc.pid, 0.05, expected_start=actual_start) is True
-        proc.wait(timeout=2)
-    finally:
-        process_group.signal_group(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=2)
-
-
-def test_cancel_handles_table_failures_and_pid_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
-    signals: list[tuple[int, signal.Signals]] = []
-    monkeypatch.setattr(
-        process_group, "signal_group", lambda pgid, sig: signals.append((pgid, sig))
-    )
-    monkeypatch.setattr(os, "getpgid", lambda pid: 123 if pid == 200 else pid)
-
-    def fail_reader(*, timeout: float = 3) -> dict[int, Process]:
-        raise subprocess.TimeoutExpired("/bin/ps", timeout)
-
-    handle = process_group.start_cancel(123, read_processes=fail_reader)
-    assert handle.groups is None and handle.signal_leader is True
-    assert signals == [(123, signal.SIGTERM)]
-    assert process_group.finish_cancel(123, handle, read_processes=fail_reader) is False
-    assert signals[-1] == (123, signal.SIGKILL)
-
-    signals.clear()
-    assert (
-        process_group.finish_cancel(
-            123, process_group.CancelHandle(123, None, {}, True), read_processes=fail_reader
-        )
-        is True
-    )
-    assert signals == [(123, signal.SIGKILL)]
-
-    t0 = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
-    ts0 = int(t0.timestamp())
-    groups = {200: Process(123, t0, "child"), 201: Process(123, t0, "reused")}
-
-    signals.clear()
-    assert (
-        process_group.finish_cancel(
-            123, process_group.CancelHandle(123, None, groups, True), read_processes=fail_reader
-        )
-        is False
-    )
-    assert signals == [(123, signal.SIGKILL)]
-
-    def reused_reader(*, timeout: float = 3) -> dict[int, Process]:
-        return {201: Process(1, t0 + timedelta(seconds=5), "other")}
-
-    signals.clear()
-    assert (
-        process_group.finish_cancel(
-            123, process_group.CancelHandle(123, None, groups, True), read_processes=reused_reader
-        )
-        is True
-    )
-    assert signals == [(200, signal.SIGKILL), (123, signal.SIGKILL)]
-
-    # expected_start fails safe when process table is unreadable or PID was reused.
-    signals.clear()
-    unverified = process_group.start_cancel(123, read_processes=fail_reader, expected_start=ts0)
-    assert unverified.groups is None and unverified.signal_leader is False
-    assert signals == []
-    assert process_group.finish_cancel(123, unverified, read_processes=fail_reader) is False
-    assert signals == []
-
-    def leader_reused_reader(*, timeout: float = 3) -> dict[int, Process]:
-        return {123: Process(1, t0 + timedelta(seconds=5), "other")}
-
-    signals.clear()
-    reused = process_group.start_cancel(
-        123, read_processes=leader_reused_reader, expected_start=ts0
-    )
-    assert reused.groups == {} and reused.signal_leader is False
-    assert signals == []
-    assert process_group.finish_cancel(123, reused, read_processes=leader_reused_reader) is True
-    assert signals == []
-
-    def leader_ok_reader(*, timeout: float = 3) -> dict[int, Process]:
-        return {123: Process(1, t0, "job"), 200: Process(123, t0, "child")}
-
-    signals.clear()
-    verified = process_group.start_cancel(123, read_processes=leader_ok_reader, expected_start=ts0)
-    assert verified.signal_leader is True
-    assert signals == [(123, signal.SIGTERM)]
-    assert process_group.finish_cancel(123, verified, read_processes=fail_reader) is False
-    assert signals == [(123, signal.SIGTERM)]
-    assert process_group.finish_cancel(123, verified, read_processes=leader_reused_reader) is True
-    assert signals == [(123, signal.SIGTERM)]
 
     # Guard against accidental 0/-1 killpg.
-    monkeypatch.undo()
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
     process_group.signal_group(0, signal.SIGTERM)
     process_group.signal_group(-1, signal.SIGTERM)
-
-
-def test_finish_cancel_kills_verified_descendants_when_signal_leader_is_false(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    signals: list[tuple[int, signal.Signals]] = []
-    monkeypatch.setattr(
-        process_group, "signal_group", lambda pgid, sig: signals.append((pgid, sig))
-    )
-
-    def fail_reader(*, timeout: float = 3) -> dict[int, Process]:
-        raise subprocess.TimeoutExpired("/bin/ps", timeout)
-
-    t0 = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
-    groups = {200: Process(123, t0, "child"), 201: Process(123, t0, "reused")}
-
-    def reused_reader(*, timeout: float = 3) -> dict[int, Process]:
-        return {201: Process(1, t0 + timedelta(seconds=5), "other")}
-
-    descendants_only = process_group.CancelHandle(123, None, groups, signal_leader=False)
-    assert process_group.finish_cancel(123, descendants_only, read_processes=fail_reader) is False
-    assert signals == []
-    assert process_group.finish_cancel(123, descendants_only, read_processes=reused_reader) is True
-    assert signals == [(200, signal.SIGKILL)]
+    assert sent == []
 
 
 def test_process_table_retries_and_returns_current_pid() -> None:

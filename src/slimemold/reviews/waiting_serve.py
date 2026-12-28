@@ -32,6 +32,7 @@ __all__ = [
     "processes",
     "run_once",
     "serve",
+    "serve_with_parent",
     "signal_group",
     "wait_status",
 ]
@@ -120,16 +121,19 @@ def run_once(
     return {"status": "ok" if child.returncode == 0 else "failed", "exit": child.returncode}
 
 
-def serve(
-    state: Path,
-    argv: Sequence[str],
-    env: Mapping[str, str],
-    entrypoint: Path,
-    *,
-    timing: Timing = Timing(),
-) -> int:
-    requests = state / waiting.REQUESTS_DIR
-    installed = executable_identity(entrypoint)
+@dataclass(frozen=True)
+class _ServeTarget:
+    state: Path
+    argv: Sequence[str]
+    env: Mapping[str, str]
+    entrypoint: Path
+    exit_with_parent: bool = False
+
+
+def _run_serve(target: _ServeTarget, timing: Timing) -> int:
+    requests = target.state / waiting.REQUESTS_DIR
+    installed = executable_identity(target.entrypoint)
+    initial_ppid = os.getppid() if target.exit_with_parent else 0
     stopped = False
 
     def stop(_signal: int, _frame: FrameType | None) -> None:
@@ -137,24 +141,33 @@ def serve(
         stopped = True
 
     def stopping() -> bool:
-        return stopped
+        return stopped or (
+            target.exit_with_parent and (initial_ppid <= 1 or os.getppid() != initial_ppid)
+        )
 
     term = signal.signal(signal.SIGTERM, stop)
     interrupt = signal.signal(signal.SIGINT, stop)
     try:
         next_run = 0.0
-        while not stopped:
-            current = executable_identity(entrypoint)
+        while not stopping():
+            current = executable_identity(target.entrypoint)
             if current is not None:
                 if installed is not None and current != installed:
                     break
                 installed = current
-            if time.monotonic() >= next_run and has_request(requests, time.time()) and not stopped:
+            if (
+                time.monotonic() >= next_run
+                and has_request(requests, time.time())
+                and not stopping()
+            ):
                 start = time.monotonic()
-                result = run_once(argv, env, timing, stopping)
+                result = run_once(target.argv, target.env, timing, stopping)
                 duration = time.monotonic() - start
                 event = {"event": "waiting-serve", "duration_ms": round(duration * 1000), **result}
-                print(render(event, time.time()), flush=True)
+                try:
+                    print(render(event, time.time()), flush=True)
+                except BrokenPipeError:
+                    break
                 delay = timing.poll if result["status"] == "ok" else timing.retry
                 next_run = time.monotonic() + delay
                 continue
@@ -163,3 +176,25 @@ def serve(
         signal.signal(signal.SIGTERM, term)
         signal.signal(signal.SIGINT, interrupt)
     return 0
+
+
+def serve(
+    state: Path,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    entrypoint: Path,
+    *,
+    timing: Timing = Timing(),
+) -> int:
+    return _run_serve(_ServeTarget(state, argv, env, entrypoint, exit_with_parent=False), timing)
+
+
+def serve_with_parent(
+    state: Path,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    entrypoint: Path,
+    *,
+    timing: Timing = Timing(),
+) -> int:
+    return _run_serve(_ServeTarget(state, argv, env, entrypoint, exit_with_parent=True), timing)

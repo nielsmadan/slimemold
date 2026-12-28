@@ -50,6 +50,7 @@ PLIST_EXIT_TIMEOUT_BUFFER_SECS = 30
 PLIST_MODE = 0o644
 NOT_FOUND = 113
 LAUNCHCTL_TIMEOUT_SECS = 5
+_LAUNCHCTL_LIST_COLUMNS = 3
 
 _LABEL_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _ENV_VAR_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -61,6 +62,7 @@ _TOP_KEYS = frozenset(
         "log_dir",
         "session_type",
         "drain_limit_secs",
+        "replaces",
         "injector",
         "jobs",
         "timed_jobs",
@@ -149,6 +151,7 @@ class ClockServiceConfig:
     job_secrets: Mapping[str, JobSecrets]
     extra_jobs: tuple[ExtraTimedJob, ...]
     session_type: str = DEFAULT_SESSION_TYPE
+    replaces: tuple[str, ...] = ()
 
 
 def default_config_path(home: Path, *, as_clock: bool) -> Path:
@@ -249,6 +252,7 @@ def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockSer
     )
     session_type = _parse_session_type(data)
     drain_limit_secs = _optional_int(data, "drain_limit_secs", DEFAULT_DRAIN_LIMIT_SECS)
+    replaces = _parse_replaces(data)
     injector = parse_injector(_table(data, "injector"), home) if "injector" in data else None
     jobs = _table(data, "jobs") if "jobs" in data else {}
     _known(jobs, set(BUILTIN_JOBS), "jobs")
@@ -290,6 +294,7 @@ def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockSer
         job_secrets=job_secrets,
         extra_jobs=extra_jobs,
         session_type=session_type,
+        replaces=replaces,
     )
 
 
@@ -504,6 +509,25 @@ def _parse_session_type(data: Table) -> str:
     return value
 
 
+def _parse_replaces(data: Table) -> tuple[str, ...]:
+    if "replaces" not in data:
+        return ()
+    raw = data["replaces"]
+    match raw:
+        case list():
+            pass
+        case _:
+            raise ValueError("replaces: expected a list of launchd labels")
+    labels: list[str] = []
+    for item in raw:
+        label = _text(item, "replaces")
+        if label.startswith(".") or ".." in label or _LABEL_PATTERN.fullmatch(label) is None:
+            raise ValueError(f"replaces: invalid launchd label {label!r}")
+        if label not in labels:
+            labels.append(label)
+    return tuple(labels)
+
+
 def _parse_extra_env(table: Table, key: str, home: Path) -> Mapping[str, str]:
     if "env" not in table:
         return MappingProxyType({})
@@ -672,12 +696,14 @@ def write_plist(path: Path, data: bytes) -> None:
         temp.unlink(missing_ok=True)
 
 
-def _run_launchctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def _run_launchctl(
+    argv: Sequence[str], *, timeout_secs: float = LAUNCHCTL_TIMEOUT_SECS
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(argv),
         capture_output=True,
         text=True,
-        timeout=LAUNCHCTL_TIMEOUT_SECS,
+        timeout=timeout_secs,
         check=False,
     )
 
@@ -712,33 +738,151 @@ def _is_loaded_supervised(stdout: str) -> bool:
     return Path(args[0]).name == "slimemold" and args[1:3] == ["clock", "run"]
 
 
-def conflicting_launchd_labels(
+def _is_writable_by_service(info: os.stat_result, service_uid: int, service_gid: int) -> bool:
+    if info.st_mode & 0o002:
+        return True
+    if info.st_uid == service_uid:
+        return True
+    return info.st_gid == service_gid and bool(info.st_mode & 0o020)
+
+
+def _find_service_writable(path: Path, service_uid: int, service_gid: int) -> Path | None:
+    seen: set[Path] = set()
+    to_check: list[Path] = [path, *path.parents]
+    resolved = path.resolve(strict=False)
+    to_check.extend([resolved, *resolved.parents])
+    for candidate in to_check:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            continue
+        if _is_writable_by_service(info, service_uid, service_gid):
+            return candidate
+    return None
+
+
+def _keyed_command_paths(
+    config: ClockServiceConfig, program: Path | None
+) -> list[tuple[str, Path]]:
+    paths_to_check: list[tuple[str, Path]] = []
+    if config.injector is not None:
+        paths_to_check.extend(
+            ("[injector].command", Path(word))
+            for word in config.injector.command
+            if Path(word).is_absolute()
+        )
+    if program is not None and any(
+        config.job_secrets[name].required or config.job_secrets[name].optional
+        for name in BUILTIN_JOBS
+    ):
+        paths_to_check.append(("program", program))
+    for extra in config.extra_jobs:
+        if extra.secrets.required or extra.secrets.optional:
+            paths_to_check.extend(
+                (f"timed_jobs[{extra.name}].argv", Path(word))
+                for word in extra.argv
+                if Path(word).is_absolute()
+            )
+    return paths_to_check
+
+
+def writable_command_warnings(
+    config: ClockServiceConfig,
+    *,
     home: Path,
+    program: Path | None = None,
+) -> tuple[str, ...]:
+    try:
+        home_info = os.stat(home)
+        service_uid, service_gid = home_info.st_uid, home_info.st_gid
+    except OSError:
+        service_uid, service_gid = os.getuid(), os.getgid()
+
+    warnings: list[str] = []
+    seen_paths: set[Path] = set()
+    for source, path in _keyed_command_paths(config, program):
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+        writable = _find_service_writable(path, service_uid, service_gid)
+        if writable is None:
+            continue
+        if writable in (path, path.resolve(strict=False)):
+            warnings.append(f"{source} path {path} is writable by the service account")
+        else:
+            warnings.append(
+                f"{source} path {path} has parent directory {writable} writable by the service account"
+            )
+    return tuple(warnings)
+
+
+def _parse_launchctl_list(stdout: str) -> set[str]:
+    lines = stdout.splitlines()
+    if not lines:
+        raise ValueError("could not list launchd jobs: empty output")
+    header = lines[0].split("\t")
+    if (
+        len(header) < _LAUNCHCTL_LIST_COLUMNS
+        or header[0].strip() != "PID"
+        or header[2].strip() != "Label"
+    ):
+        raise ValueError("could not list launchd jobs: unexpected header")
+    loaded: set[str] = set()
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) >= _LAUNCHCTL_LIST_COLUMNS and parts[2].strip():
+            loaded.add(parts[2].strip())
+    return loaded
+
+
+def _is_clock_label(label: str) -> bool:
+    return "." in label and label.rsplit(".", 1)[-1] in VALID_LABEL_ENDINGS
+
+
+def conflicting_launchd_labels(
     uid: int,
     *,
     own_label: str | None = None,
+    replaces: Sequence[str] = (),
+    timeout_secs: float = LAUNCHCTL_TIMEOUT_SECS,
     runner: LaunchctlRunner | None = None,
 ) -> tuple[str, ...]:
-    candidates_to_check: set[str] = {
-        entry.stem
-        for directory in (home / "Library/LaunchAgents", clock_install.SYSTEM_AGENTS)
-        for entry in clock_install.candidates(directory)
-    }
-    if own_label is not None:
-        candidates_to_check.add(own_label)
-    execute = _run_launchctl if runner is None else runner
-    active: list[str] = []
-    for label in sorted(candidates_to_check):
+    execute: LaunchctlRunner = (
+        (lambda argv: _run_launchctl(argv, timeout_secs=timeout_secs)) if runner is None else runner
+    )
+    try:
+        listed = execute(["/bin/launchctl", "list"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"could not list launchd jobs: {exc}") from exc
+    if listed.returncode != 0:
+        raise ValueError(f"could not list launchd jobs: launchctl exited {listed.returncode}")
+    loaded = _parse_launchctl_list(listed.stdout)
+
+    replaces_set = set(replaces)
+    active: set[str] = set()
+    for label in loaded:
+        if label == own_label:
+            continue
+        if _is_clock_label(label) or label in replaces_set:
+            active.add(label)
+
+    if own_label is not None and own_label in loaded:
         try:
-            result = execute(["/bin/launchctl", "print", f"gui/{uid}/{label}"])
+            result = execute(["/bin/launchctl", "print", f"gui/{uid}/{own_label}"])
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError(f"could not ask launchd about conflicting job {label}: {exc}") from exc
+            raise ValueError(
+                f"could not ask launchd about conflicting job {own_label}: {exc}"
+            ) from exc
         if result.returncode == 0:
-            if label != own_label or not _is_loaded_supervised(result.stdout):
-                active.append(label)
+            if not _is_loaded_supervised(result.stdout):
+                active.add(own_label)
         elif result.returncode != NOT_FOUND:
             raise ValueError(
-                f"could not ask launchd about conflicting job {label}: "
+                f"could not ask launchd about conflicting job {own_label}: "
                 f"launchctl exited {result.returncode}"
             )
-    return tuple(active)
+
+    return tuple(sorted(active))

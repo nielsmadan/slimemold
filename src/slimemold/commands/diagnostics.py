@@ -198,6 +198,11 @@ def run_health(args: argparse.Namespace) -> int:
             decision,
             supervisor=supervisor,
             supervisor_warning=supervisor_warning,
+            discovery_failure=(
+                str(discovery_error)
+                if isinstance(discovery_error, clock_install.MultipleClockAgentsError)
+                else None
+            ),
             interval_secs=interval_secs,
         ),
         now,

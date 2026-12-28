@@ -17,8 +17,9 @@
 Secrets never enter the supervisor's own environment, logs, state file, or unrelated jobs:
 
 - Jobs with empty `required_secrets` and `optional_secrets` (such as `tick`, `nudge`, and `resources`) run without calling `[injector]`, receiving only `HOME`, `PATH`, `LANG`, and optional `SLIMEMOLD_ALERT_COMMAND` (plus caller XDG/TMPDIR vars when run interactively without `--as-clock`).
-- Jobs that declare secrets run through an isolated child trampoline (`python -I -B -m slimemold.commands.clock_exec`): `[injector].command` runs first, then `clock_exec` re-verifies `clock-service.toml` trust, config SHA-256 digest, target argument digest, and `store_variable`, extracts **only** that job's `required_secrets` and `optional_secrets`, strips everything else (including `[injector.env]` and unrelated tokens), and `os.execve`s the target.
-- A missing required secret fails only that job (naming the missing variable names on stderr, never values), leaving all other lanes healthy.
+- Jobs that declare secrets run through an isolated child trampoline (`python -I -B -m slimemold.commands.clock_exec`): `[injector].command` runs with its stdout and stderr redirected to `/dev/null` so injector output never enters any log; the supervisor passes the job's log pipe and a fixed status pipe to `clock_exec` as extra descriptors, which `clock_exec` binds to stdout/stderr right before `os.execve` after re-verifying `clock-service.toml` trust, config SHA-256 digest, target argument digest, and `store_variable`, extracting **only** that job's `required_secrets` and `optional_secrets`, and stripping everything else (including `[injector.env]` and unrelated tokens).
+- A missing required secret or an injector failure fails only that job and records a fixed event (`job-missing-secrets` naming only the missing variable names, `job-injector-failed`, or `job-exec-failed`) with the exit status, leaving all other lanes healthy.
+- A job that receives keys could print them itself; the supervisor does not filter a job's own output.
 
 ## Trust and ownership rules
 
@@ -27,6 +28,7 @@ In `--as-clock` mode, `slimemold clock run` enforces the same installation bound
 - `clock-service.toml` (default `/etc/slimemold/clock-service.toml`) must itself be a regular file (never a symlink) with one hard link and size at most 64 KiB, owned by `root` or the protected installation owner, **never** owned or writable by the service account, group, or others.
 - The discovered LaunchAgent plist may be a symlink in `~/Library/LaunchAgents` pointing to a regular file (at most 64 KiB) in a protected directory, or a regular file in `/Library/LaunchAgents`; its resolved target file must be owned by `root` or the protected installation owner, never owned or writable by the service account, group, or others.
 - Every parent directory of `clock-service.toml` and of the resolved plist target must satisfy the same ownership and write protection (`0o022` clear). A user-writable source checkout does not grant ownership: only `root` or a protected installation owner qualifies.
+- Executables named in `[injector].command` or in a job's `argv` are **not** refused if writable by the service account: because the service account runs the injector itself, refusing them would add no security boundary and would block legitimate local tools. Instead, `slimemold clock plist` warns on stderr for each absolute path in `[injector].command` or in a secret-bearing job's `argv` whose file or parent directory is writable by the service account.
 - Edits to `clock-service.toml` are picked up automatically: when its content changes and the new file is valid and trusted, the supervisor drains cleanly with reason `config-change` and exits `0` so `launchd` restarts it with the new settings (no manual restart needed). If the edited file is invalid or untrusted, the supervisor keeps running with its loaded config, logs `supervisor-config-error`, and reports `config_error` in `slimemold clock status` and `slimemold health`. Changes to the three plist-baked settings (`log_dir`, `drain_limit_secs`, `session_type`) still require regenerating the plist with `slimemold clock plist` and reloading it (`launchctl bootout` then `launchctl bootstrap`); when only those settings change, the supervisor logs `supervisor-config-plist-reload-needed` and keeps running until the plist is reloaded.
 - Interactive runs (without `--as-clock`) allow a user-owned config file (`~/.config/slimemold/clock-service.toml`) and accept `--state-dir`, `--entrypoint`, `--pause-marker`, and `--no-conflict-check` for local testing.
 
@@ -37,10 +39,11 @@ In `--as-clock` mode, `slimemold clock run` enforces the same installation bound
 - Pass `--label` ending in `.slimemold-clock` or `.slimemold-tick`.
 - When running `clock plist` as `root`, pass `--home /path/to/service-home` whenever `log_dir` uses the default or `~/...` (otherwise `~` would resolve to root's home).
 - If you run `clock plist --out ...` as a non-root user and the written file is writable by you, it warns on stderr that `--as-clock` requires the plist and `clock-service.toml` to be owned by `root` or the protected installation owner.
+- When writing `--out` inside a scanned `LaunchAgents` folder (`~/Library/LaunchAgents` or `/Library/LaunchAgents`), `clock plist` refuses if another `*.slimemold-tick.plist` or `*.slimemold-clock.plist` already exists there under a different name. Prepare replacement plists outside those folders first.
 
 ### LaunchAgent discovery
 
-`clock_install.discover()` scans `~/Library/LaunchAgents` and `/Library/LaunchAgents` for `*.slimemold-tick.plist` and `*.slimemold-clock.plist`. It recognizes both supervised (`slimemold clock run`) plists and legacy (`slimemold-clock` wrapper) plists. Finding more than one distinct target plist fails discovery rather than guessing.
+`clock_install.discover()` scans `~/Library/LaunchAgents` and `/Library/LaunchAgents` for `*.slimemold-tick.plist` and `*.slimemold-clock.plist`. It recognizes both supervised (`slimemold clock run`) plists and legacy (`slimemold-clock` wrapper) plists. Finding more than one distinct target plist fails discovery across `selfcheck`, `cycle`, and `health` rather than guessing which one counts.
 
 ## Install from scratch
 
@@ -89,12 +92,18 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.slimemold-cl
 
 ## Switch over from existing LaunchAgents
 
-`slimemold clock run` checks all installed `*.slimemold-tick.plist` and `*.slimemold-clock.plist` candidates plus `--label` and refuses to start if any other candidate is loaded in `gui/$(id -u)`, or if `--label` is loaded running something other than `slimemold clock run`.
+Unloading the old LaunchAgents **before** loading the new one is what prevents two schedulers from overlapping. As a safety net (not mutual exclusion), `slimemold clock run` asks `launchctl list` for loaded labels at startup (failing closed) and again roughly once a minute in the background:
+
+- Every loaded `*.slimemold-tick` and `*.slimemold-clock` label other than `--label` counts as a conflict, even if its plist file was already removed.
+- Every label listed in top-level `replaces = [...]` (for example `["org.example.resources"]`) counts as a conflict while loaded. For any label outside `*.slimemold-tick`, `*.slimemold-clock`, and `replaces`, Slime Mold cannot know it exists.
+- If `--label` itself is loaded running something other than `slimemold clock run`, it counts as a conflict.
+- If a conflict appears while the service is running, it is noticed within about one minute, logged once (`supervisor-conflict`), shown in `clock status` (`conflict_error`), and fails `health`; new work is blocked in every lane (including `resources` and `waiting`), running timed work drains cleanly, `waiting` stops, and the service resumes automatically once the conflicting agent is unloaded. An unreadable `launchctl` response while running is ignored rather than wedging the service.
 
 You can either keep the existing `*.slimemold-tick` label in place (minimizing external config/watchdog changes) or move to `*.slimemold-clock`:
 
-1. Create and check `/etc/slimemold/clock-service.toml` (protected from service-account writes).
-2. Unload the legacy LaunchAgents the supervisor replaces **first**, before removing or swapping any plist files (old `.slimemold-tick` wrapper, any standalone `resources` sampler agent, and any standalone `waiting serve` agent):
+1. Create and check `/etc/slimemold/clock-service.toml` (protected from service-account writes), listing any standalone LaunchAgents it replaces under `replaces = [...]`.
+2. **Check who can write the injector and each program that gets keys:** run `slimemold clock plist` to render the replacement plist **outside** `~/Library/LaunchAgents` and `/Library/LaunchAgents` and review any stderr warnings about paths writable by the service account.
+3. Unload the legacy LaunchAgents the supervisor replaces **first**, before removing or swapping any plist files (old `.slimemold-tick` wrapper, any standalone `resources` sampler agent, and any standalone `waiting serve` agent):
 
 ```sh
 launchctl bootout gui/$(id -u)/org.example.slimemold-tick
@@ -102,22 +111,31 @@ launchctl bootout gui/$(id -u)/org.example.resources
 launchctl bootout gui/$(id -u)/org.example.waiting-serve
 ```
 
-3. Remove the old plist files (if switching labels, ensure only one matching `.slimemold-tick` or `.slimemold-clock` plist will remain in `~/Library/LaunchAgents` and `/Library/LaunchAgents`), generate the supervised plist for your chosen label (`org.example.slimemold-tick` or `org.example.slimemold-clock`), install or link it, and bootstrap it:
+4. Remove the old plist files (if switching labels, ensure only one matching `.slimemold-tick` or `.slimemold-clock` plist will remain in `~/Library/LaunchAgents` and `/Library/LaunchAgents`), move or link the prepared supervised plist into place, and bootstrap it:
 
 ```sh
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.slimemold-clock.plist
 ```
 
-4. Check status, self-check, and health (below). Later edits to `clock-service.toml` are picked up automatically once valid and trusted; changes to `log_dir`, `drain_limit_secs`, or `session_type` still require regenerating the plist with `slimemold clock plist` and reloading it.
+5. Check status, self-check, and health (below). Later edits to `clock-service.toml` are picked up automatically once valid and trusted; changes to `log_dir`, `drain_limit_secs`, or `session_type` still require regenerating the plist with `slimemold clock plist` and reloading it.
+
+### Upgrading from an earlier supervised build
+
+If you are already running the built-in clock service from an earlier build:
+
+1. **No plist regeneration is required** unless you are also changing `log_dir`, `drain_limit_secs`, or `session_type`. When the installed `slimemold` binary changes, the running supervisor drains cleanly and `launchd` starts the new build automatically.
+2. **Audit writable command paths:** run `slimemold clock plist --label <your-label> --home <service-home>` (without `--out`) and check stderr for warnings about `[injector].command`, `program`, or secret-bearing `[[timed_jobs]].argv` paths writable by the service account.
+3. **Remove any extra matching plists:** make sure only one `*.slimemold-tick.plist` or `*.slimemold-clock.plist` exists across `~/Library/LaunchAgents` and `/Library/LaunchAgents` (even an unloaded second plist now fails `health` as well as `selfcheck` and `cycle`).
+4. **Optional `replaces = [...]`:** if you still have or want guardrails against standalone LaunchAgents whose labels do not end in `.slimemold-tick` or `.slimemold-clock`, list them under top-level `replaces = [...]` in `clock-service.toml`; the supervisor picks up the edit automatically.
 
 ## Inspect
 
-- **Live supervisor state:** `slimemold clock status --json` (accepts `--state-dir`) probes `clock-supervisor.lock` and reads `clock-supervisor.json`, reporting `running`, `pid`, `started_at`, `updated_at`, `active` children, per-lane/step `jobs` snapshots (`running`, `pid`, `last_started_at`, `last_finished_at`, `last_duration_secs`, `last_exit`, `last_status`, `restarts`), `startup_error`, and `config_error`.
-- **Health contract:** `slimemold health --json` includes the additive `supervisor` object (while keeping `schema_version = 1`), sets `launchd_last_exit` to `null` for supervised `clock-tick` (since launchd monitors the long-running supervisor), surfaces active startup failures in `warnings` and `clock-tick`, and surfaces supervisor-observed non-zero exits (such as timeouts or crashes before SQLite opens) in `failed_runs`. See [the health contract](health-contract.md).
+- **Live supervisor state:** `slimemold clock status --json` (accepts `--state-dir`) probes `clock-supervisor.lock` and reads `clock-supervisor.json`, reporting `running`, `pid`, `started_at`, `updated_at`, `active` children, `held_lanes` (lanes waiting on an inherited per-lane lock), per-lane/step `jobs` snapshots (`running`, `pid`, `last_started_at`, `last_finished_at`, `last_duration_secs`, `last_exit`, `last_status`, `restarts`), `startup_error`, `config_error`, and `conflict_error`.
+- **Health contract:** `slimemold health --json` includes the additive `supervisor` object (while keeping `schema_version = 1`), sets `launchd_last_exit` to `null` for supervised `clock-tick` (since launchd monitors the long-running supervisor), fails when multiple matching clock plists are installed or when a runtime `conflict_error` is active, surfaces `startup_error`, `config_error`, and `held_lanes` in `warnings`, and surfaces supervisor-observed non-zero exits (such as timeouts or crashes before SQLite opens) in `failed_runs`. See [the health contract](health-contract.md).
 - **Self-check:** `slimemold selfcheck --json` validates the protected `clock-service.toml` under `config_parses` when a supervised LaunchAgent is discovered, and verifies `jobs_loaded`.
 - **launchd status:** `launchctl print gui/$(id -u)/<label>` shows launchd state, PID, `ProgramArguments`, and `ExitTimeOut`.
 - **Logs:** `<log_dir>` (default `~/Library/Logs/slimemold`, directory mode `0700`, files mode `0600`, symlinks refused, rotated at 1 MiB keeping 3 backups `.1`, `.2`, `.3`):
-  - `tick.log`: supervisor lifecycle events (`supervisor-started`, `supervisor-drain`, `supervisor-pause-change`, `supervisor-config-error`, `supervisor-config-recovered`, `supervisor-config-plist-reload-needed`, `supervisor-stopped`, `supervisor-start-error`, `supervisor-conflict`, `supervisor-orphan-*`), `tick`, `nudge`, `poll`, and any `[[timed_jobs]]` that explicitly set `log_file = "tick.log"`.
+  - `tick.log`: supervisor lifecycle events (`supervisor-started`, `supervisor-drain`, `supervisor-pause-change`, `supervisor-config-error`, `supervisor-config-recovered`, `supervisor-config-plist-reload-needed`, `supervisor-conflict`, `supervisor-conflict-cleared`, `supervisor-lane-busy`, `supervisor-lane-cleared`, `supervisor-stopped`, `supervisor-start-error`, `job-missing-secrets`, `job-injector-failed`, `job-exec-failed`, `job-other-groups-left`), `tick`, `nudge`, `poll`, and any `[[timed_jobs]]` that explicitly set `log_file = "tick.log"`.
   - `resources.log`: `resources sample` output.
   - `waiting.log`: `waiting serve` output.
   - `supervisor.log`: launchd `StandardOutPath`/`StandardErrorPath` for early startup errors before the rotating log opens.
@@ -126,13 +144,21 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.example.slimemold-cl
 
 - **Version upgrades and config reloads:** the supervisor checks the `slimemold` executable, `clock-service.toml` (including parent directory trust), and the pause marker once per second at rest. When an install updates the executable, or when `clock-service.toml` changes to a valid, trusted config with runtime changes, the supervisor enters `upgrade` or `config-change` drain: it stops scheduling new runs (and will not start `nudge` after a finishing `tick`), cancels the always-on `waiting` lane immediately, lets every currently running timed step (`tick`, `nudge`, `poll`, `resources`, and extra timed jobs) finish within its own timeout under the shared `drain_limit_secs`, records each finished step, and exits `0`. `launchd` (`KeepAlive = true`, `ThrottleInterval = 5`) starts the new build or config automatically.
 - **Pause-marker changes:** the supervisor watches `pause_marker` from `/etc/slimemold/clock.toml`. Any appearance, disappearance, or change logs `supervisor-pause-change` and triggers the `tick` lane immediately so pause/shutdown requests and post-resume ticks run without waiting for the next 5-minute boundary.
-- **Stopping (`launchctl bootout` / `SIGTERM`):** the supervisor enters `signal` drain with the same rule — stopping `waiting` immediately, starting nothing new, and letting any currently running timed step finish within its own timeout under `drain_limit_secs` (matching launchd's `ExitTimeOut = drain_limit_secs + 30`), so neither `bootout` nor shutdown cuts off an in-flight `tick`, `nudge`, or `poll` while idle shutdowns still exit immediately. Remaining or timed-out children are ended via two-phase process-group termination (`SIGTERM` then `SIGKILL` after `5s`), reaped, and the supervisor exits `0`.
-- **Detached session safety:** process-group cancellation runs with `same_session_only=True`, so agent sessions started in separate Bellhop/tmux sessions are never signalled when a `tick` times out or the supervisor stops.
-- **`SIGKILL` orphan cleanup:** every spawned child is written immediately to `clock-supervisor.json` with `(pid, pgid, started_at, process_start)`. On restart after an unclean kill, the next supervisor acquires `clock-supervisor.lock`, verifies surviving `(pid, pgid, process_start)` entries against the live process table (`same_session_only=True`), and terminates verified orphans before starting any lane.
+- **Stopping (`launchctl bootout` / `SIGTERM`):** the supervisor enters `signal` drain with the same rule — stopping `waiting` immediately, starting nothing new, and letting any currently running timed step finish within its own timeout under `drain_limit_secs` (matching launchd's `ExitTimeOut = drain_limit_secs + 30`), so neither `bootout` nor shutdown cuts off an in-flight `tick`, `nudge`, or `poll` while idle shutdowns still exit immediately. Remaining or timed-out children are ended by signalling only the still-unreaped child's own process group (`SIGTERM` then `SIGKILL` after `5s`), never signalling after reap and leaving any other process groups alone (reported via `job-other-groups-left`).
+- **Crash recovery (`SIGKILL`) without PID-record signalling:** the supervisor never signals processes based on `clock-supervisor.json`. Instead, before spawning any child it takes a per-lane exclusive `flock` (`clock-lane-<lane>.lock` in the state directory) and hands the open descriptor to the child (`pass_fds`), which holds it until exit (Slime Mold's own subprocesses close extra descriptors by default, so spawned sessions never inherit it). `waiting serve` started by the supervisor runs with `--exit-with-parent`, noticing a lost parent even during a running collection and ending both its collection and itself. If a new supervisor starts after a crash while a previous timed step is still finishing, that lane's lock cannot be acquired: the new supervisor leaves it alone, logs `supervisor-lane-busy` once, reports it in `held_lanes` (`clock status` and `health`), runs every other lane normally, and starts the held lane automatically once the previous process exits and releases its lock.
 
 ## Roll back
 
-Always unload the supervised LaunchAgent and restore the legacy plists **before** switching `current` back to an older build (an older build has no `slimemold clock run` subcommand, so `KeepAlive` would fail in a loop if left loaded):
+### To an earlier supervised build
+
+If the older build already includes `slimemold clock run`:
+
+1. If you added `replaces = [...]` to `clock-service.toml`, remove it first (older supervised builds reject unknown top-level keys).
+2. Switch `current` back to the older build. The running supervisor notices the executable change, drains cleanly, and `launchd` starts the older build automatically.
+
+### To a pre-supervisor build
+
+Always unload the supervised LaunchAgent and restore the legacy plists **before** switching `current` back to a build without `slimemold clock run` (otherwise `KeepAlive` would fail in a loop if left loaded):
 
 1. Unload the supervised LaunchAgent:
 
@@ -147,10 +173,10 @@ launchctl bootout gui/$(id -u)/<label>
 Compatibility notes:
 
 - `launcher.toml`, `config.toml`, `/etc/slimemold/clock.toml`, `history.sqlite3`, and `scheduler` journal files keep their exact formats, so older builds read them directly.
-- Older builds ignore leftover `clock-supervisor.json`, `clock-supervisor.lock`, and `clock-service.toml`.
+- `clock-supervisor.json` keeps `schema_version = 1`; earlier supervised builds ignore the additive `conflict_error` and `held_lanes` fields as well as `clock-lane-*.lock` files, and pre-supervisor builds ignore `clock-supervisor.json`, `clock-supervisor.lock`, `clock-lane-*.lock`, and `clock-service.toml`.
 
 ## Architecture and invariants
 
-- **Acyclic layout:** `runtime/log_rotate.py` (rotating log writer) and `runtime/process_group.py` (executable identity, two-phase same-session process-group cancel, macOS `setpriority`/`setiopolicy_np`) have zero internal dependencies -> `scheduler/supervisor_state.py` (lock, atomic `0o600` state, verified orphan cleanup) and `scheduler/supervisor.py` (`selectors` multi-lane engine) -> `config/clock_service.py` & `config/clock_install.py` -> `diagnostics/{health,selfcheck}.py` -> `commands/clock_exec.py` & `commands/clock_service.py`.
-- **Zero key leakage:** `[injector]` variables and secrets are injected only into the short-lived `clock_exec` child for the specific job that requested them, verified against config/args SHA-256 digests, and scrubbed before `os.execve`.
+- **Acyclic layout:** `runtime/log_rotate.py` (rotating log writer) and `runtime/process_group.py` (executable identity, unreaped child-group signalling, macOS `setpriority`/`setiopolicy_np`) have zero internal dependencies -> `scheduler/supervisor_state.py` (supervisor & per-lane `flock` locks, atomic `0o600` state) and `scheduler/supervisor.py` (`selectors` multi-lane engine + background conflict poll) -> `config/clock_service.py` & `config/clock_install.py` -> `diagnostics/{health,selfcheck}.py` -> `commands/clock_exec.py` & `commands/clock_service.py`.
+- **Zero injector key leakage:** `[injector]` runs with stdout/stderr routed to `/dev/null`; `clock_exec` verifies config/args SHA-256 digests, scrubs unrelated variables, binds the job's log pipe to stdout/stderr right before `os.execve`, and reports missing keys or setup errors over a fixed status pipe. A job that receives keys could still print them itself.
 - **Watchdog compatibility:** `schema_version = 1` on `health` and `selfcheck` is preserved; `supervisor` is additive, and `launchd_last_exit` is `null` when supervised.

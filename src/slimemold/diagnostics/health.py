@@ -443,6 +443,8 @@ def _supervisor_section(supervisor: SupervisorState | None, launchd: Launchd) ->
             "launchd_last_exit": launchd.exit,
             "startup_error": None,
             "config_error": None,
+            "conflict_error": None,
+            "held_lanes": [],
             "jobs": {},
         }
     return {
@@ -461,6 +463,12 @@ def _supervisor_section(supervisor: SupervisorState | None, launchd: Launchd) ->
             if supervisor.config_error is not None
             else None
         ),
+        "conflict_error": (
+            startup_error_to_dict(supervisor.conflict_error)
+            if supervisor.conflict_error is not None
+            else None
+        ),
+        "held_lanes": list(supervisor.held_lanes),
         "jobs": {name: job_snapshot_to_dict(snap) for name, snap in supervisor.jobs.items()},
     }
 
@@ -501,6 +509,7 @@ class Observations:
     start_decision: StartDecision | None = None
     supervisor: SupervisorState | None = None
     supervisor_warning: str | None = None
+    discovery_failure: str | None = None
     interval_secs: int = INTERVAL
 
 
@@ -521,7 +530,7 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
             observed.launchd, runs, last_pause.at if last_pause else None
         )
     warnings = [*observed.warnings, *([launchd_warning] if launchd_warning else [])]
-    tick_startup_reason: str | None = None
+    tick_startup_reason: str | None = observed.discovery_failure
     if supervised:
         if observed.supervisor_warning is not None:
             warnings.append(observed.supervisor_warning)
@@ -529,12 +538,20 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
             warnings.append(
                 f"supervisor config reload failed: {observed.supervisor.config_error.message}"
             )
+        if observed.supervisor is not None and observed.supervisor.held_lanes:
+            held_list = ", ".join(observed.supervisor.held_lanes)
+            warnings.append(f"supervisor lanes waiting for existing lock holder: {held_list}")
+        if observed.supervisor is not None and observed.supervisor.conflict_error is not None:
+            conflict_message = f"supervisor conflict: {observed.supervisor.conflict_error.message}"
+            warnings.append(conflict_message)
+            if tick_startup_reason is None:
+                tick_startup_reason = conflict_message
         startup_err = _active_startup_error(observed.supervisor, observed.launchd)
         if startup_err is not None:
             startup_message = f"supervisor startup failed: {startup_err.message}"
             warnings.append(startup_message)
             tick_success = last_success(runs["clock-tick"])
-            if (
+            if tick_startup_reason is None and (
                 tick_success is None
                 or now - tick_success > 2 * interval_secs
                 or startup_err.at >= tick_success

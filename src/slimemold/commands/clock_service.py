@@ -191,10 +191,12 @@ def _make_secret_builder(
     ctx: _StepBuildContext,
     injector: Injector,
     draft: _StepDraft,
-) -> Callable[[StepSpec], tuple[tuple[str, ...], Mapping[str, str]]]:
+) -> Callable[[StepSpec, int | None, int | None], tuple[tuple[str, ...], Mapping[str, str]]]:
     target_args_digest = clock_exec.args_digest(draft.target_argv)
 
-    def build(_step: StepSpec) -> tuple[tuple[str, ...], Mapping[str, str]]:
+    def build(
+        _step: StepSpec, log_fd: int | None, status_fd: int | None
+    ) -> tuple[tuple[str, ...], Mapping[str, str]]:
         finish_request = clock_exec.ExecRequest(
             target_argv=draft.target_argv,
             nice=draft.nice,
@@ -206,6 +208,8 @@ def _make_secret_builder(
             as_clock=ctx.as_clock,
             base_env=None if ctx.as_clock else ctx.base_env,
             prepare=False,
+            log_fd=log_fd,
+            status_fd=status_fd,
         )
         trampoline = clock_exec.trampoline_argv(ctx.python, finish_request)
         store_env = store_environment(injector, ctx.home, ctx.caller_env)
@@ -220,7 +224,10 @@ def _build_step(ctx: _StepBuildContext, draft: _StepDraft) -> StepSpec:
     needs_secrets = _has_secrets(draft.secrets)
     needs_priority = draft.nice > 0 or draft.low_priority_io
     argv = draft.target_argv
-    builder: Callable[[StepSpec], tuple[tuple[str, ...], Mapping[str, str]]] | None = None
+    builder: (
+        Callable[[StepSpec, int | None, int | None], tuple[tuple[str, ...], Mapping[str, str]]]
+        | None
+    ) = None
     if needs_secrets:
         if ctx.config.injector is None:
             raise ValueError("required_secrets and optional_secrets require an [injector] table")
@@ -242,6 +249,7 @@ def _build_step(ctx: _StepBuildContext, draft: _StepDraft) -> StepSpec:
         capture_output=draft.capture_output,
         when_exists=draft.when_exists,
         preserve_on_drain=draft.preserve_on_drain,
+        use_injector_fds=needs_secrets,
         secret_env_builder=builder,
     )
 
@@ -293,14 +301,25 @@ def _waiting_lane(
         collector_cmd = clock_exec.trampoline_argv(ctx.python, prepare_request)
     else:
         collector_cmd = collect_target
-    serve_argv = (*runtime.waiting_serve_cmd, "waiting", "serve", *flags, "--", *collector_cmd)
-    secret_env_builder: Callable[[StepSpec], tuple[tuple[str, ...], Mapping[str, str]]] | None = (
-        None
+    serve_argv = (
+        *runtime.waiting_serve_cmd,
+        "waiting",
+        "serve",
+        "--exit-with-parent",
+        *flags,
+        "--",
+        *collector_cmd,
     )
+    secret_env_builder: (
+        Callable[[StepSpec, int | None, int | None], tuple[tuple[str, ...], Mapping[str, str]]]
+        | None
+    ) = None
     if _has_secrets(waiting_secrets) and ctx.config.injector is not None:
         injector = ctx.config.injector
 
-        def _check_waiting_store(_step: StepSpec) -> tuple[tuple[str, ...], Mapping[str, str]]:
+        def _check_waiting_store(
+            _step: StepSpec, _log_fd: int | None, _status_fd: int | None
+        ) -> tuple[tuple[str, ...], Mapping[str, str]]:
             store_environment(injector, ctx.home, ctx.caller_env)
             return serve_argv, ctx.base_env
 
@@ -433,11 +452,14 @@ def _same_config_path(expected: Path, actual: Path) -> bool:
         return expected.resolve() == actual.resolve()
 
 
-def _build_conflict_check(
-    args: argparse.Namespace, home: Path, config_path: Path
-) -> Callable[[], str | None] | None:
+def _build_conflict_checks(
+    args: argparse.Namespace,
+    home: Path,
+    config_path: Path,
+    replaces: tuple[str, ...],
+) -> tuple[Callable[[], str | None] | None, Callable[[], str | None] | None]:
     if args.no_conflict_check:
-        return None
+        return None, None
     own_label: str | None = None
     uid = os.getuid()
     if args.label is not None:
@@ -459,12 +481,12 @@ def _build_conflict_check(
         installed = clock_install.discover(home, uid)
         own_label = installed.label if installed is not None else None
 
-    def _check() -> str | None:
+    def _startup_check() -> str | None:
         try:
             conflicts = clock_service_cfg.conflicting_launchd_labels(
-                home,
                 os.getuid(),
                 own_label=own_label,
+                replaces=replaces,
             )
         except ValueError as exc:
             return str(exc)
@@ -472,7 +494,18 @@ def _build_conflict_check(
             return f"conflicting LaunchAgents are loaded: {', '.join(conflicts)}"
         return None
 
-    return _check
+    def _runtime_check() -> str | None:
+        conflicts = clock_service_cfg.conflicting_launchd_labels(
+            os.getuid(),
+            own_label=own_label,
+            replaces=replaces,
+            timeout_secs=2.0,
+        )
+        if conflicts:
+            return f"conflicting LaunchAgents are loaded: {', '.join(conflicts)}"
+        return None
+
+    return _startup_check, _runtime_check
 
 
 def _resolve_pause_marker(args: argparse.Namespace) -> Path | None:
@@ -575,7 +608,9 @@ def run_clock_run(args: argparse.Namespace) -> int:
         )
         log_dir = config.log_dir
         runtime = _resolve_runtime_commands(args.entrypoint, as_clock=args.as_clock)
-        conflict_check = _build_conflict_check(args, home, config_path)
+        conflict_check, runtime_conflict_check = _build_conflict_checks(
+            args, home, config_path, config.replaces
+        )
         pause_marker = _resolve_pause_marker(args)
         base_env = clock_exec.clean_base_env(
             config,
@@ -608,6 +643,7 @@ def run_clock_run(args: argparse.Namespace) -> int:
             ),
             timing=SupervisorTiming(drain_limit_secs=float(config.drain_limit_secs)),
             conflict_check=conflict_check,
+            runtime_conflict_check=runtime_conflict_check,
             paused_check=(
                 (lambda: service_policy.installed_start_decision().decision != "allowed")
                 if args.as_clock
@@ -655,9 +691,31 @@ def run_clock_plist(args: argparse.Namespace) -> int:
             program=program,
             config_path=config_path,
         )
+        for warning in clock_service_cfg.writable_command_warnings(
+            config, home=home, program=program
+        ):
+            print(f"slimemold clock plist: warning: {warning}", file=sys.stderr)
         if args.out is None:
             sys.stdout.write(data.decode("utf-8"))
             return 0
+        out_parent = args.out.parent.resolve(strict=False)
+        scanned_dirs = (
+            (home / "Library/LaunchAgents").resolve(strict=False),
+            clock_install.SYSTEM_AGENTS.resolve(strict=False),
+        )
+        if out_parent in scanned_dirs:
+            target_resolved = args.out.resolve(strict=False)
+            others = [
+                str(entry)
+                for directory in scanned_dirs
+                for entry in clock_install.candidates(directory)
+                if entry.resolve(strict=False) != target_resolved
+            ]
+            if others:
+                raise ValueError(
+                    f"LaunchAgents already contains another clock LaunchAgent "
+                    f"({', '.join(others)}); prepare the replacement plist outside LaunchAgents"
+                )
         clock_service_cfg.write_plist(args.out, data)
         if os.getuid() != 0:
             info = args.out.stat()
@@ -689,9 +747,11 @@ def run_clock_status(args: argparse.Namespace) -> int:
             "started_at": None,
             "updated_at": None,
             "active": [],
+            "held_lanes": [],
             "jobs": {},
             "startup_error": None,
             "config_error": None,
+            "conflict_error": None,
         }
     else:
         serialized = state_to_dict(state)
@@ -702,9 +762,11 @@ def run_clock_status(args: argparse.Namespace) -> int:
             "started_at": state.started_at,
             "updated_at": state.updated_at,
             "active": serialized["active"],
+            "held_lanes": serialized["held_lanes"],
             "jobs": serialized["jobs"],
             "startup_error": serialized.get("startup_error"),
             "config_error": serialized.get("config_error"),
+            "conflict_error": serialized.get("conflict_error"),
         }
     print(json.dumps(doc))
     return 0

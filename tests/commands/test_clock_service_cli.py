@@ -168,7 +168,12 @@ def main() -> int:
         collector = args[sep + 1 :]
         record("waiting_serve", {{"collector": collector}})
         if not FORWARD_COLLECTOR_STDERR:
-            return waiting_serve.serve(
+            runner_fn = (
+                waiting_serve.serve_with_parent
+                if "--exit-with-parent" in args
+                else waiting_serve.serve
+            )
+            return runner_fn(
                 state_dir,
                 collector,
                 dict(os.environ),
@@ -602,7 +607,11 @@ def test_missing_required_secret_fails_only_affected_jobs(tmp_path: Path) -> Non
     assert not (capture_dir / "waiting_collect.json").exists()
 
     tick_log = (log_dir / "tick.log").read_text(encoding="utf-8")
-    assert "missing required secrets: GH_TOKEN_EXAMPLE" in tick_log
+    tick_events = [json.loads(line) for line in tick_log.splitlines() if line.startswith("{")]
+    assert any(
+        ev.get("event") == "job-missing-secrets" and ev.get("missing") == ["GH_TOKEN_EXAMPLE"]
+        for ev in tick_events
+    )
     assert "secret-gh-only-one" not in tick_log
     assert "must-never-leak" not in tick_log
 
@@ -1005,7 +1014,9 @@ def test_as_clock_refuses_conflicting_launchd_and_records_startup_error(
     monkeypatch.setattr(
         clock_service_cfg,
         "conflicting_launchd_labels",
-        lambda home, uid, own_label=None, runner=None: ("org.example.slimemold-tick",),
+        lambda uid, *, own_label=None, replaces=(), timeout_secs=5, runner=None: (
+            "org.example.slimemold-tick",
+        ),
     )
 
     rc = cli.main(["clock", "run", "--as-clock", "--config", str(config_path)])
@@ -1204,6 +1215,8 @@ def test_clock_status_before_any_run_reports_not_running(
         "jobs": {},
         "startup_error": None,
         "config_error": None,
+        "conflict_error": None,
+        "held_lanes": [],
     }
 
 
@@ -1510,7 +1523,7 @@ def test_clock_service_in_process_lanes_lock_probe_and_conflict_paths(
     monkeypatch.setattr(
         clock_service_cfg,
         "conflicting_launchd_labels",
-        lambda home, uid, own_label=None, runner=None: (),
+        lambda uid, *, own_label=None, replaces=(), timeout_secs=5, runner=None: (),
     )
 
     rc = cli.main(
@@ -1535,11 +1548,15 @@ def test_clock_service_in_process_lanes_lock_probe_and_conflict_paths(
     assert spec.pause_marker == (tmp_path / "pause.flag").absolute()
     assert spec.conflict_check is not None
     assert spec.conflict_check() is None
+    assert spec.runtime_conflict_check is not None
+    assert spec.runtime_conflict_check() is None
     poll_lane = next(lane for lane in spec.timed_lanes if lane.name == "poll")
     builder = poll_lane.steps[0].secret_env_builder
     assert builder is not None
-    built_argv, built_env = builder(poll_lane.steps[0])
+    built_argv, built_env = builder(poll_lane.steps[0], 10, 11)
     assert built_argv[0] == str(injector)
+    assert "--log-fd" in built_argv and "10" in built_argv
+    assert "--status-fd" in built_argv and "11" in built_argv
     assert built_env["SECRETS_STORE"] == str(store.resolve())
 
     # Non-executable entrypoint fails startup cleanly.
@@ -1561,13 +1578,13 @@ def test_clock_service_in_process_lanes_lock_probe_and_conflict_paths(
     assert rc_bad == 1
     assert "not an executable file" in capsys.readouterr().err
 
-    # Conflict check returning error string from launchctl failure.
+    # Conflict check fails closed at startup; runtime check ignores unreadable launchd output.
     monkeypatch.setattr(
         clock_service_cfg,
         "conflicting_launchd_labels",
-        lambda home, uid, own_label=None, runner=None: (_ for _ in ()).throw(
-            ValueError("launchctl failed")
-        ),
+        lambda uid, *, own_label=None, replaces=(), timeout_secs=5, runner=None: (
+            _ for _ in ()
+        ).throw(ValueError("launchctl failed")),
     )
     rc_err = cli.main(
         [
@@ -1586,6 +1603,9 @@ def test_clock_service_in_process_lanes_lock_probe_and_conflict_paths(
     assert rc_err == 0
     assert captured_specs[-1].conflict_check is not None
     assert captured_specs[-1].conflict_check() == "launchctl failed"
+    assert captured_specs[-1].runtime_conflict_check is not None
+    with pytest.raises(ValueError, match="launchctl failed"):
+        captured_specs[-1].runtime_conflict_check()
 
 
 def test_clock_status_lock_probe_errors_and_plain_lane_options(
@@ -2131,7 +2151,7 @@ def test_as_clock_label_verifies_target_plist_config_and_wires_paused_check(
     monkeypatch.setattr(
         clock_service_cfg,
         "conflicting_launchd_labels",
-        lambda home, uid, own_label=None, runner=None: (),
+        lambda uid, *, own_label=None, replaces=(), timeout_secs=5, runner=None: (),
     )
 
     label = "org.example.slimemold-clock"
@@ -2835,3 +2855,460 @@ sys.exit(run_supervisor(spec))
     finally:
         _stdout, stderr = _stop_process(proc)
     assert proc.returncode == 0, stderr
+
+
+def _assert_injector_canary_mode(
+    mode: str,
+    st: supervisor_state.SupervisorState,
+    tick_text: str,
+    events_seen: list[dict[str, object]],
+    capture_dir: Path,
+) -> None:
+    if mode == "success":
+        assert st.jobs["poll"].last_exit == 0
+        assert st.jobs["poll"].last_status == "ok"
+        assert "POLL_JOB_OWN_STDOUT" in tick_text
+        assert "POLL_JOB_OWN_STDERR" in tick_text
+    elif mode == "injector_fail":
+        assert st.jobs["poll"].last_exit == 42
+        assert st.jobs["poll"].last_status == "failed"
+        assert any(
+            ev.get("event") == "job-injector-failed" and ev.get("exit") == 42 for ev in events_seen
+        )
+        assert not (capture_dir / "poll.ran").exists()
+    elif mode == "injector_zero_exit":
+        assert st.jobs["poll"].last_status == "failed"
+        assert any(
+            ev.get("event") == "job-injector-failed" and ev.get("exit") == 0 for ev in events_seen
+        )
+        assert any(f.job == "poll" for f in st.recent_failures)
+        assert not (capture_dir / "poll.ran").exists()
+    elif mode == "exec_fail":
+        assert st.jobs["broken-exec"].last_exit == 1
+        assert st.jobs["broken-exec"].last_status == "failed"
+        assert any(
+            ev.get("event") == "job-exec-failed"
+            and ev.get("job") == "broken-exec"
+            and ev.get("exit") == 1
+            for ev in events_seen
+        )
+    else:
+        assert st.jobs["poll"].last_exit == 1
+        assert any(
+            ev.get("event") == "job-missing-secrets"
+            and ev.get("missing") == ["GH_TOKEN"]
+            and ev.get("exit") == 1
+            for ev in events_seen
+        )
+        assert not (capture_dir / "poll.ran").exists()
+
+
+@pytest.mark.parametrize(
+    "mode", ["success", "injector_fail", "injector_zero_exit", "missing_secret", "exec_fail"]
+)
+def test_injector_stdout_and_stderr_canary_isolated_on_success_failure_and_missing_secret(
+    tmp_path: Path, mode: str
+) -> None:
+    canary_out = "INJECTOR_CANARY_STDOUT_SECRET_999"
+    canary_err = "INJECTOR_CANARY_STDERR_SECRET_999"
+    case_dir = tmp_path / mode
+    home = case_dir / "home"
+    config_home = case_dir / "xdg-config"
+    state_dir = case_dir / "state"
+    log_dir = case_dir / "logs"
+    capture_dir = case_dir / "capture"
+    home.mkdir(parents=True)
+    _write_poll_toml(config_home)
+
+    injector = _write_executable(
+        case_dir / "loud-injector",
+        f"""#!{PYTHON}
+import os, sys
+print({canary_out!r}, flush=True)
+print({canary_err!r}, file=sys.stderr, flush=True)
+mode = {mode!r}
+if mode == "injector_fail":
+    sys.exit(42)
+if mode == "injector_zero_exit":
+    sys.exit(0)
+argv = sys.argv[1:]
+if argv[:1] == ["--"]:
+    argv = argv[1:]
+env = dict(os.environ)
+if mode in ("success", "exec_fail"):
+    env["GH_TOKEN"] = "tok-real-val"
+os.execve(argv[0], argv, env)
+""",
+    )
+    fake_slimemold = _write_executable(
+        case_dir / "fake-slimemold",
+        f"""#!{PYTHON}
+import sys
+from pathlib import Path
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "poll":
+    print("POLL_JOB_OWN_STDOUT", flush=True)
+    print("POLL_JOB_OWN_STDERR", file=sys.stderr, flush=True)
+Path({str(capture_dir)!r}).mkdir(parents=True, exist_ok=True)
+(Path({str(capture_dir)!r}) / f"{{cmd}}.ran").write_text("ok\\n", encoding="utf-8")
+sys.exit(0)
+""",
+    )
+    missing_extra = case_dir / "missing-extra-binary"
+    extra_section = (
+        "[[timed_jobs]]\n"
+        'name = "broken-exec"\n'
+        f'argv = ["{missing_extra}"]\n'
+        "interval_secs = 60\n"
+        "timeout_secs = 10\n"
+        'log_file = "tick.log"\n'
+        'required_secrets = ["GH_TOKEN"]\n'
+        if mode == "exec_fail"
+        else ""
+    )
+    config_path = case_dir / "clock-service.toml"
+    config_path.write_text(
+        f'path = ["{Path(PYTHON).parent}", "/usr/bin", "/bin"]\n'
+        f'log_dir = "{log_dir}"\n'
+        f'[injector]\ncommand = ["{injector}", "--"]\n'
+        "[jobs.tick]\ninterval_secs = 60\n"
+        "[jobs.poll]\ninterval_secs = 60\nwait_for_tick_secs = 1\n"
+        'required_secrets = ["GH_TOKEN"]\n'
+        "[jobs.resources]\ninterval_secs = 60\n"
+        "[jobs.waiting]\nenabled = false\n" + extra_section,
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+
+    sup_env = {
+        "HOME": str(home),
+        "PATH": os.environ["PATH"],
+        "XDG_CONFIG_HOME": str(config_home),
+    }
+    proc = subprocess.Popen(
+        _supervisor_cmd(config_path=config_path, state_dir=state_dir, entrypoint=fake_slimemold),
+        env=sup_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    target_job = "broken-exec" if mode == "exec_fail" else "poll"
+
+    def _poll_done() -> bool:
+        st = supervisor_state.load_state(state_dir)
+        return (
+            st is not None
+            and target_job in st.jobs
+            and st.jobs[target_job].last_finished_at is not None
+        )
+
+    try:
+        _wait_until(_poll_done, timeout=10.0)
+    finally:
+        _stdout, stderr = _stop_process(proc)
+    assert proc.returncode == 0, stderr
+
+    tick_text = (log_dir / "tick.log").read_text(encoding="utf-8")
+    assert canary_out not in tick_text
+    assert canary_err not in tick_text
+    assert canary_out not in stderr
+    assert canary_err not in stderr
+    assert "tok-real-val" not in tick_text
+
+    events_seen = _read_tick_events(log_dir)
+    st = supervisor_state.load_state(state_dir)
+    assert st is not None
+    _assert_injector_canary_mode(mode, st, tick_text, events_seen, capture_dir)
+
+
+def _pid_alive(pid: int) -> bool:
+    status = subprocess.run(
+        ["/bin/ps", "-o", "stat=", "-p", str(pid)],
+        check=False,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=5,
+    )
+    return status.returncode == 0 and not status.stdout.strip().startswith("Z")
+
+
+def _spawn_waiting_serve_via_parent(
+    case_dir: Path,
+    *,
+    exit_with_parent: bool,
+    collector_script: Path,
+) -> tuple[subprocess.Popen[str], int, Path]:
+    case_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = case_dir / "state"
+    child_pid_file = case_dir / "child_pid"
+    extra_flag = ["--exit-with-parent"] if exit_with_parent else []
+    serve_argv = [
+        PYTHON,
+        "-I",
+        "-B",
+        "-m",
+        "slimemold",
+        "waiting",
+        "serve",
+        "--state-dir",
+        str(state_dir),
+        *extra_flag,
+        "--",
+        str(collector_script),
+    ]
+    parent_code = f"""
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(
+    {serve_argv!r},
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+)
+Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(60)
+"""
+    parent = subprocess.Popen(
+        [PYTHON, "-c", parent_code],
+        env=dict(os.environ),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        _wait_until(
+            lambda: (
+                child_pid_file.exists() and bool(child_pid_file.read_text(encoding="utf-8").strip())
+            ),
+            timeout=10.0,
+        )
+    except BaseException:
+        if parent.poll() is None:
+            parent.kill()
+        parent.wait(timeout=3)
+        raise
+    return parent, int(child_pid_file.read_text(encoding="utf-8")), state_dir
+
+
+def test_waiting_serve_exit_with_parent_stops_idle_and_startup_race(tmp_path: Path) -> None:
+    fast_collector = _write_executable(
+        tmp_path / "fast-collector", f"#!{PYTHON}\nimport sys\nsys.exit(0)\n"
+    )
+    for name, settle_secs in (("startup-race", 0.0), ("idle", 0.5)):
+        parent, child_pid, _ = _spawn_waiting_serve_via_parent(
+            tmp_path / name, exit_with_parent=True, collector_script=fast_collector
+        )
+        try:
+            if settle_secs > 0:
+                time.sleep(settle_secs)
+                assert _pid_alive(child_pid)
+            parent.kill()
+            parent.wait(timeout=3)
+
+            def _exited(pid: int = child_pid) -> bool:
+                return not _pid_alive(pid)
+
+            _wait_until(_exited, timeout=10.0)
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=3)
+            process_group.signal_group(child_pid, signal.SIGKILL)
+
+
+def test_waiting_serve_exit_with_parent_cancels_active_collection_while_standalone_stays(
+    tmp_path: Path,
+) -> None:
+    fast_collector = _write_executable(
+        tmp_path / "fast-collector", f"#!{PYTHON}\nimport sys\nsys.exit(0)\n"
+    )
+    # Active collection is cancelled and waiting serve exits when parent dies.
+    collector_pid_file = tmp_path / "active" / "collector_pid"
+    slow_collector = _write_executable(
+        tmp_path / "slow-collector",
+        f"""#!{PYTHON}
+import os, time
+from pathlib import Path
+Path({str(collector_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(30)
+""",
+    )
+    p2, c2, state2 = _spawn_waiting_serve_via_parent(
+        tmp_path / "active", exit_with_parent=True, collector_script=slow_collector
+    )
+    coll_pid = 0
+    try:
+        req_dir = state2 / "waiting-requests"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        (req_dir / "req-1").write_text("1\n", encoding="utf-8")
+        _wait_until(
+            lambda: (
+                collector_pid_file.exists()
+                and bool(collector_pid_file.read_text(encoding="utf-8").strip())
+            ),
+            timeout=10.0,
+        )
+        coll_pid = int(collector_pid_file.read_text(encoding="utf-8"))
+        assert _pid_alive(coll_pid)
+
+        p2.kill()
+        p2.wait(timeout=3)
+        _wait_until(lambda: not _pid_alive(c2) and not _pid_alive(coll_pid), timeout=10.0)
+    finally:
+        if p2.poll() is None:
+            p2.kill()
+            p2.wait(timeout=3)
+        for pid in (coll_pid, c2):
+            if pid > 0:
+                process_group.signal_group(pid, signal.SIGKILL)
+
+    # Case 3: standalone waiting serve (without --exit-with-parent) stays running when parent dies.
+    p3, c3, _ = _spawn_waiting_serve_via_parent(
+        tmp_path / "standalone", exit_with_parent=False, collector_script=fast_collector
+    )
+    try:
+        p3.kill()
+        p3.wait(timeout=3)
+        time.sleep(0.4)
+        assert _pid_alive(c3)
+    finally:
+        if p3.poll() is None:
+            p3.kill()
+            p3.wait(timeout=3)
+        process_group.signal_group(c3, signal.SIGKILL)
+
+
+def test_clock_plist_warns_writable_commands_refuses_duplicate_and_allows_same_label(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service_home = tmp_path / "service-home"
+    user_agents = service_home / "Library/LaunchAgents"
+    system_agents = tmp_path / "system-agents"
+    user_agents.mkdir(parents=True)
+    system_agents.mkdir(parents=True)
+    monkeypatch.setattr(clock_install, "SYSTEM_AGENTS", system_agents)
+
+    injector = _write_executable(tmp_path / "writable-injector", f"#!{PYTHON}\n")
+    secret_job = _write_executable(tmp_path / "writable-job", f"#!{PYTHON}\n")
+    program = _write_executable(tmp_path / "bin" / "slimemold", f"#!{PYTHON}\n")
+    config_path = _write_clock_service_toml(
+        tmp_path / "clock-service.toml",
+        _ServiceTomlOptions(
+            log_dir=tmp_path / "logs",
+            injector_path=injector,
+            poll_required=["GH_TOKEN"],
+            extra_toml=(
+                "[[timed_jobs]]\n"
+                'name = "backup"\n'
+                f'argv = ["{secret_job}"]\n'
+                "interval_secs = 60\n"
+                "timeout_secs = 10\n"
+                'required_secrets = ["BACKUP_KEY"]\n'
+            ),
+        ),
+    )
+
+    # 1. Existing old .slimemold-tick plist in LaunchAgents -> writing a second matching plist fails.
+    existing_tick = user_agents / "org.example.slimemold-tick.plist"
+    existing_tick.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": "org.example.slimemold-tick",
+                "ProgramArguments": ["/opt/example/slimemold-clock"],
+            }
+        )
+    )
+    second_out = user_agents / "org.example.slimemold-clock.plist"
+    rc_dup = cli.main(
+        [
+            "clock",
+            "plist",
+            "--label",
+            "org.example.slimemold-clock",
+            "--config",
+            str(config_path),
+            "--program",
+            str(program),
+            "--home",
+            str(service_home),
+            "--out",
+            str(second_out),
+        ]
+    )
+    assert rc_dup == 1
+    dup_err = capsys.readouterr().err
+    assert "already contains another clock LaunchAgent" in dup_err
+    assert not second_out.exists()
+
+    # 1b. Existing plist in user LaunchAgents also blocks writing into system LaunchAgents.
+    system_out = system_agents / "org.example.slimemold-tick.plist"
+    rc_sys_dup = cli.main(
+        [
+            "clock",
+            "plist",
+            "--label",
+            "org.example.slimemold-tick",
+            "--config",
+            str(config_path),
+            "--program",
+            str(program),
+            "--home",
+            str(service_home),
+            "--out",
+            str(system_out),
+        ]
+    )
+    assert rc_sys_dup == 1
+    assert "already contains another clock LaunchAgent" in capsys.readouterr().err
+    assert not system_out.exists()
+
+    # 2. Replacing under the SAME label/filename in LaunchAgents succeeds and emits writable warnings.
+    rc_same = cli.main(
+        [
+            "clock",
+            "plist",
+            "--label",
+            "org.example.slimemold-tick",
+            "--config",
+            str(config_path),
+            "--program",
+            str(program),
+            "--home",
+            str(service_home),
+            "--out",
+            str(existing_tick),
+        ]
+    )
+    assert rc_same == 0
+    same_err = capsys.readouterr().err
+    assert str(injector) in same_err
+    assert str(secret_job) in same_err
+    assert str(program) in same_err
+
+    # 3. Staging a new label outside LaunchAgents succeeds even while the old plist exists.
+    staged = tmp_path / "staging" / "org.example.slimemold-clock.plist"
+    rc_staged = cli.main(
+        [
+            "clock",
+            "plist",
+            "--label",
+            "org.example.slimemold-clock",
+            "--config",
+            str(config_path),
+            "--program",
+            str(program),
+            "--home",
+            str(service_home),
+            "--out",
+            str(staged),
+        ]
+    )
+    assert rc_staged == 0
+    assert staged.is_file()
+    capsys.readouterr()

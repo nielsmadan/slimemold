@@ -8,7 +8,6 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -22,15 +21,6 @@ _LIBSYSTEM = "/usr/lib/libSystem.B.dylib"
 
 class ProcessReader(Protocol):
     def __call__(self, *, timeout: float = ...) -> dict[int, Process]: ...
-
-
-@dataclass(frozen=True)
-class CancelHandle:
-    pgid: int
-    expected_start: int | None
-    groups: Mapping[int, Process] | None
-    signal_leader: bool
-    same_session_only: bool = False
 
 
 def executable_identity(path: Path) -> tuple[int, int, int, int] | None:
@@ -87,149 +77,30 @@ def signal_group(pgid: int, sig: signal.Signals) -> None:
         os.killpg(pgid, sig)
 
 
-def groups_alive(handle: CancelHandle) -> bool:
-    groups: list[int] = []
-    if handle.signal_leader:
-        groups.append(handle.pgid)
-    if handle.groups:
-        groups.extend(handle.groups)
-    for pgid in groups:
-        if pgid <= 0:
-            continue
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            continue
-        except PermissionError:
-            return True
-        return True
-    return False
-
-
-def _leader_matches(
-    pgid: int,
-    proc: Process,
-    expected_start: int,
-    same_session_only: bool,
-) -> bool:
-    if int(proc.start.timestamp()) != expected_start:
-        return False
-    if not same_session_only:
-        return True
-    try:
-        sid = os.getsid(pgid)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
-    return sid == pgid
-
-
-def start_cancel(
-    pgid: int,
-    *,
-    read_processes: ProcessReader = processes,
-    same_session_only: bool = False,
-    expected_start: int | None = None,
-) -> CancelHandle:
+def other_descendant_groups(
+    root: int, *, read_processes: ProcessReader = processes
+) -> tuple[int, ...] | None:
     table = process_table(read_processes=read_processes)
     if table is None:
-        if expected_start is not None:
-            return CancelHandle(
-                pgid=pgid,
-                expected_start=expected_start,
-                groups=None,
-                signal_leader=False,
-                same_session_only=same_session_only,
-            )
-        signal_group(pgid, signal.SIGTERM)
-        return CancelHandle(
-            pgid=pgid,
-            expected_start=None,
-            groups=None,
-            signal_leader=True,
-            same_session_only=same_session_only,
-        )
-    if expected_start is not None:
-        proc = table.get(pgid)
-        if proc is None or not _leader_matches(pgid, proc, expected_start, same_session_only):
-            return CancelHandle(
-                pgid=pgid,
-                expected_start=expected_start,
-                groups={},
-                signal_leader=False,
-                same_session_only=same_session_only,
-            )
-    groups = descendant_groups(pgid, table, same_session_only=same_session_only)
-    for group in groups:
-        signal_group(group, signal.SIGTERM)
-    signal_group(pgid, signal.SIGTERM)
-    return CancelHandle(
-        pgid=pgid,
-        expected_start=expected_start,
-        groups=groups,
-        signal_leader=True,
-        same_session_only=same_session_only,
-    )
+        return None
+    return tuple(sorted(descendant_groups(root, table)))
 
 
-def _kill_verified_leader(
-    pgid: int,
-    checked: Mapping[int, Process],
-    expected_start: int | None,
-    same_session_only: bool,
-) -> None:
-    if expected_start is None:
-        signal_group(pgid, signal.SIGKILL)
-        return
-    current_leader = checked.get(pgid)
-    if current_leader is None or _leader_matches(
-        pgid, current_leader, expected_start, same_session_only
-    ):
-        signal_group(pgid, signal.SIGKILL)
-
-
-def finish_cancel(
-    pgid: int,
-    handle: CancelHandle,
-    *,
-    read_processes: ProcessReader = processes,
-    same_session_only: bool = False,
-    expected_start: int | None = None,
-) -> bool:
-    if handle.pgid != pgid:
-        raise ValueError(f"pgid {pgid} does not match CancelHandle {handle.pgid}")
-    effective_expected = handle.expected_start if expected_start is None else expected_start
-    effective_same_session = same_session_only or handle.same_session_only
-
-    if not handle.signal_leader and not handle.groups:
-        return handle.groups is not None
-
-    if handle.groups is None:
-        if handle.signal_leader and effective_expected is None:
-            signal_group(pgid, signal.SIGKILL)
+def other_group_members_alive(
+    pgid: int, *, read_processes: ProcessReader = processes
+) -> bool | None:
+    if pgid <= 0:
         return False
-
-    if not handle.groups and effective_expected is None:
-        if handle.signal_leader:
-            signal_group(pgid, signal.SIGKILL)
-        return True
-
-    checked = process_table(read_processes=read_processes)
-    if checked is None:
-        if handle.signal_leader and effective_expected is None:
-            signal_group(pgid, signal.SIGKILL)
-        return False
-
-    for group, previous in handle.groups.items():
-        current = checked.get(group)
-        # The group may outlive its leader, or the leader's PID may have been reused.
-        if current is None or current.start == previous.start:
-            signal_group(group, signal.SIGKILL)
-
-    if handle.signal_leader:
-        _kill_verified_leader(pgid, checked, effective_expected, effective_same_session)
-    return True
+    table = process_table(read_processes=read_processes)
+    if table is None:
+        return None
+    for pid in table:
+        if pid <= 0 or pid == pgid:
+            continue
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if os.getpgid(pid) == pgid:
+                return True
+    return False
 
 
 def cancel_blocking(
@@ -237,24 +108,33 @@ def cancel_blocking(
     grace: float,
     *,
     read_processes: ProcessReader = processes,
-    same_session_only: bool = False,
-    expected_start: int | None = None,
 ) -> bool:
-    handle = start_cancel(
-        pgid,
-        read_processes=read_processes,
-        same_session_only=same_session_only,
-        expected_start=expected_start,
-    )
-    if grace > 0 and (handle.signal_leader or handle.groups):
+    table = process_table(read_processes=read_processes)
+    if table is None:
+        signal_group(pgid, signal.SIGTERM)
+        if grace > 0:
+            time.sleep(grace)
+        signal_group(pgid, signal.SIGKILL)
+        return False
+    groups = descendant_groups(pgid, table)
+    for group in groups:
+        signal_group(group, signal.SIGTERM)
+    signal_group(pgid, signal.SIGTERM)
+    if grace > 0:
         time.sleep(grace)
-    return finish_cancel(
-        pgid,
-        handle,
-        read_processes=read_processes,
-        same_session_only=same_session_only,
-        expected_start=expected_start,
-    )
+    if not groups:
+        signal_group(pgid, signal.SIGKILL)
+        return True
+    checked = process_table(read_processes=read_processes)
+    if checked is None:
+        signal_group(pgid, signal.SIGKILL)
+        return False
+    for group, previous in groups.items():
+        current = checked.get(group)
+        if current is None or current.start == previous.start:
+            signal_group(group, signal.SIGKILL)
+    signal_group(pgid, signal.SIGKILL)
+    return True
 
 
 def apply_low_priority(nice: int = 0, low_priority_io: bool = False) -> None:
