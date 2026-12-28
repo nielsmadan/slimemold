@@ -11,7 +11,7 @@ from typing import Any
 from slimemold.providers import pace, pace_config
 from slimemold.providers.provider_plan import outage_object
 from slimemold.reviews import poll, task_list
-from slimemold.reviews.pull_list import plain
+from slimemold.reviews.pull_list import linked_pull, plain
 from slimemold.runtime.files import read_file
 from slimemold.runtime.layout import Agent, required_string, valid_name
 from slimemold.runtime.leftover_sessions import DispatchAttempt, dispatch_attempt
@@ -389,6 +389,7 @@ Pull = dict[str, Any]
 class Pulls:
     rows: list[Pull]
     partial: bool
+    states: Mapping[str, str] = field(default_factory=dict)
 
 
 def read_pulls(listing: Callable[[], Mapping[str, Any]]) -> Source[Pulls]:
@@ -402,11 +403,16 @@ def read_pulls(listing: Callable[[], Mapping[str, Any]]) -> Source[Pulls]:
         for pull in repo["pulls"]
         if pull["state"] in OPEN_PULLS
     ]
+    states = {
+        f"{repo['repo']}#{pull['number']}".lower(): pull["state"]
+        for repo in repos
+        for pull in repo["pulls"]
+    }
     read = [repo["read_at"] for repo in repos if repo["read_at"] is not None]
     if repos and not read:
         return Source(UNREADABLE)
     partial = any(repo["read_at"] is None or not repo["complete"] for repo in repos)
-    return Source(OK, Pulls(rows, partial), min(read, default=None))
+    return Source(OK, Pulls(rows, partial, states), min(read, default=None))
 
 
 @dataclass(frozen=True)
@@ -537,6 +543,32 @@ def waits_for_maintainer(pull: Pull) -> bool:
     return bool(pull["waiting_for"]["kind"] == "maintainer")
 
 
+def pull_states(source: Source[Pulls]) -> Mapping[str, str]:
+    return {} if source.value is None else source.value.states
+
+
+def linked_state(link: object, states: Mapping[str, str]) -> str | None:
+    key = linked_pull(link) if isinstance(link, str) else None
+    return None if key is None else states.get(key)
+
+
+def task_entry(task: Task, states: Mapping[str, str]) -> dict[str, object]:
+    return {**task_dict(task), "pull_state": linked_state(task.link, states)}
+
+
+def waiting_states(found: Mapping[str, object], states: Mapping[str, str]) -> dict[str, object]:
+    def mark(item: object) -> object:
+        if isinstance(item, dict) and item.get("kind") == "task":
+            return {**item, "pull_state": linked_state(item.get("url"), states)}
+        return item
+
+    marked = dict(found)
+    for name in ("items", "snoozed"):
+        if isinstance(rows := marked.get(name), list):
+            marked[name] = [mark(row) for row in rows]
+    return marked
+
+
 def counts(
     found: Sequence[Task] | None,
     days: int | None,
@@ -561,7 +593,9 @@ def tier(task: Task) -> int:
     return 1 if task.phase == BLOCKED else 2
 
 
-def unowned(found: Sequence[Task] | None, days: int | None) -> dict[str, object]:
+def unowned(
+    found: Sequence[Task] | None, days: int | None, states: Mapping[str, str]
+) -> dict[str, object]:
     shown = sorted(found or (), key=tier)
     return {
         "count": None if found is None else len(found),
@@ -572,7 +606,7 @@ def unowned(found: Sequence[Task] | None, days: int | None) -> dict[str, object]
             pulls=None,
             workers=None,
         ),
-        "tasks": [task_dict(t) for t in shown[:UNOWNED_SHOWN]],
+        "tasks": [task_entry(t, states) for t in shown[:UNOWNED_SHOWN]],
     }
 
 
@@ -610,7 +644,7 @@ def owner_entry(owner: Owner, sources: Sources, days: int | None) -> dict[str, o
             pulls=None if pulls is None else len(pulls),
             workers=None if workers is None else len(workers),
         ),
-        "tasks": [task_dict(t) for t in found or ()],
+        "tasks": [task_entry(t, pull_states(sources.pulls)) for t in found or ()],
         "pulls": pulls or [],
         "workers": [asdict(w) for w in workers or ()],
     }
@@ -657,7 +691,7 @@ def document(  # noqa: PLR0913
             for name, source in sources.named()
         },
         "owners": [owner_entry(owner, sources, days) for owner in owners],
-        "unowned": unowned(loose, days),
+        "unowned": unowned(loose, days, pull_states(sources.pulls)),
     }
 
 
@@ -731,7 +765,7 @@ def report(  # noqa: PLR0913
     return {
         **result,
         "projects": read_projects(config, config_dir / "poll.toml"),
-        "waiting_for_maintainer": waiting(),
+        "waiting_for_maintainer": waiting_states(waiting(), pull_states(sources.pulls)),
         "providers": outage_object(config_dir, now),
         "subscriptions": subscriptions,
     }

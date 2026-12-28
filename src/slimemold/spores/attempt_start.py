@@ -252,6 +252,11 @@ def launch_roots(
     return roots
 
 
+def sandbox_wrappers(directory: Path, attempt: str) -> tuple[Generation, ...]:
+    with transaction(directory, initialize=False, read_only=True) as db:
+        return spore_sandbox.wrapper_generations(db, attempt)
+
+
 def reconcile(  # noqa: PLR0913
     directory: Path,
     attempt_id: str,
@@ -282,9 +287,7 @@ def reconcile(  # noqa: PLR0913
                 record.owner.pid, table
             ):
                 continue
-            owner = record.owner.pid
-            root_pid = owner if record.kind == Kind.CODEX_SERVER else table[owner].parent
-            if sandboxed and root_pid != roots[record.kind].pid:
+            if sandboxed and record.owner not in sandbox_wrappers(directory, attempt_id):
                 record_start_failure(
                     directory, attempt_id, "the sandbox command must exec the harness in place"
                 )

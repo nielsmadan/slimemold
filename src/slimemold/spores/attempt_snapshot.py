@@ -26,6 +26,7 @@ from slimemold.spores.attempt_members import PinnedLaunch, has_ownership_tables,
 from slimemold.spores.dispatch import NAME, checked_id
 
 CLAIMED_REPO = re.compile(r"[a-z0-9_.-]+/[a-z0-9_.-]+")
+ORIGINS = "attempt_origin_starts"
 
 
 class Version(TypedDict):
@@ -200,6 +201,30 @@ def failed_projection(
     return {"failed_start_retirement": retirement_state(record[0], record[1], record[2], record[3])}
 
 
+def origin_pins(db: sqlite3.Connection, tables: set[str]) -> dict[str, JSON]:
+    if ORIGINS not in tables:
+        return {}
+    found: dict[str, JSON] = {}
+    columns = "attempt_id,agent,harness,launch_id,pid,started_at,native_session_id,failure"
+    for attempt, agent, harness, launch_id, pid, began, sid, failure in db.execute(
+        f"SELECT {columns} FROM {ORIGINS}"  # noqa: S608
+    ):
+        if (
+            agent == f"spore-{attempt}"
+            and harness == "antigravity"
+            and launch_id == attempt
+            and failure is None
+        ):
+            try:
+                process = Generation(positive_int(pid), positive_int(began))
+                canonical = None if not isinstance(sid, str) else str(UUID(sid))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(sid, str) and canonical == sid:
+                found[attempt] = {"process": process.wire(), "session": sid}
+    return found
+
+
 def _attempt_rows(
     db: sqlite3.Connection, jobs: Mapping[str, job_links.JobLink], *, include_jobs: bool
 ) -> list[tuple[str, str, str, str]]:
@@ -264,6 +289,7 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
         if "attempt_drops" in tables
         else set()
     )
+    origins = origin_pins(db, tables)
     result: list[JSON] = []
     for attempt, project, task, lead in _attempt_rows(db, jobs, include_jobs=include_jobs):
         link = jobs.get(attempt)
@@ -301,6 +327,7 @@ def inventory(db: sqlite3.Connection, *, include_jobs: bool = False) -> list[JSO
             "members": members(launch) if launch else {},
             "pulls": pulls.get(attempt, []),
             "dropped": attempt in drops,
+            **({"origin": origins[attempt]} if attempt in origins else {}),
             **({"job": link.job} if link is not None else {}),
             **({"finish_receipt": finish} if finish is not None else {}),
             **failed_projection(db, attempt, launch, failed.get(attempt)),

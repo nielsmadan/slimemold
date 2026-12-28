@@ -163,6 +163,7 @@ def test_each_kind_of_item_is_listed_oldest_first(
                 "since": utc(NOW),
                 "reason": None,
                 "needs": None,
+                "pull_state": None,
             },
             {
                 "kind": "wait",
@@ -188,6 +189,34 @@ def test_each_kind_of_item_is_listed_oldest_first(
         "snoozed": [],
     }
     assert waits.asked == [("keeper", "secret")]
+
+
+def test_a_waiting_task_shows_the_state_of_the_pull_request_it_links(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keeper = pull_list.Waiting("maintainer", "keeper")
+    waits.fleet.pulls(
+        pull(20, "Draft", state="draft", agent="lead"),
+        pull(21, "Merged", state="merged", merged_at=NOW - 10),
+        pull(22, "Waits", waiting_for=keeper),
+    )
+    waits.fleet.tasks(
+        task(1, tags=("for-keeper",), where="https://github.com/o/project/pull/20"),
+        task(2, tags=("for-keeper",), where="https://github.com/O/Project/pull/21#discussion_r7"),
+        task(3, tags=("for-keeper",), where="https://example.com/three"),
+        task(4, state="blocked", why="waits for Ada", where="https://github.com/o/project/pull/20"),
+    )
+    waits.answer = Requests((requested(22),))
+
+    waits.poll()
+
+    items = waits.shown(capsys)["items"]
+    assert {i["key"]: i["pull_state"] for i in items if i["kind"] == "task"} == {
+        "P-1": "draft",
+        "P-2": "merged",
+        "P-3": None,
+    }
+    assert all("pull_state" not in i for i in items if i["kind"] != "task")
 
 
 def test_a_search_hit_and_a_waiting_pull_request_are_one_entry(
@@ -979,8 +1008,14 @@ def test_search_treats_odd_commit_or_unknown_rollup_as_withheld_for_that_pr_only
 def test_needs_marks_tasks_and_waits_with_both_tags_and_keeps_pulls_null(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    waits.fleet.pulls(pull(20, "Draft", state="draft", agent="lead"))
     waits.fleet.tasks(
-        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(
+            1,
+            who="lead",
+            tags=("for-keeper", "needs-choice"),
+            where="https://github.com/o/project/pull/20",
+        ),
         task(2, who="lead", tags=("for-keeper", "needs-choice", "on-hold")),
         task(3, who="lead", tags=("for-keeper",)),
         task(4, state="blocked", why="waits for Ada", tags=("needs-choice",)),
@@ -1006,13 +1041,22 @@ def test_needs_marks_tasks_and_waits_with_both_tags_and_keeps_pulls_null(
         "P-5": ("wait", "parked"),
         "P-6": ("wait", "action"),
     }
+    by_key = {item["key"]: item for item in shown["items"]}
+    assert (by_key["P-1"]["needs"], by_key["P-1"]["pull_state"]) == ("decision", "draft")
+    assert all("pull_state" in item for item in shown["items"] if item["kind"] == "task")
+    assert all("pull_state" not in item for item in shown["items"] if item["kind"] != "task")
     for owner in report["owners"]:
         for entry in owner["tasks"]:
             assert "needs" not in entry
 
     with_tags = waiting_part(shown, datetime.fromtimestamp(waits.clock, UTC), MESSAGE_LIMIT)
     waits.fleet.tasks(
-        task(1, who="lead", tags=("for-keeper", "needs-choice")),
+        task(
+            1,
+            who="lead",
+            tags=("for-keeper", "needs-choice"),
+            where="https://github.com/o/project/pull/20",
+        ),
         task(2, who="lead", tags=("for-keeper", "needs-choice", "on-hold")),
         task(3, who="lead", tags=("for-keeper",)),
         task(4, state="blocked", why="waits for Ada", tags=("needs-choice",)),
