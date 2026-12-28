@@ -1009,8 +1009,20 @@ class OwnerRound:
         activity = observed.activity if observed else None
         now = observed.observation_time if observed else int(time.time())
         if isinstance(self.rule, poll_ready.Settings):
+            gate = (
+                poll_ready.pace_gate(
+                    self.rule.pace,
+                    self.sync.parent,
+                    self.paths.state_dir,
+                    [agent.name for agent in agents],
+                    now,
+                )
+                if self.rule.pace is not None
+                else None
+            )
             return OwnerSample(
-                poll_ready.View(ready, recipients, activity, now, self.rule.minutes), observed
+                poll_ready.View(ready, recipients, activity, now, self.rule.minutes, pace=gate),
+                observed,
             )
         return OwnerSample(
             poll_stalled.View(
@@ -1073,6 +1085,22 @@ def preview_owners(
                 continue
             ledger = rule.load(paths.state_dir / rule.name)
             _, ready = sample.advance(ledger)
+            if isinstance(sample.view, poll_ready.View) and isinstance(ledger, poll_ready.Ledger):
+                for target, reason in poll_ready.pace_errors(ledger, sample.view).items():
+                    if allowed is not None and target not in allowed:
+                        continue
+                    STDOUT.write(
+                        stamp(
+                            {
+                                "event": "poll",
+                                "status": rule.error,
+                                "target": target,
+                                "error": reason,
+                            },
+                            time.time(),
+                        )
+                    )
+                    failed = True
             for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
                 if allowed is not None and agent not in allowed:
                     continue
@@ -1505,21 +1533,131 @@ def post_running_ready(queue: OwnerQueue, posting: Posting, session: str, letter
     send_running_batch(queue, posting, pinned)
 
 
+def report_ready_pace_errors(
+    queue: OwnerQueue,
+    sample: OwnerSample,
+    posting: Posting,
+    reported: set[tuple[str, str]],
+) -> None:
+    if not isinstance(sample.view, poll_ready.View) or not isinstance(
+        queue.ledger, poll_ready.Ledger
+    ):
+        return
+    for target, reason in poll_ready.pace_errors(queue.ledger, sample.view).items():
+        if (target, reason) in reported:
+            continue
+        reported.add((target, reason))
+        posting.failed = True
+        posting.sink.write(
+            stamp(
+                {
+                    "event": "poll",
+                    "status": READY_ERROR,
+                    "target": target,
+                    "error": reason,
+                },
+                time.time(),
+            )
+        )
+
+
+def owner_recipients(
+    round_: OwnerRound, delivery: _common.PollDelivery, recipients: frozenset[str]
+) -> frozenset[str]:
+    if delivery.services.clock_recipients is not None:
+        recipients &= delivery.services.clock_recipients
+    if delivery.as_clock:
+        recipients &= recipient_list.ceiling(round_.sync, service_policy.installed_policy())
+    return recipients
+
+
+def pace_recheck_sample(round_: OwnerRound, sample: OwnerSample, agent: str) -> OwnerSample | None:
+    if (
+        not isinstance(round_.rule, poll_ready.Settings)
+        or round_.rule.pace is None
+        or not isinstance(sample.view, poll_ready.View)
+        or sample.view.pace is None
+    ):
+        return None
+    one = poll_ready.pace_gate(
+        round_.rule.pace,
+        round_.sync.parent,
+        round_.paths.state_dir,
+        (agent,),
+        time.time(),
+    )
+    prior = sample.view.pace
+    levels = {name: level for name, level in prior.levels.items() if name != agent}
+    if agent in one.levels:
+        levels[agent] = one.levels[agent]
+    held = (prior.held - {agent}) | (one.held & {agent})
+    errors = {name: reason for name, reason in prior.errors.items() if name != agent}
+    if agent in one.errors:
+        errors[agent] = one.errors[agent]
+    merged = poll_ready.PaceGate(prior.policy, levels, held, errors)
+    return replace(sample, view=replace(sample.view, pace=merged))
+
+
+@dataclass(frozen=True)
+class OwnerBatch:
+    agent: str
+    mine: tuple[Notice, ...]
+    waiting: int
+    original: set[str]
+    reported: set[tuple[str, str]]
+
+
+def deliver_owner_batch(
+    round_: OwnerRound,
+    queue: OwnerQueue,
+    sample: OwnerSample,
+    posting: Posting,
+    batch: OwnerBatch,
+) -> bool:
+    if (
+        isinstance(sample.view, poll_ready.View)
+        and (session := sample.view.running_session(batch.agent)) is not None
+    ):
+        letter = Letter(batch.agent, batch.mine, sample.body(batch.mine, batch.waiting))
+        post_running_ready(queue, posting, session, letter)
+        return False
+    mine, waiting = batch.mine, batch.waiting
+    if (rechecked := pace_recheck_sample(round_, sample, batch.agent)) is not None:
+        report_ready_pace_errors(queue, rechecked, posting, batch.reported)
+        current, still_ready = rechecked.advance(queue.ledger)
+        queue.keep(current)
+        posting.pending = current.pending
+        mine, waiting = notice_batch(
+            [n for n in still_ready if n.trigger_id in batch.original], batch.agent
+        )
+        if not mine:
+            return False
+        hold = _common.held(posting.delivery, batch.agent)
+        if hold is not None:
+            posting.note(hold, target=batch.agent)
+            return hold == "paused"
+        if not (
+            round_.rule_current()
+            and sample.observed is not None
+            and sample.observed.current()
+            and not posting.out_of_time()
+        ):
+            return False
+    posting.post(Letter(batch.agent, mine, sample.body(mine, waiting)))
+    return False
+
+
 def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
     reconcile_ready_receipts(queue, posting)
+    reported_errors: set[tuple[str, str]] = set()
 
     def refresh() -> tuple[OwnerSample, tuple[Notice, ...]] | None:
         sample = round_.look(posting.deadline)
         if sample is None:
             return None
-        view = sample.view
-        delivery = posting.delivery
-        recipients = view.recipients
-        if delivery.services.clock_recipients is not None:
-            recipients &= delivery.services.clock_recipients
-        if delivery.as_clock:
-            recipients &= recipient_list.ceiling(round_.sync, service_policy.installed_policy())
-        sample = replace(sample, view=replace(view, recipients=recipients))
+        recipients = owner_recipients(round_, posting.delivery, sample.view.recipients)
+        sample = replace(sample, view=replace(sample.view, recipients=recipients))
+        report_ready_pace_errors(queue, sample, posting, reported_errors)
         current, ready = sample.advance(queue.ledger)
         queue.keep(current)
         posting.pending = current.pending
@@ -1555,15 +1693,20 @@ def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
             continue
         if not round_.rule_current():
             break
-        if mine and observed is not None and observed.current() and not posting.out_of_time():
-            letter = Letter(agent, mine, sample.body(mine, waiting))
-            if (
-                isinstance(sample.view, poll_ready.View)
-                and (session := sample.view.running_session(agent)) is not None
-            ):
-                post_running_ready(queue, posting, session, letter)
-            else:
-                posting.post(letter)
+        if (
+            mine
+            and observed is not None
+            and observed.current()
+            and not posting.out_of_time()
+            and deliver_owner_batch(
+                round_,
+                queue,
+                sample,
+                posting,
+                OwnerBatch(agent, mine, waiting, original, reported_errors),
+            )
+        ):
+            break
 
 
 def task_error(sink: Sink, error: Exception) -> None:

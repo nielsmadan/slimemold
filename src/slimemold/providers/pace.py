@@ -702,11 +702,7 @@ def save(directory: Path, state: State) -> None:
     replace_file(directory / NAME, json.dumps(payload) + "\n")
 
 
-def standings(directory: Path, settings: Settings, now: float) -> dict[str, Standing]:
-    try:
-        state = load(directory)
-    except (ValueError, OSError):
-        state = State({}, {})
+def standings_for(state: State, settings: Settings, now: float) -> dict[str, Standing]:
     found = {}
     for name, sub in settings.subscriptions.items():
         current = standing(name, entry_for(state, name, sub) or Entry(source(sub)), settings, now)
@@ -715,6 +711,14 @@ def standings(directory: Path, settings: Settings, now: float) -> dict[str, Stan
             current = replace(current, level=pin.level, pinned_until=pin.until)
         found[name] = current
     return found
+
+
+def standings(directory: Path, settings: Settings, now: float) -> dict[str, Standing]:
+    try:
+        state = load(directory)
+    except (ValueError, OSError):
+        state = State({}, {})
+    return standings_for(state, settings, now)
 
 
 def subscriptions(
