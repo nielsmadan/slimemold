@@ -14,7 +14,7 @@ from slimemold.cli import main
 from slimemold.commands import common as cli_common
 from slimemold.commands import providers
 from slimemold.commands import restart as cli_restart
-from slimemold.providers import pace, pace_config, pace_move, provider_record
+from slimemold.providers import pace, pace_config, pace_move, provider_out, provider_record
 from slimemold.runtime.events import STDOUT
 from slimemold.scheduler.clock_io import CLOCK
 from slimemold.spores import spore_levels
@@ -1196,13 +1196,11 @@ def test_full_window_covered_by_later_recorded_reset_keeps_hold_and_skips_new_ou
     assert items["gold"].known and not items["gold"].complete
     assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == month
 
-    # After manual back with held={'gold': month}, no new outage is requested.
+    # After manual back with held={'gold': month}, automatic_outages checks uncovered inside due().
     provider_record.save(config_dir, provider_record.Record())
     pace_move.save(config_dir, pace_move.State(held={"gold": month}))
     full = pace_move.full(items, t1)
     assert full == {"gold": week}
-    due = pace_move.uncovered(full, items, pace_move.load(config_dir).held)
-    assert due == {}
     called = False
 
     def fail_if_called(*_args: object, **_kwargs: object) -> object:
@@ -1213,7 +1211,7 @@ def test_full_window_covered_by_later_recorded_reset_keeps_hold_and_skips_new_ou
     monkeypatch.setattr(time, "time", lambda: t1)
     monkeypatch.setattr(cli_restart, "restart_turn", fail_if_called)
     paths = cast("cli_common.ClockPaths", type("Paths", (), {"config_home": config_home})())
-    assert providers.automatic_outages(paths, due, STDOUT) == 0
+    assert providers.automatic_outages(paths, full, STDOUT, items=items) == 0
     assert not called
 
     # A full window with a reset AFTER the recorded Feb 1 IS new and counts for both hold and outage.
@@ -1239,3 +1237,43 @@ def test_full_window_covered_by_later_recorded_reset_keeps_hold_and_skips_new_ou
     assert pace_move.uncovered(
         pace_move.full(items_later, t1), items_later, pace_move.load(config_dir).held
     ) == {"gold": later}
+
+
+def test_automatic_outages_rechecks_uncovered_hold_under_restart_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_home = tmp_path / "config"
+    config_dir = config_home / "slimemold"
+    config_dir.mkdir(parents=True)
+    t1 = int(datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp())
+    week = int(datetime(2027, 1, 21, 5, 0, tzinfo=UTC).timestamp())
+    month = int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+    items = {
+        "gold": pace.Standing(
+            "gold", "stop", True, 100.0, -85.7, week, t1, None, None, "weekly", complete=False
+        )
+    }
+    full = pace_move.full(items, t1)
+    paths = cast("cli_common.ClockPaths", type("Paths", (), {"config_home": config_home})())
+
+    class RacingTurn:
+        def __enter__(self) -> None:
+            pace_move.save(config_dir, pace_move.State(held={"gold": month}))
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_view = type("View", (), {"fleet": type("Fleet", (), {"providers": {"gold"}})()})()
+    took_out = False
+
+    def fail_take_out(*_args: object, **_kwargs: object) -> object:
+        nonlocal took_out
+        took_out = True
+        raise AssertionError("should not take out after racing manual back")
+
+    monkeypatch.setattr(time, "time", lambda: t1)
+    monkeypatch.setattr(cli_restart, "restart_turn", lambda _paths: RacingTurn())
+    monkeypatch.setattr(providers, "provider_view", lambda *_args, **_kwargs: fake_view)
+    monkeypatch.setattr(provider_out, "take_out_all", fail_take_out)
+    assert providers.automatic_outages(paths, full, STDOUT, items=items) == 0
+    assert not took_out

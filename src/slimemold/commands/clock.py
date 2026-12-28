@@ -262,8 +262,7 @@ def service_usage(paths: _common.ClockPaths) -> None:
                     {name for name, item in items.items() if item.known and item.complete},
                     full,
                 )
-                due = pace_move.uncovered(full, items, pace_move.load(config).held)
-                _providers.automatic_outages(paths, due, STDOUT)
+                _providers.automatic_outages(paths, full, STDOUT, items=items)
     except (OSError, ValueError, RecursionError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("pace", exc)))
 

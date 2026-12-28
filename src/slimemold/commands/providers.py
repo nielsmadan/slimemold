@@ -22,6 +22,7 @@ from slimemold.fleet_cycle import (
     restart_record,
 )
 from slimemold.providers import (
+    pace,
     pace_config,
     pace_move,
     provider_out,
@@ -304,7 +305,13 @@ def restart_after_switch(
     return fleet, done
 
 
-def automatic_outages(paths: _common.ClockPaths, full: Mapping[str, int], sink: Sink) -> int:
+def automatic_outages(
+    paths: _common.ClockPaths,
+    full: Mapping[str, int],
+    sink: Sink,
+    *,
+    items: Mapping[str, pace.Standing] | None = None,
+) -> int:
     directory = paths.config_home / "slimemold"
 
     def due() -> tuple[dict[str, int], bool]:
@@ -312,9 +319,10 @@ def automatic_outages(paths: _common.ClockPaths, full: Mapping[str, int], sink: 
         record = provider_record.load(directory)
         active = record.active(now)
         state = pace_move.load(directory)
+        candidate = pace_move.uncovered(full, items or {}, state.held)
         return {
             name: reset
-            for name, reset in full.items()
+            for name, reset in candidate.items()
             if now < reset and name not in active and state.held.get(name) != reset
         }, bool(pace_move.unserved(record, state, now))
 
