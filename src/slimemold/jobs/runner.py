@@ -1287,10 +1287,11 @@ def _check_prior_start_block(
 
 def _busy_error(db: sqlite3.Connection, job: JobDefinition, item_key: str) -> str | None:
     if job.trigger is not None and job.trigger.at_once is not None:
-        if item_key and (
-            store.active_run_for_item(db, job.name, item_key, include_result_text=False) is not None
-        ):
-            return f"item {item_key!r} of job {job.name!r} already has an active run"
+        if item_key:
+            if store.item_in_active_run(db, job.name, item_key):
+                return f"item {item_key!r} of job {job.name!r} already has an active run"
+            if store.handed_over_items(db, job.name, [item_key]):
+                return f"item {item_key!r} of job {job.name!r} has already been handed over"
         if len(store.active_runs_for_job(db, job.name, include_result_text=False)) >= (
             job.trigger.at_once
         ):

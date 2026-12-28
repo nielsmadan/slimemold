@@ -520,14 +520,27 @@ def active_run_for_item(
 
 
 def busy_item_ids(db: sqlite3.Connection, job: str) -> set[str]:
+    """Ids of items in any active run, shared runs' input lists included."""
     if not table_exists(db, "job_runs"):
         return set()
     rows = db.execute(
-        "SELECT DISTINCT item_key FROM job_runs "
-        "WHERE job = ? AND item_key != '' AND state IN ('starting', 'running', 'finishing')",
+        "SELECT item_key, input_ids_json FROM job_runs "
+        "WHERE job = ? AND state IN ('starting', 'running', 'finishing')",
         (job,),
     ).fetchall()
-    return {str(row[0]) for row in rows}
+    busy: set[str] = set()
+    for key, raw_ids in rows:
+        if isinstance(key, str) and key:
+            busy.add(key)
+        if isinstance(raw_ids, str):
+            for item_id in json.loads(raw_ids):
+                if isinstance(item_id, str) and item_id:
+                    busy.add(item_id)
+    return busy
+
+
+def item_in_active_run(db: sqlite3.Connection, job: str, item_id: str) -> bool:
+    return bool(item_id) and item_id in busy_item_ids(db, job)
 
 
 def active_runs(db: sqlite3.Connection, *, include_result_text: bool = True) -> list[JobRun]:

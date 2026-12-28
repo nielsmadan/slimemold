@@ -916,6 +916,7 @@ def _create_item_run(  # noqa: PLR0913, PLR0917
     item: Mapping[str, object],
     project: str | None,
     now_int: int,
+    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
 ) -> JobRun | None:
     item_id = str(item["id"])
     run_id = uuid.uuid4().hex
@@ -928,8 +929,9 @@ def _create_item_run(  # noqa: PLR0913, PLR0917
             started: JobRun | None = None
             if (
                 len(store.active_runs_for_job(db, job.name, include_result_text=False)) < at_once
-                and store.active_run_for_item(db, job.name, item_id, include_result_text=False)
-                is None
+                and not store.item_in_active_run(db, job.name, item_id)
+                and not store.handed_over_items(db, job.name, [item_id])
+                and _item_prior_block(db, ctx, job.name, item_id, cached_table=cached_table) is None
             ):
                 started = store.create_run(
                     db,

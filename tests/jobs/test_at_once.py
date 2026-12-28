@@ -1158,6 +1158,191 @@ def test_manual_run_without_room_is_busy_and_at_once_required(tmp_path: Path) ->
         )
 
 
+def test_tick_does_not_restart_an_item_a_manual_run_finished_during_availability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+    manual_table: dict[int, Process] = {
+        1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
+        OWN_PID: Process(1, datetime.fromtimestamp(NOW - 100, UTC), "/usr/bin/python3"),
+    }
+    clock_now = [float(NOW)]
+    manual_cfg = _manual_item_config(state_dir, manual_table, clock_now, monkeypatch)
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        completed = runner.run_job(
+            state_dir,
+            job,
+            {},
+            item={"id": "W-1"},
+            config=manual_cfg,
+        )
+        assert completed.state == "succeeded"
+        with store.job_transaction(state_dir, initialize=False) as db:
+            store.record_handed_over_items(db, "queue", completed.run_id, ["W-1"], NOW + 1)
+        return None
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2"}],
+    )
+    runs = _runs(state_dir, "queue")
+    by_item: dict[str, list[JobRun]] = {}
+    for run in runs:
+        by_item.setdefault(run.item_key, []).append(run)
+    assert len(by_item.get("W-1", [])) == 1
+    assert by_item["W-1"][0].state == "succeeded"
+    assert by_item["W-1"][0].source == "manual"
+    assert [run.state for run in by_item.get("W-2", [])] == ["starting"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-1"]) == {"W-1"}
+
+
+def test_shared_run_input_ids_count_as_busy_items(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        shared = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW - 10,
+            input_ids=["W-1", "W-old"],
+        )
+        store.claim_watcher(db, shared.run_id, 222, NOW - 10)
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.busy_item_ids(db, "queue") == {"W-1", "W-old"}
+        assert store.item_in_active_run(db, "queue", "W-1") is True
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2"}],
+    )
+    active_items = [run.item_key for run in _active_runs(state_dir, "queue") if run.item_key]
+    assert active_items == ["W-2"]
+
+
+def test_manual_run_refuses_an_item_the_tick_already_handed_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    monkeypatch.setattr("os.getpid", lambda: OWN_PID)
+    table: dict[int, Process] = {
+        1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
+        OWN_PID: Process(1, datetime.fromtimestamp(NOW - 100, UTC), "/usr/bin/python3"),
+    }
+
+    def factory(*_a: object) -> Callable[[str | None], Choice]:
+        with store.job_transaction(state_dir, initialize=True) as db:
+            tick_run = store.create_run(
+                db,
+                job="queue",
+                source="trigger",
+                limit_minutes=5,
+                created_at=NOW,
+                item_key="W-1",
+                input_ids=["W-1"],
+            )
+            store.claim_watcher(db, tick_run.run_id, 222, NOW)
+            db.execute(
+                "UPDATE job_runs SET state='succeeded', ended_at=? WHERE run_id=?",
+                (NOW + 1, tick_run.run_id),
+            )
+            store.record_handed_over_items(db, "queue", tick_run.run_id, ["W-1"], NOW + 1)
+        return lambda _p: Choice("oak", "example", "first")
+
+    cfg = RunnerConfig(
+        clock=lambda: float(NOW),
+        own_pid=lambda: OWN_PID,
+        processes=lambda: table,
+        choose_factory=factory,
+    )
+    with pytest.raises(JobBusyError, match="handed over"):
+        runner.run_job(state_dir, _at_once_job(), {}, item={"id": "W-1"}, config=cfg)
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        w1_runs = [run for run in store.list_runs(db, job="queue") if run.item_key == "W-1"]
+    assert len(w1_runs) == 1
+    assert w1_runs[0].state == "succeeded"
+
+
+def test_tick_does_not_restart_an_item_with_a_live_still_running_leftover(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+
+    def availability(*_a: object, **_kw: object) -> tuple[str, str] | None:
+        with store.job_transaction(state_dir, initialize=True) as db:
+            stale = store.create_run(
+                db,
+                job="queue",
+                source="trigger",
+                limit_minutes=5,
+                created_at=NOW - 100,
+                item_key="W-1",
+                input_ids=["W-1"],
+            )
+            attempt = store.insert_job_attempt(
+                db,
+                run_id=stale.run_id,
+                job="queue",
+                project="widgets",
+                level="small",
+                priority="normal",
+                brief="Work.\n",
+                try_number=1,
+                choose=lambda _p: Choice("oak", "example", "first"),
+                now=NOW - 100,
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS attempt_roots ("
+                "attempt_id TEXT NOT NULL, role TEXT NOT NULL, "
+                "pid INTEGER NOT NULL, started_at INTEGER NOT NULL, "
+                "PRIMARY KEY (attempt_id, role)) STRICT"
+            )
+            db.execute(
+                "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+                (attempt.attempt_id, "pi", 410, NOW - 100),
+            )
+            store.claim_watcher(db, stale.run_id, 222, NOW - 100)
+            db.execute(
+                "UPDATE job_runs SET state='failed', end_kind='still_running', ended_at=? "
+                "WHERE run_id=?",
+                (NOW - 90, stale.run_id),
+            )
+        return None
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        proc_table=_fake_procs({410: _proc(NOW - 100)}),
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2"}],
+    )
+    w1_runs = [run for run in _runs(state_dir, "queue") if run.item_key == "W-1"]
+    assert len(w1_runs) == 1
+    assert w1_runs[0].state == "failed"
+    assert [run.item_key for run in _active_runs(state_dir, "queue")] == ["W-2"]
+
+
 def _observer_config() -> RunnerConfig:
     table: dict[int, Process] = {
         1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
