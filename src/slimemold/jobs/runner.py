@@ -1412,7 +1412,8 @@ def _preflight_prior_block(  # noqa: PLR0913
         has_prior = store.has_prior_attempts(db, job.name)
     if not has_prior:
         return None, None
-    snapshot = store.ProcSnapshot(_safe_processes(config), config.clock())
+    taken_at = config.clock()
+    snapshot = store.ProcSnapshot(_safe_processes(config), taken_at)
     with transaction(base_dir, initialize=False, read_only=True) as db:
         if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
             raise store.JobBusyError(busy)
@@ -1525,6 +1526,7 @@ def run_job(  # noqa: PLR0913
     config: RunnerConfig = RunnerConfig(),
 ) -> JobRun:
     base_dir = directory.absolute()
+    now = config.clock()
     identity = _watcher_identity(config)
     if identity is None:
         raise ValueError("cannot observe watcher process")
@@ -1543,7 +1545,6 @@ def run_job(  # noqa: PLR0913
     config_home = _config_home(config.config_home, env)
     config_dir = config.config_dir or (config_home / "slimemold")
     ctx = _Context(base_dir, env, config_home, config_dir, config, watcher, job)
-    now = config.clock()
     run_id = uuid.uuid4().hex
     db_exists = (base_dir / dispatch.NAME).exists(follow_symlinks=False)
     snapshot: store.ProcSnapshot = store.ProcSnapshot(watcher_table, now)

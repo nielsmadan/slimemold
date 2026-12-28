@@ -189,7 +189,7 @@ class JobBusyError(ValueError):
 
 @dataclass(frozen=True)
 class ProcSnapshot:
-    """A process table together with the tick or command time it was taken at."""
+    """A process table and the time stamped before the table was read."""
 
     table: Mapping[int, Process] | None
     taken_at: float
@@ -982,7 +982,7 @@ def prior_attempt_newer_than(
         if run is None or not _run_carries_item(run, item_id):
             continue
         generations = _attempt_generations(db, attempt_id, has_ownership, has_roots, has_wrappers)
-        if any(started_at > taken_at for _pid, started_at in generations):
+        if any(started_at >= int(taken_at) for _pid, started_at in generations):
             return True
     return False
 

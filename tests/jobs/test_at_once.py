@@ -1594,6 +1594,108 @@ def test_availability_stops_being_asked_once_the_room_is_filled(tmp_path: Path) 
         assert store.handed_over_items(db, "queue", ["W-2"]) == set()
 
 
+def test_snapshot_staleness_judges_in_whole_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+
+    def _choice(_prev: str | None) -> Choice:
+        return Choice("oak", "example", "first")
+
+    with store.job_transaction(state_dir, initialize=True) as db:
+        done = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=5,
+            item_key="W-Z",
+            input_ids=["W-Z"],
+        )
+        z_attempt = store.insert_job_attempt(
+            db,
+            run_id=done.run_id,
+            job="queue",
+            project="widgets",
+            level="small",
+            priority="normal",
+            brief="Work.\n",
+            try_number=1,
+            choose=_choice,
+            now=5,
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS attempt_roots ("
+            "attempt_id TEXT NOT NULL, role TEXT NOT NULL, "
+            "pid INTEGER NOT NULL, started_at INTEGER NOT NULL, "
+            "PRIMARY KEY (attempt_id, role)) STRICT"
+        )
+        db.execute(
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)", (z_attempt.attempt_id, "pi", 409, 5)
+        )
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=? WHERE run_id=?", (6, done.run_id)
+        )
+        store.record_handed_over_items(db, "queue", done.run_id, ["W-Z"], 6)
+        assert store.prior_attempt_newer_than(db, "queue", "W-Z", 100.2) is False
+
+    live_table: dict[int, Process] = {OWN_PID: _proc(NOW - 10)}
+
+    def availability(*_a: object, **_kw: object) -> tuple[str, str] | None:
+        # A manual run of W-1 starts at stamp 100.2; its process began inside
+        # that second, so the record says only 100, and the snapshot predates it.
+        with store.job_transaction(state_dir, initialize=True) as db:
+            manual = store.create_run(
+                db,
+                job="queue",
+                source="manual",
+                limit_minutes=5,
+                created_at=100,
+                item_key="W-1",
+                input_ids=["W-1"],
+            )
+            attempt = store.insert_job_attempt(
+                db,
+                run_id=manual.run_id,
+                job="queue",
+                project="widgets",
+                level="small",
+                priority="normal",
+                brief="Work.\n",
+                try_number=1,
+                choose=_choice,
+                now=100,
+            )
+            db.execute(
+                "INSERT INTO attempt_roots VALUES (?,?,?,?)", (attempt.attempt_id, "pi", 410, 100)
+            )
+            store.claim_watcher(db, manual.run_id, 222, 100)
+            db.execute(
+                "UPDATE job_runs SET state='failed', end_kind='still_running', ended_at=? "
+                "WHERE run_id=?",
+                (101, manual.run_id),
+            )
+        live_table[410] = _proc(100)
+        return None
+
+    monkeypatch.setattr("os.getpid", lambda: OWN_PID)
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=100.2,
+        proc_table=lambda: dict(live_table),
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2"}],
+    )
+    w1_runs = [run for run in _runs(state_dir, "queue") if run.item_key == "W-1"]
+    assert len(w1_runs) == 1
+    assert w1_runs[0].state == "failed"
+    assert [run.item_key for run in _active_runs(state_dir, "queue")] == ["W-2"]
+
+
 def _resume_config(
     table: dict[int, Process],
     clock_now: list[float],

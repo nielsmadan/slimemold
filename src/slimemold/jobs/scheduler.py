@@ -507,7 +507,8 @@ def _safe_proc_table(
 def _ctx_snapshot(ctx: _TickContext) -> store.ProcSnapshot:
     if ctx.proc_snapshot is not None:
         return ctx.proc_snapshot
-    return store.ProcSnapshot(_safe_proc_table(ctx.proc_table, ctx.own_pid), time.time())
+    taken_at = time.time()
+    return store.ProcSnapshot(_safe_proc_table(ctx.proc_table, ctx.own_pid), taken_at)
 
 
 def _ctx_proc_table(ctx: _TickContext) -> Mapping[int, Process] | None:
