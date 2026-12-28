@@ -133,13 +133,19 @@ Create the checkout root with mode 0700, owned by the account dispatching worker
 which must exist for each sandboxed dispatch. Give the project's Git URL or the absolute path of
 a local clone with an `origin` remote. Slime Mold can use the local clone's objects while making
 an independent clone at that remote's default HEAD. Git uses the dispatching account's Git
-configuration for the clone and for checking the origin at cleanup.
+configuration for checking the origin at cleanup. The clone uses it too, unless a worker's
+model trains on requests and the project is open source.
+In that case Slime Mold first checks that the repository is public and then clones the
+repository without the account's and the system's Git configuration, so that no rewrite
+rule can lead to another repository.
 
 Before a start, Slime Mold clones that origin in full into `spore-<attempt>` under the checkout
 root. The worker starts at the origin's default HEAD and its role tells it to use the assigned
-clone. The command can use a separate `{workdir}` argument wherever it needs the absolute checkout
-path. Slime Mold appends the harness command after the listed arguments and executes the sandbox
-command after credential injection. The sandbox command must execute the harness in place.
+clone. The sandbox command must start with an absolute program and contain a separate
+`{workdir}` word among the arguments after the program, which Slime Mold replaces with the
+absolute checkout path. Slime Mold appends the harness command after the listed arguments and
+executes the sandbox command after credential injection. The sandbox command must execute
+the harness in place.
 This keeps the process identity that startup, readiness and exit checks use. Both Codex legs run
 in the sandbox. Configure the policy to allow the harness, session tools and their child processes
 to use the installation's state, messaging sockets, temporary files, harness home and
