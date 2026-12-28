@@ -14,7 +14,7 @@ from slimemold.commands import common as _common
 from slimemold.commands import poll as _poll
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import lock as alerts_lock
-from slimemold.reviews import waiting, work
+from slimemold.reviews import waiting, waiting_serve, work
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime.events import STDOUT, Sink, printable, stamp
 from slimemold.runtime.layout import load_agents
@@ -37,7 +37,7 @@ def parse_rfc3339_offset(value: str) -> datetime:
 
 def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
     parser = commands.add_parser(
-        "waiting", help="refresh, put off or bring back items waiting for the maintainer"
+        "waiting", help="refresh, serve or manage items waiting for the maintainer"
     )
     actions = parser.add_subparsers(dest="waiting_command", required=True)
     snooze = actions.add_parser(
@@ -58,7 +58,9 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     collect = actions.add_parser(
         "collect", help="rebuild the waiting list from GitHub and the task source"
     )
-    for command in (snooze, unsnooze, refresh, collect):
+    serve = actions.add_parser("serve", help="run a collector command when a refresh is requested")
+    serve.add_argument("collector", nargs=argparse.REMAINDER, help="-- <command> [args...]")
+    for command in (snooze, unsnooze, refresh, collect, serve):
         command.add_argument(
             "--as-clock", action="store_true", help="use the clock's own config and state"
         )
@@ -366,12 +368,28 @@ def run_waiting_collect(args: argparse.Namespace) -> int:
     return waiting_status_json("waiting-collect", "collected", config, state, int(started_at))
 
 
+def run_waiting_serve(args: argparse.Namespace) -> int:
+    command: list[str] = args.collector
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command or not command[0]:
+        print("slimemold waiting serve: expected -- <command> [args...]", file=sys.stderr)
+        return 2
+    try:
+        paths = _common.clock_paths(args)
+    except (OSError, ValueError) as exc:
+        print(f"slimemold waiting serve: {printable(exc)}", file=sys.stderr)
+        return 2
+    return waiting_serve.serve(paths.state_dir, command, paths.env, Path(sys.argv[0]).absolute())
+
+
 def run_waiting(args: argparse.Namespace) -> int:
     commands = {
         "snooze": run_waiting_snooze,
         "unsnooze": run_waiting_unsnooze,
         "refresh": run_waiting_refresh,
         "collect": run_waiting_collect,
+        "serve": run_waiting_serve,
     }
     return commands[args.waiting_command](args)
 
