@@ -1,0 +1,150 @@
+import contextlib
+import os
+import selectors
+import signal
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+READ_CHUNK_BYTES = 65536
+REAP_SECONDS = 0.2
+
+
+class BoundedRunError(ValueError):
+    pass
+
+
+class BoundedTimeoutError(BoundedRunError):
+    pass
+
+
+class BoundedOutputLimitError(BoundedRunError):
+    pass
+
+
+class BoundedUnavailableError(BoundedRunError):
+    pass
+
+
+@dataclass(frozen=True)
+class BoundedResult:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
+def _wait_unreaped(child: subprocess.Popen[bytes], until: float) -> bool:
+    while child.returncode is None:
+        try:
+            info = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except ChildProcessError:
+            return False
+        if info is not None:
+            return True
+        left = until - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(0.01, left))
+    return True
+
+
+def _kill_group(pid: int, sig: int) -> None:
+    # Darwin returns EPERM when signaling a zombie-only process group.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, sig)
+
+
+def _terminate_group(child: subprocess.Popen[bytes]) -> None:
+    if child.returncode is not None:
+        return
+    _kill_group(child.pid, signal.SIGTERM)
+    _wait_unreaped(child, time.monotonic() + REAP_SECONDS)
+    if child.returncode is None:
+        _kill_group(child.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=REAP_SECONDS)
+
+
+def _read_streams(
+    child: subprocess.Popen[bytes],
+    until: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> tuple[bytes, bytes]:
+    if child.stdout is None or child.stderr is None:
+        raise BoundedRunError("process pipes unavailable")
+    stdout_fd = child.stdout.fileno()
+    stderr_fd = child.stderr.fileno()
+    out = bytearray()
+    err = bytearray()
+    with child.stdout, child.stderr, selectors.DefaultSelector() as selector:
+        selector.register(child.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(child.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map():
+            left = until - time.monotonic()
+            if left <= 0:
+                raise BoundedTimeoutError("process timed out")
+            ready = selector.select(left)
+            if not ready:
+                raise BoundedTimeoutError("process timed out")
+            for key, _ in ready:
+                if key.data == "stdout":
+                    part = os.read(
+                        stdout_fd, min(READ_CHUNK_BYTES, max_stdout_bytes + 1 - len(out))
+                    )
+                    if not part:
+                        selector.unregister(key.fileobj)
+                        continue
+                    out.extend(part)
+                    if len(out) > max_stdout_bytes:
+                        raise BoundedOutputLimitError("process output exceeded size limit")
+                else:
+                    part = os.read(stderr_fd, READ_CHUNK_BYTES)
+                    if not part:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if len(err) < max_stderr_bytes:
+                        err.extend(part[: max_stderr_bytes - len(err)])
+    return bytes(out), bytes(err)
+
+
+def run_bounded(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout_seconds: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> BoundedResult:
+    if timeout_seconds <= 0:
+        raise BoundedTimeoutError("process timed out")
+    if max_stdout_bytes < 1:
+        raise BoundedRunError("stdout limit must be positive")
+    if max_stderr_bytes < 0:
+        raise BoundedRunError("stderr limit must be non-negative")
+    until = time.monotonic() + timeout_seconds
+    try:
+        child = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=dict(env),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise BoundedUnavailableError(str(exc)) from exc
+    try:
+        raw_out, raw_err = _read_streams(child, until, max_stdout_bytes, max_stderr_bytes)
+        if not _wait_unreaped(child, until):
+            raise BoundedTimeoutError("process timed out")
+        if child.returncode is None:
+            _kill_group(child.pid, signal.SIGKILL)
+        try:
+            status = child.wait(timeout=REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise BoundedTimeoutError("process timed out") from None
+    finally:
+        _terminate_group(child)
+    return BoundedResult(status, raw_out, raw_err)

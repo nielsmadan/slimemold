@@ -2192,6 +2192,71 @@ If you roll back to an older Slime Mold build while a job run is in progress:
 - `attempt_close_nudge` in `nudge --as-clock --apply` still nudges an already-finished Claude worker via `attempt_shutdowns` and `attempt_finishes`.
 - `leftover-alerts` (if enabled) may flag a finished-unclosed job session after 6 hours because the watcher is no longer present to clean up or record its exit.
 
+## Watches
+
+A locally running, verified named session can register a temporary one-shot watch for a built-in read-only condition (`pr-merged`, `release-published`, or `installed-version`) and then exit. `slimemold tick --apply` evaluates due `installed-version` watches, expires overdue watches, and delivers notices; configured `slimemold poll --apply` evaluates due GitHub watches (`pr-merged` and `release-published`) in a bounded tail after ordinary poll work using its existing read-only GitHub tokens, storing only results without sending. Once a watch matches, expires, or reaches consecutive check errors, `slimemold tick --apply` persists one terminal verdict (or delivers the one stored by `poll --apply`) as one keyed notice to the same named recipient through Bellhop (`bellhop send --wake --key ...`), waking the recipient if it is offline and respecting pause, recipient, restart-window, and provider-hold policies. Built-in watches only send that one notice; they do not run custom caller commands or modify external task trackers.
+
+### Configuring watches
+
+Watches are **off by default**. To turn them on, place a regular local file `watches.toml` (not a symlink) beside `config.toml` (by default `~/.config/slimemold/watches.toml`):
+
+```toml
+enabled = true
+min_interval_seconds = 60
+max_interval_seconds = 86400
+default_interval_seconds = 300
+max_ttl_seconds = 604800
+check_timeout_seconds = 15
+tick_budget_seconds = 30
+max_checks_per_tick = 10
+max_deliveries_per_tick = 10
+max_active_watches = 64
+max_active_per_owner = 16
+max_history_entries = 256
+max_consecutive_errors = 5
+max_delivery_attempts = 5
+retry_delay_seconds = 300
+allowed_repos = ["example/widget"]
+
+[version_sources.widget]
+command = ["/usr/local/bin/widget", "--version"]
+prefix = "widget "
+```
+
+- Without `watches.toml` (or with `enabled = false`), `slimemold watch` refuses without creating state and `slimemold tick` leaves watches inactive.
+- `allowed_repos` lists the `owner/name` GitHub repositories that `pr-merged` and `release-published` watches may query. GitHub watches require configured `slimemold poll --apply` with read-only `GH_TOKEN_<OWNER>` or `GH_TOKEN` in the poll environment; both checks query `https://api.github.com/graphql` directly through Slime Mold's GitHub client (`gh` is not invoked) and never fall back to ambient CLI logins, caller tokens, or child process credentials. When the poll token for a repository is absent, empty, or syntactically invalid, `poll --apply` makes no GitHub request and defers that watch with a fixed token-free diagnostic without charging a check, error, or batch slot, so watches for repositories with read authority still run and restoring the token before expiry allows the deferred watch to run. Without configured applied `poll` and valid read authority before expiry, GitHub watches stay pending until `slimemold tick --apply` expires them.
+- `[version_sources.<name>]` defines trusted installation commands for `installed-version` watches. `command[0]` must be an absolute path without `..`; callers choose only the configured source name and exact expected version string, never an executable or arguments.
+
+### Caller boundary and CLI
+
+```sh
+slimemold watch add pr-merged --repo OWNER/NAME --pr NUMBER [--interval SECONDS] (--expires-in SECONDS | --expires-at TIMESTAMP) [--json]
+slimemold watch add release-published --repo OWNER/NAME --tag TAG [--interval SECONDS] (--expires-in SECONDS | --expires-at TIMESTAMP) [--json]
+slimemold watch add installed-version --source NAME --version VERSION [--interval SECONDS] (--expires-in SECONDS | --expires-at TIMESTAMP) [--json]
+slimemold watch list [--all] [--json]
+slimemold watch show WATCH_ID [--json]
+slimemold watch cancel WATCH_ID [--json]
+```
+
+- **Caller verification:** Every `slimemold watch` subcommand derives the calling agent from the live local Bellhop binding database (schema 3 or 4), kernel process ancestry (`/bin/ps`), matching process start time, direct harness-or-shell lineage, and the installation's configured named agents and recipient list (`recipients.toml` or `clock_recipients`). Supported named sessions on Pi, Claude Code, Codex (`app_server_pid`), and Antigravity (with terminal sandbox disabled) are accepted. Unbound callers, forks, side sessions (`SLIMEMOLD_SIDE_SESSION`), stale or ambiguous bindings, unknown agents, agents outside `clock_recipients`, and dispatched workers (spores and job workers recorded in `dispatch.sqlite3`) are refused before any watch state is written.
+- **No caller overrides:** Watch commands do not accept owner, delivery target, executable, config path, or state directory flags. `list`, `show`, and `cancel` operate only on the verified caller's own watches; `list` and `show` are read-only and never create `watches.sqlite3`.
+- **Same-user trust boundary:** Verification relies on live local process and binding evidence within the local OS user account; it does not provide OS-user isolation between unsandboxed processes running as the same user.
+
+### Built-in checks, verdicts, and delivery
+
+- **`pr-merged`:** Evaluated during `slimemold poll --apply` via a fixed read-only GraphQL query against `https://api.github.com/graphql` for the exact repository and pull request number. `OPEN` and unmerged `CLOSED` pull requests stay `pending`. Only `MERGED` with a verified matching URL, non-zero 40-hex `mergeCommit.oid`, and timezone-aware `mergedAt` passes (`passed`).
+- **`release-published`:** Evaluated during `slimemold poll --apply` via a fixed read-only GraphQL query against `https://api.github.com/graphql` for `release(tagName)` on the exact repository and tag. An explicit null release (without GraphQL errors) or draft release stays `pending` until expiry; only a published non-draft release with a matching tag, matching repository URL, and timezone-aware `publishedAt` passes (`passed`). Missing required fields, null or mismatched URLs, and malformed published evidence are check errors, never pending or success.
+- **`installed-version`:** Evaluated during `slimemold tick --apply` by running the configured `[version_sources.<name>]` command with closed stdin, minimal environment (`PATH`, `HOME`, `LANG`), timeout, and output cap. A valid single-line version differing from the target stays `pending`; an exact match passes (`passed`).
+- **Errors, expiry, and no raw output:** Unavailable tools, attempted HTTP/network failures (such as rejected tokens or unreachable endpoints), timeouts, malformed responses, and target mismatches are check errors, never success. Reaching `max_consecutive_errors` produces `failed` with a fixed error code. Missing, empty, or syntactically invalid poll tokens are deferred before any request without charging checks, errors, or batch slots, leaving those watches pending until read authority is present or `slimemold tick --apply` expires them. Wall expiry is rechecked before and after each check and enforced against in-flight checks so reaching `expires_at` produces `expired` (a check crossing `expires_at` cannot pass) without treating expiry truncation as a budget deferral or check error. Notices and diagnostics never include raw command stdout/stderr, tokens, credentials, or untrusted external text.
+- **Delivery, policies, receipts, and fault boundaries:** One terminal verdict (`passed`, `expired`, or `failed`) and its fixed notice body are persisted in `watches.sqlite3` before any delivery attempt, and settled, notifying, or cancelled watches are never evaluated again. `poll --apply` only stores check results and never sends or wakes anything; `tick --apply` performs all watch deliveries. Temporarily held notices (`provider-held`, `restart-window`) are skipped without charging delivery slots or retries so other eligible recipients are still served. When a recipient is removed from `clock_recipients`, its active watches retire to `cancelled` and its pending notices retire to `settled` (`delivery_state = "failed"`) without sending when next visited on a due check, delivery, or expiry, releasing their live capacity. Delivery sends one keyed Bellhop notice (`bellhop send <owner> <notice> --wake --key slimemold-watch-<id>-<attempt>`) and reconciles receipts with `bellhop status` before retiring the watch:
+  - **`delivered`:** A validated `confirmed` or `read` receipt, or a normal `sent` receipt (without `outcome unknown`), settles the watch as delivered without retry.
+  - **`unconfirmed`:** When Bellhop already holds a stored message ID whose receipt remains `pending`/`sending` past `max_delivery_attempts` status polls, is `sent` with detail `outcome unknown` (or `outcome unknown; ...`) and does not advance to `confirmed`/`read` within `max_delivery_attempts` status polls, or exhausts `max_delivery_attempts` status lookup retries (including transport errors, empty/unknown-ID status replies, or a pre-reserved retry budget exhausted after an interruption), Slime Mold never allocates another key and never resends; it retires the watch as `delivery_state = "unconfirmed"` while preserving the terminal verdict, stored message ID, and key, because Bellhop may still deliver or have delivered that message.
+  - **`failed`:** Reserved for confirmed Bellhop `failed` receipts (retried up to `max_delivery_attempts` with incremented attempt keys), send transport errors that exhaust retries before obtaining a verified message ID, or recipients removed from `clock_recipients`. If a reply is lost after Bellhop stores a message, the retry reuses the exact same `--key`, recipient, and body so Bellhop returns the stored message without routing a duplicate.
+
+#### Rolling back past watches
+
+Watches keep dedicated private state in `<state_dir>/watches.sqlite3` and `<state_dir>/watches.lock` (mode `0600`) and do not modify `dispatch.sqlite3`, `poll.json`, or `history.sqlite3` schemas. Rolling back to an earlier Slime Mold build leaves existing clock ticks, jobs, and polls unaffected; the older build ignores `watches.toml` and `watches.sqlite3` and does not expose `slimemold watch`.
+
 ## Open work
 
 `slimemold work --json` prints one JSON document that says, for every permanent agent of the installation, what it has open: its tasks from a task source, its open pull requests from the [pull request list](#pull-request-list), the workers it dispatched that are running, and whether its session is alive. It is meant for a view that reads nothing else. It writes no state, takes no lock and sends nothing. Every source is read when the command runs. The poll collects [what waits for the maintainer](#what-waits-for-the-maintainer) beforehand and the clock saves the [subscription figures](#subscription-pacing) on each tick.
