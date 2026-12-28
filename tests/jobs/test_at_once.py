@@ -207,7 +207,7 @@ def _tick(  # noqa: PLR0913
         now=now,
         alert_command=alert_command,
         spawner=spawner,
-        proc_table=_fake_procs() if proc_table is None else proc_table,
+        proc_table=proc_table if proc_table is not None else _fake_procs(),
         own_pid=lambda: OWN_PID,
         availability=availability,
         trigger_runner=trigger_runner,
@@ -1494,6 +1494,78 @@ def test_pacing_at_second_choice_holds_the_item_run_without_failure(
         attempts = store.attempts_for_run(db, run.run_id)
         assert [link.try_number for link in attempts] == [1]
         assert store.handed_over_items(db, "queue", ["W-1"]) == set()
+
+
+def test_blocked_projects_do_not_hold_back_later_items(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project == "client":
+            return ("deferred", "subscription full until later")
+        return None
+
+    events = _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [
+            {"id": "W-1", "project": "client"},
+            {"id": "W-2", "project": "client"},
+            {"id": "W-3"},
+        ],
+    )
+    active = _active_runs(state_dir, "queue")
+    assert [run.item_key for run in active] == ["W-3"]
+    assert active[0].project is None
+    deferred = [event for event in events if event.get("status") == "deferred"]
+    assert len(deferred) == 1
+    assert deferred[0]["project"] == "client"
+    assert deferred[0]["items"] == 2
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-1", "W-2"]) == set()
+
+
+def test_error_project_does_not_stop_later_items(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=1)
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project == "nosuch":
+            return ("error", "missing spore_sandbox.repositories.nosuch")
+        return None
+
+    events = _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1", "project": "nosuch"}, {"id": "W-2"}],
+    )
+    active = _active_runs(state_dir, "queue")
+    assert [run.item_key for run in active] == ["W-2"]
+    errors = [event for event in events if event.get("status") == "error"]
+    assert len(errors) == 1
+    assert errors[0]["project"] == "nosuch"
 
 
 def test_rejected_item_alert_survives_a_good_poll_and_hides_the_raw_id(tmp_path: Path) -> None:

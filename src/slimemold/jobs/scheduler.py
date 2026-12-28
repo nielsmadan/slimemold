@@ -986,16 +986,16 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
             0,
             at_once - len(store.active_runs_for_job(db, job.name, include_result_text=False)),
         )
-        chosen: list[tuple[Mapping[str, object], str | None]] = []
+        # Room is applied later, together with availability, so that items of a
+        # blocked project never keep later items of open projects from starting.
+        candidates: list[tuple[Mapping[str, object], str | None]] = []
         for item, project in accepted:
-            if len(chosen) >= room:
-                break
             if (
                 _item_prior_block(db, ctx, job.name, str(item["id"]), cached_table=cached_table)
                 is not None
             ):
                 continue
-            chosen.append((item, project))
+            candidates.append((item, project))
     for rejection in rejected:
         alerts.emit_item_rejection(
             ctx.config_dir,
@@ -1011,7 +1011,7 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
             alert_command=ctx.alert_command,
             now=now_int,
         )
-    if not chosen:
+    if not candidates:
         return []
     if pause_reason is not None:
         kind, reason = "deferred", pause_reason
@@ -1019,40 +1019,48 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
             "job": job.name,
             "status": kind,
             "reason": reason,
-            "items": len(chosen),
+            "items": len(candidates),
             "at": now_int,
         }
         return [_emit_blocked_event(ctx, "job-trigger", payload)]
     blocked_projects: dict[str, tuple[str, str] | None] = {}
-    for project in sorted({project or job.project for _item, project in chosen}):
-        blocked_projects[project] = ctx.availability(
-            ctx.config_dir,
-            ctx.base_dir,
-            replace(job, project=project),
-            now,
-            ctx.env,
-            ctx.account_home,
-        )
+    startable: list[tuple[Mapping[str, object], str | None]] = []
+    blocked_counts: dict[str, int] = {}
+    taken = 0
+    for item, item_project in candidates:
+        project = item_project or job.project
+        if project not in blocked_projects:
+            blocked_projects[project] = ctx.availability(
+                ctx.config_dir,
+                ctx.base_dir,
+                replace(job, project=project),
+                now,
+                ctx.env,
+                ctx.account_home,
+            )
+        blocked = blocked_projects[project]
+        if blocked is None and taken < room:
+            startable.append((item, item_project))
+            taken += 1
+        elif blocked is not None:
+            blocked_counts[project] = blocked_counts.get(project, 0) + 1
     if all(blocked is None or blocked[0] != "error" for blocked in blocked_projects.values()):
         _clear_availability_error(ctx, job.name)
     events: list[dict[str, object]] = []
-    for project, blocked in sorted(blocked_projects.items()):
-        if blocked is None:
-            continue
+    for project in sorted(blocked_counts):
+        blocked = blocked_projects[project]
+        assert blocked is not None  # noqa: S101
         kind, reason = blocked
-        count = sum(1 for item, item_project in chosen if (item_project or job.project) == project)
         payload = {
             "job": job.name,
             "status": kind,
             "reason": reason,
             "project": project,
-            "items": count,
+            "items": blocked_counts[project],
             "at": now_int,
         }
         events.append(_emit_blocked_event(ctx, "job-trigger", payload))
-    for item, item_project in chosen:
-        if blocked_projects[item_project or job.project] is not None:
-            continue
+    for item, item_project in startable:
         started = _create_item_run(ctx, job, trigger, item, item_project, now_int, cached_table)
         if started is not None:
             events.append(_spawn_new_run(ctx, started, now_int))
