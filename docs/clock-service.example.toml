@@ -35,8 +35,9 @@ replaces = ["org.example.resources"]
 # The injector must pass on every inherited file descriptor — including the lane lock, not only
 # the two pipes — as shell `exec` and Go tools like `sops exec-env` do (dropping the lane lock
 # would let a job run twice after a supervisor crash). In Python, use `os.execvpe`/`os.execve`
-# or `subprocess.run(..., close_fds=False)`. An injector that replaces its command's exit code
-# shows up as `job-injector-failed` without a reason.
+# or `subprocess.run(..., close_fds=False)`. If the injector closes descriptors and replaces
+# code `107` before the handover, it shows up as `job-injector-failed` without a reason; once
+# the target has started, a replaced exit code only changes the job's own recorded exit.
 [injector]
 command = ["/bin/sh", "/opt/example/bin/with-secrets"]
 
