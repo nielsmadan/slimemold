@@ -9,6 +9,8 @@ from slimemold.runtime.layout import valid_name
 
 FAILED = ("FAILURE", "ERROR")
 WITHHELD = "WITHHELD"
+UNREAD = "UNREAD"
+UNKNOWN = (WITHHELD, UNREAD)
 CANCELLED = "CANCELLED"
 PASSED = ("SUCCESS", "NEUTRAL", "SKIPPED")
 UNFINISHED = ("PENDING", "EXPECTED", "IN_PROGRESS", "QUEUED", "WAITING")
@@ -315,13 +317,20 @@ class Snapshot:
     merged_cut_at: str | None = None
     status_unread: tuple[str, ...] = ()
 
-    @property
-    def withheld_commits(self) -> int:
+    def commits_in(self, wanted: str) -> int:
         commits = [
             (self.main, self.main_checks),
             *((pull.head, pull.checks) for pull in self.pulls),
         ]
-        return len({commit for commit, state in commits if state == WITHHELD})
+        return len({commit for commit, state in commits if state == wanted})
+
+    @property
+    def withheld_commits(self) -> int:
+        return self.commits_in(WITHHELD)
+
+    @property
+    def out_of_time(self) -> bool:
+        return self.commits_in(UNREAD) > 0
 
 
 def resolve_cancelled(
@@ -330,6 +339,8 @@ def resolve_cancelled(
     cancelled_now: set[str] = set()
 
     def resolved(oid: str, checks: str | None) -> str | None:
+        if checks in UNKNOWN and oid in remembered:
+            cancelled_now.add(oid)
         if checks != CANCELLED:
             return checks
         cancelled_now.add(oid)
@@ -453,7 +464,7 @@ def review_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bool:
     return (
         steward_first(repo, involves_maintainer(settings, repo, pull, seen))
         and not pull.draft
-        and pull.checks not in FAILED
+        and pull.checks not in (*FAILED, UNREAD)
         and not decided_on_head(pull, review_by(pull, settings.review))
     )
 
@@ -660,7 +671,7 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
 def main_stands(snapshot: Snapshot, event: Event) -> bool | None:
     if snapshot.main != event.mark:
         return False
-    return None if snapshot.main_checks == WITHHELD else snapshot.main_checks in FAILED
+    return None if snapshot.main_checks in UNKNOWN else snapshot.main_checks in FAILED
 
 
 def stands(
@@ -673,9 +684,13 @@ def stands(
     pull = next((pull for pull in snapshot.pulls if pull.number == event.number), None)
     if pull is None:
         return None if snapshot.truncated else False
-    if not pull.complete or (event.kind == "conflict" and pull.mergeable == "UNKNOWN"):
-        return None
-    if pull.checks == WITHHELD and event.kind in ("red", "maintainer"):
+    undecided = {
+        "conflict": pull.mergeable == "UNKNOWN",
+        "red": pull.checks in UNKNOWN,
+        "maintainer": pull.checks in UNKNOWN,
+        "review": pull.checks == UNREAD,
+    }
+    if not pull.complete or undecided.get(event.kind, False):
         return None
     return pull_stands(settings, repo, pull, memory.pull_state(pull.number), event)
 

@@ -18,6 +18,7 @@ from slimemold.reviews.poll import (
     FAILED,
     PASSED,
     UNFINISHED,
+    UNREAD,
     WITHHELD,
     Checks,
     Closed,
@@ -340,8 +341,8 @@ def leave_out(
     ask: "Ask",
     expired: Callable[[], bool] = lambda: False,
 ) -> Snapshot:
-    """Judge the red commits again without the `ignored` status and the runs of tags; unread ones
-    stay red."""
+    """Judge the red commits again without the `ignored` status and the runs of tags. Those not
+    asked about for lack of time are unread; a question that fails leaves them red."""
     if not red:
         return found
 
@@ -349,7 +350,11 @@ def leave_out(
         return replace(found, status_unread=(reason,) * len(red))
 
     if expired():
-        return kept("out of time")
+        return replace(
+            kept("out of time"),
+            main_checks=UNREAD if found.main in red else found.main_checks,
+            pulls=tuple(replace(p, checks=UNREAD) if p.head in red else p for p in found.pulls),
+        )
     try:
         answer = repository(
             ask(checks_query(len(red)), {f"c{i}": oid for i, oid in enumerate(red)}),

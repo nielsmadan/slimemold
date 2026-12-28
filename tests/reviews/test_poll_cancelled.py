@@ -10,7 +10,7 @@ from reviews.test_poll_send import CONFIG
 from reviews.test_poll_withheld import LATER, NEW, OLD, Hub, Open, answer, told
 from slimemold.commands import poll as _cmd_poll
 from slimemold.reviews import github, poll_memory
-from slimemold.reviews.poll import CANCELLED, CommitStatus
+from slimemold.reviews.poll import CANCELLED, UNKNOWN, CommitStatus, Snapshot, resolve_cancelled
 
 
 class CancelledSite(Hub):
@@ -77,6 +77,19 @@ def test_only_cancelled_first_time_waits_then_second_poll_reports_red(
     code, rows = site.round(capsys)
     assert (code, told(rows)) == (0, {("red", 7, "lead"), ("red-main", None, "lead")})
     assert site.pulls_json(capsys)[0]["checks"] == "failing"
+
+
+@pytest.mark.parametrize("unknown", UNKNOWN)
+@pytest.mark.parametrize(
+    ("before", "expected"), [(frozenset({NEW}), "FAILURE"), (frozenset[str](), "PENDING")]
+)
+def test_an_unknown_read_neither_forgets_nor_counts_as_a_cancelled_one(
+    unknown: str, before: frozenset[str], expected: str
+) -> None:
+    between, remembered = resolve_cancelled(Snapshot(NEW, unknown, None, (), ()), before)
+    assert (between.main_checks, remembered) == (unknown, before)
+    after, _ = resolve_cancelled(Snapshot(NEW, CANCELLED, None, (), ()), remembered)
+    assert after.main_checks == expected
 
 
 def test_cancelled_plus_real_failure_reports_at_once(

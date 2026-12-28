@@ -5,7 +5,7 @@ from pathlib import Path
 
 from slimemold.reviews.poll import (
     FAILED,
-    WITHHELD,
+    UNKNOWN,
     Event,
     Pull,
     Repo,
@@ -70,7 +70,7 @@ def refresh(ledger: Ledger, repo: str, snapshot: Snapshot | None, now: float) ->
     def uncertain(item: Observation) -> bool:
         pull = pulls.get(item.number)
         if pull:
-            return not pull.complete or pull.checks == WITHHELD
+            return not pull.complete or pull.checks in UNKNOWN
         return snapshot is None or snapshot.truncated
 
     others = [o for o in ledger.observations if o.repo != repo]
@@ -116,7 +116,7 @@ def verdict(item: Observation, snapshot: Snapshot | None, bots: Sequence[str]) -
     pull = next((p for p in snapshot.pulls if p.number == item.number), None)
     if pull is None:
         return WAIT if snapshot.truncated else GONE
-    if not pull.complete or pull.checks == WITHHELD:
+    if not pull.complete or pull.checks in UNKNOWN:
         return WAIT
     checks = FAILED if item.kind == RED else ("SUCCESS",)
     if pull.head != item.head or pull.draft or pull.author not in bots or pull.checks not in checks:
