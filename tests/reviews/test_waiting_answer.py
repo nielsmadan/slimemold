@@ -32,6 +32,8 @@ if (root / "hang").exists():
     time.sleep(60)
 if (root / "fail").exists():
     sys.exit(1)
+with (root / "recorded").open("a") as out:
+    print(json.dumps(answer), file=out)
 source = root / "listed.json"
 data = json.loads(source.read_text())
 data["tasks"] = [t for t in data["tasks"] if t["key"] != answer["key"]]
@@ -212,14 +214,74 @@ def test_retry_retains_private_input_until_written(
     assert journal.stat().st_mode & 0o777 == 0o600
     assert waiting_answers.load(waits.fleet.state)[first["id"]].text == note.decode()
     assert keys(waits.shown(capsys)) == ["P-1"]
-    assert answer(waits, capsys, note, outcome="error")["reason"] == "answer-pending"
-    assert answer(waits, capsys, b"other")["reason"] == "answer-pending"
     trigger.unlink()
     waits.clock += 60
     assert answer(waits, capsys, note)["id"] == first["id"]
     assert len(calls(waits)) == 2 and calls(waits)[0] == calls(waits)[1]
     assert b"private feedback" not in journal.read_bytes()
     assert keys(waits.shown(capsys)) == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "outcome", "text"),
+    [
+        ("fail", "confirm", b"new text"),
+        ("fail", "error", b"original"),
+        ("lost-reply", "error", b"original"),
+    ],
+)
+def test_changed_answer_replaces_unfinished_write(
+    waits: Waits, capsys: pytest.CaptureFixture[str], failure: str, outcome: str, text: bytes
+) -> None:
+    configure(waits, trial(""), answer_fallback=None)
+    trigger = waits.fleet.root / failure
+    trigger.touch()
+    first = answer(waits, capsys, b"original")
+    assert first["error"] == "answer-command-failed"
+    waits.poll(at=NOW + 60)
+    assert keys(waits.shown(capsys)) == ["P-1"]
+    trigger.unlink()
+    second = answer(waits, capsys, text, outcome=outcome)
+    assert second["status"] == "answered" and second["id"] != first["id"]
+    attempts = calls(waits)
+    assert [a["at"] for a in attempts] == [utc(NOW), utc(NOW + 60)]
+    assert attempts[1]["outcome"] == outcome and attempts[1]["text"] == text.decode()
+    recorded = (waits.fleet.root / "recorded").read_text().splitlines()
+    assert [json.loads(row) for row in recorded] == (
+        attempts if failure == "lost-reply" else attempts[1:]
+    )
+    saved = waiting_answers.load(waits.fleet.state)
+    assert set(saved) == {second["id"]}
+    assert saved[second["id"]].text is None and saved[second["id"]].written_at is not None
+    assert keys(waits.shown(capsys)) == []
+    waits.poll(at=NOW + 120)
+    assert keys(waits.shown(capsys)) == []
+    assert not waiting_answers.load(waits.fleet.state)
+
+
+def test_replacing_a_failed_answer_keeps_other_records(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def offline(self: Services, *argv: str) -> dict[str, object]:
+        raise ServiceError("offline")
+
+    waits.patch.setattr(Services, "board", offline)
+    configure(
+        waits, trial(), task(2, tags=("for-keeper", "try")), task(3, tags=("for-keeper", "try"))
+    )
+    queued = answer(waits, capsys, key="P-2", outcome="error")
+    assert queued["notification"] == "pending"
+    (waits.fleet.root / "fail").touch()
+    other = answer(waits, capsys, b"other task", key="P-3")
+    first = answer(waits, capsys, b"old note")
+    second = answer(waits, capsys, b"new note")
+    assert second["error"] == "answer-command-failed" and second["id"] != first["id"]
+    saved = waiting_answers.load(waits.fleet.state)
+    assert set(saved) == {queued["id"], other["id"], second["id"]}
+    assert saved[queued["id"]].notify
+    assert saved[other["id"]].text == "other task"
+    assert saved[second["id"]].text == "new note"
+    assert keys(waits.shown(capsys)) == ["P-1", "P-3"]
 
 
 def test_concurrent_processes_write_once(waits: Waits) -> None:

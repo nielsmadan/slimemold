@@ -52,11 +52,14 @@ def find(config: Path, state: Path, key: str, answers: Answers) -> waiting.Item 
 
 def prepare(
     item: waiting.Item, settings: work.Settings, answers: Answers, outcome: str, text: str
-) -> Answer | str:
+) -> Answer:
     for previous in answers.values():
-        if previous.key == item.key and previous.written_at is None:
-            if previous.outcome != outcome or previous.text != text:
-                return "answer-pending"
+        if (
+            previous.key == item.key
+            and previous.written_at is None
+            and previous.outcome == outcome
+            and previous.text == text
+        ):
             return previous
     recipient = (item.asked_by or settings.answer_fallback) if outcome == "error" else None
     return Answer(uuid4().hex, item.key, outcome, waiting.moment(int(time.time())), text, recipient)
@@ -143,10 +146,12 @@ def reserve(
     if settings.confirm_tag is None:
         return "not-confirm"
     answer = prepare(item, settings, answers, args.outcome, text)
-    if isinstance(answer, str):
-        return answer
-    answers[answer.id] = answer
-    waiting_answers.save(state, answers)
+    kept = {
+        key: entry
+        for key, entry in answers.items()
+        if entry.key != item.key or entry.written_at is not None
+    }
+    waiting_answers.save(state, {**kept, answer.id: answer})
     return answer, settings.answer_command
 
 

@@ -2488,7 +2488,7 @@ The command accepts the same `--as-clock`, `--config` and `--state-dir` options 
 The command prints one JSON object with `event: "waiting-answer"`, `key`, `at` in Unix seconds and `status`.
 
 - Exit 0 with `"answered"` includes the answer `id` and `outcome`. The item disappears from both lists immediately. The next task read replaces the stored list. A read that started before the answer finished cannot restore the item. Mark the task again for a new trial.
-- Exit 1 with `"refused"` includes a `reason` and runs no writer. The reasons are `unknown-key`, `not-confirm`, `list-unavailable`, `no-answer-command`, `text-too-long`, `invalid-utf8` and `answer-pending`.
+- Exit 1 with `"refused"` includes a `reason` and runs no writer. The reasons are `unknown-key`, `not-confirm`, `list-unavailable`, `no-answer-command`, `text-too-long` and `invalid-utf8`.
 - Exit 1 with `"error"` includes an `error` of `stdin-unreadable`, `answer-state-unavailable`, `answer-command-unavailable`, `answer-command-failed` or `answer-command-timeout`. The three writer errors also include the answer `id`. Exit 2 indicates incorrect arguments.
 
 These are five separate replies, in order for a confirmation, an error with a message still due, an error with no recipient, a refused repeat and a failed writer.
@@ -2511,7 +2511,9 @@ Slime Mold serializes answers with `waiting-answers.lock`. If a second answer wa
 
 The writer must record the outcome and text in the task, then close it on `confirm` or remove the waiting and trial tags and hand it to `asked_by` on `error`. Both outcomes must take the task off the waiting list. The error payload uses `answer_fallback` when the task names nobody, or `null` when neither is available. The writer must handle that case according to the task source's routing rules. The confirm payload omits `asked_by`. Exit 0 only after all changes are durable. Record the ID with the changes and return 0 without repeating them for an ID already written.
 
-After failure or timeout, the item stays available and Slime Mold keeps the text. Repeat the same outcome and text to reuse the ID and timestamp. A different answer is refused because the first write may have succeeded before the reply was lost. Slime Mold deletes the saved text on success.
+After failure or timeout, the item stays available and Slime Mold keeps the text. Repeat the same outcome and text to reuse the ID and timestamp. Changing either replaces the unfinished answer with a new ID and timestamp and drops the old text. Slime Mold deletes the saved text on success.
+
+The first write may have succeeded before its reply was lost. If the writer receives a new ID for the same task, it must record the later answer too and leave the task in the state required by that answer, even if the earlier answer closed it.
 
 An error also requests one ordinary Callboard direct message with the key and outcome, which can wake a stopped agent. Only agents on the [recipient list](#the-recipient-list) may receive it. A failed send still gives exit 0 and `"answered"`. The `notification` field has these values.
 
