@@ -1,0 +1,739 @@
+import io
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import replace
+from email.message import Message
+from pathlib import Path
+
+import pytest
+
+from reviews.test_poll_send import World
+from slimemold import cli
+from slimemold.commands import poll as _cmd_poll
+from slimemold.commands import poll_rounds as _cmd_poll_rounds
+from slimemold.reviews import github, poll, poll_workflows
+from slimemold.reviews.github import (
+    ActionsWithheld,
+    RateLimited,
+    Unreachable,
+    WorkflowRun,
+    WorkflowRuns,
+)
+from slimemold.reviews.poll import Repo
+
+NOW = 1_800_000_000  # 2027-01-15T08:00:00Z
+HEAD = "a" * 40
+
+
+def make_run(  # noqa: PLR0913
+    run_id: int = 100,
+    *,
+    slug: str = "owner/app",
+    workflow_id: int = 10,
+    name: str = "Nightly",
+    path: str = ".github/workflows/nightly.yml",
+    event: str = "schedule",
+    status: str = "completed",
+    conclusion: str | None = "failure",
+    head_branch: str | None = "main",
+    head_sha: str = HEAD,
+    created_at: str = "2027-01-14T08:00:00Z",
+) -> WorkflowRun:
+    return WorkflowRun(
+        id=run_id,
+        workflow_id=workflow_id,
+        name=name,
+        path=path,
+        event=event,
+        status=status,
+        conclusion=conclusion,
+        head_branch=head_branch,
+        head_sha=head_sha,
+        html_url=f"https://github.com/{slug}/actions/runs/{run_id}",
+        created_at=created_at,
+    )
+
+
+def make_repo(
+    slug: str = "owner/app",
+    *,
+    lead: str | None = "lead",
+    owners: tuple[str, ...] = (),
+    ignored_workflows: tuple[str, ...] = (),
+) -> Repo:
+    return Repo(
+        slug=slug,
+        lead=lead,
+        owners=owners,
+        review="author",
+        merged=(),
+        ignored_workflows=ignored_workflows,
+    )
+
+
+class WorkflowWorld(World):
+    def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
+        super().__init__(path, patch)
+        self.now = NOW
+        self.runs_by_repo: dict[str, tuple[WorkflowRun, ...]] = {}
+        self.errors_by_repo: dict[str, Exception] = {}
+        self.read_calls: list[tuple[str, str]] = []
+        self.branches: dict[str, str] = {"o/n": "main"}
+        patch.setattr(time, "time", lambda: self.now)
+        patch.setattr(
+            _cmd_poll,
+            "fetch",
+            lambda slug, token, **kw: replace(
+                self.fetch(slug, token, **kw), branch=self.branches.get(slug, "main")
+            ),
+        )
+        patch.setattr(_cmd_poll, "fetch_workflow_runs", self.fetch_runs)
+
+    def fetch_runs(self, slug: str, branch: str, token: str) -> WorkflowRuns:
+        self.read_calls.append((slug, branch))
+        if slug in self.errors_by_repo:
+            raise self.errors_by_repo[slug]
+        return WorkflowRuns(self.runs_by_repo.get(slug, ()))
+
+    def preview(self) -> int:
+        return cli.main(["poll", "--config", str(self.config), "--state-dir", str(self.state)])
+
+    def ledger(self) -> poll_workflows.Ledger:
+        return poll_workflows.load(self.state / poll_workflows.NAME)
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WorkflowWorld:
+    return WorkflowWorld(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch", "dynamic"])
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "startup_failure"])
+def test_watched_events_and_failure_conclusions(event: str, conclusion: str) -> None:
+    repo = make_repo()
+    run = make_run(101, event=event, conclusion=conclusion)
+    state = poll_workflows.evaluate_repo(repo, "main", [run], None, NOW)
+    assert len(state.failing) == 1
+    wf = next(iter(state.failing.values()))
+    assert (wf.event, wf.run_id, wf.recipient, wf.told) == (event, 101, "lead", False)
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request"])
+def test_push_and_pr_events_are_ignored(event: str) -> None:
+    repo = make_repo()
+    run = make_run(101, event=event, conclusion="failure")
+    state = poll_workflows.evaluate_repo(repo, "main", [run], None, NOW)
+    assert state.failing == {}
+
+
+def test_failure_stays_failing_after_newer_push_run() -> None:
+    repo = make_repo()
+    runs = [
+        make_run(
+            200,
+            workflow_id=10,
+            name="CI",
+            event="push",
+            conclusion="success",
+            created_at="2027-01-15T06:00:00Z",
+        ),
+        make_run(
+            100,
+            workflow_id=10,
+            name="CI",
+            event="schedule",
+            conclusion="failure",
+            created_at="2027-01-14T11:00:00Z",
+        ),
+    ]
+    state = poll_workflows.evaluate_repo(repo, "main", runs, None, NOW)
+    assert list(state.failing) == ["10"]
+    wf = state.failing["10"]
+    assert wf.run_id == 100
+    assert wf.since == "2027-01-14T11:00:00Z"
+
+
+def test_success_ends_streak_and_later_failure_notifies_again() -> None:
+    repo = make_repo()
+    first = make_run(100, created_at="2027-01-10T08:00:00Z", conclusion="failure")
+    s1 = poll_workflows.evaluate_repo(repo, "main", [first], None, NOW)
+    s1 = replace(s1, failing={"10": replace(s1.failing["10"], told=True)})
+
+    # Still failing: told remains True, since preserved
+    second = make_run(101, created_at="2027-01-11T08:00:00Z", conclusion="failure")
+    s2 = poll_workflows.evaluate_repo(repo, "main", [second, first], s1, NOW)
+    assert s2.failing["10"].told is True
+    assert s2.failing["10"].since == "2027-01-10T08:00:00Z"
+    assert s2.failing["10"].run_id == 101
+
+    # Success clears the streak
+    ok = make_run(102, created_at="2027-01-12T08:00:00Z", conclusion="success")
+    s3 = poll_workflows.evaluate_repo(repo, "main", [ok, second, first], s2, NOW)
+    assert s3.failing == {}
+
+    # Failure again starts a fresh streak with told=False
+    third = make_run(103, created_at="2027-01-13T08:00:00Z", conclusion="failure")
+    s4 = poll_workflows.evaluate_repo(repo, "main", [third, ok, second], s3, NOW)
+    assert s4.failing["10"].told is False
+    assert s4.failing["10"].since == "2027-01-13T08:00:00Z"
+    assert s4.failing["10"].run_id == 103
+
+
+def test_success_and_new_failure_between_polls_starts_new_streak() -> None:
+    repo = make_repo()
+    first = make_run(100, created_at="2027-01-10T08:00:00Z", conclusion="failure")
+    s1 = poll_workflows.evaluate_repo(repo, "main", [first], None, NOW)
+    s1 = replace(s1, failing={"10": replace(s1.failing["10"], told=True)})
+
+    ok = make_run(101, created_at="2027-01-11T08:00:00Z", conclusion="success")
+    again = make_run(102, created_at="2027-01-12T08:00:00Z", conclusion="failure")
+    s2 = poll_workflows.evaluate_repo(repo, "main", [again, ok, first], s1, NOW)
+    assert s2.failing["10"].told is False
+    assert s2.failing["10"].since == "2027-01-12T08:00:00Z"
+
+
+def test_dependabot_names_grouped_while_ecosystems_and_targeted_runs_stay_distinct() -> None:
+    repo = make_repo()
+    runs = [
+        make_run(
+            304,
+            workflow_id=999,
+            name="uv in /. for ruff - Update #1806399999",
+            path="dynamic/dependabot/dependabot-updates",
+            event="dynamic",
+            conclusion="success",
+            created_at="2027-01-14T08:00:00Z",
+        ),
+        make_run(
+            303,
+            workflow_id=999,
+            name="uv in /. - Update #1806389988",
+            path="dynamic/dependabot/dependabot-updates",
+            event="dynamic",
+            conclusion="failure",
+            created_at="2027-01-14T07:22:00Z",
+        ),
+        make_run(
+            302,
+            workflow_id=999,
+            name="github_actions in /. - Update #1806386996",
+            path="dynamic/dependabot/dependabot-updates",
+            event="dynamic",
+            conclusion="success",
+            created_at="2027-01-14T07:21:00Z",
+        ),
+        make_run(
+            301,
+            workflow_id=999,
+            name="uv in /. - Update #1787702305",
+            path="dynamic/dependabot/dependabot-updates",
+            event="dynamic",
+            conclusion="failure",
+            created_at="2027-01-07T07:22:00Z",
+        ),
+    ]
+    state = poll_workflows.evaluate_repo(repo, "main", runs, None, NOW)
+    assert list(state.failing) == ["999:uv in /."]
+    wf = state.failing["999:uv in /."]
+    assert wf.name == "uv in /."
+    assert wf.run_id == 303
+    assert wf.since == "2027-01-07T07:22:00Z"
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "skipped"])
+def test_cancelled_and_skipped_neither_fail_nor_clear_streak(conclusion: str) -> None:
+    repo = make_repo()
+    # Alone: not a failure
+    alone = make_run(100, conclusion=conclusion, created_at="2027-01-14T08:00:00Z")
+    assert poll_workflows.evaluate_repo(repo, "main", [alone], None, NOW).failing == {}
+
+    # After a failure: streak continues without re-notifying
+    fail = make_run(100, conclusion="failure", created_at="2027-01-12T08:00:00Z")
+    s1 = poll_workflows.evaluate_repo(repo, "main", [fail], None, NOW)
+    s1 = replace(s1, failing={"10": replace(s1.failing["10"], told=True)})
+
+    mid = make_run(101, conclusion=conclusion, created_at="2027-01-14T08:00:00Z")
+    s2 = poll_workflows.evaluate_repo(repo, "main", [mid, fail], s1, NOW)
+    assert s2.failing["10"].told is True
+    assert s2.failing["10"].since == "2027-01-12T08:00:00Z"
+
+    # Even if old failure scrolled off the page, only cancelled/skipped seen keeps streak
+    s3 = poll_workflows.evaluate_repo(repo, "main", [mid], s2, NOW)
+    assert s3.failing["10"].told is True
+    assert s3.failing["10"].since == "2027-01-12T08:00:00Z"
+
+
+def test_stale_failure_expires_after_40_days() -> None:
+    repo = make_repo()
+    monthly = make_run(99, created_at="2026-12-11T08:00:00Z", conclusion="failure")
+    assert "10" in poll_workflows.evaluate_repo(repo, "main", [monthly], None, NOW).failing
+
+    old = make_run(100, created_at="2026-12-01T08:00:00Z", conclusion="failure")
+    state = poll_workflows.evaluate_repo(repo, "main", [old], None, NOW)
+    assert state.failing == {}
+
+
+def test_ignored_workflows_config_and_filtering() -> None:
+    settings = poll.parse_settings(
+        {
+            "dev": "dev",
+            "maintainer": "owner",
+            "alerts_room": "room",
+            "repo": {
+                "owner/app": {
+                    "lead": "lead",
+                    "review": "author",
+                    "ignored_workflows": ["Nightly", ".github/workflows/extra.yml"],
+                }
+            },
+        }
+    )
+    repo = settings.repos[0]
+    runs = [
+        make_run(100, workflow_id=10, name="Nightly", path=".github/workflows/nightly.yml"),
+        make_run(101, workflow_id=11, name="Extra", path=".github/workflows/extra.yml"),
+        make_run(102, workflow_id=12, name="Keep", path=".github/workflows/keep.yml"),
+    ]
+    state = poll_workflows.evaluate_repo(repo, "main", runs, None, NOW)
+    assert list(state.failing) == ["12"]
+
+    with pytest.raises(ValueError, match="ignored_workflows"):
+        poll.parse_settings(
+            {
+                "dev": "dev",
+                "maintainer": "owner",
+                "alerts_room": "room",
+                "repo": {
+                    "owner/app": {
+                        "lead": "lead",
+                        "review": "author",
+                        "ignored_workflows": ["Nightly", "Nightly"],
+                    }
+                },
+            }
+        )
+
+
+def test_first_look_notifies_once_per_lead_in_one_message(
+    world: WorkflowWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/one"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/two"]\nlead = "lead"\nreview = "author"\n'
+    )
+    world.branches = {"o/one": "main", "o/two": "main"}
+    world.runs_by_repo = {
+        "o/one": (
+            make_run(
+                501,
+                slug="o/one",
+                workflow_id=1,
+                name="CI",
+                event="schedule",
+                created_at="2027-01-14T11:00:00Z",
+            ),
+        ),
+        "o/two": (
+            make_run(
+                502,
+                slug="o/two",
+                workflow_id=2,
+                name="uv in /. - Update #99",
+                path="dynamic/dependabot/dependabot-updates",
+                event="dynamic",
+                created_at="2027-01-13T07:00:00Z",
+            ),
+        ),
+    }
+
+    # Preview prints both failures without sending
+    assert world.preview() == 0
+    out_lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    wf_lines = [line for line in out_lines if line.get("kind") == "workflow-red"]
+    assert len(wf_lines) == 2
+    assert {(line["repo"], line["workflow"]) for line in wf_lines} == {
+        ("o/one", "CI"),
+        ("o/two", "uv in /."),
+    }
+    assert world.dms == []
+
+    # First apply notifies lead ONCE in ONE grouped message
+    assert world.run() == 0
+    assert len(world.dms) == 1
+    recipient, body = world.dms[0]
+    assert recipient == "lead"
+    assert "o/one (main): CI (schedule)" in body
+    assert "https://github.com/o/one/actions/runs/501" in body
+    assert "o/two (main): uv in /. (dynamic)" in body
+    assert "https://github.com/o/two/actions/runs/502" in body
+    assert "may be skipped on pull requests" in body
+    assert "running the workflow on the branch" in body
+
+    # Second apply within REFRESH does not re-read or re-notify
+    calls_after_first = len(world.read_calls)
+    assert world.run() == 0
+    assert len(world.read_calls) == calls_after_first
+    assert len(world.dms) == 1
+
+    # After REFRESH, re-reads but does not re-notify while still failing
+    world.now += poll_workflows.REFRESH + 1
+    assert world.run() == 0
+    assert len(world.read_calls) == calls_after_first + 2
+    assert len(world.dms) == 1
+
+    # Preview after apply does not re-show already-told failures
+    capsys.readouterr()
+    assert world.preview() == 0
+    after_preview = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert not [line for line in after_preview if line.get("kind") == "workflow-red"]
+
+
+def test_refused_read_reports_once_without_breaking_poll(
+    world: WorkflowWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.errors_by_repo["o/n"] = ActionsWithheld("GitHub refused workflow runs with HTTP 403")
+
+    # First apply fails once with workflows-withheld
+    assert world.run() == 1
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        line.get("status") == "workflows-withheld" and line.get("repo") == "o/n" for line in lines
+    )
+    assert world.ledger().repos["o/n"].withheld is True
+
+    # After REFRESH, still withheld: logs line, does NOT fail the poll again
+    world.now += poll_workflows.REFRESH + 1
+    assert world.run() == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(line.get("status") == "workflows-withheld" for line in lines)
+
+
+def test_deadline_skips_remaining_repos_and_resumes_next_round(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/one"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/two"]\nlead = "lead"\nreview = "author"\n'
+    )
+    world.branches = {"o/one": "main", "o/two": "main"}
+    world.runs_by_repo = {
+        "o/one": (make_run(601, slug="o/one", name="CI"),),
+        "o/two": (make_run(602, slug="o/two", name="CI"),),
+    }
+
+    real_monotonic = time.monotonic
+
+    # Expire right after reading the first repo's workflows
+    expired_flag = False
+    original_fetch_runs = world.fetch_runs
+
+    def slow_fetch(slug: str, branch: str, token: str) -> WorkflowRuns:
+        nonlocal expired_flag
+        result = original_fetch_runs(slug, branch, token)
+        expired_flag = True
+        return result
+
+    monkeypatch.setattr(_cmd_poll, "fetch_workflow_runs", slow_fetch)
+    base = real_monotonic()
+    # Leave 5s before deadline (< DEADLINE_RESERVE of 15s) after the first repo
+    near_reserve = _cmd_poll_rounds.POLL_SECONDS - 5.0
+    monkeypatch.setattr(time, "monotonic", lambda: base + (near_reserve if expired_flag else 0.0))
+
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/one"]
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        line.get("status") == "workflows-skipped" and line.get("repo") == "o/two" for line in lines
+    )
+
+    # Next round picks up o/two
+    expired_flag = False
+    monkeypatch.setattr(_cmd_poll, "fetch_workflow_runs", original_fetch_runs)
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/one", "o/two"]
+
+
+def test_github_fetch_workflow_runs_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps(
+        {
+            "workflow_runs": [
+                {
+                    "id": 52099224382,
+                    "workflow_id": 355768031,
+                    "name": "CI",
+                    "path": ".github/workflows/ci.yml",
+                    "event": "schedule",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "main",
+                    "head_sha": HEAD,
+                    "html_url": "https://github.com/owner/app/actions/runs/52099224382",
+                    "created_at": "2026-12-27T11:06:45Z",
+                }
+            ]
+        }
+    ).encode()
+    seen_urls: list[str] = []
+
+    def fake_get(url: str, token: str) -> bytes:
+        seen_urls.append(url)
+        return payload if "event=schedule" in url else b'{"workflow_runs": []}'
+
+    result = github.fetch_workflow_runs("owner/app", "main", "tok", get=fake_get)
+    assert len(result.runs) == 1
+    assert result.runs[0].id == 52099224382
+    assert result.failed_events == ()
+    assert len(seen_urls) == 3
+    assert all("branch=main" in url and "per_page=100" in url for url in seen_urls)
+    assert [url.split("event=")[1].split("&")[0] for url in seen_urls] == [
+        "schedule",
+        "workflow_dispatch",
+        "dynamic",
+    ]
+
+    # Partial event failure keeps what the other two events say
+    def partial_get(url: str, token: str) -> bytes:
+        if "event=dynamic" in url:
+            raise Unreachable("timeout")
+        return payload if "event=schedule" in url else b'{"workflow_runs": []}'
+
+    partial = github.fetch_workflow_runs("owner/app", "main", "tok", get=partial_get)
+    assert len(partial.runs) == 1
+    assert partial.failed_events == ("dynamic",)
+
+    with pytest.raises(Unreachable):
+        github.fetch_workflow_runs("owner/app", "main", "tok", get=lambda u, t: b"not-json")
+
+    with pytest.raises(ValueError, match="unexpected answer"):
+        github.fetch_workflow_runs("owner/app", "main", "tok", get=lambda u, t: b"{}")
+
+    def raise_403(*args: object, **kwargs: object) -> object:
+        raise urllib.error.HTTPError(
+            "https://api.github.com/x", 403, "Forbidden", Message(), io.BytesIO(b"")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", raise_403)
+    with pytest.raises(ActionsWithheld):
+        github.get_rest("https://api.github.com/repos/owner/app/actions/runs", "tok")
+
+    # HTTP 429 and HTTP 403 with X-RateLimit-Remaining: 0 or Retry-After are RateLimited
+    for code, header_name, header_val in (
+        (429, None, None),
+        (403, "X-RateLimit-Remaining", "0"),
+        (403, "Retry-After", "60"),
+    ):
+        headers = Message()
+        if header_name is not None and header_val is not None:
+            headers[header_name] = header_val
+
+        def raise_limited(
+            *args: object, _c: int = code, _h: Message = headers, **kwargs: object
+        ) -> object:
+            raise urllib.error.HTTPError(
+                "https://api.github.com/x", _c, "Limited", _h, io.BytesIO(b"")
+            )
+
+        monkeypatch.setattr(urllib.request, "urlopen", raise_limited)
+        with pytest.raises(RateLimited):
+            github.get_rest("https://api.github.com/repos/owner/app/actions/runs", "tok")
+
+
+def test_ledger_persistence_and_corruption(tmp_path: Path) -> None:
+    path = tmp_path / poll_workflows.NAME
+    repo = make_repo(slug="owner/app", lead=None, owners=("alder", "birch"))
+    run = make_run(700, slug="owner/app", created_at="2027-01-14T08:00:00Z")
+    state = poll_workflows.evaluate_repo(repo, "main", [run], None, NOW)
+    ledger = poll_workflows.Ledger(repos={"owner/app": state})
+    ledger, ready = poll_workflows.advance(ledger, [repo], NOW)
+    assert len(ready) == 1
+    poll_workflows.save(path, ledger)
+    assert poll_workflows.load(path) == ledger
+
+    path.write_text("{bad json", encoding="utf-8")
+    with pytest.raises(ValueError, match="unreadable workflow poll state"):
+        poll_workflows.load(path)
+
+
+def test_none_conclusion_and_branch_rename_and_sanitization() -> None:
+    repo = make_repo()
+    fail = make_run(
+        100, head_branch="master", conclusion="failure", created_at="2027-01-12T08:00:00Z"
+    )
+    s1 = poll_workflows.evaluate_repo(repo, "master", [fail], None, NOW)
+    assert "10" in s1.failing
+
+    # Completed run with conclusion=None must not clear active streak
+    empty_conclusion = make_run(
+        101, head_branch="master", conclusion=None, created_at="2027-01-14T08:00:00Z"
+    )
+    s2 = poll_workflows.evaluate_repo(repo, "master", [empty_conclusion], s1, NOW)
+    assert "10" in s2.failing
+
+    # Default branch rename drops old-branch failures in evaluate_repo, mark_checked, mark_withheld
+    s3 = poll_workflows.evaluate_repo(repo, "main", [], s2, NOW)
+    assert s3.failing == {}
+    assert poll_workflows.mark_checked(s2, "master", NOW).failing == s2.failing
+    assert poll_workflows.mark_checked(s2, "main", NOW).failing == {}
+    assert poll_workflows.mark_withheld(s2, "master", NOW)[0].failing == s2.failing
+    assert poll_workflows.mark_withheld(s2, "main", NOW)[0].failing == {}
+
+    # Unread event (including coupled workflow_dispatch/schedule) neither clears nor expires
+    later = NOW + poll_workflows.STALE_SECONDS + 100
+    kept = poll_workflows.evaluate_repo(
+        repo, "master", [], s2, later, failed_events=("workflow_dispatch",)
+    )
+    assert "10" in kept.failing
+    advanced, _ = poll_workflows.advance(
+        poll_workflows.Ledger(repos={repo.slug: kept}),
+        [repo],
+        later,
+        unread_events={repo.slug: frozenset({"workflow_dispatch"})},
+    )
+    assert "10" in advanced.repos[repo.slug].failing
+
+    # Workflow name control chars sanitized; malformed html_url rejected
+    payload = json.dumps(
+        {
+            "workflow_runs": [
+                {
+                    "id": 900,
+                    "workflow_id": 10,
+                    "name": "CI\nInjected\tLine",
+                    "path": ".github/workflows/ci.yml",
+                    "event": "schedule",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "head_branch": "main",
+                    "head_sha": HEAD,
+                    "html_url": "https://github.com/owner/app/actions/runs/900",
+                    "created_at": "2027-01-14T08:00:00Z",
+                }
+            ]
+        }
+    ).encode()
+    (sanitized,) = github.fetch_workflow_runs(
+        "owner/app",
+        "main",
+        "tok",
+        get=lambda u, t: payload if "event=schedule" in u else b'{"workflow_runs": []}',
+    ).runs
+    assert sanitized.name == "CI Injected Line"
+
+    bad_url = payload.replace(b"/runs/900", rb"/runs/900\nhttps://evil.example")
+    with pytest.raises(ValueError, match="invalid workflow run url"):
+        github.fetch_workflow_runs("owner/app", "main", "tok", get=lambda u, t: bad_url)
+
+
+def test_many_push_runs_do_not_crowd_out_old_scheduled_failure() -> None:
+    scheduled_fail = {
+        "id": 9001,
+        "workflow_id": 10,
+        "name": "Weekly",
+        "path": ".github/workflows/weekly.yml",
+        "event": "schedule",
+        "status": "completed",
+        "conclusion": "failure",
+        "head_branch": "main",
+        "head_sha": HEAD,
+        "html_url": "https://github.com/owner/app/actions/runs/9001",
+        "created_at": "2027-01-08T08:00:00Z",
+    }
+    push_runs = [
+        {
+            "id": 10_000 + i,
+            "workflow_id": 10,
+            "name": "Weekly",
+            "path": ".github/workflows/weekly.yml",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "head_branch": "main",
+            "head_sha": HEAD,
+            "html_url": f"https://github.com/owner/app/actions/runs/{10_000 + i}",
+            "created_at": "2027-01-14T08:00:00Z",
+        }
+        for i in range(150)
+    ]
+    all_runs = [*push_runs, scheduled_fail]
+
+    def fake_api(url: str, token: str) -> bytes:
+        event = url.split("event=", maxsplit=1)[1].split("&", maxsplit=1)[0]
+        matched = [r for r in all_runs if r["event"] == event][:100]
+        return json.dumps({"workflow_runs": matched}).encode()
+
+    result = github.fetch_workflow_runs("owner/app", "main", "tok", get=fake_api)
+    state = poll_workflows.evaluate_repo(make_repo(), "main", result.runs, None, NOW)
+    assert list(state.failing) == ["10"]
+    assert state.failing["10"].run_id == 9001
+
+
+def test_rate_limit_stops_reading_round_without_marking_withheld(
+    world: WorkflowWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/r1"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r2"]\nlead = "lead"\nreview = "author"\n'
+    )
+    world.branches = {"o/r1": "main", "o/r2": "main"}
+    world.errors_by_repo["o/r1"] = RateLimited("GitHub rate limited workflow runs with HTTP 403")
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/r1"]
+    assert "o/r1" not in world.ledger().repos
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        line.get("status") == "workflows-unread" and line.get("repo") == "o/r1" for line in lines
+    )
+
+
+def test_partial_event_failure_preserves_other_events_and_skips_coupled_events(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dyn_fail = make_run(
+        701,
+        slug="o/n",
+        workflow_id=99,
+        name="uv in /. - Update #1",
+        path="dynamic/dependabot/dependabot-updates",
+        event="dynamic",
+        conclusion="failure",
+    )
+    sched_fail = make_run(702, slug="o/n", workflow_id=10, name="CI", event="schedule")
+    monkeypatch.setattr(
+        _cmd_poll,
+        "fetch_workflow_runs",
+        lambda slug, branch, token: WorkflowRuns(
+            (dyn_fail, sched_fail), failed_events=("workflow_dispatch",), errors=("timeout",)
+        ),
+    )
+    assert world.run() == 0
+    # dynamic failure is reported; schedule is skipped because workflow_dispatch failed
+    assert len(world.dms) == 1
+    assert "uv in /." in world.dms[0][1]
+    assert "CI (schedule)" not in world.dms[0][1]
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert any(
+        line.get("status") == "workflows-unread" and line.get("events") == ["workflow_dispatch"]
+        for line in lines
+    )
+
+
+def test_spreads_reads_across_rounds_at_max_repos_per_round(world: WorkflowWorld) -> None:
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/r1"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r2"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r3"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r4"]\nlead = "lead"\nreview = "author"\n'
+        '[repo."o/r5"]\nlead = "lead"\nreview = "author"\n'
+    )
+    world.branches = {f"o/r{i}": "main" for i in range(1, 6)}
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/r1", "o/r2", "o/r3"]
+
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == ["o/r1", "o/r2", "o/r3", "o/r4", "o/r5"]
