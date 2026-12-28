@@ -27,7 +27,14 @@ from slimemold.scheduler.clock_io import (
 )
 from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.schedule import Job, parse_schedule
-from slimemold.sessions import attach_start, fork_attach, launch, side_session, terminal
+from slimemold.sessions import (
+    attach_routing,
+    attach_start,
+    fork_attach,
+    launch,
+    side_session,
+    terminal,
+)
 
 
 def attach_note(store: Path, now: Callable[[], float], event: Mapping[str, object]) -> None:
@@ -133,6 +140,7 @@ def _attach_setup(
     Settings,
     fork_attach.Edges,
     Callable[[], tuple[fork_attach.Original, tuple[str, ...]]],
+    str,
 ]:
     paths = _common.service_clock_paths()
     try:
@@ -141,22 +149,29 @@ def _attach_setup(
         raise attach_start.Stop(
             attach_start.UNAVAILABLE, f"the clock policy could not be read ({printable(exc)})"
         ) from None
-    settings = load_settings(paths.config_home / "slimemold/config.toml", account_home=paths.home)
+    config = paths.config_home / "slimemold/config.toml"
+    settings = load_settings(config, account_home=paths.home)
+    agents = load_agents(settings.agents_dir)
+    names = tuple(item.name for item in agents)
+    try:
+        agent = attach_routing.special_name(agent, side, names, config)
+    except attach_routing.Failed as stop:
+        raise _common.Refused(stop.message) from None
 
     def look() -> tuple[fork_attach.Original, tuple[str, ...]]:
         gate = _common.hand_gate(paths, policy)
         if reason := gate.refusal(paused=False):
             code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
             raise attach_start.Stop(code, reason)
-        agents = load_agents(settings.agents_dir)
-        known = next((item for item in agents if item.name == agent), None)
-        if known is None:
-            action = "open a side session" if side else "be forked by name"
-            raise _common.Refused(f"it is not a configured agent, and only those can {action}")
-        names = tuple(item.name for item in agents)
+        found = load_agents(settings.agents_dir)
+        fresh = tuple(item.name for item in found)
+        try:
+            known = next(item for item in found if item.name == agent)
+        except StopIteration:
+            raise _common.Refused(attach_routing.unconfigured(side)) from None
         if side:
-            return fork_attach.original(agent, settings.bellhop_config, side=True), names
-        return fork_attach.original(agent, settings.bellhop_config, engines=known.engines), names
+            return fork_attach.original(agent, settings.bellhop_config, side=True), fresh
+        return fork_attach.original(agent, settings.bellhop_config, engines=known.engines), fresh
 
     search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
     forwarded = {
@@ -164,7 +179,7 @@ def _attach_setup(
     }
     env = {**paths.env, **forwarded, "PATH": search}
     edges = fork_attach.Edges(paths.home, env, partial(terminal.command, env=env), print)
-    return paths, settings, edges, look
+    return paths, settings, edges, look, agent
 
 
 def _opened_for_attach(
@@ -182,7 +197,7 @@ def _opened_for_attach(
 
 
 def fork_attached(agent: str, *, new: bool) -> terminal.Opened:
-    paths, settings, edges, look = _attach_setup(agent, side=False)
+    paths, settings, edges, look, agent = _attach_setup(agent, side=False)
     data_home = Path(os.environ.get("XDG_DATA_HOME") or paths.home / ".local/share")
     tools = fork_attach.tools(settings, paths.home, data_home)
     return fork_attach.open_fork(agent, tools, edges, lambda: look()[0], new=new)
@@ -193,7 +208,7 @@ def fork_for_attach(agent: str, new: bool) -> terminal.Opened | int:
 
 
 def side_attached(agent: str, *, topic: str | None) -> terminal.Opened:
-    paths, settings, edges, look = _attach_setup(agent, side=True)
+    paths, settings, edges, look, agent = _attach_setup(agent, side=True)
     launcher = settings.launcher_file or paths.home / launch.CONFIG
     options = side_session.SideOptions(launcher, topic)
     return side_session.open_side(agent, options, edges, lambda: side_session.SideTarget(*look()))

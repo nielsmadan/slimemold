@@ -34,7 +34,7 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.runtime.self_exit import Process, ancestors, processes
-from slimemold.sessions import attach_picker, recorded_sessions, side_records
+from slimemold.sessions import attach_picker, attach_routing, recorded_sessions, side_records
 from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
 
 PROTOCOL = 1
@@ -946,7 +946,9 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
         help="attach to a session's tmux session, starting a configured agent that is not running",
     )
     attach.add_argument(
-        "name", nargs="?", help="agent name or Callboard handle; without it, pick from a menu"
+        "name",
+        nargs="?",
+        help="agent, project or Callboard handle name; without it, pick from a menu",
     )
     attach.add_argument("--config", type=Path, help="sync config to load")
     attach.add_argument(
@@ -1337,8 +1339,8 @@ def reported_binding(
         if record.get("running") is not False
     ]
     if not matches and not rechecking:
-        raise ValueError(
-            f"no session is named {name!r}: nothing running is reported for its Callboard handle"
+        raise attach_routing.NoSession(
+            f"{attach_routing.no_session(name)}: nothing running is reported for its Callboard handle"
         )
     if len(matches) != 1:
         return None
@@ -1416,7 +1418,7 @@ def unmanaged_target(
     if expected is not None and route != expected.binding.session_id:
         raise ValueError(f"{name!r} {CHANGED}; run it again")
     if roster is None or route is None:
-        raise ValueError(f"no session is named {name!r}")
+        raise attach_routing.NoSession(attach_routing.no_session(name))
     if roster.sole_route(name) is None:
         raise ValueError(f"{name!r} does not have a unique Callboard route")
     chosen = verified_unmanaged_target(name, route, env, run, expected=expected)
@@ -1471,13 +1473,15 @@ def _resolve_chosen(
 
 
 def attachment(
-    args: argparse.Namespace, env: Mapping[str, str], run: Run
+    args: argparse.Namespace,
+    name: str | None,
+    env: Mapping[str, str],
+    run: Run,
+    agents: Sequence[Agent] | None = None,
 ) -> Place | SidePlace | ToStart | None:
-    name: str | None = args.name
-    agents = configured_agents(args, env)
+    if agents is None:
+        agents = configured_agents(args, env)
     if name is not None:
-        if all(agent.name != name for agent in agents):
-            return _side_target(name, env) or unmanaged_target(name, env, run)
         seen, problems = looked(env, run)
         view = Inventory(seen, rows(agents, seen, {}), [], problems)
         listed, all_problems = view.rows(), view.problems
@@ -1541,34 +1545,101 @@ def attach_opened(opened: Opened | int) -> int:
     return attach_to(opened.place, opened.tmux, ("-E", *saying(opened.line)))
 
 
+def _flag_misuse(args: argparse.Namespace) -> str | None:
+    if args.side and (args.fork or args.new):
+        return "--side cannot be used with --fork or --new"
+    if args.topic is not None and not args.side:
+        return "--topic needs --side"
+    if args.side and (args.name is None or args.config is not None):
+        return "--side needs an agent's name and takes no --config"
+    if (args.fork or args.new) and (not args.fork or args.name is None or args.config is not None):
+        return "--fork needs an agent's name and takes no --config; --new needs --fork"
+    return None
+
+
 def attach_fork(args: argparse.Namespace, fork: ForkAgent) -> int:
-    if not args.fork or args.name is None or args.config is not None:
-        reason = "--fork needs an agent's name and takes no --config; --new needs --fork"
-        print(f"slimemold attach: {reason}", file=sys.stderr)
-        return 2
     return attach_opened(fork(args.name, args.new))
 
 
 def attach_side(args: argparse.Namespace, side: SideAgent) -> int:
-    if args.name is None or args.config is not None:
-        reason = "--side needs an agent's name and takes no --config"
-        print(f"slimemold attach: {reason}", file=sys.stderr)
-        return 2
     return attach_opened(side(args.name, args.topic))
 
 
 def _special_attach(args: argparse.Namespace, fork: ForkAgent, side: SideAgent) -> int | None:
-    if args.side and (args.fork or args.new):
-        print("slimemold attach: --side cannot be used with --fork or --new", file=sys.stderr)
-        return 2
-    if args.topic is not None and not args.side:
-        print("slimemold attach: --topic needs --side", file=sys.stderr)
-        return 2
     if args.side:
         return attach_side(args, side)
     if args.fork or args.new:
         return attach_fork(args, fork)
     return None
+
+
+def _named_lookup(name: str, env: Mapping[str, str]) -> tuple[Place | SidePlace | None, str, bool]:
+    found = _side_target(name, env)
+    if found is not None:
+        return found, "", False
+    try:
+        return unmanaged_target(name, env, command), "", False
+    except attach_routing.NoSession as exc:
+        return None, str(exc), True
+    except ValueError as exc:
+        return None, str(exc), False
+
+
+def _resolve_plain(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> tuple[Sequence[Agent], str, Place | SidePlace | None]:
+    agents = configured_agents(args, env)
+    names = [agent.name for agent in agents]
+    name: str = args.name
+    if name in names:
+        return agents, name, None
+    found, miss, unknown = _named_lookup(name, env)
+    if found is not None:
+        return agents, name, found
+    return (
+        agents,
+        attach_routing.plain_miss(name, miss, unknown, names, config_path(args, env)),
+        None,
+    )
+
+
+def _attach_choice(
+    args: argparse.Namespace, fork: ForkAgent, side: SideAgent
+) -> tuple[Place | SidePlace | ToStart | None, int | None]:
+    env = os.environ
+    agents: Sequence[Agent] | None = None
+    chosen: Place | SidePlace | ToStart | None = None
+    name = args.name
+    if name is not None and not (args.side or args.fork):
+        try:
+            agents, name, chosen = _resolve_plain(args, env)
+        except attach_routing.Failed as stop:
+            print(f"slimemold attach: {stop.message}", file=sys.stderr)
+            return None, stop.code
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"slimemold attach: {exc}", file=sys.stderr)
+            return None, 1
+    if chosen is None:
+        if (special := _special_attach(args, fork, side)) is not None:
+            return None, special
+        try:
+            chosen = attachment(args, name, env, command, agents)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"slimemold attach: {exc}", file=sys.stderr)
+            return None, 1
+    return chosen, None
+
+
+def _settled(chosen: Place | SidePlace | ToStart, start: StartAgent) -> int:
+    if isinstance(chosen, SidePlace):
+        return attach_to(chosen.place, then=("-E",))
+    if isinstance(chosen, ToStart):
+        agent = chosen.agent
+        outcome = start(agent, lambda left: verified_start(agent, os.environ, command, left))
+        if isinstance(outcome, int):
+            return outcome
+        return attach_to(outcome)
+    return attach_to(chosen)
 
 
 def run_attach(
@@ -1577,24 +1648,15 @@ def run_attach(
     fork: ForkAgent,
     side: SideAgent,
 ) -> int:
-    if (special := _special_attach(args, fork, side)) is not None:
-        return special
-    try:
-        chosen = attachment(args, os.environ, command)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"slimemold attach: {exc}", file=sys.stderr)
-        return 1
+    if (reason := _flag_misuse(args)) is not None:
+        print(f"slimemold attach: {reason}", file=sys.stderr)
+        return 2
+    chosen, code = _attach_choice(args, fork, side)
+    if code is not None:
+        return code
     if chosen is None:
         return 1
-    if isinstance(chosen, SidePlace):
-        return attach_to(chosen.place, then=("-E",))
-    if isinstance(chosen, ToStart):
-        agent = chosen.agent
-        outcome = start(agent, lambda left: verified_start(agent, os.environ, command, left))
-        if isinstance(outcome, int):
-            return outcome
-        chosen = outcome
-    return attach_to(chosen)
+    return _settled(chosen, start)
 
 
 def saying(line: str) -> tuple[str, ...]:

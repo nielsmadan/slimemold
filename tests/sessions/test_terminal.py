@@ -36,6 +36,7 @@ from slimemold.sessions.terminal import (
 ALDER = Agent("alder", "claude", "model-a", "high", None, "prompt")
 BIRCH = Agent("birch", "codex", "model-b", "high", None, "prompt")
 CEDAR = Agent("cedar", "pi", "model-c", "high", None, "prompt")
+ROUTING_UNREADABLE = "; the project routing in tasks.toml could not be read"
 NOW = 1_800_000_000
 STARTED = "2027-01-15T07:00:00Z"
 BEGAN = datetime(2027, 1, 15, 7, tzinfo=UTC)
@@ -1115,6 +1116,57 @@ def test_attach_refuses_a_foreground_conversation_replaced_during_the_pane_check
     )
 
 
+def test_attach_a_session_that_changed_while_checking_is_no_project_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    callboard_store(tmp_path, DESK)
+    routing(tmp_path, desk="alder")
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "hooklinesinker" and answers.calls:
+            answers.states = envelope(native(session={"id": "forked"}))
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the session for 'desk' changed while checking; run it again\n"
+    )
+
+
+def test_attach_a_route_another_handle_took_is_no_project_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    path = callboard_store(tmp_path, DESK)
+    routing(tmp_path, desk="alder")
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "INSERT OR IGNORE INTO participants VALUES ('twin', 'agent', 's3', NULL, NULL)"
+                )
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: Callboard handles changed while checking 'desk'; run it again\n"
+    )
+
+
 @pytest.mark.parametrize(
     "panes",
     ["%8 90 $8 local-project\n%7 190 $9 moved\n", "%7 190 $9 local-project\n"],
@@ -1975,3 +2027,160 @@ def test_attached_reason_checks_recent_client_activity_and_fails_closed(tmp_path
         raise subprocess.TimeoutExpired(list(argv), 10)
 
     assert "timed out" in (terminal.attached_reason(db, "birch", "s2", timed_out, now=clock) or "")
+
+
+def routing(root: Path, **projects: str) -> Path:
+    path = root / "tasks.toml"
+    path.write_text(
+        'list_command = ["/bin/true"]\narea_field = "area"\n'
+        'triage_recipient = "birch"\nallowed_tags = []\n[recipients]\n'
+        + "".join(f"{project} = {agent!r}\n" for project, agent in projects.items())
+    )
+    return path
+
+
+def test_attach_a_project_name_attaches_as_its_agent_and_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    routing(tmp_path, widgets="alder")
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    main(["attach", "widgets", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+    assert capsys.readouterr().err == (
+        "slimemold attach: project 'widgets' goes to agent 'alder'\n"
+    )
+
+
+def test_attach_takes_the_agent_name_over_a_project_of_the_same_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    routing(tmp_path, alder="birch")
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    main(["attach", "alder", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+    assert capsys.readouterr().err == ""
+
+
+def test_attach_takes_a_running_session_named_like_a_project_over_the_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    callboard_store(tmp_path, ("widgets", "agent", "s3", None, None))
+    routing(tmp_path, widgets="alder")
+    monkeypatch.setattr(
+        terminal,
+        "command",
+        Answers(envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n"),
+    )
+    main(["attach", "widgets", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", OTHER, "attach-session", "-t", "$8"]]
+    assert capsys.readouterr().err == ""
+
+
+def test_attach_a_project_name_finds_the_agent_though_the_roster_knows_the_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    callboard_store(tmp_path, ("widgets", "agent", "s9", None, None))
+    routing(tmp_path, widgets="alder")
+    answers = Answers(
+        envelope(native()), main="%1 90 $4 alder\n", other="%7 190 $8 local-project\n"
+    )
+    monkeypatch.setattr(terminal, "command", answers)
+    main(["attach", "widgets", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+    assert capsys.readouterr().err == (
+        "slimemold attach: project 'widgets' goes to agent 'alder'\n"
+    )
+    assert [call[0] for call in answers.calls] == ["hooklinesinker", "tmux"]
+
+
+def test_attach_an_unknown_name_names_its_three_closest_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    routing(tmp_path, widgets="alder", widgy="birch", widgit="alder", widgery="birch")
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    assert main(["attach", "widgat", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: no session is named 'widgat'; close names: widgit, widgets, widgy\n"
+    )
+    assert attached == []
+
+
+def test_attach_a_project_whose_agent_is_not_configured_names_the_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    routing(tmp_path, ghostly="nobody")
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    assert main(["attach", "ghostly", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: project 'ghostly' goes to agent 'nobody', "
+        "which is not a configured agent\n"
+    )
+    assert attached == []
+
+
+def test_attach_an_unknown_name_says_the_routing_is_unreadable_when_it_is(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    (tmp_path / "tasks.toml").write_text("not [toml\n")
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    assert main(["attach", "aldr", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        f"slimemold attach: no session is named 'aldr'; close names: alder{ROUTING_UNREADABLE}\n"
+    )
+    assert attached == []
+
+
+def test_attach_an_unknown_name_without_a_routing_file_says_only_close_agent_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    assert main(["attach", "alde", "--config", str(config)]) == 1
+    assert capsys.readouterr().err == (
+        "slimemold attach: no session is named 'alde'; close names: alder\n"
+    )
+    assert attached == []
+
+
+def test_attach_a_known_agent_works_without_a_routing_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    monkeypatch.setattr(terminal, "command", Answers(main="%1 90 $4 alder\n"))
+    main(["attach", "alder", "--config", str(config)])
+    assert attached == [["tmux", "tmux", "-S", MAIN, "attach-session", "-t", "$4"]]
+    assert capsys.readouterr().err == ""

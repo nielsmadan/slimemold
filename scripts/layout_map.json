@@ -57,6 +57,7 @@
     "antigravity_profile": "adapters.antigravity.antigravity_profile",
     "antigravity_startup": "adapters.antigravity.antigravity_startup",
     "attach_picker": "sessions.attach_picker",
+    "attach_routing": "sessions.attach_routing",
     "attach_start": "sessions.attach_start",
     "attempt_accept": "spores.attempt_accept",
     "attempt_close_nudge": "spores.attempt_close_nudge",
@@ -621,6 +622,10 @@
     [
       "sessions.attach_start",
       "fleet_cycle.cycle_start"
+    ],
+    [
+      "sessions.attach_routing",
+      "reviews.task_list"
     ],
     [
       "spores.attempt_accept",
