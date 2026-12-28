@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 
-from slimemold.config import recipient_list, service_policy
+from slimemold.config import clock_service, recipient_list, service_policy
 from slimemold.config.sync import load_settings
 from slimemold.runtime._build import Build
 from slimemold.runtime.store import SCHEMA
@@ -25,12 +25,27 @@ def attempt(name: str, probe: Callable[[], str]) -> dict[str, object]:
         return {"name": name, "pass": False, "message": f"{type(exc).__name__}: {exc}"}
 
 
-def config_parses(config: Path, home: Path) -> str:
+def config_parses(
+    config: Path,
+    home: Path,
+    *,
+    service_config: Path | None = None,
+    uid: int | None = None,
+) -> str:
     settings = load_settings(config, account_home=home)
     policy = service_policy.installed_policy()
     names = recipient_list.installed(config)
     recipient_list.bound(names, policy)
-    loaded = "config and service policy loaded"
+    if service_config is not None:
+        clock_service.read_clock_service_config(
+            service_config,
+            home,
+            uid=uid,
+            require_protected=True,
+        )
+        loaded = "config, service policy, and clock service config loaded"
+    else:
+        loaded = "config and service policy loaded"
     if names is None or not settings.config_recipients:
         return loaded
     return f"{loaded}; {recipient_list.key_note(names, settings.config_recipients)}"

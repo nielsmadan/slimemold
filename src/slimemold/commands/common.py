@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from slimemold import __version__
-from slimemold.config import clock_install, recipient_list, service_policy
+from slimemold.config import clock_install, clock_service, recipient_list, service_policy
 from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import Alert, send
@@ -119,9 +119,25 @@ def service_paths(paths: ClockPaths) -> ClockPaths:
 
 
 def installed_paths(paths: ClockPaths) -> ClockPaths | None:
-    installation = clock_install.discover(paths.home, os.getuid())
+    uid = os.getuid()
+    installation = clock_install.discover(paths.home, uid)
     if installation is None:
         return None
+    if installation.supervised:
+        config_path = installation.service_config
+        if config_path is None and history_exists(clock_service.SERVICE_CONFIG):
+            config_path = clock_service.SERVICE_CONFIG
+        if config_path is not None:
+            loaded = clock_service.read_clock_service_config(
+                config_path, paths.home, uid=uid, require_protected=True
+            )
+            env = {
+                **paths.env,
+                "PATH": clock_install.service_path(
+                    os.pathsep.join(str(part) for part in loaded.path)
+                ),
+            }
+            return replace(paths, env=env, alert_command=loaded.alert_command)
     env = {**paths.env, "PATH": clock_install.service_path(installation.path)}
     return replace(paths, env=env, alert_command=installation.alert_command)
 

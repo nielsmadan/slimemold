@@ -256,3 +256,189 @@ def test_a_listing_in_both_launchagents_directories_can_name_the_same_install(
 def test_service_path_refuses_relative_or_empty_search_locations(value: object) -> None:
     with pytest.raises(ValueError, match="absolute directories"):
         service_path(value)
+
+
+def supervised_plist(
+    path: Path,
+    label: str,
+    *,
+    program: str = "/opt/example/slimemold/current/bin/slimemold",
+    extra_args: list[object] | None = None,
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    args: list[object] = [program, "clock", "run", "--as-clock"]
+    if extra_args is not None:
+        args.extend(extra_args)
+    payload = {
+        "Label": label,
+        "ProgramArguments": args,
+        "EnvironmentVariables": {"PATH": SERVICE_PATH, clock_install.ALERT_COMMAND: ALERT},
+    }
+    path.write_bytes(plistlib.dumps(payload))
+    path.chmod(0o644)
+    return path
+
+
+def test_discovers_supervised_slimemold_clock_plist_with_service_config(
+    layout: tuple[Path, Path, Path], installed_owners: dict[Path, int]
+) -> None:
+    home, _, system = layout
+    label = "org.example.slimemold-clock"
+    config = Path("/etc/slimemold/clock-service.toml")
+    supervised_plist(
+        system / f"{label}.plist",
+        label,
+        extra_args=["--config", str(config), "--label", label],
+    )
+    assert discover(home, SERVICE_UID) == ClockInstallation(
+        label,
+        SERVICE_PATH,
+        ALERT,
+        supervised=True,
+        service_config=config,
+    )
+
+
+def test_discovers_supervised_slimemold_tick_plist_for_inplace_switchover(
+    layout: tuple[Path, Path, Path], installed_owners: dict[Path, int]
+) -> None:
+    home, agents, _ = layout
+    config = Path("/etc/slimemold/clock-service.toml")
+    supervised_plist(
+        agents / f"{LABEL}.plist",
+        LABEL,
+        extra_args=[f"--config={config}"],
+    )
+    assert discover(home, SERVICE_UID) == ClockInstallation(
+        LABEL,
+        SERVICE_PATH,
+        ALERT,
+        supervised=True,
+        service_config=config,
+    )
+
+
+def test_discovers_supervised_plist_without_explicit_config_flag(
+    layout: tuple[Path, Path, Path], installed_owners: dict[Path, int]
+) -> None:
+    home, _, system = layout
+    label = "org.example.slimemold-clock"
+    supervised_plist(system / f"{label}.plist", label)
+    assert discover(home, SERVICE_UID) == ClockInstallation(
+        label,
+        SERVICE_PATH,
+        ALERT,
+        supervised=True,
+        service_config=None,
+    )
+
+
+def test_ignores_slimemold_plist_running_non_clock_subcommand(
+    layout: tuple[Path, Path, Path], installed_owners: dict[Path, int]
+) -> None:
+    home, _, system = layout
+    label = "org.example.slimemold-clock"
+    target = system / f"{label}.plist"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(
+        plistlib.dumps(
+            {
+                "Label": label,
+                "ProgramArguments": ["/opt/example/bin/slimemold", "health"],
+                "EnvironmentVariables": {"PATH": SERVICE_PATH},
+            }
+        )
+    )
+    target.chmod(0o644)
+    assert discover(home, SERVICE_UID) is None
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "reason"),
+    [
+        (["--config", "relative/clock-service.toml"], "--config must name an absolute path"),
+        (["--config"], "--config must name an absolute path"),
+        (["--config=relative.toml"], "--config must name an absolute path"),
+        ([123], "ProgramArguments must be strings"),
+    ],
+)
+def test_supervised_plist_rejects_malformed_arguments(
+    layout: tuple[Path, Path, Path],
+    installed_owners: dict[Path, int],
+    extra_args: list[object],
+    reason: str,
+) -> None:
+    home, _, system = layout
+    label = "org.example.slimemold-clock"
+    supervised_plist(system / f"{label}.plist", label, extra_args=extra_args)
+    with pytest.raises(ValueError, match=reason):
+        discover(home, SERVICE_UID)
+
+
+def test_supervised_plist_rejects_nul_in_config_argument() -> None:
+    label = "org.example.slimemold-clock"
+    payload = {
+        "Label": label,
+        "ProgramArguments": [
+            "/opt/example/slimemold/current/bin/slimemold",
+            "clock",
+            "run",
+            "--config",
+            "/etc/slimemold/\0bad.toml",
+        ],
+    }
+    with pytest.raises(ValueError, match="--config must name an absolute path"):
+        clock_install.from_plist(payload, label)
+
+
+def test_legacy_tick_and_supervised_clock_together_are_ambiguous(
+    layout: tuple[Path, Path, Path], installed_owners: dict[Path, int]
+) -> None:
+    home, agents, system = layout
+    clock_label = "org.example.slimemold-clock"
+    plist(agents / f"{LABEL}.plist", LABEL)
+    supervised_plist(system / f"{clock_label}.plist", clock_label)
+    with pytest.raises(ValueError, match="multiple installed clock LaunchAgents"):
+        discover(home, SERVICE_UID)
+    assert launchd_label(clock_label, home, SERVICE_UID) == clock_label
+
+
+def test_discover_label_verifies_target_only_and_ignores_unrelated_plists(
+    layout: tuple[Path, Path, Path],
+    installed_owners: dict[Path, int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, agents, system = layout
+    clock_label = "org.example.slimemold-clock"
+    config = Path("/etc/slimemold/clock-service.toml")
+    plist(agents / f"{LABEL}.plist", LABEL)
+    supervised_plist(
+        system / f"{clock_label}.plist",
+        clock_label,
+        extra_args=["--config", str(config)],
+    )
+
+    found = clock_install.discover_label(clock_label, home, SERVICE_UID)
+    assert found == ClockInstallation(
+        clock_label,
+        SERVICE_PATH,
+        ALERT,
+        supervised=True,
+        service_config=config,
+    )
+    assert clock_install.discover_label("org.missing.slimemold-clock", home, SERVICE_UID) is None
+
+    # Duplicate distinct files with the same label are refused.
+    supervised_plist(agents / f"{clock_label}.plist", clock_label)
+    with pytest.raises(ValueError, match="multiple installed clock LaunchAgents"):
+        clock_install.discover_label(clock_label, home, SERVICE_UID)
+
+    # Unprotected target plist is refused.
+    (agents / f"{clock_label}.plist").unlink()
+    monkeypatch.setattr(clock_install, "fstat", lambda fd: file_info(os.fstat(fd), SERVICE_UID))
+    with pytest.raises(ValueError, match="protected regular file"):
+        clock_install.discover_label(clock_label, home, SERVICE_UID)
+
+    # Invalid label names are refused.
+    with pytest.raises(ValueError, match="invalid clock LaunchAgent label"):
+        clock_install.discover_label("../escape", home, SERVICE_UID)

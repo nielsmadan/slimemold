@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Never
@@ -420,9 +421,21 @@ def test_whatever_is_in_the_place_of_the_link_stays(
             place.symlink_to(other)
         case _:
             place.symlink_to(tmp_path / "gone")
-    before = place.lstat()
+
+    def situation() -> tuple[int, int, int, str | bytes | list[str]]:
+        info = place.lstat()
+        body: str | bytes | list[str]
+        if stat.S_ISLNK(info.st_mode):
+            body = os.readlink(place)
+        elif stat.S_ISREG(info.st_mode):
+            body = place.read_bytes()
+        else:
+            body = sorted(os.listdir(place))
+        return (info.st_dev, info.st_ino, info.st_mode, body)
+
+    before = situation()
     launcher.link_fleet_root(app, root)
-    assert place.lstat() == before
+    assert situation() == before
     assert f"no link {place} to {root}: something else is in its place" in capsys.readouterr().err
 
 

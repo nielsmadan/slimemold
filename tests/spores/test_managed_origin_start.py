@@ -27,6 +27,7 @@ from slimemold.spores import (
     attempt_observed,
     attempt_origin,
     attempt_origin_shutdown,
+    attempt_start,
     spore_start,
 )
 from slimemold.spores.attempt_readiness import saved_exchange
@@ -151,7 +152,7 @@ class Site:
             assert argv[4:] == (
                 "--",
                 (
-                    f"Your assigned Callboard handle is {name}.\n"
+                    f"{attempt_start.opening(name)}\n"
                     f"Task example/diagnosis from lead:\n{self.initial_message}"
                 ),
             )

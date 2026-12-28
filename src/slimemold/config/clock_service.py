@@ -1,0 +1,744 @@
+import hashlib
+import os
+import plistlib
+import re
+import stat
+import subprocess
+import tempfile
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from os import fstat
+from pathlib import Path
+from types import MappingProxyType
+
+from slimemold.config import clock_install
+from slimemold.config.launcher_file import (
+    SYSTEM_PATH,
+    Injector,
+    Table,
+    expand_home,
+    parse_injector,
+    parse_secret_names,
+)
+from slimemold.runtime.layout import valid_name
+
+SERVICE_CONFIG = Path("/etc/slimemold/clock-service.toml")
+USER_CONFIG = ".config/slimemold/clock-service.toml"
+MAX_CONFIG_BYTES = 64 * 1024
+VALID_LABEL_ENDINGS = clock_install.LABEL_ENDINGS
+BUILTIN_JOBS = ("tick", "nudge", "poll", "resources", "waiting")
+DEFAULT_LOG_DIR = Path("Library/Logs/slimemold")
+DEFAULT_SESSION_TYPE = "Background"
+VALID_SESSION_TYPES = ("Aqua", "Background", "LoginWindow", "StandardIO", "System")
+DEFAULT_DRAIN_LIMIT_SECS = 300
+DEFAULT_TICK_INTERVAL_SECS = 300
+DEFAULT_TICK_TIMEOUT_SECS = 1800
+DEFAULT_NUDGE_TIMEOUT_SECS = 300
+DEFAULT_POLL_INTERVAL_SECS = 300
+DEFAULT_POLL_TIMEOUT_SECS = 180
+DEFAULT_POLL_WAIT_FOR_TICK_SECS = 300
+DEFAULT_RESOURCES_INTERVAL_SECS = 60
+DEFAULT_RESOURCES_TIMEOUT_SECS = 45
+DEFAULT_RESOURCES_NICE = 5
+DEFAULT_RESOURCES_LOW_PRIORITY_IO = True
+DEFAULT_WAITING_ENABLED = True
+MIN_NICE = 0
+MAX_NICE = 20
+PLIST_THROTTLE_INTERVAL = 5
+PLIST_EXIT_TIMEOUT_BUFFER_SECS = 30
+PLIST_MODE = 0o644
+NOT_FOUND = 113
+LAUNCHCTL_TIMEOUT_SECS = 5
+
+_LABEL_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+_ENV_VAR_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FORBIDDEN_EXTRA_ENV = frozenset({"HOME", "SSH_AUTH_SOCK"})
+_TOP_KEYS = frozenset(
+    {
+        "path",
+        "alert_command",
+        "log_dir",
+        "session_type",
+        "drain_limit_secs",
+        "injector",
+        "jobs",
+        "timed_jobs",
+    }
+)
+_TICK_KEYS = frozenset({"interval_secs", "timeout_secs", "required_secrets", "optional_secrets"})
+_NUDGE_KEYS = frozenset({"timeout_secs", "required_secrets", "optional_secrets"})
+_POLL_KEYS = frozenset(
+    {
+        "interval_secs",
+        "timeout_secs",
+        "wait_for_tick_secs",
+        "required_secrets",
+        "optional_secrets",
+    }
+)
+_RESOURCES_KEYS = frozenset(
+    {
+        "interval_secs",
+        "timeout_secs",
+        "nice",
+        "low_priority_io",
+        "required_secrets",
+        "optional_secrets",
+    }
+)
+_WAITING_KEYS = frozenset({"enabled", "required_secrets", "optional_secrets"})
+_EXTRA_JOB_KEYS = frozenset(
+    {
+        "name",
+        "argv",
+        "interval_secs",
+        "timeout_secs",
+        "log_file",
+        "nice",
+        "low_priority_io",
+        "when_exists",
+        "env",
+        "required_secrets",
+        "optional_secrets",
+    }
+)
+
+type LaunchctlRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+
+
+@dataclass(frozen=True)
+class JobSecrets:
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExtraTimedJob:
+    name: str
+    interval_secs: int
+    timeout_secs: int
+    argv: tuple[str, ...]
+    log_file: str | None = None
+    nice: int = 0
+    low_priority_io: bool = False
+    when_exists: Path | None = None
+    env: Mapping[str, str] = MappingProxyType({})
+    secrets: JobSecrets = JobSecrets()
+
+
+@dataclass(frozen=True)
+class ClockServiceConfig:
+    digest: str
+    path: tuple[Path, ...]
+    alert_command: str | None
+    log_dir: Path
+    injector: Injector | None
+    tick_interval_secs: int
+    tick_timeout_secs: int
+    nudge_timeout_secs: int
+    poll_interval_secs: int
+    poll_timeout_secs: int
+    poll_wait_for_tick_secs: int
+    resources_interval_secs: int
+    resources_timeout_secs: int
+    resources_nice: int
+    resources_low_priority_io: bool
+    drain_limit_secs: int
+    waiting_enabled: bool
+    job_secrets: Mapping[str, JobSecrets]
+    extra_jobs: tuple[ExtraTimedJob, ...]
+    session_type: str = DEFAULT_SESSION_TYPE
+
+
+def default_config_path(home: Path, *, as_clock: bool) -> Path:
+    return SERVICE_CONFIG if as_clock else home / USER_CONFIG
+
+
+def read_clock_service_config(
+    path: Path,
+    home: Path,
+    *,
+    uid: int | None = None,
+    require_protected: bool = True,
+) -> ClockServiceConfig:
+    raw = _read_config_bytes(path, uid=uid, require_protected=require_protected)
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise ValueError(f"{path}: invalid TOML") from None
+    try:
+        return parse_clock_service_config(data, home, hashlib.sha256(raw).hexdigest())
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
+
+
+def _read_config_bytes(path: Path, *, uid: int | None, require_protected: bool) -> bytes:
+    if not path.name or path.name in {".", ".."}:
+        raise ValueError(f"{path}: expected a regular file path")
+    effective_uid = os.getuid() if uid is None else uid
+    if require_protected:
+        owners = clock_install.installation_owners(Path(clock_install.__file__), effective_uid)
+        return clock_install.read_installation_file(
+            path,
+            effective_uid,
+            owners,
+            limit=MAX_CONFIG_BYTES,
+            single_link=True,
+        )
+    return _read_unprotected_bytes(path, effective_uid)
+
+
+def _is_owner_protected(info: os.stat_result, owners: set[int]) -> bool:
+    return info.st_uid in owners and not info.st_mode & 0o022
+
+
+def _read_unprotected_bytes(path: Path, uid: int) -> bytes:
+    owners = {uid, 0, Path(__file__).stat().st_uid}
+    try:
+        folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise OSError(error.errno, error.strerror, str(path)) from None
+    try:
+        if not _is_owner_protected(fstat(folder), owners):
+            raise ValueError(
+                f"{path.parent}: expected a directory owned by this user, root, or the "
+                "installation owner, not group- or world-writable"
+            )
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as error:
+        raise OSError(error.errno, error.strerror, str(path)) from None
+    finally:
+        os.close(folder)
+    with stream:
+        info = fstat(stream.fileno())
+        if not (
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _is_owner_protected(info, owners)
+        ):
+            raise ValueError(
+                f"{path}: expected a regular file with one hard link owned by this user, root, "
+                "or the installation owner, not group- or world-writable"
+            )
+        raw = stream.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ValueError(f"{path}: clock service config exceeds size limit")
+    return raw
+
+
+def _parse_alert_command(value: object) -> str:
+    text = _text(value, "alert_command")
+    path = Path(text)
+    if not path.is_absolute() or not path.name or ".." in path.parts:
+        raise ValueError("alert_command: expected an absolute executable path without '..'")
+    return text
+
+
+def parse_clock_service_config(data: Table, home: Path, digest: str) -> ClockServiceConfig:
+    _known(data, _TOP_KEYS, "clock service config")
+    path = _parse_path_list(data)
+    alert_command = _parse_alert_command(data["alert_command"]) if "alert_command" in data else None
+    log_dir = (
+        _home_path(data["log_dir"], "log_dir", home)
+        if "log_dir" in data
+        else home / DEFAULT_LOG_DIR
+    )
+    session_type = _parse_session_type(data)
+    drain_limit_secs = _optional_int(data, "drain_limit_secs", DEFAULT_DRAIN_LIMIT_SECS)
+    injector = parse_injector(_table(data, "injector"), home) if "injector" in data else None
+    jobs = _table(data, "jobs") if "jobs" in data else {}
+    _known(jobs, set(BUILTIN_JOBS), "jobs")
+    tick_interval, tick_timeout, tick_secrets = _parse_tick(_table(jobs, "tick"))
+    nudge_timeout, nudge_secrets = _parse_nudge(_table(jobs, "nudge"))
+    poll_interval, poll_timeout, poll_wait, poll_secrets = _parse_poll(_table(jobs, "poll"))
+    res_interval, res_timeout, res_nice, res_low_io, res_secrets = _parse_resources(
+        _table(jobs, "resources")
+    )
+    waiting_enabled, waiting_secrets = _parse_waiting(_table(jobs, "waiting"))
+    extra_jobs = _parse_extra_jobs(data, home)
+    job_secrets: dict[str, JobSecrets] = {
+        "tick": tick_secrets,
+        "nudge": nudge_secrets,
+        "poll": poll_secrets,
+        "resources": res_secrets,
+        "waiting": waiting_secrets,
+        **{job.name: job.secrets for job in extra_jobs},
+    }
+    _check_secret_collisions(job_secrets, injector, extra_jobs)
+    return ClockServiceConfig(
+        digest=digest,
+        path=path,
+        alert_command=alert_command,
+        log_dir=log_dir,
+        injector=injector,
+        tick_interval_secs=tick_interval,
+        tick_timeout_secs=tick_timeout,
+        nudge_timeout_secs=nudge_timeout,
+        poll_interval_secs=poll_interval,
+        poll_timeout_secs=poll_timeout,
+        poll_wait_for_tick_secs=poll_wait,
+        resources_interval_secs=res_interval,
+        resources_timeout_secs=res_timeout,
+        resources_nice=res_nice,
+        resources_low_priority_io=res_low_io,
+        drain_limit_secs=drain_limit_secs,
+        waiting_enabled=waiting_enabled,
+        job_secrets=job_secrets,
+        extra_jobs=extra_jobs,
+        session_type=session_type,
+    )
+
+
+def _known(table: Table, allowed: set[str] | frozenset[str], where: str) -> None:
+    if unknown := table.keys() - allowed:
+        raise ValueError(f"unknown keys in {where}: {', '.join(sorted(map(repr, unknown)))}")
+
+
+def _table(data: Table, key: str) -> dict[str, object]:
+    value = data.get(key, {})
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"{key}: expected a table")
+
+
+def _text(value: object, key: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{key}: expected a non-empty printable string")
+    return value
+
+
+def _home_path(value: object, key: str, home: Path) -> Path:
+    path = expand_home(_text(value, key), home)
+    if not path.is_absolute():
+        raise ValueError(f"{key}: expected an absolute path or one that starts with ~/")
+    return path
+
+
+def _bounded_int(value: object, key: str, minimum: int, maximum: int | None = None) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < minimum or (maximum is not None and value > maximum):
+            bound = f"between {minimum} and {maximum}" if maximum is not None else f">= {minimum}"
+            raise ValueError(f"{key}: expected an integer {bound}")
+        return value
+    raise ValueError(f"{key}: expected an integer")
+
+
+def _optional_int(
+    table: Table,
+    key: str,
+    default: int,
+    *,
+    bounds: tuple[int, int | None] = (1, None),
+    prefix: str = "",
+) -> int:
+    if key not in table:
+        return default
+    label = f"{prefix}.{key}" if prefix else key
+    return _bounded_int(table[key], label, bounds[0], bounds[1])
+
+
+def _optional_bool(table: Table, key: str, default: bool, label: str) -> bool:
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"{label}: expected true or false")
+
+
+def _job_secrets(table: Table, section: str) -> JobSecrets:
+    required, optional = parse_secret_names(table, section)
+    return JobSecrets(tuple(dict.fromkeys(required)), tuple(dict.fromkeys(optional)))
+
+
+def _parse_path_list(data: Table) -> tuple[Path, ...]:
+    if "path" not in data:
+        return tuple(Path(part) for part in SYSTEM_PATH)
+    raw = data["path"]
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("path: expected a non-empty list of absolute directories")
+    directories: list[Path] = []
+    for item in raw:
+        entry = _text(item, "path")
+        if os.pathsep in entry or not Path(entry).is_absolute():
+            raise ValueError("path: expected absolute directories without ':'")
+        directories.append(Path(entry))
+    return tuple(directories)
+
+
+def _parse_tick(table: Table) -> tuple[int, int, JobSecrets]:
+    _known(table, _TICK_KEYS, "jobs.tick")
+    interval = _optional_int(table, "interval_secs", DEFAULT_TICK_INTERVAL_SECS, prefix="jobs.tick")
+    timeout = _optional_int(table, "timeout_secs", DEFAULT_TICK_TIMEOUT_SECS, prefix="jobs.tick")
+    return interval, timeout, _job_secrets(table, "jobs.tick")
+
+
+def _parse_nudge(table: Table) -> tuple[int, JobSecrets]:
+    _known(table, _NUDGE_KEYS, "jobs.nudge")
+    timeout = _optional_int(table, "timeout_secs", DEFAULT_NUDGE_TIMEOUT_SECS, prefix="jobs.nudge")
+    return timeout, _job_secrets(table, "jobs.nudge")
+
+
+def _parse_poll(table: Table) -> tuple[int, int, int, JobSecrets]:
+    _known(table, _POLL_KEYS, "jobs.poll")
+    interval = _optional_int(table, "interval_secs", DEFAULT_POLL_INTERVAL_SECS, prefix="jobs.poll")
+    timeout = _optional_int(table, "timeout_secs", DEFAULT_POLL_TIMEOUT_SECS, prefix="jobs.poll")
+    wait = _optional_int(
+        table,
+        "wait_for_tick_secs",
+        DEFAULT_POLL_WAIT_FOR_TICK_SECS,
+        bounds=(0, None),
+        prefix="jobs.poll",
+    )
+    return interval, timeout, wait, _job_secrets(table, "jobs.poll")
+
+
+def _parse_resources(table: Table) -> tuple[int, int, int, bool, JobSecrets]:
+    _known(table, _RESOURCES_KEYS, "jobs.resources")
+    interval = _optional_int(
+        table, "interval_secs", DEFAULT_RESOURCES_INTERVAL_SECS, prefix="jobs.resources"
+    )
+    timeout = _optional_int(
+        table, "timeout_secs", DEFAULT_RESOURCES_TIMEOUT_SECS, prefix="jobs.resources"
+    )
+    nice = _optional_int(
+        table,
+        "nice",
+        DEFAULT_RESOURCES_NICE,
+        bounds=(MIN_NICE, MAX_NICE),
+        prefix="jobs.resources",
+    )
+    low_io = _optional_bool(
+        table,
+        "low_priority_io",
+        DEFAULT_RESOURCES_LOW_PRIORITY_IO,
+        "jobs.resources.low_priority_io",
+    )
+    return interval, timeout, nice, low_io, _job_secrets(table, "jobs.resources")
+
+
+def _parse_waiting(table: Table) -> tuple[bool, JobSecrets]:
+    _known(table, _WAITING_KEYS, "jobs.waiting")
+    enabled = _optional_bool(table, "enabled", DEFAULT_WAITING_ENABLED, "jobs.waiting.enabled")
+    return enabled, _job_secrets(table, "jobs.waiting")
+
+
+def _parse_extra_jobs(data: Table, home: Path) -> tuple[ExtraTimedJob, ...]:
+    if "timed_jobs" not in data:
+        return ()
+    entries = data["timed_jobs"]
+    match entries:
+        case list():
+            pass
+        case _:
+            raise ValueError("timed_jobs: expected a list of tables")
+    seen: set[str] = set()
+    jobs: list[ExtraTimedJob] = []
+    for index, raw in enumerate(entries):
+        section = f"timed_jobs[{index}]"
+        match raw:
+            case dict():
+                job = _parse_one_extra_job(raw, home, section, seen)
+            case _:
+                raise ValueError(f"{section}: expected a table")
+        seen.add(job.name)
+        jobs.append(job)
+    return tuple(jobs)
+
+
+def _parse_one_extra_job(
+    table: Table,
+    home: Path,
+    section: str,
+    seen: set[str],
+) -> ExtraTimedJob:
+    _known(table, _EXTRA_JOB_KEYS, section)
+    name = _text(table.get("name"), f"{section}.name")
+    if not valid_name(name):
+        raise ValueError(f"{section}.name: expected a lowercase fleet name")
+    if name in BUILTIN_JOBS:
+        raise ValueError(f"{section}.name: collides with built-in job {name!r}")
+    if name in seen:
+        raise ValueError(f"{section}.name: duplicate timed job {name!r}")
+    argv = _parse_argv(table.get("argv"), f"{section}.argv")
+    if "interval_secs" not in table:
+        raise ValueError(f"{section}.interval_secs: required")
+    if "timeout_secs" not in table:
+        raise ValueError(f"{section}.timeout_secs: required")
+    interval_secs = _bounded_int(table["interval_secs"], f"{section}.interval_secs", 1)
+    timeout_secs = _bounded_int(table["timeout_secs"], f"{section}.timeout_secs", 1)
+    log_file = _parse_log_file(table, section)
+    nice = _optional_int(table, "nice", 0, bounds=(MIN_NICE, MAX_NICE), prefix=section)
+    low_io = _optional_bool(table, "low_priority_io", False, f"{section}.low_priority_io")
+    when_exists = (
+        _home_path(table["when_exists"], f"{section}.when_exists", home)
+        if "when_exists" in table
+        else None
+    )
+    env = _parse_extra_env(table, f"{section}.env", home)
+    return ExtraTimedJob(
+        name=name,
+        interval_secs=interval_secs,
+        timeout_secs=timeout_secs,
+        argv=argv,
+        log_file=log_file,
+        nice=nice,
+        low_priority_io=low_io,
+        when_exists=when_exists,
+        env=env,
+        secrets=_job_secrets(table, section),
+    )
+
+
+def _parse_session_type(data: Table) -> str:
+    if "session_type" not in data:
+        return DEFAULT_SESSION_TYPE
+    value = _text(data["session_type"], "session_type")
+    if value not in VALID_SESSION_TYPES:
+        allowed = ", ".join(VALID_SESSION_TYPES)
+        raise ValueError(f"session_type: expected one of {allowed}")
+    return value
+
+
+def _parse_extra_env(table: Table, key: str, home: Path) -> Mapping[str, str]:
+    if "env" not in table:
+        return MappingProxyType({})
+    raw = _table(table, "env")
+    fixed: dict[str, str] = {}
+    for name, value in raw.items():
+        if _ENV_VAR_PATTERN.fullmatch(name) is None:
+            raise ValueError(f"{key}: invalid variable name {name!r}")
+        if name in _FORBIDDEN_EXTRA_ENV or name.startswith("SLIMEMOLD_"):
+            raise ValueError(f"{key}: {name} is not configurable")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"{key}.{name}: expected a string")
+        fixed[name] = (
+            str(home / value[2:]) if value.startswith("~/") and os.pathsep not in value else value
+        )
+    return MappingProxyType(fixed)
+
+
+def _parse_argv(value: object, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{key}: expected a non-empty list of strings")
+    words = tuple(_text(item, key) for item in value)
+    if not Path(words[0]).is_absolute():
+        raise ValueError(f"{key}: expected an absolute program path")
+    return words
+
+
+def _parse_log_file(table: Table, section: str) -> str | None:
+    if "log_file" not in table:
+        return None
+    value = _text(table["log_file"], f"{section}.log_file")
+    if "/" in value or "\\" in value or ".." in value or value == "." or Path(value).name != value:
+        raise ValueError(f"{section}.log_file: expected a plain filename without '/' or '..'")
+    return value
+
+
+def _check_secret_collisions(
+    job_secrets: Mapping[str, JobSecrets],
+    injector: Injector | None,
+    extra_jobs: tuple[ExtraTimedJob, ...] = (),
+) -> None:
+    secrets = {
+        name for entry in job_secrets.values() for name in (*entry.required, *entry.optional)
+    }
+    store_vars = {injector.store_variable} if injector and injector.store_variable else set()
+    for extra in extra_jobs:
+        extra_env = set(extra.env)
+        extra_secrets = {*extra.secrets.required, *extra.secrets.optional}
+        overlap = extra_env & (extra_secrets | (store_vars if extra_secrets else set()))
+        if overlap:
+            raise ValueError(f"variables with more than one source: {', '.join(sorted(overlap))}")
+    if injector is None:
+        if secrets:
+            raise ValueError("required_secrets and optional_secrets require an [injector] table")
+        return
+    injected = set(injector.env)
+    repeated = (secrets & (store_vars | injected)) | (injected & store_vars)
+    if repeated:
+        raise ValueError(f"variables with more than one source: {', '.join(sorted(repeated))}")
+
+
+def validate_label(label: str) -> str:
+    if (
+        not isinstance(label, str)
+        or not label
+        or label.startswith(".")
+        or ".." in label
+        or _LABEL_PATTERN.fullmatch(label) is None
+        or not any(
+            label.endswith(f".{ending}") and len(label) > len(ending) + 1
+            for ending in VALID_LABEL_ENDINGS
+        )
+    ):
+        endings = ", ".join(f".{ending}" for ending in VALID_LABEL_ENDINGS)
+        raise ValueError(f"label: expected an ASCII domain-style label ending with {endings}")
+    return label
+
+
+def _require_absolute_path(path: Path, key: str) -> str:
+    text = str(path)
+    if not text or not text.isprintable() or not path.is_absolute():
+        raise ValueError(f"{key}: expected an absolute path")
+    return text
+
+
+def plist_payload(
+    config: ClockServiceConfig,
+    *,
+    label: str,
+    program: Path,
+    config_path: Path,
+) -> dict[str, object]:
+    checked_label = validate_label(label)
+    program_text = _require_absolute_path(program, "program")
+    if program.name != "slimemold":
+        raise ValueError("program: expected an executable named 'slimemold'")
+    config_text = _require_absolute_path(config_path, "config_path")
+    env: dict[str, str] = {
+        "PATH": os.pathsep.join(str(part) for part in config.path),
+        "LANG": "en_US.UTF-8",
+    }
+    if config.alert_command is not None:
+        env[clock_install.ALERT_COMMAND] = config.alert_command
+    log_path = str(config.log_dir / "supervisor.log")
+    return {
+        "Label": checked_label,
+        "ProgramArguments": [
+            program_text,
+            "clock",
+            "run",
+            "--as-clock",
+            "--config",
+            config_text,
+            "--label",
+            checked_label,
+        ],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": PLIST_THROTTLE_INTERVAL,
+        "LimitLoadToSessionType": config.session_type,
+        "ProcessType": "Interactive",
+        "ExitTimeOut": config.drain_limit_secs + PLIST_EXIT_TIMEOUT_BUFFER_SECS,
+        "StandardOutPath": log_path,
+        "StandardErrorPath": log_path,
+        "EnvironmentVariables": env,
+    }
+
+
+def render_plist(
+    config: ClockServiceConfig,
+    *,
+    label: str,
+    program: Path,
+    config_path: Path,
+) -> bytes:
+    return plistlib.dumps(
+        plist_payload(config, label=label, program=program, config_path=config_path),
+        fmt=plistlib.FMT_XML,
+        sort_keys=True,
+    )
+
+
+def write_plist(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to replace symlink: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"refusing to replace non-file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    temp = Path(temp_name)
+    try:
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), PLIST_MODE)
+        if path.is_symlink():
+            raise ValueError(f"refusing to replace symlink: {path}")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _run_launchctl(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        capture_output=True,
+        text=True,
+        timeout=LAUNCHCTL_TIMEOUT_SECS,
+        check=False,
+    )
+
+
+def _is_loaded_supervised(stdout: str) -> bool:
+    lines = stdout.splitlines()
+    program: str | None = None
+    args: list[str] | None = None
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if program is None and stripped.startswith("program = "):
+            program = stripped.removeprefix("program = ").strip()
+        elif args is None and stripped == "arguments = {":
+            collected: list[str] = []
+            index += 1
+            while index < len(lines):
+                item = lines[index].strip()
+                if item == "}":
+                    args = collected
+                    break
+                if item:
+                    collected.append(item)
+                index += 1
+            else:
+                return False
+        index += 1
+    if not args:
+        return False
+    if program is not None and Path(program).name != "slimemold":
+        return False
+    return Path(args[0]).name == "slimemold" and args[1:3] == ["clock", "run"]
+
+
+def conflicting_launchd_labels(
+    home: Path,
+    uid: int,
+    *,
+    own_label: str | None = None,
+    runner: LaunchctlRunner | None = None,
+) -> tuple[str, ...]:
+    candidates_to_check: set[str] = {
+        entry.stem
+        for directory in (home / "Library/LaunchAgents", clock_install.SYSTEM_AGENTS)
+        for entry in clock_install.candidates(directory)
+    }
+    if own_label is not None:
+        candidates_to_check.add(own_label)
+    execute = _run_launchctl if runner is None else runner
+    active: list[str] = []
+    for label in sorted(candidates_to_check):
+        try:
+            result = execute(["/bin/launchctl", "print", f"gui/{uid}/{label}"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"could not ask launchd about conflicting job {label}: {exc}") from exc
+        if result.returncode == 0:
+            if label != own_label or not _is_loaded_supervised(result.stdout):
+                active.append(label)
+        elif result.returncode != NOT_FOUND:
+            raise ValueError(
+                f"could not ask launchd about conflicting job {label}: "
+                f"launchctl exited {result.returncode}"
+            )
+    return tuple(active)
