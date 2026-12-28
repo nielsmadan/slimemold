@@ -345,7 +345,7 @@ def test_byte_prefix_cannot_complete_a_partial_answer(clock: Clock) -> None:
     beyond = before.replace("checked", "checked" + "é" * len(final.encode()))
     clock.pages = [[merge(5, before + "terday"), merge(6, beyond), merge(7, before)]]
     assert clock.poll() == 0
-    assert clock.digest(2)[2:] == [HEADING, "project: #7", "project: no readable summary on #5, #6"]
+    assert clock.digest(2)[2:] == [HEADING, "project: #6, #7", "project: no readable summary on #5"]
 
 
 def test_failed_optional_source_preserves_acknowledgements_and_other_sections(clock: Clock) -> None:
@@ -523,24 +523,67 @@ def lines(*names: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "found"),
     [
-        lines("For", "What", "Checked", "Look closer"),
-        lines("For", "What", "Checked", "QA"),
-        lines("For", "What", "Why", "Checked"),
-        lines("For", "Checked", "What"),
-        lines("For", "What", "Review", "Findings", "QA", "Look closer"),
-        lines("For", "What", "Checked").replace("✅ **Checked", "**Checked"),
-        lines("For", "What", "Checked") + "\nand a fourth line",
-        "preamble\n" + lines("For", "What", "Checked"),
+        (lines("For", "What", "Why", "Code review", "QA", "Made by"), (True, None)),
+        (lines("For", "Look closer", "What", "Checked"), (True, False)),
+        (lines("For", "What", "Look closer", "QA", "Made by"), (True, False)),
+        (lines("For", "What", "Review", "Findings", "QA", "Look closer"), (True, False)),
+        (lines("For"), (True, None)),
+        (lines("For", "Checked", "What"), (True, None)),
+        (lines("For", "What", "Checked") + "\nand a fourth line", (True, None)),
+        (lines("For", "What", "Checked").replace("✅ **Checked", "**Checked"), (True, None)),
+        (lines("For", "Look closer") + "\n✅ **Look closer:** Maybe\\", (True, False)),
+        (lines("For", "What") + "\n✅ **Look closer** needs another pass\\", (True, None)),
     ],
 )
-def test_block_that_mixes_or_breaks_the_forms_is_unreadable(body: str) -> None:
+def test_block_with_any_lines_is_read(body: str, found: tuple[bool, bool | None]) -> None:
+    assert reviewed_merges.summary(body, "Pat (Jr.)") == (
+        ReviewAnswers(*found),
+        "Yes",
+        None if found[1] is None else "No",
+    )
+
+
+def test_the_two_blocks_of_older_templates_stay_readable() -> None:
+    assert reviewed_merges.summary(block(), "Pat (Jr.)") == (
+        ReviewAnswers(False, True),
+        "No details",
+        "Yes details",
+    )
+    assert reviewed_merges.summary(short_block(), "Pat (Jr.)") == (
+        ReviewAnswers(False, None),
+        "No — reason",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "preamble\n" + lines("For", "What", "Checked"),
+        "## Reviewed\n",
+        "## Reviewed\n✅ **For Pat (Jr.):** Yes\\",
+        lines("For", "What", "Checked").replace("✅ **For", "**For"),
+        "## Reviewed\n\n✅ **For Pat (Jr.):** Nobody — text\\",
+        "## Reviewed\n\n✅ **For Pat (Jr.):** Yes—glued\\",
+        lines("For", "What") + "\n✅ **Look closer:** Maybe — later\\",
+        lines("For", "What") + "\n✅ **Look closer:**Yes glued to the label\\",
+        lines("For", "What") + "\n⚠️ **Look closer:** yesterday and before\\",
+    ],
+)
+def test_unreadable_opening_or_answer(body: str) -> None:
     assert reviewed_merges.summary(body, "Pat (Jr.)") is None
 
 
+@pytest.mark.parametrize("below", ["✅ **Look closer:** No\\", "✅ **Look closer:** Maybe\\"])
+def test_look_closer_below_the_block_does_not_count(below: str) -> None:
+    body = lines("For", "What", "Checked") + "\n\n" + below
+    assert reviewed_merges.summary(body, "Pat (Jr.)") == (ReviewAnswers(True, None), "Yes", None)
+
+
 @pytest.mark.parametrize("end", ["", "\n", "\n\nmore", "\n  \n**Look closer:** Yes", "\n  "])
-def test_three_line_block_ends_at_a_blank_line_or_the_end(end: str) -> None:
+def test_block_ends_at_a_blank_line_or_the_end(end: str) -> None:
     assert reviewed_merges.answers(lines("For", "What", "Checked") + end, "Pat (Jr.)") == (
         ReviewAnswers(maintainer=True, look_closer=None)
     )
