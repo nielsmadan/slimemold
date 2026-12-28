@@ -16,7 +16,7 @@ from slimemold.jobs.definitions import JobDefinition, TriggerConfig
 from slimemold.jobs.runner import RunnerConfig
 from slimemold.jobs.store import JobBusyError, JobRun
 from slimemold.runtime.self_exit import Process
-from slimemold.spores import attempt_finish, attempt_readiness, dispatch
+from slimemold.spores import attempt_finish, attempt_readiness, dispatch, spore_levels
 from slimemold.spores.attempt_exit import ExitCheck
 from slimemold.spores.attempt_readiness import Call, Readiness
 from slimemold.spores.attempt_start import LauncherSource, StartupProgress
@@ -1237,6 +1237,188 @@ def test_shared_run_input_ids_count_as_busy_items(tmp_path: Path) -> None:
     )
     active_items = [run.item_key for run in _active_runs(state_dir, "queue") if run.item_key]
     assert active_items == ["W-2"]
+
+
+def test_availability_is_asked_per_effective_project(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project == "client":
+            return ("deferred", "subscription full until later")
+        return None
+
+    events = _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2", "project": "client"}],
+    )
+    active = _active_runs(state_dir, "queue")
+    assert [run.item_key for run in active] == ["W-1"]
+    deferred = [event for event in events if event.get("status") == "deferred"]
+    assert len(deferred) == 1
+    assert deferred[0]["project"] == "client"
+    assert deferred[0]["items"] == 1
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-2"]) == set()
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW + 61,
+        availability=lambda *_a: None,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2", "project": "client"}],
+    )
+    active = _active_runs(state_dir, "queue")
+    assert sorted(run.item_key for run in active) == ["W-1", "W-2"]
+
+
+def test_deferred_default_project_does_not_block_a_named_valid_project(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=1)
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project == "widgets":
+            return ("deferred", "no room on the default project")
+        return None
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1", "project": "gadgets"}],
+    )
+    active = _active_runs(state_dir, "queue")
+    assert [run.item_key for run in active] == ["W-1"]
+    assert active[0].project == "gadgets"
+
+
+def _resume_config(
+    table: dict[int, Process],
+    clock_now: list[float],
+    chooser: Callable[[str | None], Choice],
+    *,
+    advance: Callable[..., StartupProgress] | None = None,
+) -> RunnerConfig:
+    def _default_advance(*_a: object, **_kw: object) -> StartupProgress:
+        return StartupProgress("f" * 32, Readiness("failed", "no worker in this test", None))
+
+    return RunnerConfig(
+        clock=lambda: clock_now[0],
+        sleep=lambda _s: clock_now.__setitem__(0, clock_now[0] + 1.0),
+        own_pid=lambda: OWN_PID,
+        processes=lambda: table,
+        advance=advance if advance is not None else _default_advance,
+        cleanup=lambda *_a, **_kw: {"path": str(Path.cwd() / "checkout"), "state": "removed"},
+        verify_exit=lambda _d, r: ExitCheck(r, ()),
+        choose_factory=lambda *_a: chooser,
+    )
+
+
+def _deferred_chooser(_previous: str | None) -> Choice:
+    raise spore_levels.Deferred("all subscriptions are out or full until at least later")
+
+
+def test_pacing_at_first_choice_holds_the_item_run_without_failure(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    with store.job_transaction(state_dir, initialize=True) as db:
+        run = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW,
+            item_key="W-1",
+            input_ids=["W-1"],
+        )
+    table: dict[int, Process] = {
+        1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
+        OWN_PID: Process(1, datetime.fromtimestamp(NOW - 100, UTC), "/usr/bin/python3"),
+    }
+    cfg = _resume_config(table, [float(NOW)], _deferred_chooser)
+    result = runner.resume_run(state_dir, run.run_id, {}, job=_at_once_job(), config=cfg)
+    assert result is not None
+    assert result.state == "skipped"
+    assert result.reason is not None and "deferred by subscription pacing" in result.reason
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-1"]) == set()
+        if dispatch.table_exists(db, "job_trigger_item_failures"):
+            assert db.execute("SELECT COUNT(*) FROM job_trigger_item_failures").fetchone()[0] == 0
+
+
+def test_pacing_at_second_choice_holds_the_item_run_without_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    with store.job_transaction(state_dir, initialize=True) as db:
+        run = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW,
+            item_key="W-1",
+            input_ids=["W-1"],
+        )
+    monkeypatch.setattr("os.getpid", lambda: OWN_PID)
+    table: dict[int, Process] = {
+        1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
+        OWN_PID: Process(1, datetime.fromtimestamp(NOW - 100, UTC), "/usr/bin/python3"),
+    }
+    calls = {"choose": 0}
+
+    def chooser(_previous: str | None) -> Choice:
+        calls["choose"] += 1
+        if calls["choose"] == 1:
+            return Choice("oak", "example", "first")
+        return _deferred_chooser(_previous)
+
+    def advance(
+        directory: Path,
+        receipt: str,
+        _launcher: LauncherSource,
+        _call: Call,
+        *,
+        deadline: int,
+        lead: str | None = None,
+        origin_call: object,
+    ) -> StartupProgress:
+        attempt_id = dispatch.begin_attempt(directory, receipt).id
+        return StartupProgress(attempt_id, Readiness("failed", "harness refused the start", None))
+
+    clock_now = [float(NOW)]
+    cfg = _resume_config(table, clock_now, chooser, advance=advance)
+    result = runner.resume_run(state_dir, run.run_id, {}, job=_at_once_job(), config=cfg)
+    assert result is not None
+    assert result.state == "skipped"
+    assert result.reason is not None and "deferred by subscription pacing" in result.reason
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        attempts = store.attempts_for_run(db, run.run_id)
+        assert [link.try_number for link in attempts] == [1]
+        assert store.handed_over_items(db, "queue", ["W-1"]) == set()
 
 
 def test_manual_run_refuses_an_item_the_tick_already_handed_over(

@@ -959,7 +959,7 @@ def _create_item_run(  # noqa: PLR0913, PLR0917
     return started
 
 
-def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917
+def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
     ctx: _TickContext,
     job: JobDefinition,
     trigger: TriggerConfig,
@@ -1014,15 +1014,7 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917
     if not chosen:
         return []
     if pause_reason is not None:
-        blocked: tuple[str, str] | None = ("deferred", pause_reason)
-    else:
-        blocked = ctx.availability(
-            ctx.config_dir, ctx.base_dir, job, now, ctx.env, ctx.account_home
-        )
-        if blocked is None or blocked[0] != "error":
-            _clear_availability_error(ctx, job.name)
-    if blocked is not None:
-        kind, reason = blocked
+        kind, reason = "deferred", pause_reason
         payload: dict[str, object] = {
             "job": job.name,
             "status": kind,
@@ -1031,9 +1023,37 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917
             "at": now_int,
         }
         return [_emit_blocked_event(ctx, "job-trigger", payload)]
+    blocked_projects: dict[str, tuple[str, str] | None] = {}
+    for project in sorted({project or job.project for _item, project in chosen}):
+        blocked_projects[project] = ctx.availability(
+            ctx.config_dir,
+            ctx.base_dir,
+            replace(job, project=project),
+            now,
+            ctx.env,
+            ctx.account_home,
+        )
+    if all(blocked is None or blocked[0] != "error" for blocked in blocked_projects.values()):
+        _clear_availability_error(ctx, job.name)
     events: list[dict[str, object]] = []
-    for item, project in chosen:
-        started = _create_item_run(ctx, job, trigger, item, project, now_int)
+    for project, blocked in sorted(blocked_projects.items()):
+        if blocked is None:
+            continue
+        kind, reason = blocked
+        count = sum(1 for item, item_project in chosen if (item_project or job.project) == project)
+        payload = {
+            "job": job.name,
+            "status": kind,
+            "reason": reason,
+            "project": project,
+            "items": count,
+            "at": now_int,
+        }
+        events.append(_emit_blocked_event(ctx, "job-trigger", payload))
+    for item, item_project in chosen:
+        if blocked_projects[item_project or job.project] is not None:
+            continue
+        started = _create_item_run(ctx, job, trigger, item, item_project, now_int, cached_table)
         if started is not None:
             events.append(_spawn_new_run(ctx, started, now_int))
     return events

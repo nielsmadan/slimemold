@@ -477,9 +477,14 @@ def _retry_start_notice(ctx: _Context, run_id: str, attempt_id: str, session: st
         ctx.config.sleep(ctx.config.poll_seconds)
 
 
+@dataclass(frozen=True)
+class _PacingHold:
+    reason: str
+
+
 def _create_retry_attempt(
     ctx: _Context, run: JobRun, last_result_path: str | None, input_path: str | None
-) -> store.CreatedAttempt | str:
+) -> store.CreatedAttempt | _PacingHold | str:
     if ctx.job is None:
         return "job definition unavailable for retry"
     now = ctx.config.clock()
@@ -514,6 +519,10 @@ def _create_retry_attempt(
                 input_path=input_path,
                 now=int(now),
             )
+    except spore_levels.Deferred as exc:
+        if run.item_key:
+            return _PacingHold(f"deferred by subscription pacing for project {project}: {exc}")
+        return f"retry failed: {exc}"
     except (ValueError, OSError, sqlite3.Error) as exc:
         return f"retry failed: {exc}"
     return created
@@ -528,7 +537,9 @@ class _AttemptSlot:
     input_path: str | None
 
 
-def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, str | None] | JobRun:
+def _ensure_initial_attempt(  # noqa: PLR0911
+    ctx: _Context, run: JobRun
+) -> tuple[_AttemptSlot, str | None] | JobRun:
     with transaction(ctx.directory, initialize=False, read_only=True) as db:
         attempts = store.attempts_for_run(db, run.run_id)
         first_failure = _readiness_failure(db, attempts[0].attempt_id) if attempts else None
@@ -586,6 +597,24 @@ def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, s
                 input_path=run.input_path,
                 now=int(now),
             )
+    except spore_levels.Deferred as exc:
+        if run.item_key:
+            result, _ = _mark_terminal(
+                ctx,
+                run.run_id,
+                state="skipped",
+                reason=f"deferred by subscription pacing for project {project}: {exc}",
+                allowed_states=frozenset({"starting"}),
+            )
+            return result
+        result, _ = _mark_terminal(
+            ctx,
+            run.run_id,
+            state="failed",
+            reason=f"start failed: {exc}",
+            allowed_states=frozenset({"starting"}),
+        )
+        return result
     except (ValueError, OSError, sqlite3.Error) as exc:
         result, _ = _mark_terminal(
             ctx,
@@ -701,6 +730,15 @@ def _handle_try_failure(
             )
             return result
         retry = _create_retry_attempt(ctx, run, slot.last_result_path, slot.input_path)
+        if isinstance(retry, _PacingHold):
+            result, _ = _mark_terminal(
+                ctx,
+                run.run_id,
+                state="skipped",
+                reason=retry.reason,
+                allowed_states=frozenset({"starting"}),
+            )
+            return result
         if isinstance(retry, str):
             result, _ = _mark_terminal(
                 ctx,
