@@ -109,6 +109,16 @@ class PreparedOrigin:
     observe: ObserveOrigin
 
 
+def opening(handle: str) -> str:
+    return (
+        f"Your assigned Callboard handle is {handle}.\n"
+        "First, join Callboard under it if you have not joined yet, then end this turn and do "
+        "nothing else. A startup check comes as the next message and can only reach you between "
+        "turns. Answer it, end your turn again, and begin the work below once you are told that "
+        "the check is done.\n"
+    )
+
+
 def wrapper_args(
     request: Request,
     profile: Engine,
@@ -131,7 +141,7 @@ def wrapper_args(
     args = (f"fleet-{profile.harness}", profile.model, profile.effort, str(role))
     if job is not None:
         lines = [
-            f"Your assigned Callboard handle is {role.stem}.",
+            opening(role.stem),
             f"Job {job.job} (run {job.run_id}):",
             request.brief.rstrip(),
         ]
@@ -146,7 +156,7 @@ def wrapper_args(
         )
         return args, "\n".join(lines)
     message = (
-        f"Your assigned Callboard handle is {role.stem}.\n"
+        f"{opening(role.stem)}\n"
         f"Task {request.project}/{request.task} from {request.lead}:\n{request.brief}"
     )
     return args, message

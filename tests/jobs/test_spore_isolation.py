@@ -230,7 +230,7 @@ def test_attempt_start_job_prompt_and_origin_guard(
     )
 
     _, msg = attempt_start.wrapper_args(req, profile, role, job=link)
-    assert "Your assigned Callboard handle is spore-abc123." in msg
+    assert msg.startswith(attempt_start.opening("spore-abc123"))
     assert "Job nightly (run " + "b" * 32 + "):" in msg
     assert "Check builds." in msg
     assert "Last result file: /state/jobs/nightly/results/prev.md" in msg
