@@ -77,6 +77,17 @@ def signal_group(pgid: int, sig: signal.Signals) -> None:
         os.killpg(pgid, sig)
 
 
+def signal_unreaped_group(pid: int, sig: signal.Signals) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except ChildProcessError:
+        return False
+    signal_group(pid, sig)
+    return True
+
+
 def other_descendant_groups(
     root: int, *, read_processes: ProcessReader = processes
 ) -> tuple[int, ...] | None:

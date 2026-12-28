@@ -214,6 +214,35 @@ time.sleep(10)
     assert sent == []
 
 
+def test_signal_unreaped_group_signals_only_owned_unreaped_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert process_group.signal_unreaped_group(0, signal.SIGTERM) is False
+    assert process_group.signal_unreaped_group(-1, signal.SIGTERM) is False
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert process_group.signal_unreaped_group(proc.pid, signal.SIGTERM) is True
+        proc.wait(timeout=3)
+
+        sent: list[tuple[int, signal.Signals]] = []
+        monkeypatch.setattr(
+            process_group, "signal_group", lambda pgid, sig: sent.append((pgid, sig))
+        )
+        assert process_group.signal_unreaped_group(proc.pid, signal.SIGKILL) is False
+        assert sent == []
+    finally:
+        if proc.poll() is None:
+            process_group.signal_group(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+
+
 def test_process_table_retries_and_returns_current_pid() -> None:
     calls = 0
 

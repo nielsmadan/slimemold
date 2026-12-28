@@ -3028,3 +3028,55 @@ def test_job_snapshot_last_duration_secs_optional_and_validated(tmp_path: Path) 
         )
         with pytest.raises(ValueError, match="last_duration_secs"):
             load_state(state_dir)
+
+
+def test_supervisor_cancel_helpers_never_signal_non_unreaped_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = SupervisorSpec(
+        state_dir=tmp_path / "state",
+        log_dir=tmp_path / "logs",
+        entrypoint=None,
+        timed_lanes=(),
+        always_on_lanes=(),
+        timing=_FAST_TIMING,
+    )
+    sup = _Supervisor(spec)
+    dummy = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    dummy.wait(timeout=2)
+    step = _step_spec("worker", "pass")
+    sent: list[tuple[int, signal.Signals]] = []
+    monkeypatch.setattr(process_group, "signal_group", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(
+        os,
+        "waitid",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ChildProcessError("not our child")),
+    )
+    try:
+        sup._abort_spawned_child((dummy, None, None))
+        assert sent == []
+
+        child = _make_dummy_running_child("worker", step, dummy, time.monotonic())
+        sup._begin_cancel(child, "timeout", time.monotonic())
+        assert sent == []
+        assert child.state == "stopping_kill"
+        assert child.kill_at_mono is None
+
+        sup._finish_child_cancel(child, time.monotonic())
+        assert sent == []
+
+        dummy.returncode = None
+        sup._force_shutdown_kill([child], time.monotonic())
+        assert sent == []
+    finally:
+        dummy.returncode = 0
+        if dummy.stdout is not None:
+            dummy.stdout.close()
+        sup._selector.close()
+        os.close(sup._wake_r)
+        os.close(sup._wake_w)

@@ -18,6 +18,7 @@ from slimemold.runtime.process_group import (
     other_descendant_groups,
     other_group_members_alive,
     signal_group,
+    signal_unreaped_group,
 )
 from slimemold.runtime.process_group import (
     process_table as _process_table,
@@ -90,23 +91,66 @@ def wait_status(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:
     return "interrupted"
 
 
-def _cancel_own_group(pid: int, grace: float) -> tuple[int, ...] | None:
+def _cancel_own_group(pid: int, grace: float) -> tuple[tuple[int, ...] | None, bool]:
     others = other_descendant_groups(pid, read_processes=processes)
-    signal_group(pid, signal.SIGTERM)
+    if not signal_unreaped_group(pid, signal.SIGTERM):
+        return others, False
     if grace > 0:
         deadline = time.monotonic() + grace
         while True:
             try:
                 exited = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
             except ChildProcessError:
-                break
+                return others, False
             if exited and other_group_members_alive(pid, read_processes=processes) is False:
                 break
             left = deadline - time.monotonic()
             if left <= 0:
                 break
             time.sleep(min(0.05, left))
-    return others
+    return others, True
+
+
+def _run_once_own_group(
+    child: subprocess.Popen[bytes], timing: Timing, stopping: Callable[[], bool]
+) -> dict[str, object]:
+    result = "interrupted"
+    owned = True
+    other_groups: tuple[int, ...] | None = None
+    try:
+        try:
+            result = wait_status(child.pid, time.monotonic() + timing.run, stopping)
+        except ChildProcessError:
+            result = "ownership_lost"
+            owned = False
+    finally:
+        try:
+            if owned and result != "exited":
+                other_groups, owned = _cancel_own_group(child.pid, timing.term)
+        finally:
+            if owned:
+                owned = signal_unreaped_group(child.pid, signal.SIGKILL)
+            if owned:
+                try:
+                    child.wait(timeout=timing.term)
+                except ChildProcessError:
+                    owned = False
+                except subprocess.TimeoutExpired:
+                    pass
+    extra: dict[str, object] = {}
+    if other_groups:
+        extra["other_groups_left"] = list(other_groups)
+    if not owned:
+        if result == "ownership_lost":
+            return {"status": "ownership_lost", **extra}
+        return {"status": result, "ownership_lost": True, **extra}
+    if result != "exited":
+        return {"status": result, **extra}
+    return {
+        "status": "ok" if child.returncode == 0 else "failed",
+        "exit": child.returncode,
+        **extra,
+    }
 
 
 def run_once(
@@ -128,34 +172,25 @@ def run_once(
         )
     except (OSError, ValueError):
         return {"status": "unavailable"}
+    if own_group_only:
+        return _run_once_own_group(child, timing, stopping)
     result = "interrupted"
     cleanup_complete = True
-    other_groups: tuple[int, ...] | None = None
     try:
         result = wait_status(child.pid, time.monotonic() + timing.run, stopping)
     finally:
         try:
             if result != "exited":
-                if own_group_only:
-                    other_groups = _cancel_own_group(child.pid, timing.term)
-                else:
-                    cleanup_complete = cancel(child.pid, timing.term)
+                cleanup_complete = cancel(child.pid, timing.term)
         finally:
             signal_group(child.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 child.wait(timeout=timing.term)
-    extra: dict[str, object] = {}
-    if other_groups:
-        extra["other_groups_left"] = list(other_groups)
     if not cleanup_complete:
-        return {"status": result, "cleanup_incomplete": True, **extra}
+        return {"status": result, "cleanup_incomplete": True}
     if result != "exited":
-        return {"status": result, **extra}
-    return {
-        "status": "ok" if child.returncode == 0 else "failed",
-        "exit": child.returncode,
-        **extra,
-    }
+        return {"status": result}
+    return {"status": "ok" if child.returncode == 0 else "failed", "exit": child.returncode}
 
 
 @dataclass(frozen=True)
@@ -184,6 +219,7 @@ def _run_serve(target: _ServeTarget, timing: Timing) -> int:
 
     term = signal.signal(signal.SIGTERM, stop)
     interrupt = signal.signal(signal.SIGINT, stop)
+    prev_chld = signal.signal(signal.SIGCHLD, signal.SIG_DFL) if target.exit_with_parent else None
     try:
         next_run = 0.0
         while not stopping():
@@ -216,6 +252,8 @@ def _run_serve(target: _ServeTarget, timing: Timing) -> int:
                 continue
             time.sleep(timing.poll)
     finally:
+        if prev_chld is not None:
+            signal.signal(signal.SIGCHLD, prev_chld)
         signal.signal(signal.SIGTERM, term)
         signal.signal(signal.SIGINT, interrupt)
     return 0

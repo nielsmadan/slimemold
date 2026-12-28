@@ -778,9 +778,9 @@ class _Supervisor:
         self, spawned: tuple[subprocess.Popen[bytes], int | None, int | None]
     ) -> None:
         proc, log_r, status_r = spawned
-        process_group.signal_group(proc.pid, signal.SIGKILL)
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=1.0)
+        if process_group.signal_unreaped_group(proc.pid, signal.SIGKILL):
+            with contextlib.suppress(subprocess.TimeoutExpired, ChildProcessError):
+                proc.wait(timeout=1.0)
         for fd in (log_r, status_r):
             if fd is not None:
                 with contextlib.suppress(KeyError, ValueError):
@@ -847,7 +847,10 @@ class _Supervisor:
             child.pid, read_processes=self._read_processes
         )
         # Signal only the group of our own still-unreaped child; report any other groups left alone.
-        process_group.signal_group(child.pgid, signal.SIGTERM)
+        if not process_group.signal_unreaped_group(child.pid, signal.SIGTERM):
+            child.state = "stopping_kill"
+            child.kill_at_mono = None
+            return
         if others:
             self._emit_event(
                 {
@@ -874,8 +877,8 @@ class _Supervisor:
             )
 
     def _finish_child_cancel(self, child: _RunningChild, _mono: float) -> None:
-        # Child is still unreaped, so child.pgid cannot have been reused.
-        process_group.signal_group(child.pgid, signal.SIGKILL)
+        # Child is still unreaped, so child.pid cannot have been reused.
+        process_group.signal_unreaped_group(child.pid, signal.SIGKILL)
         child.state = "stopping_kill"
         child.kill_at_mono = None
 
@@ -1460,9 +1463,10 @@ class _Supervisor:
 
     def _force_shutdown_kill(self, active: list[_RunningChild], mono: float) -> None:
         for child in active:
-            if child.proc.returncode is None:
-                process_group.signal_group(child.pgid, signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
+            if child.proc.returncode is None and process_group.signal_unreaped_group(
+                child.pid, signal.SIGKILL
+            ):
+                with contextlib.suppress(subprocess.TimeoutExpired, ChildProcessError):
                     child.proc.wait(timeout=0.5)
         now = int(time.time())
         for always in self._always_on:
