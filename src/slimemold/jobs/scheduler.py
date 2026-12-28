@@ -65,7 +65,7 @@ class _TickContext:
     own_pid: Callable[[], int] = os.getpid
     trigger_budget_seconds: float = DEFAULT_TRIGGER_TICK_BUDGET_SECONDS
     monotonic: Callable[[], float] = time.monotonic
-    cached_procs: Callable[[], Mapping[int, Process] | None] | None = None
+    proc_snapshot: store.ProcSnapshot | None = None
 
 
 def _default_spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
@@ -504,10 +504,14 @@ def _safe_proc_table(
     return table if own_pid() in table else None
 
 
+def _ctx_snapshot(ctx: _TickContext) -> store.ProcSnapshot:
+    if ctx.proc_snapshot is not None:
+        return ctx.proc_snapshot
+    return store.ProcSnapshot(_safe_proc_table(ctx.proc_table, ctx.own_pid), time.time())
+
+
 def _ctx_proc_table(ctx: _TickContext) -> Mapping[int, Process] | None:
-    if ctx.cached_procs is not None:
-        return ctx.cached_procs()
-    return _safe_proc_table(ctx.proc_table, ctx.own_pid)
+    return _ctx_snapshot(ctx).table
 
 
 def _prior_block_for_db(
@@ -516,11 +520,11 @@ def _prior_block_for_db(
     *,
     proc_table: Callable[[], Mapping[int, Process]],
     own_pid: Callable[[], int] = os.getpid,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> str | None:
     if not store.has_prior_attempts(db, job_name):
         return None
-    table = cached_table[1] if cached_table is not None else _safe_proc_table(proc_table, own_pid)
+    table = snapshot.table if snapshot is not None else _safe_proc_table(proc_table, own_pid)
     if table is None:
         return store.UNVERIFIED_PRIOR_REASON
     live = store.live_prior_attempt(db, job_name, table)
@@ -534,11 +538,11 @@ def _ctx_prior_block(
     ctx: _TickContext,
     job_name: str,
     *,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> str | None:
     if not store.has_prior_attempts(db, job_name):
         return None
-    table = cached_table[1] if cached_table is not None else _ctx_proc_table(ctx)
+    table = (snapshot or _ctx_snapshot(ctx)).table
     if table is None:
         return store.UNVERIFIED_PRIOR_REASON
     live = store.live_prior_attempt(db, job_name, table)
@@ -659,7 +663,7 @@ def _apply_schedule_tx(  # noqa: PLR0913
     blocked: tuple[str, str] | None,
     *,
     pause_active: bool = False,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> _ScheduleOutcome:
     now_minute = now_int // 60
     with store.job_transaction(ctx.base_dir, initialize=True) as db:
@@ -691,7 +695,7 @@ def _apply_schedule_tx(  # noqa: PLR0913
             )
             return _ScheduleOutcome(tuple(missed), skipped, None, None)
         if not pause_active:
-            prior_reason = _ctx_prior_block(db, ctx, job.name, cached_table=cached_table)
+            prior_reason = _ctx_prior_block(db, ctx, job.name, snapshot=snapshot)
             if prior_reason is not None:
                 skipped = store.record_slot_event(
                     db,
@@ -787,7 +791,7 @@ def _advance_schedule(
     _, preview_candidate = _candidate_plan(cron, prior, now_minute, ctx.localtime)
     blocked: tuple[str, str] | None = None
     checked_availability = False
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None
+    snapshot: store.ProcSnapshot | None = None
     prior_blocked = False
     if pause_reason is not None:
         blocked = ("deferred", pause_reason)
@@ -795,11 +799,9 @@ def _advance_schedule(
         blocked = ("deferred", "waiting for availability check after prior run exited")
     elif preview_candidate is not None:
         if has_prior:
-            cached_table = (True, _ctx_proc_table(ctx))
+            snapshot = _ctx_snapshot(ctx)
             with store.job_transaction(ctx.base_dir, initialize=False, read_only=True) as db:
-                prior_blocked = (
-                    _ctx_prior_block(db, ctx, job.name, cached_table=cached_table) is not None
-                )
+                prior_blocked = _ctx_prior_block(db, ctx, job.name, snapshot=snapshot) is not None
         if not prior_blocked:
             checked_availability = True
             blocked = ctx.availability(
@@ -814,7 +816,7 @@ def _advance_schedule(
         now_int,
         blocked,
         pause_active=pause_reason is not None,
-        cached_table=cached_table,
+        snapshot=snapshot,
     )
     events = [_record_missed_event(ctx, missed, now_int) for missed in outcome.missed]
     if outcome.skipped is not None:
@@ -916,7 +918,7 @@ def _create_item_run(  # noqa: PLR0913, PLR0917
     item: Mapping[str, object],
     project: str | None,
     now_int: int,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> JobRun | None:
     item_id = str(item["id"])
     run_id = uuid.uuid4().hex
@@ -931,7 +933,7 @@ def _create_item_run(  # noqa: PLR0913, PLR0917
                 len(store.active_runs_for_job(db, job.name, include_result_text=False)) < at_once
                 and not store.item_in_active_run(db, job.name, item_id)
                 and not store.handed_over_items(db, job.name, [item_id])
-                and _item_prior_block(db, ctx, job.name, item_id, cached_table=cached_table) is None
+                and _item_prior_block(db, ctx, job.name, item_id, snapshot=snapshot) is None
             ):
                 started = store.create_run(
                     db,
@@ -966,7 +968,7 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
     items: Sequence[dict[str, object]],
     now: float,
     pause_reason: str | None,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None,
+    snapshot: store.ProcSnapshot | None,
 ) -> list[dict[str, object]]:
     now_int = int(now)
     at_once = trigger.at_once
@@ -990,10 +992,7 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
         # blocked project never keep later items of open projects from starting.
         candidates: list[tuple[Mapping[str, object], str | None]] = []
         for item, project in accepted:
-            if (
-                _item_prior_block(db, ctx, job.name, str(item["id"]), cached_table=cached_table)
-                is not None
-            ):
+            if _item_prior_block(db, ctx, job.name, str(item["id"]), snapshot=snapshot) is not None:
                 continue
             candidates.append((item, project))
     for rejection in rejected:
@@ -1061,7 +1060,7 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
         }
         events.append(_emit_blocked_event(ctx, "job-trigger", payload))
     for item, item_project in startable:
-        started = _create_item_run(ctx, job, trigger, item, item_project, now_int, cached_table)
+        started = _create_item_run(ctx, job, trigger, item, item_project, now_int, snapshot)
         if started is not None:
             events.append(_spawn_new_run(ctx, started, now_int))
     return events
@@ -1142,7 +1141,7 @@ def _trigger_precheck(
     job: JobDefinition,
     trigger: TriggerConfig,
     now_int: int,
-) -> tuple[bool, tuple[bool, Mapping[int, Process] | None] | None]:
+) -> tuple[bool, store.ProcSnapshot | None]:
     last_checked_at = 0
     blocked = False
     has_prior = False
@@ -1164,14 +1163,14 @@ def _trigger_precheck(
                     has_prior = store.has_prior_attempts(db, job.name)
     if now_int - last_checked_at < trigger.every_minutes * 60 or blocked:
         return False, None
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None
-    if ctx.apply and has_prior:
-        cached_table = (True, _ctx_proc_table(ctx))
-        if trigger.at_once is None:
+    snapshot: store.ProcSnapshot | None = None
+    if ctx.apply:
+        snapshot = _ctx_snapshot(ctx)
+        if has_prior and trigger.at_once is None:
             with store.job_transaction(ctx.base_dir, initialize=False, read_only=True) as db:
-                if _ctx_prior_block(db, ctx, job.name, cached_table=cached_table) is not None:
+                if _ctx_prior_block(db, ctx, job.name, snapshot=snapshot) is not None:
                     return False, None
-    return True, cached_table
+    return True, snapshot
 
 
 def _item_prior_block(
@@ -1180,14 +1179,16 @@ def _item_prior_block(
     job_name: str,
     item_id: str,
     *,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> str | None:
     if not store.run_carries_item(db, job_name, item_id):
         return None
-    table = cached_table[1] if cached_table is not None else _ctx_proc_table(ctx)
-    if table is None:
+    evidence = snapshot if snapshot is not None else _ctx_snapshot(ctx)
+    if evidence.table is None:
         return store.UNVERIFIED_PRIOR_REASON
-    live = store.live_prior_attempt_for_item(db, job_name, item_id, table)
+    if store.prior_attempt_newer_than(db, job_name, item_id, evidence.taken_at):
+        return "item's prior run is newer than this tick's process snapshot"
+    live = store.live_prior_attempt_for_item(db, job_name, item_id, evidence.table)
     if live is not None:
         return store.live_prior_reason(*live)
     return None
@@ -1203,7 +1204,7 @@ def _advance_trigger(  # noqa: PLR0913, PLR0911
     timeout_seconds: float = triggers.DEFAULT_TIMEOUT_SECONDS,
 ) -> list[dict[str, object]]:
     now_int = int(now)
-    ready, cached_table = _trigger_precheck(ctx, job, trigger, now_int)
+    ready, snapshot = _trigger_precheck(ctx, job, trigger, now_int)
     if not ready:
         return []
     if not ctx.apply:
@@ -1219,13 +1220,13 @@ def _advance_trigger(  # noqa: PLR0913, PLR0911
     if items is None:
         return err_events
     if trigger.at_once is not None:
-        return _advance_trigger_at_once(ctx, job, trigger, items, now, pause_reason, cached_table)
+        return _advance_trigger_at_once(ctx, job, trigger, items, now, pause_reason, snapshot)
 
     item_ids = [str(item["id"]) for item in items]
     with store.job_transaction(ctx.base_dir, initialize=True) as db:
         if (
             store.active_run(db, job.name, include_result_text=False) is not None
-            or _ctx_prior_block(db, ctx, job.name, cached_table=cached_table) is not None
+            or _ctx_prior_block(db, ctx, job.name, snapshot=snapshot) is not None
         ):
             return []
         store.save_trigger_state(db, TriggerState(job.name, now_int, None, None))
@@ -1377,14 +1378,14 @@ def _run_jobs_unlocked(
     current_now: float,
     start_decision: Callable[[], service_policy.StartDecision],
 ) -> list[dict[str, object]]:
-    snapshot_cache: list[Mapping[int, Process] | None] = []
-
-    def _cached_safe_procs() -> Mapping[int, Process] | None:
-        if not snapshot_cache:
-            snapshot_cache.append(_safe_proc_table(ctx.proc_table, ctx.own_pid))
-        return snapshot_cache[0]
-
-    ctx = replace(ctx, cached_procs=_cached_safe_procs)
+    # One eager snapshot per tick: every prior-process judgement in the tick,
+    # inside or outside a transaction, uses the same evidence and its stamp.
+    ctx = replace(
+        ctx,
+        proc_snapshot=store.ProcSnapshot(
+            _safe_proc_table(ctx.proc_table, ctx.own_pid), current_now
+        ),
+    )
     now_int = int(current_now)
     events = _handle_definition_errors(ctx, loaded.errors, tuple(loaded.jobs), now_int)
     pause_reason: str | None = None

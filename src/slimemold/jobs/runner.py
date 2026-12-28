@@ -1289,11 +1289,11 @@ def _live_prior_block(
     db: sqlite3.Connection,
     config: RunnerConfig,
     job_name: str,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None,
+    snapshot: store.ProcSnapshot | None,
     *,
     item_id: str | None,
 ) -> str | None:
-    table = cached_table[1] if cached_table is not None else _safe_processes(config)
+    table = snapshot.table if snapshot is not None else _safe_processes(config)
     if table is None:
         return store.UNVERIFIED_PRIOR_REASON
     live = (
@@ -1312,24 +1312,37 @@ def _check_prior_start_block(
     config: RunnerConfig,
     *,
     item_key: str = "",
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
 ) -> str | None:
     if item_key:
         if not store.run_carries_item(db, job_name, item_key):
             return None
-        return _live_prior_block(db, config, job_name, cached_table, item_id=item_key)
+        return _live_prior_block(db, config, job_name, snapshot, item_id=item_key)
     if not store.has_prior_attempts(db, job_name):
         return None
-    return _live_prior_block(db, config, job_name, cached_table, item_id=None)
+    return _live_prior_block(db, config, job_name, snapshot, item_id=None)
 
 
-def _busy_error(db: sqlite3.Connection, job: JobDefinition, item_key: str) -> str | None:
+def _busy_error(  # noqa: PLR0911
+    db: sqlite3.Connection,
+    job: JobDefinition,
+    item_key: str,
+    *,
+    snapshot: store.ProcSnapshot | None = None,
+) -> str | None:
     if job.trigger is not None and job.trigger.at_once is not None:
         if item_key:
             if store.item_in_active_run(db, job.name, item_key):
                 return f"item {item_key!r} of job {job.name!r} already has an active run"
             if store.handed_over_items(db, job.name, [item_key]):
                 return f"item {item_key!r} of job {job.name!r} has already been handed over"
+            if snapshot is not None and store.prior_attempt_newer_than(
+                db, job.name, item_key, snapshot.taken_at
+            ):
+                return (
+                    f"item {item_key!r} of job {job.name!r} has a prior attempt newer than "
+                    "this command's process snapshot"
+                )
         if len(store.active_runs_for_job(db, job.name, include_result_text=False)) >= (
             job.trigger.at_once
         ):
@@ -1391,22 +1404,23 @@ def _preflight_prior_block(  # noqa: PLR0913
     run_id: str,
     config: RunnerConfig,
     item_key: str = "",
-) -> tuple[JobRun | None, tuple[bool, Mapping[int, Process] | None] | None]:
+    snapshot: store.ProcSnapshot | None = None,
+) -> tuple[JobRun | None, store.ProcSnapshot | None]:
     with transaction(base_dir, initialize=False, read_only=True) as db:
-        if (busy := _busy_error(db, job, item_key)) is not None:
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
             raise store.JobBusyError(busy)
         has_prior = store.has_prior_attempts(db, job.name)
     if not has_prior:
         return None, None
-    cached_table: tuple[bool, Mapping[int, Process] | None] = (True, _safe_processes(config))
+    snapshot = store.ProcSnapshot(_safe_processes(config), config.clock())
     with transaction(base_dir, initialize=False, read_only=True) as db:
-        if (busy := _busy_error(db, job, item_key)) is not None:
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
             raise store.JobBusyError(busy)
         skip_reason = _check_prior_start_block(
-            db, job.name, config, item_key=item_key, cached_table=cached_table
+            db, job.name, config, item_key=item_key, snapshot=snapshot
         )
     if skip_reason is None:
-        return None, cached_table
+        return None, snapshot
     with store.job_transaction(base_dir, initialize=True) as db:
         if (busy := _busy_error(db, job, item_key)) is not None:
             raise store.JobBusyError(busy)
@@ -1421,7 +1435,7 @@ def _preflight_prior_block(  # noqa: PLR0913
                 run_id=run_id,
                 item_key=item_key,
             ),
-            cached_table,
+            snapshot,
         )
 
 
@@ -1438,16 +1452,16 @@ def _create_or_skip_run(  # noqa: PLR0913
     watcher: tuple[int, int],
     choose: Callable[[str | None], Choice],
     config: RunnerConfig,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
     item_key: str = "",
     project: str | None = None,
 ) -> tuple[JobRun, store.CreatedAttempt | None]:
     with store.job_transaction(base_dir, initialize=True) as db:
-        if (busy := _busy_error(db, job, item_key)) is not None:
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
             raise store.JobBusyError(busy)
         if (
             skip_reason := _check_prior_start_block(
-                db, job.name, config, item_key=item_key, cached_table=cached_table
+                db, job.name, config, item_key=item_key, snapshot=snapshot
             )
         ) is not None:
             return (
@@ -1532,9 +1546,9 @@ def run_job(  # noqa: PLR0913
     now = config.clock()
     run_id = uuid.uuid4().hex
     db_exists = (base_dir / dispatch.NAME).exists(follow_symlinks=False)
-    cached_table: tuple[bool, Mapping[int, Process] | None] = (True, watcher_table)
+    snapshot: store.ProcSnapshot = store.ProcSnapshot(watcher_table, now)
     if db_exists:
-        skipped, preflight_table = _preflight_prior_block(
+        skipped, preflight_snapshot = _preflight_prior_block(
             base_dir,
             job,
             source=source,
@@ -1543,11 +1557,12 @@ def run_job(  # noqa: PLR0913
             run_id=run_id,
             config=config,
             item_key=item_key,
+            snapshot=snapshot,
         )
         if skipped is not None:
             return _emit_skipped_run(ctx, skipped)
-        if preflight_table is not None:
-            cached_table = preflight_table
+        if preflight_snapshot is not None:
+            snapshot = preflight_snapshot
     choose = _make_selector(
         base_dir, config_home, job, now, env=env, config=config, project=item_project
     )
@@ -1574,7 +1589,7 @@ def run_job(  # noqa: PLR0913
             watcher=watcher,
             choose=_choose,
             config=config,
-            cached_table=cached_table,
+            snapshot=snapshot,
             item_key=item_key,
             project=item_project,
         )

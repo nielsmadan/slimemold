@@ -188,6 +188,14 @@ class JobBusyError(ValueError):
 
 
 @dataclass(frozen=True)
+class ProcSnapshot:
+    """A process table together with the tick or command time it was taken at."""
+
+    table: Mapping[int, Process] | None
+    taken_at: float
+
+
+@dataclass(frozen=True)
 class JobRun:
     run_id: str
     job: str
@@ -953,6 +961,30 @@ def live_prior_attempt_for_item(
     if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
         return None
     return _scan_live_prior(db, job, table, item_id=item_id)
+
+
+def prior_attempt_newer_than(
+    db: sqlite3.Connection, job: str, item_id: str, taken_at: float
+) -> bool:
+    """Whether an attempt carrying the item was recorded after the snapshot.
+
+    A process table only proves liveness for processes that existed when it
+    was taken; an attempt newer than the snapshot is evidence the table
+    cannot judge, so the caller leaves the item for the next look.
+    """
+    if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
+        return False
+    has_ownership = attempt_members.has_ownership_tables(db)
+    has_roots = table_exists(db, "attempt_roots")
+    has_wrappers = table_exists(db, "attempt_sandbox_wrappers")
+    for run_id, attempt_id in _prior_candidates(db, job):
+        run = get_run(db, run_id)
+        if run is None or not _run_carries_item(run, item_id):
+            continue
+        generations = _attempt_generations(db, attempt_id, has_ownership, has_roots, has_wrappers)
+        if any(started_at > taken_at for _pid, started_at in generations):
+            return True
+    return False
 
 
 def live_prior_reason(prev_run_id: str, prev_attempt_id: str, pids: Sequence[int]) -> str:
