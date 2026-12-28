@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from slimemold.diagnostics.alerts import counted
 from slimemold.diagnostics.health import INTERVAL
-from slimemold.reviews import github, poll, pull_list, work
+from slimemold.reviews import github, poll, pull_list, waiting_answers, work
 from slimemold.reviews.poll import Settings, load_settings
 from slimemold.runtime.files import read_file, replace_file
 
@@ -43,7 +43,7 @@ SNOOZE_MAX_DAYS = 7
 SNOOZE_MAX_SECONDS = SNOOZE_MAX_DAYS * 24 * HOUR
 LOCK_WAIT = 5.0
 PULL, TASK, WAIT = "pull", "task", "wait"
-NEEDS = frozenset(("decision", "action", "parked"))
+NEEDS = frozenset(("decision", "action", "parked", "confirm"))
 
 NOT_CONFIGURED = "The GitHub poll is not configured, so nothing is collected."
 BAD_POLL_CONFIG = "The poll's config could not be read."
@@ -68,6 +68,8 @@ class Item:
     owner: str | None = None
     since: str | None = None
     reason: str | None = None
+    asked_by: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +166,8 @@ def task_items(
             row.owner,
             since.get(row.task.key) or moment(now),
             row.task.hold_reason,
+            row.asked_by,
+            row.detail,
         )
         for row, found_kind in selected
     )
@@ -190,13 +194,23 @@ def read_tasks(config_dir: Path, env: Mapping[str, str], now: int) -> TaskRead:
     return TaskRead(now, found.value, wanted)
 
 
-def tasks_part(read: TaskRead, before: Part) -> Part:
+def tasks_part(
+    read: TaskRead, before: Part, answers: waiting_answers.Answers | None = None
+) -> Part:
     if read.failed:
         return replace(before, problems=(TASKS_UNREAD,))
     if read.found is None:
         return Part(read_at=read.at)
     problems = (NAMES_UNREAD,) if read.wanted is None else ()
     items, needs = task_items(read.found, read.wanted, before.items, read.at)
+    if answers:
+        # A writer may have removed the tag before its reply was lost.
+        pending = {a.key for a in answers.values() if a.written_at is None}
+        missing = pending - {item.key for item in items}
+        for item in before.items:
+            if item.key in missing and before.needs.get(item.key) == "confirm":
+                items += (item,)
+                needs[item.key] = "confirm"
     return Part(items, read.at, problems, needs)
 
 
@@ -632,8 +646,16 @@ def without_snooze(
     return tuple(kept), removed
 
 
+def item_data(item: Item) -> dict[str, object]:
+    data = asdict(item)
+    for name in ("asked_by", "detail"):
+        if data[name] is None:
+            del data[name]
+    return data
+
+
 def item_dict(item: Item, task_needs: Mapping[str, str]) -> dict[str, object]:
-    return {**asdict(item), "needs": None if item.kind == PULL else task_needs.get(item.key)}
+    return {**item_data(item), "needs": None if item.kind == PULL else task_needs.get(item.key)}
 
 
 def snoozed_entry(
@@ -710,7 +732,7 @@ def part_from(data: object) -> Part:
     texts = [
         value
         for item in items
-        for value in (item.url, item.owner, item.since, item.reason)
+        for value in (item.url, item.owner, item.since, item.reason, item.asked_by, item.detail)
         if value is not None
     ]
     if (
@@ -783,7 +805,7 @@ def load(path: Path) -> Stored | None:
 
 def part_dict(part: Part) -> dict[str, object]:
     return {
-        "items": [asdict(item) for item in part.items],
+        "items": [item_data(item) for item in part.items],
         "read_at": part.read_at,
         "problems": list(part.problems),
     }
@@ -892,6 +914,14 @@ def save_snoozes(path: Path, snoozes: Sequence[Snooze]) -> None:
     replace_file(path, json.dumps(payload) + "\n", durable=True)
 
 
+def visible(stored: Stored, answers: waiting_answers.Answers) -> Stored:
+    hidden = waiting_answers.hidden(answers, stored.tasks_started_at)
+    if not hidden:
+        return stored
+    tasks = replace(stored.tasks, items=tuple(i for i in stored.tasks.items if i.key not in hidden))
+    return replace(stored, tasks=tasks)
+
+
 def current(poll_config: Path, state: Path, now: int) -> dict[str, object] | None:
     try:
         settings = load_settings(poll_config)
@@ -900,6 +930,8 @@ def current(poll_config: Path, state: Path, now: int) -> dict[str, object] | Non
     if settings is None:
         return None
     try:
+        # Poll saves the new list before pruning answers that hide the previous one.
+        answers = waiting_answers.load(state)
         stored = load(state / NAME)
     except (OSError, ValueError):
         return incomplete(UNREADABLE)
@@ -909,4 +941,4 @@ def current(poll_config: Path, state: Path, now: int) -> dict[str, object] | Non
         snoozes: tuple[Snooze, ...] | None = load_snoozes(state / SNOOZES)
     except (OSError, ValueError):
         snoozes = None
-    return document(stored, now, snoozes)
+    return document(visible(stored, answers), now, snoozes)

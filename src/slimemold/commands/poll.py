@@ -14,6 +14,7 @@ from typing import Any
 from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
 from slimemold.commands import spores as _spores
+from slimemold.commands import waiting_answer
 from slimemold.config import recipient_list, service_policy
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import (
@@ -35,6 +36,7 @@ from slimemold.reviews import (
     task_list,
     updates,
     waiting,
+    waiting_answers,
 )
 from slimemold.reviews import poll as _poll_model
 from slimemold.reviews.github import TIMEOUT as GITHUB_TIMEOUT
@@ -383,6 +385,7 @@ def run_poll_job(
     waiting_failed = waiting_round(
         config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
+    waiting_answer.retry(config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS)
     idle_failed = _poll_rounds.run_idle_round(
         config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
@@ -702,18 +705,26 @@ def collect_waiting(
             if started_at is None
             else started_between(started_at, before.collected_at, saved_at) or started_at
         )
+        recorded_answers = waiting_answers.load(paths.state_dir)
+        before = waiting.visible(before, recorded_answers)
         stored = waiting.Stored(
             settings.maintainer,
             search,
             listed,
-            before.tasks if keep_tasks else waiting.tasks_part(task_read, before.tasks),
+            before.tasks
+            if keep_tasks
+            else waiting.tasks_part(task_read, before.tasks, recorded_answers),
             next_collected_at,
             gone,
             before.search_started_at if keep_search or search_failed else search_started_at,
             before.tasks_started_at if keep_tasks or task_read.failed else tasks_started_at,
         )
         waiting.save(path, stored)
-        clean_waiting_snoozes(paths.state_dir / waiting.SNOOZES, stored, now, sink)
+        if not keep_tasks and not task_read.failed:
+            waiting_answers.prune(paths.state_dir, recorded_answers, stored.tasks_started_at)
+        clean_waiting_snoozes(
+            paths.state_dir / waiting.SNOOZES, waiting.visible(stored, recorded_answers), now, sink
+        )
     return bad
 
 

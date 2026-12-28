@@ -2281,6 +2281,11 @@ blocked_states = ["blocked", "waiting"]
 maintainer_tag = "for-maintainer"
 decision_tag = "needs-decision"
 parked_tag = "on-hold"
+confirm_tag = "try-it"
+asked_by_field = "requester"
+detail_field = "instructions"
+answer_command = ["/usr/local/bin/team-answer"]
+answer_fallback = "lead-a"
 stale_after_days = 5
 extra_owners = ["liaison"]
 
@@ -2288,7 +2293,7 @@ extra_owners = ["liaison"]
 widgets = "lead-a"
 ```
 
-Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag` and `parked_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag` or `parked_tag` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
+Only `list_command` is required. `owner_field`, `hold_field`, `link_field` and `step_field` name members of a task's `fields`. Without one, every task is unowned, has no hold reason, has no link or has no step. `decision_tag`, `parked_tag` and `confirm_tag` name optional tags in a task's `tags` that classify what a waiting task needs from the maintainer (`needs` in [`waiting_for_maintainer`](#what-waits-for-the-maintainer)). `asked_by_field` and `detail_field` name fields for [trial answers](#answering-a-trial). `answer_command` and `answer_fallback` configure how to record them. `extra_owners` lists names, in the form of agent names, that own tasks or have a session without being agents of the sync config. `[projects]` maps task project names (non-empty, single-spaced, printable text of at most 140 characters) to their owner (in the form of an agent name), in the order they appear in `work --json`'s top-level `projects` list. A key this list does not name, or a word in both state lists, makes the file unreadable. Builds before `link_field`, `step_field`, `[projects]`, `decision_tag` or `parked_tag` therefore cannot read a file that has them: add a key after deploying a build that knows it, and remove it before rolling back.
 
 The command runs directly with closed stdin, only `PATH`, `HOME` and `LANG`, five seconds, at most 1 MiB of output and 5,000 rows. It prints one JSON object whose `schema_version` is the integer 1:
 
@@ -2329,7 +2334,7 @@ Items are ordered oldest first, and one without a time comes last. `key` is uniq
 | `task` | A task with `maintainer_tag` in the [task source](#task-source), in any state its command lists | when the clock first saw it waiting |
 | `wait` | A task in one of `blocked_states`, without that tag, whose hold reason contains one of the maintainer's names | when the clock first saw it waiting |
 
-`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. `needs` is present on every item, including in `snoozed`: always `null` for pull requests, and `null` everywhere when neither `decision_tag` nor `parked_tag` is configured in `work.toml`. When at least one of those keys is configured, `task` and `wait` items carry `"parked"` if the task has `parked_tag` (which wins if both tags are present), else `"decision"` if it has `decision_tag`, else `"action"`. A changed tag appears after the next poll or `waiting collect`. A task whose link is a pull request already in the list is left out.
+`owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. `needs` is present on every item, including in `snoozed`: always `null` for pull requests, and `null` everywhere when none of `decision_tag`, `parked_tag` and `confirm_tag` is configured in `work.toml`. When at least one of those keys is configured, `task` and `wait` items carry `"parked"` if the task has `parked_tag`, else `"decision"` if it has `decision_tag`, else `"confirm"` if it has `confirm_tag`, else `"action"`. A changed tag appears after the next poll or `waiting collect`. A task whose link is a pull request already in the list is left out.
 
 Every item of kind `task`, in `items` and in `snoozed`, also has `pull_state`: the state in the [pull request list](#pull-request-list) of the pull request its `url` names, or `null` when it has no url or the list holds no row for it, as for a task's `link` under [owners](#owners).
 
@@ -2404,7 +2409,38 @@ Both commands accept `--as-clock`, `--config` and `--state-dir`, share `waiting.
 
 Snoozes are stored in `waiting-snoozes.json` in the clock state directory, apart from `waiting.json`. Active snoozes move from `items` into `snoozed` (each entry carrying the item's fields plus `until` and `snoozed_at`), after tasks linked to a listed pull request have already been hidden. A snooze ends by itself when `until` has passed, when the item's `since` or `reason` has changed, or when the item has left the list; changes and departures are judged only on parts that were read in full, so a failed or cut read never ends a snooze. `slimemold poll --apply` clears ended snoozes from `waiting-snoozes.json`, while `work` and the digest only judge and never write. Each snooze, undo and automatic end (`expired`, `changed`, `left`) is recorded in run history. If `waiting-snoozes.json` cannot be read, `work --json` keeps all items in `items`, leaves `snoozed` empty, adds a problem and sets `complete` to `false`. Damaged JSON is treated as empty by `snooze`, `unsnooze` and the poll and replaced on the next write; a newer version or an unopenable file is left untouched and returns `error`.
 
-To go back to an older build there is nothing to remove or change: it ignores the extra fields in `waiting.json`, `pulls.json` is unchanged, and an older build opens none of `waiting.toml`, `waiting-snoozes.json` or `waiting-requests`. A digest saved before the change is sent with the text it has.
+### Answering a trial
+
+An answer records only whether something worked and never grants approval. On a waiting task with `needs: "confirm"`, `asked_by` names the agent who requested the trial and `detail` describes what to try. The list includes each field when available, also in `snoozed`. The requester must be an agent name. The detail is plain text with whitespace collapsed and at most 1,000 characters, including an ellipsis if shortened.
+
+```sh
+slimemold waiting answer P-12 --confirm
+slimemold waiting answer P-13 --error < feedback.txt
+```
+
+The command accepts the same `--as-clock`, `--config` and `--state-dir` options as `waiting snooze`. Give it optional UTF-8 text on stdin, up to 4,096 bytes. An empty stream or a terminal gives an empty string. Slime Mold keeps the text out of arguments, output, logs, messages and run history.
+
+The command prints one JSON object with `event: "waiting-answer"`, `key`, `at` in Unix seconds and `status`.
+
+- Exit 0 with `"answered"` includes the answer `id` and `outcome`. The item disappears from both lists immediately. The next task read replaces the stored list. A read that started before the answer finished cannot restore the item. Mark the task again for a new trial.
+- Exit 1 with `"refused"` includes a `reason` and runs no writer. The reasons are `unknown-key`, `not-confirm`, `list-unavailable`, `no-answer-command`, `text-too-long`, `invalid-utf8` and `answer-pending`.
+- Exit 1 with `"error"` includes an `error` for a failed read, write or command. Exit 2 indicates incorrect arguments.
+
+Slime Mold saves the answer in the private `waiting-answers.json` in the clock state directory under `waiting.lock` before running `answer_command`. The writer runs directly with only `PATH`, `HOME` and `LANG`, has five seconds and receives one JSON object on stdin. Its stdout and stderr are discarded.
+
+```json
+{"schema_version": 1, "id": "358e39ea15c74ef092b588339c7b472d", "key": "P-13",
+ "outcome": "error", "at": "2026-12-26T08:00:00Z", "text": "The window stayed closed.",
+ "asked_by": "lead-a"}
+```
+
+The writer must record the outcome and text in the task, then close it on `confirm` or remove the waiting and trial tags and hand it to `asked_by` on `error`. Both outcomes must take the task off the waiting list. The error payload uses `answer_fallback` when the task names nobody, or `null` when neither is available. The writer must handle that case according to the task source's routing rules. The confirm payload omits `asked_by`. Exit 0 only after all changes are durable. Record the ID with the changes and return 0 without repeating them for an ID already written.
+
+After failure or timeout, the item stays available and Slime Mold keeps the text. Repeat the same outcome and text to reuse the ID and timestamp. A different answer is refused because the first write may have succeeded before the reply was lost. Slime Mold deletes the saved text on success.
+
+An error also requests one ordinary Callboard direct message with the key and outcome, which can wake a stopped agent. The result's `notification` is `sent` when Callboard stored it, `no-recipient` when nobody was named, or `pending` or a reason such as `recipient-removed` when delivery must wait. Only agents on the [recipient list](#the-recipient-list) may receive it. A failed send leaves the answer recorded. `poll --apply` retries the message, searching the original sender’s conversation for the answer ID after an uncertain send. If the sender changes, delivery waits for a poll by the original sender and reports `sender-changed`. Use `--as-clock` for both the answer and the poll when running as the clock.
+
+Before going back to a build without trial answers, finish any pending writes and remove `confirm_tag`, `asked_by_field`, `detail_field`, `answer_command` and `answer_fallback` from `work.toml`. The older build also needs a fresh waiting list without `"confirm"` or its fields. It ignores `waiting-answers.json`.
 
 ## At the terminal
 
@@ -2422,6 +2458,7 @@ slimemold waiting refresh  # ask for a fresh waiting list and wait for the resul
 slimemold waiting collect  # rebuild the waiting list from GitHub and the task source
 slimemold waiting snooze owner/project#12 --until 2026-12-26T08:00:00Z  # put off a waiting item
 slimemold waiting unsnooze owner/project#12  # bring back a snoozed waiting item
+slimemold waiting answer P-12 --confirm  # record a successful trial
 ```
 
 `sessions` lists every configured agent in name order, then the other live sessions it can verify on this machine. A managed agent's session is the one Bellhop has bound to its name. What it is doing comes from [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), which must be on `PATH` (`hooklinesinker sessions --json`, protocol 1), matched on the harness and the session ID together. A report that names a tmux pane counts only when it is the bound pane on the bound tmux server; when no single report is left, the state is `unknown`.

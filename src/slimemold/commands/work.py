@@ -12,9 +12,10 @@ from pathlib import Path
 
 from slimemold.commands import common as _common
 from slimemold.commands import poll as _poll
+from slimemold.commands import waiting_answer
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import lock as alerts_lock
-from slimemold.reviews import waiting, waiting_serve, work
+from slimemold.reviews import waiting, waiting_answers, waiting_serve, work
 from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.runtime.events import STDOUT, Sink, printable, stamp
 from slimemold.runtime.layout import load_agents
@@ -52,6 +53,11 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
     unsnooze = actions.add_parser("unsnooze", help="bring back a snoozed item")
     unsnooze.add_argument("key", help="item key from the waiting list")
+    answer = actions.add_parser("answer", help="record a trial outcome with optional text on stdin")
+    answer.add_argument("key", help="item key from the waiting list")
+    outcome = answer.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--confirm", action="store_const", const="confirm", dest="outcome")
+    outcome.add_argument("--error", action="store_const", const="error", dest="outcome")
     refresh = actions.add_parser(
         "refresh", help="request a fresh waiting list and wait for the result"
     )
@@ -60,7 +66,7 @@ def add_waiting(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     )
     serve = actions.add_parser("serve", help="run a collector command when a refresh is requested")
     serve.add_argument("collector", nargs=argparse.REMAINDER, help="-- <command> [args...]")
-    for command in (snooze, unsnooze, refresh, collect, serve):
+    for command in (snooze, unsnooze, answer, refresh, collect, serve):
         command.add_argument(
             "--as-clock", action="store_true", help="use the clock's own config and state"
         )
@@ -128,7 +134,7 @@ def apply_waiting_snooze(
             settings, stored = None, None
         if settings is None or stored is None or stored.maintainer != settings.maintainer:
             return "list-unavailable"
-        item = waiting.find_item(stored, key)
+        item = waiting.find_item(waiting.visible(stored, waiting_answers.load(state)), key)
         if item is None:
             return "unknown-key"
         try:
@@ -387,6 +393,7 @@ def run_waiting(args: argparse.Namespace) -> int:
     commands = {
         "snooze": run_waiting_snooze,
         "unsnooze": run_waiting_unsnooze,
+        "answer": waiting_answer.run,
         "refresh": run_waiting_refresh,
         "collect": run_waiting_collect,
         "serve": run_waiting_serve,
