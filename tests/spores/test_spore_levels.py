@@ -13,7 +13,7 @@ from slimemold.commands import common as cli_common
 from slimemold.providers import pace, pace_config, provider_record
 from slimemold.providers.pace import Standing
 from slimemold.providers.provider_record import Outage
-from slimemold.spores import spore_levels
+from slimemold.spores import spore_levels, spore_policy
 from slimemold.spores.dispatch import NAME, Choice, LevelRequest, record_dispatch
 
 NOW = int(datetime(2026, 8, 1, 4, 0, tzinfo=UTC).timestamp())
@@ -221,6 +221,104 @@ def test_legacy_replay_and_new_profile_refusal(
     assert json.loads(capsys.readouterr().out)["profile"] == "maple"
     assert dispatch(fleet, "new", "--profile", "maple") == 1
     assert "--level" in capsys.readouterr().err
+
+
+def test_policy_filters_before_pacing_and_rechecks_replays(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    spores = fleet / "agents/spores"
+    (spores / "projects.toml").write_text('[projects]\nwidgets="client"\n')
+    profiles = spores / "profiles.toml"
+    original = profiles.read_text()
+    profiles.write_text(original.replace("[oak]", "[oak]\ntrains_on_requests=false"))
+    figures["openai"] = figure("openai", 10)
+    figures["google"] = figure("google", 40)
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "oak"
+    profiles.write_text(original.replace("[maple]", "[maple]\ntrains_on_requests=false"))
+    assert dispatch(fleet, "one", "--level", "mid") == 1
+    assert "oak trains on requests" in capsys.readouterr().err
+    assert dispatch(fleet, "two", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "maple"
+
+
+def test_policy_uses_previous_subscription_before_checking_sandbox(
+    fleet: Path, figures: dict[str, Standing], capsys: pytest.CaptureFixture[str]
+) -> None:
+    spores = fleet / "agents/spores"
+    (spores / "projects.toml").write_text("[projects]\n")
+    profiles = spores / "profiles.toml"
+    profiles.write_text(
+        profiles.read_text().replace('effort="medium"', 'effort="medium"\ntrains_on_requests=false')
+    )
+    (spores / "levels.toml").write_text(LEVELS + '\n[first]\nopenai="oak"\n')
+    config = fleet / "config/slimemold/config.toml"
+    config.write_text('launcher_file="launcher.toml"\n' + config.read_text())
+    config.with_name("launcher.toml").write_text(
+        '[spore_sandbox]\nroot="/checkouts"\n[spore_sandbox.profiles]\n'
+        'maple=["/bin/example", "{workdir}"]\n'
+    )
+    figures["openai"] = figure("openai", 22)
+    figures["google"] = figure("google", 25)
+    assert dispatch(fleet, "one", "--level", "first") == 0
+    capsys.readouterr()
+    assert dispatch(fleet, "two", "--level", "mid") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["profile"] == "oak"
+    assert result["reason"] == "last choice within 5 points"
+
+
+def test_policy_rechecks_saved_profile_even_after_level_is_removed(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    spores = fleet / "agents/spores"
+    projects = spores / "projects.toml"
+    projects.write_text('allow_own_private=true\n[projects]\nwidgets="own_private"\n')
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    receipt = capsys.readouterr().out
+    (spores / "levels.toml").unlink()
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    assert capsys.readouterr().out == receipt
+    projects.write_text('[projects]\nwidgets="own_private"\n')
+    assert dispatch(fleet, "one", "--level", "mid") == 1
+    assert "own private code requires" in capsys.readouterr().err
+    assert dispatch(fleet, "two", "--level", "mid") == 1
+    assert "requires spores/levels.toml" in capsys.readouterr().err
+
+
+def test_policy_refusal_is_not_a_pacing_hold(
+    fleet: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (fleet / "agents/spores/projects.toml").write_text("")
+    assert dispatch(fleet, "one", "--level", "mid", "--priority", "high") == 1
+    error = capsys.readouterr().err
+    assert "client code" in error and all(name in error for name in PROFILES.values())
+    assert not (fleet / "clock" / NAME).exists()
+
+
+def test_unverified_public_repository_drops_training_profiles(
+    fleet: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spores = fleet / "agents/spores"
+    (spores / "projects.toml").write_text('[projects]\nwidgets="open_source"\n')
+    profiles = spores / "profiles.toml"
+    profiles.write_text(
+        profiles.read_text().replace("[spruce]", "[spruce]\ntrains_on_requests=false")
+    )
+    calls: list[str] = []
+    monkeypatch.setattr(spore_policy, "github_public", calls.append)
+    assert dispatch(fleet, "one", "--level", "mid") == 0
+    assert json.loads(capsys.readouterr().out)["profile"] == "spruce"
+    assert calls == []
+
+
+def test_selector_without_a_project_cannot_choose_training_profiles(fleet: Path) -> None:
+    (fleet / "agents/spores/projects.toml").write_text("allow_own_private=true\n")
+    with pytest.raises(ValueError, match="no project: client code"):
+        select = spore_levels.selector(
+            fleet / "config/slimemold", fleet / "clock", "mid", "high", NOW
+        )
+        select(None)
 
 
 def test_no_pace_config_uses_each_levels_order_and_skips_an_out_provider(

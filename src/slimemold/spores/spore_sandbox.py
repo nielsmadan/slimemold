@@ -15,7 +15,6 @@ from slimemold.config.launcher_file import (
     read_launcher_file,
 )
 from slimemold.config.service_policy import account_home
-from slimemold.config.sync import load_settings
 from slimemold.runtime.launch_records import clock_directory
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import processes
@@ -84,16 +83,6 @@ def repository_for(sandbox: SporeSandbox | None, project: str, profile: str) -> 
     return repository
 
 
-def dispatch_config(config: Path, env: Mapping[str, str]) -> SporeSandbox | None:
-    account = account_home(env)
-    try:
-        named = load_settings(config / "config.toml", account_home=account).launcher_file
-    except FileNotFoundError:
-        named = None
-    _, file = config_file(named, account)
-    return file.spore_sandbox if file is not None else None
-
-
 def prepare(
     directory: Path,
     config: Path | None,
@@ -102,6 +91,18 @@ def prepare(
     env: Mapping[str, str],
 ) -> Worker | None:
     path, file = config_file(config, account_home(env))
+    return prepare_worker(directory, path, file, request, attempt, env, None)
+
+
+def prepare_worker(  # noqa: PLR0913, PLR0917
+    directory: Path,
+    path: Path,
+    file: LauncherFile | None,
+    request: Request,
+    attempt: str,
+    env: Mapping[str, str],
+    checked_origin: str | None,
+) -> Worker | None:
     sandbox = file.spore_sandbox if file is not None else None
     repository = repository_for(sandbox, request.project, request.profile)
     if file is None or sandbox is None or repository is None:
@@ -112,7 +113,13 @@ def prepare(
         return None
     executable(sandbox.profiles[request.profile])
     checkout = spore_checkout.prepare(
-        directory, attempt, sandbox.root, repository, file.digest, env
+        directory,
+        attempt,
+        sandbox.root,
+        repository,
+        file.digest,
+        env,
+        checked_origin=checked_origin,
     )
     return Worker(path, attempt, checkout)
 

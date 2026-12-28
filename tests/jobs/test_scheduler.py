@@ -400,6 +400,27 @@ def test_orphaned_watcher_spawn_oserror_marks_failed_and_alerts(tmp_path: Path) 
     assert len(_read_sent(log_path)) == 1
 
 
+def test_scheduled_job_cannot_start_a_training_profile_on_client_code(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "nightly", cron="0 10 * * *")
+    (agents_dir / "spores/projects.toml").write_text('[projects]\nwidgets="client"\n')
+    spawned: list[list[str]] = []
+    events = _tick_jobs(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        as_clock=True,
+        apply=True,
+        now=BASE_NOW,
+        spawner=lambda argv, _env: spawned.append(list(argv)),
+        start_decision=_allowed,
+        localtime=_utc,
+    )
+    assert "oak trains on requests" in str(events)
+    assert spawned == []
+
+
 def test_late_slot_held_while_paused_or_deferred_then_made_up_once(tmp_path: Path) -> None:
     config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
     _write_job(agents_dir, "nightly", cron="0 10 * * *")

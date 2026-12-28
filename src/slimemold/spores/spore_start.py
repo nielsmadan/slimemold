@@ -8,6 +8,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from sys import platform as host_platform
 from typing import Never
@@ -31,7 +32,7 @@ from slimemold.runtime.layout import (
     with_approval,
 )
 from slimemold.scheduler.clock_io import JSON, child_environment
-from slimemold.spores import job_links, spore_sandbox
+from slimemold.spores import job_links, spore_policy, spore_sandbox
 from slimemold.spores.attempt_origin import require_private_directory
 from slimemold.spores.attempt_readiness import rejected_push, retain_refusal
 from slimemold.spores.attempt_start import FleetLauncher
@@ -41,6 +42,7 @@ from slimemold.spores.origin_observer import OriginObserver, OriginProgram
 
 PRIVATE_MODE = 0o700
 UNIX_PATH_BYTES = 104
+PROFILES = Path("spores/profiles.toml")
 
 
 def configured_runtime_path(config: Path, env: Mapping[str, str]) -> Path:
@@ -179,33 +181,47 @@ def prepare_role(
 
 
 def profile_entries(root: Path) -> dict[str, object]:
-    return tomllib.loads(read_source(root / "spores/profiles.toml"))
+    return tomllib.loads(read_source(root / PROFILES))
 
 
-def parse_profile(entries: Mapping[str, object], name: str) -> Engine:
+@dataclass(frozen=True)
+class Profile:
+    engine: Engine
+    trains_on_requests: bool
+
+
+def parse_profile(entries: Mapping[str, object], name: str) -> Profile:
     entry = entries.get(name)
+    required = {"harness", "model", "effort"}
     if (
         not valid_name(name)
         or not isinstance(entry, dict)
-        or entry.keys() != {"harness", "model", "effort"}
+        or not required <= entry.keys() <= required | {"trains_on_requests"}
     ):
         raise ValueError(f"unknown or invalid dispatch profile: {name}")
-    return parse_engine(entry, (*HOME_KEYS, "antigravity"))
+    trains = entry.get("trains_on_requests", True)
+    if not isinstance(trains, bool):
+        raise ValueError(f"{name}: trains_on_requests must be true or false")  # noqa: TRY004
+    return Profile(parse_engine(entry, (*HOME_KEYS, "antigravity")), trains)
 
 
 def valid_profiles(entries: Mapping[str, object]) -> dict[str, Engine]:
     found = {}
     for name in entries:
         with contextlib.suppress(ValueError):
-            found[name] = parse_profile(entries, name)
+            found[name] = parse_profile(entries, name).engine
     return found
 
 
-def usable_profile(root: Path, name: str, out: Mapping[str, Outage]) -> Engine:
+def usable_profile(
+    root: Path, name: str, out: Mapping[str, Outage], project: spore_policy.Project | None
+) -> Profile:
     entries = profile_entries(root)
     profile = parse_profile(entries, name)
-    if profile.provider in out and (root / LEVELS).exists(follow_symlinks=False):
-        outage = provider_record.outages([profile.provider], out)
+    if project is not None and (reason := project.reason(name, profile.trains_on_requests)):
+        raise ValueError(reason)
+    if profile.engine.provider in out and (root / LEVELS).exists(follow_symlinks=False):
+        outage = provider_record.outages([profile.engine.provider], out)
         raise ValueError(
             f"{name} cannot be used: {outage}. Dispatch the task again under a new task key."
         )
@@ -287,7 +303,12 @@ def launcher_for(  # noqa: PLR0913
         with transaction(directory, initialize=False, read_only=True) as db:
             is_job = job_links.link_for_attempt(db, attempt) is not None
     out = provider_record.load(resolved_config_dir).active(time.time())
-    profile = usable_profile(root, request.profile, out)
+    path, file = spore_sandbox.config_file(settings.launcher_file, account)
+    project = spore_policy.project_for(
+        root, request.project, file.spore_sandbox if file else None, env
+    )
+    selected = usable_profile(root, request.profile, out, project)
+    profile = selected.engine
     if is_job and profile.harness == "antigravity":
         raise ValueError("job attempts cannot use the antigravity harness")
     harness = profile.harness
@@ -296,7 +317,12 @@ def launcher_for(  # noqa: PLR0913
     home = settings.homes.get(harness)
     if spawner is not None and (home is None or not home.is_dir()):
         raise ValueError(f"expected a configured {harness.capitalize()} home")
-    worker = spore_sandbox.prepare(directory, settings.launcher_file, request, attempt, env)
+    origin = (
+        project.public_check[0]
+        if project is not None and selected.trains_on_requests and project.kind == "open_source"
+        else None
+    )
+    worker = spore_sandbox.prepare_worker(directory, path, file, request, attempt, env, origin)
     if worker is None and spawner is not None:
         configured_wrapper(settings, harness)
     runtime = runtime_directory(bellhop_config, env)

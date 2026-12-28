@@ -43,7 +43,6 @@ from slimemold.spores import (
     spore_checkout,
     spore_levels,
     spore_list,
-    spore_sandbox,
     spore_start,
 )
 from slimemold.spores.dispatch import (
@@ -648,25 +647,32 @@ def run_dispatch(args: argparse.Namespace) -> int:
         brief = read_brief(args.brief)
         directory = _common.clock_state_dir(args.state_dir)
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "slimemold"
-        sandbox = spore_sandbox.dispatch_config(config, os.environ)
-        check_profile = partial(spore_sandbox.repository_for, sandbox, args.project)
+        policy = spore_levels.dispatch_policy(config, args.project, os.environ)
         now = time.time()
         request: Request | LevelRequest
         require_level = False
         if args.level is not None:
             select = spore_levels.selector(
-                config, directory, args.level, args.priority, now, check_profile=check_profile
+                config, directory, args.level, args.priority, now, policy=policy
             )
             request = LevelRequest(
-                args.project, args.task, lead, args.level, brief, args.priority, select
+                args.project,
+                args.task,
+                lead,
+                args.level,
+                brief,
+                args.priority,
+                select,
+                check_replay=policy.require if policy.rules is not None else None,
+                prepare=select.prepare,
             )
         else:
             if args.priority == "high":
                 raise ValueError("--priority high requires --level")
-            require_level = spore_levels.require_level(config, args.profile, now)
+            require_level = spore_levels.require_level(config, args.profile, now, policy)
             request = Request(args.project, args.task, lead, args.profile, brief)
             if not require_level:
-                check_profile(request.profile)
+                policy.check_repository(request.profile)
         receipt = record_dispatch(
             directory,
             request,

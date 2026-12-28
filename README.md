@@ -1690,6 +1690,64 @@ requests.
 table. It reads the saved profile from `requests` and can start the request from its receipt.
 Use `--profile` with that name to recover a receipt or to dispatch new work on the older build.
 
+### Which projects a worker profile may handle
+
+Put `projects.toml` beside `profiles.toml` in `agents_dir/spores/` to restrict providers that
+train on requests. Use the same names as `dispatch --project`. A project omitted
+from the table counts as `client`. With no `projects.toml`, dispatch and start use the existing
+profile and level rules alone.
+
+```toml
+allow_own_private = false
+
+[projects]
+widgets = "open_source"
+inventory = "own_private"
+catalog = "client"
+```
+
+In `profiles.toml`, set `trains_on_requests` for each worker profile. An omitted mark counts
+as `true` while the project rules are active.
+
+```toml
+[routine]
+harness = "pi"
+model = "example/model"
+effort = "low"
+trains_on_requests = false
+```
+
+| Project class | `false` | `true` or omitted |
+| --- | --- | --- |
+| `open_source` | Allowed | Only with public access confirmed |
+| `own_private` | Allowed | Only with `allow_own_private = true` (default `false`) |
+| `client` | Allowed | Never |
+
+For a training profile on an open source project, give its address in the launcher's
+[`spore_sandbox.repositories`](docs/launcher.md#sandbox-dispatched-workers). Slime Mold checks
+that repository or the `origin` of the configured local clone through GitHub's API over HTTPS
+without a token.
+Private repositories, unknown addresses, other hosts, timeouts and inconclusive replies all
+refuse the profile. A public repository still needs the explicit `open_source` class. These
+checks apply to sandboxed and ordinary workers. The provider can receive the worker's brief,
+instructions, messages and tool output alongside the code. Keep material from other projects
+out of the brief and the worker's inputs.
+
+`slimemold sync` checks the project file and every worker profile when the policy is active.
+If the launcher has a repository table, sync reports project names missing from it. Without a
+table, sync accepts any valid project name. A local clone must have one
+origin. For a verified public checkout, Slime Mold disables global and system Git configuration
+for the clone to prevent URL rewrites. Dispatch checks the selected profile, including when
+recovering a receipt. Level selection first removes disallowed profiles, then applies the usual
+subscription rules. If the policy excludes them all, dispatch explains why and exits 1 without
+recording a request. Each new
+worker start reads the files again and repeats the check before launch. The same rules apply to
+manual, scheduled and triggered jobs, including retries.
+
+Upgrade every dispatcher and starter before enabling this policy. Older builds ignore
+`projects.toml` and reject profiles with the extra `trains_on_requests` key. Before rolling
+back, stop using training profiles and remove the new keys from the profiles you keep.
+
 The dispatching lead can start a Codex, Pi or Claude request and advance its startup check from the same bound agent, including after a session restart.
 
 ```sh

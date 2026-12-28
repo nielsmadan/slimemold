@@ -69,6 +69,8 @@ class LevelRequest:
     brief: str
     priority: str
     choose: Callable[[str | None], Choice]
+    check_replay: Callable[[str], None] | None = None
+    prepare: Callable[[], object] | None = None
 
 
 @dataclass(frozen=True)
@@ -247,37 +249,59 @@ def record_dispatch(
             raise ValueError(USE_LEVEL)
         if isinstance(request, LevelRequest):
             initial = request.choose(None)
-    with transaction(directory, initialize=not require_level, read_only=require_level) as db:
-        if existing := _replay(db, request, require_level=require_level):
+    elif isinstance(request, LevelRequest) and request.check_replay is not None:
+        with transaction(directory, initialize=False, read_only=True) as db:
+            existing = _replay(db, request, require_level=require_level)
+        if existing is not None:
+            request.check_replay(existing["profile"])
             return existing
-        if require_level:
-            raise ValueError(USE_LEVEL)
-        choice = _select(db, request, initial) if isinstance(request, LevelRequest) else {}
-        profile = choice["profile"] if isinstance(request, LevelRequest) else request.profile
-        receipt = uuid.uuid4().hex
+        if request.prepare is not None:
+            request.prepare()
+    with transaction(directory, initialize=not require_level, read_only=require_level) as db:
+        existing = _replay(db, request, require_level=require_level)
+        if existing is None:
+            return _insert(db, request, initial, require_level, dispatched_at, recorded_caller)
+    if isinstance(request, LevelRequest) and request.check_replay is not None:
+        request.check_replay(existing["profile"])
+    return existing
+
+
+def _insert(  # noqa: PLR0913, PLR0917
+    db: sqlite3.Connection,
+    request: Request | LevelRequest,
+    initial: Choice | None,
+    require_level: bool,
+    dispatched_at: int,
+    recorded_caller: tuple[str | None, str | None, str | None],
+) -> dict[str, str]:
+    if require_level:
+        raise ValueError(USE_LEVEL)
+    choice = _select(db, request, initial) if isinstance(request, LevelRequest) else {}
+    profile = choice["profile"] if isinstance(request, LevelRequest) else request.profile
+    receipt = uuid.uuid4().hex
+    db.execute(
+        "INSERT INTO requests(project, task, lead, profile, brief, receipt) VALUES (?,?,?,?,?,?)",
+        (request.project, request.task, request.lead, profile, request.brief, receipt),
+    )
+    if choice:
         db.execute(
-            "INSERT INTO requests(project, task, lead, profile, brief, receipt) VALUES (?,?,?,?,?,?)",
-            (request.project, request.task, request.lead, profile, request.brief, receipt),
-        )
-        if choice:
-            db.execute(
-                "INSERT INTO request_choices(receipt, level, subscription, priority, reason) "
-                "VALUES (?,?,?,?,?)",
-                (
-                    receipt,
-                    choice["level"],
-                    choice["subscription"],
-                    choice["priority"],
-                    choice["reason"],
-                ),
-            )
-        db.execute(CALLERS_SCHEMA)
-        db.execute(
-            "INSERT INTO request_callers(receipt, dispatched_at, harness, model, effort) "
+            "INSERT INTO request_choices(receipt, level, subscription, priority, reason) "
             "VALUES (?,?,?,?,?)",
-            (receipt, dispatched_at, *recorded_caller),
+            (
+                receipt,
+                choice["level"],
+                choice["subscription"],
+                choice["priority"],
+                choice["reason"],
+            ),
         )
-        return {"receipt": receipt, **choice}
+    db.execute(CALLERS_SCHEMA)
+    db.execute(
+        "INSERT INTO request_callers(receipt, dispatched_at, harness, model, effort) "
+        "VALUES (?,?,?,?,?)",
+        (receipt, dispatched_at, *recorded_caller),
+    )
+    return {"receipt": receipt, **choice}
 
 
 def record_request(

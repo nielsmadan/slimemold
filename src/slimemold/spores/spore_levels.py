@@ -1,14 +1,18 @@
 import math
 import tomllib
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import cache
 from pathlib import Path
 
-from slimemold.config.sync import load_settings
+from slimemold.config import service_policy
+from slimemold.config.launcher_file import SporeSandbox
+from slimemold.config.sync import Settings, load_settings
 from slimemold.providers import pace, pace_config, provider_record
 from slimemold.providers.pace import Standing
 from slimemold.runtime.layout import LEVELS, read_source, required_string, valid_name
-from slimemold.spores import spore_start
+from slimemold.spores import spore_policy, spore_sandbox, spore_start
 from slimemold.spores.dispatch import Choice
 
 WITHIN_POINTS = 5
@@ -18,7 +22,26 @@ class Deferred(ValueError):
     pass
 
 
-def load_levels(root: Path) -> dict[str, dict[str, str]]:
+def validate(settings: Settings, account: Path) -> None:
+    root = settings.agents_dir
+    projects = spore_policy.load_projects(root)
+    profiles = None
+    if projects is not None:
+        spore_policy.validate_projects(settings, account, projects)
+        path = root / spore_start.PROFILES
+        if path.exists(follow_symlinks=False):
+            try:
+                profiles = spore_start.profile_entries(root)
+                for name in profiles:
+                    spore_start.parse_profile(profiles, name)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+    load_levels(root, profiles)
+
+
+def load_levels(
+    root: Path, profiles: Mapping[str, object] | None = None
+) -> dict[str, dict[str, str]]:
     path = root / LEVELS
     if not path.exists(follow_symlinks=False):
         return {}
@@ -26,7 +49,8 @@ def load_levels(root: Path) -> dict[str, dict[str, str]]:
         rows = tomllib.loads(read_source(path))
         if not rows:
             raise ValueError("expected at least one level")
-        profiles = spore_start.profile_entries(root)
+        if profiles is None:
+            profiles = spore_start.profile_entries(root)
         levels: dict[str, dict[str, str]] = {}
         for level, row in rows.items():
             if not valid_name(level) or not isinstance(row, dict) or not row:
@@ -34,7 +58,7 @@ def load_levels(root: Path) -> dict[str, dict[str, str]]:
             levels[level] = {}
             for subscription in row:
                 name = required_string(row, subscription)
-                engine = spore_start.parse_profile(profiles, name)
+                engine = spore_start.parse_profile(profiles, name).engine
                 if engine.provider != subscription:
                     raise ValueError(f"{level}.{subscription}: {name} is on {engine.provider}")
                 levels[level][subscription] = name
@@ -140,23 +164,68 @@ def choose(  # noqa: PLR0913
     return Choice(profiles[first], first, reason)
 
 
-def require_level(config: Path, profile: str, now: float) -> bool:
+@dataclass(frozen=True)
+class DispatchPolicy:
+    root: Path | None
+    project: str | None
+    sandbox: SporeSandbox | None
+    rules: spore_policy.Project | None
+    profiles: Mapping[str, object] | None
+
+    def refusal(self, name: str) -> str | None:
+        if self.rules is None or self.profiles is None:
+            return None
+        profile = spore_start.parse_profile(self.profiles, name)
+        return self.rules.reason(name, profile.trains_on_requests)
+
+    def require(self, name: str) -> None:
+        if reason := self.refusal(name):
+            raise ValueError(reason)
+
+    def check_repository(self, name: str) -> None:
+        if self.project is not None:
+            spore_sandbox.repository_for(self.sandbox, self.project, name)
+
+
+def dispatch_policy(
+    config: Path, project: str | None, env: Mapping[str, str], account_home: Path | None = None
+) -> DispatchPolicy:
+    account = account_home or service_policy.account_home(env)
+    try:
+        settings = load_settings(config / "config.toml", account_home=account)
+    except FileNotFoundError:
+        settings = None
+    _, file = spore_sandbox.config_file(settings.launcher_file if settings else None, account)
+    sandbox = file.spore_sandbox if file else None
+    root = settings.agents_dir if settings else None
+    rules = spore_policy.project_for(root, project, sandbox, env) if root else None
+    profiles = spore_start.profile_entries(root) if root and rules else None
+    return DispatchPolicy(root, project, sandbox, rules, profiles)
+
+
+def require_level(config: Path, profile: str, now: float, policy: DispatchPolicy) -> bool:
+    policy.require(profile)
     out = provider_record.load(config).active(now)
-    path = config / "config.toml"
-    if not out and not path.exists(follow_symlinks=False):
+    root = policy.root
+    if root is None and not out:
         return False
-    root = load_settings(path).agents_dir
+    if root is None:
+        raise ValueError("provider outage requires config.toml")
     if (root / LEVELS).exists(follow_symlinks=False):
         return True
     if out:
-        spore_start.usable_profile(root, profile, out)
+        spore_start.usable_profile(root, profile, out, policy.rules)
     return False
 
 
 def usable_for_level(
-    root: Path, level: str, exclude_harnesses: Collection[str] = ()
+    root: Path,
+    level: str,
+    exclude_harnesses: Collection[str] = (),
+    *,
+    profiles: Mapping[str, object] | None = None,
 ) -> dict[str, str]:
-    levels = load_levels(root)
+    levels = load_levels(root, profiles)
     if not levels:
         raise ValueError(f"--level requires {LEVELS}")
     if level not in levels:
@@ -165,16 +234,26 @@ def usable_for_level(
     if not exclude_harnesses:
         return dict(entries)
     excluded = frozenset(exclude_harnesses)
-    profiles = spore_start.profile_entries(root)
+    if profiles is None:
+        profiles = spore_start.profile_entries(root)
     filtered = {
         subscription: name
         for subscription, name in entries.items()
-        if spore_start.parse_profile(profiles, name).harness not in excluded
+        if spore_start.parse_profile(profiles, name).engine.harness not in excluded
     }
     if not filtered:
         names = ", ".join(sorted(excluded))
         raise ValueError(f"level {level!r} has no usable profile outside {names}")
     return filtered
+
+
+@dataclass(frozen=True)
+class LevelSelector:
+    select: Callable[[str | None], Choice]
+    prepare: Callable[[], object] | None
+
+    def __call__(self, previous: str | None) -> Choice:
+        return self.select(previous)
 
 
 def selector(  # noqa: PLR0913
@@ -187,10 +266,35 @@ def selector(  # noqa: PLR0913
     check_profile: Callable[[str], object] | None = None,
     exclude_harnesses: Collection[str] = (),
     account_home: Path | None = None,
-) -> Callable[[str | None], Choice]:
+    policy: DispatchPolicy | None = None,
+) -> LevelSelector:
+    checks = policy or dispatch_policy(config, None, {}, account_home)
+
+    @cache
+    def eligible() -> dict[str, str]:
+        if checks.root is None:
+            raise ValueError("--level requires config.toml")
+        candidates = usable_for_level(
+            checks.root, level, exclude_harnesses, profiles=checks.profiles
+        )
+        allowed: dict[str, str] = {}
+        refusals: list[str] = []
+        for subscription, name in candidates.items():
+            if reason := checks.refusal(name):
+                refusals.append(reason)
+            else:
+                allowed[subscription] = name
+        if not allowed:
+            raise ValueError("; ".join(refusals))
+        return allowed
+
     def select(previous: str | None) -> Choice:
-        root = load_settings(config / "config.toml", account_home=account_home).agents_dir
-        profiles = usable_for_level(root, level, exclude_harnesses)
+        if checks.root is None:
+            raise ValueError("--level requires config.toml")
+        if checks.rules is None:
+            profiles = usable_for_level(checks.root, level, exclude_harnesses)
+        else:
+            profiles = eligible()
         settings = pace_config.load_settings(config / pace_config.CONFIG)
         selected = choose(
             profiles,
@@ -201,8 +305,9 @@ def selector(  # noqa: PLR0913
             now=now,
             settings=settings,
         )
+        checks.check_repository(selected.profile)
         if check_profile is not None:
             check_profile(selected.profile)
         return selected
 
-    return select
+    return LevelSelector(select, eligible if checks.rules is not None else None)

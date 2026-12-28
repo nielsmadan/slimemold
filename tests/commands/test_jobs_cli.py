@@ -555,6 +555,20 @@ def test_job_run_manual_callbacks_and_non_resolved_state_dir(
     assert f"slimemold-job-{'b' * 32}" in sent[0]["argv"]
 
 
+def test_job_run_refuses_training_on_client_code_before_recording_a_request(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _ = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "alpha", cron="0 * * * *")
+    (agents_dir / "spores/projects.toml").write_text('[projects]\nwidgets="client"\n')
+    assert (
+        main(["job", "run", "alpha", "--config", str(config_path), "--state-dir", str(state_dir)])
+        == 1
+    )
+    assert "oak trains on requests" in capsys.readouterr().err
+    assert not (state_dir / "dispatch.sqlite3").exists()
+
+
 def test_job_run_busy_deferred_and_interrupted_exit_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

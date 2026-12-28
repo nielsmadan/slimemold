@@ -255,19 +255,22 @@ def configured_origin(repository: str) -> str:
     return repository
 
 
-def repository_source(source: str, env: Mapping[str, str]) -> tuple[str, Path | None]:
+def repository_source(
+    source: str, env: Mapping[str, str], *, single_origin: bool = False
+) -> tuple[str, Path | None]:
     path = Path(source)
     if not path.is_absolute():
         return configured_origin(source), None
     try:
         seed = path.resolve(strict=True)
-        origin = git(seed, env, "config", "--local", "--no-includes", "--get", "remote.origin.url")
+        query = "--get-all" if single_origin else "--get"
+        origin = git(seed, env, "config", "--local", "--no-includes", query, "remote.origin.url")
         url = origin.decode("utf-8").rstrip("\n")
     except (OSError, ValueError):
         raise ValueError(
             "could not read origin from the configured local worker repository"
         ) from None
-    if not url or not url.isprintable():
+    if not url or not url.isprintable() or (single_origin and origin.count(b"\n") != 1):
         raise ValueError("expected a single origin for the configured local worker repository")
     if ":" not in url and not Path(url).is_absolute():
         url = str(seed / url)
@@ -313,6 +316,8 @@ def prepare(  # noqa: PLR0913, PLR0917
     repository: str,
     launcher_digest: str,
     env: Mapping[str, str],
+    *,
+    checked_origin: str | None = None,
 ) -> Checkout:
     checked_id(attempt, "attempt ID")
     if not root.is_absolute():
@@ -321,7 +326,14 @@ def prepare(  # noqa: PLR0913, PLR0917
     temp = Path(env.get("TMPDIR") or tempfile.gettempdir()).resolve()
     if root.is_relative_to(Path("/tmp").resolve()) or root.is_relative_to(temp):  # noqa: S108
         raise ValueError("worker checkout root must be outside temporary directories")
-    repository, reference = repository_source(repository, env)
+    repository, reference = repository_source(
+        repository, env, single_origin=checked_origin is not None
+    )
+    if checked_origin is not None:
+        if repository != checked_origin:
+            raise ValueError("the worker repository changed after the public access check")
+        # A Git insteadOf rule could redirect a verified public URL to another repository.
+        env = {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     with locked(directory, attempt):
         with transaction(directory, initialize=False) as db:
             require_attempt(db, attempt)

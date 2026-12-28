@@ -199,6 +199,19 @@ def test_prepare_role_and_launcher_for_jobs(
     assert "Job rules." in direct.read_text(encoding="utf-8")
 
 
+def test_job_start_checks_the_stored_project_again(tmp_path: Path) -> None:
+    directory, agents, env = _write_fleet_env(
+        tmp_path, '[oak]\nharness="codex"\nmodel="sample"\neffort="low"\n'
+    )
+    _, created = _create_job_attempt(directory)
+    (agents / "spores/projects.toml").write_text('[projects]\nwidgets="client"\n')
+    with dispatch.transaction(directory, initialize=False, read_only=True) as db:
+        request = attempt_start.request_for(db, created.receipt)
+    with pytest.raises(ValueError, match=r"oak trains on requests.*client code"):
+        spore_start.launcher_for(directory, env, request, created.attempt_id)
+    assert not (directory / "spores").exists()
+
+
 def test_attempt_start_job_prompt_and_origin_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
