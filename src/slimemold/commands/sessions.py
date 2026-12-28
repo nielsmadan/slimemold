@@ -157,16 +157,21 @@ def _attach_setup(
         agent = attach_routing.special_name(agent, side, names, config)
     except attach_routing.Failed as stop:
         raise _common.Refused(stop.message) from None
-    known = next(item for item in agents if item.name == agent)
 
     def look() -> tuple[fork_attach.Original, tuple[str, ...]]:
         gate = _common.hand_gate(paths, policy)
         if reason := gate.refusal(paused=False):
             code = attach_start.gate_code(gate.typed, gate.caller, gate.pause)
             raise attach_start.Stop(code, reason)
+        found = load_agents(settings.agents_dir)
+        fresh = tuple(item.name for item in found)
+        try:
+            known = next(item for item in found if item.name == agent)
+        except StopIteration:
+            raise _common.Refused(attach_routing.unconfigured(side)) from None
         if side:
-            return fork_attach.original(agent, settings.bellhop_config, side=True), names
-        return fork_attach.original(agent, settings.bellhop_config, engines=known.engines), names
+            return fork_attach.original(agent, settings.bellhop_config, side=True), fresh
+        return fork_attach.original(agent, settings.bellhop_config, engines=known.engines), fresh
 
     search = os.pathsep.join(filter(None, (os.environ.get("PATH"), paths.env["PATH"])))
     forwarded = {

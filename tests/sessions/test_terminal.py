@@ -1116,6 +1116,57 @@ def test_attach_refuses_a_foreground_conversation_replaced_during_the_pane_check
     )
 
 
+def test_attach_a_session_that_changed_while_checking_is_no_project_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    callboard_store(tmp_path, DESK)
+    routing(tmp_path, desk="alder")
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "hooklinesinker" and answers.calls:
+            answers.states = envelope(native(session={"id": "forked"}))
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: the session for 'desk' changed while checking; run it again\n"
+    )
+
+
+def test_attach_a_route_another_handle_took_is_no_project_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    attached: list[list[str]],
+) -> None:
+    config = fleet(tmp_path, monkeypatch, ALDER_LIVE)
+    path = callboard_store(tmp_path, DESK)
+    routing(tmp_path, desk="alder")
+    answers = Answers(envelope(native()), other="%7 190 $8 local-project\n")
+
+    def read(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "tmux":
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(
+                    "INSERT OR IGNORE INTO participants VALUES ('twin', 'agent', 's3', NULL, NULL)"
+                )
+        return answers(argv)
+
+    monkeypatch.setattr(terminal, "command", read)
+    assert main(["attach", "desk", "--config", str(config)]) == 1
+    assert attached == []
+    assert capsys.readouterr().err == (
+        "slimemold attach: Callboard handles changed while checking 'desk'; run it again\n"
+    )
+
+
 @pytest.mark.parametrize(
     "panes",
     ["%8 90 $8 local-project\n%7 190 $9 moved\n", "%7 190 $9 local-project\n"],

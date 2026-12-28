@@ -70,9 +70,9 @@ def special_name(name: str, side: bool, agents: Sequence[str], config: Path) -> 
 
 
 def plain_miss(name: str, miss: str, unknown: bool, agents: Sequence[str], config: Path) -> str:
+    if not unknown:
+        raise Failed(UNKNOWN, miss)
     projects, state = routes(config)
     if name in projects:
         return _mapped(name, projects[name], agents, UNKNOWN)
-    if not unknown:
-        raise Failed(UNKNOWN, miss)
     raise Failed(UNKNOWN, miss + closeness(name, agents, projects, state))

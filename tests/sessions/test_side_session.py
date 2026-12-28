@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import closing, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -1284,3 +1284,82 @@ def test_attach_side_a_project_name_and_what_a_name_without_one_hears(
         "and only those can open a side session; close names: lead-a; "
         "the project routing in tasks.toml could not be read\n"
     )
+
+
+def side_command(sides: Sides, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _common.ClockPaths(
+        sides.site.home,
+        sides.site.home / ".config",
+        sides.site.home / ".local/state/slimemold/clock",
+        sides.env(),
+    )
+    monkeypatch.setattr(_common, "service_clock_paths", lambda: paths)
+    monkeypatch.setattr(service_policy, "installed_policy", lambda: ClockPolicy(frozenset({AGENT})))
+    monkeypatch.setattr(
+        _common,
+        "hand_gate",
+        lambda _p, _pol: _common.HandGate(True, None, StartDecision("allowed", "ok")),
+    )
+
+
+def test_attach_side_refuses_an_agent_that_stopped_being_configured_while_it_waited(
+    sides: Sides, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+    sides.write_sync_config(AGENT)
+    side_command(sides, monkeypatch)
+    picks = iter(["lead-a-side1", "lead-a-side2"])
+    monkeypatch.setattr(side_session, "session_name", lambda *_args, **_kw: next(picks))
+
+    def wait_then(
+        agent: str,
+        options: side_session.SideOptions,
+        edges: Edges,
+        look: Callable[[], side_session.SideTarget],
+    ) -> Opened:
+        shutil.rmtree(sides.site.home / "defs/lead-a")
+        look()
+        raise AssertionError("the look must refuse the gone agent")
+
+    monkeypatch.setattr(side_session, "open_side", wait_then)
+    assert cli.main(["attach", AGENT, "--side"]) == REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no side session of lead-a: it is not a configured agent, "
+        "and only those can open a side session\n"
+    )
+
+
+def test_attach_side_names_an_agent_added_while_it_waited(
+    sides: Sides, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keeper_pane = sides.tmux("list-panes", "-t", "keeper", "-F", "#{pane_id}").strip()
+    sides.write_bindings((AGENT, "live", f"-S {sides.socket} keeper:{keeper_pane}"))
+    sides.write_sync_config(AGENT)
+    side_command(sides, monkeypatch)
+    picks = iter(["lead-a-side1", "lead-a-side2"])
+    monkeypatch.setattr(side_session, "session_name", lambda *_args, **_kw: next(picks))
+    execs: list[list[str]] = []
+    monkeypatch.setattr(os, "execvp", lambda prog, argv: execs.append([prog, *argv]))
+    real = side_session.open_side
+    seen: list[Collection[str]] = []
+
+    def wait_then(
+        agent: str,
+        options: side_session.SideOptions,
+        edges: Edges,
+        look: Callable[[], side_session.SideTarget],
+    ) -> Opened:
+        folder = sides.site.home / "defs/cedar"
+        folder.mkdir(parents=True)
+        (folder / "agent.toml").write_text(
+            f'harness = "claude"\nmodel = "{MODEL}"\neffort = "high"\n'
+        )
+        seen.append(look().reserved)
+        return real(agent, options, edges, look)
+
+    monkeypatch.setattr(side_session, "open_side", wait_then)
+    cli.main(["attach", AGENT, "--side"])
+    assert "cedar" in seen[0] and "lead-a" in seen[0]
+    target = execs[0][execs[0].index("-t") + 1]
+    assert target.startswith("=lead-a-side")

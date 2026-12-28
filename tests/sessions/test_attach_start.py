@@ -1124,3 +1124,30 @@ def test_a_fork_of_a_project_without_a_configured_agent_names_the_agent(
         "which is not a configured agent\n"
     )
     assert forked == []
+
+
+def test_a_fork_refuses_an_agent_that_stopped_being_configured_while_it_waited(
+    desk: Desk,
+    forked: list[Asked],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def wait_then(
+        agent: str,
+        tools: fork_attach.Tools,
+        edges: fork_attach.Edges,
+        look: Callable[[], object],
+        *,
+        new: bool,
+    ) -> terminal.Opened:
+        shutil.rmtree(desk.installed.home / ".config/slimemold/agents/birch")
+        look()
+        raise AssertionError("the look must refuse the gone agent")
+
+    monkeypatch.setattr(fork_attach, "open_fork", wait_then)
+    assert main(["attach", "birch", "--fork"]) == attach_start.REFUSED
+    assert capsys.readouterr().err == (
+        "slimemold attach: no fork of birch: it is not a configured agent, "
+        "and only those can be forked by name\n"
+    )
+    assert desk.execs == []
