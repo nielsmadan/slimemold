@@ -197,6 +197,18 @@ def login(node: Mapping[str, object], key: str = "author") -> str:
     return str(actor["login"]) if isinstance(actor, dict) and actor.get("login") else ""
 
 
+def author_bot(node: Mapping[str, object], key: str = "author") -> str | None:
+    actor = node.get(key)
+    if (
+        isinstance(actor, dict)
+        and actor.get("__typename") == "Bot"
+        and isinstance(actor.get("login"), str)
+        and actor["login"]
+    ):
+        return str(actor["login"])
+    return None
+
+
 def unstartable(commit: Mapping[str, object]) -> bool:
     connection = commit["checkSuites"]
     suites = (None if connection is None else connection["nodes"]) or ()  # type: ignore[index]
@@ -808,6 +820,7 @@ query($q: String!) {{
     pageInfo {{ hasNextPage }}
     nodes {{ ... on PullRequest {{
       number title url isDraft repository {{ nameWithOwner }}
+      author {{ login __typename }}
       commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
       timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {{
         nodes {{ ... on ReviewRequestedEvent {{
@@ -829,6 +842,7 @@ class Requested:
     requested_at: str | None
     draft: bool = False
     checks: str | None = None
+    bot: str | None = None
 
 
 @dataclass(frozen=True)
@@ -895,7 +909,9 @@ def requested(
     number = int(node["number"])  # type: ignore[call-overload]
     draft = node["isDraft"] is True
     checks = requested_checks(node, withheld=checks_withheld)
-    return Requested(repo, number, title, url, asked[-1] if asked else None, draft, checks)
+    return Requested(
+        repo, number, title, url, asked[-1] if asked else None, draft, checks, author_bot(node)
+    )
 
 
 def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:

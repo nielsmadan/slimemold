@@ -573,6 +573,44 @@ def test_the_file_reads_back_what_was_written(settings: Settings, tmp_path: Path
     assert pull_list.previous(path, "dev", "Pat") == stored
 
 
+def test_a_stored_list_keeps_exactly_the_fields_an_older_build_reads(
+    settings: Settings, tmp_path: Path
+) -> None:
+    stored = refreshed(
+        {},
+        reading(
+            settings, snapshots={"o/project": snapshot(pulls=(pull(),))}, read_at={"o/project": NOW}
+        ),
+    )
+    path = tmp_path / pull_list.NAME
+    pull_list.save(path, stored, "dev", "Pat")
+
+    data = json.loads(path.read_text())
+    (row,) = data["repos"]["o/project"]["pulls"]
+    assert set(row) == {
+        "number",
+        "url",
+        "title",
+        "state",
+        "agent",
+        "head",
+        "checks",
+        "conflict",
+        "created_at",
+        "updated_at",
+        "closed_at",
+        "closed_by",
+        "closing_comment",
+        "merged_at",
+        "merged_by",
+        "answers",
+        "maintainer_text",
+        "look_closer_text",
+        "waiting_for",
+    }
+    assert pull_list.load(path, "dev") == stored
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,17 +41,18 @@ def utc(epoch: float) -> str:
     return f"{datetime.fromtimestamp(epoch, UTC):%Y-%m-%dT%H:%M:%SZ}"
 
 
-def requested(
+def requested(  # noqa: PLR0913
     number: int,
     ago: int | None = DAY,
     repo: str = "o/project",
     *,
     draft: bool = False,
     checks: str | None = None,
+    bot: str | None = None,
 ) -> Requested:
     url = f"https://github.com/{repo}/pull/{number}"
     at = None if ago is None else utc(NOW - ago)
-    return Requested(repo, number, f"Change {number}", url, at, draft=draft, checks=checks)
+    return Requested(repo, number, f"Change {number}", url, at, draft=draft, checks=checks, bot=bot)
 
 
 def task(
@@ -714,6 +716,7 @@ def node(
     *events: tuple[str | None, str],
     is_draft: bool = False,
     checks: str | None = "SUCCESS",
+    author: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     rollup = None if checks is None else {"state": checks}
     return {
@@ -721,6 +724,7 @@ def node(
         "title": f"Change {number}",
         "url": f"https://github.com/o/n/pull/{number}",
         "isDraft": is_draft,
+        "author": author,
         "repository": {"nameWithOwner": "o/n"},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
         "timelineItems": {
@@ -764,6 +768,37 @@ def test_the_search_takes_the_latest_request_for_the_reviewer() -> None:
     assert sent[0]["variables"]["q"] == (
         "is:pr is:open archived:false review-requested:keeper sort:created-asc"
     )
+
+
+def test_the_search_names_the_bot_that_opened_the_pull_request() -> None:
+    nodes = (
+        node(
+            1,
+            ("keeper", "2026-12-03T00:00:00Z"),
+            author={"login": "dependabot", "__typename": "Bot"},
+        ),
+        node(2, ("keeper", "2026-12-03T00:00:00Z"), author={"login": "dev", "__typename": "User"}),
+        node(
+            3,
+            ("keeper", "2026-12-03T00:00:00Z"),
+            author={"login": "app", "__typename": "Organization"},
+        ),
+        node(4, ("keeper", "2026-12-03T00:00:00Z"), author=None),
+    )
+    _, send = replying(found(list(nodes)))
+
+    answer = github.review_requests("keeper", "secret", send)
+
+    assert [pull.bot for pull in answer.found] == ["dependabot", None, None, None]
+
+
+def test_a_bot_named_by_either_token_is_kept_when_the_answers_combine() -> None:
+    first = Requests((requested(10, bot="dependabot"),))
+    second = Requests((requested(10, repo="O/Project"),))
+
+    for answers in ((first, second), (second, first)):
+        (merged,) = waiting.combined_requests(answers)
+        assert merged.bot == "dependabot"
 
 
 def test_the_search_says_when_it_was_cut_or_answered_in_part() -> None:
@@ -1253,6 +1288,156 @@ def test_waiting_json_rollback_both_directions_and_corrupt_task_needs(
     waits.fleet.tasks(task(1, who="lead", tags=("for-keeper",)))
     waits.poll(at=NOW + 60)
     assert "task_needs" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+def waiting_item(key: str, since: str | None = None) -> waiting.Item:
+    slug, _, number = key.partition("#")
+    return waiting.Item(
+        "pull", key, f"Change {number}", f"https://github.com/{slug}/pull/{number}", since=since
+    )
+
+
+def test_the_served_list_names_the_bot_whichever_place_the_item_comes_from() -> None:
+    bot_pull = waiting_item("o/project#30", utc(NOW - DAY))
+    person_pull = waiting_item("o/project#31", utc(NOW - HOUR))
+    listed_only = waiting_item("o/other#32", utc(NOW - 2 * DAY))
+    stored = waiting.Stored(
+        "keeper",
+        waiting.Part((bot_pull,), NOW, ()),
+        waiting.Part((person_pull, bot_pull, listed_only), NOW, ()),
+        waiting.Part((), NOW, ()),
+        bots={"o/project#30": "dependabot", "o/other#32": "renovate"},
+    )
+
+    doc: dict[str, Any] = waiting.document(stored, NOW, ())
+
+    by_key = {item["key"]: item for item in doc["items"]}
+    assert set(by_key) == {"o/project#30", "o/project#31", "o/other#32"}
+    assert by_key["o/project#30"]["bot"] == "dependabot"
+    assert by_key["o/other#32"]["bot"] == "renovate"
+    assert "bot" not in by_key["o/project#31"]
+    snoozes = (
+        waiting.Snooze("pull", "o/project#30", utc(NOW + DAY), utc(NOW), bot_pull.since, None),
+    )
+    snoozed_doc: dict[str, Any] = waiting.document(stored, NOW, snoozes)
+    assert [item["key"] for item in snoozed_doc["items"]] == ["o/other#32", "o/project#31"]
+    (snoozed,) = snoozed_doc["snoozed"]
+    assert snoozed["key"] == "o/project#30"
+    assert snoozed["bot"] == "dependabot"
+
+
+def test_learned_bots_come_from_the_search_and_prune_only_on_a_whole_round() -> None:
+    answers = (
+        Requests(
+            (
+                requested(30, bot="dependabot"),
+                requested(31),
+                requested(32, repo="o/other", bot="renovate"),
+            )
+        ),
+    )
+    before = {"o/gone#9": "dependabot"}
+    items = (
+        waiting_item("o/project#30"),
+        waiting_item("o/project#31"),
+        waiting_item("o/other#32"),
+    )
+
+    learned = waiting.learned_bots(before, answers, items, whole=True)
+
+    assert learned == {"o/project#30": "dependabot", "o/other#32": "renovate"}
+    unsure = waiting.learned_bots(before, answers, items, whole=False)
+    assert unsure == {
+        "o/gone#9": "dependabot",
+        "o/project#30": "dependabot",
+        "o/other#32": "renovate",
+    }
+
+
+def test_the_search_place_names_a_bot_and_a_person_on_the_waiting_list(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.pulls(
+        pull(14, "Waits for the keeper", waiting_for=pull_list.Waiting("maintainer", "keeper"))
+    )
+    waits.answer = Requests((requested(30, bot="dependabot"), requested(31, ago=HOUR)))
+    waits.poll()
+
+    shown = waits.shown(capsys)
+
+    assert {item["key"]: item.get("bot") for item in shown["items"]} == {
+        "o/project#30": "dependabot",
+        "o/project#31": None,
+        "o/project#14": None,
+    }
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.bots == {"o/project#30": "dependabot"}
+
+
+def test_waiting_json_bots_rollback_both_directions_and_corrupt_bots(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.pulls(
+        pull(14, "Waits for the keeper", waiting_for=pull_list.Waiting("maintainer", "keeper"))
+    )
+    waits.answer = Requests((requested(30, bot="dependabot"), requested(31, ago=HOUR)))
+    waits.poll(at=NOW)
+
+    path = waits.fleet.state / waiting.NAME
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["bots"] == {"o/project#30": "dependabot"}
+    # An older build reads the items strictly and ignores unknown top-level keys.
+    for part_name in ("search", "listed", "tasks"):
+        for entry in raw[part_name]["items"]:
+            assert "bot" not in entry
+            assert isinstance(waiting.Item(**entry), waiting.Item)
+    assert set(raw) == {
+        "version",
+        "maintainer",
+        "search",
+        "listed",
+        "tasks",
+        "search_started_at",
+        "tasks_started_at",
+        "bots",
+    }
+    stored = waiting.load(path)
+    assert stored is not None
+    assert stored.bots == {"o/project#30": "dependabot"}
+    assert {item["key"]: item.get("bot") for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": "dependabot",
+        "o/project#31": None,
+        "o/project#14": None,
+    }
+
+    # Reading an older waiting.json without bots succeeds with no bot named.
+    old_payload = {key: value for key, value in raw.items() if key != "bots"}
+    path.write_text(json.dumps(old_payload) + "\n", encoding="utf-8")
+    loaded = waiting.load(path)
+    assert loaded is not None
+    assert loaded.bots == {}
+    assert {item["key"]: item.get("bot") for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": None,
+        "o/project#31": None,
+        "o/project#14": None,
+    }
+
+    # Corrupt bots is rejected as unreadable.
+    for bad_bots in (
+        ["dependabot"],
+        {"o/project#30": 1},
+        {"o/project#30": ""},
+        {"o/project#30": None},
+    ):
+        path.write_text(json.dumps({**old_payload, "bots": bad_bots}) + "\n")
+        with pytest.raises(ValueError):
+            waiting.load(path)
+
+    # When no bot waits, bots is omitted from waiting.json.
+    waits.answer = Requests((requested(31, ago=HOUR),))
+    waits.poll(at=NOW + 60)
+    assert "bots" not in json.loads(path.read_text(encoding="utf-8"))
 
 
 def test_failed_task_read_keeps_items_and_needs_together(

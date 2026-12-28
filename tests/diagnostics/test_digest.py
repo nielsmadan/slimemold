@@ -1,4 +1,5 @@
 import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, time
 from pathlib import Path
@@ -27,6 +28,7 @@ from slimemold.diagnostics.digest import (
     save_progress,
     section,
     waiting_line,
+    waiting_part,
 )
 from slimemold.reviews import reviewed_merges
 from slimemold.reviews.stale_pulls import Standing
@@ -769,3 +771,108 @@ def test_waiting_line_shows_reason_for_pull_within_line_limit() -> None:
     assert len(line) <= LINE
     assert "(checks fail; nobody is assigned)" in line
     assert "https://github.com/owner/unwatched/pull/7" in line
+
+
+def plain_item(key: str, since: str = "2027-01-10T08:00:00Z") -> dict[str, object]:
+    slug, _, number = key.partition("#")
+    return {
+        "kind": "pull",
+        "key": key,
+        "title": f"Change {number}",
+        "url": f"https://github.com/{slug}/pull/{number}",
+        "owner": None,
+        "since": since,
+        "reason": None,
+    }
+
+
+def bot_item(key: str, login: str, since: str = "2027-01-10T08:00:00Z") -> dict[str, object]:
+    return {**plain_item(key, since), "bot": login}
+
+
+def waiting_doc(items: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    return {"complete": True, "problems": [], "items": list(items), "snoozed": []}
+
+
+def test_bot_updates_are_summed_up_in_one_line_at_the_end() -> None:
+    listing = waiting_doc(
+        (
+            plain_item("owner/project#12", "2027-01-09T08:00:00Z"),
+            bot_item("owner/project#13", "dependabot", "2027-01-10T08:00:00Z"),
+            bot_item("owner/project#14", "dependabot", "2027-01-11T08:00:00Z"),
+            plain_item("owner/project#15", "2027-01-12T08:00:00Z"),
+        )
+    )
+
+    lines = waiting_part(listing, NOW, 2000)
+
+    assert lines[0] == "Waiting for you:"
+    assert lines[-1] == (
+        "2 updates by dependabot:"
+        " https://github.com/owner/project/pull/13 https://github.com/owner/project/pull/14"
+    )
+    assert len([line for line in lines if line.startswith("- ")]) == 2
+
+
+def test_one_bot_update_and_updates_by_several_bots_each_get_one_line() -> None:
+    alone = waiting_part(waiting_doc((bot_item("owner/project#13", "renovate"),)), NOW, 1000)
+    assert alone[-1] == "1 update by renovate: https://github.com/owner/project/pull/13"
+
+    several = waiting_part(
+        waiting_doc(
+            (
+                bot_item("owner/project#13", "renovate", "2027-01-11T08:00:00Z"),
+                bot_item("owner/project#14", "dependabot", "2027-01-12T08:00:00Z"),
+                bot_item("owner/project#15", "dependabot", "2027-01-13T08:00:00Z"),
+            )
+        ),
+        NOW,
+        1000,
+    )
+    assert several[-1] == (
+        "3 updates: 2 by dependabot, 1 by renovate:"
+        " https://github.com/owner/project/pull/13"
+        " https://github.com/owner/project/pull/14"
+        " https://github.com/owner/project/pull/15"
+    )
+
+
+def test_bot_links_that_do_not_fit_are_left_out_whole() -> None:
+    listing = waiting_doc(
+        tuple(bot_item(f"owner/project#{number}", "dependabot") for number in range(13, 18))
+    )
+
+    lines = waiting_part(listing, NOW, 1000)
+
+    assert lines[-1] == (
+        "5 updates by dependabot:"
+        " https://github.com/owner/project/pull/13"
+        " https://github.com/owner/project/pull/14"
+        " https://github.com/owner/project/pull/15"
+        " https://github.com/owner/project/pull/16"
+    )
+
+
+def test_the_bot_line_stays_when_the_waiting_list_is_cut() -> None:
+    items: list[dict[str, object]] = [
+        plain_item(f"owner/project#{number}", "2027-01-10T08:00:00Z") for number in range(20, 32)
+    ]
+    items.append(bot_item("owner/project#13", "dependabot", "2027-01-09T08:00:00Z"))
+
+    lines = waiting_part(waiting_doc(items), NOW, 400)
+
+    assert "and 9 more waiting" in lines
+    assert lines[-1] == ("1 update by dependabot: https://github.com/owner/project/pull/13")
+    assert not any(line.startswith("- ") and "owner/project#13" in line for line in lines)
+
+
+def test_a_waiting_list_without_bots_gets_no_bot_line() -> None:
+    listing = waiting_doc(
+        (plain_item("owner/project#12"), plain_item("owner/project#15", "2027-01-12T08:00:00Z"))
+    )
+
+    lines = waiting_part(listing, NOW, 1000)
+
+    assert lines[0] == "Waiting for you:"
+    assert all(line.startswith("- ") for line in lines[1:])
+    assert len(lines) == 3

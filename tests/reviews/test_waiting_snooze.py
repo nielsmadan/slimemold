@@ -543,6 +543,26 @@ def test_concurrent_commands_serialize_under_waiting_lock_and_respect_limit(
     assert said["status"] == "error"
 
 
+def test_a_snooze_does_not_end_because_the_bot_field_appears(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    waits.fleet.pulls(
+        pull(14, "Waits for the keeper", waiting_for=pull_list.Waiting("maintainer", "keeper"))
+    )
+    waits.answer = Requests((requested(30),))
+    waits.poll()
+    assert snooze_cmd(waits, capsys, "o/project#30", utc(NOW + DAY))[0] == 0
+
+    # A later round learns who opened the pull request; the snooze stands and says it.
+    waits.answer = Requests((requested(30, bot="dependabot"),))
+    waits.poll(at=NOW + 60)
+
+    shown = waits.shown(capsys, at=NOW + 60)
+    assert [entry["key"] for entry in shown["snoozed"]] == ["o/project#30"]
+    assert shown["snoozed"][0]["bot"] == "dependabot"
+    assert [item["key"] for item in shown["items"]] == ["o/project#14"]
+
+
 def test_digest_with_some_only_and_without_snoozed_items_and_saved_digest(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:

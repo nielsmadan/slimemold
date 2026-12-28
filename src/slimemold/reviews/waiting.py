@@ -90,6 +90,7 @@ class Stored:
     gone: Mapping[str, int] = field(default_factory=dict)
     search_started_at: float | None = None
     tasks_started_at: float | None = None
+    bots: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -302,6 +303,7 @@ def combined_requests(answers: Sequence[github.Requests]) -> tuple[github.Reques
                 draft=prev.draft or found.draft,
                 checks=checks,
                 requested_at=requested_at,
+                bot=prev.bot or found.bot,
             )
     return tuple(merged_reqs.values())
 
@@ -476,6 +478,24 @@ def without_gone(part: Part, gone: Mapping[str, int], *, check_since: bool = Fal
             )
         ),
     )
+
+
+def learned_bots(
+    before: Mapping[str, str],
+    answers: Sequence[github.Requests],
+    items: Sequence[Item],
+    *,
+    whole: bool,
+) -> dict[str, str]:
+    found = dict(before)
+    for answer in answers:
+        for request in answer.found:
+            if request.bot:
+                found[ref(request.repo, request.number).lower()] = request.bot
+    if whole:
+        waiting_now = {item.key.lower() for item in items if item.kind == PULL}
+        found = {key: bot for key, bot in found.items() if key in waiting_now}
+    return dict(sorted(found.items()))
 
 
 def open_requests_dir(directory: Path) -> int:
@@ -654,31 +674,41 @@ def item_data(item: Item) -> dict[str, object]:
     return data
 
 
-def item_dict(item: Item, task_needs: Mapping[str, str]) -> dict[str, object]:
-    return {**item_data(item), "needs": None if item.kind == PULL else task_needs.get(item.key)}
+def item_dict(
+    item: Item, task_needs: Mapping[str, str], bots: Mapping[str, str] = {}
+) -> dict[str, object]:
+    data = {**item_data(item), "needs": None if item.kind == PULL else task_needs.get(item.key)}
+    if item.kind == PULL and (bot := bots.get(item.key.lower())) is not None:
+        data["bot"] = bot
+    return data
 
 
 def snoozed_entry(
-    item: Item, snooze: Snooze, task_needs: Mapping[str, str] = {}
+    item: Item,
+    snooze: Snooze,
+    task_needs: Mapping[str, str] = {},
+    bots: Mapping[str, str] = {},
 ) -> dict[str, object]:
     return {
-        **item_dict(item, task_needs),
+        **item_dict(item, task_needs, bots),
         "until": snooze.until,
         "snoozed_at": snooze.snoozed_at,
     }
 
 
-def listing(
+def listing(  # noqa: PLR0913
     complete: bool,
     problems: Sequence[str],
     items: Sequence[Item],
     snoozed: Sequence[Mapping[str, object]] = (),
     task_needs: Mapping[str, str] = {},
+    *,
+    bots: Mapping[str, str] = {},
 ) -> dict[str, object]:
     return {
         "complete": complete,
         "problems": list(problems),
-        "items": [item_dict(item, task_needs) for item in items],
+        "items": [item_dict(item, task_needs, bots) for item in items],
         "snoozed": [dict(entry) for entry in snoozed],
     }
 
@@ -702,7 +732,7 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
     ]
     if snoozes is None:
         problems.append(SNOOZES_UNREAD)
-        return listing(False, problems, items, (), stored.tasks.needs)
+        return listing(False, problems, items, (), stored.tasks.needs, bots=stored.bots)
     by_key = {canonical_key(item.kind, item.key): item for item in items}
     active = {
         canonical_key(s.kind, s.key): s
@@ -719,9 +749,12 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
         key=lambda pair: (pair[0].until, pair[1].key),
     )
     snoozed_rows = [
-        snoozed_entry(item, snooze, stored.tasks.needs) for snooze, item in snoozed_pairs
+        snoozed_entry(item, snooze, stored.tasks.needs, stored.bots)
+        for snooze, item in snoozed_pairs
     ]
-    return listing(not problems, problems, shown, snoozed_rows, stored.tasks.needs)
+    return listing(
+        not problems, problems, shown, snoozed_rows, stored.tasks.needs, bots=stored.bots
+    )
 
 
 def part_from(data: object) -> Part:
@@ -778,6 +811,13 @@ def load(path: Path) -> Stored | None:
         ):
             raise ValueError
         gone = {k.lower(): v for k, v in (raw_gone or {}).items()}
+        raw_bots = data.get("bots")
+        if raw_bots is not None and (
+            not isinstance(raw_bots, dict)
+            or not all(isinstance(k, str) and isinstance(v, str) and v for k, v in raw_bots.items())
+        ):
+            raise ValueError
+        bots = {k.lower(): v for k, v in (raw_bots or {}).items()}
         raw_needs = data.get("task_needs")
         if raw_needs is not None and (
             not isinstance(raw_needs, dict)
@@ -798,6 +838,7 @@ def load(path: Path) -> Stored | None:
             gone,
             search_started_at,
             tasks_started_at,
+            bots,
         )
     except (ValueError, KeyError, TypeError, RecursionError):
         raise ValueError(f"{path}: unreadable list of what waits") from None
@@ -829,6 +870,7 @@ def save(path: Path, stored: Stored) -> None:
         **(
             {} if stored.tasks_started_at is None else {"tasks_started_at": stored.tasks_started_at}
         ),
+        **({"bots": dict(sorted(stored.bots.items()))} if stored.bots else {}),
     }
     replace_file(path, json.dumps(data) + "\n", durable=True)
 
