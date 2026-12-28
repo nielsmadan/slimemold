@@ -82,6 +82,7 @@ class Session:
     phase: str
     since: int | None = None
     present: bool = False
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)

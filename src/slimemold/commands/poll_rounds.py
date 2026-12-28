@@ -63,6 +63,7 @@ from slimemold.scheduler.clock_io import (
     ServiceError,
     Services,
 )
+from slimemold.scheduler.clock_io import rows as service_rows
 from slimemold.scheduler.journal import Journal
 from slimemold.scheduler.nudge import (
     restart_near,
@@ -833,6 +834,22 @@ STALLED_ERROR = "stalled-task-error"
 
 
 READY_ERROR = "ready-task-error"
+OwnerLedger = poll_stalled.Ledger | poll_ready.Ledger
+
+
+def save_owner_ledger(path: Path, ledger: OwnerLedger) -> None:
+    if isinstance(ledger, poll_ready.Ledger):
+        poll_ready.save(path, ledger)
+        return
+    poll_stalled.save(path, ledger, poll_stalled.STALLED)
+
+
+def settle_owner_ledger(
+    ledger: OwnerLedger, pending: tuple[Notice, ...], finished: Sequence[Notice], now: int
+) -> OwnerLedger:
+    if isinstance(ledger, poll_ready.Ledger):
+        return poll_ready.settled(ledger, pending, finished, now)
+    return poll_stalled.settled(ledger, pending, finished, now)
 
 
 @dataclass(frozen=True)
@@ -840,16 +857,17 @@ class OwnerSample:
     view: poll_stalled.View | poll_ready.View
     observed: stalled_probe.Observation | None
 
-    def advance(
-        self, ledger: poll_stalled.Ledger
-    ) -> tuple[poll_stalled.Ledger, tuple[Notice, ...]]:
-        if isinstance(self.view, poll_ready.View):
+    def advance(self, ledger: OwnerLedger) -> tuple[OwnerLedger, tuple[Notice, ...]]:
+        if isinstance(self.view, poll_ready.View) and isinstance(ledger, poll_ready.Ledger):
             return poll_ready.advance(ledger, self.view)
-        return poll_stalled.advance(ledger, self.view)
+        if isinstance(self.view, poll_stalled.View) and isinstance(ledger, poll_stalled.Ledger):
+            return poll_stalled.advance(ledger, self.view)
+        raise TypeError("mismatched owner view and ledger")
 
     def body(self, mine: Sequence[Notice], waiting: int) -> str:
         if isinstance(self.view, poll_ready.View):
-            return poll_ready.body(mine, waiting)
+            owner = mine[0].to if mine else None
+            return poll_ready.body(mine, waiting, running=self.view.is_running(owner))
         return poll_stalled.body(mine, waiting, self.view.now)
 
 
@@ -925,9 +943,10 @@ class OwnerRule:
     config: str
     name: str
     lock: str
-    format: poll_stalled.Format
+    kind: str
     error: str
     settings: Callable[[Path], int | poll_ready.Settings | None]
+    load: Callable[[Path], OwnerLedger]
 
 
 OWNER_RULES = (
@@ -935,17 +954,19 @@ OWNER_RULES = (
         poll_stalled.CONFIG,
         poll_stalled.NAME,
         poll_stalled.LOCK,
-        poll_stalled.STALLED,
+        poll_stalled.KIND,
         STALLED_ERROR,
         poll_stalled.settings,
+        poll_stalled.load,
     ),
     OwnerRule(
         poll_ready.CONFIG,
         poll_ready.NAME,
         poll_ready.LOCK,
-        poll_ready.FORMAT,
+        poll_ready.KIND,
         READY_ERROR,
         poll_ready.settings,
+        poll_ready.load,
     ),
 )
 
@@ -963,7 +984,7 @@ def preview_owners(
                 or (sample := OwnerRound(switch, paths, settings).look(deadline)) is None
             ):
                 continue
-            ledger = poll_stalled.load(paths.state_dir / rule.name, rule.format)
+            ledger = rule.load(paths.state_dir / rule.name)
             _, ready = sample.advance(ledger)
             for agent in dict.fromkeys(n.to for n in ready if n.to is not None):
                 if allowed is not None and agent not in allowed:
@@ -972,7 +993,7 @@ def preview_owners(
                 line = {
                     "event": "poll",
                     "status": "preview",
-                    "kind": rule.format.kind,
+                    "kind": rule.kind,
                     "to": [agent],
                     "text": sample.body(mine, waiting),
                     "triggers": [n.trigger_id for n in mine],
@@ -987,16 +1008,15 @@ def preview_owners(
 @dataclass
 class OwnerQueue:
     path: Path
-    ledger: poll_stalled.Ledger
+    ledger: OwnerLedger
     sink: Sink
-    format: poll_stalled.Format
 
-    def keep(self, current: poll_stalled.Ledger) -> None:
+    def keep(self, current: OwnerLedger) -> None:
         if current == self.ledger:
             return
         live = {n.trigger_id for n in current.pending}
         gone = [n for n in self.ledger.pending if n.trigger_id not in live]
-        poll_stalled.save(self.path, current, self.format)
+        save_owner_ledger(self.path, current)
         self.ledger = current
         for n in gone:
             self.sink.write(
@@ -1014,11 +1034,11 @@ class OwnerQueue:
             )
 
     def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
-        self.ledger = poll_stalled.settled(self.ledger, pending, finished, int(time.time()))
+        self.ledger = settle_owner_ledger(self.ledger, pending, finished, int(time.time()))
         try:
-            poll_stalled.save(self.path, self.ledger, self.format)
+            save_owner_ledger(self.path, self.ledger)
         except OSError:
-            poll_stalled.save(self.path, self.ledger, self.format)
+            save_owner_ledger(self.path, self.ledger)
 
 
 def run_owner_rounds(
@@ -1044,7 +1064,7 @@ def run_owner_round(
             return False
         with alerts_lock(state / rule.lock):
             path = state / rule.name
-            queue = OwnerQueue(path, poll_stalled.load(path, rule.format), sink, rule.format)
+            queue = OwnerQueue(path, rule.load(path), sink)
             round_ = OwnerRound(switch, delivery.paths, settings)
             return deliver_queue(
                 queue, partial(send_owner, round_, queue), delivery, deadline, rule.error
@@ -1056,7 +1076,351 @@ def run_owner_round(
         return True
 
 
+PRE_STORAGE_REFUSALS = frozenset(
+    {"target_not_found", "no_route", "usage", "invalid_config", "target_ambiguous"}
+)
+READY_SETTLED_STATES = frozenset({"confirmed", "read"})
+READY_WAITING_STATES = frozenset({"pending", "sending"})
+UNCONFIRMED, HOLD = "unconfirmed", "hold"
+
+
+def definite_pre_storage_refusal(payload: Mapping[str, object]) -> bool:
+    if payload.get("status") != "error" or payload.get("message") is not None:
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code")
+    return isinstance(code, str) and code in PRE_STORAGE_REFUSALS
+
+
+def ready_key_conflict(reply: Mapping[str, object], asked: str) -> bool:
+    message = reply.get("message")
+    warnings = reply.get("warnings")
+    if not isinstance(message, dict) or not isinstance(warnings, list):
+        return False
+    written = message.get("id")
+    if (
+        not isinstance(written, str)
+        or poll_ready.BELLHOP_ID.fullmatch(written) is None
+        or message.get("key") != asked
+    ):
+        return False
+    expected = f"key '{asked}' is already stored for {written} with another target or text"
+    return expected in warnings
+
+
+def ready_outcome(
+    message: object, session: str, asked: str, *, expected_id: str | None = None
+) -> tuple[str, str | None, str]:
+    if not isinstance(message, dict):
+        return HOLD, None, "invalid Bellhop message"
+    written, target = message.get("id"), message.get("target")
+    if (
+        not isinstance(written, str)
+        or poll_ready.BELLHOP_ID.fullmatch(written) is None
+        or (expected_id is not None and written != expected_id)
+        or not isinstance(target, dict)
+        or target.get("kind") != "session"
+        or target.get("session_id") != session
+        or message.get("key") != asked
+    ):
+        return HOLD, None, "Bellhop message does not match pinned receipt"
+    state, detail = message.get("state"), message.get("detail")
+    if not isinstance(state, str) or (detail is not None and not isinstance(detail, str)):
+        return HOLD, written, f"{written} has malformed state or detail"
+    if state in READY_WAITING_STATES:
+        result = (WAITING, f"stored as {written}, not pushed yet")
+    elif state in READY_SETTLED_STATES:
+        result = (DONE, "")
+    elif state == "sent":
+        result = (
+            (UNCONFIRMED, detail)
+            if detail is not None and detail.startswith("outcome unknown")
+            else (DONE, "")
+        )
+    elif state == "failed":
+        result = (FAILED, f"{written} is failed: {detail or 'no detail'}")
+    else:
+        result = (HOLD, f"{written} has unrecognized state {state!r}")
+    return result[0], written, result[1]
+
+
+def drop_ready_receipts(queue: OwnerQueue, batch: Sequence[poll_ready.Receipt]) -> None:
+    if not isinstance(queue.ledger, poll_ready.Ledger):
+        return
+    drop = {r.mark for r in batch}
+    remaining = tuple(r for r in queue.ledger.receipts if r.mark not in drop)
+    queue.ledger = replace(queue.ledger, receipts=remaining)
+
+
+def settle_ready_unconfirmed(
+    queue: OwnerQueue,
+    posting: Posting,
+    batch: Sequence[poll_ready.Receipt],
+    message: str | None,
+    reason: str,
+) -> None:
+    agent = batch[0].to
+    notices = tuple(r.notice() for r in batch)
+    drop_ready_receipts(queue, batch)
+    posting.pending = tuple(n for n in posting.pending if n not in notices)
+    for notice in notices:
+        row: dict[str, object] = {
+            "event": "poll",
+            "status": "unconfirmed",
+            "kind": notice.kind,
+            "task": notice.repo,
+            "target": agent,
+            "message": message,
+            "reason": reason,
+            "apply": True,
+        }
+        posting.sink.write(stamp(row, posting.now), notice.trigger_id)
+    queue.persist(posting.pending, notices)
+
+
+def retain_ready_id(
+    queue: OwnerQueue, posting: Posting, batch: Sequence[poll_ready.Receipt], written: str
+) -> None:
+    if not isinstance(queue.ledger, poll_ready.Ledger):
+        return
+    updated = {r.mark: replace(r, message=written) for r in batch}
+    queue.ledger = replace(
+        queue.ledger,
+        receipts=tuple(updated.get(r.mark, r) for r in queue.ledger.receipts),
+    )
+    queue.persist(posting.pending, ())
+
+
+def fail_ready_batch(
+    queue: OwnerQueue, posting: Posting, batch: Sequence[poll_ready.Receipt], error: str
+) -> None:
+    agent = batch[0].to
+    notices = tuple(r.notice() for r in batch)
+    drop_ready_receipts(queue, batch)
+    posting.pending = (*posting.pending, *notices)
+    posting.settle(notices, agent, FAILED, None, error)
+
+
+def apply_ready_send_outcome(
+    queue: OwnerQueue,
+    posting: Posting,
+    batch: Sequence[poll_ready.Receipt],
+    outcome: tuple[str, str | None, str],
+    fallback_error: str,
+) -> None:
+    agent = batch[0].to
+    state, written, why = outcome
+    if state == DONE:
+        drop_ready_receipts(queue, batch)
+        posting.settle(tuple(r.notice() for r in batch), agent, DONE, written, "")
+    elif state == UNCONFIRMED:
+        settle_ready_unconfirmed(queue, posting, batch, written, why)
+    elif state == WAITING and written is not None:
+        retain_ready_id(queue, posting, batch, written)
+        posting.note("waiting", target=agent, message=written)
+    elif state == FAILED:
+        fail_ready_batch(queue, posting, batch, why or fallback_error)
+    else:
+        if written is not None:
+            retain_ready_id(queue, posting, batch, written)
+        posting.note("waiting", target=agent, message=written, reason=why or fallback_error)
+
+
+def send_running_batch(
+    queue: OwnerQueue, posting: Posting, batch: Sequence[poll_ready.Receipt]
+) -> None:
+    if not batch or not isinstance(queue.ledger, poll_ready.Ledger):
+        return
+    first = batch[0]
+    agent, session, asked, text = first.to, first.session, first.key, first.text
+    services = posting.delivery.services
+    try:
+        reply = services.call(
+            "bellhop",
+            "send",
+            "--session-only",
+            session,
+            text,
+            *services.sender,
+            "--key",
+            asked,
+            timeout=poll_worker_send.PROBE_SECONDS,
+        )
+        message = reply.get("message")
+        reused = ready_key_conflict(reply, asked)
+        error = "Bellhop did not store a message"
+    except ServiceError as exc:
+        message = exc.payload.get("message")
+        reused = ready_key_conflict(exc.payload, asked)
+        error = str(exc)
+        if not reused and not isinstance(message, dict):
+            if definite_pre_storage_refusal(exc.payload):
+                fail_ready_batch(queue, posting, batch, error)
+            else:
+                posting.note("waiting", target=agent, reason=error)
+            return
+    except (*SEND_ERRORS, ValueError, TypeError, KeyError) as exc:
+        posting.note("waiting", target=agent, reason=str(exc))
+        return
+    if reused:
+        fail_ready_batch(queue, posting, batch, "Bellhop holds another message under its key")
+        return
+    apply_ready_send_outcome(queue, posting, batch, ready_outcome(message, session, asked), error)
+
+
+def reconcile_stored_ready(
+    queue: OwnerQueue, posting: Posting, batch: Sequence[poll_ready.Receipt]
+) -> None:
+    first = batch[0]
+    agent, written, session, asked = first.to, first.message, first.session, first.key
+    if written is None:
+        return
+    try:
+        reply = posting.delivery.services.call(
+            "bellhop", "status", written, timeout=poll_worker_send.PROBE_SECONDS
+        )
+        all_rows = service_rows(reply, "messages")
+    except (*SEND_ERRORS, ValueError, TypeError, KeyError):
+        return
+    if not all_rows:
+        warnings = reply.get("warnings")
+        missing = f"unknown message id {written}"
+        if reply.get("status") == "ok" and isinstance(warnings, list) and missing in warnings:
+            settle_ready_unconfirmed(queue, posting, batch, written, missing)
+        return
+    if len(all_rows) != 1:
+        return
+    state, _, error = ready_outcome(all_rows[0], session, asked, expected_id=written)
+    if state in (WAITING, HOLD):
+        return
+    if state == FAILED and _common.held(posting.delivery, agent) is not None:
+        return
+    if state == DONE:
+        drop_ready_receipts(queue, batch)
+        posting.settle(tuple(r.notice() for r in batch), agent, DONE, written, "")
+    elif state == UNCONFIRMED:
+        settle_ready_unconfirmed(queue, posting, batch, written, error)
+    else:
+        fail_ready_batch(queue, posting, batch, error)
+
+
+def reconcile_ready_receipts(queue: OwnerQueue, posting: Posting) -> None:
+    if not isinstance(queue.ledger, poll_ready.Ledger) or not queue.ledger.receipts:
+        return
+    groups: dict[tuple[str, str, str, str], list[poll_ready.Receipt]] = {}
+    for receipt in queue.ledger.receipts:
+        if receipt.message is None:
+            continue
+        key = (receipt.to, receipt.message, receipt.session, receipt.key)
+        groups.setdefault(key, []).append(receipt)
+    for batch in groups.values():
+        if posting.out_of_time():
+            break
+        reconcile_stored_ready(queue, posting, batch)
+
+
+def pinned_batch_eligible(view: poll_ready.View, batch: Sequence[poll_ready.Receipt]) -> str | None:
+    agent = batch[0].to
+    if agent not in view.recipients:
+        return "pinned ready-task request retired: recipient no longer allowed"
+    for receipt in batch:
+        uid = receipt.mark.partition(".")[0]
+        task = view.tasks.get(uid)
+        if task is None or task.waiting or not task.linked or task.owner != agent:
+            return (
+                f"pinned ready-task request retired: {receipt.repo} is no longer eligible "
+                f"for {agent}"
+            )
+    return None
+
+
+def pinned_groups(ledger: OwnerLedger) -> list[list[poll_ready.Receipt]]:
+    if not isinstance(ledger, poll_ready.Ledger):
+        return []
+    groups: dict[tuple[str, str, str, str], list[poll_ready.Receipt]] = {}
+    for receipt in ledger.receipts:
+        if receipt.message is None:
+            key = (receipt.to, receipt.session, receipt.key, receipt.text)
+            groups.setdefault(key, []).append(receipt)
+    return list(groups.values())
+
+
+def ready_replay_hold(delivery: _common.PollDelivery, agent: str, posting: Posting) -> str | None:
+    allowed = idle_recipients(delivery.paths, delivery.services.clock_recipients)
+    hold = poll_send_gate(delivery, agent, allowed)
+    if hold is not None and hold != "recipient-removed":
+        posting.note(hold, target=agent)
+    return hold
+
+
+def replay_pinned_ready(
+    round_: OwnerRound,
+    queue: OwnerQueue,
+    posting: Posting,
+    refresh: Callable[[], tuple[OwnerSample, tuple[Notice, ...]] | None],
+) -> None:
+    groups = pinned_groups(queue.ledger)
+    if not groups:
+        return
+    delivery = posting.delivery
+    for batch in posting.available(groups, lambda items: items[0].to):
+        agent = batch[0].to
+        if (hold := ready_replay_hold(delivery, agent, posting)) not in (None, "recipient-removed"):
+            if hold == "paused":
+                break
+            continue
+        if (fresh := refresh()) is None:
+            break
+        if (hold := ready_replay_hold(delivery, agent, posting)) not in (None, "recipient-removed"):
+            if hold == "paused":
+                break
+            continue
+        if not round_.rule_current():
+            break
+        sample, _ = fresh
+        if not isinstance(sample.view, poll_ready.View):
+            continue
+        problem = (
+            "pinned ready-task request retired: recipient no longer allowed"
+            if hold == "recipient-removed"
+            else pinned_batch_eligible(sample.view, batch)
+        )
+        if problem is not None:
+            settle_ready_unconfirmed(queue, posting, batch, None, problem)
+            continue
+        if not posting.out_of_time():
+            send_running_batch(queue, posting, batch)
+
+
+def post_running_ready(queue: OwnerQueue, posting: Posting, session: str, letter: Letter) -> None:
+    agent = letter.to
+    if agent is None or not isinstance(queue.ledger, poll_ready.Ledger):
+        return
+    try:
+        posting.delivery.services.check_recipient(agent)
+    except SenderConfigurationError as exc:
+        posting.failed = True
+        posting.note("send-blocked", target=agent, error=str(exc))
+        return
+    except SEND_ERRORS as exc:
+        posting.settle(letter.notices, agent, FAILED, None, str(exc))
+        return
+    asked = f"slimemold-ready-{uuid4().hex}"
+    pinned = tuple(
+        poll_ready.Receipt(agent, n.repo, n.mark, session, asked, None, letter.text, n.tries)
+        for n in letter.notices
+    )
+    queue.ledger = replace(queue.ledger, receipts=(*queue.ledger.receipts, *pinned))
+    posting.pending = tuple(n for n in posting.pending if n not in letter.notices)
+    queue.persist(posting.pending, ())
+    send_running_batch(queue, posting, pinned)
+
+
 def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
+    reconcile_ready_receipts(queue, posting)
+
     def refresh() -> tuple[OwnerSample, tuple[Notice, ...]] | None:
         sample = round_.look(posting.deadline)
         if sample is None:
@@ -1077,6 +1441,7 @@ def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
     first = refresh()
     if first is None:
         return
+    replay_pinned_ready(round_, queue, posting, refresh)
     delivery = posting.delivery
     agents = dict.fromkeys(n.to for n in first[1] if n.to is not None)
     original = {n.trigger_id for n in first[1]}
@@ -1104,7 +1469,14 @@ def send_owner(round_: OwnerRound, queue: OwnerQueue, posting: Posting) -> None:
         if not round_.rule_current():
             break
         if mine and observed is not None and observed.current() and not posting.out_of_time():
-            posting.post(Letter(agent, mine, sample.body(mine, waiting)))
+            letter = Letter(agent, mine, sample.body(mine, waiting))
+            if (
+                isinstance(sample.view, poll_ready.View)
+                and (session := sample.view.running_session(agent)) is not None
+            ):
+                post_running_ready(queue, posting, session, letter)
+            else:
+                posting.post(letter)
 
 
 def task_error(sink: Sink, error: Exception) -> None:
