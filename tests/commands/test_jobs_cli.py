@@ -1746,6 +1746,51 @@ def test_job_run_manual_at_once_rejects_invalid_project_item(
     assert [run.item_key for run in skipped] == ["W-BAD"]
 
 
+def test_job_run_manual_at_once_busy_when_only_running_items_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _script, command = _emit_items_script(tmp_path, [{"id": "W-1"}, {"id": "W-2"}])
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=2, command=command)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        for index, key in enumerate(("W-1", "W-2")):
+            run = store.create_run(
+                db,
+                job="queue",
+                source="trigger",
+                limit_minutes=30,
+                created_at=NOW + index,
+                item_key=key,
+                input_ids=[key],
+            )
+            store.claim_watcher(db, run.run_id, 222, NOW + index)
+    monkeypatch.setattr(
+        runner,
+        "run_job",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("busy job must not start a run")),
+    )
+    assert (
+        main(
+            [
+                "job",
+                "run",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == _common.REFUSED
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "busy"
+    assert "already in active runs" in out["reason"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert len(store.list_runs(db, job="queue")) == 2
+
+
 def test_job_list_and_show_report_active_runs_and_items(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

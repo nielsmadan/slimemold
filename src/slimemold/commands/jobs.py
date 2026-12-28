@@ -317,13 +317,14 @@ def _run_new_at_once(args: argparse.Namespace, paths: _JobPaths, job: JobDefinit
     now = int(time.time())
     with store.job_transaction(paths.state_dir, initialize=True) as db:
         active = store.active_runs_for_job(db, job.name, include_result_text=False)
-        busy = {run.item_key for run in active if run.item_key}
+        busy = store.busy_item_ids(db, job.name)
         handed_over = store.handed_over_items(db, job.name, [str(item["id"]) for item in polled])
         pending = [item for item in polled if str(item["id"]) not in handed_over | busy]
         accepted, rejected = items.separate_items(
             db, job=job.name, limit_minutes=job.limit_minutes, items=pending, now=now
         )
         room = len(active) < job.trigger.at_once
+        offered_running = [str(item["id"]) for item in polled if str(item["id"]) in busy]
     for rejection in rejected:
         alerts.emit_item_rejection(
             paths.config_dir,
@@ -356,6 +357,25 @@ def _run_new_at_once(args: argparse.Namespace, paths: _JobPaths, job: JobDefinit
             print(f"slimemold job run: {message}", file=sys.stderr)
         return _common.REFUSED
     if not accepted:
+        if offered_running:
+            message = (
+                f"the offered trigger items are already in active runs "
+                f"({', '.join(offered_running)})"
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "job": args.name,
+                            "status": "busy",
+                            "reason": message,
+                        }
+                    )
+                )
+            else:
+                print(f"slimemold job run: {message}", file=sys.stderr)
+            return _common.REFUSED
         with store.job_transaction(paths.state_dir, initialize=True) as db:
             skipped = store.create_run(
                 db,
