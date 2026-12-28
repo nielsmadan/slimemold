@@ -1,0 +1,101 @@
+# The clock service file: /etc/slimemold/clock-service.toml (default for --as-clock), or a
+# file passed with --config. In --as-clock mode, it must be a regular file with one hard link
+# (<= 64 KiB), and the file and every parent directory must belong to root or the owner of the
+# protected Slime Mold installation, never owned or writable by the service account, group, or
+# others. Unknown keys are refused. Store names and paths here, never secret values.
+#
+# Paths starting with ~/ expand against the service account's home directory.
+
+# Subprocess PATH for every lane and job.
+# Default: ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+path = ["/opt/example/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+# Optional alert command exported as SLIMEMOLD_ALERT_COMMAND in the LaunchAgent plist and
+# clean job environment. Must be an absolute executable path without '..'.
+alert_command = "/opt/example/bin/alert-room"
+
+# Directory for rotating job and supervisor logs (1 MiB x 3 backups, mode 0700 dir / 0600 files).
+# Default: "~/Library/Logs/slimemold"
+log_dir = "~/Library/Logs/slimemold"
+
+# LaunchAgent LimitLoadToSessionType written by `slimemold clock plist`.
+# Default: "Background" (valid: "Aqua", "Background", "LoginWindow", "StandardIO", "System").
+session_type = "Background"
+
+# Seconds to wait for an active tick to finish on upgrade or SIGTERM before cancelling it.
+# Default: 300. The generated LaunchAgent plist sets ExitTimeOut = drain_limit_secs + 30.
+drain_limit_secs = 300
+
+# Inline command that injects secrets only for jobs that list required_secrets or
+# optional_secrets. Leave this table out when jobs need no injected secrets.
+[injector]
+command = ["/bin/sh", "/opt/example/bin/with-secrets"]
+
+# Optional store file passed to the injector via store_variable, verified before and after
+# injection. Must be a regular file (not a symlink) writable only by its owner.
+store = "~/example/secrets.enc"
+store_variable = "EXAMPLE_SECRETS_FILE"
+forbidden_stores = ["~/.config/example/personal.enc"]
+forbid_caller_store = false
+
+# Variables passed to the injector only (stripped before the target job runs).
+[injector.env]
+EXAMPLE_REQUIRE_SECRETS = "1"
+
+# Built-in lane 1: tick followed sequentially by nudge.
+[jobs.tick]
+interval_secs = 300
+timeout_secs = 1800
+required_secrets = []
+optional_secrets = []
+
+[jobs.nudge]
+timeout_secs = 300
+required_secrets = []
+optional_secrets = []
+
+# Built-in lane 2: poll (skipped when ~/.config/slimemold/poll.toml is absent).
+# Waits up to wait_for_tick_secs for a due/active tick, then runs anyway so neither blocks the other.
+# GitHub access uses GH_TOKEN plus optional per-owner GH_TOKEN_<OWNER> tokens.
+[jobs.poll]
+interval_secs = 300
+timeout_secs = 180
+wait_for_tick_secs = 300
+required_secrets = ["GH_TOKEN"]
+optional_secrets = ["GH_TOKEN_EXAMPLE"]
+
+# Built-in lane 3: machine resource sampler (runs at lower CPU and disk priority).
+[jobs.resources]
+interval_secs = 60
+timeout_secs = 45
+nice = 5
+low_priority_io = true
+required_secrets = []
+optional_secrets = []
+
+# Built-in lane 4: always-on waiting serve + narrow-secret waiting collect.
+# GitHub access uses GH_TOKEN plus optional per-owner GH_TOKEN_<OWNER> tokens.
+[jobs.waiting]
+enabled = true
+required_secrets = ["GH_TOKEN"]
+optional_secrets = ["GH_TOKEN_EXAMPLE"]
+
+# Optional extra timed lanes. Each runs independently in its own session and process group.
+# Output is discarded by default (not stored on disk) while exit code and last_duration_secs go
+# into `slimemold clock status`. Set log_file explicitly to capture output under log_dir.
+# [[timed_jobs]]
+# name = "example-task"
+# argv = ["/opt/example/bin/example-task", "--check"]
+# interval_secs = 600
+# timeout_secs = 120
+# nice = 0                            # 0..20 (default: 0)
+# low_priority_io = false             # throttle disk I/O on macOS (default: false)
+# when_exists = "~/.config/slimemold/example.toml"
+# required_secrets = ["EXAMPLE_API_TOKEN"]
+# optional_secrets = []
+#
+# # Fixed non-secret environment variables for this job only (may override PATH; HOME,
+# # SSH_AUTH_SOCK, SLIMEMOLD_*, and names overlapping secrets are refused).
+# [timed_jobs.env]
+# PATH = "/opt/example/bin:/usr/bin:/bin"
+# SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22"

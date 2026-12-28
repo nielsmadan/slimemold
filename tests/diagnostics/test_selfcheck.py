@@ -1,5 +1,7 @@
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -10,6 +12,7 @@ import pytest
 from fixtures.rules_fixture import install_list
 from slimemold.cli import main
 from slimemold.commands.common import BUILD
+from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.config.clock_install import ClockInstallation
 from slimemold.config.service_policy import ClockPolicy
 from slimemold.runtime.store import NAME, connect
@@ -23,6 +26,7 @@ class Machine:
         self.state = base / "state"
         self.loaded = 0
         self.pause_marker: Path | None = None
+        self.expected_label = "sample.clock"
         self.config.write_text(
             'agents_dir = "a"\nprompt_dir = "p"\nwrapper_dir = "w"\nbellhop_config = "b.toml"\n'
             'default_cwd = "c"\n[homes]\n'
@@ -34,7 +38,9 @@ class Machine:
         return ClockPolicy(frozenset({"sample"}), self.pause_marker)
 
     def launchctl(self, argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith("/sample.clock")
+        assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(
+            f"/{self.expected_label}"
+        )
         return subprocess.CompletedProcess(argv, self.loaded, "", "")
 
     def check(
@@ -348,3 +354,253 @@ def test_selfcheck_without_an_admin_list_requires_the_installed_one(
     assert message.startswith(
         "config and service policy loaded" if listed else "Damaged: recipients.toml: missing"
     )
+
+
+def _stat_owned(attrs: os.stat_result, owner: int, mode: int | None = None) -> os.stat_result:
+    fields = list(attrs)
+    fields[4] = owner
+    if mode is not None:
+        fields[0] = mode
+    return os.stat_result(fields)
+
+
+def test_supervised_selfcheck_validates_protected_clock_service_config(
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path.resolve()
+    deploy_uid = os.getuid() + 100
+    runtime = root / "runtime/clock_install.py"
+    runtime.parent.mkdir()
+    runtime.touch(mode=0o644)
+    svc_cfg = root / "etc/clock-service.toml"
+    svc_cfg.parent.mkdir(mode=0o755)
+    svc_cfg.write_text('path = ["/usr/bin", "/bin"]\n', encoding="utf-8")
+    svc_cfg.chmod(0o644)
+
+    def metadata(path: Path) -> os.stat_result:
+        attrs = path.lstat()
+        if path.is_relative_to(root):
+            return _stat_owned(attrs, deploy_uid)
+        return _stat_owned(attrs, 0, attrs.st_mode & ~0o022)
+
+    monkeypatch.setattr(clock_install, "__file__", str(runtime))
+    monkeypatch.setattr(clock_install, "lstat", metadata)
+    monkeypatch.setattr(clock_install, "fstat", lambda fd: _stat_owned(os.fstat(fd), deploy_uid))
+    monkeypatch.setattr(clock_install, "access", lambda path, mode: False)
+    monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(
+            "sample.clock", supervised=True, service_config=svc_cfg
+        ),
+    )
+
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["config_parses"] == (
+        True,
+        "config, service policy, and clock service config loaded",
+    )
+    assert checks["jobs_loaded"] == (True, "launchd has loaded 1 of 1 jobs")
+
+    # Damaged TOML fails config_parses.
+    svc_cfg.write_text("unknown_setting = true\n", encoding="utf-8")
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert "unknown keys" in checks["config_parses"][1]
+
+    # Valid TOML owned by the service user fails config_parses.
+    svc_cfg.write_text('path = ["/usr/bin", "/bin"]\n', encoding="utf-8")
+
+    def file_owned_by_service(fd: int) -> os.stat_result:
+        attrs = os.fstat(fd)
+        owner = os.getuid() if stat.S_ISREG(attrs.st_mode) else deploy_uid
+        return _stat_owned(attrs, owner)
+
+    monkeypatch.setattr(clock_install, "fstat", file_owned_by_service)
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert "protected regular file" in checks["config_parses"][1]
+
+
+def test_supervised_selfcheck_fails_when_multiple_clock_launchagents_exist(
+    machine: Machine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def ambiguous(home: Path, uid: int) -> ClockInstallation | None:
+        raise ValueError("multiple installed clock LaunchAgents match")
+
+    monkeypatch.setattr("slimemold.config.clock_install.discover", ambiguous)
+    code, checks = machine.check(capsys, label=None)
+    assert code == 1
+    assert checks["config_parses"][0] is True
+    assert checks["jobs_loaded"] == (
+        False,
+        "ValueError: multiple installed clock LaunchAgents match",
+    )
+
+
+def test_supervised_unloaded_launchagent_passes_with_confirmed_pause_marker(
+    machine: Machine,
+    marker_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path.resolve()
+    deploy_uid = os.getuid() + 100
+    runtime = root / "runtime/clock_install.py"
+    runtime.parent.mkdir()
+    runtime.touch(mode=0o644)
+    svc_cfg = root / "etc/clock-service.toml"
+    svc_cfg.parent.mkdir(mode=0o755)
+    svc_cfg.write_text('path = ["/usr/bin", "/bin"]\n', encoding="utf-8")
+    svc_cfg.chmod(0o644)
+
+    def metadata(path: Path) -> os.stat_result:
+        attrs = path.lstat()
+        if path.is_relative_to(root):
+            return _stat_owned(attrs, deploy_uid)
+        return _stat_owned(attrs, 0, attrs.st_mode & ~0o022)
+
+    monkeypatch.setattr(clock_install, "__file__", str(runtime))
+    monkeypatch.setattr(clock_install, "lstat", metadata)
+    monkeypatch.setattr(clock_install, "fstat", lambda fd: _stat_owned(os.fstat(fd), deploy_uid))
+    monkeypatch.setattr(clock_install, "access", lambda path, mode: False)
+    monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(
+            "sample.clock", supervised=True, service_config=svc_cfg
+        ),
+    )
+
+    machine.loaded = 113
+    machine.pause_marker = marker_dir / "paused"
+    machine.pause_marker.write_text('{"by":"operator","at":1800000000,"reason":null}')
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["jobs_loaded"] == (
+        True,
+        "sample.clock is not loaded while the pause marker is present",
+    )
+
+
+def _setup_protected_service_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path.resolve()
+    deploy_uid = os.getuid() + 100
+    runtime = root / "runtime/clock_install.py"
+    runtime.parent.mkdir(exist_ok=True)
+    runtime.touch(mode=0o644)
+    svc_cfg = root / "etc/clock-service.toml"
+    svc_cfg.parent.mkdir(mode=0o755, exist_ok=True)
+    svc_cfg.write_text('path = ["/usr/bin", "/bin"]\n', encoding="utf-8")
+    svc_cfg.chmod(0o644)
+
+    def metadata(path: Path) -> os.stat_result:
+        attrs = path.lstat()
+        if path.is_relative_to(root):
+            return _stat_owned(attrs, deploy_uid)
+        return _stat_owned(attrs, 0, attrs.st_mode & ~0o022)
+
+    monkeypatch.setattr(clock_install, "__file__", str(runtime))
+    monkeypatch.setattr(clock_install, "lstat", metadata)
+    monkeypatch.setattr(clock_install, "fstat", lambda fd: _stat_owned(os.fstat(fd), deploy_uid))
+    monkeypatch.setattr(clock_install, "access", lambda path, mode: False)
+    monkeypatch.setattr(service_policy, "access", lambda path, mode: False)
+    return svc_cfg
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("org.example.slimemold-tick", False),
+        ("org.example.slimemold-clock", True),
+    ],
+)
+def test_supervised_selfcheck_resolves_label_endings_and_default_service_config(
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[str, bool],
+) -> None:
+    label, use_default_config = case
+    svc_cfg = _setup_protected_service_config(tmp_path, monkeypatch)
+    if use_default_config:
+        monkeypatch.setattr(clock_service, "SERVICE_CONFIG", svc_cfg)
+    machine.expected_label = label
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(
+            label,
+            supervised=True,
+            service_config=None if use_default_config else svc_cfg,
+        ),
+    )
+
+    code, checks = machine.check(capsys, label=None)
+    assert code == 0
+    assert checks["config_parses"] == (
+        True,
+        "config, service policy, and clock service config loaded",
+    )
+    assert checks["jobs_loaded"] == (True, "launchd has loaded 1 of 1 jobs")
+
+
+def test_supervised_selfcheck_with_explicit_label_validates_service_config(
+    machine: Machine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    svc_cfg = _setup_protected_service_config(tmp_path, monkeypatch)
+    label = "org.example.slimemold-clock"
+    machine.expected_label = label
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover_label",
+        lambda target, home, uid: ClockInstallation(
+            target, supervised=True, service_config=svc_cfg
+        ),
+    )
+
+    code, checks = machine.check(capsys, label=label)
+    assert code == 0
+    assert checks["config_parses"] == (
+        True,
+        "config, service policy, and clock service config loaded",
+    )
+
+    svc_cfg.write_text("unknown_setting = true\n", encoding="utf-8")
+    code, checks = machine.check(capsys, label=label)
+    assert code == 1
+    assert checks["config_parses"][0] is False
+    assert "unknown keys" in checks["config_parses"][1]
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "cannot read clock LaunchAgent org.example.slimemold-clock.plist: damaged",
+        "multiple installed clock LaunchAgents match org.example.slimemold-clock",
+    ],
+)
+def test_selfcheck_with_explicit_label_surfaces_discovery_errors(
+    machine: Machine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error_message: str,
+) -> None:
+    def failing(label: str, home: Path, uid: int) -> ClockInstallation | None:
+        raise ValueError(error_message)
+
+    label = "org.example.slimemold-clock"
+    machine.expected_label = label
+    monkeypatch.setattr("slimemold.config.clock_install.discover_label", failing)
+    code, checks = machine.check(capsys, label=label)
+    assert code == 1
+    assert checks["jobs_loaded"] == (False, f"ValueError: {error_message}")

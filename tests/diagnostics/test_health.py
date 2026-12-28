@@ -9,6 +9,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.commands.common import BUILD as INSTALLED
+from slimemold.config import clock_service
 from slimemold.config.clock_install import ClockInstallation
 from slimemold.config.service_policy import StartDecision
 from slimemold.diagnostics.health import DAY, JOBS, Launchd, Observations, document, launchd_state
@@ -16,6 +17,17 @@ from slimemold.runtime._build import Build
 from slimemold.runtime.store import NAME, Entry, Record, append, connect, window
 from slimemold.scheduler.journal import Intent, Journal
 from slimemold.scheduler.schedule import WINDOW, Cron, Job, Slot, recovery_deadline
+from slimemold.scheduler.supervisor_state import (
+    SCHEMA_VERSION as SUPERVISOR_SCHEMA,
+)
+from slimemold.scheduler.supervisor_state import (
+    STATE_FILENAME,
+    JobFailure,
+    JobSnapshot,
+    StartupError,
+    SupervisorState,
+    save_state,
+)
 
 NOW = 1_800_000_000
 BUILD = Build("1.2.3", None)
@@ -834,3 +846,904 @@ def test_health_warns_when_launcher_file_for_antigravity_link_is_unreadable(
     assert isinstance(warnings, list)
     assert code == 0
     assert any(w.startswith("Antigravity fleet root link not checked:") for w in warnings)
+
+
+@pytest.mark.parametrize(
+    ("code", "output", "expected"),
+    [
+        (
+            0,
+            "\tstate = running\n\tlast exit code = (never exited)\n",
+            Launchd(None, "running", supervised=True),
+        ),
+        (
+            0,
+            "\tstate = running\n\tlast exit code = 0\n",
+            Launchd(0, "running", supervised=True),
+        ),
+        (
+            0,
+            "\tstate = not running\n\tlast exit code = 1\n",
+            Launchd(1, "not running", supervised=True),
+        ),
+        (
+            0,
+            "\tother = value\n",
+            Launchd(
+                None,
+                state=None,
+                warning="launchd evidence unavailable: no state for sample",
+                supervised=True,
+            ),
+        ),
+        (
+            113,
+            "",
+            Launchd(None, state=None, supervised=True, unloaded=True),
+        ),
+        (
+            1,
+            "",
+            Launchd(
+                None,
+                state=None,
+                warning="launchd evidence unavailable: launchctl exited 1 for sample",
+                supervised=True,
+            ),
+        ),
+    ],
+)
+def test_launchd_state_supervised_handles_never_exited_and_unloaded(
+    monkeypatch: pytest.MonkeyPatch, code: int, output: str, expected: Launchd
+) -> None:
+    def fake(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv == ["/bin/launchctl", "print", "gui/501/sample"]
+        return subprocess.CompletedProcess(argv, code, output, "")
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fake)
+    assert launchd_state("sample", 501, supervised=True) == expected
+
+
+def test_legacy_health_document_omits_supervisor_field() -> None:
+    entries = [*run("run_t", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    doc = report(entries, Launchd(0))
+    assert "supervisor" not in doc
+
+
+def test_supervised_running_launchd_is_healthy_with_null_launchd_exit_and_supervisor_doc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    record_service_runs(tmp_path / NAME)
+    state = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=43210,
+        started_at=now - 600,
+        updated_at=now - 5,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=now - 5,
+                last_finished_at=now - 4,
+                last_exit=0,
+                last_status="ok",
+            ),
+            "nudge": JobSnapshot(
+                running=False,
+                last_started_at=now - 5,
+                last_finished_at=now - 4,
+                last_exit=0,
+                last_status="ok",
+            ),
+        },
+    )
+    save_state(tmp_path, state)
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+
+    def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[:2] == ["/bin/launchctl", "print"] and argv[2].endswith(f"/{label}")
+        return subprocess.CompletedProcess(
+            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+        )
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert result["schema_version"] == 1
+    assert result["warnings"] == []
+    assert [(j["name"], j["launchd_last_exit"], j["healthy"]) for j in result["jobs"]] == [
+        ("clock-tick", None, True),
+        ("clock-nudge", None, True),
+    ]
+    assert result["supervisor"] == {
+        "pid": 43210,
+        "started_at": now - 600,
+        "updated_at": now - 5,
+        "launchd_state": "running",
+        "launchd_last_exit": None,
+        "startup_error": None,
+        "config_error": None,
+        "jobs": {
+            "tick": {
+                "running": False,
+                "pid": None,
+                "last_started_at": now - 5,
+                "last_finished_at": now - 4,
+                "last_duration_secs": None,
+                "last_exit": 0,
+                "last_status": "ok",
+                "restarts": 0,
+            },
+            "nudge": {
+                "running": False,
+                "pid": None,
+                "last_started_at": now - 5,
+                "last_finished_at": now - 4,
+                "last_duration_secs": None,
+                "last_exit": 0,
+                "last_status": "ok",
+                "restarts": 0,
+            },
+        },
+    }
+
+
+def test_supervised_stopped_launchd_emits_warning_and_exposes_supervisor_fields() -> None:
+    entries = [*run("run_t", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(1, "not running", supervised=True),
+        ),
+        NOW,
+        BUILD,
+    )
+    assert doc["warnings"] == [
+        "supervisor LaunchAgent is not running (state: not running, last exit: 1)"
+    ]
+    assert doc["supervisor"] == {
+        "pid": None,
+        "started_at": None,
+        "updated_at": None,
+        "launchd_state": "not running",
+        "launchd_last_exit": 1,
+        "startup_error": None,
+        "config_error": None,
+        "jobs": {},
+    }
+
+
+def test_supervised_startup_error_marks_clock_tick_unhealthy_immediately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    record_service_runs(tmp_path / NAME)
+    state = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=54321,
+        started_at=now - 10,
+        updated_at=now - 1,
+        active=(),
+        jobs={},
+        startup_error=StartupError(at=now - 1, message="conflicting LaunchAgents are loaded"),
+    )
+    save_state(tmp_path, state)
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+
+    def launchctl(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv, 0, "\tstate = not running\n\tlast exit code = 1\n", ""
+        )
+
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", launchctl)
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1
+    assert "supervisor startup failed: conflicting LaunchAgents are loaded" in result["warnings"]
+    assert result["supervisor"]["startup_error"] == {
+        "at": now - 1,
+        "message": "conflicting LaunchAgents are loaded",
+    }
+    tick, nudge = result["jobs"]
+    assert (tick["healthy"], tick["reason"]) == (
+        False,
+        "supervisor startup failed: conflicting LaunchAgents are loaded",
+    )
+    assert nudge["healthy"] is True
+
+
+def test_supervised_job_failure_before_sqlite_surfaces_without_duplicating_recorded_failures() -> (
+    None
+):
+    entries = [
+        *run("run_t_ok", NOW - 500),
+        *run("run_n_ok", NOW - 490, job="clock-nudge"),
+    ]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=1234,
+        started_at=NOW - 1000,
+        updated_at=NOW - 10,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 200,
+                last_finished_at=NOW - 20,
+                last_exit=-15,
+                last_status="timeout",
+            ),
+            "nudge": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 490,
+                last_finished_at=NOW - 488,
+                last_exit=0,
+                last_status="ok",
+            ),
+        },
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    tick, nudge = jobs
+    assert tick["failed_runs"] == [{"started_at": NOW - 200, "exit": -15}]
+    assert tick["last_error"] == {
+        "at": NOW - 20,
+        "message": "supervisor reports timeout (exit -15)",
+    }
+    assert (tick["healthy"], tick["reason"]) == (
+        False,
+        "supervisor reports timeout (exit -15)",
+    )
+    assert nudge["healthy"] is True
+
+    # Already-recorded SQLite failure is not duplicated and keeps SQLite's message.
+    recorded_entries = [
+        *run("run_t_ok", NOW - 500),
+        *run("run_t_fail", NOW - 200, 1, error="bellhop did not answer"),
+        *run("run_n_ok", NOW - 490, job="clock-nudge"),
+    ]
+    recorded_sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=1234,
+        started_at=NOW - 1000,
+        updated_at=NOW - 190,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 201,
+                last_finished_at=NOW - 198,
+                last_exit=1,
+                last_status="failed",
+            ),
+        },
+    )
+    doc_recorded = document(
+        Observations(
+            [Record(0, e) for e in recorded_entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=recorded_sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    recorded_jobs = doc_recorded["jobs"]
+    assert isinstance(recorded_jobs, list)
+    assert recorded_jobs[0]["failed_runs"] == [{"started_at": NOW - 200, "exit": 1}]
+    assert recorded_jobs[0]["last_error"] == {
+        "at": NOW - 198,
+        "message": "bellhop did not answer",
+    }
+    assert (recorded_jobs[0]["healthy"], recorded_jobs[0]["reason"]) == (
+        False,
+        "supervisor reports exit 1",
+    )
+
+    # An in-flight rerun after a failure must not fabricate a failed_runs entry for the new start.
+    inflight_sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=1234,
+        started_at=NOW - 1000,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=True,
+                pid=9999,
+                last_started_at=NOW - 5,
+                last_finished_at=NOW - 198,
+                last_exit=1,
+                last_status="failed",
+            ),
+        },
+    )
+    doc_inflight = document(
+        Observations(
+            [Record(0, e) for e in recorded_entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=inflight_sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    inflight_jobs = doc_inflight["jobs"]
+    assert isinstance(inflight_jobs, list)
+    assert inflight_jobs[0]["failed_runs"] == [{"started_at": NOW - 200, "exit": 1}]
+
+
+def test_supervised_corrupt_state_file_is_reported_in_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+    corrupt = tmp_path / STATE_FILENAME
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    corrupt.chmod(0o600)
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+    monkeypatch.setattr(
+        "slimemold.diagnostics.health.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+        ),
+    )
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert any(w.startswith("supervisor state unavailable:") for w in result["warnings"])
+
+
+def test_supervised_pause_and_shutdown_request_hold_keep_clean_warnings() -> None:
+    entries = [
+        *run("run_t", NOW - 300),
+        *run("run_n", NOW - 290, job="clock-nudge"),
+        Entry(
+            NOW - 60,
+            "shutdown_hold",
+            None,
+            "event",
+            {
+                "event": "tick",
+                "status": "paused",
+                "decision": "paused",
+                "reason": "cycle shutdown requested",
+                "apply": True,
+            },
+        ),
+    ]
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+        ),
+        NOW,
+        BUILD,
+    )
+    assert doc["warnings"] == []
+    assert doc["latest_pause"] == {
+        "at": NOW - 60,
+        "job": "clock-tick",
+        "decision": "paused",
+        "reason": "cycle shutdown requested",
+    }
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    assert [(j["name"], j["launchd_last_exit"], j["healthy"]) for j in jobs] == [
+        ("clock-tick", None, True),
+        ("clock-nudge", None, True),
+    ]
+
+
+def test_legacy_health_ignores_leftover_supervisor_state_on_disk(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    record_service_runs(tmp_path / NAME)
+    save_state(
+        tmp_path,
+        SupervisorState(
+            schema_version=SUPERVISOR_SCHEMA,
+            pid=0,
+            started_at=now - 120,
+            updated_at=now - 10,
+            active=(),
+            jobs={
+                "tick": JobSnapshot(
+                    running=False,
+                    last_started_at=now - 60,
+                    last_finished_at=now - 50,
+                    last_exit=1,
+                    last_status="failed",
+                )
+            },
+            startup_error=StartupError(at=now - 10, message="conflicting LaunchAgents are loaded"),
+        ),
+    )
+    label = "org.example.slimemold-tick"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover", lambda home, uid: ClockInstallation(label)
+    )
+    monkeypatch.setattr(
+        "slimemold.diagnostics.health.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, "\tstate = not running\n\tlast exit code = 0\n", ""
+        ),
+    )
+
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert "supervisor" not in result
+    assert result["warnings"] == []
+    tick, nudge = result["jobs"]
+    assert (
+        tick["healthy"],
+        tick["launchd_last_exit"],
+        tick["failed_runs"],
+        tick["last_error"],
+    ) == (
+        True,
+        0,
+        [],
+        None,
+    )
+    assert nudge["healthy"] is True
+
+    corrupt = tmp_path / STATE_FILENAME
+    corrupt.write_text("{not valid json", encoding="utf-8")
+    corrupt.chmod(0o600)
+    code_corrupt = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result_corrupt = json.loads(capsys.readouterr().out)
+    assert code_corrupt == 0
+    assert "supervisor" not in result_corrupt
+    assert result_corrupt["warnings"] == []
+
+
+def test_legacy_document_ignores_passed_supervisor_state_and_warning() -> None:
+    entries = [*run("run_t", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=0,
+        started_at=NOW - 100,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 50,
+                last_finished_at=NOW - 40,
+                last_exit=1,
+                last_status="failed",
+            )
+        },
+        startup_error=StartupError(at=NOW - 5, message="broken"),
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(0, supervised=False),
+            supervisor=sup,
+            supervisor_warning="supervisor state unavailable: corrupt",
+        ),
+        NOW,
+        BUILD,
+    )
+    assert "supervisor" not in doc
+    assert doc["warnings"] == []
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    assert (jobs[0]["healthy"], jobs[0]["failed_runs"], jobs[0]["last_error"]) == (True, [], None)
+
+
+@pytest.mark.parametrize(
+    "start_decision",
+    [None, StartDecision("paused", "pause marker present")],
+)
+def test_supervised_running_with_nonzero_exit_warns_even_when_paused(
+    start_decision: StartDecision | None,
+) -> None:
+    entries = [*run("run_t", NOW - 300), *run("run_n", NOW - 290, job="clock-nudge")]
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(1, "running", supervised=True),
+            start_decision=start_decision,
+        ),
+        NOW,
+        BUILD,
+    )
+    assert doc["warnings"] == ["supervisor LaunchAgent last exited 1 (state: running)"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (113, "", StartDecision("paused", "pause marker present"), []),
+        (
+            113,
+            "",
+            StartDecision("allowed", "pause marker absent"),
+            ["supervisor LaunchAgent is not loaded"],
+        ),
+        (
+            113,
+            "",
+            StartDecision("unavailable", "cannot trust pause marker directory"),
+            ["supervisor LaunchAgent is not loaded"],
+        ),
+        (
+            0,
+            "\tstate = not running\n\tlast exit code = 0\n",
+            StartDecision("paused", "pause marker present"),
+            [],
+        ),
+        (
+            0,
+            "\tstate = not running\n\tlast exit code = 0\n",
+            StartDecision("allowed", "pause marker absent"),
+            ["supervisor LaunchAgent is not running (state: not running, last exit: 0)"],
+        ),
+        (
+            0,
+            "\tstate = not running\n\tlast exit code = 1\n",
+            StartDecision("paused", "pause marker present"),
+            ["supervisor LaunchAgent is not running (state: not running, last exit: 1)"],
+        ),
+        (
+            -15,
+            "",
+            StartDecision("paused", "pause marker present"),
+            ["launchd evidence unavailable: launchctl exited -15 for org.example.slimemold-clock"],
+        ),
+    ],
+)
+def test_supervised_launchd_pause_marker_behavior(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[int, str, StartDecision, list[str]],
+) -> None:
+    returncode, stdout, decision, expected_warnings = case
+    record_service_runs(tmp_path / NAME)
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True),
+    )
+    monkeypatch.setattr(
+        "slimemold.diagnostics.health.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, returncode, stdout, ""),
+    )
+    monkeypatch.setattr(
+        "slimemold.config.service_policy.installed_start_decision",
+        lambda: decision,
+    )
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert result["warnings"] == expected_warnings
+    assert result["restart_misses"] == []
+    assert "supervisor" in result
+
+
+def test_supervised_start_failed_and_clock_nudge_failures() -> None:
+    entries = [*run("run_t_ok", NOW - 300), *run("run_n_ok", NOW - 290, job="clock-nudge")]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=1234,
+        started_at=NOW - 1000,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 100,
+                last_finished_at=NOW - 99,
+                last_exit=None,
+                last_status="start_failed",
+            ),
+            "nudge": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 80,
+                last_finished_at=NOW - 78,
+                last_exit=1,
+                last_status="failed",
+            ),
+        },
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    tick, nudge = jobs
+    assert tick["healthy"] is False
+    assert tick["reason"] == "supervisor reports start_failed"
+    assert tick["failed_runs"] == []
+    assert tick["last_error"] == {"at": NOW - 99, "message": "supervisor reports start_failed"}
+
+    assert nudge["healthy"] is False
+    assert nudge["reason"] == "supervisor reports exit 1"
+    assert nudge["failed_runs"] == [{"started_at": NOW - 80, "exit": 1}]
+    assert nudge["last_error"] == {"at": NOW - 78, "message": "supervisor reports exit 1"}
+
+
+def test_health_with_explicit_label_surfaces_discovery_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_service_runs(tmp_path / NAME)
+
+    def broken(label: str, home: Path, uid: int) -> ClockInstallation | None:
+        raise ValueError(f"cannot read clock LaunchAgent {label}.plist: damaged")
+
+    def fail_if_called(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"launchctl should not run: {argv}")
+
+    monkeypatch.setattr("slimemold.config.clock_install.discover_label", broken)
+    monkeypatch.setattr("slimemold.diagnostics.health.subprocess.run", fail_if_called)
+
+    code = main(
+        [
+            "health",
+            "--json",
+            "--state-dir",
+            str(tmp_path),
+            "--launchd-label",
+            "org.example.slimemold-clock",
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert result["warnings"] == [
+        (
+            "launchd evidence unavailable: cannot read clock LaunchAgent"
+            " org.example.slimemold-clock.plist: damaged"
+        )
+    ]
+    assert "supervisor" not in result
+    assert result["jobs"][0]["launchd_last_exit"] is None
+
+
+def test_supervised_recent_failures_survive_later_success_and_dedup_by_finished_at() -> None:
+    # A prior unrecorded timeout stays in failed_runs even after a newer run succeeded,
+    # while a SQLite-recorded failure whose started_at drifted > 5s from supervisor spawn
+    # is deduplicated by finished_at + matching exit code.
+    entries = [
+        *run("run_t_fail_slow_start", NOW - 380, 1, error="bellhop slow startup"),
+        *run("run_t_ok", NOW - 60),
+        *run("run_n_ok", NOW - 50, job="clock-nudge"),
+    ]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=1234,
+        started_at=NOW - 1000,
+        updated_at=NOW - 40,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 60,
+                last_finished_at=NOW - 58,
+                last_exit=0,
+                last_status="ok",
+            ),
+            "nudge": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 50,
+                last_finished_at=NOW - 48,
+                last_exit=0,
+                last_status="ok",
+            ),
+        },
+        recent_failures=(
+            # Unrecorded failure before SQLite opened, older than latest success:
+            JobFailure(
+                job="tick",
+                started_at=NOW - 700,
+                finished_at=NOW - 690,
+                exit=-15,
+                status="timeout",
+            ),
+            # Same failure as run_t_fail_slow_start (started 10s earlier in supervisor,
+            # finished at NOW - 378 matching SQLite finished_at = NOW - 378):
+            JobFailure(
+                job="tick",
+                started_at=NOW - 390,
+                finished_at=NOW - 378,
+                exit=1,
+                status="failed",
+            ),
+            # Unrecorded nudge failure:
+            JobFailure(
+                job="nudge",
+                started_at=NOW - 500,
+                finished_at=NOW - 498,
+                exit=1,
+                status="start_failed",
+            ),
+        ),
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    tick, nudge = jobs
+    assert tick["healthy"] is True
+    assert tick["failed_runs"] == [
+        {"started_at": NOW - 700, "exit": -15},
+        {"started_at": NOW - 380, "exit": 1},
+    ]
+    assert tick["last_error"] == {"at": NOW - 378, "message": "bellhop slow startup"}
+    assert nudge["healthy"] is True
+    assert nudge["failed_runs"] == [{"started_at": NOW - 500, "exit": 1}]
+    assert nudge["last_error"] == {
+        "at": NOW - 498,
+        "message": "supervisor reports start_failed (exit 1)",
+    }
+
+
+def test_supervised_health_propagates_configured_tick_interval_secs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = int(time.time())
+    # Last success was 900s ago: stale under default 300s (2*300=600), healthy under 600s (2*600=1200).
+    entries = [
+        *stored("run_t", "clock-tick", now - 900, now - 898, 0),
+        *stored("run_n", "clock-nudge", now - 890, now - 888, 0),
+    ]
+    save(tmp_path / NAME, entries)
+    cfg_path = tmp_path / "clock-service.toml"
+    cfg_path.write_text("[jobs.tick]\ninterval_secs = 600\n", encoding="utf-8")
+    cfg_path.chmod(0o600)
+    loaded = clock_service.read_clock_service_config(cfg_path, tmp_path, require_protected=False)
+
+    label = "org.example.slimemold-clock"
+    monkeypatch.setattr(
+        "slimemold.config.clock_install.discover",
+        lambda home, uid: ClockInstallation(label, supervised=True, service_config=cfg_path),
+    )
+    monkeypatch.setattr(
+        clock_service,
+        "read_clock_service_config",
+        lambda path, home, **kwargs: loaded,
+    )
+    monkeypatch.setattr(
+        "slimemold.diagnostics.health.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, "\tstate = running\n\tlast exit code = (never exited)\n", ""
+        ),
+    )
+    code = main(["health", "--json", "--state-dir", str(tmp_path)])
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0
+    tick, nudge = result["jobs"]
+    assert (tick["expected_interval_secs"], tick["healthy"]) == (600, True)
+    assert (nudge["expected_interval_secs"], nudge["healthy"]) == (600, True)
+
+
+@pytest.mark.parametrize("status", ["timeout", "drain_killed"])
+def test_supervised_timeout_or_drain_killed_with_zero_exit_marks_unhealthy(status: str) -> None:
+    entries = [
+        *run("run_t", NOW - 30, exit=0),
+        *run("run_n", NOW - 25, job="clock-nudge", exit=0),
+    ]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=43210,
+        started_at=NOW - 1000,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={
+            "tick": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 30,
+                last_finished_at=NOW - 10,
+                last_exit=0,
+                last_status=status,
+            ),
+            "nudge": JobSnapshot(
+                running=False,
+                last_started_at=NOW - 25,
+                last_finished_at=NOW - 24,
+                last_exit=0,
+                last_status="ok",
+            ),
+        },
+        recent_failures=(
+            JobFailure(
+                job="tick",
+                started_at=NOW - 30,
+                finished_at=NOW - 10,
+                exit=1,
+                status=status,
+            ),
+        ),
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    tick = jobs[0]
+    assert tick["healthy"] is False
+    assert tick["last_error"] == {
+        "at": NOW - 10,
+        "message": f"supervisor reports {status} (exit 1)",
+    }
+    assert tick["failed_runs"] == [{"started_at": NOW - 30, "exit": 1}]
+
+
+def test_supervised_config_error_surfaces_in_health_warnings_and_supervisor_doc() -> None:
+    entries = [*run("run_t", NOW - 60), *run("run_n", NOW - 55, job="clock-nudge")]
+    sup = SupervisorState(
+        schema_version=SUPERVISOR_SCHEMA,
+        pid=43210,
+        started_at=NOW - 600,
+        updated_at=NOW - 5,
+        active=(),
+        jobs={},
+        config_error=StartupError(
+            at=NOW - 5, message="/etc/slimemold/clock-service.toml: invalid TOML"
+        ),
+    )
+    doc = document(
+        Observations(
+            [Record(0, e) for e in entries],
+            Launchd(None, "running", supervised=True),
+            supervisor=sup,
+        ),
+        NOW,
+        BUILD,
+    )
+    assert doc["warnings"] == [
+        "supervisor config reload failed: /etc/slimemold/clock-service.toml: invalid TOML"
+    ]
+    sup_doc = doc["supervisor"]
+    assert isinstance(sup_doc, dict)
+    assert sup_doc["config_error"] == {
+        "at": NOW - 5,
+        "message": "/etc/slimemold/clock-service.toml: invalid TOML",
+    }
+    jobs = doc["jobs"]
+    assert isinstance(jobs, list)
+    assert all(j["healthy"] is True for j in jobs)

@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 
 from slimemold.commands import clock as _clock
+from slimemold.commands import clock_service as _clock_service
 from slimemold.commands import common as _common
 from slimemold.commands import cycle as _cycle
 from slimemold.commands import diagnostics as _diagnostics
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("exit", help="request graceful shutdown of the calling bound session")
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     _sync.add_sync(commands, config_home)
+    _clock_service.add_clock(commands)
     clock = commands.add_parser("tick", help="preview due slots or dispatch one scheduler tick")
     source = clock.add_mutually_exclusive_group()
     source.add_argument("--config", type=Path, help="sync config (interactive only)")
@@ -127,6 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in ("tick", "nudge", "poll"):
         return _clock.clock_command(args)
     queries: dict[str, Callable[[], int]] = {
+        "clock": lambda: _clock_service.run_clock_cli(args),
         "sync": partial(_sync.run_sync, args),
         "health": partial(_diagnostics.run_health, args),
         "log": partial(_diagnostics.run_query, args),

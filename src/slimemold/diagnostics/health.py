@@ -9,15 +9,27 @@ from slimemold.config.service_policy import StartDecision
 from slimemold.fleet_cycle.restart_health import RestartEvidence, diagnose
 from slimemold.runtime._build import Build
 from slimemold.runtime.store import Entry, Record
+from slimemold.scheduler.supervisor_state import (
+    JobFailure,
+    JobSnapshot,
+    StartupError,
+    SupervisorState,
+    job_snapshot_to_dict,
+    startup_error_to_dict,
+)
 
 SCHEMA = 1
 DAY = 24 * 60 * 60
 INTERVAL = 300
 MAX_RUN = 30 * 60
+NOT_FOUND = 113
 JOBS = ("clock-tick", "clock-nudge")
+SUPERVISOR_JOBS = {"clock-tick": "tick", "clock-nudge": "nudge"}
+SUPERVISOR_MATCH_WINDOW = 5
 LAST_EXIT = re.compile(r"^\s*last exit code = (-?\d+)\s*$", re.MULTILINE)
 STATE = re.compile(r"^\s*state = (.+?)\s*$", re.MULTILINE)
 IDLE = "not running"
+RUNNING = "running"
 
 
 @dataclass
@@ -90,14 +102,14 @@ def observed_pause(entry: Entry, now: int) -> PauseHold | None:
     )
 
 
-def unobserved(observed: Sequence[int], now: int) -> list[int]:
+def unobserved(observed: Sequence[int], now: int, interval_secs: int = INTERVAL) -> list[int]:
     edge = now - DAY
     earlier = [edge] if any(at < edge for at in observed) else []
     recent = [at for at in observed if edge <= at <= now]
     return [
         due
         for begin, end in pairwise([*earlier, *recent, now])
-        for due in range(begin + INTERVAL, end - INTERVAL + 1, INTERVAL)
+        for due in range(begin + interval_secs, end - interval_secs + 1, interval_secs)
     ]
 
 
@@ -116,43 +128,214 @@ def last_success(runs: Sequence[Run]) -> int | None:
     )
 
 
-def verdict(runs: Sequence[Run], now: int, launchd_exit: int | None) -> str | None:
+def verdict(
+    runs: Sequence[Run],
+    now: int,
+    launchd_exit: int | None,
+    interval_secs: int = INTERVAL,
+) -> str | None:
     if not runs:
         return "no run recorded"
     success = last_success(runs)
     if success is None:
         return "no successful run recorded"
-    if now - success > 2 * INTERVAL:
+    if now - success > 2 * interval_secs:
         return f"no successful run for {now - success} seconds"
     if launchd_exit not in (None, 0):
         return f"launchd reports exit {launchd_exit}"
     return None
 
 
+@dataclass(frozen=True)
+class _SupervisorJobFailure:
+    started_at: int | None
+    finished_at: int
+    exit_code: int | None
+    status: str | None
+    message: str
+
+
+def _format_supervisor_failure_message(status: str | None, exit_code: int | None) -> str:
+    if status == "start_failed" and exit_code is None:
+        return "supervisor reports start_failed"
+    if status not in (None, "failed", "ok"):
+        if exit_code is not None:
+            return f"supervisor reports {status} (exit {exit_code})"
+        return f"supervisor reports {status}"
+    return f"supervisor reports exit {exit_code}"
+
+
+def _supervisor_job_failure(snapshot: JobSnapshot | None) -> _SupervisorJobFailure | None:
+    if snapshot is None or snapshot.last_finished_at is None or snapshot.last_status == "cancelled":
+        return None
+    started_at = (
+        snapshot.last_started_at
+        if not snapshot.running
+        and snapshot.last_started_at is not None
+        and snapshot.last_started_at <= snapshot.last_finished_at
+        else None
+    )
+    if snapshot.last_exit not in (None, 0):
+        exit_code = snapshot.last_exit
+        return _SupervisorJobFailure(
+            started_at=started_at,
+            finished_at=snapshot.last_finished_at,
+            exit_code=exit_code,
+            status=snapshot.last_status,
+            message=_format_supervisor_failure_message(snapshot.last_status, exit_code),
+        )
+    if snapshot.last_status in ("timeout", "drain_killed"):
+        return _SupervisorJobFailure(
+            started_at=started_at,
+            finished_at=snapshot.last_finished_at,
+            exit_code=1,
+            status=snapshot.last_status,
+            message=_format_supervisor_failure_message(snapshot.last_status, 1),
+        )
+    if snapshot.last_status == "start_failed":
+        return _SupervisorJobFailure(
+            started_at=started_at,
+            finished_at=snapshot.last_finished_at,
+            exit_code=None,
+            status=snapshot.last_status,
+            message=_format_supervisor_failure_message(snapshot.last_status, None),
+        )
+    return None
+
+
+def _from_job_failure(failure: JobFailure) -> _SupervisorJobFailure:
+    return _SupervisorJobFailure(
+        started_at=failure.started_at,
+        finished_at=failure.finished_at,
+        exit_code=failure.exit,
+        status=failure.status,
+        message=_format_supervisor_failure_message(failure.status, failure.exit),
+    )
+
+
+def _exit_matches(run: Run, failure: _SupervisorJobFailure) -> bool:
+    if run.exit is None or run.exit == 0:
+        return False
+    if failure.exit_code is None:
+        return True
+    if failure.status in ("timeout", "drain_killed") or failure.exit_code < 0:
+        return True
+    return run.exit == failure.exit_code
+
+
+def _is_supervisor_failure_recorded(failure: _SupervisorJobFailure, failed: Sequence[Run]) -> bool:
+    for run in failed:
+        if not _exit_matches(run, failure):
+            continue
+        if failure.started_at is not None:
+            if abs(run.started_at - failure.started_at) <= SUPERVISOR_MATCH_WINDOW:
+                return True
+            if (
+                run.finished_at is not None
+                and abs(run.finished_at - failure.finished_at) <= SUPERVISOR_MATCH_WINDOW
+                and failure.started_at - SUPERVISOR_MATCH_WINDOW
+                <= run.started_at
+                <= failure.finished_at + SUPERVISOR_MATCH_WINDOW
+            ):
+                return True
+        elif (
+            run.finished_at is not None
+            and abs(run.finished_at - failure.finished_at) <= SUPERVISOR_MATCH_WINDOW
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class _JobContext:
+    launchd_exit: int | None = None
+    supervisor_snapshot: JobSnapshot | None = None
+    supervisor_failures: Sequence[JobFailure] = ()
+    startup_error_reason: str | None = None
+    interval_secs: int = INTERVAL
+
+
 def job_health(
-    job: str, runs: Sequence[Run], pauses: Sequence[int], now: int, launchd_exit: int | None
+    job: str,
+    runs: Sequence[Run],
+    pauses: Sequence[int],
+    now: int,
+    context: _JobContext = _JobContext(),
 ) -> dict[str, object]:
     failed = sorted(
         (run for run in runs if run.exit not in (None, 0) and run.finished_at is not None),
         key=lambda run: run.finished_at or 0,
     )
-    reason = verdict(runs, now, launchd_exit)
+    success = last_success(runs)
+    sup_failure = _supervisor_job_failure(context.supervisor_snapshot)
+    recent_sup_failure = (
+        sup_failure if sup_failure is not None and sup_failure.finished_at >= now - DAY else None
+    )
+
+    candidate_failures = [
+        _from_job_failure(item)
+        for item in context.supervisor_failures
+        if item.finished_at >= now - DAY
+    ]
+    if recent_sup_failure is not None and not any(
+        item.finished_at == recent_sup_failure.finished_at
+        and (
+            recent_sup_failure.started_at is None
+            or item.started_at == recent_sup_failure.started_at
+        )
+        for item in candidate_failures
+    ):
+        candidate_failures.append(recent_sup_failure)
+
+    failed_runs: list[dict[str, int]] = [
+        {"started_at": run.started_at, "exit": run.exit}
+        for run in failed
+        if run.exit is not None and (run.finished_at or 0) >= now - DAY
+    ]
+    unrecorded_failures = [
+        failure
+        for failure in candidate_failures
+        if not _is_supervisor_failure_recorded(failure, failed)
+    ]
+    for failure in unrecorded_failures:
+        if failure.exit_code is not None and failure.started_at is not None:
+            failed_runs.append({"started_at": failure.started_at, "exit": failure.exit_code})
+    failed_runs.sort(key=lambda item: item["started_at"])
+
+    last_error: dict[str, object] | None = (
+        {"at": failed[-1].finished_at, "message": failed[-1].message} if failed else None
+    )
+    if unrecorded_failures:
+        newest_unrecorded = max(unrecorded_failures, key=lambda item: item.finished_at)
+        if last_error is None or newest_unrecorded.finished_at >= (failed[-1].finished_at or 0):
+            last_error = {
+                "at": newest_unrecorded.finished_at,
+                "message": newest_unrecorded.message,
+            }
+
+    reason = context.startup_error_reason
+    if reason is None:
+        reason = verdict(runs, now, context.launchd_exit, interval_secs=context.interval_secs)
+        if recent_sup_failure is not None and (
+            (reason is None and recent_sup_failure.finished_at >= (success or 0))
+            or reason in ("no run recorded", "no successful run recorded")
+        ):
+            reason = recent_sup_failure.message
+
     return {
         "name": job,
-        "expected_interval_secs": INTERVAL,
+        "expected_interval_secs": context.interval_secs,
         "last_run_at": runs[-1].started_at if runs else None,
-        "last_success_at": last_success(runs),
-        "last_error": {"at": failed[-1].finished_at, "message": failed[-1].message}
-        if failed
-        else None,
-        "launchd_last_exit": launchd_exit,
-        "failed_runs": [
-            {"started_at": run.started_at, "exit": run.exit}
-            for run in failed
-            if (run.finished_at or 0) >= now - DAY
-        ],
+        "last_success_at": success,
+        "last_error": last_error,
+        "launchd_last_exit": context.launchd_exit,
+        "failed_runs": failed_runs,
         "missed_slots": [],
-        "unobserved_slots": unobserved(sorted([*(run.started_at for run in runs), *pauses]), now),
+        "unobserved_slots": unobserved(
+            sorted([*(run.started_at for run in runs), *pauses]),
+            now,
+            interval_secs=context.interval_secs,
+        ),
         "healthy": reason is None,
         "reason": reason,
     }
@@ -163,9 +346,35 @@ class Launchd:
     exit: int | None
     state: str | None = IDLE
     warning: str | None = None
+    supervised: bool = False
+    unloaded: bool = False
 
 
-def launchd_state(label: str, uid: int) -> Launchd:
+def _supervised_launchd_state(label: str, result: subprocess.CompletedProcess[str]) -> Launchd:
+    if result.returncode == NOT_FOUND:
+        return Launchd(None, state=None, supervised=True, unloaded=True)
+    if result.returncode != 0:
+        return Launchd(
+            None,
+            state=None,
+            warning=f"launchd evidence unavailable: launchctl exited {result.returncode} for {label}",
+            supervised=True,
+        )
+    found = LAST_EXIT.search(result.stdout)
+    state = STATE.search(result.stdout)
+    state_str = state.group(1) if state else None
+    exit_code = int(found.group(1)) if found is not None else None
+    if state_str is None and exit_code is None:
+        return Launchd(
+            None,
+            state=None,
+            warning=f"launchd evidence unavailable: no state for {label}",
+            supervised=True,
+        )
+    return Launchd(exit_code, state_str, supervised=True)
+
+
+def launchd_state(label: str, uid: int, *, supervised: bool = False) -> Launchd:
     try:
         result = subprocess.run(
             ["/bin/launchctl", "print", f"gui/{uid}/{label}"],
@@ -175,12 +384,85 @@ def launchd_state(label: str, uid: int) -> Launchd:
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return Launchd(None, warning=f"launchd evidence unavailable: {exc}")
+        return Launchd(
+            None,
+            state=None if supervised else IDLE,
+            warning=f"launchd evidence unavailable: {exc}",
+            supervised=supervised,
+        )
+    if supervised:
+        return _supervised_launchd_state(label, result)
     found = LAST_EXIT.search(result.stdout)
+    state = STATE.search(result.stdout)
     if result.returncode != 0 or found is None:
         return Launchd(None, warning=f"launchd evidence unavailable: no last exit code for {label}")
-    state = STATE.search(result.stdout)
     return Launchd(int(found.group(1)), state.group(1) if state else None)
+
+
+def _supervised_launchd_warning(
+    launchd: Launchd, start_decision: StartDecision | None = None
+) -> str | None:
+    if launchd.warning is not None:
+        return launchd.warning
+    paused = start_decision is not None and start_decision.decision == "paused"
+    if launchd.unloaded:
+        return None if paused else "supervisor LaunchAgent is not loaded"
+    if launchd.exit not in (None, 0):
+        if launchd.state == RUNNING:
+            return f"supervisor LaunchAgent last exited {launchd.exit} (state: {RUNNING})"
+        return (
+            f"supervisor LaunchAgent is not running "
+            f"(state: {launchd.state or 'unknown'}, last exit: {launchd.exit})"
+        )
+    if launchd.state == RUNNING or paused:
+        return None
+    detail = f"state: {launchd.state or 'unknown'}"
+    if launchd.exit is not None:
+        detail = f"{detail}, last exit: {launchd.exit}"
+    return f"supervisor LaunchAgent is not running ({detail})"
+
+
+def _active_startup_error(
+    supervisor: SupervisorState | None, launchd: Launchd
+) -> StartupError | None:
+    if supervisor is None or supervisor.startup_error is None:
+        return None
+    err = supervisor.startup_error
+    if err.at >= supervisor.started_at or supervisor.pid == 0 or launchd.state != RUNNING:
+        return err
+    return None
+
+
+def _supervisor_section(supervisor: SupervisorState | None, launchd: Launchd) -> dict[str, object]:
+    if supervisor is None:
+        return {
+            "pid": None,
+            "started_at": None,
+            "updated_at": None,
+            "launchd_state": launchd.state,
+            "launchd_last_exit": launchd.exit,
+            "startup_error": None,
+            "config_error": None,
+            "jobs": {},
+        }
+    return {
+        "pid": supervisor.pid,
+        "started_at": supervisor.started_at,
+        "updated_at": supervisor.updated_at,
+        "launchd_state": launchd.state,
+        "launchd_last_exit": launchd.exit,
+        "startup_error": (
+            startup_error_to_dict(supervisor.startup_error)
+            if supervisor.startup_error is not None
+            else None
+        ),
+        "config_error": (
+            startup_error_to_dict(supervisor.config_error)
+            if supervisor.config_error is not None
+            else None
+        ),
+        "jobs": {name: job_snapshot_to_dict(snap) for name, snap in supervisor.jobs.items()},
+    }
 
 
 def correlated(
@@ -217,6 +499,9 @@ class Observations:
     warnings: Sequence[str] = ()
     restarts: RestartEvidence = field(default_factory=RestartEvidence)
     start_decision: StartDecision | None = None
+    supervisor: SupervisorState | None = None
+    supervisor_warning: str | None = None
+    interval_secs: int = INTERVAL
 
 
 def document(observed: Observations, now: int, build: Build) -> dict[str, object]:
@@ -226,20 +511,73 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
     ]
     recent_holds = [hold for hold in holds if hold.at >= now - DAY]
     last_pause = max(reversed(recent_holds), key=lambda hold: hold.at, default=None)
-    evidence, withheld = correlated(observed.launchd, runs, last_pause.at if last_pause else None)
-    warnings = [*observed.warnings, *([withheld] if withheld else [])]
+    supervised = observed.launchd.supervised
+    interval_secs = observed.interval_secs
+    if supervised:
+        evidence: int | None = None
+        launchd_warning = _supervised_launchd_warning(observed.launchd, observed.start_decision)
+    else:
+        evidence, launchd_warning = correlated(
+            observed.launchd, runs, last_pause.at if last_pause else None
+        )
+    warnings = [*observed.warnings, *([launchd_warning] if launchd_warning else [])]
+    tick_startup_reason: str | None = None
+    if supervised:
+        if observed.supervisor_warning is not None:
+            warnings.append(observed.supervisor_warning)
+        if observed.supervisor is not None and observed.supervisor.config_error is not None:
+            warnings.append(
+                f"supervisor config reload failed: {observed.supervisor.config_error.message}"
+            )
+        startup_err = _active_startup_error(observed.supervisor, observed.launchd)
+        if startup_err is not None:
+            startup_message = f"supervisor startup failed: {startup_err.message}"
+            warnings.append(startup_message)
+            tick_success = last_success(runs["clock-tick"])
+            if (
+                tick_success is None
+                or now - tick_success > 2 * interval_secs
+                or startup_err.at >= tick_success
+                or observed.launchd.state != RUNNING
+            ):
+                tick_startup_reason = startup_message
     jobs = []
     for job in JOBS:
         warnings.extend(unfinished(job, runs[job], now))
         pauses = [hold.at for hold in recent_holds if hold.job == job]
+        sup_job = SUPERVISOR_JOBS[job]
+        snapshot = (
+            observed.supervisor.jobs.get(sup_job)
+            if supervised and observed.supervisor is not None
+            else None
+        )
+        sup_failures = (
+            tuple(item for item in observed.supervisor.recent_failures if item.job == sup_job)
+            if supervised and observed.supervisor is not None
+            else ()
+        )
         jobs.append(
-            job_health(job, runs[job], pauses, now, evidence if job == "clock-tick" else None)
+            job_health(
+                job,
+                runs[job],
+                pauses,
+                now,
+                _JobContext(
+                    launchd_exit=evidence if job == "clock-tick" else None,
+                    supervisor_snapshot=snapshot,
+                    supervisor_failures=sup_failures,
+                    startup_error_reason=tick_startup_reason if job == "clock-tick" else None,
+                    interval_secs=interval_secs,
+                ),
+            )
         )
     restart_health = diagnose(
-        observed.restarts, [hold.at for hold in holds], observed.start_decision
+        observed.restarts,
+        [hold.at for hold in holds],
+        observed.start_decision if observed.restarts.misses else None,
     )
     misses = restart_health.misses
-    return {
+    payload: dict[str, object] = {
         "schema_version": SCHEMA,
         "version": build.version,
         "commit": build.commit,
@@ -250,6 +588,9 @@ def document(observed: Observations, now: int, build: Build) -> dict[str, object
         "jobs": jobs,
         "restart_misses": [asdict(miss) for miss in misses] if misses is not None else None,
     }
+    if supervised:
+        payload["supervisor"] = _supervisor_section(observed.supervisor, observed.launchd)
+    return payload
 
 
 def unreadable(now: int, build: Build, message: str) -> dict[str, object]:
