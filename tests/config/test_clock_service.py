@@ -977,6 +977,33 @@ def test_conflicting_launchd_labels_fails_closed_on_launchctl_error() -> None:
     with pytest.raises(ValueError, match="launchctl exited 9"):
         conflicting_launchd_labels(SERVICE_UID, own_label=LABEL_CLOCK, runner=print_fails)
 
+    # Definite conflicts from launchctl list are returned even when own_label print fails or times out.
+    replaced = "org.example.resources"
+
+    def replaces_then_timeout(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK, replaced))
+        raise subprocess.TimeoutExpired(argv, 2.0)
+
+    assert conflicting_launchd_labels(
+        SERVICE_UID,
+        own_label=LABEL_CLOCK,
+        replaces=(replaced,),
+        runner=replaces_then_timeout,
+    ) == (replaced,)
+
+    def replaces_then_nonzero(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        if argv == ["/bin/launchctl", "list"]:
+            return completed(0, stdout=_launchctl_list_stdout(LABEL_CLOCK, replaced))
+        return completed(9)
+
+    assert conflicting_launchd_labels(
+        SERVICE_UID,
+        own_label=LABEL_CLOCK,
+        replaces=(replaced,),
+        runner=replaces_then_nonzero,
+    ) == (replaced,)
+
 
 def test_writable_command_warnings_checks_injector_program_and_secret_jobs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -3312,3 +3312,156 @@ def test_clock_plist_warns_writable_commands_refuses_duplicate_and_allows_same_l
     assert rc_staged == 0
     assert staged.is_file()
     capsys.readouterr()
+
+
+@pytest.mark.parametrize("handoff", ["execve", "subprocess_default", "subprocess_keep_fds"])
+def test_injector_descriptor_inheritance_rule_and_descriptors_closed_reason(
+    tmp_path: Path, handoff: str
+) -> None:
+    home = tmp_path / "home"
+    config_home = tmp_path / "xdg-config"
+    state_dir = tmp_path / "state"
+    log_dir = tmp_path / "logs"
+    ran = tmp_path / "poll-ran"
+    home.mkdir(parents=True)
+    _write_poll_toml(config_home)
+
+    marker_val = "dummy-injector-descriptor-value"
+    injector = _write_executable(
+        tmp_path / "wrapper",
+        f"""#!{PYTHON}
+import os, subprocess, sys
+env = {{**os.environ, "GH_TOKEN": {marker_val!r}}}
+args = sys.argv[1:]
+mode = {handoff!r}
+if mode == "execve":
+    os.execve(args[0], args, env)
+if mode == "subprocess_keep_fds":
+    sys.exit(subprocess.run(args, env=env, close_fds=False, check=False).returncode)
+sys.exit(subprocess.run(args, env=env, check=False).returncode)
+""",
+    )
+    target = _write_executable(
+        tmp_path / "fake-slimemold",
+        f"""#!{PYTHON}
+import os, sys
+from pathlib import Path
+if sys.argv[1] == "poll":
+    assert os.environ.get("GH_TOKEN") == {marker_val!r}
+    Path({str(ran)!r}).write_text("poll ran", encoding="utf-8")
+    print("descriptor-handoff-poll-ok", flush=True)
+sys.exit(0)
+""",
+    )
+    config_path = tmp_path / "clock-service.toml"
+    config_path.write_text(
+        f'path = ["{Path(PYTHON).parent}", "/usr/bin", "/bin"]\n'
+        f'log_dir = "{log_dir}"\n'
+        f'[injector]\ncommand = ["{injector}"]\n'
+        "[jobs.tick]\ninterval_secs = 60\n"
+        "[jobs.poll]\ninterval_secs = 60\nwait_for_tick_secs = 1\n"
+        'required_secrets = ["GH_TOKEN"]\n'
+        "[jobs.resources]\ninterval_secs = 60\n"
+        "[jobs.waiting]\nenabled = false\n",
+        encoding="utf-8",
+    )
+    config_path.chmod(0o600)
+
+    proc = subprocess.Popen(
+        _supervisor_cmd(config_path=config_path, state_dir=state_dir, entrypoint=target),
+        env={
+            "HOME": str(home),
+            "PATH": os.environ["PATH"],
+            "XDG_CONFIG_HOME": str(config_home),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def _poll_done() -> bool:
+        st = supervisor_state.load_state(state_dir)
+        return st is not None and "poll" in st.jobs and st.jobs["poll"].last_finished_at is not None
+
+    try:
+        _wait_until(_poll_done, timeout=10.0)
+    finally:
+        _stdout, stderr = _stop_process(proc)
+    assert proc.returncode == 0, stderr
+
+    st = supervisor_state.load_state(state_dir)
+    assert st is not None
+    tick_text = (log_dir / "tick.log").read_text(encoding="utf-8")
+    events_seen = _read_tick_events(log_dir)
+    if handoff == "subprocess_default":
+        assert not ran.exists()
+        assert st.jobs["poll"].last_status == "failed"
+        assert st.jobs["poll"].last_exit == supervisor_state.EXIT_DESCRIPTORS_CLOSED
+        assert any(
+            ev.get("event") == "job-injector-failed"
+            and ev.get("reason") == "descriptors-closed"
+            and ev.get("exit") == supervisor_state.EXIT_DESCRIPTORS_CLOSED
+            for ev in events_seen
+        )
+    else:
+        assert st.jobs["poll"].last_status == "ok"
+        assert st.jobs["poll"].last_exit == 0
+        assert ran.read_text(encoding="utf-8") == "poll ran"
+        assert "descriptor-handoff-poll-ok" in tick_text
+
+
+def test_clock_exec_rejects_closed_or_non_pipe_extra_fds_silently(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    regular = tmp_path / "regular.txt"
+    regular.write_text("untouched", encoding="utf-8")
+    fd = os.open(regular, os.O_RDWR)
+    r_fd, w_fd = os.pipe()
+    sr_fd, sw_fd = os.pipe()
+    closed_fd = r_fd
+    os.close(closed_fd)
+    try:
+        # Regular file instead of a pipe -> immediate silent exit 107, file untouched.
+        rc_reg = clock_exec.main(
+            ["--log-fd", str(w_fd), "--status-fd", str(fd), "--", "/bin/echo", "never"],
+            env={},
+        )
+        assert rc_reg == supervisor_state.EXIT_DESCRIPTORS_CLOSED
+        captured = capsys.readouterr()
+        assert captured.out == "" and captured.err == ""
+        assert regular.read_text(encoding="utf-8") == "untouched"
+
+        # Closed status_fd -> immediate silent exit 107.
+        rc_closed = clock_exec.main(
+            ["--log-fd", str(w_fd), "--status-fd", str(closed_fd), "--", "/bin/echo", "never"],
+            env={},
+        )
+        assert rc_closed == supervisor_state.EXIT_DESCRIPTORS_CLOSED
+        captured2 = capsys.readouterr()
+        assert captured2.out == "" and captured2.err == ""
+
+        # Closed log_fd with open status_fd pipe -> silent exit 107, 0 bytes written to status_fd.
+        rc_log_closed = clock_exec.main(
+            ["--log-fd", str(closed_fd), "--status-fd", str(sw_fd), "--", "/bin/echo", "never"],
+            env={},
+        )
+        assert rc_log_closed == supervisor_state.EXIT_DESCRIPTORS_CLOSED
+        os.close(sw_fd)
+        sw_fd = -1
+        assert os.read(sr_fd, 64) == b""
+        captured3 = capsys.readouterr()
+        assert captured3.out == "" and captured3.err == ""
+
+        # Invalid status_fd < 3 -> validation error exit 1, not 107.
+        rc_invalid = clock_exec.main(
+            ["--log-fd", str(w_fd), "--status-fd", "2", "--", "/bin/echo", "never"],
+            env={},
+        )
+        assert rc_invalid == 1
+        assert "must be >= 3" in capsys.readouterr().err
+    finally:
+        os.close(fd)
+        os.close(w_fd)
+        os.close(sr_fd)
+        if sw_fd >= 0:
+            os.close(sw_fd)

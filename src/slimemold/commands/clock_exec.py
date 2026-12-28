@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.config.clock_service import ClockServiceConfig, JobSecrets
 from slimemold.config.launcher_file import Injector, store_environment
 from slimemold.runtime import process_group
+from slimemold.scheduler.supervisor_state import EXIT_DESCRIPTORS_CLOSED
 
 _MIN_EXTRA_FD = 3
 _INTERACTIVE_PASS_VARS = (
@@ -430,6 +432,28 @@ def _validate_extra_fd(value: int | None, flag: str) -> int | None:
     return value
 
 
+def _is_open_pipe(fd: int) -> bool:
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        return False
+    return stat.S_ISFIFO(info.st_mode)
+
+
+def _check_inherited_pipes(log_fd: int | None, status_fd: int | None) -> bool:
+    return all(_is_open_pipe(fd) for fd in (log_fd, status_fd) if fd is not None)
+
+
+def _parse_validated_args(raw_argv: Sequence[str]) -> tuple[argparse.Namespace, tuple[str, ...]]:
+    own_argv, target_argv = _split_argv(raw_argv)
+    args = _build_parser().parse_args(own_argv)
+    args.log_fd = _validate_extra_fd(args.log_fd, "--log-fd")
+    args.status_fd = _validate_extra_fd(args.status_fd, "--status-fd")
+    if args.log_fd is not None and args.status_fd is not None and args.log_fd == args.status_fd:
+        raise ValueError("--log-fd and --status-fd must be distinct")
+    return args, target_argv
+
+
 def main(
     argv: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
@@ -438,13 +462,10 @@ def main(
     source_env = os.environ if env is None else env
     status_fd: int | None = None
     try:
-        own_argv, target_argv = _split_argv(raw_argv)
-        args = _build_parser().parse_args(own_argv)
-        args.log_fd = _validate_extra_fd(args.log_fd, "--log-fd")
-        status_fd = _validate_extra_fd(args.status_fd, "--status-fd")
-        args.status_fd = status_fd
-        if args.log_fd is not None and status_fd is not None and args.log_fd == status_fd:
-            raise ValueError("--log-fd and --status-fd must be distinct")
+        args, target_argv = _parse_validated_args(raw_argv)
+        status_fd = args.status_fd
+        if not _check_inherited_pipes(args.log_fd, status_fd):
+            return EXIT_DESCRIPTORS_CLOSED
         if args.nice < 0:
             raise ValueError("--nice must be >= 0")
         if args.as_clock and args.base_env_json is not None:

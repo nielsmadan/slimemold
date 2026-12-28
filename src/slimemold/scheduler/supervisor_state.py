@@ -18,6 +18,7 @@ from slimemold.runtime.layout import valid_name
 SCHEMA_VERSION = 1
 LOCK_FILENAME = "clock-supervisor.lock"
 STATE_FILENAME = "clock-supervisor.json"
+EXIT_DESCRIPTORS_CLOSED = 107
 STATE_MAX_BYTES = 1024 * 1024
 RECENT_FAILURES_WINDOW_SECS = 24 * 60 * 60
 RECENT_FAILURES_MAX = 200

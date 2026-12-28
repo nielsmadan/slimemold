@@ -32,6 +32,9 @@ replaces = ["org.example.resources"]
 
 # Inline command that injects secrets only for jobs that list required_secrets or
 # optional_secrets. Leave this table out when jobs need no injected secrets.
+# The injector must preserve inherited file descriptors for the command it runs (as shell `exec`
+# and Go tools like `sops exec-env` do); in Python, use `os.execvpe`/`os.execve` or pass
+# `close_fds=False` / `pass_fds` to `subprocess.run()`.
 [injector]
 command = ["/bin/sh", "/opt/example/bin/with-secrets"]
 

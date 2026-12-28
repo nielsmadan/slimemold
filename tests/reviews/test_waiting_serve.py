@@ -6,12 +6,16 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from slimemold.cli import main
-from slimemold.reviews import waiting
+from slimemold.reviews import waiting, waiting_serve
+from slimemold.runtime import process_group
+from slimemold.runtime.self_exit import Process
 
 SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=1.5, term=0.25)"
 
@@ -377,3 +381,77 @@ waiting_serve.executable_identity = identity
         next_link.replace(service.current)
         assert child.wait(timeout=2) == 0
         assert identities()[-1] not in ("None", observed[1])
+
+
+@pytest.mark.parametrize("trigger", ["parent_loss", "sigterm"])
+def test_serve_with_parent_only_signals_own_unreaped_collector_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    initial_parent, collector, other_group = 1001, 2001, 3001
+    parent = initial_parent
+    calls: list[tuple[int, str]] = []
+    summary: list[dict[str, object]] = []
+    real_wait = waiting_serve.wait_status
+    snapshot = {other_group: Process(collector, datetime.now(UTC), "fixture-child")}
+    installed_handlers: dict[int, object] = {}
+
+    real_signal = signal.signal
+
+    def capture_signal(signum: int, handler: object) -> object:
+        prev = installed_handlers.get(signum, signal.SIG_DFL)
+        installed_handlers[signum] = handler
+        return prev
+
+    def trigger_stop(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:
+        nonlocal parent
+        assert pid == collector
+        if trigger == "parent_loss":
+            parent = 1
+        else:
+            handler = installed_handlers[signal.SIGTERM]
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+        return real_wait(pid, deadline, stopping)
+
+    def fake_render(event: dict[str, object], _at: float) -> str:
+        summary.append(event)
+        return "synthetic waiter event"
+
+    def fake_wait(**_kw: object) -> int:
+        calls.append((collector, "wait"))
+        return 0
+
+    monkeypatch.setattr(signal, "signal", capture_signal)
+    monkeypatch.setattr(os, "getppid", lambda: parent)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "waitid", lambda *_a, **_kw: object())
+    monkeypatch.setattr(waiting_serve, "has_request", lambda *_: True)
+    monkeypatch.setattr(waiting_serve, "wait_status", trigger_stop)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *_a, **_k: SimpleNamespace(pid=collector, wait=fake_wait),
+    )
+    monkeypatch.setattr(waiting_serve, "processes", lambda **_: snapshot)
+    monkeypatch.setattr(
+        process_group, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(
+        waiting_serve, "signal_group", lambda pgid, sig: calls.append((pgid, sig.name))
+    )
+    monkeypatch.setattr(waiting_serve, "render", fake_render)
+    try:
+        rc = waiting_serve.serve_with_parent(
+            tmp_path,
+            ("/not-a-real-collector",),
+            {},
+            Path(sys.executable),
+            timing=waiting_serve.Timing(term=0.05),
+        )
+    finally:
+        monkeypatch.setattr(signal, "signal", real_signal)
+
+    assert rc == 0
+    assert [event["status"] for event in summary] == ["interrupted"]
+    assert summary[0]["other_groups_left"] == [other_group]
+    assert calls == [(collector, "SIGTERM"), (collector, "SIGKILL"), (collector, "wait")]

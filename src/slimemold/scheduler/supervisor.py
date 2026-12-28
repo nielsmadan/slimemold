@@ -17,6 +17,7 @@ from slimemold.runtime import events, process_group
 from slimemold.runtime.log_rotate import DEFAULT_BACKUPS, DEFAULT_MAX_BYTES, RotatingLog
 from slimemold.runtime.self_exit import processes
 from slimemold.scheduler.supervisor_state import (
+    EXIT_DESCRIPTORS_CLOSED,
     RECENT_FAILURES_MAX,
     RECENT_FAILURES_WINDOW_SECS,
     SCHEMA_VERSION,
@@ -594,15 +595,15 @@ class _Supervisor:
                 log_name=child.step.log_name,
             )
             return False
-        self._emit_event(
-            {
-                "event": "job-injector-failed",
-                "job": child.lane_name,
-                "step": child.step.name,
-                "exit": returncode,
-            },
-            log_name=child.step.log_name,
-        )
+        event: dict[str, object] = {
+            "event": "job-injector-failed",
+            "job": child.lane_name,
+            "step": child.step.name,
+            "exit": returncode,
+        }
+        if not lines and returncode == EXIT_DESCRIPTORS_CLOSED:
+            event["reason"] = "descriptors-closed"
+        self._emit_event(event, log_name=child.step.log_name)
         return False
 
     def _flush_complete_lines(self, child: _RunningChild) -> None:

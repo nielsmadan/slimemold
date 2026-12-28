@@ -873,6 +873,8 @@ def conflicting_launchd_labels(
         try:
             result = execute(["/bin/launchctl", "print", f"gui/{uid}/{own_label}"])
         except (OSError, subprocess.SubprocessError) as exc:
+            if active:
+                return tuple(sorted(active))
             raise ValueError(
                 f"could not ask launchd about conflicting job {own_label}: {exc}"
             ) from exc
@@ -880,6 +882,8 @@ def conflicting_launchd_labels(
             if not _is_loaded_supervised(result.stdout):
                 active.add(own_label)
         elif result.returncode != NOT_FOUND:
+            if active:
+                return tuple(sorted(active))
             raise ValueError(
                 f"could not ask launchd about conflicting job {own_label}: "
                 f"launchctl exited {result.returncode}"
