@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import json
 import sqlite3
 import subprocess
 import sys
@@ -133,11 +134,18 @@ def item_error_key(job: str, item_id: str, error: str) -> str:
     return _error_key("item", job, error, hidden=f"{job}-{item_id}")
 
 
+def availability_project_prefix(job: str, project: str) -> str:
+    # The leading hyphen after "avail" keeps the pair's keys apart from a plain
+    # job's own availability keys: a job name can never begin with one.
+    tag = hashlib.sha256(json.dumps([job, project]).encode("utf-8")).hexdigest()[:16]
+    return f"slimemold-job-avail--p{tag}-"
+
+
 def availability_error_key(job: str, error: str, project: str | None = None) -> str:
     if project is None:
         return _error_key("avail", job, error)
     digest = hashlib.sha256(error.encode("utf-8")).hexdigest()[:16]
-    return f"slimemold-job-avail-{job}-{project}-{digest}"
+    return f"{availability_project_prefix(job, project)}{digest}"
 
 
 def schedule_error_key(job: str, error: str) -> str:

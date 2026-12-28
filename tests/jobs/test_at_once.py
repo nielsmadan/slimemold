@@ -1696,6 +1696,81 @@ def test_snapshot_staleness_judges_in_whole_seconds(
     assert [run.item_key for run in _active_runs(state_dir, "queue")] == ["W-2"]
 
 
+def test_availability_alert_keys_of_hyphenated_pairs_stay_apart(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=1)
+    _write_at_once_job(agents_dir, "queue-red", at_once=1)
+    plain = agents_dir / "jobs" / "queue-red-blue"
+    plain.mkdir(parents=True)
+    (plain / "job.toml").write_text(
+        'level = "small"\nproject = "widgets"\nlimit = 5\ncron = "* * * * *"\n',
+        encoding="utf-8",
+    )
+    (plain / "brief.md").write_text("Plain job.\n", encoding="utf-8")
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project in ("red-blue", "blue", "widgets"):
+            return ("error", "missing repository")
+        return None
+
+    def polled(command: Sequence[str], *_a: object, **_k: object) -> list[dict[str, object]]:
+        items: dict[str, list[dict[str, object]]] = {
+            "queue": [{"id": "W-1", "project": "red-blue"}],
+            "queue-red": [{"id": "W-2", "project": "blue"}],
+        }
+        return items[str(command[1])]
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=polled,
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = {err.key: err.text for err in store.pending_error_alerts(db)}
+    assert len(pending) == 3
+    assert sum("for project red-blue" in text for text in pending.values()) == 1
+    assert sum("for project blue" in text for text in pending.values()) == 1
+    assert sum("queue-red-blue availability error" in text for text in pending.values()) == 1
+
+    # Clearing one pair leaves the other two alerts pending.
+    def recovered(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        if job.project == "red-blue":
+            return None
+        return ("error", "missing repository")
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW + 61,
+        availability=recovered,
+        trigger_runner=polled,
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = {err.key: err.text for err in store.pending_error_alerts(db)}
+    assert len(pending) == 2
+    assert all("for project red-blue" not in text for text in pending.values())
+
+
 def _resume_config(
     table: dict[int, Process],
     clock_now: list[float],

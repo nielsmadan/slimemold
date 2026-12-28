@@ -789,7 +789,9 @@ def _clear_project_availability_error(ctx: _TickContext, job: str, project: str)
     if not (ctx.base_dir / dispatch.NAME).exists(follow_symlinks=False):
         return
     with store.job_transaction(ctx.base_dir, initialize=False) as db:
-        store.clear_project_availability_error_alerts(db, job, project)
+        store.clear_project_availability_error_alerts(
+            db, job, alerts.availability_project_prefix(job, project)
+        )
 
 
 def _advance_schedule(

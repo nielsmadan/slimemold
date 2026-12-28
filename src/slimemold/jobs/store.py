@@ -1138,33 +1138,10 @@ def clear_availability_error_alerts(
 
 
 def clear_project_availability_error_alerts(
-    db: sqlite3.Connection, job: str, project: str, *, keep_key: str | None = None
+    db: sqlite3.Connection, job: str, prefix: str, *, keep_key: str | None = None
 ) -> None:
-    """Clears the job's availability alerts of one project; other projects keep theirs."""
-    if not table_exists(db, "job_error_alerts"):
-        return
-    prefix = f"slimemold-job-avail-{job}-"
-    rows = db.execute(
-        "SELECT key FROM job_error_alerts "
-        "WHERE kind = 'definition' AND job = ? AND key LIKE 'slimemold-job-avail-%'",
-        (job,),
-    ).fetchall()
-    doomed = [
-        str(key)
-        for (key,) in rows
-        if str(key).startswith(prefix)
-        and len(str(key)) > len(prefix) + 17
-        and str(key)[-17] == "-"
-        and str(key)[len(prefix) : -17] == project
-        and str(key) != keep_key
-    ]
-    if not doomed:
-        return
-    placeholders = ", ".join("?" for _ in doomed)
-    db.execute(
-        f"DELETE FROM job_error_alerts WHERE key IN ({placeholders})",  # noqa: S608
-        doomed,
-    )
+    """Clears the availability alerts under one project's key prefix."""
+    _clear_prefixed_definition_alerts(db, job, f"{prefix}%", keep_key=keep_key)
 
 
 def clear_schedule_error_alerts(
