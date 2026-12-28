@@ -277,8 +277,6 @@ def tonight(
     night = settings.move.night(local)
     if night is None and not preview:
         return None
-    room = {
-        name: pace.room_after_next_day(item, settings, now)
-        for name, item in pace.standings(directory, settings, now).items()
-    }
+    items = pace.standings(directory, settings, now)
+    room = pace.rooms_after_next_day(directory, items, settings, now)
     return Tonight(night or local.date().isoformat(), settings.move, room, sink)

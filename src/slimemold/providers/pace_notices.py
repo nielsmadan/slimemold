@@ -118,13 +118,14 @@ class Day:
 
 def words(standing: Standing, change: str, text: str) -> str:
     room = standing.room
+    period = "monthly" if standing.window == "monthly" else "weekly"
     if room is None:
-        usage = "its weekly usage is unknown"
+        usage = f"its {period} usage is unknown"
     elif room == 0:
-        usage = "it is at its weekly share"
+        usage = f"it is at its {period} share"
     else:
         direction = "under" if room > 0 else "over"
-        usage = f"it is {abs(room):.1f} percentage points {direction} its weekly share"
+        usage = f"it is {abs(room):.1f} percentage points {direction} its {period} share"
     return (
         f"The {standing.subscription} subscription is at {standing.level} and {usage}. "
         f"The next chance for that to change is {change}. {text}"

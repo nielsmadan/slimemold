@@ -1,7 +1,8 @@
 import json
+import os
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -520,3 +521,81 @@ def test_the_daily_restart_still_runs_when_a_clock_notice_is_open(clock: Clock) 
         event["status"] == "fired" and str(event["key"]).startswith("alder__")
         for event in town.events("slot")
     )
+
+
+def test_full_monthly_window_puts_provider_out_until_monthly_reset() -> None:
+    now = datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp()
+    month_reset = int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+    items = {
+        "gold": pace.Standing(
+            "gold", "stop", True, 100.0, -48.4, month_reset, int(now), None, None, "monthly"
+        )
+    }
+    assert pace_move.full(items, now) == {"gold": month_reset}
+
+
+def test_tonight_takes_tighter_tomorrow_room_across_weekly_and_monthly(tmp_path: Path) -> None:
+    config = """zone = "UTC"
+[subscriptions.gold]
+provider = "opencode-go"
+account = "account-go"
+weekly = "weekly"
+monthly = "monthly"
+[move]
+"""
+    settings = pace_config.parse_settings(config)
+    now = datetime(2027, 1, 15, 4, 0, tzinfo=UTC).timestamp()
+    # 04:00 is before 05:00 day_start, so today is day 1 of week (14.29%) and day 14 of 31 (45.16%).
+    # Weekly 20% used -> today -5.71, tomorrow +8.57.
+    # Monthly 49% used -> today -3.84, tomorrow -0.61.
+    # Weekly is tighter today, but monthly is tighter tomorrow.
+    doc = {
+        "version": 1,
+        "kind": "usage_limits",
+        "diagnostic": None,
+        "results": [
+            {
+                "provider": "opencode-go",
+                "scope": "subscription",
+                "identity": None,
+                "status": "ok",
+                "fetched_at": "2027-01-15T03:55:00Z",
+                "cached": True,
+                "stale": False,
+                "data": {
+                    "plan": "Go",
+                    "account_label": None,
+                    "windows": [
+                        {
+                            "key": "weekly",
+                            "label": "Weekly",
+                            "used_percent": 20.0,
+                            "duration_minutes": 10080,
+                            "resets_at": "2027-01-21T05:00:00Z",
+                        },
+                        {
+                            "key": "monthly",
+                            "label": "Monthly",
+                            "used_percent": 49.0,
+                            "duration_minutes": None,
+                            "resets_at": "2027-02-01T05:00:00Z",
+                        },
+                    ],
+                },
+                "diagnostic": None,
+                "account": {
+                    "id": "account-go",
+                    "label": "Go",
+                    "provider": "opencode-go",
+                    "origin": "added",
+                },
+            }
+        ],
+    }
+    limits = tmp_path / "limits.json"
+    limits.write_text(json.dumps(doc))
+    pace.refresh(tmp_path, replace(settings, command=("cat", str(limits))), os.environ, lambda: now)
+    assert pace.standings(tmp_path, settings, now)["gold"].window == "weekly"
+    tonight = pace_move.tonight(settings, tmp_path, now, preview=True)
+    assert tonight is not None
+    assert tonight.room["gold"] == pytest.approx(15 * 100 / 31 - 49.0)
