@@ -72,21 +72,31 @@ def already_sent(services: Services, answer: Answer, agent: str, sender: str) ->
     return bool(rows(found, "matches"))
 
 
-def post(services: Services, agent: str, answer: Answer, state: Path, answers: Answers) -> str:
+def record(state: Path, answer: Answer) -> Answer:
+    with lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
+        answers = waiting_answers.load(state)
+        if answer.id not in answers:
+            raise ValueError("answer record is missing")
+        if answer.written_at is None:
+            # A poll that still saw a pending answer may have kept its item.
+            answer = answer.written(time.time())
+        answers[answer.id] = answer
+        waiting_answers.save(state, answers)
+        return answer
+
+
+def post(services: Services, agent: str, answer: Answer, state: Path) -> str:
     body = f"{answer.key}: the maintainer reported an error. Read the task. Answer {answer.id}."
     try:
         reply = services.board("dm", agent, body)
     except ServiceError as exc:
         if poll_rounds.definite_pre_storage_refusal(exc.payload):
-            answers[answer.id] = replace(answer, sender=None)
-            waiting_answers.save(state, answers)
+            record(state, replace(answer, sender=None))
         reply = exc.payload
     return "sent" if common.receipt(reply) else "pending"
 
 
-def notify(
-    config: Path, paths: common.ClockPaths, as_clock: bool, answers: Answers, answer: Answer
-) -> str:
+def notify(config: Path, paths: common.ClockPaths, as_clock: bool, answer: Answer) -> str:
     agent = answer.asked_by
     if agent is None:
         return "no-recipient"
@@ -107,47 +117,52 @@ def notify(
                 return "sender-changed"
             if already_sent(services, answer, agent, sender):
                 return "sent"
-        answers[answer.id] = replace(answer, sender=sender)
-        waiting_answers.save(paths.state_dir, answers)
-        return post(services, agent, answer, paths.state_dir, answers)
+        record(paths.state_dir, replace(answer, sender=sender))
+        return post(services, agent, answer, paths.state_dir)
     except (OSError, ValueError, ServiceError, RecursionError):
         return "pending"
 
 
-def deliver(
-    config: Path, paths: common.ClockPaths, as_clock: bool, answers: Answers, answer: Answer
-) -> str:
-    result = notify(config, paths, as_clock, answers, answer)
+def deliver(config: Path, paths: common.ClockPaths, as_clock: bool, answer: Answer) -> str:
+    result = notify(config, paths, as_clock, answer)
     if result == "sent":
-        answers[answer.id] = replace(answer, notify=False)
-        waiting_answers.save(paths.state_dir, answers)
+        record(paths.state_dir, replace(answer, notify=False))
     return result
+
+
+def reserve(
+    args: argparse.Namespace, state: Path, config: Path, text: str
+) -> tuple[Answer, tuple[str, ...]] | str:
+    answers = waiting_answers.load(state)
+    item = find(config, state, args.key, answers)
+    if isinstance(item, str):
+        return item
+    settings = work.settings(config.with_name(work.CONFIG))
+    if settings is None or settings.answer_command is None:
+        return "no-answer-command"
+    if settings.confirm_tag is None:
+        return "not-confirm"
+    answer = prepare(item, settings, answers, args.outcome, text)
+    if isinstance(answer, str):
+        return answer
+    answers[answer.id] = answer
+    waiting_answers.save(state, answers)
+    return answer, settings.answer_command
 
 
 def apply(args: argparse.Namespace, paths: common.ClockPaths, config: Path, text: str) -> int:
     state = paths.state_dir
-    answers = waiting_answers.load(state)
-    item = find(config, state, args.key, answers)
-    if isinstance(item, str):
-        return report(args.key, "refused", reason=item)
-    settings = work.settings(config.with_name(work.CONFIG))
-    if settings is None or settings.answer_command is None:
-        return report(args.key, "refused", reason="no-answer-command")
-    if settings.confirm_tag is None:
-        return report(args.key, "refused", reason="not-confirm")
-    answer = prepare(item, settings, answers, args.outcome, text)
-    if isinstance(answer, str):
-        return report(args.key, "refused", reason=answer)
-    answers[answer.id] = answer
-    waiting_answers.save(state, answers)
-    if problem := waiting_answers.write(settings.answer_command, paths.env, answer):
+    with lock(state / waiting.LOCK, wait=waiting.LOCK_WAIT):
+        reserved = reserve(args, state, config, text)
+    if isinstance(reserved, str):
+        return report(args.key, "refused", reason=reserved)
+    answer, command = reserved
+    if problem := waiting_answers.write(command, paths.env, answer):
         return report(args.key, "error", error=problem, id=answer.id)
-    written = answer.written(time.time())
-    answers[answer.id] = written
-    waiting_answers.save(state, answers)
+    written = record(state, answer)
     fields = {"id": answer.id, "outcome": answer.outcome}
     if answer.outcome == "error":
-        fields["notification"] = deliver(config, paths, args.as_clock, answers, written)
+        fields["notification"] = deliver(config, paths, args.as_clock, written)
     return report(args.key, "answered", **fields)
 
 
@@ -167,7 +182,7 @@ def run(args: argparse.Namespace) -> int:
             paths = common.service_paths(paths)
         config = args.config or paths.config_home / "slimemold/poll.toml"
         paths.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with lock(paths.state_dir / waiting.LOCK, wait=waiting.LOCK_WAIT):
+        with lock(paths.state_dir / waiting_answers.LOCK, wait=waiting.LOCK_WAIT):
             return apply(args, paths, config, text)
     except (OSError, ValueError, RecursionError):
         return report(args.key, "error", error="answer-state-unavailable")
@@ -176,13 +191,13 @@ def run(args: argparse.Namespace) -> int:
 def retry(config: Path, delivery: common.PollDelivery, sink: Sink, deadline: float) -> None:
     paths = delivery.paths
     try:
-        with lock(paths.state_dir / waiting.LOCK):
+        with lock(paths.state_dir / waiting_answers.LOCK):
             answers = waiting_answers.load(paths.state_dir)
             for answer in list(answers.values()):
                 if time.monotonic() >= deadline:
                     break
                 if answer.notify:
-                    result = deliver(config, paths, delivery.as_clock, answers, answer)
+                    result = deliver(config, paths, delivery.as_clock, answer)
                     sink.write(
                         stamp(
                             {
@@ -194,5 +209,7 @@ def retry(config: Path, delivery: common.PollDelivery, sink: Sink, deadline: flo
                             time.time(),
                         )
                     )
+    except BlockingIOError:
+        return
     except (OSError, ValueError, RecursionError):
         sink.write(stamp({"event": EVENT, "status": "retry-unavailable"}, time.time()))

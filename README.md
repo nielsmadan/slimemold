@@ -2426,7 +2426,7 @@ The command prints one JSON object with `event: "waiting-answer"`, `key`, `at` i
 - Exit 1 with `"refused"` includes a `reason` and runs no writer. The reasons are `unknown-key`, `not-confirm`, `list-unavailable`, `no-answer-command`, `text-too-long`, `invalid-utf8` and `answer-pending`.
 - Exit 1 with `"error"` includes an `error` for a failed read, write or command. Exit 2 indicates incorrect arguments.
 
-Slime Mold saves the answer in the private `waiting-answers.json` in the clock state directory under `waiting.lock` before running `answer_command`. The writer runs directly with only `PATH`, `HOME` and `LANG`, has five seconds and receives one JSON object on stdin. Its stdout and stderr are discarded.
+Slime Mold serializes answers with `waiting-answers.lock`. It holds `waiting.lock` while checking the list and saving the answer in the private `waiting-answers.json` in the clock state directory, then releases it during `answer_command`. It takes the lock again to record the result. Poll and snooze can run during the write. The writer runs directly with only `PATH`, `HOME` and `LANG`, has five seconds and receives one JSON object on stdin. Its stdout and stderr are discarded.
 
 ```json
 {"schema_version": 1, "id": "358e39ea15c74ef092b588339c7b472d", "key": "P-13",

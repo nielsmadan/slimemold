@@ -2,6 +2,7 @@ import io
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from reviews.test_waiting_snooze import snooze_cmd
 from reviews.test_work import NOW
 from reviews.test_work import fleet as fleet  # noqa: PLC0414
 from slimemold.cli import main
+from slimemold.commands import waiting_answer
 from slimemold.reviews import waiting, waiting_answers
 from slimemold.reviews.github import Requests
 from slimemold.scheduler.clock_io import ServiceError, Services
@@ -213,6 +215,7 @@ def test_retry_retains_private_input_until_written(
     assert answer(waits, capsys, note, outcome="error")["reason"] == "answer-pending"
     assert answer(waits, capsys, b"other")["reason"] == "answer-pending"
     trigger.unlink()
+    waits.clock += 60
     assert answer(waits, capsys, note)["id"] == first["id"]
     assert len(calls(waits)) == 2 and calls(waits)[0] == calls(waits)[1]
     assert b"private feedback" not in journal.read_bytes()
@@ -230,6 +233,30 @@ def test_concurrent_processes_write_once(waits: Waits) -> None:
     assert len(calls(waits)) == 1
 
 
+def test_snooze_and_poll_can_finish_during_the_write(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(waits, trial(), task(2, tags=("for-keeper",)))
+    write = waiting_answers.write
+    waits.patch.setattr(waiting, "LOCK_WAIT", 0.05)
+
+    def overlap(
+        command: tuple[str, ...], env: Mapping[str, str], entry: waiting_answers.Answer
+    ) -> str | None:
+        assert snooze_cmd(waits, capsys, "P-2", utc(NOW + DAY))[0] == 0
+        problem = write(command, env, entry)
+        waits.poll(at=NOW + 1)
+        stored = waiting.load(waits.fleet.state / waiting.NAME)
+        assert stored is not None and stored.tasks.read_at == NOW + 1
+        return problem
+
+    waits.patch.setattr(waiting_answers, "write", overlap)
+    assert answer(waits, capsys)["status"] == "answered"
+    shown = waits.shown(capsys)
+    assert keys(shown) == []
+    assert [item["key"] for item in shown["snoozed"]] == ["P-2"]
+
+
 def test_poll_keeps_a_retry_after_the_writer_lost_its_reply(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -243,6 +270,23 @@ def test_poll_keeps_a_retry_after_the_writer_lost_its_reply(
     trigger.unlink()
     assert answer(waits, capsys, b"worked")["id"] == failed["id"]
     assert keys(waits.shown(capsys)) == []
+
+
+def test_poll_between_writer_success_and_recording_cannot_restore_the_item(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(waits, trial())
+    record = waiting_answer.record
+
+    def overlap(state: Path, entry: waiting_answers.Answer) -> waiting_answers.Answer:
+        waits.poll(at=NOW + 1)
+        return record(state, entry)
+
+    waits.patch.setattr(waiting_answer, "record", overlap)
+    assert answer(waits, capsys)["status"] == "answered"
+    assert keys(waits.shown(capsys)) == []
+    assert answer(waits, capsys)["reason"] == "unknown-key"
+    assert len(calls(waits)) == 1
 
 
 def test_a_poll_started_before_the_answer_cannot_restore_the_item(

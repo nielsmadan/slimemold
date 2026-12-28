@@ -13,6 +13,7 @@ from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import valid_name
 
 NAME = "waiting-answers.json"
+LOCK = "waiting-answers.lock"
 VERSION = 1
 LIMIT = 4 * 1024 * 1024
 TEXT_LIMIT = 4096
