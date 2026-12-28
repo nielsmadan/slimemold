@@ -6,14 +6,17 @@ import tempfile
 import time
 from pathlib import Path
 
-REOPENS = 5
+# On Linux the name leads to the replaced file until the rename is over, so a retry has to wait.
+REOPEN_PAUSES = (0.0, 0.001, 0.005, 0.02, 0.1)
 
 
 def read_file(
     path: Path, limit: int, *, private: bool = False, follow: bool = False
 ) -> bytes | None:
     # A writer replaces the file by rename, so an open just before it holds an unlinked file.
-    for _ in range(REOPENS):
+    for pause in REOPEN_PAUSES:
+        if pause:
+            time.sleep(pause)
         with contextlib.suppress(Replaced):
             return read_once(path, limit, private=private, follow=follow)
     raise ValueError(f"{path.name} was replaced while it was read")

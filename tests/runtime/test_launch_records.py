@@ -14,7 +14,7 @@ import pytest
 
 from fixtures.dispatch_cli_fixture import running_launch_writers, wait_until
 from slimemold.runtime import launch_records as records
-from slimemold.runtime.files import replace_file
+from slimemold.runtime.files import REOPEN_PAUSES, replace_file
 from slimemold.runtime.self_exit import Process, processes
 
 STAMP = datetime(2026, 1, 1, tzinfo=UTC)
@@ -376,7 +376,7 @@ def test_a_record_replaced_during_the_read_is_read_again(
 ) -> None:
     path = tmp_path / "member.json"
     replace_file(path, json.dumps({"ended_at": None}) + "\n")
-    replaced_under(monkeypatch, path, records.REOPENS - 1, {"ended_at": 7})
+    replaced_under(monkeypatch, path, len(REOPEN_PAUSES) - 1, {"ended_at": 7})
     assert records.read_member(path) == {"ended_at": 7}
 
 
@@ -385,7 +385,7 @@ def test_a_record_that_keeps_being_replaced_is_reported(
 ) -> None:
     path = tmp_path / "member.json"
     replace_file(path, json.dumps({"ended_at": None}) + "\n")
-    replaced_under(monkeypatch, path, records.REOPENS, {"ended_at": 7})
+    replaced_under(monkeypatch, path, len(REOPEN_PAUSES), {"ended_at": 7})
     with pytest.raises(ValueError, match="replaced while it was read"):
         records.read_member(path)
 

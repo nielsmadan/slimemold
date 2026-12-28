@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import Thread
 from uuid import uuid4
 
-from slimemold.runtime.files import replace_file
+from slimemold.runtime.files import REOPEN_PAUSES, replace_file
 from slimemold.runtime.layout import HOME_KEYS, valid_name
 from slimemold.runtime.self_exit import Process, processes
 
@@ -25,7 +25,6 @@ CODEX_PERMANENT = "SLIMEMOLD_CODEX_PERMANENT"
 METADATA = frozenset({AGENT, LAUNCH, CODEX_PERMANENT})
 MAX_RECORD = 4096
 MAX_HOME = 1024
-REOPENS = 3
 START_WAIT = 5.0
 
 
@@ -180,8 +179,12 @@ def opened(path: Path) -> bytes | None:
 
 def read_member(path: Path) -> dict[str, object]:
     # A writer replaces the file by rename, so an open just before it holds an unlinked file.
-    raw = next((found for _ in range(REOPENS) if (found := opened(path)) is not None), None)
-    if raw is None:
+    for pause in REOPEN_PAUSES:
+        if pause:
+            time.sleep(pause)
+        if (raw := opened(path)) is not None:
+            break
+    else:
         raise ValueError("launch record replaced while it was read")
     if len(raw) > MAX_RECORD:
         raise ValueError("launch record too large")
