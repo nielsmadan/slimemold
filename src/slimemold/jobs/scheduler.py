@@ -10,7 +10,6 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 
 from slimemold.config import service_policy
@@ -23,7 +22,7 @@ from slimemold.runtime.events import Sink, render
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.scheduler.schedule import Cron
-from slimemold.spores import dispatch, spore_levels, spore_sandbox
+from slimemold.spores import dispatch, spore_levels
 
 LOCK_NAME = "jobs-tick.lock"
 UNCLAIMED_GRACE_SECONDS = 15
@@ -303,18 +302,15 @@ def _check_availability(  # noqa: PLR0913, PLR0917
     account_home: Path | None,
 ) -> tuple[str, str] | None:
     try:
-        account = service_policy.account_home(env) if account_home is None else account_home
-        sandbox = spore_sandbox.dispatch_config(config_dir, env)
-        check_profile = partial(spore_sandbox.repository_for, sandbox, job.project)
+        policy = spore_levels.dispatch_policy(config_dir, job.project, env, account_home)
         select = spore_levels.selector(
             config_dir,
             state_dir,
             job.level,
             job.priority,
             now,
-            check_profile=check_profile,
+            policy=policy,
             exclude_harnesses=definitions.EXCLUDED_HARNESSES,
-            account_home=account,
         )
         select(None)
     except spore_levels.Deferred as exc:

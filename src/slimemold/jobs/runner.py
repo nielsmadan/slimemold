@@ -30,7 +30,6 @@ from slimemold.spores import (
     dispatch,
     spore_checkout,
     spore_levels,
-    spore_sandbox,
     spore_start,
 )
 from slimemold.spores.attempt_exit import ExitCheck
@@ -217,19 +216,19 @@ def _make_selector(  # noqa: PLR0913
     config_dir = config.config_dir or (config_home / "slimemold")
     if config.choose_factory is not None:
         return config.choose_factory(config_dir, ctx_dir, job, now, env)
-    account = service_policy.account_home(env)
-    sandbox = spore_sandbox.dispatch_config(config_dir, env)
-    check_profile = partial(spore_sandbox.repository_for, sandbox, job.project)
-    return spore_levels.selector(
+    policy = spore_levels.dispatch_policy(config_dir, job.project, env)
+    select = spore_levels.selector(
         config_dir,
         ctx_dir,
         job.level,
         job.priority,
         now,
-        check_profile=check_profile,
+        policy=policy,
         exclude_harnesses=definitions.EXCLUDED_HARNESSES,
-        account_home=account,
     )
+    if select.prepare is not None:
+        select.prepare()
+    return select
 
 
 def _watcher_identity(

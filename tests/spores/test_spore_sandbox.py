@@ -517,6 +517,30 @@ def test_cleanup_preserves_work_or_a_replaced_checkout(confined: Confined, chang
         assert "Git operation in progress" in outcome["detail"]
 
 
+def test_public_checkout_ignores_url_rewrites(
+    confined: Confined, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = confined.fleet
+    request = Request("widgets", "verify", "lead", "normal", "fixture")
+    attempt = begin_attempt(f.state, record_request(f.state, request)).id
+    origin = "https://github.com/example/widgets.git"
+    config = f.path / "gitconfig"
+    config.write_text('[url "https://git.example.test/"]\ninsteadOf = https://github.com/\n')
+    env = {**f.env, "GIT_CONFIG_GLOBAL": str(config)}
+    resolved: list[bytes] = []
+
+    def inspect(cwd: Path, env: dict[str, str], repo: str, dest: Path, **_kw: object) -> None:
+        resolved.append(spore_checkout.git(cwd, env, "ls-remote", "--get-url", repo, remote=True))
+        raise ValueError("fixture stopped before clone")
+
+    monkeypatch.setattr(spore_checkout, "clone", inspect)
+    with pytest.raises(ValueError, match="fixture stopped"):
+        spore_checkout.prepare(
+            f.state, attempt, confined.root, origin, "fixture", env, checked_origin=origin
+        )
+    assert resolved == [f"{origin}\n".encode()]
+
+
 def test_checkout_preparation_recovers_after_interrupted_clone(
     confined: Confined, monkeypatch: pytest.MonkeyPatch
 ) -> None:

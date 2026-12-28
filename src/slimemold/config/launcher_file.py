@@ -79,6 +79,7 @@ class SporeSandbox:
     root: Path
     profiles: Mapping[str, tuple[str, ...]]
     repositories: Mapping[str, str]
+    has_repository_table: bool = True
 
 
 @dataclass(frozen=True)
@@ -244,7 +245,7 @@ def _spore_sandbox(table: Table, home: Path) -> SporeSandbox:
     for project, value in repositories.items():
         source = _text(value, f"spore_sandbox.repositories.{project}")
         sources[project] = str(expand_home(source, home)) if source.startswith("~/") else source
-    return SporeSandbox(root, commands, sources)
+    return SporeSandbox(root, commands, sources, has_repository_table="repositories" in table)
 
 
 def _search(data: Table, key: str, default: tuple[str, ...], home: Path) -> tuple[Path, ...]:
