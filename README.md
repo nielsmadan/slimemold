@@ -377,6 +377,14 @@ Service ticks (`--as-clock`) require a root-owned `/etc/slimemold/clock.toml` ho
 
 Install and activate the clock LaunchAgent separately from `sync`. For automatic discovery, use a label ending in `.slimemold-tick`, such as `org.example.slimemold-tick`, name the plist `<label>.plist`, and point `Program` or the first `ProgramArguments` entry at an absolute path to the `slimemold-clock` wrapper. Slime Mold checks `~/Library/LaunchAgents` and `/Library/LaunchAgents` for one matching plist. Its resolved file and parent directories must be protected from writes by the service account and owned by root or the owner of the protected Slime Mold installation. A user-writable source checkout does not authorize an additional owner. If the plist sets `EnvironmentVariables.PATH`, service subprocesses use that list of absolute directories. With no clock plist or no `PATH` setting, they use the operating system's default search path. An unreadable or ambiguous candidate stops the service invocation rather than selecting a different configuration. The caller's `PATH` and credentials are not passed to service subprocesses.
 
+Set `ProcessType` to `Interactive` in the clock's plist:
+
+```xml
+<key>ProcessType</key><string>Interactive</string>
+```
+
+Without the key, launchd limits the CPU and disk use of the clock and of every command it runs. On a busy machine, a task list command that is quick in a terminal can then exceed its 5-second limit, so the poll cannot read that list. Run history may show `list timeout`.
+
 ## Service pause
 
 The clock reads `pause_marker` only from the administrator's clock policy. Without the key there is no pause switch. If configured, the path must be absolute. A marker of any type, including a dangling symlink, holds service `tick` and `nudge`. So does a directory the shared user can change or whose safety cannot be established. A held invocation reports `status: "paused"` and why, then exits 0 without dispatching, sending a nudge or advancing its rotation. The event's `decision` is `paused` for a confirmed marker or `unavailable` when it could not be checked. An unavailable directory needs repair; resuming does not fix it. The check is at command entry; it does not stop work already admitted or running. Interactive tick and nudge remain available.
