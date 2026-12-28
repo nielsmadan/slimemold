@@ -34,6 +34,11 @@ KEYS = frozenset(
         "maintainer_tag",
         "decision_tag",
         "parked_tag",
+        "confirm_tag",
+        "asked_by_field",
+        "detail_field",
+        "answer_command",
+        "answer_fallback",
         "stale_after_days",
         "extra_owners",
         "projects",
@@ -45,6 +50,7 @@ MAX_WAITS = 20
 UNOWNED_SHOWN = 50
 TITLE = 140
 HOLD = 200
+DETAIL = 1000
 LINK = 500
 DAY = 86400
 OK, UNCONFIGURED, UNREADABLE = "ok", "unconfigured", "unreadable"
@@ -92,6 +98,11 @@ class Settings:
     projects: tuple[tuple[str, str], ...] = ()
     decision_tag: str | None = None
     parked_tag: str | None = None
+    confirm_tag: str | None = None
+    asked_by_field: str | None = None
+    detail_field: str | None = None
+    answer_command: tuple[str, ...] | None = None
+    answer_fallback: str | None = None
 
 
 def word_list(data: Mapping[str, object], key: str) -> list[str]:
@@ -126,7 +137,7 @@ def settings(path: Path) -> Settings | None:
     data = tomllib.loads(raw.decode())
     if data.keys() - KEYS:
         raise ValueError("invalid work settings")
-    owner, hold, link, step, tag, decision_tag, parked_tag = (
+    owner, hold, link, step, tag, decision_tag, parked_tag, confirm, asked_by, detail, fallback = (
         required_string(data, key) if key in data else None
         for key in (
             "owner_field",
@@ -136,6 +147,10 @@ def settings(path: Path) -> Settings | None:
             "maintainer_tag",
             "decision_tag",
             "parked_tag",
+            "confirm_tag",
+            "asked_by_field",
+            "detail_field",
+            "answer_fallback",
         )
     )
     in_progress, blocked = (
@@ -149,6 +164,7 @@ def settings(path: Path) -> Settings | None:
     if (
         (days is not None and (type(days) is not int or days < 1))
         or not all(map(valid_name, extras))
+        or (fallback is not None and not valid_name(fallback))
         or in_progress & blocked
     ):
         raise ValueError("invalid work settings")
@@ -166,6 +182,11 @@ def settings(path: Path) -> Settings | None:
         configured_projects,
         decision_tag,
         parked_tag,
+        confirm,
+        asked_by,
+        detail,
+        task_list.argv(data["answer_command"]) if "answer_command" in data else None,
+        fallback,
     )
 
 
@@ -259,6 +280,8 @@ class Parsed:
     updated_us: int | None = field(compare=False)
     full_hold: str | None = field(compare=False)
     needs: str | None = None
+    asked_by: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -285,12 +308,14 @@ def stale(
 
 
 def task_needs(tags: Sequence[object], config: Settings) -> str | None:
-    if config.decision_tag is None and config.parked_tag is None:
+    if not (config.decision_tag or config.parked_tag or config.confirm_tag):
         return None
     if config.parked_tag is not None and config.parked_tag in tags:
         return "parked"
     if config.decision_tag is not None and config.decision_tag in tags:
         return "decision"
+    if config.confirm_tag is not None and config.confirm_tag in tags:
+        return "confirm"
     return "action"
 
 
@@ -337,6 +362,11 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         text(row.get("project")),
     )
     bad_update = stamp is not None and updated is None
+    needs = task_needs(tags, config)
+    asker = (
+        fields.get(config.asked_by_field) if needs == "confirm" and config.asked_by_field else None
+    )
+    detail = fields.get(config.detail_field) if needs == "confirm" and config.detail_field else None
     return uid, Parsed(
         owner if isinstance(owner, str) else None,
         task,
@@ -344,7 +374,9 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         key if task_list.KEY.fullmatch(key) else None,
         None if date is None else (date - datetime(1970, 1, 1, tzinfo=UTC)) // datetime.resolution,
         held if isinstance(held, str) else None,
-        task_needs(tags, config),
+        needs,
+        asker if isinstance(asker, str) and valid_name(asker) else None,
+        text(detail, DETAIL),
     )
 
 
