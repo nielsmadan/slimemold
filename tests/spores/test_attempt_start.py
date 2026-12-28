@@ -164,7 +164,7 @@ def test_racing_starts_and_recovery_from_original_fleet_processes(
     assert [(r.attempt_id, r.launch) for r in results] == [(expected, None)] * 2
     prefix = (f"fleet-{harness}", "vendor/model", "medium", str(f.role))
     message = (
-        "Your assigned Callboard handle is task-one.\n"
+        f"{attempt_start.opening('task-one')}\n"
         f"Task widgets/title from widgets-lead:\n{REQUEST.brief}"
     )
     uri = f"unix://{f.directory}/codex-task-one-{expected[:8]}.sock"
@@ -931,3 +931,16 @@ def test_pinned_start_records_profile_model_and_effort(fixture: Fixture, harness
             "vendor/model",
             "medium",
         )
+
+
+@pytest.mark.parametrize("harness", ["pi", "codex", "claude", "antigravity"])
+def test_start_message_asks_for_the_startup_check_before_the_brief(
+    fixture: Fixture, harness: str
+) -> None:
+    _, message = attempt_start.wrapper_args(
+        REQUEST, Engine(harness, "vendor/model", "medium"), fixture.role
+    )
+    first_turn, brief, _ = message.partition(REQUEST.brief)
+    assert brief
+    assert "join Callboard under it if you have not joined yet, then end this turn" in first_turn
+    assert "If the answer command reports ready, begin the work below." in first_turn
