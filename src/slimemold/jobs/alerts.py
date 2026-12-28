@@ -111,8 +111,9 @@ def run_alert(run: JobRun) -> Alert | None:
     return Alert(key=f"slimemold-job-{run.run_id}", text=text, through=0)
 
 
-def _error_key(tag: str, job: str, error: str) -> str:
-    digest = hashlib.sha256(error.encode("utf-8")).hexdigest()[:16]
+def _error_key(tag: str, job: str, error: str, *, hidden: str = "") -> str:
+    material = f"{hidden}-{error}" if hidden else error
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return f"slimemold-job-{tag}-{job}-{digest}"
 
 
@@ -129,7 +130,7 @@ def trigger_error_key(job: str, error: str) -> str:
 
 
 def item_error_key(job: str, item_id: str, error: str) -> str:
-    return _error_key("item", f"{job}-{item_id}", error)
+    return _error_key("item", job, error, hidden=f"{job}-{item_id}")
 
 
 def availability_error_key(job: str, error: str) -> str:

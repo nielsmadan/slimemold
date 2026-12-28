@@ -1421,6 +1421,38 @@ def test_pacing_at_second_choice_holds_the_item_run_without_failure(
         assert store.handed_over_items(db, "queue", ["W-1"]) == set()
 
 
+def test_rejected_item_alert_survives_a_good_poll_and_hides_the_raw_id(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+    bad = {"id": "W-BAD", "project": "My Project"}
+    first = _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        trigger_runner=lambda *_a, **_k: [bad, {"id": "W-1"}],
+    )
+    assert any(event.get("status") == "started" for event in first)
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = store.pending_error_alerts(db)
+    assert len(pending) == 1
+    alert = pending[0]
+    assert "W-BAD" not in alert.key
+    assert "W-BAD" in alert.text
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW + 61,
+        trigger_runner=lambda *_a, **_k: [],
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert [err.key for err in store.pending_error_alerts(db)] == [alert.key]
+
+
 def test_manual_run_refuses_an_item_the_tick_already_handed_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

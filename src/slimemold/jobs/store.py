@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS job_trigger_item_failures (
 JOB_ERROR_ALERTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_error_alerts (
     key TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('definition', 'trigger')),
+    kind TEXT NOT NULL CHECK (kind IN ('definition', 'trigger', 'item')),
     job TEXT NOT NULL,
     text TEXT NOT NULL,
     created_at INTEGER NOT NULL CHECK (created_at > 0),
@@ -260,6 +260,8 @@ def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(JOB_RUNS_SCHEMA)
     _migrate_run_item_columns(db)
     _migrate_active_index(db)
+    db.execute(JOB_ERROR_ALERTS_SCHEMA)
+    _migrate_error_alert_kinds(db)
     db.execute(JOB_RUNS_ACTIVE_INDEX)
     db.execute(JOB_RUNS_SLOT_INDEX)
     db.execute(JOB_RUNS_LEFTOVER_INDEX)
@@ -311,6 +313,21 @@ def _migrate_active_index(db: sqlite3.Connection) -> None:
     index_columns = [str(row[2]) for row in db.execute("PRAGMA index_info(idx_job_runs_active)")]
     if index_columns == ["job"]:
         db.execute("DROP INDEX idx_job_runs_active")
+
+
+def _migrate_error_alert_kinds(db: sqlite3.Connection) -> None:
+    row = db.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='job_error_alerts'"
+    ).fetchone()
+    if row is None or "'item'" in str(row[0]):
+        return
+    db.execute("ALTER TABLE job_error_alerts RENAME TO job_error_alerts_migrated")
+    db.execute(JOB_ERROR_ALERTS_SCHEMA)
+    db.execute(
+        "INSERT INTO job_error_alerts(key, kind, job, text, created_at, emitted) "
+        "SELECT key, kind, job, text, created_at, emitted FROM job_error_alerts_migrated"
+    )
+    db.execute("DROP TABLE job_error_alerts_migrated")
 
 
 def _row_to_run(row: tuple[object, ...]) -> JobRun:
@@ -1119,7 +1136,7 @@ def prune_error_alerts(
             placeholders = ", ".join("?" for _ in live_jobs)
             db.execute(
                 "DELETE FROM job_error_alerts "  # noqa: S608
-                "WHERE (kind = 'trigger' OR key LIKE 'slimemold-job-avail-%' "
+                "WHERE (kind IN ('trigger', 'item') OR key LIKE 'slimemold-job-avail-%' "
                 "OR key LIKE 'slimemold-job-sched-%') "
                 f"AND job NOT IN ({placeholders})",
                 tuple(sorted(live_jobs)),
@@ -1127,7 +1144,7 @@ def prune_error_alerts(
         else:
             db.execute(
                 "DELETE FROM job_error_alerts "
-                "WHERE kind = 'trigger' OR key LIKE 'slimemold-job-avail-%' "
+                "WHERE kind IN ('trigger', 'item') OR key LIKE 'slimemold-job-avail-%' "
                 "OR key LIKE 'slimemold-job-sched-%'"
             )
 

@@ -65,7 +65,7 @@ def separate_items(
         key = alerts.item_error_key(job, item_id, error)
         text = alerts.item_error_text(job, item_id, error)
         inserted = store.record_error_alert(
-            db, key=key, kind="trigger", job=job, text=text, created_at=now
+            db, key=key, kind="item", job=job, text=text, created_at=now
         )
         store.record_handed_over_items(db, job, run.run_id, [item_id], now)
         rejected.append(ItemRejection(item_id, error, run.run_id, key, text, inserted))
