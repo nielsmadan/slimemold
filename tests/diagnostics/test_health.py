@@ -49,7 +49,9 @@ def job(
 ) -> dict[str, object]:
     jobs = report(entries, launchd)["jobs"]
     assert isinstance(jobs, list)
-    return next(j for j in jobs if j["name"] == name)
+    match = next(j for j in jobs if j["name"] == name)
+    assert isinstance(match, dict)
+    return match
 
 
 def test_regular_successful_runs_are_healthy() -> None:

@@ -809,7 +809,10 @@ def test_the_document_applies_the_window_when_it_is_read(settings: Settings) -> 
 
     def project(now: int) -> dict[str, object]:
         shown = pull_list.document(settings, stored, now, pull_list.unknown_facts, ())["repos"]
-        return next(r for r in shown if r["repo"] == "o/project")  # type: ignore[attr-defined]
+        assert isinstance(shown, list)
+        row = next(r for r in shown if r["repo"] == "o/project")
+        assert isinstance(row, dict)
+        return row
 
     assert [p["number"] for p in project(NOW)["pulls"]] == [9]  # type: ignore[attr-defined]
     assert (project(NOW + 1)["pulls"], project(NOW + 1)["history_since"]) == ([], NOW + 1 - WINDOW)
