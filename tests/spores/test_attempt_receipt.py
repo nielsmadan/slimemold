@@ -202,6 +202,7 @@ def test_conflicting_join_is_a_mismatch(mode: str) -> None:
 
 
 def test_origin_alone_is_not_join() -> None:
-    for report in (None, {}, board(None), OK | {"participants": []}):
+    reports: tuple[JSON | None, ...] = (None, {}, board(None), OK | {"participants": []})
+    for report in reports:
         assert not joined(ORIGIN, report)
     assert joined(ORIGIN, board())
