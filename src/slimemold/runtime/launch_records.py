@@ -49,6 +49,10 @@ def dispatch_roles(harness: str) -> set[Kind]:
     raise ValueError("invalid dispatch harness")
 
 
+def launch_roles(harness: str) -> set[Kind]:
+    return {Kind.ANTIGRAVITY} if harness == "antigravity" else dispatch_roles(harness)
+
+
 @dataclass(frozen=True)
 class Member:
     kind: Kind

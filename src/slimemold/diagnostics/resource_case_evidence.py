@@ -5,18 +5,19 @@ from pathlib import Path
 from slimemold.diagnostics.resource_cases_store import Generation, Owner, Pin
 from slimemold.diagnostics.resource_lifetime import Lifetime, check, observe
 from slimemold.diagnostics.resource_owners import Inventory, attribute, read_inventory
-from slimemold.runtime.launch_records import Kind, dispatch_roles
+from slimemold.runtime.launch_records import Kind, launch_roles
 from slimemold.runtime.leftover_sessions import DispatchMember, Member
 from slimemold.runtime.resource_sample import ProcessReading, Sample, collect, read_process
 
 MICROSECOND = 1_000_000
 INIT_PID = 1
-HARNESS_NAMES = frozenset({"claude", "codex", "pi"})
+HARNESS_NAMES = frozenset({"claude", "codex", "pi", "agy"})
 PROTECTED = frozenset(
     {
         "claude",
         "codex",
         "pi",
+        "agy",
         "bellhop",
         "slimemold",
         "tmux",
@@ -88,7 +89,7 @@ def cohort(members: Sequence[Member], owner: Owner) -> tuple[Member, ...]:
     found = tuple(item for item in members if item.key[0] == agent and item.key[2] == launch)
     if not found or len({item.key for item in found}) != 1:
         return ()
-    expected = dispatch_roles(found[0].kind.harness)
+    expected = launch_roles(found[0].kind.harness)
     if len(found) != len(expected) or {item.kind for item in found} != expected:
         return ()
     if any(item.session not in (None, session) for item in found):
