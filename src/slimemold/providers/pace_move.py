@@ -165,8 +165,10 @@ def hold_until(directory: Path, state_dir: Path, provider: str, now: float) -> i
     if settings is None or settings.move is None:
         return None
     items = pace.standings(state_dir, settings, now)
-    if provider in items and items[provider].known:
-        return full(items, now).get(provider)
+    if (item := items.get(provider)) is not None and item.known:
+        found = full(items, now).get(provider)
+        if found is not None or item.complete:
+            return found
     prior = load_outages(directory).out.get(provider)
     return prior.until if prior and prior.by == CLOCK else None
 
@@ -277,6 +279,8 @@ def tonight(
     night = settings.move.night(local)
     if night is None and not preview:
         return None
-    items = pace.standings(directory, settings, now)
-    room = pace.rooms_after_next_day(directory, items, settings, now)
+    room = {
+        name: pace.room_after_next_day(item, settings, now)
+        for name, item in pace.standings(directory, settings, now).items()
+    }
     return Tonight(night or local.date().isoformat(), settings.move, room, sink)

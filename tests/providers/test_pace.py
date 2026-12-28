@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 from slimemold.cli import main
-from slimemold.providers import pace, pace_config, pace_move
+from slimemold.providers import pace, pace_config, pace_move, provider_record
+from slimemold.scheduler.clock_io import CLOCK
 from slimemold.spores import spore_levels
 
 REPORT = Path(__file__).parents[1] / "fixtures" / "usage_limits.json"
@@ -947,3 +948,187 @@ def test_unknown_alert_and_nightly_room_hold_while_one_window_is_unreadable(tmp_
     assert second.known and second.level == "stop"
     alerts = pace.pending(config_path, tmp_path, t1)
     assert len(alerts) == 1 and "gold" in alerts[0].text
+
+
+def test_manual_override_and_hold_survive_a_missing_monthly_window(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+    config = config_dir / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+
+    month_reset = "2027-02-01T05:00:00Z"
+    week_reset = "2027-01-21T05:00:00Z"
+    reset_ts = int(datetime.fromisoformat(month_reset).timestamp())
+
+    t0 = datetime(2027, 1, 15, 10, 0, tzinfo=UTC).timestamp()
+    doc0 = opencode_go_doc(
+        "2027-01-15T10:00:00Z",
+        weekly_used=80.0,
+        weekly_reset=week_reset,
+        monthly_used=100.0,
+        monthly_reset=month_reset,
+    )
+    items0 = read(state_dir, settings, t0, doc0)
+    assert pace_move.full(items0, t0) == {"gold": reset_ts}
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(reset_ts, int(t0), CLOCK)}),
+    )
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t0) == reset_ts
+    pace_move.save(config_dir, pace_move.State(held={"gold": reset_ts}))
+
+    # Monthly disappears while week at 80% keeps the subscription at stop.
+    t1 = datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp()
+    doc1 = opencode_go_doc(
+        "2027-01-15T12:00:00Z",
+        weekly_used=80.0,
+        weekly_reset=week_reset,
+        include_monthly=False,
+    )
+    items1 = read(state_dir, settings, t1, doc1)
+    assert items1["gold"].known and not items1["gold"].complete
+    assert items1["gold"].window == "weekly" and items1["gold"].level == "stop"
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == reset_ts
+    pace_move.clear_changed(
+        config_dir,
+        {name for name, item in items1.items() if item.known and item.complete},
+        pace_move.full(items1, t1),
+    )
+    assert pace_move.load(config_dir).held == {"gold": reset_ts}
+
+
+def test_monthly_rollover_bridge_expires_after_max_age_and_keeps_alert(tmp_path: Path) -> None:
+    config = tmp_path / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+
+    t0 = datetime(2027, 1, 31, 2, 45, tzinfo=UTC).timestamp()
+    read(
+        tmp_path,
+        settings,
+        t0,
+        opencode_go_doc(
+            "2027-01-31T02:45:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            monthly_used=80.0,
+            monthly_reset="2027-01-31T05:00:00Z",
+        ),
+    )
+    before = datetime(2027, 1, 31, 4, 50, tzinfo=UTC).timestamp()
+    first = read(
+        tmp_path,
+        settings,
+        before,
+        opencode_go_doc(
+            "2027-01-31T04:50:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert not first.known and len(pace.pending(config, tmp_path, before)) == 1
+
+    # Within max_age_minutes of the reset: assumed zero bridge, alert stays pending.
+    bridge_t = datetime(2027, 1, 31, 5, 30, tzinfo=UTC).timestamp()
+    bridged = read(
+        tmp_path,
+        settings,
+        bridge_t,
+        opencode_go_doc(
+            "2027-01-31T05:30:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert bridged.known and bridged.used == 0.0
+    assert len(pace.pending(config, tmp_path, bridge_t)) == 1
+
+    # Two weeks later with no monthly reading: unknown, no room, alert still pending.
+    later = datetime(2027, 2, 13, 4, 0, tzinfo=UTC).timestamp()
+    stale = read(
+        tmp_path,
+        settings,
+        later,
+        opencode_go_doc(
+            "2027-02-13T04:00:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-15T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert not stale.known and stale.room is None and stale.used == 80.0
+    assert len(pace.pending(config, tmp_path, later)) == 1
+    move = pace_move.tonight(settings, tmp_path, later)
+    assert move is not None and move.room["gold"] is None
+
+
+def test_nightly_move_reads_pace_state_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY + "[move]\n")
+    now = datetime(2027, 1, 2, 3, 59, tzinfo=UTC).timestamp()
+    read(
+        tmp_path,
+        settings,
+        now,
+        opencode_go_doc(
+            "2027-01-02T03:59:00Z",
+            weekly_used=16.0,
+            weekly_reset="2027-01-08T05:00:00Z",
+            include_monthly=False,
+        ),
+    )
+    original = pace.load
+    reads = 0
+
+    def load_once(directory: Path) -> pace.State:
+        nonlocal reads
+        reads += 1
+        snap = original(directory)
+        if reads == 1:
+            (directory / pace.NAME).write_text("unreadable after first load\n")
+        return snap
+
+    monkeypatch.setattr(pace, "load", load_once)
+    tonight = pace_move.tonight(settings, tmp_path, now)
+    assert tonight is not None
+    assert reads == 1 and tonight.room["gold"] is None
+    decision, _ = tonight.decide([], pace_move.State(), [])
+    assert not decision.decided
+
+
+def test_clamped_jan31_zero_fetch_and_rollover_carry_start_into_projection(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY + "[move]\n")
+    when = "2027-01-31T05:00:00Z"
+    now = datetime.fromisoformat(when).timestamp()
+    zero_dir = tmp_path / "zero"
+    started = read(
+        zero_dir,
+        settings,
+        now,
+        opencode_go_doc(when, weekly_used=None, monthly_used=0.0, monthly_reset=None),
+    )["plum"]
+    assert started.known and started.room == pytest.approx(100 / 28)
+    zero_tomorrow = pace_move.tonight(settings, zero_dir, now, preview=True)
+    assert zero_tomorrow is not None and zero_tomorrow.room["plum"] == pytest.approx(200 / 28)
+
+    roll_dir = tmp_path / "roll"
+    read(
+        roll_dir,
+        settings,
+        datetime(2027, 1, 31, 4, 50, tzinfo=UTC).timestamp(),
+        opencode_go_doc(
+            "2027-01-31T04:50:00Z", weekly_used=None, monthly_used=94.0, monthly_reset=when
+        ),
+    )
+    rolled = pace.standings(roll_dir, settings, now)["plum"]
+    assert rolled.known and rolled.room == pytest.approx(100 / 28)
+    roll_tomorrow = pace_move.tonight(settings, roll_dir, now, preview=True)
+    assert roll_tomorrow is not None and roll_tomorrow.room["plum"] == pytest.approx(200 / 28)
