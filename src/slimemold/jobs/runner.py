@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Protocol
 
 from slimemold.config import service_policy
-from slimemold.jobs import definitions, force_end, store
+from slimemold.jobs import definitions, force_end, items, store
 from slimemold.jobs.definitions import JobDefinition
 from slimemold.jobs.force_end import ForceOutcome
 from slimemold.jobs.store import JobRun
@@ -212,11 +212,12 @@ def _make_selector(  # noqa: PLR0913
     *,
     env: Mapping[str, str],
     config: RunnerConfig,
+    project: str | None = None,
 ) -> Callable[[str | None], Choice]:
     config_dir = config.config_dir or (config_home / "slimemold")
     if config.choose_factory is not None:
         return config.choose_factory(config_dir, ctx_dir, job, now, env)
-    policy = spore_levels.dispatch_policy(config_dir, job.project, env)
+    policy = spore_levels.dispatch_policy(config_dir, project or job.project, env)
     select = spore_levels.selector(
         config_dir,
         ctx_dir,
@@ -476,15 +477,27 @@ def _retry_start_notice(ctx: _Context, run_id: str, attempt_id: str, session: st
         ctx.config.sleep(ctx.config.poll_seconds)
 
 
+@dataclass(frozen=True)
+class _PacingHold:
+    reason: str
+
+
 def _create_retry_attempt(
     ctx: _Context, run: JobRun, last_result_path: str | None, input_path: str | None
-) -> store.CreatedAttempt | str:
+) -> store.CreatedAttempt | _PacingHold | str:
     if ctx.job is None:
         return "job definition unavailable for retry"
     now = ctx.config.clock()
+    project = run.project or ctx.job.project
     try:
         choose = _make_selector(
-            ctx.directory, ctx.config_home, ctx.job, now, env=ctx.env, config=ctx.config
+            ctx.directory,
+            ctx.config_home,
+            ctx.job,
+            now,
+            env=ctx.env,
+            config=ctx.config,
+            project=project,
         )
         with store.job_transaction(ctx.directory, initialize=False) as db:
             current = store.get_run(db, run.run_id)
@@ -496,16 +509,20 @@ def _create_retry_attempt(
                 db,
                 run_id=run.run_id,
                 job=run.job,
-                project=ctx.job.project,
+                project=project,
                 level=ctx.job.level,
                 priority=ctx.job.priority,
                 brief=ctx.job.brief,
                 try_number=2,
                 choose=choose,
-                last_result_path=last_result_path,
+                last_result_path=None if run.item_key else last_result_path,
                 input_path=input_path,
                 now=int(now),
             )
+    except spore_levels.Deferred as exc:
+        if run.item_key:
+            return _PacingHold(f"deferred by subscription pacing for project {project}: {exc}")
+        return f"retry failed: {exc}"
     except (ValueError, OSError, sqlite3.Error) as exc:
         return f"retry failed: {exc}"
     return created
@@ -520,7 +537,9 @@ class _AttemptSlot:
     input_path: str | None
 
 
-def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, str | None] | JobRun:
+def _ensure_initial_attempt(  # noqa: PLR0911
+    ctx: _Context, run: JobRun
+) -> tuple[_AttemptSlot, str | None] | JobRun:
     with transaction(ctx.directory, initialize=False, read_only=True) as db:
         attempts = store.attempts_for_run(db, run.run_id)
         first_failure = _readiness_failure(db, attempts[0].attempt_id) if attempts else None
@@ -546,9 +565,16 @@ def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, s
         )
         return result
     now = ctx.config.clock()
+    project = run.project or ctx.job.project
     try:
         choose = _make_selector(
-            ctx.directory, ctx.config_home, ctx.job, now, env=ctx.env, config=ctx.config
+            ctx.directory,
+            ctx.config_home,
+            ctx.job,
+            now,
+            env=ctx.env,
+            config=ctx.config,
+            project=project,
         )
         with store.job_transaction(ctx.directory, initialize=False) as db:
             current = store.get_run(db, run.run_id)
@@ -556,12 +582,12 @@ def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, s
                 current is not None and current.state != "starting"
             ):
                 return current or run
-            last_result = store.latest_result_path(db, run.job)
+            last_result = None if run.item_key else store.latest_result_path(db, run.job)
             created = store.insert_job_attempt(
                 db,
                 run_id=run.run_id,
                 job=run.job,
-                project=ctx.job.project,
+                project=project,
                 level=ctx.job.level,
                 priority=ctx.job.priority,
                 brief=ctx.job.brief,
@@ -571,6 +597,24 @@ def _ensure_initial_attempt(ctx: _Context, run: JobRun) -> tuple[_AttemptSlot, s
                 input_path=run.input_path,
                 now=int(now),
             )
+    except spore_levels.Deferred as exc:
+        if run.item_key:
+            result, _ = _mark_terminal(
+                ctx,
+                run.run_id,
+                state="skipped",
+                reason=f"deferred by subscription pacing for project {project}: {exc}",
+                allowed_states=frozenset({"starting"}),
+            )
+            return result
+        result, _ = _mark_terminal(
+            ctx,
+            run.run_id,
+            state="failed",
+            reason=f"start failed: {exc}",
+            allowed_states=frozenset({"starting"}),
+        )
+        return result
     except (ValueError, OSError, sqlite3.Error) as exc:
         result, _ = _mark_terminal(
             ctx,
@@ -686,6 +730,15 @@ def _handle_try_failure(
             )
             return result
         retry = _create_retry_attempt(ctx, run, slot.last_result_path, slot.input_path)
+        if isinstance(retry, _PacingHold):
+            result, _ = _mark_terminal(
+                ctx,
+                run.run_id,
+                state="skipped",
+                reason=retry.reason,
+                allowed_states=frozenset({"starting"}),
+            )
+            return result
         if isinstance(retry, str):
             result, _ = _mark_terminal(
                 ctx,
@@ -1232,21 +1285,71 @@ def _execute(ctx: _Context, run: JobRun) -> JobRun:
     return current
 
 
+def _live_prior_block(
+    db: sqlite3.Connection,
+    config: RunnerConfig,
+    job_name: str,
+    snapshot: store.ProcSnapshot | None,
+    *,
+    item_id: str | None,
+) -> str | None:
+    table = snapshot.table if snapshot is not None else _safe_processes(config)
+    if table is None:
+        return store.UNVERIFIED_PRIOR_REASON
+    live = (
+        store.live_prior_attempt_for_item(db, job_name, item_id, table)
+        if item_id is not None
+        else store.live_prior_attempt(db, job_name, table)
+    )
+    if live is not None:
+        return store.live_prior_reason(*live)
+    return None
+
+
 def _check_prior_start_block(
     db: sqlite3.Connection,
     job_name: str,
     config: RunnerConfig,
     *,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    item_key: str = "",
+    snapshot: store.ProcSnapshot | None = None,
 ) -> str | None:
+    if item_key:
+        if not store.run_carries_item(db, job_name, item_key):
+            return None
+        return _live_prior_block(db, config, job_name, snapshot, item_id=item_key)
     if not store.has_prior_attempts(db, job_name):
         return None
-    table = cached_table[1] if cached_table is not None else _safe_processes(config)
-    if table is None:
-        return store.UNVERIFIED_PRIOR_REASON
-    live = store.live_prior_attempt(db, job_name, table)
-    if live is not None:
-        return store.live_prior_reason(*live)
+    return _live_prior_block(db, config, job_name, snapshot, item_id=None)
+
+
+def _busy_error(  # noqa: PLR0911
+    db: sqlite3.Connection,
+    job: JobDefinition,
+    item_key: str,
+    *,
+    snapshot: store.ProcSnapshot | None = None,
+) -> str | None:
+    if job.trigger is not None and job.trigger.at_once is not None:
+        if item_key:
+            if store.item_in_active_run(db, job.name, item_key):
+                return f"item {item_key!r} of job {job.name!r} already has an active run"
+            if store.handed_over_items(db, job.name, [item_key]):
+                return f"item {item_key!r} of job {job.name!r} has already been handed over"
+            if snapshot is not None and store.prior_attempt_newer_than(
+                db, job.name, item_key, snapshot.taken_at
+            ):
+                return (
+                    f"item {item_key!r} of job {job.name!r} has a prior attempt newer than "
+                    "this command's process snapshot"
+                )
+        if len(store.active_runs_for_job(db, job.name, include_result_text=False)) >= (
+            job.trigger.at_once
+        ):
+            return f"job {job.name!r} already has {job.trigger.at_once} active runs (at_once)"
+        return None
+    if store.active_run(db, job.name, include_result_text=False) is not None:
+        return f"job {job.name!r} already has an active run"
     return None
 
 
@@ -1259,6 +1362,7 @@ def _record_skipped_start(  # noqa: PLR0913
     now: int,
     reason: str,
     run_id: str,
+    item_key: str = "",
 ) -> JobRun:
     return store.create_run(
         db,
@@ -1271,6 +1375,7 @@ def _record_skipped_start(  # noqa: PLR0913
         created_at=now,
         ended_at=now,
         run_id=run_id,
+        item_key=item_key,
     )
 
 
@@ -1298,23 +1403,28 @@ def _preflight_prior_block(  # noqa: PLR0913
     now: int,
     run_id: str,
     config: RunnerConfig,
-) -> tuple[JobRun | None, tuple[bool, Mapping[int, Process] | None] | None]:
+    item_key: str = "",
+    snapshot: store.ProcSnapshot | None = None,
+) -> tuple[JobRun | None, store.ProcSnapshot | None]:
     with transaction(base_dir, initialize=False, read_only=True) as db:
-        if store.active_run(db, job.name, include_result_text=False) is not None:
-            raise store.JobBusyError(f"job {job.name!r} already has an active run")
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
+            raise store.JobBusyError(busy)
         has_prior = store.has_prior_attempts(db, job.name)
     if not has_prior:
         return None, None
-    cached_table: tuple[bool, Mapping[int, Process] | None] = (True, _safe_processes(config))
+    taken_at = config.clock()
+    snapshot = store.ProcSnapshot(_safe_processes(config), taken_at)
     with transaction(base_dir, initialize=False, read_only=True) as db:
-        if store.active_run(db, job.name, include_result_text=False) is not None:
-            raise store.JobBusyError(f"job {job.name!r} already has an active run")
-        skip_reason = _check_prior_start_block(db, job.name, config, cached_table=cached_table)
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
+            raise store.JobBusyError(busy)
+        skip_reason = _check_prior_start_block(
+            db, job.name, config, item_key=item_key, snapshot=snapshot
+        )
     if skip_reason is None:
-        return None, cached_table
+        return None, snapshot
     with store.job_transaction(base_dir, initialize=True) as db:
-        if store.active_run(db, job.name, include_result_text=False) is not None:
-            raise store.JobBusyError(f"job {job.name!r} already has an active run")
+        if (busy := _busy_error(db, job, item_key)) is not None:
+            raise store.JobBusyError(busy)
         return (
             _record_skipped_start(
                 db,
@@ -1324,8 +1434,9 @@ def _preflight_prior_block(  # noqa: PLR0913
                 now=now,
                 reason=skip_reason,
                 run_id=run_id,
+                item_key=item_key,
             ),
-            cached_table,
+            snapshot,
         )
 
 
@@ -1342,13 +1453,17 @@ def _create_or_skip_run(  # noqa: PLR0913
     watcher: tuple[int, int],
     choose: Callable[[str | None], Choice],
     config: RunnerConfig,
-    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+    snapshot: store.ProcSnapshot | None = None,
+    item_key: str = "",
+    project: str | None = None,
 ) -> tuple[JobRun, store.CreatedAttempt | None]:
     with store.job_transaction(base_dir, initialize=True) as db:
-        if store.active_run(db, job.name, include_result_text=False) is not None:
-            raise store.JobBusyError(f"job {job.name!r} already has an active run")
+        if (busy := _busy_error(db, job, item_key, snapshot=snapshot)) is not None:
+            raise store.JobBusyError(busy)
         if (
-            skip_reason := _check_prior_start_block(db, job.name, config, cached_table=cached_table)
+            skip_reason := _check_prior_start_block(
+                db, job.name, config, item_key=item_key, snapshot=snapshot
+            )
         ) is not None:
             return (
                 _record_skipped_start(
@@ -1359,10 +1474,11 @@ def _create_or_skip_run(  # noqa: PLR0913
                     now=now,
                     reason=skip_reason,
                     run_id=run_id,
+                    item_key=item_key,
                 ),
                 None,
             )
-        last_result = store.latest_result_path(db, job.name)
+        last_result = None if item_key else store.latest_result_path(db, job.name)
         run = store.create_run(
             db,
             job=job.name,
@@ -1373,13 +1489,15 @@ def _create_or_skip_run(  # noqa: PLR0913
             input_ids=input_ids,
             input_path=input_path,
             run_id=run_id,
+            item_key=item_key,
+            project=project,
         )
         store.claim_watcher(db, run.run_id, watcher[0], watcher[1], expected=(None, None))
         created = store.insert_job_attempt(
             db,
             run_id=run.run_id,
             job=job.name,
-            project=job.project,
+            project=project or job.project,
             level=job.level,
             priority=job.priority,
             brief=job.brief,
@@ -1404,22 +1522,34 @@ def run_job(  # noqa: PLR0913
     slot_minute: int | None = None,
     input_ids: Sequence[str] | None = None,
     input_items: Sequence[Mapping[str, object]] | None = None,
+    item: Mapping[str, object] | None = None,
     config: RunnerConfig = RunnerConfig(),
 ) -> JobRun:
     base_dir = directory.absolute()
+    now = config.clock()
     identity = _watcher_identity(config)
     if identity is None:
         raise ValueError("cannot observe watcher process")
+    item_key = ""
+    item_project: str | None = None
+    if item is not None:
+        if job.trigger is None or job.trigger.at_once is None:
+            raise ValueError("item runs require a trigger job configured with at_once")
+        item_key = str(item["id"])
+        item_project, item_error = items.item_project(item)
+        if item_error is not None:
+            raise ValueError(item_error)
+        input_ids = [item_key]
+        input_items = [item]
     watcher, watcher_table = identity
     config_home = _config_home(config.config_home, env)
     config_dir = config.config_dir or (config_home / "slimemold")
     ctx = _Context(base_dir, env, config_home, config_dir, config, watcher, job)
-    now = config.clock()
     run_id = uuid.uuid4().hex
     db_exists = (base_dir / dispatch.NAME).exists(follow_symlinks=False)
-    cached_table: tuple[bool, Mapping[int, Process] | None] = (True, watcher_table)
+    snapshot: store.ProcSnapshot = store.ProcSnapshot(watcher_table, now)
     if db_exists:
-        skipped, preflight_table = _preflight_prior_block(
+        skipped, preflight_snapshot = _preflight_prior_block(
             base_dir,
             job,
             source=source,
@@ -1427,12 +1557,16 @@ def run_job(  # noqa: PLR0913
             now=int(now),
             run_id=run_id,
             config=config,
+            item_key=item_key,
+            snapshot=snapshot,
         )
         if skipped is not None:
             return _emit_skipped_run(ctx, skipped)
-        if preflight_table is not None:
-            cached_table = preflight_table
-    choose = _make_selector(base_dir, config_home, job, now, env=env, config=config)
+        if preflight_snapshot is not None:
+            snapshot = preflight_snapshot
+    choose = _make_selector(
+        base_dir, config_home, job, now, env=env, config=config, project=item_project
+    )
     initial_choice = None if db_exists else choose(None)
 
     def _choose(previous: str | None) -> Choice:
@@ -1456,7 +1590,9 @@ def run_job(  # noqa: PLR0913
             watcher=watcher,
             choose=_choose,
             config=config,
-            cached_table=cached_table,
+            snapshot=snapshot,
+            item_key=item_key,
+            project=item_project,
         )
     except BaseException:
         if written_input is not None:

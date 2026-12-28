@@ -14,7 +14,7 @@ from pathlib import Path
 from slimemold.commands import common as _common
 from slimemold.config import clock_install, service_policy
 from slimemold.config.sync import load_settings
-from slimemold.jobs import alerts, definitions, finish, runner, store
+from slimemold.jobs import alerts, definitions, finish, items, runner, store, triggers
 from slimemold.jobs.definitions import JobDefinition, JobError, LoadedJobs
 from slimemold.jobs.store import JobRun, ScheduleState
 from slimemold.runtime.events import printable
@@ -41,6 +41,7 @@ class _JobPaths:
 @dataclass(frozen=True)
 class _ListStore:
     active: dict[str, JobRun]
+    active_by_job: dict[str, list[JobRun]]
     latest: dict[str, JobRun]
     schedule_states: dict[str, ScheduleState]
 
@@ -50,6 +51,7 @@ class _ShowStore:
     single_run: JobRun | None
     attempts: tuple[dict[str, object], ...]
     active: JobRun | None
+    active_runs: tuple[JobRun, ...]
     runs: tuple[JobRun, ...]
     schedule_state: ScheduleState | None
 
@@ -192,6 +194,9 @@ def _run_payload(run: JobRun, *, status: str | None = None) -> dict[str, object]
         "ended_at": run.ended_at,
         "result_path": run.result_path,
         "input_path": run.input_path,
+        "input_ids": list(run.input_ids) if run.input_ids is not None else None,
+        "item": run.item_key or None,
+        "project": run.project,
     }
 
 
@@ -290,6 +295,118 @@ def _run_resume(args: argparse.Namespace, paths: _JobPaths) -> int:
     return _emit_run_result(current, as_json=args.json)
 
 
+def _run_new_at_once(args: argparse.Namespace, paths: _JobPaths, job: JobDefinition) -> int:
+    if job.trigger is None or job.trigger.at_once is None:
+        raise ValueError("at_once run requires a trigger job configured with at_once")
+    try:
+        polled = triggers.run_trigger(job.trigger.command, env=paths.env)
+    except triggers.TriggerError as exc:
+        _emit_error(
+            "run", f"trigger command failed: {printable(exc)}", as_json=args.json, job=args.name
+        )
+        return 1
+    on_event, on_terminal = alerts.runner_callbacks(
+        paths.config_dir, paths.state_dir, paths.env, alert_command=paths.alert_command
+    )
+    config = runner.RunnerConfig(
+        config_home=paths.config_home,
+        config_dir=paths.config_dir,
+        on_event=on_event,
+        on_terminal=on_terminal,
+    )
+    now = int(time.time())
+    with store.job_transaction(paths.state_dir, initialize=True) as db:
+        active = store.active_runs_for_job(db, job.name, include_result_text=False)
+        busy = store.busy_item_ids(db, job.name)
+        handed_over = store.handed_over_items(db, job.name, [str(item["id"]) for item in polled])
+        pending = [item for item in polled if str(item["id"]) not in handed_over | busy]
+        accepted, rejected = items.separate_items(
+            db, job=job.name, limit_minutes=job.limit_minutes, items=pending, now=now
+        )
+        room = len(active) < job.trigger.at_once
+        offered_running = [str(item["id"]) for item in polled if str(item["id"]) in busy]
+    for rejection in rejected:
+        alerts.emit_item_rejection(
+            paths.config_dir,
+            paths.state_dir,
+            job=job.name,
+            item_id=rejection.item_id,
+            error=rejection.error,
+            run_id=rejection.run_id,
+            alert_key=rejection.alert_key,
+            alert_text=rejection.alert_text,
+            inserted=rejection.inserted,
+            env=paths.env,
+            alert_command=paths.alert_command,
+            now=now,
+        )
+    if accepted and not room:
+        message = f"job {job.name!r} already has {job.trigger.at_once} active runs (at_once)"
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "job": args.name,
+                        "status": "busy",
+                        "reason": message,
+                    }
+                )
+            )
+        else:
+            print(f"slimemold job run: {message}", file=sys.stderr)
+        return _common.REFUSED
+    if not accepted:
+        if offered_running:
+            message = (
+                f"the offered trigger items are already in active runs "
+                f"({', '.join(offered_running)})"
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "job": args.name,
+                            "status": "busy",
+                            "reason": message,
+                        }
+                    )
+                )
+            else:
+                print(f"slimemold job run: {message}", file=sys.stderr)
+            return _common.REFUSED
+        with store.job_transaction(paths.state_dir, initialize=True) as db:
+            skipped = store.create_run(
+                db,
+                job=job.name,
+                source="manual",
+                limit_minutes=job.limit_minutes,
+                created_at=now,
+                state="skipped",
+                reason="no new trigger items",
+                ended_at=now,
+            )
+        alerts.record_history_event(
+            paths.state_dir,
+            "job-finished",
+            {
+                "run_id": skipped.run_id,
+                "job": skipped.job,
+                "state": skipped.state,
+                "reason": skipped.reason,
+                "result_path": skipped.result_path,
+            },
+            at=now,
+        )
+        return _emit_run_result(skipped, as_json=args.json)
+    item, _project = accepted[0]
+    completed = runner.run_job(
+        paths.state_dir, job, paths.env, source="manual", item=item, config=config
+    )
+    return _emit_run_result(completed, as_json=args.json)
+
+
 def _run_new(args: argparse.Namespace, paths: _JobPaths) -> int:
     if args.as_clock:
         decision = service_policy.installed_start_decision()
@@ -309,6 +426,8 @@ def _run_new(args: argparse.Namespace, paths: _JobPaths) -> int:
                 print(f"slimemold job run: {decision.decision}: {decision.reason}", file=sys.stderr)
             return _common.REFUSED
     job = _load_job_definition(paths.config_path, paths.home, args.name)
+    if job.trigger is not None and job.trigger.at_once is not None:
+        return _run_new_at_once(args, paths, job)
     on_event, on_terminal = alerts.runner_callbacks(
         paths.config_dir, paths.state_dir, paths.env, alert_command=paths.alert_command
     )
@@ -417,13 +536,17 @@ def _load_definitions_for_query(
 def _read_list_store(state_dir: Path) -> _ListStore:
     def _read(db: sqlite3.Connection | None) -> _ListStore:
         if db is None:
-            return _ListStore({}, {}, {})
+            return _ListStore({}, {}, {}, {})
         if db.execute("PRAGMA user_version").fetchone() != (1,):
             raise ValueError("unsupported dispatch schema")
-        active = {run.job: run for run in store.active_runs(db, include_result_text=False)}
+        runs = store.active_runs(db, include_result_text=False)
+        active_by_job: dict[str, list[JobRun]] = {}
+        for run in runs:
+            active_by_job.setdefault(run.job, []).append(run)
+        active = {run.job: run for run in runs}
         latest = store.latest_runs_by_job(db)
         schedule_states = store.list_schedule_states(db)
-        return _ListStore(active, latest, schedule_states)
+        return _ListStore(active, active_by_job, latest, schedule_states)
 
     return _snapshot(state_dir, _read)
 
@@ -456,16 +579,21 @@ def _run_summary(run: JobRun) -> dict[str, object]:
         "started_at": run.started_at,
         "ended_at": run.ended_at,
         "result_path": run.result_path,
+        "item": run.item_key or None,
+        "project": run.project,
     }
 
 
 def _trigger_dict(job: JobDefinition) -> dict[str, object] | None:
     if job.trigger is None:
         return None
-    return {
+    trigger: dict[str, object] = {
         "command": list(job.trigger.command),
         "every_minutes": job.trigger.every_minutes,
     }
+    if job.trigger.at_once is not None:
+        trigger["at_once"] = job.trigger.at_once
+    return trigger
 
 
 def _format_ts(ts: int | None) -> str:
@@ -491,8 +619,18 @@ def _schedule_summary(job: JobDefinition) -> str:
     return ", ".join(parts)
 
 
+def _format_active(active_runs: Sequence[JobRun]) -> str:
+    if not active_runs:
+        return "-"
+    items = [run.item_key for run in active_runs if run.item_key]
+    noun = "run" if len(active_runs) == 1 else "runs"
+    detail = f" ({', '.join(items)})" if items else ""
+    return f"{len(active_runs)} {noun}{detail}"
+
+
 def _list_entry_for_job(job: JobDefinition, data: _ListStore, now: float) -> dict[str, object]:
     active = data.active.get(job.name)
+    active_runs = data.active_by_job.get(job.name, [])
     last = data.latest.get(job.name)
     return {
         "name": job.name,
@@ -505,6 +643,7 @@ def _list_entry_for_job(job: JobDefinition, data: _ListStore, now: float) -> dic
         "trigger": _trigger_dict(job),
         "next_slot": _next_slot(job, data.schedule_states.get(job.name), now),
         "active_run": _run_summary(active) if active is not None else None,
+        "active_runs": [_run_summary(run) for run in active_runs],
         "last_run": _run_summary(last) if last is not None else None,
     }
 
@@ -552,22 +691,24 @@ def run_job_list(args: argparse.Namespace) -> int:
             else "-"
         )
         if item["status"] == "error":
-            rows.append((str(item["name"]), "error", "-", "-", last_desc, str(item["error"])))
+            rows.append((str(item["name"]), "error", "-", "-", "-", last_desc, str(item["error"])))
         else:
             job_def = loaded.jobs[str(item["name"])]
             next_val = item["next_slot"]
             next_ts = next_val if isinstance(next_val, int) else None
+            active_runs = data.active_by_job.get(job_def.name, [])
             rows.append(
                 (
                     str(item["name"]),
                     "ok",
                     _schedule_summary(job_def),
                     _format_ts(next_ts),
+                    _format_active(active_runs),
                     last_desc,
                     f"{job_def.level} / {job_def.project}",
                 )
             )
-    print(_format_table(("NAME", "STATUS", "SCHEDULE", "NEXT", "LAST", "DETAIL"), rows))
+    print(_format_table(("NAME", "STATUS", "SCHEDULE", "NEXT", "ACTIVE", "LAST", "DETAIL"), rows))
     return 0
 
 
@@ -637,17 +778,18 @@ def _attempt_details(db: sqlite3.Connection, run_id: str) -> tuple[dict[str, obj
 def _read_show_store(state_dir: Path, target: str, limit: int) -> _ShowStore:
     def _read(db: sqlite3.Connection | None) -> _ShowStore:
         if db is None:
-            return _ShowStore(None, (), None, (), None)
+            return _ShowStore(None, (), None, (), (), None)
         if db.execute("PRAGMA user_version").fetchone() != (1,):
             raise ValueError("unsupported dispatch schema")
         if RUN_ID_RE.fullmatch(target) is not None:
             single = store.get_run(db, target)
             if single is not None:
-                return _ShowStore(single, _attempt_details(db, single.run_id), None, (), None)
+                return _ShowStore(single, _attempt_details(db, single.run_id), None, (), (), None)
         runs = tuple(store.list_runs(db, job=target, limit=limit, include_result_text=False))
         active = store.active_run(db, target, include_result_text=False)
+        active_runs = tuple(store.active_runs_for_job(db, target, include_result_text=False))
         schedule_state = store.get_schedule_state(db, target)
-        return _ShowStore(None, (), active, runs, schedule_state)
+        return _ShowStore(None, (), active, active_runs, runs, schedule_state)
 
     return _snapshot(state_dir, _read)
 
@@ -671,6 +813,8 @@ def _single_run_payload(run: JobRun, attempts: tuple[dict[str, object], ...]) ->
         "attempts": list(attempts),
         "input_path": run.input_path,
         "input_ids": list(run.input_ids) if run.input_ids is not None else None,
+        "item": run.item_key or None,
+        "project": run.project,
         "result_path": run.result_path,
         "result": run.result_text,
     }
@@ -680,6 +824,10 @@ def _print_single_run_text(run: JobRun, attempts: tuple[dict[str, object], ...])
     print(f"Run:      {run.run_id}")
     print(f"Job:      {run.job}")
     print(f"Source:   {run.source}")
+    if run.item_key:
+        print(f"Item:     {run.item_key}")
+    if run.project:
+        print(f"Project:  {run.project}")
     if run.slot_minute is not None:
         print(f"Slot:     {_format_ts(run.slot_minute * 60)}")
     print(f"State:    {run.state}")
@@ -706,7 +854,11 @@ def _print_single_run_text(run: JobRun, attempts: tuple[dict[str, object], ...])
         print("\n" + run.result_text.rstrip())
 
 
-def _print_job_text(payload: Mapping[str, object], runs: tuple[JobRun, ...]) -> None:
+def _print_job_text(
+    payload: Mapping[str, object],
+    runs: tuple[JobRun, ...],
+    active_runs: Sequence[JobRun] = (),
+) -> None:
     print(f"Job:      {payload['name']}")
     print(f"Status:   {payload['status']}")
     if payload["status"] == "error":
@@ -719,9 +871,13 @@ def _print_job_text(payload: Mapping[str, object], runs: tuple[JobRun, ...]) -> 
         if payload.get("cron"):
             print(f"Cron:     {payload['cron']}")
         if isinstance(trig := payload.get("trigger"), dict):
-            print(f"Trigger:  every {trig['every_minutes']}m ({trig['command']})")
+            at_once = trig.get("at_once")
+            once = f", at_once {at_once}" if isinstance(at_once, int) else ""
+            print(f"Trigger:  every {trig['every_minutes']}m{once} ({trig['command']})")
         next_val = payload.get("next_slot")
         print(f"Next:     {_format_ts(next_val if isinstance(next_val, int) else None)}")
+        if active_runs:
+            print(f"Active:   {_format_active(active_runs)}")
     if not runs:
         print("Runs:     none")
         return
@@ -731,13 +887,14 @@ def _print_job_text(payload: Mapping[str, object], runs: tuple[JobRun, ...]) -> 
             run.run_id,
             run.source,
             run.state,
+            run.item_key or "-",
             _format_ts(run.started_at or run.created_at),
             _format_ts(run.ended_at),
             run.result_path or run.reason or "-",
         )
         for run in runs
     ]
-    print(_format_table(("RUN_ID", "SOURCE", "STATE", "STARTED", "ENDED", "DETAIL"), rows))
+    print(_format_table(("RUN_ID", "SOURCE", "STATE", "ITEM", "STARTED", "ENDED", "DETAIL"), rows))
 
 
 def _resolve_show_target(
@@ -800,6 +957,7 @@ def run_job_show(args: argparse.Namespace) -> int:
             "trigger": _trigger_dict(job),
             "next_slot": _next_slot(job, data.schedule_state, now),
             "active_run": _run_summary(data.active) if data.active is not None else None,
+            "active_runs": [_run_summary(run) for run in data.active_runs],
             "runs": [_run_summary(run) for run in data.runs],
         }
     elif err is not None:
@@ -812,6 +970,7 @@ def run_job_show(args: argparse.Namespace) -> int:
             "path": str(err.path),
             "next_slot": None,
             "active_run": _run_summary(data.active) if data.active is not None else None,
+            "active_runs": [_run_summary(run) for run in data.active_runs],
             "runs": [_run_summary(run) for run in data.runs],
         }
     else:
@@ -822,12 +981,13 @@ def run_job_show(args: argparse.Namespace) -> int:
             "status": "unconfigured",
             "next_slot": None,
             "active_run": _run_summary(data.active) if data.active is not None else None,
+            "active_runs": [_run_summary(run) for run in data.active_runs],
             "runs": [_run_summary(run) for run in data.runs],
         }
     if args.json:
         print(json.dumps(payload))
     else:
-        _print_job_text(payload, data.runs)
+        _print_job_text(payload, data.runs, data.active_runs)
     return 0
 
 

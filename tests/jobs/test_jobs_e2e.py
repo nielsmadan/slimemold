@@ -85,6 +85,8 @@ class JobFleet:
     config_path: Path
     result_dir: Path
     tmux: str
+    gadgets_origin: Path = Path("/nonexistent")
+    gadgets_seed: Path = Path("/nonexistent")
 
     def tick(self, *extra: str, ok: bool = True) -> dict[str, Any]:
         args = (
@@ -257,7 +259,7 @@ def _install_pi(f: Fleet, node: str, tmux: str, outside: Path) -> None:
     fixture = Path(__file__).resolve().parents[1] / "adapters/pi/pi-spore-fixture.mjs"
     bin_path.write_text(
         f"""#!{f.python} -I
-import errno, os, socket, stat, subprocess, sys
+import errno, os, socket, stat, subprocess, sys, time
 from pathlib import Path
 
 target = Path({str(f.path)!r})
@@ -294,6 +296,10 @@ with socket.socket(socket.AF_UNIX) as probe:
     else:
         raise AssertionError("the worker can connect to the controller's terminal socket")
 (target / "sandbox-cwd").write_text(str(Path.cwd()))
+gate_all = target / "gate-all"
+gate = target / ("gate-" + Path(role).stem)
+while (gate_all.exists() or gate.exists()) and not (target / "stop").exists():
+    time.sleep(0.05)
 os.environ["SLIMEMOLD_PYTHON"] = {f.python!r}
 os.chdir(target)
 os.execv({node!r}, [{node!r}, {str(fixture)!r}, extension, {f.python!r}, model, effort,
@@ -329,6 +335,12 @@ def _attempt_for_run(state_dir: Path, run_id: str) -> str:
         attempts = job_store.attempts_for_run(db, run_id)
     assert attempts
     return attempts[-1].attempt_id
+
+
+def _attempt_or_none(state_dir: Path, run_id: str) -> str | None:
+    with dispatch.transaction(state_dir, initialize=False, read_only=True) as db:
+        attempts = job_store.attempts_for_run(db, run_id)
+    return attempts[-1].attempt_id if attempts else None
 
 
 def _pinned_live(state_dir: Path, attempt_id: str) -> bool:
@@ -477,7 +489,7 @@ def e2e_runtime(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_runtime(tmp_path_factory.mktemp("jobs-e2e-runtime").resolve() / "installed")
 
 
-def _configure_sandbox_repo(f: Fleet, storage: Path) -> tuple[Path, Path, Path, Path]:
+def _configure_sandbox_repo(f: Fleet, storage: Path) -> tuple[Path, Path, Path, Path, Path, Path]:
     base = storage.resolve()
     checkout_root, outside = base / "checkouts", base / "outside"
     checkout_root.mkdir(mode=0o700)
@@ -490,6 +502,14 @@ def _configure_sandbox_repo(f: Fleet, storage: Path) -> tuple[Path, Path, Path, 
     _git(origin, "commit", "-m", "initial")
     seed = f.path / "seed"
     _git(f.path, "clone", "--no-local", str(origin), str(seed))
+    gadgets_origin = f.path / "gadgets-origin"
+    gadgets_origin.mkdir()
+    _git(gadgets_origin, "init", "-b", "trunk")
+    (gadgets_origin / "GADGETS.md").write_text("fixture gadgets repo\n", encoding="utf-8")
+    _git(gadgets_origin, "add", "GADGETS.md")
+    _git(gadgets_origin, "commit", "-m", "initial")
+    gadgets_seed = f.path / "gadgets-seed"
+    _git(f.path, "clone", "--no-local", str(gadgets_origin), str(gadgets_seed))
     sandbox = f.path / "bin/sandbox"
     rule = (
         "(version 1) (allow default) (deny file-write*) (deny signal) "
@@ -521,10 +541,11 @@ root = {json.dumps(str(checkout_root))}
 normal = [{json.dumps(str(sandbox))}, "{{workdir}}"]
 [spore_sandbox.repositories]
 widgets = {json.dumps(str(seed))}
+gadgets = {json.dumps(str(gadgets_seed))}
 """,
         encoding="utf-8",
     )
-    return origin, seed, checkout_root, outside
+    return origin, seed, checkout_root, outside, gadgets_origin, gadgets_seed
 
 
 def _assert_clean_exit(jf: JobFleet, *attempts: str, remove_checkout: bool = True) -> None:
@@ -594,11 +615,24 @@ def job_fleet(e2e_runtime: Path) -> Iterator[JobFleet]:
             )
             bdb.commit()
         bindings.chmod(0o600)
-        origin, seed, checkout_root, outside = _configure_sandbox_repo(f, Path(storage))
+        origin, seed, checkout_root, outside, gadgets_origin, gadgets_seed = (
+            _configure_sandbox_repo(f, Path(storage))
+        )
         _install_pi(f, node, tmux, outside)
         _install_stagedoor(f)
         f = replace(f, env={**f.env, "TMPDIR": str(result_dir)})
-        jf = JobFleet(f, origin, seed, checkout_root, outside, config_path, result_dir, tmux)
+        jf = JobFleet(
+            f,
+            origin,
+            seed,
+            checkout_root,
+            outside,
+            config_path,
+            result_dir,
+            tmux,
+            gadgets_origin,
+            gadgets_seed,
+        )
         try:
             yield jf
         finally:
@@ -1072,3 +1106,136 @@ def test_rollback_invariants_and_absent_jobs_dir(job_fleet: JobFleet, tmp_path: 
     assert result.returncode == 0, result.stderr
     assert not (absent_state / dispatch.NAME).exists()
     assert not (absent_state / "jobs-tick.lock").exists()
+
+
+def test_at_once_runs_one_item_per_run_over_two_projects(  # noqa: PLR0915
+    job_fleet: JobFleet,
+) -> None:
+    jf = job_fleet
+    trigger_script = jf.fleet.path / "emit-queue-items.py"
+    trigger_script.write_text(
+        "from pathlib import Path\n"
+        "print((Path.home() / 'queue-items.json').read_text(encoding='utf-8'))\n",
+        encoding="utf-8",
+    )
+    items = [
+        {"id": "W-1", "title": "first"},
+        {"id": "W-2", "project": "gadgets", "title": "second"},
+        {"id": "W-3", "project": "gadgets", "title": "third"},
+    ]
+    (jf.fleet.path / "queue-items.json").write_text(json.dumps(items), encoding="utf-8")
+    jf.write_job(
+        "queue",
+        f'level = "small"\nproject = "widgets"\nlimit = 5\n'
+        f"[trigger]\n"
+        f"command = [{json.dumps(sys.executable)}, '-I', {json.dumps(str(trigger_script))}]\n"
+        f"every = 1\n"
+        f"at_once = 2\n",
+        "Work the single queue item from the trigger input file.\n",
+    )
+
+    # Freeze both workers until the test can gate item W-2's worker alone.
+    (jf.fleet.path / "gate-all").touch()
+    jf.tick("--apply")
+    wait_until(
+        lambda: (
+            sorted(str(run["item"]) for run in jf.runs_for("queue") if run["state"] == "starting")
+            == ["W-1", "W-2"]
+        ),
+        seconds=10,
+    )
+    run_ids = {
+        str(run["item"]): str(run["run_id"])
+        for run in jf.runs_for("queue")
+        if run["state"] == "starting"
+    }
+    wait_until(
+        lambda: all(
+            _attempt_or_none(jf.fleet.state, run_ids[key]) is not None for key in ("W-1", "W-2")
+        ),
+        seconds=10,
+    )
+    gated_attempt = _attempt_or_none(jf.fleet.state, run_ids["W-2"])
+    assert gated_attempt is not None
+    (jf.fleet.path / f"gate-spore-{gated_attempt}").touch()
+    (jf.fleet.path / "gate-all").unlink()
+
+    shown = jf.job_json("show", "queue")
+    active_items = sorted(run["item"] for run in shown["active_runs"])
+    assert active_items == ["W-1", "W-2"]
+    assert all(run["item"] is not None for run in shown["active_runs"])
+    assert "W-3" not in {run["item"] for run in jf.runs_for("queue") if run["item"] is not None}
+
+    attempt1, _sid1, info1 = jf.answer_startup_and_wait_running(run_ids["W-1"])
+    run1_detail = jf.job_json("show", run_ids["W-1"])
+    assert run1_detail["item"] == "W-1"
+    assert run1_detail["project"] is None
+    assert json.loads(Path(run1_detail["input_path"]).read_text(encoding="utf-8")) == [items[0]]
+    assert f"Trigger input file: {run1_detail['input_path']}" in info1["brief"]
+    checkout1 = jf.checkout_root / f"spore-{attempt1}"
+    assert subprocess.check_output(
+        ["git", "remote", "get-url", "origin"],
+        cwd=checkout1,
+        env={"PATH": os.defpath, "HOME": str(jf.fleet.path)},
+        text=True,
+        timeout=10,
+    ).strip() == str(jf.origin)
+
+    detail1 = jf.finish_worker_and_wait_terminal(run_ids["W-1"], "queue-1.md", "Handled W-1.\n")
+    assert detail1["state"] == "succeeded"
+    wait_until(lambda: not checkout1.exists(), seconds=10)
+
+    # The gated second run stayed active beside the first the whole time.
+    assert jf.job_json("show", run_ids["W-2"])["state"] == "starting"
+    jf.clear_turn_files()
+    (jf.fleet.path / f"gate-spore-{gated_attempt}").unlink()
+
+    attempt2, _sid2, info2 = jf.answer_startup_and_wait_running(run_ids["W-2"])
+    run2_detail = jf.job_json("show", run_ids["W-2"])
+    assert run2_detail["item"] == "W-2"
+    assert run2_detail["project"] == "gadgets"
+    assert json.loads(Path(run2_detail["input_path"]).read_text(encoding="utf-8")) == [items[1]]
+    assert f"Trigger input file: {run2_detail['input_path']}" in info2["brief"]
+    checkout2 = jf.checkout_root / f"spore-{attempt2}"
+    assert subprocess.check_output(
+        ["git", "remote", "get-url", "origin"],
+        cwd=checkout2,
+        env={"PATH": os.defpath, "HOME": str(jf.fleet.path)},
+        text=True,
+        timeout=10,
+    ).strip() == str(jf.gadgets_origin)
+
+    detail2 = jf.finish_worker_and_wait_terminal(run_ids["W-2"], "queue-2.md", "Handled W-2.\n")
+    assert detail2["state"] == "succeeded"
+    _assert_clean_exit(jf, attempt1, attempt2)
+    jf.clear_turn_files()
+
+    # The third item starts into a free slot on the next poll.
+    with job_store.job_transaction(jf.fleet.state, initialize=False) as db:
+        db.execute(
+            "UPDATE job_trigger_state SET last_checked_at = ? WHERE job = ?",
+            (int(time.time()) - 120, "queue"),
+        )
+    jf.tick("--apply")
+    wait_until(
+        lambda: any(
+            run["item"] == "W-3" and run["state"] == "starting" for run in jf.runs_for("queue")
+        ),
+        seconds=10,
+    )
+    run3_id = str(next(run["run_id"] for run in jf.runs_for("queue") if run["item"] == "W-3"))
+    attempt3, _sid3, info3 = jf.answer_startup_and_wait_running(run3_id)
+    run3_detail = jf.job_json("show", run3_id)
+    assert run3_detail["project"] == "gadgets"
+    assert json.loads(Path(run3_detail["input_path"]).read_text(encoding="utf-8")) == [items[2]]
+    assert f"Trigger input file: {run3_detail['input_path']}" in info3["brief"]
+    detail3 = jf.finish_worker_and_wait_terminal(run3_id, "queue-3.md", "Handled W-3.\n")
+    assert detail3["state"] == "succeeded"
+    _assert_clean_exit(jf, attempt3)
+
+    with job_store.job_transaction(jf.fleet.state, initialize=False, read_only=True) as db:
+        handed_over = job_store.handed_over_items(db, "queue", [item["id"] for item in items])
+    assert handed_over == {"W-1", "W-2", "W-3"}
+    assert jf.alerts() == []
+    spore_runs = {spore["job_run"] for spore in jf.spore_list()}
+    assert spore_runs == {run_ids["W-1"], run_ids["W-2"], run3_id}

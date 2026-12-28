@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import json
 import sqlite3
 import subprocess
 import sys
@@ -111,8 +112,9 @@ def run_alert(run: JobRun) -> Alert | None:
     return Alert(key=f"slimemold-job-{run.run_id}", text=text, through=0)
 
 
-def _error_key(tag: str, job: str, error: str) -> str:
-    digest = hashlib.sha256(error.encode("utf-8")).hexdigest()[:16]
+def _error_key(tag: str, job: str, error: str, *, hidden: str = "") -> str:
+    material = f"{hidden}-{error}" if hidden else error
+    digest = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
     return f"slimemold-job-{tag}-{job}-{digest}"
 
 
@@ -128,8 +130,22 @@ def trigger_error_key(job: str, error: str) -> str:
     return _error_key("trigger", job, error)
 
 
-def availability_error_key(job: str, error: str) -> str:
-    return _error_key("avail", job, error)
+def item_error_key(job: str, item_id: str, error: str) -> str:
+    return _error_key("item", job, error, hidden=f"{job}-{item_id}")
+
+
+def availability_project_prefix(job: str, project: str) -> str:
+    # The leading hyphen after "avail" keeps the pair's keys apart from a plain
+    # job's own availability keys: a job name can never begin with one.
+    tag = hashlib.sha256(json.dumps([job, project]).encode("utf-8")).hexdigest()[:16]
+    return f"slimemold-job-avail--p{tag}-"
+
+
+def availability_error_key(job: str, error: str, project: str | None = None) -> str:
+    if project is None:
+        return _error_key("avail", job, error)
+    digest = hashlib.sha256(error.encode("utf-8")).hexdigest()[:16]
+    return f"{availability_project_prefix(job, project)}{digest}"
 
 
 def schedule_error_key(job: str, error: str) -> str:
@@ -144,8 +160,14 @@ def trigger_error_text(job: str, error: str) -> str:
     return _error_text(job, "trigger error", error)
 
 
-def availability_error_text(job: str, error: str) -> str:
-    return _error_text(job, "availability error", error)
+def item_error_text(job: str, item_id: str, error: str) -> str:
+    return _error_text(job, f"rejected trigger item {item_id}", error)
+
+
+def availability_error_text(job: str, error: str, project: str | None = None) -> str:
+    if project is None:
+        return _error_text(job, "availability error", error)
+    return _error_text(job, f"availability error for project {project}", error)
 
 
 def schedule_error_text(job: str, error: str) -> str:
@@ -291,6 +313,43 @@ def deliver_pending(  # noqa: PLR0913
         slots -= 1
     _append_unique(faults, delivered_alerts)
     return slots
+
+
+def emit_item_rejection(  # noqa: PLR0913
+    config_dir: Path,
+    state_dir: Path,
+    *,
+    job: str,
+    item_id: str,
+    error: str,
+    run_id: str,
+    alert_key: str,
+    alert_text: str,
+    inserted: bool,
+    env: Mapping[str, str],
+    alert_command: object = None,
+    now: int | None = None,
+) -> None:
+    if not inserted:
+        return
+    at = int(time.time()) if now is None else now
+    payload: Mapping[str, object] = {
+        "job": job,
+        "status": "error",
+        "item": item_id,
+        "error": error,
+        "run_id": run_id,
+        "at": at,
+    }
+    record_history_event(state_dir, "job-item-error", payload, at=at)
+    emit_immediate(
+        config_dir,
+        state_dir,
+        Alert(alert_key, alert_text, 0),
+        env=env,
+        alert_command=alert_command,
+        error_key=alert_key,
+    )
 
 
 def runner_callbacks(
