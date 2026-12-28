@@ -13,6 +13,7 @@ from reviews.test_poll_send import World
 from slimemold import cli
 from slimemold.commands import poll as _cmd_poll
 from slimemold.commands import poll_rounds as _cmd_poll_rounds
+from slimemold.diagnostics.alerts import lock as alerts_lock
 from slimemold.reviews import github, poll, poll_workflows
 from slimemold.reviews.github import (
     ActionsWithheld,
@@ -22,6 +23,7 @@ from slimemold.reviews.github import (
     WorkflowRuns,
 )
 from slimemold.reviews.poll import Repo
+from slimemold.scheduler.clock_io import ServiceError
 
 NOW = 1_800_000_000  # 2027-01-15T08:00:00Z
 HEAD = "a" * 40
@@ -720,6 +722,91 @@ def test_partial_event_failure_preserves_other_events_and_skips_coupled_events(
         line.get("status") == "workflows-unread" and line.get("events") == ["workflow_dispatch"]
         for line in lines
     )
+
+
+def test_changed_lead_with_pending_receipt_does_not_double_send(world: WorkflowWorld) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    world.wake = "pending"
+    world.handed = "bh_0123456789ab"
+    assert world.run() == 0
+    assert world.ledger().pending[0].message == "cb_0123456789ab"
+    world.config.write_text(
+        world.config.read_text().replace("lead = [", "birch = [").replace('"lead"', '"birch"')
+    )
+    world.receipts[0]["ping_state"] = "sent"
+    world.wake = "sent"
+    world.now += 360
+    assert world.run() == 0
+    assert world.asked == ["cb_0123456789ab"]
+    assert [agent for agent, _ in world.dms] == ["lead"]
+
+
+def test_undelivered_notice_dropped_after_default_branch_switch(world: WorkflowWorld) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    world.refuse = ServiceError("no connection")
+    assert world.run() == 0
+    assert len(world.ledger().pending) == 1
+    # Also drops unsent notice without refreshing the repo (e.g. outside due slice)
+    pruned, ready = poll_workflows.advance(
+        world.ledger(), [make_repo("o/n")], world.now + 360, branches={"o/n": "next"}
+    )
+    assert pruned.pending == ()
+    assert ready == ()
+    assert pruned.repos["o/n"].branch == "next"
+    assert pruned.repos["o/n"].failing == {}
+    world.refuse = None
+    world.now += 360
+    world.branches["o/n"] = "next"
+    world.runs_by_repo["o/n"] = ()
+    assert world.run() == 0
+    assert world.dms == []
+
+
+def test_same_run_rerun_succeeds_then_newer_run_fails(world: WorkflowWorld) -> None:
+    first = make_run(40, slug="o/n")
+    world.runs_by_repo["o/n"] = (first,)
+    assert world.run() == 0
+    assert len(world.dms) == 1
+    world.now += poll_workflows.REFRESH + 1
+    world.runs_by_repo["o/n"] = (
+        make_run(41, slug="o/n", created_at="2027-01-15T07:59:00Z"),
+        replace(first, conclusion="success"),
+    )
+    assert world.run() == 0
+    assert len(world.dms) == 2
+
+
+def test_delivery_keeps_waiting_budget(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    world.refuse = ServiceError("no connection")
+    assert world.run() == 0
+    assert len(world.ledger().pending) == 1
+    capsys.readouterr()
+    world.refuse = None
+    world.now += 360
+    original = _cmd_poll.workflows_round
+    clock = [time.monotonic()]
+
+    def late(delivery: object, snapshots: object, sink: object, deadline: float) -> bool:
+        clock[0] = deadline + _cmd_poll_rounds.POLL_SEND_SECONDS - 19
+        return original(delivery, snapshots, sink, deadline)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_cmd_poll, "workflows_round", late)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    world.on_dm = lambda: clock.__setitem__(0, clock[0] + 8)
+    assert world.run() == 0
+    assert "waiting-skipped" not in capsys.readouterr().out
+
+
+def test_busy_update_lock_does_not_block_workflows(world: WorkflowWorld) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    world.state.mkdir(exist_ok=True)
+    with alerts_lock(world.state / "updates.lock"):
+        assert world.run() == 0
+    assert len(world.dms) == 1
+    assert "Nightly" in world.dms[0][1]
 
 
 def test_spreads_reads_across_rounds_at_max_repos_per_round(world: WorkflowWorld) -> None:

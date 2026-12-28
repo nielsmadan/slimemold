@@ -139,8 +139,11 @@ def _evaluate_workflow(  # noqa: PLR0913
     visible_since = _streak_start(wf_runs, decisive)
     recovered_between = prev is not None and any(
         r.conclusion not in (FAILURE_CONCLUSIONS | NON_DECISIVE_CONCLUSIONS)
-        and (parse_timestamp(r.created_at), r.id)
-        > (parse_timestamp(prev.last_failed_at), prev.run_id)
+        and (
+            r.id == prev.run_id
+            or (parse_timestamp(r.created_at), r.id)
+            > (parse_timestamp(prev.last_failed_at), prev.run_id)
+        )
         for r in wf_runs
     )
     if prev is not None and not recovered_between:
@@ -253,8 +256,9 @@ def due_repos(
         if not branch:
             continue
         checked_at = state.checked_at if state else 0
-        if state is None or now - checked_at >= REFRESH:
-            candidates.append((checked_at, index, repo, branch))
+        branch_changed = state is not None and state.branch is not None and state.branch != branch
+        if state is None or branch_changed or now - checked_at >= REFRESH:
+            candidates.append((0 if branch_changed else checked_at, index, repo, branch))
     candidates.sort(key=lambda item: (item[0], item[1]))
     return [(repo, branch) for _, _, repo, branch in candidates]
 
@@ -274,6 +278,7 @@ def prune_ledger(
     repos: Sequence[Repo],
     now: int,
     *,
+    branches: Mapping[str, str | None] = {},
     unread_events: Mapping[str, frozenset[str]] = {},
 ) -> Ledger:
     watched = {repo.slug: repo for repo in repos}
@@ -281,6 +286,12 @@ def prune_ledger(
     for repo_slug, state in ledger.repos.items():
         repo = watched.get(repo_slug)
         if repo is None:
+            continue
+        live_branch = branch_name(branches.get(repo_slug))
+        if live_branch is not None and state.branch is not None and state.branch != live_branch:
+            kept_repos[repo_slug] = RepoState(
+                checked_at=0, branch=live_branch, withheld=state.withheld, failing={}
+            )
             continue
         skipped = _skipped_events(unread_events.get(repo_slug, frozenset()))
         failing = {
@@ -301,9 +312,11 @@ def advance(
     repos: Sequence[Repo],
     now: int,
     *,
+    branches: Mapping[str, str | None] = {},
     unread_events: Mapping[str, frozenset[str]] = {},
 ) -> tuple[Ledger, tuple[Notice, ...]]:
-    pruned = prune_ledger(ledger, repos, now, unread_events=unread_events)
+    pruned = prune_ledger(ledger, repos, now, branches=branches, unread_events=unread_events)
+    held_triggers = {n.trigger_id for n in pruned.pending if n.message}
     valid: dict[tuple[str, str], Notice] = {}
     due: list[Notice] = []
     for repo in repos:
@@ -314,6 +327,8 @@ def advance(
             if wf.told:
                 continue
             notice = Notice(wf.recipient, KIND, repo.slug, None, wf.mark)
+            if notice.trigger_id in held_triggers:
+                continue
             valid[(notice.trigger_id, wf.recipient)] = notice
             due.append(notice)
     kept_pending = tuple(

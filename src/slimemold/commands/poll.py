@@ -697,7 +697,7 @@ def workflows_round(
 ) -> bool:
     state = delivery.paths.state_dir
     path = state / poll_workflows.NAME
-    send_until = deadline + _poll_rounds.POLL_SEND_SECONDS
+    send_until = deadline + _poll_rounds.POLL_SEND_SECONDS - poll_workflows.DEADLINE_RESERVE
     try:
         with alerts_lock(state / poll_workflows.LOCK):
             try:
@@ -715,7 +715,11 @@ def workflows_round(
             )
             refreshed = replace(ledger, repos=repos)
             current, ready = poll_workflows.advance(
-                refreshed, delivery.settings.repos, now, unread_events=unread_events
+                refreshed,
+                delivery.settings.repos,
+                now,
+                branches=branches,
+                unread_events=unread_events,
             )
             queue = _poll_rounds.WorkflowQueue(path, ledger, sink)
             queue.keep(current)
