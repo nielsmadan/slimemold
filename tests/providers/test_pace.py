@@ -6,12 +6,16 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from slimemold.cli import main
+from slimemold.commands import common as cli_common
+from slimemold.commands import providers
+from slimemold.commands import restart as cli_restart
 from slimemold.providers import pace, pace_config, pace_move, provider_record
+from slimemold.runtime.events import STDOUT
 from slimemold.scheduler.clock_io import CLOCK
 from slimemold.spores import spore_levels
 
@@ -1132,3 +1136,106 @@ def test_clamped_jan31_zero_fetch_and_rollover_carry_start_into_projection(tmp_p
     assert rolled.known and rolled.room == pytest.approx(100 / 28)
     roll_tomorrow = pace_move.tonight(settings, roll_dir, now, preview=True)
     assert roll_tomorrow is not None and roll_tomorrow.room["plum"] == pytest.approx(200 / 28)
+
+
+def test_full_window_covered_by_later_recorded_reset_keeps_hold_and_skips_new_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_home = tmp_path / "config"
+    config_dir = config_home / "slimemold"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    config = config_dir / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+    sub = settings.subscriptions["gold"]
+
+    t0 = int(datetime(2027, 1, 15, 10, 0, tzinfo=UTC).timestamp())
+    t1 = t0 + 7200
+    week = int(datetime(2027, 1, 21, 5, 0, tzinfo=UTC).timestamp())
+    month = int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+    later = int(datetime(2027, 2, 10, 5, 0, tzinfo=UTC).timestamp())
+
+    # Both windows 100% full at t0 -> recorded outage/override uses Feb 1.
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, week, t0, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(month, t0, CLOCK)}),
+    )
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t0) == month
+
+    # At t1 monthly is stale; weekly is still 100% until Jan 21 (<= Feb 1).
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, week, t1, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    items = pace.standings(state_dir, settings, t1)
+    assert items["gold"].known and not items["gold"].complete
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == month
+
+    # After manual back with held={'gold': month}, no new outage is requested.
+    provider_record.save(config_dir, provider_record.Record())
+    pace_move.save(config_dir, pace_move.State(held={"gold": month}))
+    full = pace_move.full(items, t1)
+    assert full == {"gold": week}
+    due = pace_move.uncovered(full, items, pace_move.load(config_dir).held)
+    assert due == {}
+    called = False
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("should not request an outage turn")
+
+    monkeypatch.setattr(time, "time", lambda: t1)
+    monkeypatch.setattr(cli_restart, "restart_turn", fail_if_called)
+    paths = cast("cli_common.ClockPaths", type("Paths", (), {"config_home": config_home})())
+    assert providers.automatic_outages(paths, due, STDOUT) == 0
+    assert not called
+
+    # A full window with a reset AFTER the recorded Feb 1 IS new and counts for both hold and outage.
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, later, t1, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(month, t0, CLOCK)}),
+    )
+    items_later = pace.standings(state_dir, settings, t1)
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == later
+    assert pace_move.uncovered(
+        pace_move.full(items_later, t1), items_later, pace_move.load(config_dir).held
+    ) == {"gold": later}
