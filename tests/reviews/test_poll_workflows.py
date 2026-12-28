@@ -441,9 +441,8 @@ def test_deadline_skips_remaining_repos_and_resumes_next_round(
 
     monkeypatch.setattr(_cmd_poll, "fetch_workflow_runs", slow_fetch)
     base = real_monotonic()
-    # Leave 5s before deadline (< DEADLINE_RESERVE of 15s) after the first repo
-    near_reserve = _cmd_poll_rounds.POLL_SECONDS - 5.0
-    monkeypatch.setattr(time, "monotonic", lambda: base + (near_reserve if expired_flag else 0.0))
+    used = poll_workflows.READ_SECONDS
+    monkeypatch.setattr(time, "monotonic", lambda: base + (used if expired_flag else 0.0))
 
     assert world.run() == 0
     assert [slug for slug, _ in world.read_calls] == ["o/one"]
@@ -798,6 +797,28 @@ def test_delivery_keeps_waiting_budget(
     world.on_dm = lambda: clock.__setitem__(0, clock[0] + 8)
     assert world.run() == 0
     assert "waiting-skipped" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "read"),
+    [(36, True), (_cmd_poll_rounds.POLL_SECONDS + 5, True), (80, False)],
+)
+def test_reads_have_their_own_time_after_a_long_survey(
+    world: WorkflowWorld, monkeypatch: pytest.MonkeyPatch, elapsed: int, read: bool
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(slug="o/n"),)
+    original = _cmd_poll.workflows_round
+    clock = [time.monotonic()]
+
+    def late(delivery: object, snapshots: object, sink: object, deadline: float) -> bool:
+        clock[0] = deadline - _cmd_poll_rounds.POLL_SECONDS + elapsed
+        return original(delivery, snapshots, sink, deadline)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_cmd_poll, "workflows_round", late)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == (["o/n"] if read else [])
+    assert [agent for agent, _ in world.dms] == (["lead"] if read else [])
 
 
 def test_busy_update_lock_does_not_block_workflows(world: WorkflowWorld) -> None:
