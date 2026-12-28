@@ -54,15 +54,15 @@ def executable_identity(path: Path) -> tuple[int, int, int, int] | None:
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
-def process_table() -> dict[int, Process]:
-    try:
-        return processes(timeout=0.3)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return {}
+def process_table() -> dict[int, Process] | None:
+    for timeout in (0.3, 0.6, 1.0):
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            if table := processes(timeout=timeout):
+                return table
+    return None
 
 
-def descendant_groups(root: int) -> dict[int, Process]:
-    table = process_table()
+def descendant_groups(root: int, table: Mapping[int, Process]) -> dict[int, Process]:
     parents: dict[int, list[int]] = {}
     for pid, proc in table.items():
         parents.setdefault(proc.parent, []).append(pid)
@@ -83,18 +83,24 @@ def signal_group(pgid: int, sig: signal.Signals) -> None:
         os.killpg(pgid, sig)
 
 
-def cancel(pgid: int, grace: float) -> None:
-    groups = descendant_groups(pgid)
+def cancel(pgid: int, grace: float) -> bool:
+    table = process_table()
+    groups = {} if table is None else descendant_groups(pgid, table)
     for group in groups:
         signal_group(group, signal.SIGTERM)
     signal_group(pgid, signal.SIGTERM)
     time.sleep(grace)
-    if groups and (table := process_table()):
-        for group, previous in groups.items():
-            current = table.get(group)
-            # The group may outlive its leader, or the leader's PID may have been reused.
-            if current is None or current.start == previous.start:
-                signal_group(group, signal.SIGKILL)
+    if not groups:
+        return table is not None
+    checked = process_table()
+    if checked is None:
+        return False
+    for group, previous in groups.items():
+        current = checked.get(group)
+        # The group may outlive its leader, or the leader's PID may have been reused.
+        if current is None or current.start == previous.start:
+            signal_group(group, signal.SIGKILL)
+    return True
 
 
 def wait_status(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:
@@ -124,16 +130,19 @@ def run_once(
     except (OSError, ValueError):
         return {"status": "unavailable"}
     result = "interrupted"
+    cleanup_complete = True
     try:
         result = wait_status(child.pid, time.monotonic() + timing.run, stopping)
     finally:
         try:
             if result != "exited":
-                cancel(child.pid, timing.term)
+                cleanup_complete = cancel(child.pid, timing.term)
         finally:
             signal_group(child.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 child.wait(timeout=timing.term)
+    if not cleanup_complete:
+        return {"status": result, "cleanup_incomplete": True}
     if result != "exited":
         return {"status": result}
     return {"status": "ok" if child.returncode == 0 else "failed", "exit": child.returncode}
@@ -164,8 +173,10 @@ def serve(
         next_run = 0.0
         while not stopped:
             current = executable_identity(entrypoint)
-            if installed is not None and current is not None and current != installed:
-                break
+            if current is not None:
+                if installed is not None and current != installed:
+                    break
+                installed = current
             if time.monotonic() >= next_run and has_request(requests, time.time()) and not stopped:
                 start = time.monotonic()
                 result = run_once(argv, env, timing, stopping)

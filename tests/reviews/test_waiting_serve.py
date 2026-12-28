@@ -37,9 +37,9 @@ class Service:
         self.stdout = path / "stdout"
         self.stderr = path / "stderr"
 
-    def install(self, build: str) -> None:
+    def install(self, build: str, setup: str = "") -> None:
         entrypoint = self.home / build / "bin/slimemold"
-        entrypoint.parent.mkdir(parents=True)
+        entrypoint.parent.mkdir(parents=True, exist_ok=True)
         entrypoint.write_text(
             f"#!{sys.executable}\n"
             "from slimemold.reviews import waiting_serve\n"
@@ -47,6 +47,7 @@ class Service:
             "from functools import partial\n"
             "from slimemold.cli import main\n"
             f"waiting_serve.serve = partial(waiting_serve.serve, timing={SHORT_TIMING})\n"
+            f"{setup}\n"
             "raise SystemExit(main())\n"
         )
         entrypoint.chmod(0o700)
@@ -255,6 +256,55 @@ def test_stopping_ends_the_process_and_its_child(
             eventually(lambda: gone(int(helper.read_text())), seconds=1)
 
 
+@pytest.mark.parametrize("fail_at", [1, 2, None], ids=["discovery", "verification", "exhausted"])
+def test_cleanup_retries_failed_process_lookups(service: Service, fail_at: int | None) -> None:
+    service.install(
+        "first",
+        f"""
+from subprocess import TimeoutExpired
+read_processes = waiting_serve.processes
+reads = 0
+
+def read(*, timeout):
+    global reads
+    reads += 1
+    fail_at = {fail_at!r}
+    if fail_at is None or reads == fail_at:
+        raise TimeoutExpired("/bin/ps", timeout)
+    return read_processes(timeout=timeout)
+
+waiting_serve.processes = read
+""",
+    )
+    request = service.request()
+    parent_pid = service.home / "parent"
+    child_pid = service.home / "child"
+    term = service.home / "term"
+    with service.run(
+        sys.executable,
+        "-c",
+        PARENT,
+        str(request),
+        str(parent_pid),
+        str(fail_at is not None),
+        CHILD,
+        str(child_pid),
+        str(term),
+        str(service.home / "unused"),
+    ) as child:
+        pid = eventually(lambda: int(child_pid.read_text() or "0") if child_pid.exists() else 0)
+        child.send_signal(signal.SIGTERM)
+        assert child.wait(timeout=3) == 0
+        (record,) = service.records()
+        assert record["status"] == "interrupted"
+        if fail_at is None:
+            assert record["cleanup_incomplete"] is True
+        else:
+            assert "cleanup_incomplete" not in record
+        assert term.is_file()
+        eventually(lambda: gone(pid) and gone(int(parent_pid.read_text())), seconds=1)
+
+
 def test_moved_installation_link_exits_after_the_active_run(service: Service) -> None:
     started = service.home / "started"
     release = service.home / "release"
@@ -293,3 +343,37 @@ def test_unreadable_installation_link_keeps_serving(service: Service) -> None:
         service.request()
         eventually(marker.exists)
         assert child.poll() is None
+
+
+def test_update_detection_recovers_after_a_failed_initial_lookup(service: Service) -> None:
+    seen = service.home / "identities"
+    service.install(
+        "first",
+        f"""
+from pathlib import Path
+seen = Path({str(seen)!r})
+read_identity = waiting_serve.executable_identity
+
+def identity(path):
+    value = read_identity(path) if seen.exists() else None
+    with seen.open("a") as out:
+        print(value, file=out)
+    return value
+
+waiting_serve.executable_identity = identity
+""",
+    )
+    with service.run(sys.executable, "-c", "raise SystemExit(1)") as child:
+
+        def identities() -> list[str]:
+            return seen.read_text().splitlines() if seen.exists() else []
+
+        observed = eventually(lambda: rows if len(rows := identities()) >= 3 else [])
+        assert observed[0] == "None"
+        assert observed[1] != "None" and observed[1] == observed[2]
+        assert child.poll() is None
+        next_link = service.home / "next"
+        next_link.symlink_to(service.home / "second")
+        next_link.replace(service.current)
+        assert child.wait(timeout=2) == 0
+        assert identities()[-1] not in ("None", observed[1])
