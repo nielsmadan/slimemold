@@ -69,6 +69,7 @@ from slimemold.reviews.poll import load_settings as load_poll
 from slimemold.reviews.poll_memory import Reader, advance
 from slimemold.runtime.events import STDOUT, Sink, printable, stamp
 from slimemold.scheduler.clock_io import (
+    BOARD_SECONDS,
     Services,
 )
 from slimemold.scheduler.schedule import Job
@@ -710,8 +711,11 @@ def workflows_round(
             due = poll_workflows.due_repos(ledger, delivery.settings.repos, branches, now)[
                 : poll_workflows.MAX_REPOS_PER_ROUND
             ]
+            read_until = min(
+                time.monotonic() + poll_workflows.READ_SECONDS, send_until - BOARD_SECONDS
+            )
             repos, unread_events, failed = _refresh_workflow_repos(
-                ledger, due, sink, deadline - poll_workflows.DEADLINE_RESERVE, now
+                ledger, due, sink, read_until, now
             )
             refreshed = replace(ledger, repos=repos)
             current, ready = poll_workflows.advance(
