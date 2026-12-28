@@ -1179,7 +1179,7 @@ def test_at_once_runs_one_item_per_run_over_two_projects(  # noqa: PLR0915
         env={"PATH": os.defpath, "HOME": str(jf.fleet.path)},
         text=True,
         timeout=10,
-    ).strip() == str(jf.seed)
+    ).strip() == str(jf.origin)
 
     detail1 = jf.finish_worker_and_wait_terminal(run_ids["W-1"], "queue-1.md", "Handled W-1.\n")
     assert detail1["state"] == "succeeded"
@@ -1203,7 +1203,7 @@ def test_at_once_runs_one_item_per_run_over_two_projects(  # noqa: PLR0915
         env={"PATH": os.defpath, "HOME": str(jf.fleet.path)},
         text=True,
         timeout=10,
-    ).strip() == str(jf.gadgets_seed)
+    ).strip() == str(jf.gadgets_origin)
 
     detail2 = jf.finish_worker_and_wait_terminal(run_ids["W-2"], "queue-2.md", "Handled W-2.\n")
     assert detail2["state"] == "succeeded"
