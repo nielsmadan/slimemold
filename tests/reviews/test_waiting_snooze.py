@@ -121,6 +121,7 @@ def test_snooze_replace_and_unsnooze_contract(
             "owner": "lead",
             "since": utc(NOW - 2 * DAY),
             "reason": None,
+            "needs": None,
             "until": expected_until,
             "snoozed_at": utc(NOW),
         }

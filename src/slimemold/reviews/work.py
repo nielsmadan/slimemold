@@ -32,6 +32,8 @@ KEYS = frozenset(
         "in_progress_states",
         "blocked_states",
         "maintainer_tag",
+        "decision_tag",
+        "parked_tag",
         "stale_after_days",
         "extra_owners",
         "projects",
@@ -88,6 +90,8 @@ class Settings:
     stale_after_days: int | None
     extra_owners: tuple[str, ...]
     projects: tuple[tuple[str, str], ...] = ()
+    decision_tag: str | None = None
+    parked_tag: str | None = None
 
 
 def word_list(data: Mapping[str, object], key: str) -> list[str]:
@@ -122,9 +126,17 @@ def settings(path: Path) -> Settings | None:
     data = tomllib.loads(raw.decode())
     if data.keys() - KEYS:
         raise ValueError("invalid work settings")
-    owner, hold, link, step, tag = (
+    owner, hold, link, step, tag, decision_tag, parked_tag = (
         required_string(data, key) if key in data else None
-        for key in ("owner_field", "hold_field", "link_field", "step_field", "maintainer_tag")
+        for key in (
+            "owner_field",
+            "hold_field",
+            "link_field",
+            "step_field",
+            "maintainer_tag",
+            "decision_tag",
+            "parked_tag",
+        )
     )
     in_progress, blocked = (
         frozenset(word_list(data, key)) for key in ("in_progress_states", "blocked_states")
@@ -152,6 +164,8 @@ def settings(path: Path) -> Settings | None:
         days,
         tuple(dict.fromkeys(extras)),
         configured_projects,
+        decision_tag,
+        parked_tag,
     )
 
 
@@ -244,6 +258,7 @@ class Parsed:
     safe_key: str | None = field(compare=False)
     updated_us: int | None = field(compare=False)
     full_hold: str | None = field(compare=False)
+    needs: str | None = None
 
 
 @dataclass(frozen=True)
@@ -267,6 +282,16 @@ def stale(
     if task_phase == BLOCKED and hold is not None:
         return False
     return None if updated is None else now - updated >= days * DAY
+
+
+def task_needs(tags: Sequence[object], config: Settings) -> str | None:
+    if config.decision_tag is None and config.parked_tag is None:
+        return None
+    if config.parked_tag is not None and config.parked_tag in tags:
+        return "parked"
+    if config.decision_tag is not None and config.decision_tag in tags:
+        return "decision"
+    return "action"
 
 
 def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
@@ -319,6 +344,7 @@ def parsed(row: object, config: Settings, now: int) -> tuple[str, Parsed]:
         key if task_list.KEY.fullmatch(key) else None,
         None if date is None else (date - datetime(1970, 1, 1, tzinfo=UTC)) // datetime.resolution,
         held if isinstance(held, str) else None,
+        task_needs(tags, config),
     )
 
 

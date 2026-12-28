@@ -43,6 +43,7 @@ SNOOZE_MAX_DAYS = 7
 SNOOZE_MAX_SECONDS = SNOOZE_MAX_DAYS * 24 * HOUR
 LOCK_WAIT = 5.0
 PULL, TASK, WAIT = "pull", "task", "wait"
+NEEDS = frozenset(("decision", "action", "parked"))
 
 NOT_CONFIGURED = "The GitHub poll is not configured, so nothing is collected."
 BAD_POLL_CONFIG = "The poll's config could not be read."
@@ -74,6 +75,7 @@ class Part:
     items: tuple[Item, ...] = ()
     read_at: int | None = None
     problems: tuple[str, ...] = ()
+    needs: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,7 @@ def kind_of(row: work.Parsed, wanted: Sequence[str]) -> str | None:
 
 def task_items(
     found: work.Tasks, wanted: Sequence[str] | None, before: Sequence[Item], now: int
-) -> tuple[Item, ...]:
+) -> tuple[tuple[Item, ...], dict[str, str]]:
     since = {item.key: item.since for item in before}
     waited = {item.key for item in before if item.kind == WAIT}
 
@@ -148,7 +150,12 @@ def task_items(
         kept = row.task.phase == work.BLOCKED and row.task.key in waited
         return TASK if row.task.for_maintainer else (WAIT if kept else None)
 
-    return tuple(
+    selected = [
+        (row, found_kind)
+        for row in found.identified.values()
+        if (found_kind := kind(row)) is not None
+    ]
+    items = tuple(
         Item(
             found_kind,
             row.task.key,
@@ -158,9 +165,10 @@ def task_items(
             since.get(row.task.key) or moment(now),
             row.task.hold_reason,
         )
-        for row in found.identified.values()
-        if (found_kind := kind(row)) is not None
+        for row, found_kind in selected
     )
+    needs = {row.task.key: row.needs for row, _ in selected if row.needs is not None}
+    return items, needs
 
 
 @dataclass(frozen=True)
@@ -188,8 +196,8 @@ def tasks_part(read: TaskRead, before: Part) -> Part:
     if read.found is None:
         return Part(read_at=read.at)
     problems = (NAMES_UNREAD,) if read.wanted is None else ()
-    items = task_items(read.found, read.wanted, before.items, read.at)
-    return Part(items, read.at, problems)
+    items, needs = task_items(read.found, read.wanted, before.items, read.at)
+    return Part(items, read.at, problems, needs)
 
 
 def search_tokens(
@@ -624,8 +632,18 @@ def without_snooze(
     return tuple(kept), removed
 
 
-def snoozed_entry(item: Item, snooze: Snooze) -> dict[str, object]:
-    return {**asdict(item), "until": snooze.until, "snoozed_at": snooze.snoozed_at}
+def item_dict(item: Item, task_needs: Mapping[str, str]) -> dict[str, object]:
+    return {**asdict(item), "needs": None if item.kind == PULL else task_needs.get(item.key)}
+
+
+def snoozed_entry(
+    item: Item, snooze: Snooze, task_needs: Mapping[str, str] = {}
+) -> dict[str, object]:
+    return {
+        **item_dict(item, task_needs),
+        "until": snooze.until,
+        "snoozed_at": snooze.snoozed_at,
+    }
 
 
 def listing(
@@ -633,11 +651,12 @@ def listing(
     problems: Sequence[str],
     items: Sequence[Item],
     snoozed: Sequence[Mapping[str, object]] = (),
+    task_needs: Mapping[str, str] = {},
 ) -> dict[str, object]:
     return {
         "complete": complete,
         "problems": list(problems),
-        "items": [asdict(item) for item in items],
+        "items": [item_dict(item, task_needs) for item in items],
         "snoozed": [dict(entry) for entry in snoozed],
     }
 
@@ -661,7 +680,7 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
     ]
     if snoozes is None:
         problems.append(SNOOZES_UNREAD)
-        return listing(False, problems, items, ())
+        return listing(False, problems, items, (), stored.tasks.needs)
     by_key = {canonical_key(item.kind, item.key): item for item in items}
     active = {
         canonical_key(s.kind, s.key): s
@@ -677,8 +696,10 @@ def document(stored: Stored, now: int, snoozes: Sequence[Snooze] | None = ()) ->
         ),
         key=lambda pair: (pair[0].until, pair[1].key),
     )
-    snoozed_rows = [snoozed_entry(item, snooze) for snooze, item in snoozed_pairs]
-    return listing(not problems, problems, shown, snoozed_rows)
+    snoozed_rows = [
+        snoozed_entry(item, snooze, stored.tasks.needs) for snooze, item in snoozed_pairs
+    ]
+    return listing(not problems, problems, shown, snoozed_rows, stored.tasks.needs)
 
 
 def part_from(data: object) -> Part:
@@ -735,6 +756,17 @@ def load(path: Path) -> Stored | None:
         ):
             raise ValueError
         gone = {k.lower(): v for k, v in (raw_gone or {}).items()}
+        raw_needs = data.get("task_needs")
+        if raw_needs is not None and (
+            not isinstance(raw_needs, dict)
+            or not all(
+                isinstance(k, str) and isinstance(v, str) and v in NEEDS
+                for k, v in raw_needs.items()
+            )
+        ):
+            raise ValueError
+        if raw_needs:
+            tasks = replace(tasks, needs=dict(raw_needs))
         return Stored(
             data["maintainer"],
             search,
@@ -749,13 +781,22 @@ def load(path: Path) -> Stored | None:
         raise ValueError(f"{path}: unreadable list of what waits") from None
 
 
+def part_dict(part: Part) -> dict[str, object]:
+    return {
+        "items": [asdict(item) for item in part.items],
+        "read_at": part.read_at,
+        "problems": list(part.problems),
+    }
+
+
 def save(path: Path, stored: Stored) -> None:
     data: dict[str, object] = {
         "version": VERSION,
         "maintainer": stored.maintainer,
-        "search": asdict(stored.search),
-        "listed": asdict(stored.listed),
-        "tasks": asdict(stored.tasks),
+        "search": part_dict(stored.search),
+        "listed": part_dict(stored.listed),
+        "tasks": part_dict(stored.tasks),
+        **({"task_needs": dict(sorted(stored.tasks.needs.items()))} if stored.tasks.needs else {}),
         **({} if stored.collected_at is None else {"collected_at": stored.collected_at}),
         **({"gone": dict(sorted(stored.gone.items()))} if stored.gone else {}),
         **(
