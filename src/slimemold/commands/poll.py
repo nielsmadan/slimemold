@@ -15,6 +15,7 @@ from slimemold.commands import common as _common
 from slimemold.commands import poll_rounds as _poll_rounds
 from slimemold.commands import spores as _spores
 from slimemold.config import recipient_list, service_policy
+from slimemold.config.sync import Settings as SyncSettings
 from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import (
     Alert,
@@ -67,6 +68,7 @@ from slimemold.scheduler.schedule import Job
 from slimemold.spores import (
     attempt_pulls,
 )
+from slimemold.watches import scheduler as watches_scheduler
 
 
 def add_poll(
@@ -362,6 +364,7 @@ def run_poll_job(
         requests_failed = True
     jobs: Sequence[Job] = ()
     recipients = None
+    loaded: SyncSettings | None = None
     if policy is not None or sync.exists():
         loaded = load_settings(sync, account_home=paths.home)
         jobs = _common.scheduled(loaded.schedule_file)
@@ -380,18 +383,16 @@ def run_poll_job(
     if polled is None:
         return 0
     result, listed = polled
-    waiting_failed = waiting_round(
-        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
-    )
-    idle_failed = _poll_rounds.run_idle_round(
-        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
-    )
-    _poll_rounds.task_round(config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS)
+    poll_deadline = deadline + _poll_rounds.POLL_SEND_SECONDS
+    waiting_failed = waiting_round(config, delivery, sink, poll_deadline)
+    idle_failed = _poll_rounds.run_idle_round(config, delivery, sink, poll_deadline)
+    _poll_rounds.task_round(config, delivery, sink, poll_deadline)
     stale_failed = _poll_rounds.run_stale_round(
-        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS, listed=listed
+        config, delivery, sink, poll_deadline, listed=listed
     )
-    owners_failed = _poll_rounds.run_owner_rounds(
-        config, delivery, sink, deadline + _poll_rounds.POLL_SEND_SECONDS
+    owners_failed = _poll_rounds.run_owner_rounds(config, delivery, sink, poll_deadline)
+    _poll_watches_tail(
+        sync, loaded, delivery, policy=policy, sink=sink, poll_deadline=poll_deadline
     )
     return int(
         bool(result)
@@ -401,6 +402,39 @@ def run_poll_job(
         or stale_failed
         or owners_failed
     )
+
+
+def _poll_watches_tail(  # noqa: PLR0913
+    sync: Path,
+    loaded: SyncSettings | None,
+    delivery: _common.PollDelivery,
+    *,
+    policy: service_policy.ClockPolicy | None,
+    sink: Sink,
+    poll_deadline: float,
+) -> None:
+    if loaded is None:
+        return
+    if policy is not None and not delivery.services.clock_recipients:
+        return
+    remaining = poll_deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    try:
+        watches_scheduler.poll_watches(
+            sync,
+            delivery.paths.state_dir,
+            services=delivery.services,
+            settings=loaded,
+            service_env=delivery.paths.env,
+            token_env=os.environ,
+            as_clock=policy is not None,
+            jobs=delivery.jobs,
+            sink=sink,
+            budget_seconds=remaining,
+        )
+    except Exception as exc:  # noqa: BLE001
+        _common.to_stderr(json.dumps(_common.error_event("watches", exc)))
 
 
 def waiting_round(

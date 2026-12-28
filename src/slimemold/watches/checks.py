@@ -1,7 +1,6 @@
 import json
 import re
-import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -17,12 +16,25 @@ from slimemold.watches.config import (
     validate_version_value,
 )
 
-MAX_GITHUB_STDOUT_BYTES = 256 * 1024
 MAX_VERSION_STDOUT_BYTES = 64 * 1024
 MAX_STDERR_BYTES = 8 * 1024
 COMMIT_OID_RE = re.compile(r"[a-f0-9]{40}")
-GITHUB_ENV_KEYS = ("PATH", "HOME", "LANG")
 VERSION_ENV_KEYS = ("PATH", "HOME", "LANG")
+
+PR_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      url
+      state
+      mergedAt
+      mergeCommit {
+        oid
+      }
+    }
+  }
+}
+"""
 
 RELEASE_QUERY = """
 query($owner: String!, $name: String!, $tag: String!) {
@@ -36,6 +48,8 @@ query($owner: String!, $name: String!, $tag: String!) {
   }
 }
 """
+
+type GraphQLPost = Callable[..., bytes]
 
 
 class CheckError(ValueError):
@@ -87,42 +101,67 @@ def _run_bounded(
     return result.returncode, result.stdout, result.stderr
 
 
+def github_token_issue(repo: str, token_env: Mapping[str, str] | None) -> str | None:
+    if token_env is None:
+        return "missing_token"
+    owner = "".join(c if c.isalnum() else "_" for c in repo.partition("/")[0]).upper()
+    if not any(token_env.get(key) for key in (f"GH_TOKEN_{owner}", "GH_TOKEN")):
+        return "missing_token"
+    try:
+        github.token_for(repo, token_env)
+    except ValueError:
+        return "invalid_token"
+    return None
+
+
+def github_token_issue_for_target(
+    target: Mapping[str, object],
+    settings: Settings,
+    token_env: Mapping[str, str] | None,
+) -> str | None:
+    try:
+        repo = validate_repo_slug(target.get("repo"))
+        _check_allowed_repo(repo, settings)
+    except (CheckError, ValueError):
+        return None
+    return github_token_issue(repo, token_env)
+
+
 def _github_token(repo: str, token_env: Mapping[str, str] | None) -> str:
     if token_env is None:
         raise CheckError("missing_token", "no configured GitHub read token for repository")
-    owner = "".join(c if c.isalnum() else "_" for c in repo.partition("/")[0]).upper()
-    if not any(token_env.get(key) for key in (f"GH_TOKEN_{owner}", "GH_TOKEN")):
+    issue = github_token_issue(repo, token_env)
+    if issue == "missing_token":
         raise CheckError("missing_token", "no configured GitHub read token for repository")
-    try:
-        return github.token_for(repo, token_env)
-    except ValueError:
-        raise CheckError("invalid_token", "configured GitHub read token invalid") from None
+    if issue == "invalid_token":
+        raise CheckError("invalid_token", "configured GitHub read token invalid")
+    return github.token_for(repo, token_env)
 
 
-def _run_github(
+def _post_github_graphql(  # noqa: PLR0913
     repo: str,
-    argv: Sequence[str],
+    query: str,
+    variables: Mapping[str, object],
     *,
-    service_env: Mapping[str, str],
     token_env: Mapping[str, str] | None,
     timeout_seconds: float,
-) -> tuple[int, bytes, bytes]:
+    post_fn: GraphQLPost | None = None,
+) -> bytes:
     token = _github_token(repo, token_env)
-    base_env = {key: service_env[key] for key in GITHUB_ENV_KEYS if key in service_env}
-    with tempfile.TemporaryDirectory(prefix="sm-gh-") as gh_config_dir:
-        env = {
-            **base_env,
-            "GH_PROMPT_DISABLED": "1",
-            "GH_HOST": "github.com",
-            "GH_CONFIG_DIR": gh_config_dir,
-            "GH_TOKEN": token,
-        }
-        return _run_bounded(
-            argv,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            max_stdout_bytes=MAX_GITHUB_STDOUT_BYTES,
-        )
+    if timeout_seconds <= 0:
+        raise CheckTimeoutError
+    body = json.dumps({"query": query, "variables": dict(variables)}).encode("utf-8")
+    sender = github.post if post_fn is None else post_fn
+    try:
+        return sender(body, token, timeout=timeout_seconds)
+    except TimeoutError:
+        raise CheckTimeoutError from None
+    except github.Unreachable as exc:
+        if "TimeoutError" in str(exc) or "timed out" in str(exc).lower():
+            raise CheckTimeoutError from None
+        raise CheckError("github_unreachable", "GitHub read failed") from None
+    except ValueError:
+        raise CheckError("github_refused", "GitHub read refused") from None
 
 
 def _parse_json_object(raw: bytes) -> dict[str, object]:
@@ -189,9 +228,12 @@ def describe_target(kind: str, target: Mapping[str, object]) -> str:
     return kind
 
 
-def _parse_pr_reply(repo: str, pr: int, raw_out: bytes) -> CheckResult:
-    reply = _parse_json_object(raw_out)
-    observed_url = reply.get("url")
+def _parse_pr_object(repo: str, pr: int, pr_data: object) -> CheckResult:
+    if pr_data is None:
+        raise CheckError("not_found", "GitHub pull request not found")
+    if not isinstance(pr_data, dict):
+        raise CheckError("malformed_output", "GitHub pull request payload malformed")
+    observed_url = pr_data.get("url")
     if not isinstance(observed_url, str):
         raise CheckError("malformed_output", "GitHub pull request URL missing")
     try:
@@ -200,21 +242,32 @@ def _parse_pr_reply(repo: str, pr: int, raw_out: bytes) -> CheckResult:
         raise CheckError("malformed_output", "GitHub pull request URL malformed") from None
     if (observed_repo.lower(), observed_pr) != (repo.lower(), pr):
         raise CheckError("target_mismatch", "GitHub returned a different pull request")
-    state = reply.get("state")
+    state = pr_data.get("state")
     if state in ("OPEN", "CLOSED"):
         return CheckResult("pending", f"PR {repo}#{pr} is not merged")
     if state != "MERGED":
         raise CheckError("malformed_output", "GitHub pull request state malformed")
-    commit = reply.get("mergeCommit")
+    commit = pr_data.get("mergeCommit")
     oid = commit.get("oid") if isinstance(commit, dict) else None
     if (
         not isinstance(oid, str)
         or COMMIT_OID_RE.fullmatch(oid) is None
         or oid == "0" * 40
-        or _parse_iso_timestamp(reply.get("mergedAt")) is None
+        or _parse_iso_timestamp(pr_data.get("mergedAt")) is None
     ):
         raise CheckError("malformed_output", "GitHub pull request merge proof malformed")
     return CheckResult("passed", f"PR {repo}#{pr} merged (commit {oid[:12]})")
+
+
+def _parse_pr_reply(repo: str, pr: int, raw_out: bytes) -> CheckResult:
+    reply = _parse_json_object(raw_out)
+    if reply.get("errors") is not None:
+        raise CheckError("malformed_output", "GitHub pull request query returned errors")
+    data = reply.get("data")
+    repo_data = data.get("repository") if isinstance(data, dict) else None
+    if not isinstance(repo_data, dict) or "pullRequest" not in repo_data:
+        raise CheckError("malformed_output", "GitHub repository pull request payload missing")
+    return _parse_pr_object(repo, pr, repo_data["pullRequest"])
 
 
 def evaluate_pr_merged(  # noqa: PLR0913
@@ -222,30 +275,20 @@ def evaluate_pr_merged(  # noqa: PLR0913
     pr: int,
     settings: Settings,
     *,
-    service_env: Mapping[str, str],
     token_env: Mapping[str, str] | None,
     timeout_seconds: float,
+    post_fn: GraphQLPost | None = None,
 ) -> CheckResult:
     _check_allowed_repo(repo, settings)
-    argv = (
-        "gh",
-        "pr",
-        "view",
-        str(pr),
-        "--repo",
-        f"github.com/{repo}",
-        "--json",
-        "url,state,mergeCommit,mergedAt",
-    )
-    status, raw_out, _raw_err = _run_github(
+    owner, _, name = repo.partition("/")
+    raw_out = _post_github_graphql(
         repo,
-        argv,
-        service_env=service_env,
+        PR_QUERY,
+        {"owner": owner, "name": name, "number": pr},
         token_env=token_env,
         timeout_seconds=timeout_seconds,
+        post_fn=post_fn,
     )
-    if status != 0:
-        return CheckResult("error", "GitHub pull request read failed", "command_failed")
     return _parse_pr_reply(repo, pr, raw_out)
 
 
@@ -282,8 +325,7 @@ def _check_release_object(repo: str, tag: str, release: object) -> CheckResult |
 
 def _parse_release_reply(repo: str, tag: str, raw_out: bytes) -> CheckResult:
     reply = _parse_json_object(raw_out)
-    errors = reply.get("errors")
-    if errors is not None:
+    if reply.get("errors") is not None:
         raise CheckError("malformed_output", "GitHub release query returned errors")
     data = reply.get("data")
     repo_data = data.get("repository") if isinstance(data, dict) else None
@@ -300,36 +342,20 @@ def evaluate_release_published(  # noqa: PLR0913
     tag: str,
     settings: Settings,
     *,
-    service_env: Mapping[str, str],
     token_env: Mapping[str, str] | None,
     timeout_seconds: float,
+    post_fn: GraphQLPost | None = None,
 ) -> CheckResult:
     _check_allowed_repo(repo, settings)
     owner, _, name = repo.partition("/")
-    argv = (
-        "gh",
-        "api",
-        "graphql",
-        "--hostname",
-        "github.com",
-        "-f",
-        f"query={RELEASE_QUERY}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"name={name}",
-        "-f",
-        f"tag={tag}",
-    )
-    status, raw_out, _raw_err = _run_github(
+    raw_out = _post_github_graphql(
         repo,
-        argv,
-        service_env=service_env,
+        RELEASE_QUERY,
+        {"owner": owner, "name": name, "tag": tag},
         token_env=token_env,
         timeout_seconds=timeout_seconds,
+        post_fn=post_fn,
     )
-    if status != 0:
-        return CheckResult("error", "GitHub release read failed", "command_failed")
     return _parse_release_reply(repo, tag, raw_out)
 
 
@@ -388,6 +414,7 @@ def evaluate_watch(  # noqa: PLR0913
     service_env: Mapping[str, str],
     token_env: Mapping[str, str] | None = None,
     timeout_seconds: float,
+    post_fn: GraphQLPost | None = None,
 ) -> CheckResult:
     try:
         if kind == "pr-merged":
@@ -395,18 +422,18 @@ def evaluate_watch(  # noqa: PLR0913
                 validate_repo_slug(target.get("repo")),
                 validate_pr_number(target.get("pr")),
                 settings,
-                service_env=service_env,
                 token_env=token_env,
                 timeout_seconds=timeout_seconds,
+                post_fn=post_fn,
             )
         if kind == "release-published":
             return evaluate_release_published(
                 validate_repo_slug(target.get("repo")),
                 validate_release_tag(target.get("tag")),
                 settings,
-                service_env=service_env,
                 token_env=token_env,
                 timeout_seconds=timeout_seconds,
+                post_fn=post_fn,
             )
         if kind == "installed-version":
             source = target.get("source")

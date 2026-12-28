@@ -392,7 +392,12 @@ def test_budget_truncated_timeout_defers_and_stuck_pending_receipt_bounds(
     with store.read_transaction(state) as ro_db:
         assert ro_db is not None
         final = store.get_watch(ro_db, watch.watch_id)
-        assert final is not None and (final.state, final.delivery_state) == ("settled", "failed")
+        assert final is not None and (
+            final.state,
+            final.delivery_state,
+            final.delivery_message_id,
+            final.delivery_attempt,
+        ) == ("settled", "unconfirmed", "bh_aaaaaaaaaaaa", 1)
 
 
 def test_caller_rejects_attempt_readiness_and_origin_session_and_sandbox(

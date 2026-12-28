@@ -49,6 +49,7 @@ from slimemold.scheduler.nudge import (
 from slimemold.scheduler.tick import Dispatch, tick
 from slimemold.sessions import terminal
 from slimemold.watches import scheduler as watches_scheduler
+from slimemold.watches import store as watches_store
 
 
 def run_tick(
@@ -131,10 +132,11 @@ def run_tick(
                 services=services,
                 settings=settings,
                 service_env=paths.env,
-                token_env=os.environ,
+                token_env=None,
                 as_clock=policy is not None,
                 apply=args.apply,
                 jobs=watch_jobs,
+                kinds=watches_store.LOCAL_KINDS,
                 sink=sink,
                 send_gate=_watch_gate,
             )

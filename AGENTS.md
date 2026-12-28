@@ -167,9 +167,10 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
   `installed-version`) over dedicated private `<state_dir>/watches.sqlite3` + `watches.lock`:
   `config.py` parses local `watches.toml`, `caller.py` verifies live Bellhop bindings, process
   ancestry, configured named agents, and non-worker status, `store.py` manages the private watch
-  registry and terminal verdicts, `checks.py` runs bounded read-only checks without raw output or
-  ambient credentials, and `scheduler.py` integrates bounded clock evaluation and keyed Bellhop
-  delivery/receipt reconciliation into `commands/clock.py`.
+  registry and terminal verdicts, `checks.py` runs bounded `installed-version` commands and direct
+  GraphQL GitHub reads via `reviews/github.py` without raw output or ambient credentials, and
+  `scheduler.py` wires `installed-version`/expiry/keyed Bellhop delivery into `commands/clock.py`
+  and bounded GitHub watch evaluation into applied `commands/poll.py`.
 - `adapters/`: harness-specific hosts, hooks, capture, spawn and transport code in
   `adapters/claude/`, `adapters/codex/`, `adapters/pi/` (plus the shipped Pi extension
   `adapters/pi.ts`), `adapters/antigravity/` (including `antigravity_profile.py`), and shared

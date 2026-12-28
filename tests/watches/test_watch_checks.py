@@ -4,47 +4,17 @@ from pathlib import Path
 
 import pytest
 
+from slimemold.reviews import github
 from slimemold.watches import checks
 from slimemold.watches.config import Settings, VersionSource
+
+TOKEN_ENV = {"GH_TOKEN_ACME": "readonly-token"}
 
 
 def _write_exec(path: Path, body: str) -> Path:
     path.write_text(body, encoding="utf-8")
     path.chmod(0o755)
     return path
-
-
-def _make_fake_gh(
-    tmp_path: Path, *, stdout: str = "", stderr: str = "", exit_code: int = 0, sleep_s: float = 0.0
-) -> tuple[dict[str, str], Path]:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    env_dump = tmp_path / "env-dump.json"
-    _write_exec(
-        bin_dir / "gh",
-        "#!/usr/bin/env python3\n"
-        "import json, os, pathlib, sys, time\n"
-        f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
-        f"if {sleep_s!r}: time.sleep({sleep_s!r})\n"
-        f"sys.stdout.write({stdout!r})\n"
-        f"sys.stderr.write({stderr!r})\n"
-        f"raise SystemExit({exit_code!r})\n",
-    )
-    return (
-        {
-            "HOME": str(tmp_path / "home"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "LANG": "en_US.UTF-8",
-            "AWS_SECRET_ACCESS_KEY": "ambient-secret",
-            "ANTHROPIC_API_KEY": "ambient-key",
-            "GITHUB_TOKEN": "ambient-github",
-            "SSH_AUTH_SOCK": str(tmp_path / "agent.sock"),
-        },
-        env_dump,
-    )
-
-
-TOKEN_ENV = {"GH_TOKEN_ACME": "readonly-token"}
 
 
 def _settings(**kwargs: object) -> Settings:
@@ -55,110 +25,172 @@ def _settings(**kwargs: object) -> Settings:
     return Settings(**defaults)  # type: ignore[arg-type]
 
 
-def _graphql_reply(
-    *,
-    release: object = None,
-    errors: object = None,
-) -> str:
+def _pr_reply(*, pull_request: object = None, errors: object = None) -> bytes:
+    payload: dict[str, object] = {"data": {"repository": {"pullRequest": pull_request}}}
+    if errors is not None:
+        payload["errors"] = errors
+    return json.dumps(payload).encode("utf-8")
+
+
+def _release_reply(*, release: object = None, errors: object = None) -> bytes:
     payload: dict[str, object] = {"data": {"repository": {"release": release}}}
     if errors is not None:
         payload["errors"] = errors
-    return json.dumps(payload)
+    return json.dumps(payload).encode("utf-8")
 
 
-def test_pr_merged_env_isolation_and_states(tmp_path: Path) -> None:
-    svc_env, dump = _make_fake_gh(
-        tmp_path,
-        stdout=json.dumps(
-            {
+def test_pr_merged_uses_direct_graphql_transport_and_token_for() -> None:
+    captured: list[tuple[dict[str, object], str, float]] = []
+
+    def fake_post(body: bytes, token: str, *, timeout: float = 10) -> bytes:
+        captured.append((json.loads(body.decode("utf-8")), token, timeout))
+        return _pr_reply(
+            pull_request={
                 "url": "https://github.com/acme/widget/pull/7",
                 "state": "MERGED",
                 "mergeCommit": {"oid": "c" * 40},
                 "mergedAt": "2026-12-27T12:00:00Z",
             }
-        ),
-    )
+        )
+
     expected_tok = "readonly-token-123"
     res = checks.evaluate_watch(
         "pr-merged",
         {"repo": "acme/widget", "pr": 7},
         _settings(),
-        service_env=svc_env,
+        service_env={},
         token_env={"GH_TOKEN_ACME": expected_tok, "ANTHROPIC_API_KEY": "nope"},
         timeout_seconds=5.0,
+        post_fn=fake_post,
     )
     assert res.outcome == "passed"
     assert "cccccccccccc" in res.detail
-    seen_env = json.loads(dump.read_text(encoding="utf-8"))
-    assert seen_env["GH_PROMPT_DISABLED"] == "1"
-    assert seen_env["GH_TOKEN"] == expected_tok
-    assert "AWS_SECRET_ACCESS_KEY" not in seen_env
-    assert "ANTHROPIC_API_KEY" not in seen_env
-    assert "GITHUB_TOKEN" not in seen_env
-    assert "SSH_AUTH_SOCK" not in seen_env
+    assert expected_tok not in res.detail
+    assert len(captured) == 1
+    req, seen_tok, timeout = captured[0]
+    assert seen_tok == expected_tok
+    assert timeout == 5.0
+    assert req["variables"] == {"owner": "acme", "name": "widget", "number": 7}
+    assert "pullRequest(number: $number)" in str(req["query"])
+    assert "checkSuites" not in str(req["query"])
+    assert "workflowRun" not in str(req["query"])
 
 
-@pytest.mark.parametrize(
-    ("stdout", "exit_code", "expected_code"),
-    [
-        ("not json", 0, "malformed_output"),
-        (
-            '{"url": "https://github.com/other/repo/pull/7", "state": "MERGED"}',
-            0,
-            "target_mismatch",
-        ),
-        (
-            '{"url": "https://github.com/acme/widget/pull/7", "state": "MERGED", "mergeCommit": null, "mergedAt": "2026-12-27T12:00:00Z"}',
-            0,
-            "malformed_output",
-        ),
-        (
-            '{"url": "https://github.com/acme/widget/pull/7", "state": "MERGED", "mergeCommit": {"oid": "'
-            + "0" * 40
-            + '"}, "mergedAt": "2026-12-27T12:00:00Z"}',
-            0,
-            "malformed_output",
-        ),
-        ("", 1, "command_failed"),
-    ],
-)
-def test_pr_merged_errors_never_pass_or_leak_stderr(
-    tmp_path: Path, stdout: str, exit_code: int, expected_code: str
-) -> None:
-    svc_env, _ = _make_fake_gh(
-        tmp_path, stdout=stdout, stderr="SECRET_RAW_STDERR_LINE", exit_code=exit_code
-    )
+@pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
+def test_pr_open_and_closed_unmerged_stay_pending(state: str) -> None:
     res = checks.evaluate_watch(
         "pr-merged",
         {"repo": "acme/widget", "pr": 7},
         _settings(),
-        service_env=svc_env,
+        service_env={},
         token_env=TOKEN_ENV,
         timeout_seconds=5.0,
+        post_fn=lambda *_a, **_k: _pr_reply(
+            pull_request={
+                "url": "https://github.com/acme/widget/pull/7",
+                "state": state,
+                "mergeCommit": None,
+                "mergedAt": None,
+            }
+        ),
+    )
+    assert res.outcome == "pending"
+
+
+@pytest.mark.parametrize(
+    ("raw_reply", "expected_code"),
+    [
+        (b"not json", "malformed_output"),
+        (_pr_reply(pull_request=None), "not_found"),
+        (_pr_reply(errors=[{"type": "NOT_FOUND", "message": "missing"}]), "malformed_output"),
+        (
+            _pr_reply(
+                pull_request={
+                    "url": "https://github.com/other/repo/pull/7",
+                    "state": "MERGED",
+                    "mergeCommit": {"oid": "c" * 40},
+                    "mergedAt": "2026-12-27T12:00:00Z",
+                }
+            ),
+            "target_mismatch",
+        ),
+        (
+            _pr_reply(
+                pull_request={
+                    "url": "https://github.com/acme/widget/pull/7",
+                    "state": "MERGED",
+                    "mergeCommit": None,
+                    "mergedAt": "2026-12-27T12:00:00Z",
+                }
+            ),
+            "malformed_output",
+        ),
+        (
+            _pr_reply(
+                pull_request={
+                    "url": "https://github.com/acme/widget/pull/7",
+                    "state": "MERGED",
+                    "mergeCommit": {"oid": "0" * 40},
+                    "mergedAt": "2026-12-27T12:00:00Z",
+                }
+            ),
+            "malformed_output",
+        ),
+    ],
+)
+def test_pr_merged_errors_never_pass(raw_reply: bytes, expected_code: str) -> None:
+    res = checks.evaluate_watch(
+        "pr-merged",
+        {"repo": "acme/widget", "pr": 7},
+        _settings(),
+        service_env={},
+        token_env=TOKEN_ENV,
+        timeout_seconds=5.0,
+        post_fn=lambda *_a, **_k: raw_reply,
     )
     assert res.outcome == "error"
     assert res.error_code == expected_code
-    assert "SECRET_RAW_STDERR_LINE" not in res.detail
 
 
-def test_pr_merged_timeout_raises_check_timeout(tmp_path: Path) -> None:
-    svc_env, _ = _make_fake_gh(tmp_path, sleep_s=2.0)
-    with pytest.raises(checks.CheckTimeoutError):
-        checks.evaluate_watch(
+def test_github_transport_errors_and_timeouts() -> None:
+    for exc, expected_code in (
+        (github.Unreachable("GitHub is unreachable: URLError"), "github_unreachable"),
+        (ValueError("GitHub refused the query with HTTP 403"), "github_refused"),
+    ):
+        res = checks.evaluate_watch(
             "pr-merged",
             {"repo": "acme/widget", "pr": 7},
             _settings(),
-            service_env=svc_env,
+            service_env={},
             token_env=TOKEN_ENV,
-            timeout_seconds=0.1,
+            timeout_seconds=5.0,
+            post_fn=lambda *_a, _e=exc, **_k: (_ for _ in ()).throw(_e),
         )
+        assert res.outcome == "error"
+        assert res.error_code == expected_code
+        assert "readonly-token" not in res.detail
+
+    for timeout_exc in (
+        TimeoutError("timed out"),
+        github.Unreachable("GitHub is unreachable: TimeoutError"),
+    ):
+        with pytest.raises(checks.CheckTimeoutError):
+            checks.evaluate_watch(
+                "pr-merged",
+                {"repo": "acme/widget", "pr": 7},
+                _settings(),
+                service_env={},
+                token_env=TOKEN_ENV,
+                timeout_seconds=5.0,
+                post_fn=lambda *_a, _e=timeout_exc, **_k: (_ for _ in ()).throw(_e),
+            )
 
 
-def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
+def test_release_published_missing_draft_and_published() -> None:
     for reply, expected in (
-        (_graphql_reply(release=None), "pending"),
+        (_release_reply(release=None), "pending"),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": True,
@@ -169,7 +201,7 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
             "pending",
         ),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": False,
@@ -180,25 +212,24 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
             "passed",
         ),
     ):
-        svc_env, _ = _make_fake_gh(tmp_path, stdout=reply)
         res = checks.evaluate_watch(
             "release-published",
             {"repo": "acme/widget", "tag": "v0.1.1"},
             _settings(),
-            service_env=svc_env,
+            service_env={},
             token_env=TOKEN_ENV,
             timeout_seconds=5.0,
+            post_fn=lambda *_a, _r=reply, **_k: _r,
         )
         assert res.outcome == expected
 
 
 @pytest.mark.parametrize(
-    ("stdout", "exit_code", "expected_code"),
+    ("raw_reply", "expected_code"),
     [
-        ("", 1, "command_failed"),
-        (_graphql_reply(errors=[{"message": "boom"}]), 0, "malformed_output"),
+        (_release_reply(errors=[{"message": "boom"}]), "malformed_output"),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v9.9.9",
                     "isDraft": False,
@@ -206,11 +237,10 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
                     "url": "https://github.com/acme/widget/releases/tag/v9.9.9",
                 }
             ),
-            0,
             "target_mismatch",
         ),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": False,
@@ -218,22 +248,20 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
                     "url": "https://github.com/other/repo/releases/tag/v0.1.1",
                 }
             ),
-            0,
             "target_mismatch",
         ),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": False,
                     "publishedAt": "2026-12-27T12:10:00Z",
                 }
             ),
-            0,
             "malformed_output",
         ),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": False,
@@ -241,11 +269,10 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
                     "url": "https://github.com/acme/widget/releases/tag/v0.1.1",
                 }
             ),
-            0,
             "malformed_output",
         ),
         (
-            _graphql_reply(
+            _release_reply(
                 release={
                     "tagName": "v0.1.1",
                     "isDraft": False,
@@ -253,65 +280,49 @@ def test_release_published_missing_draft_and_published(tmp_path: Path) -> None:
                     "url": "https://github.com/acme/widget/releases/tag/v0.1.1",
                 }
             ),
-            0,
             "malformed_output",
         ),
     ],
 )
-def test_release_errors_never_pass_and_do_not_query_workflow_runs(
-    tmp_path: Path, stdout: str, exit_code: int, expected_code: str
-) -> None:
-    svc_env, _ = _make_fake_gh(tmp_path, stdout=stdout, stderr="RAW_ERR", exit_code=exit_code)
+def test_release_errors_never_pass(raw_reply: bytes, expected_code: str) -> None:
     res = checks.evaluate_watch(
         "release-published",
         {"repo": "acme/widget", "tag": "v0.1.1"},
         _settings(),
-        service_env=svc_env,
+        service_env={},
         token_env=TOKEN_ENV,
         timeout_seconds=5.0,
+        post_fn=lambda *_a, **_k: raw_reply,
     )
     assert res.outcome == "error"
     assert res.error_code == expected_code
-    assert "RAW_ERR" not in res.detail
 
 
-def test_release_query_only_reads_release_publication_on_github_com(tmp_path: Path) -> None:
-    argv_dump = tmp_path / "argv-dump.json"
-    env_dump = tmp_path / "env-dump.json"
-    bin_dir = tmp_path / "bin-release"
-    bin_dir.mkdir(exist_ok=True)
-    _write_exec(
-        bin_dir / "gh",
-        "#!/usr/bin/env python3\n"
-        "import json, os, pathlib, sys\n"
-        f"pathlib.Path({str(argv_dump)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-        f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
-        f"sys.stdout.write({_graphql_reply(release=None)!r})\n",
-    )
+def test_release_query_only_reads_release_publication_via_graphql() -> None:
+    captured: list[dict[str, object]] = []
+
+    def fake_post(body: bytes, seen_tok: str, *, timeout: float = 10) -> bytes:
+        assert seen_tok == TOKEN_ENV["GH_TOKEN_ACME"]
+        assert timeout == 5.0
+        captured.append(json.loads(body.decode("utf-8")))
+        return _release_reply(release=None)
+
     res = checks.evaluate_watch(
         "release-published",
         {"repo": "acme/widget", "tag": "v0.1.1"},
         _settings(),
-        service_env={
-            "HOME": str(tmp_path / "home"),
-            "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "LANG": "en_US.UTF-8",
-        },
+        service_env={},
         token_env=TOKEN_ENV,
         timeout_seconds=5.0,
+        post_fn=fake_post,
     )
     assert res.outcome == "pending"
-    argv = json.loads(argv_dump.read_text(encoding="utf-8"))
-    argv_text = " ".join(argv)
-    assert argv[:5] == ["api", "graphql", "--hostname", "github.com", "-f"]
-    assert "release(tagName: $tag)" in argv_text
-    assert "checkSuites" not in argv_text
-    assert "workflowRun" not in argv_text
-    seen_env = json.loads(env_dump.read_text(encoding="utf-8"))
-    assert seen_env["GH_HOST"] == "github.com"
-    assert "XDG_CONFIG_HOME" not in seen_env
-    assert seen_env["GH_CONFIG_DIR"] and seen_env["GH_CONFIG_DIR"] != str(tmp_path / "xdg")
+    assert len(captured) == 1
+    query = str(captured[0]["query"])
+    assert "release(tagName: $tag)" in query
+    assert "checkSuites" not in query
+    assert "workflowRun" not in query
+    assert captured[0]["variables"] == {"owner": "acme", "name": "widget", "tag": "v0.1.1"}
 
 
 def test_installed_version_pending_pass_and_errors(tmp_path: Path) -> None:

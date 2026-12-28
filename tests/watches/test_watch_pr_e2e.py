@@ -9,6 +9,7 @@ import pytest
 
 from slimemold.cli import main
 from slimemold.config.sync import load_settings
+from slimemold.reviews import github
 from slimemold.runtime.self_exit import Process
 from slimemold.scheduler.clock_io import JSON, ServiceError, Services
 from slimemold.watches import scheduler, store
@@ -20,6 +21,9 @@ CALLER_TABLE = {
     3: Process(2, NOW, "/bin/bash"),
     4: Process(3, NOW, "slimemold"),
 }
+
+
+DUMMY_GH_CRED = "readonly-test-cred"
 
 
 def _make_runtime(
@@ -70,36 +74,20 @@ def _make_runtime(
     return tmp_path
 
 
-def _install_fake_gh(tmp_path: Path, state_file: Path) -> Path:
-    bin_dir = tmp_path / "fake-bin"
-    bin_dir.mkdir(exist_ok=True)
-    script = bin_dir / "gh"
-    script.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, pathlib, sys\n"
-        f"state = json.loads(pathlib.Path({str(state_file)!r}).read_text())\n"
-        "calls_path = pathlib.Path(state['calls_log'])\n"
-        "with calls_path.open('a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "sys.stdout.write(state.get('stdout', ''))\n"
-        "sys.stderr.write(state.get('stderr', ''))\n"
-        "raise SystemExit(state.get('exit_code', 0))\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return bin_dir
-
-
-def _write_pr_state(gh_state: Path, calls_log: Path, state: str, *, merged: bool = False) -> None:
-    payload: dict[str, object] = {
-        "url": "https://github.com/acme/widget/pull/42",
-        "state": state,
-        "mergeCommit": {"oid": "a" * 40} if merged else None,
-        "mergedAt": "2026-01-01T00:05:00Z" if merged else None,
+def _pr_graphql_bytes(state: str, *, merged: bool = False) -> bytes:
+    payload = {
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "url": "https://github.com/acme/widget/pull/42",
+                    "state": state,
+                    "mergeCommit": {"oid": "a" * 40} if merged else None,
+                    "mergedAt": "2026-01-01T00:05:00Z" if merged else None,
+                }
+            }
+        }
     }
-    gh_state.write_text(
-        json.dumps({"calls_log": str(calls_log), "exit_code": 0, "stdout": json.dumps(payload)}),
-        encoding="utf-8",
-    )
+    return json.dumps(payload).encode("utf-8")
 
 
 def _read_watch(state_dir: Path, watch_id: str) -> store.Watch:
@@ -141,22 +129,7 @@ class _FakeBellhop:
         raise AssertionError(f"unexpected service call: {args}")
 
 
-def test_pr_merged_vertical_slice_end_to_end(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _make_runtime(
-        tmp_path,
-        monkeypatch,
-        watches_toml=(
-            'allowed_repos = ["acme/widget"]\n'
-            "min_interval_seconds = 10\n"
-            "retry_delay_seconds = 10\n"
-            "max_delivery_attempts = 3\n"
-        ),
-    )
-    state_dir = tmp_path / "state" / "slimemold" / "clock"
-    config_path = tmp_path / "config" / "slimemold" / "config.toml"
-
+def _pr_register_via_cli(capsys: pytest.CaptureFixture[str]) -> tuple[str, int]:
     assert (
         main(
             [
@@ -177,9 +150,8 @@ def test_pr_merged_vertical_slice_end_to_end(
         == 0
     )
     created = json.loads(capsys.readouterr().out)["watch"]
-    watch_id = created["watch_id"]
+    watch_id = str(created["watch_id"])
     assert created["owner"] == "alice" and created["state"] == "active"
-
     assert main(["watch", "list", "--json"]) == 0
     assert [w["watch_id"] for w in json.loads(capsys.readouterr().out)["watches"]] == [watch_id]
     assert main(["watch", "show", watch_id, "--json"]) == 0
@@ -187,17 +159,42 @@ def test_pr_merged_vertical_slice_end_to_end(
         "repo": "acme/widget",
         "pr": 42,
     }
+    return watch_id, int(created["created_at"])
+
+
+def test_pr_merged_vertical_slice_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _make_runtime(
+        tmp_path,
+        monkeypatch,
+        watches_toml=(
+            'allowed_repos = ["acme/widget"]\n'
+            "min_interval_seconds = 10\n"
+            "retry_delay_seconds = 10\n"
+            "max_delivery_attempts = 3\n"
+        ),
+    )
+    state_dir = tmp_path / "state" / "slimemold" / "clock"
+    config_path = tmp_path / "config" / "slimemold" / "config.toml"
+    watch_id, t0 = _pr_register_via_cli(capsys)
 
     with closing(sqlite3.connect(tmp_path / "state/bellhop/bellhop.sqlite")) as conn, conn:
         conn.execute("DELETE FROM bindings")
 
-    gh_state = tmp_path / "gh-state.json"
-    calls_log = tmp_path / "gh-calls.log"
-    calls_log.write_text("", encoding="utf-8")
-    fake_bin = _install_fake_gh(tmp_path, gh_state)
+    pr_reply = {"raw": _pr_graphql_bytes("OPEN")}
+    graphql_calls: list[dict[str, object]] = []
+
+    def fake_post(body: bytes, seen_tok: str, *, timeout: float = 10) -> bytes:
+        assert seen_tok == DUMMY_GH_CRED
+        assert timeout > 0
+        graphql_calls.append(json.loads(body.decode("utf-8")))
+        return pr_reply["raw"]
+
+    monkeypatch.setattr(github, "post", fake_post)
     service_env = {
         "HOME": str(tmp_path / "home"),
-        "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+        "PATH": os.environ["PATH"],
         "LANG": "en_US.UTF-8",
     }
     sync_settings = load_settings(config_path, account_home=tmp_path / "home")
@@ -206,31 +203,56 @@ def test_pr_merged_vertical_slice_end_to_end(
         Services, "call", lambda _self, *args, timeout=12: fake_bh.call(*args, timeout=timeout)
     )
     services = Services(service_env, frozenset({"alice"}), config_path.parent)
-    t0 = int(created["created_at"])
 
-    def run_at(offset: int) -> None:
+    def run_poll_at(offset: int) -> None:
+        scheduler.poll_watches(
+            config_path,
+            state_dir,
+            services=services,
+            settings=sync_settings,
+            service_env=service_env,
+            token_env={"GH_TOKEN_ACME": DUMMY_GH_CRED},
+            as_clock=False,
+            now=float(t0 + offset),
+        )
+
+    def run_tick_at(offset: int) -> None:
         scheduler.tick_watches(
             config_path,
             state_dir,
             services=services,
             settings=sync_settings,
             service_env=service_env,
-            token_env={"GH_TOKEN_ACME": "readonly-token"},
+            token_env=None,
             as_clock=False,
             apply=True,
+            kinds=store.LOCAL_KINDS,
             now=float(t0 + offset),
         )
 
-    _write_pr_state(gh_state, calls_log, "OPEN")
-    run_at(1)
+    pr_reply["raw"] = _pr_graphql_bytes("OPEN")
+    run_poll_at(1)
     assert _read_watch(state_dir, watch_id).state == "active"
+    assert not fake_bh.calls
 
-    _write_pr_state(gh_state, calls_log, "CLOSED")
-    run_at(15)
+    pr_reply["raw"] = _pr_graphql_bytes("CLOSED")
+    run_poll_at(15)
     assert _read_watch(state_dir, watch_id).check_count == 2
+    assert not fake_bh.calls
 
-    _write_pr_state(gh_state, calls_log, "MERGED", merged=True)
-    run_at(30)
+    pr_reply["raw"] = _pr_graphql_bytes("MERGED", merged=True)
+    run_poll_at(30)
+    # Poll stores verdict only; never sends to Bellhop
+    w_polled = _read_watch(state_dir, watch_id)
+    assert (w_polled.state, w_polled.verdict, w_polled.delivery_state) == (
+        "notifying",
+        "passed",
+        "pending",
+    )
+    assert not fake_bh.calls
+
+    # First tick attempts delivery -> lost reply recorded with 1 error on same key
+    run_tick_at(31)
     w3 = _read_watch(state_dir, watch_id)
     assert (
         w3.state,
@@ -246,20 +268,21 @@ def test_pr_merged_vertical_slice_end_to_end(
         1,
     )
 
-    run_at(50)
+    run_tick_at(50)
     w4 = _read_watch(state_dir, watch_id)
     assert (w4.state, w4.delivery_state, w4.delivery_message_id) == (
         "notifying",
         "waiting",
         "bh_111111111111",
     )
-    assert len(fake_bh.sent_by_key) == 1 and len(calls_log.read_text().splitlines()) == 3
+    assert len(fake_bh.sent_by_key) == 1 and len(graphql_calls) == 3
 
     fake_bh.sent_by_key[f"slimemold-watch-{watch_id}-1"]["state"] = "confirmed"
-    run_at(70)
+    run_tick_at(70)
     w5 = _read_watch(state_dir, watch_id)
     assert (w5.state, w5.delivery_state) == ("settled", "delivered")
 
     before_bellhop = len(fake_bh.calls)
-    run_at(120)
-    assert len(calls_log.read_text().splitlines()) == 3 and len(fake_bh.calls) == before_bellhop
+    run_poll_at(120)
+    run_tick_at(121)
+    assert len(graphql_calls) == 3 and len(fake_bh.calls) == before_bellhop

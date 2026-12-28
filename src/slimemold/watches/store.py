@@ -6,6 +6,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -28,7 +29,9 @@ STATES = frozenset({ACTIVE, NOTIFYING, SETTLED, CANCELLED})
 INACTIVE_STATES = frozenset({SETTLED, CANCELLED})
 VERDICTS = frozenset({"passed", "expired", "failed"})
 DELIVERY_STATES = frozenset({"pending", "waiting", "delivered", "unconfirmed", "failed"})
-KINDS = frozenset({"pr-merged", "release-published", "installed-version"})
+GITHUB_KINDS = frozenset({"pr-merged", "release-published"})
+LOCAL_KINDS = frozenset({"installed-version"})
+KINDS = GITHUB_KINDS | LOCAL_KINDS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS watches (
@@ -118,6 +121,16 @@ _SELECT_DUE_ACTIVE_SQL = (
     _SELECT_PREFIX
     + "WHERE state = ? AND expires_at > ? AND next_check_at <= ? "
     + "ORDER BY last_checked_at ASC, created_at ASC, watch_id ASC"
+)
+_SELECT_DUE_ACTIVE_KINDS_SQL = (
+    "SELECT watch_id, owner, kind, target_json, interval_seconds, created_at, expires_at, state, "
+    "last_checked_at, next_check_at, check_count, consecutive_errors, last_error, "
+    "verdict, verdict_at, verdict_detail, notice_body, delivery_key, delivery_state, "
+    "delivery_attempt, delivery_errors, delivery_message_id, last_delivery_attempt_at, "
+    "next_delivery_at, last_delivery_error, settled_at, updated_at FROM watches "
+    "WHERE state = ? AND expires_at > ? AND next_check_at <= ? "
+    "AND kind IN (SELECT value FROM json_each(?)) "
+    "ORDER BY last_checked_at ASC, created_at ASC, watch_id ASC"
 )
 _SELECT_DUE_NOTIFYING_SQL = (
     _SELECT_PREFIX
@@ -439,8 +452,19 @@ def active_watches_expired(db: sqlite3.Connection, now: int) -> list[Watch]:
     return [_row_to_watch(row) for row in rows]
 
 
-def due_active_watches(db: sqlite3.Connection, now: int) -> list[Watch]:
-    rows = db.execute(_SELECT_DUE_ACTIVE_SQL, (ACTIVE, now, now)).fetchall()
+def due_active_watches(
+    db: sqlite3.Connection, now: int, *, kinds: AbstractSet[str] | None = None
+) -> list[Watch]:
+    if kinds is None:
+        rows = db.execute(_SELECT_DUE_ACTIVE_SQL, (ACTIVE, now, now)).fetchall()
+    else:
+        if not kinds:
+            return []
+        if not set(kinds) <= KINDS:
+            raise ValueError("unsupported watch kind filter")
+        rows = db.execute(
+            _SELECT_DUE_ACTIVE_KINDS_SQL, (ACTIVE, now, now, json.dumps(sorted(kinds)))
+        ).fetchall()
     return [_row_to_watch(row) for row in rows]
 
 

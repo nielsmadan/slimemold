@@ -306,6 +306,13 @@ def test_github_builtins_fail_closed_when_service_token_absent(tmp_path: Path) -
         "LANG": "en_US.UTF-8",
     }
     cfg = Settings(allowed_repos=frozenset({"acme/widget"}))
+    post_calls: list[bytes] = []
+
+    def fail_post(body: bytes, _token: str, *, timeout: float = 10) -> bytes:
+        del timeout
+        post_calls.append(body)
+        raise AssertionError("network post must not be called without service token")
+
     for kind, target in (
         ("pr-merged", {"repo": "acme/widget", "pr": 1}),
         ("release-published", {"repo": "acme/widget", "tag": "v1.0.0"}),
@@ -318,10 +325,12 @@ def test_github_builtins_fail_closed_when_service_token_absent(tmp_path: Path) -
                 service_env=svc_env,
                 token_env=token_env,
                 timeout_seconds=5.0,
+                post_fn=fail_post,
             )
             assert res.outcome == "error"
             assert res.error_code == "missing_token"
     assert not invoked.exists()
+    assert not post_calls
 
 
 _WAKE_BELLHOP_SCRIPT = """#!/usr/bin/env python3
