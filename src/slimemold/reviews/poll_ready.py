@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
+from slimemold.providers import pace as pace_state
+from slimemold.providers import pace_config, pace_notices, provider_record, provider_started
 from slimemold.reviews import poll_stalled, task_list
 from slimemold.reviews.poll_delivery import MORE, TRIES
 from slimemold.reviews.poll_memory import Notice
@@ -20,7 +22,12 @@ LOCK = "ready-tasks.lock"
 KIND = "ready-task"
 FORMAT = poll_stalled.Format(KIND, re.compile(r"[0-9a-f]{64}\.(?P<owner>[a-z0-9][a-z0-9_-]{0,63})"))
 EXPECTED = (
-    "expected only list_command, owner_field and absent_minutes (a whole number of at least 1)"
+    "expected only list_command, owner_field, absent_minutes (a whole number of at least 1) "
+    "and optional [pace]"
+)
+PACE_EXPECTED = (
+    "[pace]: expected slow and stop priority lists, optional ok priority list, "
+    "and optional priority_field"
 )
 BELLHOP_ID = re.compile(r"bh_[0-9a-f]{12}")
 BELLHOP_KEY = re.compile(r"slimemold-ready-[0-9a-f]{32}")
@@ -29,10 +36,59 @@ RECEIPT_KEYS = frozenset({"to", "repo", "mark", "session", "key", "message", "te
 
 
 @dataclass(frozen=True)
+class PacePolicy:
+    priority_field: str = "priority"
+    ok: frozenset[str] | None = None
+    slow: frozenset[str] = frozenset()
+    stop: frozenset[str] = frozenset()
+
+    def allows(self, level: str, priority: str | None) -> bool:
+        allowed = {"ok": self.ok, "slow": self.slow, "stop": self.stop}.get(level)
+        if allowed is None:
+            return level == "ok"
+        return priority is not None and priority in allowed
+
+
+@dataclass(frozen=True)
 class Settings:
     command: tuple[str, ...]
     field: str
     minutes: int
+    pace: PacePolicy | None = None
+
+
+def _priorities(value: object, key: str) -> frozenset[str]:
+    if (
+        not isinstance(value, list)
+        or not all(
+            isinstance(item, str) and bool(item) and item == item.strip() and "\x00" not in item
+            for item in value
+        )
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError(f"[pace].{key}: expected a list of distinct non-empty priority names")
+    return frozenset(value)
+
+
+def _pace_policy(value: object) -> PacePolicy:
+    if (
+        not isinstance(value, dict)
+        or not {"slow", "stop"} <= value.keys()
+        or value.keys() - {"priority_field", "ok", "slow", "stop"}
+    ):
+        raise ValueError(PACE_EXPECTED)
+    priority_field = value.get("priority_field", "priority")
+    if (
+        not isinstance(priority_field, str)
+        or not priority_field
+        or priority_field != priority_field.strip()
+        or "\x00" in priority_field
+    ):
+        raise ValueError("[pace].priority_field: expected a non-empty field name")
+    ok = _priorities(value["ok"], "ok") if "ok" in value else None
+    slow = _priorities(value["slow"], "slow")
+    stop = _priorities(value["stop"], "stop")
+    return PacePolicy(priority_field, ok, slow, stop)
 
 
 def settings(path: Path) -> Settings | None:
@@ -41,15 +97,18 @@ def settings(path: Path) -> Settings | None:
         return None
     data = tomllib.loads(raw.decode())
     field, minutes = data.get("owner_field"), data.get("absent_minutes")
+    required = {"list_command", "owner_field", "absent_minutes"}
     if (
-        data.keys() != {"list_command", "owner_field", "absent_minutes"}
+        not required <= data.keys()
+        or data.keys() - (required | {"pace"})
         or not isinstance(field, str)
         or not field.strip()
         or type(minutes) is not int
         or minutes < 1
     ):
         raise ValueError(EXPECTED)
-    return Settings(task_list.argv(data["list_command"], EXPECTED), field, minutes)
+    pace = _pace_policy(data["pace"]) if "pace" in data else None
+    return Settings(task_list.argv(data["list_command"], EXPECTED), field, minutes, pace)
 
 
 @dataclass(frozen=True)
@@ -58,6 +117,8 @@ class Task:
     owner: str | None
     linked: bool = False
     waiting: bool = False
+    priority: str | None = None
+    priority_invalid: bool = False
 
 
 def read(config: Settings, env: Mapping[str, str]) -> dict[str, Task]:
@@ -83,6 +144,14 @@ def read(config: Settings, env: Mapping[str, str]) -> dict[str, Task]:
             owner = fields.get(config.field)
             if owner is not None and not isinstance(owner, str):
                 raise ValueError
+            priority: str | None = None
+            priority_invalid = False
+            if config.pace is not None:
+                raw_priority = row.get(config.pace.priority_field)
+                if raw_priority is not None and not isinstance(raw_priority, str):
+                    priority_invalid = True
+                elif isinstance(raw_priority, str) and raw_priority.strip():
+                    priority = raw_priority.strip()
             digest = hashlib.sha256(uid.encode()).hexdigest()
             if digest in tasks:
                 raise ValueError
@@ -91,6 +160,8 @@ def read(config: Settings, env: Mapping[str, str]) -> dict[str, Task]:
                 owner if owner and valid_name(owner) else None,
                 linked=bool(depends_on),
                 waiting=bool(waits),
+                priority=priority,
+                priority_invalid=priority_invalid,
             )
     except (TypeError, ValueError):
         raise task_list.ReadError("invalid list output") from None
@@ -132,12 +203,73 @@ class Ledger:
 
 
 @dataclass(frozen=True)
+class PaceGate:
+    policy: PacePolicy
+    levels: Mapping[str, str] = field(default_factory=dict)
+    held: frozenset[str] = frozenset()
+    errors: Mapping[str, str] = field(default_factory=dict)
+
+    def allows(self, owner: str, priority: str | None) -> bool:
+        if owner in self.errors or owner in self.held:
+            return False
+        level = self.levels.get(owner)
+        if level is None:
+            return True
+        return self.policy.allows(level, priority)
+
+
+def pace_gate(
+    policy: PacePolicy,
+    config_dir: Path,
+    state_dir: Path,
+    agents: Sequence[str],
+    now: float,
+) -> PaceGate:
+    try:
+        pace_settings = pace_config.load_settings(config_dir / pace_config.CONFIG)
+        if pace_settings is None:
+            raise ValueError(
+                f"{pace_config.CONFIG}: missing pace config required by ready-tasks [pace]"
+            )
+        standings = pace_state.standings_for(pace_state.load(state_dir), pace_settings, now)
+        history = provider_started.read(config_dir)
+        record = provider_record.load(config_dir)
+    except (ValueError, OSError) as exc:
+        return PaceGate(policy, errors=dict.fromkeys(agents, str(exc)))
+    levels: dict[str, str] = {}
+    held: set[str] = set()
+    errors: dict[str, str] = {}
+    for agent in agents:
+        changes = () if history is None else history.get(agent, ())
+        if not changes:
+            errors[agent] = f"{agent}: rendered provider assignment is missing"
+            continue
+        since, provider = changes[-1]
+        if since > now:
+            errors[agent] = f"{agent}: rendered provider assignment is not settled"
+            continue
+        if provider is None:
+            if agent in record.waiting:
+                held.add(agent)
+            else:
+                errors[agent] = f"{agent}: rendered provider assignment is changing"
+            continue
+        if provider not in pace_settings.subscriptions:
+            continue
+        standing = standings.get(provider)
+        if standing is not None and pace_notices.current(standing, now):
+            levels[agent] = standing.level
+    return PaceGate(policy, levels, frozenset(held), errors)
+
+
+@dataclass(frozen=True)
 class View:
     tasks: Mapping[str, Task]
     recipients: frozenset[str]
     activity: poll_stalled.Activity | None
     now: int
     minutes: int
+    pace: PaceGate | None = None
 
     def running_session(self, owner: str | None) -> str | None:
         if owner is None or self.activity is None:
@@ -148,8 +280,15 @@ class View:
     def is_running(self, owner: str | None) -> bool:
         return self.running_session(owner) is not None
 
+    def pace_allows(self, task: Task) -> bool:
+        if self.pace is None or task.owner is None:
+            return True
+        if task.priority_invalid:
+            return False
+        return self.pace.allows(task.owner, task.priority)
 
-def advance(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...]]:
+
+def _evaluate(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...], dict[str, str]]:
     sessions = view.activity.sessions if view.activity else {}
     absent = {
         name: min(ledger.absent.get(name, view.now), view.now)
@@ -177,22 +316,44 @@ def advance(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...]]:
         if n.message is None and n.mark.partition(".")[0] in eligible and n.tries
     }
     ready: list[Notice] = []
+    errors: dict[str, str] = {}
     for uid, task in sorted(eligible.items(), key=lambda item: item[1].key):
         if task.owner is None or task.owner not in view.recipients:
             continue
-        if task.owner not in off and not (
-            task.owner in running and task.linked and uid not in free
-        ):
+        absent_due = task.owner in off
+        running_due = task.owner in running and task.linked and uid not in free
+        if not absent_due and not running_due:
             continue
         mark = f"{uid}.{task.owner}"
         if mark in marks or mark in written:
+            continue
+        if absent_due and not view.pace_allows(task):
+            if view.pace is not None:
+                if task.owner in view.pace.errors:
+                    errors.setdefault(task.owner, view.pace.errors[task.owner])
+                elif task.owner not in view.pace.held and task.priority_invalid:
+                    errors.setdefault(
+                        task.owner,
+                        f"{task.key}: invalid {view.pace.policy.priority_field}",
+                    )
             continue
         previous = unsent.pop(mark, None)
         ready.append(
             Notice(task.owner, KIND, task.key, None, mark, tries=previous.tries if previous else 0)
         )
     base = poll_stalled.Ledger(absent, marks, (*receipts, *unsent.values(), *ready))
-    return Ledger(base, free, ledger.receipts), tuple(ready)
+    return Ledger(base, free, ledger.receipts), tuple(ready), errors
+
+
+def advance(ledger: Ledger, view: View) -> tuple[Ledger, tuple[Notice, ...]]:
+    current, ready, _ = _evaluate(ledger, view)
+    return current, ready
+
+
+def pace_errors(ledger: Ledger, view: View) -> dict[str, str]:
+    if view.pace is None:
+        return {}
+    return _evaluate(ledger, view)[2]
 
 
 def settled(

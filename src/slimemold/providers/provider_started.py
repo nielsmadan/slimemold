@@ -19,11 +19,36 @@ type History = Mapping[str, Sequence[Change]]
 
 def decode(value: object) -> Change:
     match value:
-        case [int(since), None]:
+        case [int(since), None] if type(since) is int and since >= 0:
             return since, None
-        case [int(since), str(provider)] if valid_provider(provider):
+        case [int(since), str(provider)] if (
+            type(since) is int and since >= 0 and valid_provider(provider)
+        ):
             return since, provider
     raise ValueError("unexpected contents")
+
+
+def read(directory: Path) -> History | None:
+    path = directory / NAME
+    raw = read_file(path, LIMIT, private=True)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise TypeError("unexpected contents")
+        history: dict[str, list[Change]] = {}
+        for name, changes in data.items():
+            if not isinstance(name, str) or not isinstance(changes, list):
+                raise TypeError("unexpected contents")
+            decoded = [decode(item) for item in changes]
+            times = [since for since, _ in decoded]
+            if times != sorted(times):
+                raise ValueError("out-of-order provider history")
+            history[name] = decoded
+        return history
+    except (ValueError, RecursionError, TypeError, AttributeError) as exc:
+        raise ValueError(f"{path.name}: unreadable rendered provider history ({exc})") from None
 
 
 def load(directory: Path) -> History:

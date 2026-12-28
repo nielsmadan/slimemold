@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from slimemold.providers.provider_started import NAME, changing, load, provider_at
+from slimemold.providers.provider_started import NAME, changing, load, provider_at, read
 
 
 def test_the_history_grows_only_with_a_change_and_holds_an_unfinished_one(tmp_path: Path) -> None:
@@ -59,3 +59,22 @@ def test_an_unreadable_history_says_nothing(tmp_path: Path, text: str) -> None:
 def test_a_history_out_of_order_says_nothing() -> None:
     changes = [(500, None), (505, "openai"), (100, None), (105, "router")]
     assert provider_at(changes, 300) is None
+
+
+def test_read_distinguishes_missing_from_unreadable_or_out_of_order(tmp_path: Path) -> None:
+    assert read(tmp_path) is None
+    with changing(tmp_path, {"alder": "openai"}, lambda: 100.0):
+        pass
+    assert read(tmp_path) == {"alder": [(100, None), (100, "openai")]}
+    for bad in [
+        "{",
+        "[]",
+        '{"alder": 3}',
+        '{"alder": [[true, "openai"]]}',
+        '{"alder": [[-1, "openai"]]}',
+        '{"alder": [[200, "openai"], [100, "router"]]}',
+    ]:
+        (tmp_path / NAME).write_text(bad)
+        (tmp_path / NAME).chmod(0o600)
+        with pytest.raises(ValueError, match="unreadable rendered provider history"):
+            read(tmp_path)
