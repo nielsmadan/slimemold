@@ -17,7 +17,7 @@ LOCK = "waiting-answers.lock"
 VERSION = 1
 LIMIT = 4 * 1024 * 1024
 TEXT_LIMIT = 4096
-SECONDS = 5
+SECONDS = 30
 
 
 @dataclass(frozen=True)

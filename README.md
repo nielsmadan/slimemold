@@ -2418,15 +2418,25 @@ slimemold waiting answer P-12 --confirm
 slimemold waiting answer P-13 --error < feedback.txt
 ```
 
-The command accepts the same `--as-clock`, `--config` and `--state-dir` options as `waiting snooze`. Give it optional UTF-8 text on stdin, up to 4,096 bytes. An empty stream or a terminal gives an empty string. Slime Mold keeps the text out of arguments, output, logs, messages and run history.
+The command accepts the same `--as-clock`, `--config` and `--state-dir` options as `waiting snooze`. Give it up to 4,096 bytes of UTF-8 on stdin. An empty stream or a terminal gives an empty string. Slime Mold keeps the text out of arguments, output, logs, messages and run history.
 
 The command prints one JSON object with `event: "waiting-answer"`, `key`, `at` in Unix seconds and `status`.
 
 - Exit 0 with `"answered"` includes the answer `id` and `outcome`. The item disappears from both lists immediately. The next task read replaces the stored list. A read that started before the answer finished cannot restore the item. Mark the task again for a new trial.
 - Exit 1 with `"refused"` includes a `reason` and runs no writer. The reasons are `unknown-key`, `not-confirm`, `list-unavailable`, `no-answer-command`, `text-too-long`, `invalid-utf8` and `answer-pending`.
-- Exit 1 with `"error"` includes an `error` for a failed read, write or command. Exit 2 indicates incorrect arguments.
+- Exit 1 with `"error"` includes an `error` of `stdin-unreadable`, `answer-state-unavailable`, `answer-command-unavailable`, `answer-command-failed` or `answer-command-timeout`. The three writer errors also include the answer `id`. Exit 2 indicates incorrect arguments.
 
-Slime Mold serializes answers with `waiting-answers.lock`. It holds `waiting.lock` while checking the list and saving the answer in the private `waiting-answers.json` in the clock state directory, then releases it during `answer_command`. It takes the lock again to record the result. Poll and snooze can run during the write. The writer runs directly with only `PATH`, `HOME` and `LANG`, has five seconds and receives one JSON object on stdin. Its stdout and stderr are discarded.
+These are five separate replies, in order for a confirmation, an error with a message still due, an error with no recipient, a refused repeat and a failed writer.
+
+```jsonl
+{"event": "waiting-answer", "status": "answered", "key": "P-1", "id": "1678773bdd49422ca21a0ec623b5ccfe", "outcome": "confirm", "at": 1798436039}
+{"event": "waiting-answer", "status": "answered", "key": "P-4", "id": "7ad116f39b7d45139697847121105c0a", "outcome": "error", "notification": "pending", "at": 1798436042}
+{"event": "waiting-answer", "status": "answered", "key": "P-5", "id": "6b3e415cc6134c6aace0b5b34c7ee2c2", "outcome": "error", "notification": "no-recipient", "at": 1798436042}
+{"event": "waiting-answer", "status": "refused", "key": "P-3", "reason": "unknown-key", "at": 1798436042}
+{"event": "waiting-answer", "status": "error", "key": "P-3", "error": "answer-command-failed", "id": "25b77fb65d1f48b3a76f6b5c7e718c83", "at": 1798436041}
+```
+
+Slime Mold serializes answers with `waiting-answers.lock`. It holds `waiting.lock` while checking the list and saving the answer in the private `waiting-answers.json` in the clock state directory, then releases it during `answer_command`. It takes the lock again to record the result. Poll and snooze can run during the write. The writer runs directly with only `PATH`, `HOME` and `LANG`, has 30 seconds and receives one JSON object on stdin. At the deadline Slime Mold sends `SIGKILL` to the writer’s process group. Its stdout and stderr are discarded.
 
 ```json
 {"schema_version": 1, "id": "358e39ea15c74ef092b588339c7b472d", "key": "P-13",
@@ -2438,7 +2448,17 @@ The writer must record the outcome and text in the task, then close it on `confi
 
 After failure or timeout, the item stays available and Slime Mold keeps the text. Repeat the same outcome and text to reuse the ID and timestamp. A different answer is refused because the first write may have succeeded before the reply was lost. Slime Mold deletes the saved text on success.
 
-An error also requests one ordinary Callboard direct message with the key and outcome, which can wake a stopped agent. The result's `notification` is `sent` when Callboard stored it, `no-recipient` when nobody was named, or `pending` or a reason such as `recipient-removed` when delivery must wait. Only agents on the [recipient list](#the-recipient-list) may receive it. A failed send leaves the answer recorded. `poll --apply` retries the message, searching the original sender’s conversation for the answer ID after an uncertain send. If the sender changes, delivery waits for a poll by the original sender and reports `sender-changed`. Use `--as-clock` for both the answer and the poll when running as the clock.
+An error also requests one ordinary Callboard direct message with the key and outcome, which can wake a stopped agent. Only agents on the [recipient list](#the-recipient-list) may receive it. A failed send still gives exit 0 and `"answered"`. The `notification` field has these values.
+
+- `sent` means Callboard stored the message.
+- `no-recipient` means neither the task nor the fallback named anyone.
+- `pending` means delivery failed or could not be confirmed.
+- `recipient-removed` means the agent is outside the permitted list.
+- `paused` or `restart-window` means the clock is paused or the agent is near a scheduled restart.
+- `provider-out` or `provider-record-unreadable` means the agent is waiting for its provider or the provider record could not be read.
+- `sender-changed` means a retry needs the original sender to check its conversation.
+
+`poll --apply` retries deferred messages, searching the original sender’s conversation for the answer ID after an uncertain send. If the answer lock is busy, the next poll tries again. Use `--as-clock` for both commands when running as the clock.
 
 Before going back to a build without trial answers, finish any pending writes and remove `confirm_tag`, `asked_by_field`, `detail_field`, `answer_command` and `answer_fallback` from `work.toml`. The older build also needs a fresh waiting list without `"confirm"` or its fields. It ignores `waiting-answers.json`.
 
