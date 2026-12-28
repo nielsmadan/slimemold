@@ -1431,7 +1431,8 @@ def test_tick_does_not_restart_an_item_added_after_the_process_snapshot(
             "PRIMARY KEY (attempt_id, role)) STRICT"
         )
         db.execute(
-            "INSERT INTO attempt_roots VALUES (?,?,?,?)", (z_attempt.attempt_id, "pi", 409, NOW - 200)
+            "INSERT INTO attempt_roots VALUES (?,?,?,?)",
+            (z_attempt.attempt_id, "pi", 409, NOW - 200),
         )
         db.execute(
             "UPDATE job_runs SET state='succeeded', ended_at=? WHERE run_id=?",
@@ -1737,6 +1738,63 @@ def test_error_project_does_not_stop_later_items(tmp_path: Path) -> None:
     errors = [event for event in events if event.get("status") == "error"]
     assert len(errors) == 1
     assert errors[0]["project"] == "nosuch"
+
+
+def test_availability_alerts_of_two_projects_do_not_clear_each_other(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+    answers: dict[str, tuple[str, str] | None] = {
+        "client": ("error", "missing repository"),
+        "internal": ("error", "missing repository"),
+    }
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        return answers.get(job.project)
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [
+            {"id": "W-1", "project": "client"},
+            {"id": "W-2", "project": "internal"},
+        ],
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = {err.key: err.text for err in store.pending_error_alerts(db)}
+    assert len(pending) == 2
+    assert all("availability error" in text for text in pending.values())
+
+    # The client project recovers; the internal project's alert stays pending.
+    answers["client"] = None
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW + 61,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [
+            {"id": "W-1", "project": "client"},
+            {"id": "W-2", "project": "internal"},
+        ],
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = {err.key: err.text for err in store.pending_error_alerts(db)}
+    assert len(pending) == 1
+    (text,) = pending.values()
+    assert "internal" in text
+    assert "client" not in text
 
 
 def test_rejected_item_alert_survives_a_good_poll_and_hides_the_raw_id(tmp_path: Path) -> None:

@@ -736,11 +736,17 @@ def _record_availability_error(
 ) -> dict[str, object]:
     job = str(payload["job"])
     reason = str(payload["reason"])
+    project = payload.get("project")
     now_int = int(payload["at"]) if isinstance(payload["at"], int) else int(time.time())
-    key = alerts.availability_error_key(job, reason)
-    text = alerts.availability_error_text(job, reason)
+    if not isinstance(project, str):
+        project = None
+    key = alerts.availability_error_key(job, reason, project)
+    text = alerts.availability_error_text(job, reason, project)
     with store.job_transaction(ctx.base_dir, initialize=True) as db:
-        store.clear_availability_error_alerts(db, job, keep_key=key)
+        if project is None:
+            store.clear_availability_error_alerts(db, job, keep_key=key)
+        else:
+            store.clear_project_availability_error_alerts(db, job, project, keep_key=key)
         inserted = store.record_error_alert(
             db, key=key, kind="definition", job=job, text=text, created_at=now_int
         )
@@ -776,6 +782,13 @@ def _clear_availability_error(ctx: _TickContext, job: str) -> None:
         return
     with store.job_transaction(ctx.base_dir, initialize=False) as db:
         store.clear_availability_error_alerts(db, job)
+
+
+def _clear_project_availability_error(ctx: _TickContext, job: str, project: str) -> None:
+    if not (ctx.base_dir / dispatch.NAME).exists(follow_symlinks=False):
+        return
+    with store.job_transaction(ctx.base_dir, initialize=False) as db:
+        store.clear_project_availability_error_alerts(db, job, project)
 
 
 def _advance_schedule(
@@ -1043,8 +1056,9 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
             taken += 1
         elif blocked is not None:
             blocked_counts[project] = blocked_counts.get(project, 0) + 1
-    if all(blocked is None or blocked[0] != "error" for blocked in blocked_projects.values()):
-        _clear_availability_error(ctx, job.name)
+    for project, blocked in blocked_projects.items():
+        if blocked is None or blocked[0] != "error":
+            _clear_project_availability_error(ctx, job.name, project)
     events: list[dict[str, object]] = []
     for project in sorted(blocked_counts):
         blocked = blocked_projects[project]

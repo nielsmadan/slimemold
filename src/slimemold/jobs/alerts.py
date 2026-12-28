@@ -133,8 +133,11 @@ def item_error_key(job: str, item_id: str, error: str) -> str:
     return _error_key("item", job, error, hidden=f"{job}-{item_id}")
 
 
-def availability_error_key(job: str, error: str) -> str:
-    return _error_key("avail", job, error)
+def availability_error_key(job: str, error: str, project: str | None = None) -> str:
+    if project is None:
+        return _error_key("avail", job, error)
+    digest = hashlib.sha256(error.encode("utf-8")).hexdigest()[:16]
+    return f"slimemold-job-avail-{job}-{project}-{digest}"
 
 
 def schedule_error_key(job: str, error: str) -> str:
@@ -153,8 +156,10 @@ def item_error_text(job: str, item_id: str, error: str) -> str:
     return _error_text(job, f"rejected trigger item {item_id}", error)
 
 
-def availability_error_text(job: str, error: str) -> str:
-    return _error_text(job, "availability error", error)
+def availability_error_text(job: str, error: str, project: str | None = None) -> str:
+    if project is None:
+        return _error_text(job, "availability error", error)
+    return _error_text(job, f"availability error for project {project}", error)
 
 
 def schedule_error_text(job: str, error: str) -> str:
