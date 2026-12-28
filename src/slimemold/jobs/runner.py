@@ -515,7 +515,7 @@ def _create_retry_attempt(
                 brief=ctx.job.brief,
                 try_number=2,
                 choose=choose,
-                last_result_path=last_result_path,
+                last_result_path=None if run.item_key else last_result_path,
                 input_path=input_path,
                 now=int(now),
             )
@@ -582,7 +582,7 @@ def _ensure_initial_attempt(  # noqa: PLR0911
                 current is not None and current.state != "starting"
             ):
                 return current or run
-            last_result = store.latest_result_path(db, run.job)
+            last_result = None if run.item_key else store.latest_result_path(db, run.job)
             created = store.insert_job_attempt(
                 db,
                 run_id=run.run_id,
@@ -1463,7 +1463,7 @@ def _create_or_skip_run(  # noqa: PLR0913
                 ),
                 None,
             )
-        last_result = store.latest_result_path(db, job.name)
+        last_result = None if item_key else store.latest_result_path(db, job.name)
         run = store.create_run(
             db,
             job=job.name,

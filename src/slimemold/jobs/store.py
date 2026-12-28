@@ -619,11 +619,12 @@ def latest_run(db: sqlite3.Connection, job: str) -> JobRun | None:
 
 
 def latest_result_path(db: sqlite3.Connection, job: str) -> str | None:
+    """Latest result of the job's shared runs; item runs' results stay private to them."""
     if not table_exists(db, "job_runs"):
         return None
     row = db.execute(
         "SELECT result_path FROM job_runs "
-        "WHERE job = ? AND result_path IS NOT NULL "
+        "WHERE job = ? AND result_path IS NOT NULL AND item_key = '' "
         "ORDER BY ended_at DESC, created_at DESC, rowid DESC LIMIT 1",
         (job,),
     ).fetchone()

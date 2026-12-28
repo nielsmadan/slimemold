@@ -1453,6 +1453,68 @@ def test_rejected_item_alert_survives_a_good_poll_and_hides_the_raw_id(tmp_path:
         assert [err.key for err in store.pending_error_alerts(db)] == [alert.key]
 
 
+def test_item_runs_get_no_previous_result_across_projects(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    with store.job_transaction(state_dir, initialize=True) as db:
+        client = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW,
+            item_key="W-1",
+            input_ids=["W-1"],
+            project="client",
+        )
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=?, result_path=?, result_text=? "
+            "WHERE run_id=?",
+            (NOW + 1, "/synthetic/client-result.md", "client secret\n", client.run_id),
+        )
+        waiting = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW + 2,
+            item_key="W-2",
+            input_ids=["W-2"],
+            project="gadgets",
+        )
+        assert store.latest_result_path(db, "queue") is None
+    table: dict[int, Process] = {
+        1: Process(0, datetime.fromtimestamp(NOW - 100, UTC), "/sbin/launchd"),
+        OWN_PID: Process(1, datetime.fromtimestamp(NOW - 100, UTC), "/usr/bin/python3"),
+    }
+    cfg = _resume_config(table, [float(NOW + 2)], lambda _p: Choice("oak", "example", "first"))
+    result = runner.resume_run(state_dir, waiting.run_id, {}, job=_at_once_job(), config=cfg)
+    assert result is not None
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        links = store.attempts_for_run(db, waiting.run_id)
+        assert links and links[-1].last_result_path is None
+
+    manual_state = tmp_path / "manual-state"
+    manual = runner.run_job(
+        manual_state,
+        _at_once_job(),
+        {},
+        item={"id": "W-3", "project": "gadgets"},
+        config=_manual_table_config(table),
+    )
+    with store.job_transaction(manual_state, initialize=False, read_only=True) as db:
+        links = store.attempts_for_run(db, manual.run_id)
+        assert links and links[-1].last_result_path is None
+
+
+def _manual_table_config(table: dict[int, Process]) -> RunnerConfig:
+    return RunnerConfig(
+        clock=lambda: float(NOW),
+        own_pid=lambda: OWN_PID,
+        processes=lambda: table,
+        choose_factory=lambda *_a: lambda _p: Choice("oak", "example", "first"),
+    )
+
+
 def test_manual_run_refuses_an_item_the_tick_already_handed_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
