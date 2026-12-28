@@ -15,9 +15,8 @@ LIST = "reviewed-merges.json"
 SEEN = "reviewed-merges"
 PREFIX = 8192
 MAX_LABEL = 64
-MARK = r"^(?:✅|⚠️) +\*\*"
-MIDDLE = ("What", "Why", "Review", "Findings", "QA")
-BLOCK_END = r"[^\n]*+(?=\n[ \t]*+(?:\n|\Z)|\Z)"
+MARK = r"(?:✅|⚠️) +\*\*"
+CLOSER = "Look closer"
 
 
 def load_label(path: Path) -> str | None:
@@ -38,24 +37,25 @@ def summary(body: object, label: str) -> tuple[ReviewAnswers, str, str | None] |
     text = prefix[:PREFIX].decode("utf-8", errors="ignore")
     if len(prefix) > PREFIX:
         text += "…"  # A cut in the middle of an answer is not a word boundary.
-    text = text.replace("\r\n", "\n")
-    first = MARK + re.escape(f"For {label}") + answer("first")
-    seven = (
-        first,
-        *(MARK + name + r":\*\*" for name in MIDDLE),
-        MARK + "Look closer" + answer("last"),
-    )
-    three = (first, MARK + r"What:\*\*", MARK + r"Checked:\*\*" + BLOCK_END)
-    match = opening(seven, text) or opening(three, text)
-    if match is None:
+    rows = text.replace("\r\n", "\n").split("\n")
+    if rows[:2] != ["## Reviewed", ""] or not rows[2:]:
         return None
-    last, last_line = (match.groupdict().get(name) for name in ("last", "last_line"))
-    found = ReviewAnswers(match["first"] == "Yes", None if last is None else last == "Yes")
-    return found, written(match["first_line"]), None if last_line is None else written(last_line)
-
-
-def opening(rows: Sequence[str], text: str) -> re.Match[str] | None:
-    return re.match(r"\A## Reviewed\n\n" + r"[^\n]*\n".join(rows), text, re.MULTILINE)
+    first = re.match(MARK + re.escape(f"For {label}") + answer("first"), rows[2])
+    if first is None:
+        return None
+    last: str | None = None
+    last_line: str | None = None
+    for row in rows[3:]:
+        if not row.strip(" \t"):
+            break
+        closer = re.match(MARK + CLOSER + answer("last"), row)
+        if closer is not None:
+            last, last_line = closer["last"], closer["last_line"]
+            break
+        if re.match(MARK + CLOSER + r":\*\*", row) is not None:
+            return None
+    found = ReviewAnswers(first["first"] == "Yes", None if last is None else last == "Yes")
+    return found, written(first["first_line"]), None if last_line is None else written(last_line)
 
 
 def answer(name: str) -> str:
