@@ -542,3 +542,154 @@ def test_reminders_still_send_when_round_starts_late_in_poll(
     monkeypatch.setattr("time.monotonic", lambda: clock[0])
     assert world.run() == 0
     assert len(world.reminders()) == 1
+
+
+def test_a_due_workflow_skipped_by_the_repo_cap_is_unknown(world: ReminderWorld) -> None:
+    repos = [f"o/r{i}" for i in range(1, poll_workflows.MAX_REPOS_PER_ROUND + 2)]
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        + "".join(f'[repo."{repo}"]\nlead = "lead"\nreview = "author"\n' for repo in repos),
+        encoding="utf-8",
+    )
+    for i, repo in enumerate(repos, 1):
+        world.runs_by_repo[repo] = (make_run(100 + i, slug=repo, name=f"Nightly-{i}"),)
+    assert world.run() == 0
+    assert world.run() == 0
+    assert len(world.read_ledger().items) == len(repos)
+    world.later(3 * DAY)
+    world.read_calls.clear()
+    last = repos[-1]
+    world.runs_by_repo[last] = (
+        make_run(
+            200,
+            slug=last,
+            name=f"Nightly-{len(repos)}",
+            conclusion="success",
+            created_at="2027-01-18T07:55:00Z",
+        ),
+    )
+
+    assert world.run() == 0
+    assert [slug for slug, _ in world.read_calls] == repos[:-1]
+    first_round = world.reminders()
+    skipped_entry = world.read_ledger().items[("workflow-red", last, "10")]
+    assert world.run() == 0
+    assert ("workflow-red", last, "10") not in world.read_ledger().items
+
+    assert len(first_round) == 1
+    assert all(f"{repo}: workflow" in first_round[0][1] for repo in repos[:-1])
+    assert f"{last}: workflow" not in first_round[0][1]
+    assert skipped_entry.round == 0
+
+
+def test_failed_workflow_read_stays_unknown_until_observed_again(world: ReminderWorld) -> None:
+    world.runs_by_repo["o/n"] = (make_run(101, slug="o/n"),)
+    assert world.run() == 0
+    original = world.read_ledger().items[("workflow-red", "o/n", "10")]
+    world.later(3 * DAY)
+    world.errors_by_repo["o/n"] = Unreachable("synthetic Actions connection failure")
+    assert world.run() == 0
+    assert world.reminders() == []
+    assert world.read_ledger().items[original.key] == original
+
+    world.later(60)
+    world.read_calls.clear()
+    assert world.run() == 0
+    assert world.read_calls == []
+    assert world.reminders() == []
+    assert world.read_ledger().items[original.key] == original
+
+
+def test_unreachable_repository_does_not_preview_or_send_cached_workflow_reminder(
+    world: ReminderWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(101, slug="o/n"),)
+    assert world.run() == 0
+    entry = world.read_ledger().items[("workflow-red", "o/n", "10")]
+    world.later(3 * DAY - 60)
+    assert world.run() == 0
+    assert not world.reminders()
+    capsys.readouterr()
+    world.later(60)
+    world.errors["o/n"] = Unreachable("synthetic repo GraphQL connection failure")
+    world.read_calls.clear()
+    assert world.preview() == 0
+    previewed = [row for row in lines(capsys) if row.get("kind") == "red-reminder"]
+    assert world.run() == 0
+    assert world.read_calls == []
+    assert (previewed, world.reminders()) == ([], [])
+    assert world.read_ledger().items[entry.key] == entry
+
+
+@pytest.mark.parametrize("later_check", ["SUCCESS", "PENDING", "WITHHELD", "unreachable"])
+def test_dependency_reminder_honors_the_later_updates_observation(
+    world: ReminderWorld, monkeypatch: pytest.MonkeyPatch, later_check: str
+) -> None:
+    world.enable_updates()
+    red = Snapshot(HEAD1, "SUCCESS", None, (bot_pull(),), (), branch="main")
+    world.snapshots["o/n"] = red
+    assert world.run() == 0
+    first_notices = [text for _, text in world.dms if "Kind: update-red" in text]
+    assert len(first_notices) == 1
+    entry = world.read_ledger().items[("update-red", "o/n", "12")]
+    world.later(3 * DAY)
+    observed: list[str] = []
+
+    def refresh(slug: str, token: str, **kw: object) -> Snapshot:
+        observed.append(slug)
+        if later_check == "unreachable":
+            raise Unreachable("synthetic updates refresh failure")
+        return replace(red, pulls=(bot_pull(checks=later_check),))
+
+    monkeypatch.setattr(_cmd_poll, "fetch_with_updates", refresh)
+    assert world.run() == 0
+    assert observed == ["o/n"]
+    assert world.reminders() == []
+    items = world.read_ledger().items
+    if later_check == "SUCCESS":
+        assert entry.key not in items
+    else:
+        assert items[entry.key] == entry
+
+
+def test_preview_suppresses_reminder_when_it_previews_a_first_red_main_notice(
+    world: ReminderWorld, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.snapshots["o/n"] = Snapshot(HEAD1, "FAILURE", None, (), (), branch="main")
+    assert world.run() == 0
+    world.later(3 * DAY)
+    world.config.write_text(
+        'dev = "dev"\nmaintainer = "maintainer"\nalerts_room = "room"\n'
+        '[repo."o/n"]\nlead = "newlead"\nreview = "author"\n',
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert world.preview() == 0
+    previewed = lines(capsys)
+    first = [row for row in previewed if row.get("kind") == "red-main"]
+    duplicate = [row for row in previewed if row.get("kind") == "red-reminder"]
+    assert len(first) == 1 and first[0]["to"] == ["newlead"]
+    assert world.run() == 0
+    assert [(to, "Kind: red-main" in text) for to, text in world.dms] == [("newlead", True)]
+    assert duplicate == []
+
+
+def test_superseded_red_poll_does_not_send_after_a_newer_green_poll(
+    world: ReminderWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.snapshots["o/n"] = Snapshot(HEAD1, "FAILURE", None, (), (), branch="main")
+    assert world.run() == 0
+    world.later(3 * DAY)
+    original = _cmd_poll_rounds.deliver_red_reminders
+    ran_newer: list[int] = []
+
+    def interleaved(*args: object, **kwargs: object) -> bool:
+        if not ran_newer:
+            world.snapshots["o/n"] = Snapshot(HEAD1, "SUCCESS", None, (), (), branch="main")
+            ran_newer.append(world.run())
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_cmd_poll_rounds, "deliver_red_reminders", interleaved)
+    assert world.run() == 0
+    assert ran_newer == [0]
+    assert world.reminders() == []

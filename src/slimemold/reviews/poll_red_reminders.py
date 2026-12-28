@@ -111,12 +111,12 @@ class ObservationContext:
     bots: updates.Settings | None
     updates_ledger: poll_updates.Ledger | None
     workflows_ledger: poll_workflows.Ledger | None
+    update_snapshots: Mapping[str, Snapshot | None] = field(default_factory=dict)
     red_main_active: frozenset[tuple[str, str]] = frozenset()
     update_red_active: frozenset[tuple[str, int, str]] = frozenset()
     workflow_active: frozenset[tuple[str, str]] = frozenset()
-    workflow_unread: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    workflow_read: Mapping[str, frozenset[str]] = field(default_factory=dict)
     updates_unread: bool = False
-    workflows_unread: bool = False
 
 
 def _days_text(days: int) -> str:
@@ -172,6 +172,8 @@ def _observe_updates(
         return
     if not (ctx.bots and ctx.bots.notify):
         return
+    if repo.slug in ctx.update_snapshots:
+        snap = ctx.update_snapshots[repo.slug]
     if snap is None:
         seen.unknown_repos.setdefault(repo.slug, set()).add(UPDATE_RED)
         return
@@ -200,19 +202,17 @@ def _observe_updates(
 
 
 def _observe_workflows(repo: Repo, ctx: ObservationContext, seen: _Seen) -> None:
-    if ctx.workflows_unread or ctx.workflows_ledger is None:
+    read_events = ctx.workflow_read.get(repo.slug, frozenset())
+    if not read_events or ctx.workflows_ledger is None:
         seen.unknown_repos.setdefault(repo.slug, set()).add(WORKFLOW_RED)
         return
     state = ctx.workflows_ledger.repos.get(repo.slug)
-    if state is None:
-        return
-    if state.withheld:
+    if state is None or state.withheld:
         seen.unknown_repos.setdefault(repo.slug, set()).add(WORKFLOW_RED)
         return
-    skipped = poll_workflows.skipped_events(ctx.workflow_unread.get(repo.slug, frozenset()))
     for wf in state.failing.values():
         key: ItemKey = (WORKFLOW_RED, repo.slug, wf.key)
-        if wf.event in skipped:
+        if wf.event not in read_events:
             seen.unknown.add(key)
             continue
         recipient = poll_workflows.recipient_for(repo, wf.key, (wf.recipient,))
