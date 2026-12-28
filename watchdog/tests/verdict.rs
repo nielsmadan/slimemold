@@ -938,3 +938,160 @@ fn deploys_keep_a_bounded_record_of_failures() {
     );
     assert_eq!(deploy.latest.as_ref().unwrap().at, DEPLOYED + 600 * 150);
 }
+
+fn supervised_ok_doc() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "version": "0.2.0",
+        "commit": null,
+        "generated_at": DEPLOYED + 600,
+        "status": "ok",
+        "warnings": [],
+        "latest_pause": null,
+        "restart_misses": [],
+        "jobs": [
+            {
+                "name": "clock-tick",
+                "expected_interval_secs": 300,
+                "last_run_at": DEPLOYED + 300,
+                "last_success_at": DEPLOYED + 302,
+                "last_error": null,
+                "launchd_last_exit": null,
+                "failed_runs": [],
+                "missed_slots": [],
+                "unobserved_slots": [],
+                "healthy": true,
+                "reason": null
+            },
+            {
+                "name": "clock-nudge",
+                "expected_interval_secs": 300,
+                "last_run_at": DEPLOYED + 305,
+                "last_success_at": DEPLOYED + 306,
+                "last_error": null,
+                "launchd_last_exit": null,
+                "failed_runs": [],
+                "missed_slots": [],
+                "unobserved_slots": [],
+                "healthy": true,
+                "reason": null
+            }
+        ],
+        "supervisor": {
+            "pid": 12345,
+            "started_at": DEPLOYED,
+            "updated_at": DEPLOYED + 306,
+            "launchd_state": "running",
+            "launchd_last_exit": null,
+            "startup_error": null,
+            "jobs": {
+                "tick": {
+                    "running": false,
+                    "pid": null,
+                    "last_started_at": DEPLOYED + 300,
+                    "last_finished_at": DEPLOYED + 302,
+                    "last_exit": 0,
+                    "last_status": "ok",
+                    "restarts": 0
+                }
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn supervised_health_documents_pass_and_count_supervisor_failures_under_schema_v1() {
+    let passing_state = passing_with(&WINDOW, &[supervised_ok_doc()]);
+    assert_eq!(
+        decide(&passing_state, &WINDOW, DEPLOYED + DAY),
+        Verdict::Passed
+    );
+
+    let failed = serde_json::json!({
+        "schema_version": 1,
+        "version": "0.2.0",
+        "generated_at": DEPLOYED + 900,
+        "status": "ok",
+        "warnings": [],
+        "jobs": [{
+            "name": "clock-tick",
+            "expected_interval_secs": 300,
+            "last_run_at": DEPLOYED + 300,
+            "last_success_at": DEPLOYED + 302,
+            "last_error": {"at": DEPLOYED + 620, "message": "supervisor reports timeout (exit -15)"},
+            "launchd_last_exit": null,
+            "failed_runs": [{"started_at": DEPLOYED + 600, "exit": -15}],
+            "missed_slots": [],
+            "healthy": false,
+            "reason": "supervisor reports timeout (exit -15)"
+        }],
+        "supervisor": {
+            "pid": 12345,
+            "started_at": DEPLOYED,
+            "updated_at": DEPLOYED + 620,
+            "launchd_state": "running",
+            "launchd_last_exit": null,
+            "startup_error": null,
+            "jobs": {}
+        }
+    })
+    .to_string();
+    let failed_state = record_health(
+        &passing_state,
+        &read_health(Some(1), &failed),
+        &WINDOW,
+        DEPLOYED + 900,
+    );
+    assert!(withheld_to("0.1.0")(&decide(
+        &failed_state,
+        &WINDOW,
+        DEPLOYED + 900
+    )));
+}
+
+#[test]
+fn supervised_startup_error_surfaces_as_cant_judge_under_schema_v1() {
+    let passing_state = passing_with(&WINDOW, &[supervised_ok_doc()]);
+    let startup_err = serde_json::json!({
+        "schema_version": 1,
+        "version": "0.2.0",
+        "generated_at": DEPLOYED + 900,
+        "status": "ok",
+        "warnings": ["supervisor startup failed: conflicting LaunchAgents are loaded"],
+        "jobs": [{
+            "name": "clock-tick",
+            "expected_interval_secs": 300,
+            "last_run_at": DEPLOYED + 300,
+            "last_success_at": DEPLOYED + 302,
+            "last_error": null,
+            "launchd_last_exit": null,
+            "failed_runs": [],
+            "missed_slots": [],
+            "healthy": false,
+            "reason": "supervisor startup failed: conflicting LaunchAgents are loaded"
+        }],
+        "supervisor": {
+            "pid": 12346,
+            "started_at": DEPLOYED + 890,
+            "updated_at": DEPLOYED + 895,
+            "launchd_state": "not running",
+            "launchd_last_exit": 1,
+            "startup_error": {
+                "at": DEPLOYED + 895,
+                "message": "conflicting LaunchAgents are loaded"
+            },
+            "jobs": {}
+        }
+    })
+    .to_string();
+    let startup_state = record_health(
+        &passing_state,
+        &read_health(Some(1), &startup_err),
+        &WINDOW,
+        DEPLOYED + 900,
+    );
+    assert!(cant_judge_containing(
+        "supervisor startup failed: conflicting LaunchAgents are loaded"
+    )(&decide(&startup_state, &WINDOW, DEPLOYED + 900)));
+}

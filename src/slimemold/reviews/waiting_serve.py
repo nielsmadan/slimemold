@@ -11,7 +11,30 @@ from types import FrameType
 
 from slimemold.reviews import waiting
 from slimemold.runtime.events import render
+from slimemold.runtime.process_group import (
+    cancel_blocking,
+    descendant_groups,
+    executable_identity,
+    signal_group,
+)
+from slimemold.runtime.process_group import (
+    process_table as _process_table,
+)
 from slimemold.runtime.self_exit import Process, processes
+
+__all__ = [
+    "Timing",
+    "cancel",
+    "descendant_groups",
+    "executable_identity",
+    "has_request",
+    "process_table",
+    "processes",
+    "run_once",
+    "serve",
+    "signal_group",
+    "wait_status",
+]
 
 
 @dataclass(frozen=True)
@@ -44,63 +67,12 @@ def has_request(directory: Path, now: float) -> bool:
     return False
 
 
-def executable_identity(path: Path) -> tuple[int, int, int, int] | None:
-    try:
-        info = path.stat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
-        return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
-
-
 def process_table() -> dict[int, Process] | None:
-    for timeout in (0.3, 0.6, 1.0):
-        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-            if table := processes(timeout=timeout):
-                return table
-    return None
-
-
-def descendant_groups(root: int, table: Mapping[int, Process]) -> dict[int, Process]:
-    parents: dict[int, list[int]] = {}
-    for pid, proc in table.items():
-        parents.setdefault(proc.parent, []).append(pid)
-    groups: dict[int, Process] = {}
-    pending = list(parents.get(root, ()))
-    while pending:
-        pid = pending.pop()
-        pending.extend(parents.get(pid, ()))
-        with contextlib.suppress(ProcessLookupError):
-            if os.getpgid(pid) == pid:
-                groups[pid] = table[pid]
-    return groups
-
-
-def signal_group(pgid: int, sig: signal.Signals) -> None:
-    # Darwin can return EPERM for a group containing only zombies.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, sig)
+    return _process_table(read_processes=processes)
 
 
 def cancel(pgid: int, grace: float) -> bool:
-    table = process_table()
-    groups = {} if table is None else descendant_groups(pgid, table)
-    for group in groups:
-        signal_group(group, signal.SIGTERM)
-    signal_group(pgid, signal.SIGTERM)
-    time.sleep(grace)
-    if not groups:
-        return table is not None
-    checked = process_table()
-    if checked is None:
-        return False
-    for group, previous in groups.items():
-        current = checked.get(group)
-        # The group may outlive its leader, or the leader's PID may have been reused.
-        if current is None or current.start == previous.start:
-            signal_group(group, signal.SIGKILL)
-    return True
+    return cancel_blocking(pgid, grace, read_processes=processes)
 
 
 def wait_status(pid: int, deadline: float, stopping: Callable[[], bool]) -> str:

@@ -2,7 +2,6 @@ import json
 import os
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import time
@@ -26,10 +25,12 @@ from slimemold.config.launcher_file import (
     HarnessProfile,
     Injector,
     LauncherFile,
-    expand_home,
     read_launcher_file,
 )
 from slimemold.config.launcher_file import CONFIG as DEFAULT_CONFIG
+from slimemold.config.launcher_file import (
+    store_environment as _store_environment,
+)
 from slimemold.config.service_policy import service_home
 from slimemold.runtime.launch_records import CODEX_PERMANENT, clock_directory
 from slimemold.runtime.launch_stages import (
@@ -405,29 +406,7 @@ def verified_store(launch: Launch, env: Mapping[str, str]) -> dict[str, str]:
 def store_environment(
     launch: Launch, injector: Injector, caller: Mapping[str, str]
 ) -> dict[str, str]:
-    if injector.store is None or injector.store_variable is None:
-        return {}
-    if injector.store.is_symlink():
-        raise ValueError("injector.store must not be a symlink")
-    store = injector.store.resolve(strict=True)
-    info = store.stat()
-    if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
-        raise ValueError("injector.store must be a regular file only its owner can write")
-    inherited = caller.get(injector.store_variable) if injector.forbid_caller_store else None
-    callers = [expand_home(inherited, launch.account)] if inherited else []
-    if not all(path.is_absolute() for path in callers):
-        raise ValueError(f"{injector.store_variable} of the caller must be an absolute path")
-    forbidden = (*injector.forbidden_stores, *callers)
-    if any(same_file(info, path) for path in forbidden):
-        raise ValueError("injector.store is a store this launcher must not use")
-    return {injector.store_variable: str(store)}
-
-
-def same_file(info: os.stat_result, path: Path) -> bool:
-    try:
-        return os.path.samestat(info, path.stat())
-    except FileNotFoundError:
-        return False
+    return _store_environment(injector, launch.account, caller)
 
 
 def join_hints(plan: LaunchPlan) -> dict[str, str]:

@@ -49,25 +49,26 @@ installed wheel build. `scripts/migrate_layout.py` converts open branches using
 
 - `src/slimemold/cli.py` and `commands/`: `cli.py` is the parser and dispatch entry point only.
   Command handlers live in `commands/` (`common.py`, `sync.py`, `clock.py`, `clock_jobs.py`,
-  `cycle.py`, `restart.py`, `providers.py`, `sessions.py`, `spores.py`, `jobs.py`, `poll.py`,
-  `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`, `resource_cli.py`, `rules.py`,
-  `usage_cli.py`, `standards_cli.py`, `watches.py`).
+  `clock_service.py`, `clock_exec.py`, `cycle.py`, `restart.py`, `providers.py`, `sessions.py`,
+  `spores.py`, `jobs.py`, `poll.py`, `poll_rounds.py`, `work.py`, `diagnostics.py`, `pace_cli.py`,
+  `resource_cli.py`, `rules.py`, `usage_cli.py`, `standards_cli.py`, `watches.py`).
 - `runtime/`: zero-dependency runtime, storage and process primitives (`_build.py`, `bindings.py`,
   `bounded_run.py`, `callboard_routes.py`, `events.py`, `files.py`, `launch_records.py`,
-  `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `resource_sample.py`, `self_exit.py`,
-  `store.py`).
+  `launch_stages.py`, `layout.py`, `leftover_sessions.py`, `log_rotate.py`, `process_group.py`,
+  `resource_sample.py`, `self_exit.py`, `store.py`).
   `store.py` is the append-only run history (`history.sqlite3`). `launch_stages.py` owns the
   injected argument vector, which `spores/origin_observer.py` must recognize.
 - `config/`: `sync.py` renders launch entries; `service_policy.py` reads
   `/etc/slimemold/clock.toml` and the pause marker; `clock_install.py` discovers the installed
-  LaunchAgent; `launcher_file.py` reads the launcher TOML file; `rule_source.py` and
+  LaunchAgent; `clock_service.py` parses `clock-service.toml`, renders/writes LaunchAgent plists,
+  and checks for conflicting loaded jobs; `launcher_file.py` reads the launcher TOML file; `rule_source.py` and
   `rule_store.py` back rule sync (`commands/rules.py`). `recipient_list.py` is the only reader of
   who the clock may message: an installed `recipients.toml`, else the sync config's key; a damaged
   file raises and never falls back. A service run is bounded by `ceiling()`: the administrator's
   list, or without one the installed file, which must then exist. A policy without a list leaves
   `administrator_list` `None`, which never means "no limit".
-- `scheduler/`: `tick.py`, `schedule.py`, `journal.py`, `clock_io.py`, `nudge.py` and
-  `dm_recovery.py`.
+- `scheduler/`: `tick.py`, `schedule.py`, `journal.py`, `clock_io.py`, `nudge.py`,
+  `dm_recovery.py`, `supervisor.py` and `supervisor_state.py`.
 - `fleet_cycle/`: `cycle.py` is `cycle status`; `cycle_shutdown.py` asks every bound session to
   save and exit and `cycle_start.py` starts them again, both over the record in `cycle_record.py`;
   `cycle_gate.py` decides who may run them by hand; `cycle_request.py` reads a shutdown request

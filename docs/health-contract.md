@@ -66,16 +66,17 @@ Exit code 1 is still a result: the document on standard output says what is wron
 | `restart_misses` | array, optional | Confirmed overdue pending restarts, separately from clock jobs. Each entry has `agent` (string), `due_at` (scheduled Unix second) and `deadline_at` (Unix second when recovery ended). Empty when none are confirmed, null if the whole observation was unavailable or withheld. Warnings name incomplete evidence |
 | `jobs` | array | One entry per clock job; never empty |
 | `jobs[].name` | string | The job's name, unique in the document |
-| `jobs[].expected_interval_secs` | integer, optional | How often the job is meant to run |
+| `jobs[].expected_interval_secs` | integer, optional | How often the job is meant to run (default `300`; on supervised installs reflects configured `[jobs.tick] interval_secs` when `clock-service.toml` is readable) |
 | `jobs[].last_run_at` | integer, optional | When the job last started |
 | `jobs[].last_success_at` | integer, optional | When the job last finished without error |
 | `jobs[].last_error` | object, optional | The latest failure Slime Mold recorded: `at` (integer) and `message` (string) |
-| `jobs[].launchd_last_exit` | integer, optional | The last exit status launchd reports for the job's LaunchAgent; 0 is success. It belongs to the run that started at `last_run_at` |
-| `jobs[].failed_runs` | array, optional | Every run in the 24 hours before `generated_at` that ended with a non-zero exit status, from Slime Mold's own job-run records: `started_at` (integer) and `exit` (integer). It catches a failure that a later successful run hides from `launchd_last_exit` |
+| `jobs[].launchd_last_exit` | integer, optional | The last exit status launchd reports for the job's LaunchAgent; 0 is success. It belongs to the run that started at `last_run_at`. Under a supervised clock LaunchAgent, this is `null` because launchd's exit status belongs to the long-running supervisor rather than an individual run |
+| `jobs[].failed_runs` | array, optional | Every run in the 24 hours before `generated_at` that ended with a non-zero exit status, from Slime Mold's own job-run records (and, when supervised, the supervisor's bounded 24-hour `recent_failures` history for non-zero exits, timeouts, drain kills, or start failures absent from run history): `started_at` (integer) and `exit` (integer). It catches a failure that a later successful run hides from `launchd_last_exit` |
 | `jobs[].missed_slots` | array of integers | Due times of confirmed misses. Always empty for `clock-tick` and `clock-nudge`: a history gap cannot establish a miss |
 | `jobs[].unobserved_slots` | array of integers, optional | Times in the last 24 hours with neither a recorded start nor a recorded hold. A hold covers its own observation only. The watchdog does not count these gaps as misses |
 | `jobs[].healthy` | boolean | Slime Mold's own judgement of the job |
 | `jobs[].reason` | string, optional | Why the job is unhealthy; set whenever `healthy` is false |
+| `supervisor` | object, optional | Present when a supervised clock LaunchAgent is observed; omitted on legacy wrapper installs. Older version-1 readers ignore it. Contains `pid`, `started_at`, `updated_at`, `launchd_state`, `launchd_last_exit`, `startup_error` (`at` and `message`, or `null`), `config_error` (`at` and `message`, or `null` when a live `clock-service.toml` change was invalid or untrusted), and `jobs` (per-lane/step snapshots with `running`, `pid`, `last_started_at`, `last_finished_at`, `last_duration_secs`, `last_exit`, `last_status`, `restarts`). An active supervisor startup failure also appears in `warnings` and marks `clock-tick` unhealthy; an active `config_error` appears in `warnings` while the supervisor continues running on its previous valid config |
 
 ### Restart deadlines
 
@@ -164,7 +165,7 @@ The checks in version 1:
 | Name | Passes when |
 |---|---|
 | `binary_starts` | The command started; it is always present and passes in any document that is printed at all |
-| `config_parses` | Slime Mold's config, the installed `recipients.toml` if there is one, and the service policy in `/etc/slimemold/clock.toml` load without error; a policy without a list needs the installed `recipients.toml` |
+| `config_parses` | Slime Mold's config, the installed `recipients.toml` if there is one, and the service policy in `/etc/slimemold/clock.toml` load without error; a policy without a list needs the installed `recipients.toml`; when the discovered LaunchAgent is supervised, the protected `clock-service.toml` it uses also loads without error |
 | `store_opens` | The job-run store in the state directory opens for reading and writing |
 | `jobs_loaded` | launchd has loaded every LaunchAgent that should be loaded |
 

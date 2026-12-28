@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -146,7 +147,7 @@ def parse_launcher_file(data: Table, home: Path, digest: str) -> LauncherFile:
         },
         "launcher file",
     )
-    injector = _injector(_table(data, "injector"), home) if "injector" in data else None
+    injector = parse_injector(_table(data, "injector"), home) if "injector" in data else None
     tables = {name: _table(data, name) for name in HOME_VARIABLES if name in data}
     file = LauncherFile(
         digest=digest,
@@ -283,7 +284,7 @@ def _flag(table: Table, key: str) -> bool:
     raise ValueError(f"{key}: expected true or false")
 
 
-def _injector(table: Table, home: Path) -> Injector:
+def parse_injector(table: Table, home: Path) -> Injector:
     _known(
         table,
         {"command", "env", "store", "store_variable", "forbidden_stores", "forbid_caller_store"},
@@ -313,6 +314,54 @@ def _injector(table: Table, home: Path) -> Injector:
     )
 
 
+def parse_secret_names(table: Table, section: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    required, optional = (_names(table, key) for key in ("required_secrets", "optional_secrets"))
+    if any(secret.startswith("LC_") for secret in (*required, *optional)):
+        raise ValueError(f"{section}: a variable that starts with LC_ always passes")
+    if both := set(required) & set(optional):
+        raise ValueError(f"{section}: both required and optional: {', '.join(sorted(both))}")
+    return required, optional
+
+
+def same_file(info: os.stat_result, path: Path) -> bool:
+    try:
+        return os.path.samestat(info, path.stat())
+    except FileNotFoundError:
+        return False
+
+
+def store_environment(
+    injector: Injector,
+    home: Path,
+    caller: Mapping[str, str],
+) -> dict[str, str]:
+    if injector.store is None or injector.store_variable is None:
+        return {}
+    try:
+        fd = os.open(injector.store, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP or injector.store.is_symlink():
+            raise ValueError("injector.store must not be a symlink") from None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+            raise ValueError("injector.store must be a regular file only its owner can write")
+        store = injector.store.resolve(strict=True)
+        if not os.path.samestat(info, store.stat()):
+            raise ValueError("injector.store changed during verification")
+    finally:
+        os.close(fd)
+    inherited = caller.get(injector.store_variable) if injector.forbid_caller_store else None
+    callers = [expand_home(inherited, home)] if inherited else []
+    if not all(path.is_absolute() for path in callers):
+        raise ValueError(f"{injector.store_variable} of the caller must be an absolute path")
+    forbidden = (*injector.forbidden_stores, *callers)
+    if any(same_file(info, path) for path in forbidden):
+        raise ValueError("injector.store is a store this launcher must not use")
+    return {injector.store_variable: str(store)}
+
+
 def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
     allowed = {"home", "required_secrets", "optional_secrets", "env"}
     if name == "antigravity":
@@ -324,11 +373,7 @@ def _harness(name: str, table: Table, home: Path) -> HarnessProfile:
             "permanent_settings",
         }
     _known(table, allowed, name)
-    required, optional = (_names(table, key) for key in ("required_secrets", "optional_secrets"))
-    if any(secret.startswith("LC_") for secret in (*required, *optional)):
-        raise ValueError(f"{name}: a variable that starts with LC_ always passes")
-    if both := set(required) & set(optional):
-        raise ValueError(f"{name}: both required and optional: {', '.join(sorted(both))}")
+    required, optional = parse_secret_names(table, name)
     return HarnessProfile(
         _path(table.get("home"), f"{name}.home", home),
         required,

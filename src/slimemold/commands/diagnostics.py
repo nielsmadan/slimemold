@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import json
 import os
 import time
@@ -7,7 +8,7 @@ from pathlib import Path
 
 from slimemold.adapters.antigravity import antigravity_ends
 from slimemold.commands import common as _common
-from slimemold.config import clock_install, service_policy
+from slimemold.config import clock_install, clock_service, service_policy
 from slimemold.diagnostics import (
     queries,
     trace_links,
@@ -15,7 +16,9 @@ from slimemold.diagnostics import (
 )
 from slimemold.diagnostics.health import (
     DAY,
+    INTERVAL,
     JOBS,
+    RUNNING,
     Launchd,
     Observations,
     document,
@@ -32,6 +35,7 @@ from slimemold.runtime.store import (
     Page,
     window,
 )
+from slimemold.scheduler import supervisor_state
 from slimemold.sessions.leftover_inventory import inspect as leftover_sessions
 
 
@@ -88,12 +92,42 @@ def run_query(args: argparse.Namespace) -> int:
     return 0
 
 
-def launchd_evidence(explicit: str | None, home: Path, uid: int) -> Launchd:
+def _discover_installation(
+    explicit: str | None, home: Path, uid: int
+) -> tuple[clock_install.ClockInstallation | None, OSError | ValueError | None]:
     try:
-        label = clock_install.launchd_label(explicit, home, uid)
+        if explicit is not None:
+            return clock_install.discover_label(explicit, home, uid), None
+        return clock_install.discover(home, uid), None
     except (OSError, ValueError) as exc:
+        return None, exc
+
+
+def _launchd_from_installation(
+    explicit: str | None,
+    installation: clock_install.ClockInstallation | None,
+    exc: OSError | ValueError | None,
+    uid: int,
+) -> Launchd:
+    if exc is not None:
         return Launchd(None, warning=f"launchd evidence unavailable: {exc}")
-    return launchd_state(label, uid)
+    if explicit is None:
+        if installation is None:
+            return Launchd(
+                None,
+                warning=(
+                    "launchd evidence unavailable: clock LaunchAgent not configured;"
+                    " pass --launchd-label"
+                ),
+            )
+        return launchd_state(installation.label, uid, supervised=installation.supervised)
+    supervised = installation.supervised if installation is not None else False
+    return launchd_state(explicit, uid, supervised=supervised)
+
+
+def launchd_evidence(explicit: str | None, home: Path, uid: int) -> Launchd:
+    installation, exc = _discover_installation(explicit, home, uid)
+    return _launchd_from_installation(explicit, installation, exc, uid)
 
 
 def run_health(args: argparse.Namespace) -> int:
@@ -125,11 +159,49 @@ def run_health(args: argparse.Namespace) -> int:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     if link_warning := antigravity_ends.health_warning(config_home, home):
         noted.append(link_warning)
-    launchd = launchd_evidence(args.launchd_label, home, os.getuid())
+    uid = os.getuid()
+    installation, discovery_error = _discover_installation(args.launchd_label, home, uid)
+    launchd = _launchd_from_installation(args.launchd_label, installation, discovery_error, uid)
+    supervisor = None
+    supervisor_warning: str | None = None
+    interval_secs = INTERVAL
+    if launchd.supervised:
+        try:
+            supervisor = supervisor_state.load_state(path.parent)
+        except (OSError, ValueError) as exc:
+            supervisor_warning = f"supervisor state unavailable: {exc}"
+        config_path = (
+            installation.service_config
+            if installation is not None and installation.service_config is not None
+            else clock_service.SERVICE_CONFIG
+        )
+        with contextlib.suppress(OSError, ValueError):
+            interval_secs = clock_service.read_clock_service_config(
+                config_path, home, uid=uid, require_protected=True
+            ).tick_interval_secs
     restarts = read_restart_evidence(path.parent, now)
-    decision = service_policy.installed_start_decision() if restarts.misses else None
+    needs_pause_check = (
+        launchd.supervised
+        and launchd.warning is None
+        and launchd.exit in (None, 0)
+        and (launchd.unloaded or launchd.state != RUNNING)
+    )
+    decision = (
+        service_policy.installed_start_decision() if restarts.misses or needs_pause_check else None
+    )
     report = document(
-        Observations(page.records, launchd, noted, restarts, decision), now, _common.BUILD
+        Observations(
+            page.records,
+            launchd,
+            noted,
+            restarts,
+            decision,
+            supervisor=supervisor,
+            supervisor_warning=supervisor_warning,
+            interval_secs=interval_secs,
+        ),
+        now,
+        _common.BUILD,
     )
     if path.parent == clock:
         try:
@@ -155,12 +227,30 @@ def run_selfcheck(args: argparse.Namespace) -> int:
     store = (args.state_dir or state_home / "slimemold/clock").absolute() / NAME
     uid = os.getuid()
 
+    discovered, discovery_error = _discover_installation(args.launchd_label, home, uid)
+    service_config = (
+        discovered.service_config or clock_service.SERVICE_CONFIG
+        if discovered is not None and discovered.supervised
+        else None
+    )
+
     def loaded() -> str:
-        return jobs_loaded(clock_install.launchd_label(args.launchd_label, home, uid), uid)
+        if discovery_error is not None:
+            raise discovery_error
+        if args.launchd_label is not None:
+            label = args.launchd_label
+        elif discovered is not None:
+            label = discovered.label
+        else:
+            raise ValueError("clock LaunchAgent not configured; pass --launchd-label")
+        return jobs_loaded(label, uid)
 
     checks = [
         attempt("binary_starts", lambda: f"slimemold {_common.BUILD.version}"),
-        attempt("config_parses", partial(config_parses, config, home)),
+        attempt(
+            "config_parses",
+            partial(config_parses, config, home, service_config=service_config, uid=uid),
+        ),
         attempt("store_opens", partial(store_opens, store)),
         attempt("jobs_loaded", loaded),
     ]
