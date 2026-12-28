@@ -2214,12 +2214,28 @@ every = 5
 | `cron` | one of `cron` or `[trigger]` | Five-field local-time cron schedule |
 | `[trigger].command` | with `[trigger]` | Non-empty argv list executed directly without a shell |
 | `[trigger].every` | with `[trigger]` | Positive integer polling interval in minutes (`>= 1`) |
+| `[trigger].at_once` | no | Positive integer: each new item gets a run of its own, at most this many runs of the job at the same time; without it, one run at a time receives all new items. Cannot be combined with `cron` |
 
 ### Running, triggers, and results
 
 **One process per run.** `slimemold job run <name>` starts a single run, waits for readiness, monitors the worker until it finishes or hits `limit`, cleans up the checkout, and exits `0` on `succeeded` (or on `--resume` with `"status": "already_watched"` when another live watcher owns the run), `2` if the job is already running (`skipped` / busy) or `paused` / `unavailable` (`--as-clock`), `3` if deferred by subscription pacing, `1` on `failed`/`forced`/error, or `130` on interrupt. When `slimemold tick --apply` (including `--as-clock`) finds a scheduled slot or trigger due, it creates the run in `dispatch.sqlite3` and spawns a detached watcher (`slimemold job run <name> --resume <run_id> ...`). If a watcher dies mid-run, the next applied tick restarts a watcher from `dispatch.sqlite3` alone—even while the clock is paused or after `job.toml` changes or is removed.
 
 **Triggers.** On `[trigger].every`, the clock runs `command` directly with closed stdin, only `PATH`, `HOME`, and `LANG` in its environment, a 30-second timeout, and a 1 MiB stdout cap. Due trigger jobs run after cron schedules within a shared 60-second per-tick budget, ordered oldest-checked first (by `last_checked_at`, then job name); triggers deferred by the budget keep their `last_checked_at` and run first on the next tick. While starts are paused, or while a job has an active run or live pinned processes from a prior attempt (or process liveness cannot be verified), trigger commands are not run and no `skipped` row or history event is recorded (`last_checked_at` stays unchanged). The command must print a JSON array of objects, each with a unique non-empty printable string `"id"` (`NaN` and `Infinity` are rejected). Items not already recorded in `job_trigger_items` are written to `<state_dir>/jobs/<name>/inputs/<run_id>.json` and passed in the worker's start prompt. Items are marked handed over only when the worker files a result via `slimemold job finish` (including with `--failed`), which also clears any prior failure count. If two runs carrying an item end `failed` or `forced` without filing a result, the item is recorded in `job_trigger_items` and given up, noted in the run reason and alert.
+
+**One run per item (`at_once`).** With `[trigger].at_once`, a trigger job works through a queue: each poll that finds new items starts one run per item, at most `at_once` runs of the job at the same time, each run's input file holding only its one item. A job definition that combines `cron` with `at_once` is refused with a plain sentence, because a schedule slot has no item to pick. This suits feeding small tasks from any source to a cheap or local model, with nobody dispatching them:
+
+```toml
+level = "low"
+project = "widgets"      # used for items that name no project of their own
+limit = 240
+
+[trigger]
+command = ["/usr/local/bin/next-tasks"]
+every = 5
+at_once = 4
+```
+
+Items may carry an optional `"project"`, a lowercase project name that overrides the job's `project` for that run alone, so the run's sandboxed checkout is cloned from `[spore_sandbox.repositories.<that project>]` and the project's dispatch rules apply. An item whose `"project"` is not a valid name is rejected once with a `slimemold-job-item-<job>-<digest>` alert and a `job-item-error` history event, is recorded in `job_trigger_items` as given up, and stops no other item; an item naming a project with no configured repository fails through the run's normal start failure (one run alert) instead. While a run is active for an item — including after a watcher crash or a clock restart — that item is not offered to another run; items beyond `at_once` stay new and start as runs end. Each run keeps its own time limit, warning, forced end, second try, checkout cleanup, and alert, all per item: the two-failure give-up and hand-over on a filed result count per item by itself. When fewer than `at_once` runs are active, the trigger command is asked again even though runs of the job are active; when all slots are taken it is not asked, and its `last_checked_at` stays unchanged so it runs as soon as a slot frees. A pacing hold on the level starts nothing and loses nothing: no item is handed over, and the next poll repeats them. By hand, `slimemold job run <name>` on such a job polls the trigger itself, starts a run for the next new item, and reports `skipped` with `no new trigger items` (exit `2`) when there is none; with all `at_once` slots busy it refuses with the busy message instead.
 
 **Result and auto-close.** A job worker writes its output to a regular UTF-8 file (non-empty, up to 512 KiB, not a symlink) and runs:
 
@@ -2232,11 +2248,11 @@ If the worker runs in a sandboxed checkout, write `--result` outside the git che
 **Limits, overlap, catch-up, and retries.**
 
 - **Time limit & forced end.** Once `started_at + limit * 60` passes, the watcher sends one warning message giving the worker 60 seconds to finish. If no finish was filed after grace, the watcher verifies process ownership and Bellhop bindings, closes the private tmux pane, and terminates the detached Codex app-server and surviving verified `(pid, started_at)` processes (`SIGTERM`, then `SIGKILL` after grace). Any uncertainty fails closed and terminates nothing.
-- **Never twice.** At most one active run (`starting`, `running`, `finishing`) per job may exist, and scheduled, triggered, and manual starts also check pinned processes of prior attempts (recent 10 plus any with `end_kind` in `still_running`, `not_observed`, `refused`), failing closed if the process table cannot be read. A due schedule slot or manual `job run` blocked by live prior processes is recorded as `skipped` (exit `2` for manual `job run`) without alerting; a due schedule slot while a run is active is also recorded as `skipped`, while triggers wait silently without running their command or recording a `skipped` row.
+- **Never twice.** Without `at_once`, at most one active run (`starting`, `running`, `finishing`) per job may exist, and scheduled, triggered, and manual starts also check pinned processes of prior attempts (recent 10 plus any with `end_kind` in `still_running`, `not_observed`, `refused`), failing closed if the process table cannot be read. With `at_once`, an item is in at most one active run at a time, and the prior-process check is per item: a live leftover process from an item's earlier run keeps only that item from starting, never the other items. A due schedule slot or manual `job run` blocked by live prior processes is recorded as `skipped` (exit `2` for manual `job run`) without alerting; a due schedule slot while a run is active is also recorded as `skipped`, while triggers wait silently without running their command or recording a `skipped` row.
 - **Late rather than lost.** Missed schedule slots during downtime, pause, or pacing holds remain pending and run once conditions clear. If another slot arrives first, the superseded slot is recorded and alerted as `missed` (collapsing multi-slot gaps into one `missed` row) and the latest slot runs.
 - **Start retry.** If startup fails before readiness, the watcher verifies try 1 processes exited (force-ending pinned processes if needed), cleans up try 1's checkout, and retries once as try 2 within the 300-second startup deadline before failing.
 
-**Alerts and inspection.** Faults (`failed`, `forced`, `missed`, or any run with `end_kind` in `still_running`, `not_observed`, `refused`) and definition, availability, or trigger errors emit alerts through `alerts.toml` (`slimemold-job-<run_id>` for runs, `slimemold-job-{def,avail,trigger}-<job>-<digest>` for definition, availability, and trigger errors; nothing on clean `succeeded`, `forced_close` `succeeded`, or `skipped`) immediately when `alerts.toml` is configured, with pending/retry delivery on `slimemold nudge --as-clock --apply`. Job lifecycle events (`job-started`, `job-finished`, `job-start-retry`, `job-limit-warned`, `job-definition-error`, `job-trigger-error`, and `job-schedule` / `job-trigger` on availability errors) are appended to `history.sqlite3`, and `slimemold spore list --json` tags job attempts with `"kind": "job"`, `"job"`, and `"job_run"`.
+**Alerts and inspection.** Faults (`failed`, `forced`, `missed`, or any run with `end_kind` in `still_running`, `not_observed`, `refused`) and definition, availability, or trigger errors emit alerts through `alerts.toml` (`slimemold-job-<run_id>` for runs, `slimemold-job-{def,avail,trigger}-<job>-<digest>` for definition, availability, and trigger errors, `slimemold-job-item-<job>-<digest>` for a rejected trigger item; nothing on clean `succeeded`, `forced_close` `succeeded`, or `skipped`) immediately when `alerts.toml` is configured, with pending/retry delivery on `slimemold nudge --as-clock --apply`. Job lifecycle events (`job-started`, `job-finished`, `job-start-retry`, `job-limit-warned`, `job-definition-error`, `job-trigger-error`, `job-item-error`, and `job-schedule` / `job-trigger` on availability errors) are appended to `history.sqlite3`, and `slimemold spore list --json` tags job attempts with `"kind": "job"`, `"job"`, and `"job_run"`.
 
 ```sh
 slimemold job list [--config PATH] [--state-dir PATH] [--json]
@@ -2244,11 +2260,11 @@ slimemold job show <name|run_id> [--limit N] [--config PATH] [--state-dir PATH] 
 slimemold job run <name> [--config PATH] [--state-dir PATH] [--json] [--resume RUN_ID] [--as-clock]
 ```
 
-`job list` and `job show` are read-only and never create or initialize `dispatch.sqlite3` if it is absent. `job list --json` and `job show <name> --json` omit `"result"` (keeping `"result_path"`) and avoid loading `result_text` blobs; pass a 32-hex run ID to `job show <run_id> --json` to read `"result"`.
+`job list` and `job show` are read-only and never create or initialize `dispatch.sqlite3` if it is absent. Both name how many runs of a job are active and which item each has: the JSON adds `active_runs` (a list, each entry with an `item`) beside the single `active_run`, the text table gains an `ACTIVE` column and an `Active:` line, and each run row names its item (and, in `job show <run_id>`, the project it selected). `job list --json` and `job show <name> --json` omit `"result"` (keeping `"result_path"`) and avoid loading `result_text` blobs; pass a 32-hex run ID to `job show <run_id> --json` to read `"result"`.
 
 #### Rolling back past jobs
 
-Without a `jobs/` directory under `agents_dir`, nothing changes. `dispatch.sqlite3` keeps `PRAGMA user_version = 1` with additive `job_*` tables only (`job_runs`, `job_run_attempts`, `job_schedule_state`, `job_trigger_state`, `job_trigger_items`, `job_trigger_item_failures`, `job_error_alerts`) and leaves all existing tables unchanged.
+Without a `jobs/` directory under `agents_dir`, nothing changes. `dispatch.sqlite3` keeps `PRAGMA user_version = 1` with additive `job_*` tables only (`job_runs`, `job_run_attempts`, `job_schedule_state`, `job_trigger_state`, `job_trigger_items`, `job_trigger_item_failures`, `job_error_alerts`), plus two additive columns on `job_runs` (`item_key`, `project`) for per-item runs, and leaves all existing tables unchanged.
 
 If you roll back to an older Slime Mold build while a job run is in progress:
 
@@ -2258,6 +2274,8 @@ If you roll back to an older Slime Mold build while a job run is in progress:
 - `slimemold spore list` on the older build shows the attempt under `caller.agent = "job-<name>"`.
 - `attempt_close_nudge` in `nudge --as-clock --apply` still nudges an already-finished Claude worker via `attempt_shutdowns` and `attempt_finishes`.
 - `leftover-alerts` (if enabled) may flag a finished-unclosed job session after 6 hours because the watcher is no longer present to clean up or record its exit.
+
+Rolling back while several runs of one `at_once` job are active is safe: the older build opens the file (its own `CREATE ... IF NOT EXISTS` statements no-op over the newer index and columns), sees every one of those runs as "an active run", and therefore starts no new run until they have all ended; the paused workers' `job finish` is the same failure as above, per run. Rolling forward again migrates the file in place and resumes normally.
 
 ## Watches
 

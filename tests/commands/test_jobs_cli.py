@@ -5,7 +5,7 @@ import sqlite3
 import stat
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,13 +62,15 @@ def _setup_fleet(tmp_path: Path, *, with_alerts: bool = False) -> tuple[Path, Pa
     return config_path, state_dir, agents_dir, config_dir
 
 
-def _write_job(
+def _write_job(  # noqa: PLR0913
     agents_dir: Path,
     name: str,
     *,
     cron: str | None = None,
     trigger_every: int | None = None,
     opts: Mapping[str, object] | None = None,
+    at_once: int | None = None,
+    command: Sequence[str] | None = None,
 ) -> Path:
     folder = agents_dir / "jobs" / name
     folder.mkdir(parents=True, exist_ok=True)
@@ -85,7 +87,12 @@ def _write_job(
     if cron is not None:
         lines.append(f'cron = "{cron}"')
     if trigger_every is not None:
-        lines.append(f'[trigger]\ncommand = ["check-inbox", "--json"]\nevery = {trigger_every}')
+        trigger_command = command or ["check-inbox", "--json"]
+        lines.append(
+            f"[trigger]\ncommand = {json.dumps(list(trigger_command))}\nevery = {trigger_every}"
+        )
+        if at_once is not None:
+            lines.append(f"at_once = {at_once}")
     (folder / "job.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (folder / "brief.md").write_text(f"Run {name}.\n", encoding="utf-8")
     return folder
@@ -1540,3 +1547,258 @@ def test_job_run_live_prior_attempt_exits_refused(
     doc = json.loads(capsys.readouterr().out)
     assert doc["state"] == "skipped"
     assert f"previous run {prior.run_id} still has live processes" in doc["reason"]
+
+
+def _emit_items_script(tmp_path: Path, items: object) -> tuple[Path, Sequence[str]]:
+    script = tmp_path / "emit-items.py"
+    script.write_text(f"import json\nprint(json.dumps({json.dumps(items)}))\n", encoding="utf-8")
+    return script, (sys.executable, "-I", str(script))
+
+
+def test_job_run_manual_at_once_takes_the_first_new_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path, with_alerts=True)
+    _script, command = _emit_items_script(
+        tmp_path, [{"id": "W-1", "project": "gadgets"}, {"id": "W-2"}]
+    )
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=2, command=command)
+    captured: list[object] = []
+
+    def fake_run(
+        _directory: Path,
+        job: JobDefinition,
+        _env: Mapping[str, str],
+        *,
+        source: str = "manual",
+        config: RunnerConfig | None = None,
+        item: object = None,
+        **_kw: object,
+    ) -> JobRun:
+        assert source == "manual"
+        assert config is not None and config.on_event is not None and config.on_terminal is not None
+        captured.append(item)
+        return _fake_run(run_id="a" * 32, job=job.name, state="succeeded")
+
+    monkeypatch.setattr(runner, "run_job", fake_run)
+    assert (
+        main(
+            [
+                "job",
+                "run",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["state"] == "succeeded"
+    assert captured == [{"id": "W-1", "project": "gadgets"}]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-1", "W-2"]) == set()
+
+
+def test_job_run_manual_at_once_without_new_items_reports_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _script, command = _emit_items_script(tmp_path, [])
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=2, command=command)
+    called = False
+
+    def fake_run(*_a: object, **_kw: object) -> JobRun:
+        nonlocal called
+        called = True
+        raise AssertionError("no run should start without a new item")
+
+    monkeypatch.setattr(runner, "run_job", fake_run)
+    assert (
+        main(
+            [
+                "job",
+                "run",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == _common.REFUSED
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["state"] == "skipped"
+    assert out["reason"] == "no new trigger items"
+    assert called is False
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        skipped = [run for run in store.list_runs(db, job="queue") if run.state == "skipped"]
+    assert len(skipped) == 1
+    assert skipped[0].source == "manual"
+
+
+def test_job_run_manual_at_once_busy_when_all_slots_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _script, command = _emit_items_script(tmp_path, [{"id": "W-3"}])
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=2, command=command)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        for key in ("W-1", "W-2"):
+            run = store.create_run(
+                db,
+                job="queue",
+                source="trigger",
+                limit_minutes=30,
+                created_at=NOW,
+                item_key=key,
+                input_ids=[key],
+            )
+            store.claim_watcher(db, run.run_id, 222, NOW)
+    monkeypatch.setattr(
+        runner,
+        "run_job",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("busy job must not start a run")),
+    )
+    assert (
+        main(
+            [
+                "job",
+                "run",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == _common.REFUSED
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "busy"
+    assert "at_once" in out["reason"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert len(store.list_runs(db, job="queue")) == 2
+
+
+def test_job_run_manual_at_once_rejects_invalid_project_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path, with_alerts=True)
+    _script, command = _emit_items_script(
+        tmp_path, [{"id": "W-BAD", "project": "My Project"}, {"id": "W-1"}]
+    )
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=1, command=command)
+    sender_log = tmp_path / "alerts.jsonl"
+    sender = tmp_path / "fake-alert"
+    sender.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "body = sys.stdin.read()\n"
+        f"with pathlib.Path({str(sender_log)!r}).open('a') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:], 'body': body}) + '\\n')\n"
+        "print(json.dumps({'ok': True, 'id': 1}))\n",
+        encoding="utf-8",
+    )
+    sender.chmod(sender.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("SLIMEMOLD_ALERT_COMMAND", str(sender))
+    captured: list[object] = []
+
+    def fake_run(
+        _directory: Path,
+        job: JobDefinition,
+        _env: Mapping[str, str],
+        *,
+        item: object = None,
+        **_kw: object,
+    ) -> JobRun:
+        captured.append(item)
+        return _fake_run(run_id="a" * 32, job=job.name, state="succeeded")
+
+    monkeypatch.setattr(runner, "run_job", fake_run)
+    assert (
+        main(
+            [
+                "job",
+                "run",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert captured == [{"id": "W-1"}]
+    sent = [json.loads(line) for line in sender_log.read_text(encoding="utf-8").splitlines()]
+    assert len(sent) == 1
+    assert "W-BAD" in sent[0]["body"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-BAD"]) == {"W-BAD"}
+        skipped = [run for run in store.list_runs(db, job="queue") if run.state == "skipped"]
+    assert [run.item_key for run in skipped] == ["W-BAD"]
+
+
+def test_job_list_and_show_report_active_runs_and_items(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_job(agents_dir, "queue", trigger_every=5, at_once=2)
+    with store.job_transaction(state_dir, initialize=True) as db:
+        for index, key in enumerate(("W-1", "W-2")):
+            run = store.create_run(
+                db,
+                job="queue",
+                source="trigger",
+                limit_minutes=30,
+                created_at=NOW + index,
+                item_key=key,
+                input_ids=[key],
+            )
+            store.claim_watcher(db, run.run_id, 222, NOW + index)
+    assert (
+        main(["job", "list", "--config", str(config_path), "--state-dir", str(state_dir), "--json"])
+        == 0
+    )
+    listed = json.loads(capsys.readouterr().out)["jobs"][0]
+    assert listed["trigger"]["at_once"] == 2
+    active_runs = listed["active_runs"]
+    assert sorted(run["item"] for run in active_runs) == ["W-1", "W-2"]
+    assert listed["active_run"]["item"] in ("W-1", "W-2")
+
+    main(["job", "list", "--config", str(config_path), "--state-dir", str(state_dir)])
+    list_text = capsys.readouterr().out
+    assert "2 runs (W-1, W-2)" in list_text
+
+    assert (
+        main(
+            [
+                "job",
+                "show",
+                "queue",
+                "--config",
+                str(config_path),
+                "--state-dir",
+                str(state_dir),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    shown = json.loads(capsys.readouterr().out)
+    assert sorted(run["item"] for run in shown["active_runs"]) == ["W-1", "W-2"]
+    assert sorted(run["item"] for run in shown["runs"] if run["state"] == "starting") == [
+        "W-1",
+        "W-2",
+    ]
+
+    main(["job", "show", "queue", "--config", str(config_path), "--state-dir", str(state_dir)])
+    show_text = capsys.readouterr().out
+    assert "Active:   2 runs (W-1, W-2)" in show_text

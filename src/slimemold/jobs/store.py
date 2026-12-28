@@ -61,13 +61,15 @@ CREATE TABLE IF NOT EXISTS job_runs (
     result_path TEXT,
     input_ids_json TEXT,
     input_path TEXT,
-    alert_emitted INTEGER NOT NULL DEFAULT 0 CHECK (alert_emitted IN (0, 1))
+    alert_emitted INTEGER NOT NULL DEFAULT 0 CHECK (alert_emitted IN (0, 1)),
+    item_key TEXT NOT NULL DEFAULT '',
+    project TEXT
 ) STRICT
 """
 
 JOB_RUNS_ACTIVE_INDEX = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_job_runs_active
-    ON job_runs(job)
+    ON job_runs(job, item_key)
     WHERE state IN ('starting', 'running', 'finishing')
 """
 
@@ -153,24 +155,32 @@ CREATE TABLE IF NOT EXISTS job_error_alerts (
 _RUN_COLUMNS = (
     "run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, limit_minutes, "
     "created_at, started_at, ended_at, watcher_pid, watcher_started_at, warned_at, "
-    "result_text, result_path, input_ids_json, input_path, alert_emitted"
+    "result_text, result_path, input_ids_json, input_path, alert_emitted, item_key, project"
 )
 _SELECT_RUNS = (
     "SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "
     "limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
-    "warned_at, result_text, result_path, input_ids_json, input_path, alert_emitted "
-    "FROM job_runs"
+    "warned_at, result_text, result_path, input_ids_json, input_path, alert_emitted, "
+    "{extra} FROM job_runs"
 )
 _SELECT_RUNS_SUMMARY = (
     "SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "
     "limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
-    "warned_at, NULL, result_path, input_ids_json, input_path, alert_emitted "
-    "FROM job_runs"
+    "warned_at, NULL, result_path, input_ids_json, input_path, alert_emitted, "
+    "{extra} FROM job_runs"
 )
+_ITEM_COLUMNS = "item_key, project"
+_LEGACY_ITEM_COLUMNS = "'' AS item_key, NULL AS project"
 
 
-def _select_runs_sql(*, include_result_text: bool = True) -> str:
-    return _SELECT_RUNS if include_result_text else _SELECT_RUNS_SUMMARY
+def _run_extra_columns(db: sqlite3.Connection) -> str:
+    columns = {str(row[1]) for row in db.execute("PRAGMA table_info(job_runs)")}
+    return _ITEM_COLUMNS if {"item_key", "project"} <= columns else _LEGACY_ITEM_COLUMNS
+
+
+def _select_runs_sql(db: sqlite3.Connection, *, include_result_text: bool = True) -> str:
+    template = _SELECT_RUNS if include_result_text else _SELECT_RUNS_SUMMARY
+    return template.format(extra=_run_extra_columns(db))
 
 
 class JobBusyError(ValueError):
@@ -199,6 +209,8 @@ class JobRun:
     input_path: str | None
     alert_emitted: bool
     end_kind: str | None = None
+    item_key: str = ""
+    project: str | None = None
 
 
 @dataclass(frozen=True)
@@ -246,6 +258,8 @@ class ErrorAlert:
 
 def ensure_schema(db: sqlite3.Connection) -> None:
     db.execute(JOB_RUNS_SCHEMA)
+    _migrate_run_item_columns(db)
+    _migrate_active_index(db)
     db.execute(JOB_RUNS_ACTIVE_INDEX)
     db.execute(JOB_RUNS_SLOT_INDEX)
     db.execute(JOB_RUNS_LEFTOVER_INDEX)
@@ -285,6 +299,20 @@ def _require_int(value: object, field: str) -> int:
     return value
 
 
+def _migrate_run_item_columns(db: sqlite3.Connection) -> None:
+    columns = {str(row[1]) for row in db.execute("PRAGMA table_info(job_runs)")}
+    if "item_key" not in columns:
+        db.execute("ALTER TABLE job_runs ADD COLUMN item_key TEXT NOT NULL DEFAULT ''")
+    if "project" not in columns:
+        db.execute("ALTER TABLE job_runs ADD COLUMN project TEXT")
+
+
+def _migrate_active_index(db: sqlite3.Connection) -> None:
+    index_columns = [str(row[2]) for row in db.execute("PRAGMA index_info(idx_job_runs_active)")]
+    if index_columns == ["job"]:
+        db.execute("DROP INDEX idx_job_runs_active")
+
+
 def _row_to_run(row: tuple[object, ...]) -> JobRun:
     raw_ids = row[17]
     input_ids = tuple(json.loads(raw_ids)) if isinstance(raw_ids, str) else None
@@ -309,6 +337,8 @@ def _row_to_run(row: tuple[object, ...]) -> JobRun:
         input_ids=input_ids,
         input_path=str(row[18]) if isinstance(row[18], str) else None,
         alert_emitted=bool(row[19]),
+        item_key=str(row[20]) if isinstance(row[20], str) else "",
+        project=str(row[21]) if isinstance(row[21], str) else None,
     )
 
 
@@ -327,6 +357,8 @@ def create_run(  # noqa: PLR0913
     input_ids: Sequence[str] | None = None,
     input_path: str | None = None,
     run_id: str | None = None,
+    item_key: str = "",
+    project: str | None = None,
 ) -> JobRun:
     validate_job_name(job)
     identifier = checked_id(uuid.uuid4().hex if run_id is None else run_id, "run ID")
@@ -334,7 +366,7 @@ def create_run(  # noqa: PLR0913
     try:
         db.execute(
             "INSERT INTO job_runs(" + _RUN_COLUMNS + ") "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 identifier,
                 job,
@@ -356,16 +388,22 @@ def create_run(  # noqa: PLR0913
                 input_ids_json,
                 input_path,
                 0,
+                item_key,
+                project,
             ),
         )
     except sqlite3.IntegrityError as exc:
         if (
             state in ACTIVE_STATES
-            and str(exc) == "UNIQUE constraint failed: job_runs.job"
+            and str(exc)
+            in (
+                "UNIQUE constraint failed: job_runs.job",
+                "UNIQUE constraint failed: job_runs.job, job_runs.item_key",
+            )
             and get_run(db, identifier) is None
-            and active_run(db, job) is not None
+            and _conflicting_active_run(db, job, item_key) is not None
         ):
-            raise JobBusyError(f"job {job!r} already has an active run") from exc
+            raise JobBusyError(_busy_reason(job, item_key)) from exc
         raise
     created = get_run(db, identifier)
     if created is None:
@@ -390,7 +428,7 @@ def record_slot_event(  # noqa: PLR0913
     identifier = uuid.uuid4().hex
     cursor = db.execute(
         "INSERT INTO job_runs(" + _RUN_COLUMNS + ") "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(job, slot_minute) WHERE slot_minute IS NOT NULL DO NOTHING",
         (
             identifier,
@@ -413,6 +451,8 @@ def record_slot_event(  # noqa: PLR0913
             None,
             None,
             0,
+            "",
+            None,
         ),
     )
     if cursor.rowcount == 0:
@@ -423,8 +463,20 @@ def record_slot_event(  # noqa: PLR0913
 def get_run(db: sqlite3.Connection, run_id: str) -> JobRun | None:
     if not table_exists(db, "job_runs"):
         return None
-    row = db.execute(_SELECT_RUNS + " WHERE run_id = ?", (run_id,)).fetchone()
+    row = db.execute(_select_runs_sql(db) + " WHERE run_id = ?", (run_id,)).fetchone()
     return _row_to_run(row) if row is not None else None
+
+
+def _conflicting_active_run(db: sqlite3.Connection, job: str, item_key: str) -> JobRun | None:
+    if item_key:
+        return active_run_for_item(db, job, item_key)
+    return active_run(db, job)
+
+
+def _busy_reason(job: str, item_key: str) -> str:
+    if item_key:
+        return f"item {item_key!r} of job {job!r} already has an active run"
+    return f"job {job!r} already has an active run"
 
 
 def active_run(
@@ -433,18 +485,56 @@ def active_run(
     if not table_exists(db, "job_runs"):
         return None
     row = db.execute(
-        _select_runs_sql(include_result_text=include_result_text)
+        _select_runs_sql(db, include_result_text=include_result_text)
         + " WHERE job = ? AND state IN ('starting', 'running', 'finishing')",
         (job,),
     ).fetchone()
     return _row_to_run(row) if row is not None else None
 
 
+def active_runs_for_job(
+    db: sqlite3.Connection, job: str, *, include_result_text: bool = True
+) -> list[JobRun]:
+    if not table_exists(db, "job_runs"):
+        return []
+    rows = db.execute(
+        _select_runs_sql(db, include_result_text=include_result_text)
+        + " WHERE job = ? AND state IN ('starting', 'running', 'finishing') "
+        "ORDER BY created_at, run_id",
+        (job,),
+    ).fetchall()
+    return [_row_to_run(row) for row in rows]
+
+
+def active_run_for_item(
+    db: sqlite3.Connection, job: str, item_id: str, *, include_result_text: bool = True
+) -> JobRun | None:
+    if not item_id or not table_exists(db, "job_runs"):
+        return None
+    row = db.execute(
+        _select_runs_sql(db, include_result_text=include_result_text)
+        + " WHERE job = ? AND item_key = ? AND state IN ('starting', 'running', 'finishing')",
+        (job, item_id),
+    ).fetchone()
+    return _row_to_run(row) if row is not None else None
+
+
+def busy_item_ids(db: sqlite3.Connection, job: str) -> set[str]:
+    if not table_exists(db, "job_runs"):
+        return set()
+    rows = db.execute(
+        "SELECT DISTINCT item_key FROM job_runs "
+        "WHERE job = ? AND item_key != '' AND state IN ('starting', 'running', 'finishing')",
+        (job,),
+    ).fetchall()
+    return {str(row[0]) for row in rows}
+
+
 def active_runs(db: sqlite3.Connection, *, include_result_text: bool = True) -> list[JobRun]:
     if not table_exists(db, "job_runs"):
         return []
     rows = db.execute(
-        _select_runs_sql(include_result_text=include_result_text)
+        _select_runs_sql(db, include_result_text=include_result_text)
         + " WHERE state IN ('starting', 'running', 'finishing') "
         "ORDER BY created_at, run_id"
     ).fetchall()
@@ -460,7 +550,7 @@ def list_runs(
 ) -> list[JobRun]:
     if not table_exists(db, "job_runs"):
         return []
-    query = _select_runs_sql(include_result_text=include_result_text)
+    query = _select_runs_sql(db, include_result_text=include_result_text)
     params: list[object] = []
     if job is not None:
         query += " WHERE job = ?"
@@ -475,16 +565,21 @@ def list_runs(
 def latest_runs_by_job(db: sqlite3.Connection) -> dict[str, JobRun]:
     if not table_exists(db, "job_runs"):
         return {}
-    rows = db.execute(
-        "SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "
-        "limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
-        "warned_at, NULL, result_path, input_ids_json, input_path, alert_emitted "
-        "FROM (SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "
+    extra = _run_extra_columns(db)
+    inner = (
+        "SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "  # noqa: S608
         "limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
         "warned_at, result_path, input_ids_json, input_path, alert_emitted, "
-        "ROW_NUMBER() OVER (PARTITION BY job ORDER BY created_at DESC, rowid DESC) AS rn "
-        "FROM job_runs) WHERE rn = 1"
-    ).fetchall()
+        f"{extra}, ROW_NUMBER() OVER (PARTITION BY job ORDER BY created_at DESC, rowid DESC) AS rn "
+        "FROM job_runs"
+    )
+    outer = (
+        "SELECT run_id, job, source, slot_minute, state, finish_outcome, end_kind, reason, "  # noqa: S608
+        "limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
+        "warned_at, NULL, result_path, input_ids_json, input_path, alert_emitted, "
+        f"{extra} FROM ({inner}) WHERE rn = 1"
+    )
+    rows = db.execute(outer).fetchall()
     return {run.job: run for row in rows if (run := _row_to_run(row))}
 
 
@@ -570,7 +665,7 @@ def pending_run_alerts(db: sqlite3.Connection) -> list[JobRun]:
     if not table_exists(db, "job_runs"):
         return []
     rows = db.execute(
-        _SELECT_RUNS + " WHERE alert_emitted = 0 AND "
+        _select_runs_sql(db) + " WHERE alert_emitted = 0 AND "
         "(state IN ('failed', 'forced', 'missed') OR "
         "end_kind IN ('still_running', 'not_observed', 'refused')) "
         "ORDER BY created_at, run_id"
@@ -745,11 +840,7 @@ def _attempt_generations(
     return generations
 
 
-def live_prior_attempt(
-    db: sqlite3.Connection, job: str, table: Mapping[int, Process]
-) -> tuple[str, str, tuple[int, ...]] | None:
-    if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
-        return None
+def _prior_candidates(db: sqlite3.Connection, job: str) -> list[tuple[str, str]]:
     recent = db.execute(
         "SELECT run_id, attempt_id FROM job_run_attempts WHERE job = ? ORDER BY rowid DESC LIMIT ?",
         (job, PRIOR_ATTEMPT_SCAN_LIMIT),
@@ -768,8 +859,32 @@ def live_prior_attempt(
         if aid not in seen:
             seen.add(aid)
             candidates.append((str(run_id), aid))
+    return candidates
+
+
+def _run_carries_item(run: JobRun, item_id: str) -> bool:
+    return run.item_key == item_id or (run.input_ids is not None and item_id in run.input_ids)
+
+
+def _scan_live_prior(
+    db: sqlite3.Connection,
+    job: str,
+    table: Mapping[int, Process],
+    *,
+    item_id: str | None = None,
+) -> tuple[str, str, tuple[int, ...]] | None:
+    candidates = _prior_candidates(db, job)
     if not candidates:
         return None
+    if item_id is not None:
+        checked: list[tuple[str, str]] = []
+        for run_id, attempt_id in candidates:
+            run = get_run(db, run_id)
+            if run is not None and _run_carries_item(run, item_id):
+                checked.append((run_id, attempt_id))
+        candidates = checked
+        if not candidates:
+            return None
     has_ownership = attempt_members.has_ownership_tables(db)
     has_roots = table_exists(db, "attempt_roots")
     has_wrappers = table_exists(db, "attempt_sandbox_wrappers")
@@ -781,6 +896,32 @@ def live_prior_attempt(
         if live_pids:
             return (run_id, attempt_id, tuple(live_pids))
     return None
+
+
+def live_prior_attempt(
+    db: sqlite3.Connection, job: str, table: Mapping[int, Process]
+) -> tuple[str, str, tuple[int, ...]] | None:
+    if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
+        return None
+    return _scan_live_prior(db, job, table)
+
+
+def run_carries_item(db: sqlite3.Connection, job: str, item_id: str) -> bool:
+    if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
+        return False
+    for run_id, _attempt_id in _prior_candidates(db, job):
+        run = get_run(db, run_id)
+        if run is not None and _run_carries_item(run, item_id):
+            return True
+    return False
+
+
+def live_prior_attempt_for_item(
+    db: sqlite3.Connection, job: str, item_id: str, table: Mapping[int, Process]
+) -> tuple[str, str, tuple[int, ...]] | None:
+    if not table_exists(db, "job_run_attempts") or not table_exists(db, "job_runs"):
+        return None
+    return _scan_live_prior(db, job, table, item_id=item_id)
 
 
 def live_prior_reason(prev_run_id: str, prev_attempt_id: str, pids: Sequence[int]) -> str:
@@ -884,7 +1025,7 @@ def recent_fault_runs(db: sqlite3.Connection, since: int) -> list[JobRun]:
     if not table_exists(db, "job_runs"):
         return []
     rows = db.execute(
-        _SELECT_RUNS + " WHERE (state IN ('failed', 'forced', 'missed') OR "
+        _select_runs_sql(db) + " WHERE (state IN ('failed', 'forced', 'missed') OR "
         "end_kind IN ('still_running', 'not_observed', 'refused')) "
         "AND COALESCE(ended_at, created_at) >= ? "
         "ORDER BY created_at, run_id",

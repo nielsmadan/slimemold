@@ -24,13 +24,15 @@ DST_MARGIN_MINUTES = 180
 VALIDATION_EPOCH_MINUTE = int(datetime(2024, 1, 1, tzinfo=UTC).timestamp() // 60)
 ALLOWED_KEYS = frozenset({"level", "project", "priority", "limit", "cron", "trigger"})
 REQUIRED_KEYS = frozenset({"level", "project", "limit"})
-TRIGGER_KEYS = frozenset({"command", "every"})
+TRIGGER_KEYS = frozenset({"command", "every", "at_once"})
+REQUIRED_TRIGGER_KEYS = frozenset({"command", "every"})
 
 
 @dataclass(frozen=True)
 class TriggerConfig:
     command: tuple[str, ...]
     every_minutes: int
+    at_once: int | None = None
 
 
 @dataclass(frozen=True)
@@ -181,9 +183,14 @@ def _positive_int(data: Mapping[str, object], key: str) -> int:
 
 
 def _parse_trigger(raw: object) -> TriggerConfig:
-    if not isinstance(raw, dict) or raw.keys() != TRIGGER_KEYS:
+    raw_table = raw if isinstance(raw, dict) else None
+    if raw_table is None:
         raise ValueError("trigger: expected a table with command and every")
-    command = raw["command"]
+    if unknown := raw_table.keys() - TRIGGER_KEYS:
+        raise ValueError(f"trigger: unknown keys: {', '.join(sorted(unknown))}")
+    if missing := REQUIRED_TRIGGER_KEYS - raw_table.keys():
+        raise ValueError(f"trigger: missing keys: {', '.join(sorted(missing))}")
+    command = raw_table["command"]
     if (
         not isinstance(command, list)
         or not command
@@ -191,8 +198,11 @@ def _parse_trigger(raw: object) -> TriggerConfig:
         or not command[0].strip()
     ):
         raise ValueError("trigger.command: expected a non-empty list of strings")
-    every = _positive_int(raw, "every")
-    return TriggerConfig(tuple(command), every)
+    every = _positive_int(raw_table, "every")
+    at_once: int | None = None
+    if "at_once" in raw_table:
+        at_once = _positive_int(raw_table, "at_once")
+    return TriggerConfig(tuple(command), every, at_once)
 
 
 def _parse_priority(data: Mapping[str, object]) -> Literal["normal", "high"]:
@@ -204,7 +214,7 @@ def _parse_priority(data: Mapping[str, object]) -> Literal["normal", "high"]:
     raise ValueError("priority: expected 'normal' or 'high'")
 
 
-def _load_job(root: Path, folder: Path, agent_names: frozenset[str]) -> JobDefinition | JobError:
+def _load_job(root: Path, folder: Path, agent_names: frozenset[str]) -> JobDefinition | JobError:  # noqa: PLR0912
     name = folder.name
     try:
         validate_job_name(name)
@@ -253,6 +263,11 @@ def _load_job(root: Path, folder: Path, agent_names: frozenset[str]) -> JobDefin
         trigger = _parse_trigger(data["trigger"]) if "trigger" in data else None
         if cron is None and trigger is None:
             raise ValueError("job.toml must configure cron, trigger, or both")
+        if cron is not None and trigger is not None and trigger.at_once is not None:
+            raise ValueError(
+                "cron cannot be combined with at_once: at_once gives each trigger item "
+                "its own run, and a cron job has no items"
+            )
 
         current_path = brief_path
         brief = _read_regular_utf8(brief_path, MAX_BRIEF_BYTES, "brief.md")

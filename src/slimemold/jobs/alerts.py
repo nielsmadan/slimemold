@@ -128,6 +128,10 @@ def trigger_error_key(job: str, error: str) -> str:
     return _error_key("trigger", job, error)
 
 
+def item_error_key(job: str, item_id: str, error: str) -> str:
+    return _error_key("item", f"{job}-{item_id}", error)
+
+
 def availability_error_key(job: str, error: str) -> str:
     return _error_key("avail", job, error)
 
@@ -142,6 +146,10 @@ def definition_error_text(job: str, error: str) -> str:
 
 def trigger_error_text(job: str, error: str) -> str:
     return _error_text(job, "trigger error", error)
+
+
+def item_error_text(job: str, item_id: str, error: str) -> str:
+    return _error_text(job, f"rejected trigger item {item_id}", error)
 
 
 def availability_error_text(job: str, error: str) -> str:
@@ -291,6 +299,43 @@ def deliver_pending(  # noqa: PLR0913
         slots -= 1
     _append_unique(faults, delivered_alerts)
     return slots
+
+
+def emit_item_rejection(  # noqa: PLR0913
+    config_dir: Path,
+    state_dir: Path,
+    *,
+    job: str,
+    item_id: str,
+    error: str,
+    run_id: str,
+    alert_key: str,
+    alert_text: str,
+    inserted: bool,
+    env: Mapping[str, str],
+    alert_command: object = None,
+    now: int | None = None,
+) -> None:
+    if not inserted:
+        return
+    at = int(time.time()) if now is None else now
+    payload: Mapping[str, object] = {
+        "job": job,
+        "status": "error",
+        "item": item_id,
+        "error": error,
+        "run_id": run_id,
+        "at": at,
+    }
+    record_history_event(state_dir, "job-item-error", payload, at=at)
+    emit_immediate(
+        config_dir,
+        state_dir,
+        Alert(alert_key, alert_text, 0),
+        env=env,
+        alert_command=alert_command,
+        error_key=alert_key,
+    )
 
 
 def runner_callbacks(

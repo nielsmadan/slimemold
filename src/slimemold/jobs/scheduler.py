@@ -17,6 +17,7 @@ from slimemold.config.sync import load_settings
 from slimemold.diagnostics.alerts import Alert
 from slimemold.jobs import alerts, definitions, store, triggers
 from slimemold.jobs.definitions import JobDefinition, JobError, TriggerConfig
+from slimemold.jobs.items import separate_items
 from slimemold.jobs.store import JobRun, ScheduleState, TriggerState
 from slimemold.runtime.events import Sink, render
 from slimemold.runtime.leftover_sessions import Generation
@@ -472,6 +473,8 @@ def _spawn_new_run(ctx: _TickContext, run: JobRun, now_int: int) -> dict[str, ob
         "slot_minute": run.slot_minute,
         "at": now_int,
     }
+    if run.item_key:
+        event["item"] = run.item_key
     _emit_sink(ctx.sink, event, recorded=False)
     return event
 
@@ -906,6 +909,134 @@ def _create_trigger_run(
     return _spawn_new_run(ctx, started, now_int)
 
 
+def _create_item_run(  # noqa: PLR0913, PLR0917
+    ctx: _TickContext,
+    job: JobDefinition,
+    trigger: TriggerConfig,
+    item: Mapping[str, object],
+    project: str | None,
+    now_int: int,
+) -> JobRun | None:
+    item_id = str(item["id"])
+    run_id = uuid.uuid4().hex
+    at_once = trigger.at_once
+    if at_once is None:
+        raise ValueError("item runs require a trigger configured with at_once")
+    input_path = store.write_input_file(ctx.base_dir, job.name, run_id, [item])
+    try:
+        with store.job_transaction(ctx.base_dir, initialize=True) as db:
+            started: JobRun | None = None
+            if (
+                len(store.active_runs_for_job(db, job.name, include_result_text=False)) < at_once
+                and store.active_run_for_item(db, job.name, item_id, include_result_text=False)
+                is None
+            ):
+                started = store.create_run(
+                    db,
+                    job=job.name,
+                    source="trigger",
+                    limit_minutes=job.limit_minutes,
+                    created_at=now_int,
+                    slot_minute=None,
+                    state="starting",
+                    input_ids=[item_id],
+                    input_path=str(input_path),
+                    run_id=run_id,
+                    item_key=item_id,
+                    project=project,
+                )
+    except store.JobBusyError:
+        input_path.unlink(missing_ok=True)
+        return None
+    except BaseException:
+        input_path.unlink(missing_ok=True)
+        raise
+    if started is None:
+        input_path.unlink(missing_ok=True)
+        return None
+    return started
+
+
+def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917
+    ctx: _TickContext,
+    job: JobDefinition,
+    trigger: TriggerConfig,
+    items: Sequence[dict[str, object]],
+    now: float,
+    pause_reason: str | None,
+    cached_table: tuple[bool, Mapping[int, Process] | None] | None,
+) -> list[dict[str, object]]:
+    now_int = int(now)
+    at_once = trigger.at_once
+    if at_once is None:
+        raise ValueError("item runs require a trigger configured with at_once")
+    item_ids = [str(item["id"]) for item in items]
+    with store.job_transaction(ctx.base_dir, initialize=True) as db:
+        store.save_trigger_state(db, TriggerState(job.name, now_int, None, None))
+        store.clear_error_alerts(db, "trigger", job.name)
+        handed_over = store.handed_over_items(db, job.name, item_ids)
+        busy = store.busy_item_ids(db, job.name)
+        pending = [item for item in items if str(item["id"]) not in handed_over | busy]
+        accepted, rejected = separate_items(
+            db, job=job.name, limit_minutes=job.limit_minutes, items=pending, now=now_int
+        )
+        room = max(
+            0,
+            at_once - len(store.active_runs_for_job(db, job.name, include_result_text=False)),
+        )
+        chosen: list[tuple[Mapping[str, object], str | None]] = []
+        for item, project in accepted:
+            if len(chosen) >= room:
+                break
+            if (
+                _item_prior_block(db, ctx, job.name, str(item["id"]), cached_table=cached_table)
+                is not None
+            ):
+                continue
+            chosen.append((item, project))
+    for rejection in rejected:
+        alerts.emit_item_rejection(
+            ctx.config_dir,
+            ctx.base_dir,
+            job=job.name,
+            item_id=rejection.item_id,
+            error=rejection.error,
+            run_id=rejection.run_id,
+            alert_key=rejection.alert_key,
+            alert_text=rejection.alert_text,
+            inserted=rejection.inserted,
+            env=ctx.env,
+            alert_command=ctx.alert_command,
+            now=now_int,
+        )
+    if not chosen:
+        return []
+    if pause_reason is not None:
+        blocked: tuple[str, str] | None = ("deferred", pause_reason)
+    else:
+        blocked = ctx.availability(
+            ctx.config_dir, ctx.base_dir, job, now, ctx.env, ctx.account_home
+        )
+        if blocked is None or blocked[0] != "error":
+            _clear_availability_error(ctx, job.name)
+    if blocked is not None:
+        kind, reason = blocked
+        payload: dict[str, object] = {
+            "job": job.name,
+            "status": kind,
+            "reason": reason,
+            "items": len(chosen),
+            "at": now_int,
+        }
+        return [_emit_blocked_event(ctx, "job-trigger", payload)]
+    events: list[dict[str, object]] = []
+    for item, project in chosen:
+        started = _create_item_run(ctx, job, trigger, item, project, now_int)
+        if started is not None:
+            events.append(_spawn_new_run(ctx, started, now_int))
+    return events
+
+
 def _read_trigger_last_checked(base_dir: Path, job_names: Sequence[str]) -> dict[str, int]:
     if not job_names or not (base_dir / dispatch.NAME).exists(follow_symlinks=False):
         return {}
@@ -983,7 +1114,7 @@ def _trigger_precheck(
     now_int: int,
 ) -> tuple[bool, tuple[bool, Mapping[int, Process] | None] | None]:
     last_checked_at = 0
-    active = False
+    blocked = False
     has_prior = False
     if (ctx.base_dir / dispatch.NAME).exists(follow_symlinks=False):
         with store.job_transaction(ctx.base_dir, initialize=False, read_only=True) as db:
@@ -992,20 +1123,47 @@ def _trigger_precheck(
             if now_int - last_checked_at < trigger.every_minutes * 60:
                 return False, None
             if ctx.apply:
-                active = store.active_run(db, job.name, include_result_text=False) is not None
-                has_prior = not active and store.has_prior_attempts(db, job.name)
-    if now_int - last_checked_at < trigger.every_minutes * 60 or active:
+                if trigger.at_once is None:
+                    blocked = store.active_run(db, job.name, include_result_text=False) is not None
+                    has_prior = not blocked and store.has_prior_attempts(db, job.name)
+                else:
+                    active_count = len(
+                        store.active_runs_for_job(db, job.name, include_result_text=False)
+                    )
+                    blocked = active_count >= trigger.at_once
+                    has_prior = store.has_prior_attempts(db, job.name)
+    if now_int - last_checked_at < trigger.every_minutes * 60 or blocked:
         return False, None
     cached_table: tuple[bool, Mapping[int, Process] | None] | None = None
     if ctx.apply and has_prior:
         cached_table = (True, _ctx_proc_table(ctx))
-        with store.job_transaction(ctx.base_dir, initialize=False, read_only=True) as db:
-            if _ctx_prior_block(db, ctx, job.name, cached_table=cached_table) is not None:
-                return False, None
+        if trigger.at_once is None:
+            with store.job_transaction(ctx.base_dir, initialize=False, read_only=True) as db:
+                if _ctx_prior_block(db, ctx, job.name, cached_table=cached_table) is not None:
+                    return False, None
     return True, cached_table
 
 
-def _advance_trigger(  # noqa: PLR0913
+def _item_prior_block(
+    db: sqlite3.Connection,
+    ctx: _TickContext,
+    job_name: str,
+    item_id: str,
+    *,
+    cached_table: tuple[bool, Mapping[int, Process] | None] | None = None,
+) -> str | None:
+    if not store.run_carries_item(db, job_name, item_id):
+        return None
+    table = cached_table[1] if cached_table is not None else _ctx_proc_table(ctx)
+    if table is None:
+        return store.UNVERIFIED_PRIOR_REASON
+    live = store.live_prior_attempt_for_item(db, job_name, item_id, table)
+    if live is not None:
+        return store.live_prior_reason(*live)
+    return None
+
+
+def _advance_trigger(  # noqa: PLR0913, PLR0911
     ctx: _TickContext,
     job: JobDefinition,
     trigger: TriggerConfig,
@@ -1030,6 +1188,8 @@ def _advance_trigger(  # noqa: PLR0913
     items, err_events = _poll_trigger_items(ctx, job, trigger, now_int, timeout_seconds)
     if items is None:
         return err_events
+    if trigger.at_once is not None:
+        return _advance_trigger_at_once(ctx, job, trigger, items, now, pause_reason, cached_table)
 
     item_ids = [str(item["id"]) for item in items]
     with store.job_transaction(ctx.base_dir, initialize=True) as db:
