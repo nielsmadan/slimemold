@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -204,6 +205,21 @@ def test_failed_read_is_atomic(
         assert "list output too large" in output.out
     if mode == "exit":
         assert "list exited with status 7" in output.out
+
+
+def test_a_command_that_exits_before_the_kill_is_reaped(monkeypatch: pytest.MonkeyPatch) -> None:
+    killed = []
+
+    def refused(pid: int, _sig: int) -> None:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        killed.append(pid)
+        raise PermissionError
+
+    monkeypatch.setattr(os, "killpg", refused)
+    with pytest.raises(task_list.ReadError, match="too large"):
+        task_list.output(("/usr/bin/head", "-c", "2000000", "/dev/zero"), os.environ)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(killed[0], os.WNOHANG)
 
 
 def test_failed_dm_and_reroute(tasks: Tasks) -> None:
