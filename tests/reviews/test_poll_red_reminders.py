@@ -1,4 +1,6 @@
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -693,3 +695,63 @@ def test_superseded_red_poll_does_not_send_after_a_newer_green_poll(
     assert world.run() == 0
     assert ran_newer == [0]
     assert world.reminders() == []
+
+
+def test_updates_lock_io_error_does_not_stop_workflow_round_when_reminders_off(
+    world: ReminderWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.set_remind_days(None)
+    world.enable_updates()
+    world.runs_by_repo["o/n"] = (make_run(101, slug="o/n"),)
+    old_lock = alerts_lock
+
+    @contextmanager
+    def lock(path: Path) -> Iterator[None]:
+        if path.name == "updates.lock":
+            raise PermissionError("synthetic updates.lock permission error")
+        with old_lock(path):
+            yield
+
+    monkeypatch.setattr(_cmd_poll, "alerts_lock", lock)
+    assert world.run() == 0
+    assert world.read_calls == [("o/n", "main")]
+    assert any("failing workflows" in text for _, text in world.dms)
+
+
+def test_workflow_read_with_no_saved_result_does_not_remind_from_old_ledger(
+    world: ReminderWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(101, slug="o/n"),)
+    assert world.run() == 0
+    stored = world.read_ledger().items[("workflow-red", "o/n", "10")]
+    world.later(3 * DAY)
+    world.runs_by_repo["o/n"] = (
+        make_run(102, slug="o/n", conclusion="success", created_at="2027-01-18T07:55:00Z"),
+    )
+
+    def cannot_save(path: Path, ledger: poll_workflows.Ledger) -> None:
+        assert path.name == poll_workflows.NAME
+        assert not ledger.repos["o/n"].failing
+        raise PermissionError("synthetic permission error while saving recovered workflows")
+
+    monkeypatch.setattr(poll_workflows, "save", cannot_save)
+    world.read_calls.clear()
+    assert world.run() == 1
+    assert world.read_calls == [("o/n", "main")]
+    assert world.reminders() == []
+    assert world.read_ledger().items[stored.key] == stored
+
+
+def test_actions_success_on_cached_branch_does_not_confirm_current_default_branch(
+    world: ReminderWorld,
+) -> None:
+    world.runs_by_repo["o/n"] = (make_run(101, slug="o/n"),)
+    assert world.run() == 0
+    stored = world.read_ledger().items[("workflow-red", "o/n", "10")]
+    world.later(3 * DAY)
+    world.errors["o/n"] = Unreachable("synthetic repo GraphQL connection failure")
+    world.read_calls.clear()
+    assert world.run() == 0
+    assert world.read_calls == [("o/n", "main")]
+    assert world.reminders() == []
+    assert world.read_ledger().items[stored.key] == stored

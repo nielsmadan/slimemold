@@ -201,13 +201,16 @@ def _observe_updates(
             seen.unknown.add(key)
 
 
-def _observe_workflows(repo: Repo, ctx: ObservationContext, seen: _Seen) -> None:
+def _observe_workflows(
+    repo: Repo, snap: Snapshot | None, ctx: ObservationContext, seen: _Seen
+) -> None:
     read_events = ctx.workflow_read.get(repo.slug, frozenset())
-    if not read_events or ctx.workflows_ledger is None:
+    snap_branch = branch_name(snap.branch) if snap is not None else None
+    if not read_events or ctx.workflows_ledger is None or snap_branch is None:
         seen.unknown_repos.setdefault(repo.slug, set()).add(WORKFLOW_RED)
         return
     state = ctx.workflows_ledger.repos.get(repo.slug)
-    if state is None or state.withheld:
+    if state is None or state.withheld or state.branch != snap_branch:
         seen.unknown_repos.setdefault(repo.slug, set()).add(WORKFLOW_RED)
         return
     for wf in state.failing.values():
@@ -235,7 +238,7 @@ def observe(ctx: ObservationContext) -> View:
         snap = ctx.snapshots.get(repo.slug)
         _observe_red_main(repo, snap, ctx, seen)
         _observe_updates(repo, snap, ctx, assigned, seen)
-        _observe_workflows(repo, ctx, seen)
+        _observe_workflows(repo, snap, ctx, seen)
     return View(
         remind_days=ctx.remind_days,
         watched=frozenset(repo.slug for repo in ctx.settings.repos),

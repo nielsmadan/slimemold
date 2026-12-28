@@ -920,8 +920,12 @@ def workflows_round(
             delivery_failed = _poll_rounds.deliver_workflows(queue, ready, delivery, send_until)
             return failed or delivery_failed
     except BlockingIOError:
+        if read_events is not None:
+            read_events.clear()
         return False
     except (OSError, ValueError) as exc:
+        if read_events is not None:
+            read_events.clear()
         _poll_rounds.update_error(sink, "workflows-error", exc)
         return True
 
@@ -1399,6 +1403,17 @@ def red_reminders_round(  # noqa: PLR0913
         return True
 
 
+def _reserve_updates_lock(locks: contextlib.ExitStack, state_dir: Path, sink: Sink) -> bool:
+    try:
+        locks.enter_context(alerts_lock(state_dir / "updates.lock"))
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        _poll_rounds.update_error(sink, "updates-unread", exc)
+        return False
+    return True
+
+
 def ordinary_round(
     config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
 ) -> tuple[int, bool] | None:
@@ -1432,15 +1447,11 @@ def ordinary_round(
                         saved = None
                         updates_unread = True
                     # Reserve the update turn in survey order, then release poll.lock before work.
-                    if saved is not None:
-                        try:
-                            locks.enter_context(alerts_lock(paths.state_dir / "updates.lock"))
-                            have_updates_lock = True
-                        except BlockingIOError:
-                            have_updates_lock = False
-                            updates_unread = True
-                    else:
-                        have_updates_lock = False
+                    have_updates_lock = saved is not None and _reserve_updates_lock(
+                        locks, paths.state_dir, sink
+                    )
+                    if not have_updates_lock:
+                        updates_unread = True
             except BlockingIOError:
                 sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
                 return None
