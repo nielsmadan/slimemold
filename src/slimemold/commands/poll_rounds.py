@@ -26,6 +26,7 @@ from slimemold.reviews import (
     poll_idle,
     poll_memory,
     poll_ready,
+    poll_red_reminders,
     poll_stale,
     poll_stalled,
     poll_tasks,
@@ -624,8 +625,54 @@ def deliver_workflows(
     return deliver_queue(queue, send, delivery, deadline, "workflows-send-error")
 
 
+@dataclass
+class RedReminderQueue:
+    path: Path
+    ledger: poll_red_reminders.Ledger
+    sink: Sink
+
+    def keep(self, current: poll_red_reminders.Ledger) -> None:
+        if current == self.ledger:
+            return
+        triggers = {n.trigger_id for n in current.pending}
+        gone = [n for n in self.ledger.pending if n.trigger_id not in triggers]
+        poll_red_reminders.save(self.path, current)
+        self.ledger = current
+        for n in gone:
+            self.sink.write(stamp(poll_memory.withdrawn(n), time.time()))
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        now = int(time.time())
+        self.ledger = poll_red_reminders.settled(self.ledger, pending, finished, now)
+        poll_red_reminders.save(self.path, self.ledger)
+
+
+def deliver_red_reminders(  # noqa: PLR0913
+    queue: RedReminderQueue,
+    view: poll_red_reminders.View | None,
+    ready: Sequence[Notice],
+    delivery: _common.PollDelivery,
+    *,
+    deadline: float,
+    now: int,
+) -> bool:
+    def send(posting: Posting) -> None:
+        if view is None:
+            return
+        agents = dict.fromkeys(n.to for n in ready if n.to is not None)
+        for agent in posting.available(agents, lambda name: name):
+            due = [n for n in ready if n in posting.pending and n.to == agent]
+            if not due:
+                continue
+            mine, waiting = notice_batch(due, agent)
+            text = poll_red_reminders.body(queue.ledger, view, mine, now, waiting)
+            posting.post(Letter(agent, mine, text))
+
+    return deliver_queue(queue, send, delivery, deadline, "red-reminders-send-error")
+
+
 def deliver_queue(
-    queue: "IdleQueue | StaleQueue | OwnerQueue | WorkflowQueue",
+    queue: "IdleQueue | StaleQueue | OwnerQueue | WorkflowQueue | RedReminderQueue",
     send: Callable[[Posting], None],
     delivery: _common.PollDelivery,
     deadline: float,

@@ -171,7 +171,7 @@ def _evaluate_workflow(  # noqa: PLR0913
     )
 
 
-def _skipped_events(events: Sequence[str] | frozenset[str]) -> frozenset[str]:
+def skipped_events(events: Sequence[str] | frozenset[str]) -> frozenset[str]:
     skipped = set(events)
     if skipped & {"schedule", "workflow_dispatch"}:
         skipped.update(("schedule", "workflow_dispatch"))
@@ -188,13 +188,13 @@ def evaluate_repo(  # noqa: PLR0913
     assigned: Mapping[tuple[str, str], Sequence[str]] = {},
     failed_events: Sequence[str] = (),
 ) -> RepoState:
-    skipped_events = _skipped_events(failed_events)
+    skipped = skipped_events(failed_events)
     relevant = [
         run
         for run in runs
         if run.head_branch == branch
         and run.event in WATCHED_EVENTS
-        and run.event not in skipped_events
+        and run.event not in skipped
         and run.status == "completed"
         and run.conclusion is not None
     ]
@@ -223,7 +223,7 @@ def evaluate_repo(  # noqa: PLR0913
     for key, prev in prev_failing.items():
         if key in grouped or is_ignored(repo, prev.name, prev.path):
             continue
-        if prev.event not in skipped_events and _expired(prev.last_failed_at, now):
+        if prev.event not in skipped and _expired(prev.last_failed_at, now):
             continue
         recipient = recipient_for(repo, key, (prev.recipient, *assigned.get((repo.slug, key), ())))
         next_failing[key] = replace(prev, recipient=recipient)
@@ -294,7 +294,7 @@ def prune_ledger(
                 checked_at=0, branch=live_branch, withheld=state.withheld, failing={}
             )
             continue
-        skipped = _skipped_events(unread_events.get(repo_slug, frozenset()))
+        skipped = skipped_events(unread_events.get(repo_slug, frozenset()))
         failing = {
             key: replace(
                 wf,

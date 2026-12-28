@@ -29,6 +29,7 @@ from slimemold.reviews import claims as pull_claims
 from slimemold.reviews import (
     github,
     poll_memory,
+    poll_red_reminders,
     poll_updates,
     poll_worker,
     poll_workflows,
@@ -66,6 +67,7 @@ from slimemold.reviews.poll import (
 from slimemold.reviews.poll import Repo as PollRepo
 from slimemold.reviews.poll import Settings as PollSettings
 from slimemold.reviews.poll import load_settings as load_poll
+from slimemold.reviews.poll_delivery import batch as notice_batch
 from slimemold.reviews.poll_memory import Reader, advance
 from slimemold.runtime.events import STDOUT, Sink, printable, stamp
 from slimemold.scheduler.clock_io import (
@@ -333,15 +335,34 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             if (event := poll_updates.event_for(item, repo, assigned))
         )
     try:
+        wf_evaluated: dict[str, poll_workflows.RepoState] = {}
+        wf_unread: dict[str, frozenset[str]] = {}
         workflow_lines, workflows_failed = preview_workflows(
-            settings, read, state, deadline, int(now)
+            settings, read, state, deadline, int(now), observed=(wf_evaluated, wf_unread)
+        )
+    except (OSError, ValueError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
+        return 1
+    try:
+        reminder_lines, reminders_failed = preview_red_reminders(
+            config,
+            settings,
+            read,
+            state,
+            int(now),
+            memory=memory,
+            claims=claims,
+            bots=bots,
+            recipients=recipients,
+            wf_evaluated=wf_evaluated,
+            wf_unread=wf_unread,
         )
     except (OSError, ValueError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
         return 1
     if finding_targets is None:
         STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
-    for line in (*diagnostics, *lines, *waiting, *workflow_lines):
+    for line in (*diagnostics, *lines, *waiting, *workflow_lines, *reminder_lines):
         STDOUT.write(stamp(line, now))
     idle_failed = _poll_rounds.preview_idle(config, paths, recipients, deadline)
     _poll_rounds.task_preview(
@@ -351,7 +372,14 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
     owners_failed = _poll_rounds.preview_owners(
         config, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
-    return int(failed or workflows_failed or idle_failed or stale_failed or owners_failed)
+    return int(
+        failed
+        or workflows_failed
+        or reminders_failed
+        or idle_failed
+        or stale_failed
+        or owners_failed
+    )
 
 
 def run_poll_job(
@@ -505,32 +533,49 @@ def _read_workflow_runs(repo: PollRepo, branch: str, deadline: float) -> Workflo
     return fetch_workflow_runs(repo.slug, branch, token)
 
 
-def preview_workflows(
+def _mark_wf_unread(
+    observed: tuple[dict[str, poll_workflows.RepoState], dict[str, frozenset[str]]] | None,
+    slug: str,
+    events: frozenset[str] = poll_workflows.WATCHED_EVENTS,
+) -> None:
+    if observed is not None:
+        observed[1][slug] = events
+
+
+def preview_workflows(  # noqa: PLR0913
     settings: PollSettings,
     snapshots: Mapping[str, Snapshot],
     state: Path,
     deadline: float,
     now: int,
+    *,
+    observed: tuple[dict[str, poll_workflows.RepoState], dict[str, frozenset[str]]] | None = None,
 ) -> tuple[list[dict[str, object]], bool]:
     previous = poll_workflows.load(state / poll_workflows.NAME)
     assigned = poll_workflows.pending_assignments(previous.pending)
     lines: list[dict[str, object]] = []
     failed = False
-    for repo in settings.repos:
+    if observed is not None:
+        observed[0].update(previous.repos)
+    for index, repo in enumerate(settings.repos):
         snap = snapshots.get(repo.slug)
         branch = _poll_model.branch_name(snap.branch) if snap else None
         if not branch:
             continue
         if time.monotonic() >= deadline:
+            _mark_wf_unread(observed, repo.slug)
             lines.append({"event": "poll", "status": "workflows-skipped", "repo": repo.slug})
             continue
         try:
             result = _read_workflow_runs(repo, branch, deadline)
         except ActionsWithheld:
+            _mark_wf_unread(observed, repo.slug)
             failed = True
             lines.append(poll_workflows.withheld_line(repo.slug))
             continue
         except RateLimited as exc:
+            for skipped_repo in settings.repos[index:]:
+                _mark_wf_unread(observed, skipped_repo.slug)
             lines.append(
                 {
                     "event": "poll",
@@ -541,6 +586,7 @@ def preview_workflows(
             )
             break
         except Unreachable as exc:
+            _mark_wf_unread(observed, repo.slug)
             lines.append(
                 {
                     "event": "poll",
@@ -551,6 +597,7 @@ def preview_workflows(
             )
             continue
         except ValueError as exc:
+            _mark_wf_unread(observed, repo.slug)
             failed = True
             lines.append(
                 {
@@ -562,6 +609,7 @@ def preview_workflows(
             )
             continue
         if result.failed_events:
+            _mark_wf_unread(observed, repo.slug, frozenset(result.failed_events))
             lines.append(
                 {
                     "event": "poll",
@@ -580,6 +628,8 @@ def preview_workflows(
             assigned=assigned,
             failed_events=result.failed_events,
         )
+        if observed is not None:
+            observed[0][repo.slug] = evaluated
         written = {(n.repo, n.mark) for n in previous.pending if n.message is not None}
         lines.extend(
             poll_workflows.describe(repo.slug, wf)
@@ -587,6 +637,93 @@ def preview_workflows(
             if not wf.told and (repo.slug, wf.mark) not in written
         )
     return lines, failed
+
+
+def preview_red_reminders(  # noqa: PLR0913
+    config: Path,
+    settings: PollSettings,
+    snapshots: Mapping[str, Snapshot],
+    state: Path,
+    now: int,
+    *,
+    memory: poll_memory.Memory | None,
+    claims: poll_memory.Claims,
+    bots: updates.Settings | None,
+    recipients: frozenset[str] | None,
+    wf_evaluated: Mapping[str, poll_workflows.RepoState],
+    wf_unread: Mapping[str, frozenset[str]],
+) -> tuple[list[dict[str, object]], bool]:
+    remind_days = poll_red_reminders.load_remind_days(config.with_name(poll_red_reminders.CONFIG))
+    if remind_days is None:
+        return [], False
+    ledger = poll_red_reminders.load(state / poll_red_reminders.NAME)
+    updates_ledger = poll_updates.load(state / poll_updates.NAME) if bots and bots.notify else None
+    wf_previous = poll_workflows.load(state / poll_workflows.NAME)
+    wf_ledger = replace(wf_previous, repos=dict(wf_evaluated))
+    resolved: dict[str, Snapshot] = {}
+    for repo in settings.repos:
+        snap = snapshots.get(repo.slug)
+        if snap is None:
+            continue
+        remembered = (
+            memory.repos[repo.slug].cancelled
+            if memory and repo.slug in memory.repos
+            else frozenset()
+        )
+        resolved[repo.slug] = resolve_cancelled(snap, remembered)[0]
+    red_main_active = frozenset(
+        (n.repo, n.mark) for n in (memory.pending if memory else ()) if n.kind == "red-main"
+    )
+    update_red_active = frozenset(
+        (n.repo, n.number, n.mark)
+        for n in (updates_ledger.pending if updates_ledger else ())
+        if n.kind == poll_updates.RED and n.number is not None
+    )
+    workflow_active = frozenset(
+        (n.repo, n.mark) for n in wf_ledger.pending if n.kind == poll_workflows.KIND
+    )
+    ctx = poll_red_reminders.ObservationContext(
+        settings=settings,
+        remind_days=remind_days,
+        snapshots=resolved,
+        memory=memory,
+        claims=claims,
+        bots=bots,
+        updates_ledger=updates_ledger,
+        workflows_ledger=wf_ledger,
+        red_main_active=red_main_active,
+        update_red_active=update_red_active,
+        workflow_active=workflow_active,
+        workflow_unread=wf_unread,
+    )
+    view = poll_red_reminders.observe(ctx)
+    current, ready = poll_red_reminders.advance(ledger, view, now)
+    lines: list[dict[str, object]] = []
+    for agent in dict.fromkeys(n.to or "" for n in ready):
+        mine, waiting = notice_batch(ready, agent)
+        triggers = [n.trigger_id for n in mine]
+        if recipients is not None and agent not in recipients:
+            lines.append(
+                {
+                    "event": "poll",
+                    "kind": poll_red_reminders.KIND,
+                    "status": "recipient-removed",
+                    "target": agent,
+                    "triggers": triggers,
+                }
+            )
+            continue
+        lines.append(
+            {
+                "event": "poll",
+                "kind": poll_red_reminders.KIND,
+                "status": "preview",
+                "to": [agent],
+                "text": poll_red_reminders.body(current, view, mine, now, waiting),
+                "triggers": triggers,
+            }
+        )
+    return lines, False
 
 
 def _refresh_workflow_repos(
@@ -690,11 +827,19 @@ def _refresh_workflow_repos(
     return repos, unread_events, failed
 
 
+class _WorkflowTrace:
+    def __init__(self) -> None:
+        self.unread: dict[str, frozenset[str]] = {}
+        self.ledger_unread: bool = False
+
+
 def workflows_round(
     delivery: _common.PollDelivery,
     snapshots: Mapping[str, Snapshot],
     sink: Sink,
     deadline: float,
+    *,
+    trace: _WorkflowTrace | None = None,
 ) -> bool:
     state = delivery.paths.state_dir
     path = state / poll_workflows.NAME
@@ -704,6 +849,8 @@ def workflows_round(
             try:
                 ledger = poll_workflows.load(path)
             except (OSError, ValueError) as exc:
+                if trace is not None:
+                    trace.ledger_unread = True
                 _poll_rounds.update_error(sink, "workflows-unread", exc)
                 return True
             now = int(time.time())
@@ -717,6 +864,8 @@ def workflows_round(
             repos, unread_events, failed = _refresh_workflow_repos(
                 ledger, due, sink, read_until, now
             )
+            if trace is not None:
+                trace.unread.update(unread_events)
             refreshed = replace(ledger, repos=repos)
             current, ready = poll_workflows.advance(
                 refreshed,
@@ -732,8 +881,12 @@ def workflows_round(
             delivery_failed = _poll_rounds.deliver_workflows(queue, ready, delivery, send_until)
             return failed or delivery_failed
     except BlockingIOError:
+        if trace is not None:
+            trace.ledger_unread = True
         return False
     except (OSError, ValueError) as exc:
+        if trace is not None:
+            trace.ledger_unread = True
         _poll_rounds.update_error(sink, "workflows-error", exc)
         return True
 
@@ -1056,11 +1209,147 @@ def clean_waiting_snoozes(path: Path, stored: waiting.Stored, now: int, sink: Si
         )
 
 
+def _newly_told_workflows(
+    wf_before: poll_workflows.Ledger | None, wf_after: poll_workflows.Ledger | None
+) -> frozenset[tuple[str, str]]:
+    if wf_after is None:
+        return frozenset()
+    active: set[tuple[str, str]] = {
+        (n.repo, n.mark) for n in wf_after.pending if n.kind == poll_workflows.KIND
+    }
+    for repo_slug, repo_state in wf_after.repos.items():
+        prev_state = wf_before.repos.get(repo_slug) if wf_before else None
+        for key, wf in repo_state.failing.items():
+            prev_wf = prev_state.failing.get(key) if prev_state else None
+            if wf.told and not (prev_wf is not None and prev_wf.told and prev_wf.mark == wf.mark):
+                active.add((repo_slug, wf.mark))
+    return frozenset(active)
+
+
+def _reminder_context(  # noqa: PLR0913
+    config: Path,
+    delivery: _common.PollDelivery,
+    snapshots: Mapping[str, Snapshot],
+    remind_days: int,
+    *,
+    red_main_active: frozenset[tuple[str, str]],
+    update_red_active: frozenset[tuple[str, int, str]],
+    updates_unread: bool,
+    wf_before: poll_workflows.Ledger | None,
+    workflow_unread: Mapping[str, frozenset[str]],
+    workflows_ledger_unread: bool,
+) -> poll_red_reminders.ObservationContext:
+    state = delivery.paths.state_dir
+    memory = poll_memory.load(state / poll_memory.NAME)
+    claims = pull_claims.load(state / pull_claims.NAME)
+    bots: updates.Settings | None = None
+    updates_ledger: poll_updates.Ledger | None = None
+    try:
+        bots = updates.load_settings(config.with_name(updates.NAME))
+        if bots and bots.notify and not updates_unread:
+            updates_ledger = poll_updates.load(state / poll_updates.NAME)
+    except (OSError, ValueError):
+        updates_unread = True
+    workflows_ledger: poll_workflows.Ledger | None = None
+    workflows_unread = workflows_ledger_unread
+    if not workflows_unread:
+        try:
+            workflows_ledger = poll_workflows.load(state / poll_workflows.NAME)
+        except (OSError, ValueError):
+            workflows_unread = True
+    all_red_main = red_main_active | frozenset(
+        (n.repo, n.mark) for n in (memory.pending if memory else ()) if n.kind == "red-main"
+    )
+    all_updates = update_red_active | frozenset(
+        (n.repo, n.number, n.mark)
+        for n in (updates_ledger.pending if updates_ledger else ())
+        if n.kind == poll_updates.RED and n.number is not None
+    )
+    return poll_red_reminders.ObservationContext(
+        settings=delivery.settings,
+        remind_days=remind_days,
+        snapshots=snapshots,
+        memory=memory,
+        claims=claims,
+        bots=bots,
+        updates_ledger=updates_ledger,
+        workflows_ledger=workflows_ledger,
+        red_main_active=all_red_main,
+        update_red_active=all_updates,
+        workflow_active=_newly_told_workflows(wf_before, workflows_ledger),
+        workflow_unread=workflow_unread,
+        updates_unread=updates_unread,
+        workflows_unread=workflows_unread,
+    )
+
+
+def red_reminders_round(  # noqa: PLR0913
+    config: Path,
+    delivery: _common.PollDelivery,
+    snapshots: Mapping[str, Snapshot],
+    sink: Sink,
+    deadline: float,
+    *,
+    red_main_active: frozenset[tuple[str, str]],
+    update_red_active: frozenset[tuple[str, int, str]],
+    updates_unread: bool,
+    wf_before: poll_workflows.Ledger | None,
+    workflow_unread: Mapping[str, frozenset[str]],
+    workflows_ledger_unread: bool,
+) -> bool:
+    state = delivery.paths.state_dir
+    path = state / poll_red_reminders.NAME
+    switch = config.with_name(poll_red_reminders.CONFIG)
+    send_until = deadline + _poll_rounds.POLL_SEND_SECONDS - poll_red_reminders.DEADLINE_RESERVE
+    try:
+        remind_days = poll_red_reminders.load_remind_days(switch)
+        if remind_days is None:
+            if not poll_red_reminders.awaits_receipt(path):
+                return False
+            with alerts_lock(state / poll_red_reminders.LOCK):
+                queue = _poll_rounds.RedReminderQueue(path, poll_red_reminders.load(path), sink)
+                return _poll_rounds.deliver_red_reminders(
+                    queue, None, (), delivery, deadline=send_until, now=int(time.time())
+                )
+        ctx = _reminder_context(
+            config,
+            delivery,
+            snapshots,
+            remind_days,
+            red_main_active=red_main_active,
+            update_red_active=update_red_active,
+            updates_unread=updates_unread,
+            wf_before=wf_before,
+            workflow_unread=workflow_unread,
+            workflows_ledger_unread=workflows_ledger_unread,
+        )
+        with alerts_lock(state / poll_red_reminders.LOCK):
+            ledger = poll_red_reminders.load(path)
+            now = int(time.time())
+            view = poll_red_reminders.observe(ctx)
+            current, ready = poll_red_reminders.advance(ledger, view, now)
+            queue = _poll_rounds.RedReminderQueue(path, ledger, sink)
+            queue.keep(current)
+            if not ready and not queue.ledger.pending:
+                return False
+            return _poll_rounds.deliver_red_reminders(
+                queue, view, ready, delivery, deadline=send_until, now=now
+            )
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "red-reminders-error", exc)
+        return True
+
+
 def ordinary_round(
     config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
 ) -> tuple[int, bool] | None:
     paths = delivery.paths
     failed = False
+    red_main_active: set[tuple[str, str]] = set()
+    update_red_active: set[tuple[str, int, str]] = set()
+    updates_unread = False
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
@@ -1068,7 +1357,10 @@ def ordinary_round(
                     paths.state_dir / poll_memory.CANCELLED_NAME
                 )
                 code, snapshots, listed = poll_once(
-                    delivery, sink, config.with_name(reviewed_merges.CONFIG)
+                    delivery,
+                    sink,
+                    config.with_name(reviewed_merges.CONFIG),
+                    red_main_active=red_main_active,
                 )
                 # Reserve the update turn in survey order, then release poll.lock before any work.
                 try:
@@ -1079,9 +1371,11 @@ def ordinary_round(
                     saved = os.fstat(memory_file.fileno())
                 except BlockingIOError:
                     saved = None
+                    updates_unread = True
                 except OSError as exc:
                     _poll_rounds.update_error(sink, "updates-unread", exc)
                     saved = None
+                    updates_unread = True
         except BlockingIOError:
             sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
             return None
@@ -1091,13 +1385,43 @@ def ordinary_round(
                     delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
                 )
                 failed = update_round(
-                    config, updates_delivery, snapshots, sink, deadline, cancelled=before_cancelled
+                    config,
+                    updates_delivery,
+                    snapshots,
+                    sink,
+                    deadline,
+                    cancelled=before_cancelled,
+                    update_red_active=update_red_active,
                 )
             except (OSError, ValueError) as exc:
                 _poll_rounds.update_error(sink, "update-notices-error", exc)
                 failed = True
-    workflows_failed = workflows_round(delivery, snapshots, sink, deadline)
-    return int(bool(code) or failed or workflows_failed), listed
+                updates_unread = True
+    reminders_on = config.with_name(poll_red_reminders.CONFIG).exists()
+    wf_before: poll_workflows.Ledger | None = None
+    if reminders_on:
+        with contextlib.suppress(OSError, ValueError):
+            wf_before = poll_workflows.load(paths.state_dir / poll_workflows.NAME)
+    wf_trace = _WorkflowTrace() if reminders_on else None
+    workflows_failed = (
+        workflows_round(delivery, snapshots, sink, deadline, trace=wf_trace)
+        if wf_trace is not None
+        else workflows_round(delivery, snapshots, sink, deadline)
+    )
+    reminders_failed = red_reminders_round(
+        config,
+        delivery,
+        snapshots,
+        sink,
+        deadline,
+        red_main_active=frozenset(red_main_active),
+        update_red_active=frozenset(update_red_active),
+        updates_unread=updates_unread,
+        wf_before=wf_before,
+        workflow_unread=wf_trace.unread if wf_trace is not None else {},
+        workflows_ledger_unread=wf_trace.ledger_unread if wf_trace is not None else False,
+    )
+    return int(bool(code) or failed or workflows_failed or reminders_failed), listed
 
 
 def refresh_updates(  # noqa: PLR0913
@@ -1150,6 +1474,7 @@ def update_round(  # noqa: PLR0913
     deadline: float,
     *,
     cancelled: Mapping[str, frozenset[str]] | None = None,
+    update_red_active: set[tuple[str, int, str]] | None = None,
 ) -> bool:
     config = poll_config.with_name(updates.NAME)
     path = delivery.paths.state_dir / poll_updates.NAME
@@ -1191,11 +1516,21 @@ def update_round(  # noqa: PLR0913
             sink.write(stamp(poll_memory.withdrawn(notice), time.time()))
     if ledger != saved:
         poll_updates.save(path, ledger)
+    if update_red_active is not None:
+        update_red_active.update(
+            (n.repo, n.number, n.mark)
+            for n in (*ready, *ledger.pending)
+            if n.kind == poll_updates.RED and n.number is not None
+        )
     return _poll_rounds.deliver_updates(ledger, ready, delivery, sink, send_until)
 
 
 def poll_once(
-    delivery: _common.PollDelivery, sink: Sink, review_config: Path
+    delivery: _common.PollDelivery,
+    sink: Sink,
+    review_config: Path,
+    *,
+    red_main_active: set[tuple[str, str]] | None = None,
 ) -> tuple[int, Mapping[str, Snapshot], bool]:
     now = time.time()
     state = delivery.paths.state_dir
@@ -1239,6 +1574,10 @@ def poll_once(
     memory, delivery_failed = _poll_rounds.deliver_poll(
         replace(delivery, recovered=recovered), found.memory, found.ready, sink, branches
     )
+    if red_main_active is not None:
+        red_main_active.update(
+            (n.repo, n.mark) for n in (*found.ready, *memory.pending) if n.kind == "red-main"
+        )
     poll_memory.save(state / poll_memory.NAME, memory)
     path = state / reviewed_merges.LIST
     try:
