@@ -9,6 +9,8 @@ from typing import TypedDict
 from slimemold.reviews import reviewed_merges
 from slimemold.reviews.poll import (
     FAILED,
+    UNKNOWN,
+    UNREAD,
     WITHHELD,
     Closed,
     Listed,
@@ -112,7 +114,7 @@ def waiting_for(
         (bool(finding) and changes_on_head(settings, pull), Waiting("author", finding)),
         (agent is None, Waiting("nobody", None)),
         (review_due(settings, repo, pull, seen), Waiting("reviewer", reviewer)),
-        (pull.checks in (*RUNNING, WITHHELD), Waiting("checks", None)),
+        (pull.checks in (*RUNNING, *UNKNOWN), Waiting("checks", None)),
     )
     ready = (
         not pull.draft
@@ -152,7 +154,9 @@ def linked_pull(link: str | None) -> str | None:
 def checks(state: str | None) -> str:
     if state in FAILED:
         return "failing"
-    return {"SUCCESS": "passing", None: "none", WITHHELD: "unknown"}.get(state, "running")
+    return {"SUCCESS": "passing", None: "none", WITHHELD: "unknown", UNREAD: "unknown"}.get(
+        state, "running"
+    )
 
 
 def reviewed(body: str | None, label: str | None) -> tuple[Answers, str | None, str | None]:

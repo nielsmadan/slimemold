@@ -2,10 +2,12 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from slimemold.reviews.poll import (
+    UNREAD,
     WITHHELD,
     Known,
     Merge,
@@ -774,9 +776,12 @@ def test_an_undelivered_notice_comes_back_when_its_cause_returns(settings: Setti
     assert kinds({}, main_red, {}, main_red) == [[], ["red-main"], [], ["red-main"]]
 
 
-def test_a_repo_whose_merges_were_cut_is_read_first_next_time(settings: Settings) -> None:
+@pytest.mark.parametrize("unfinished", [{"merges_cut": True}, {"main_checks": UNREAD}])
+def test_a_repo_that_was_not_read_to_the_end_is_read_first_next_time(
+    settings: Settings, unfinished: dict[str, Any]
+) -> None:
     first = rounds(settings, {}).memory
-    cut = step(settings, first, {"o/guarded": replace(snap(), merges_cut=True)})
+    cut = step(settings, first, {"o/guarded": replace(snap(), **unfinished)})
     assert cut.memory.resume == "o/guarded"
     asked: list[str] = []
 

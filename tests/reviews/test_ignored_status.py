@@ -12,7 +12,15 @@ from reviews.test_poll_send import CONFIG
 from reviews.test_poll_withheld import LATER, NEW, OLD, PRIVATE, Hub, Open, answer, told
 from slimemold.commands import poll as _cmd_poll
 from slimemold.reviews import github
-from slimemold.reviews.poll import Checks, CommitStatus, judged_without, parse_settings
+from slimemold.reviews.poll import (
+    UNREAD,
+    Checks,
+    CommitStatus,
+    Snapshot,
+    judged_without,
+    parse_settings,
+)
+from slimemold.scheduler.clock_io import ServiceError
 
 HELD = CommitStatus("acme-host", "Deployment was held")
 OTHER_TEXT = CommitStatus("acme-host", "Build failed")
@@ -194,11 +202,18 @@ def test_an_answer_about_another_commit_stays_red() -> None:
     assert unread == ("unexpected answer from GitHub: statuses are for another commit",) * 2
 
 
-def test_a_read_past_the_deadline_is_not_started() -> None:
+def test_a_read_past_the_deadline_is_not_started_and_leaves_the_checks_unread() -> None:
     remote = Remote(red_both(), {})
     found = github.fetch("o/n", "t", remote, expired=lambda: True, ignored=HELD)
-    assert (found.main_checks, found.status_unread) == ("FAILURE", ("out of time",) * 2)
+    assert (found.main_checks, found.pulls[0].checks) == (UNREAD, UNREAD)
+    assert found.status_unread == ("out of time",) * 2
     assert remote.asked == [[]]
+
+
+def test_running_out_of_time_leaves_a_commit_that_passed_alone() -> None:
+    remote = Remote(answer(NEW, "SUCCESS", (Open(7, OLD, "FAILURE"),)), {})
+    found = github.fetch("o/n", "t", remote, expired=lambda: True, ignored=HELD)
+    assert (found.main_checks, found.pulls[0].checks) == ("SUCCESS", UNREAD)
 
 
 @pytest.mark.parametrize(
@@ -331,6 +346,120 @@ def test_a_refused_read_reports_red_as_before_and_says_so(
     assert unread_rows(rows) == [("o/n", 2, "GitHub refused the query with HTTP 403")]
     assert told(rows) == {("red", 7, "lead"), ("red-main", None, "lead")}
     assert site.alerts == []
+
+
+def out_of_time(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    def late(slug: str, token: str, **options: Any) -> Snapshot:
+        options["expired"] = lambda: True
+        return github.fetch(slug, token, site.send_reply, **options)
+
+    monkeypatch.setattr(_cmd_poll, "fetch", late)
+
+
+def in_time(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_cmd_poll, "fetch", partial(github.fetch, send=site.send_reply))
+
+
+def resumes_at(site: Site) -> object:
+    return json.loads((site.state / "poll.json").read_text())["resume"]
+
+
+def test_a_commit_there_was_no_time_to_judge_is_unknown_and_read_first_next_time(
+    site: Site, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_then(site, capsys)
+    out_of_time(site, monkeypatch)
+    code, rows = site.round(capsys)
+    assert (code, unread_rows(rows), told(rows)) == (0, [("o/n", 2, "out of time")], set())
+    assert (site.dms, site.alerts, resumes_at(site)) == ([], [], "o/n")
+    assert site.pulls_json(capsys)[0]["checks"] == "unknown"
+
+    in_time(site, monkeypatch)
+    site.remote.commits = {NEW: Commit(runs={"FAILURE": 1}), OLD: Commit(runs={"SUCCESS": 1})}
+    code, rows = site.round(capsys)
+    assert (code, resumes_at(site)) == (0, None)
+    assert told(rows) == {("red-main", None, "lead"), ("maintainer", 7, "alerts")}
+    assert [key for _, key, _ in site.alerts] == ["n-pr-7-review"]
+
+
+def test_running_out_of_time_does_not_repeat_a_red_already_told(
+    site: Site, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_then(site, capsys)
+    site.remote.commits = {NEW: Commit(runs={"FAILURE": 1}), OLD: Commit(runs={"FAILURE": 1})}
+    assert told(site.round(capsys)[1]) == {("red", 7, "lead"), ("red-main", None, "lead")}
+    out_of_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+    in_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+
+
+def test_queued_red_notices_wait_while_there_is_no_time_to_judge_the_commits(
+    site: Site, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending_then(site, capsys)
+    site.remote.commits = {NEW: Commit(runs={"FAILURE": 1}), OLD: Commit(runs={"FAILURE": 1})}
+    site.refuse = ServiceError("down")
+    site.round(capsys)
+    site.refuse = None
+    out_of_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+    assert {n.kind for n in site.memory().pending} == {"red", "red-main"}
+    in_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == {("red", 7, "lead"), ("red-main", None, "lead")}
+
+
+def test_a_review_is_asked_for_once_there_was_time_to_judge_the_commit(
+    site: Site, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.config.write_text(CONFIG + SETTING)
+    site.reply = answer(OLD, "SUCCESS", ())
+    site.round(capsys)
+    site.reply = answer(OLD, "SUCCESS", (Open(7, NEW, "FAILURE"),))
+    out_of_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+    in_time(site, monkeypatch)
+    site.remote.commits = {NEW: Commit(runs={"SUCCESS": 1})}
+    assert told(site.round(capsys)[1]) == {("review", 7, "enki")}
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_cancelled_commit_is_remembered_while_there_is_no_time_to_judge_it(
+    site: Site,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+) -> None:
+    pending_then(site, capsys)
+    site.remote.commits = {NEW: Commit(runs={"CANCELLED": 1}), OLD: Commit(runs={"CANCELLED": 1})}
+    assert told(site.round(capsys)[1]) == set()
+    if queued:
+        site.refuse = ServiceError("down")
+        site.round(capsys)
+        site.refuse = None
+        assert {n.kind for n in site.memory().pending} == {"red", "red-main"}
+    out_of_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+    in_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == {("red", 7, "lead"), ("red-main", None, "lead")}
+
+
+def test_a_queued_review_request_waits_while_there_is_no_time_to_judge_the_commit(
+    site: Site, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site.config.write_text(CONFIG + SETTING)
+    site.reply = answer(OLD, "SUCCESS", ())
+    site.round(capsys)
+    site.reply = answer(OLD, "SUCCESS", (Open(7, NEW, "FAILURE"),))
+    site.remote.commits = {NEW: Commit(runs={"SUCCESS": 1})}
+    site.refuse = ServiceError("down")
+    site.round(capsys)
+    site.refuse = None
+    out_of_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == set()
+    assert [n.kind for n in site.memory().pending] == ["review"]
+    in_time(site, monkeypatch)
+    assert told(site.round(capsys)[1]) == {("review", 7, "enki")}
 
 
 def test_the_preview_says_what_could_not_be_read(

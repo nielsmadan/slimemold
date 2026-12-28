@@ -320,7 +320,7 @@ def surveyed(
             done.lines.append(withheld)
         if (unread := status_unread_line(repo, snapshot)) is not None:
             done.lines.append(unread)
-        if snapshot.merges_cut:
+        if snapshot.merges_cut or snapshot.out_of_time:
             done.resume = done.resume or repo.slug
         if before is None:
             done.line("baseline", repo)
