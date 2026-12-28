@@ -160,15 +160,35 @@ def full(items: Mapping[str, pace.Standing], now: float) -> dict[str, int]:
     }
 
 
+def uncovered(
+    full: Mapping[str, int],
+    items: Mapping[str, pace.Standing],
+    recorded: Mapping[str, int],
+) -> dict[str, int]:
+    return {
+        name: reset
+        for name, reset in full.items()
+        if (item := items.get(name)) is None
+        or item.complete
+        or (prior := recorded.get(name)) is None
+        or reset > prior
+    }
+
+
 def hold_until(directory: Path, state_dir: Path, provider: str, now: float) -> int | None:
     settings = pace_config.load_settings(directory / pace_config.CONFIG)
     if settings is None or settings.move is None:
         return None
     items = pace.standings(state_dir, settings, now)
-    if provider in items and items[provider].known:
-        return full(items, now).get(provider)
     prior = load_outages(directory).out.get(provider)
-    return prior.until if prior and prior.by == CLOCK else None
+    recorded = {provider: prior.until} if prior and prior.by == CLOCK else {}
+    if (item := items.get(provider)) is not None and item.known:
+        found = full(items, now)
+        if provider in found:
+            return uncovered(found, items, recorded).get(provider, recorded.get(provider))
+        if item.complete:
+            return None
+    return recorded.get(provider)
 
 
 def unserved(record: Record, state: State, now: float) -> dict[str, Outage]:

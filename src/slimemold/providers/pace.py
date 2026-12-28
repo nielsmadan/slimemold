@@ -1,8 +1,9 @@
+import calendar
 import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,12 @@ LEVELS = ("ok", "slow", "stop")
 DAY_MINUTES = 24 * 60
 WEEK_MINUTES = 7 * DAY_MINUTES
 WEEK = WEEK_MINUTES * 60
+MIN_MONTH_MINUTES = 28 * DAY_MINUTES
+MAX_MONTH_MINUTES = 31 * DAY_MINUTES
 LIMIT = 1024 * 1024
+
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -33,6 +39,23 @@ class Standing:
     fetched_at: int | None
     full_until: int | None
     pinned_until: int | None
+    window: str | None = None
+    complete: bool = field(default=True, compare=False, repr=False)
+    tomorrow_room: object = field(default=_UNSET, compare=False, repr=False)
+
+
+PUBLIC_FIELDS = (
+    "subscription",
+    "level",
+    "known",
+    "used",
+    "room",
+    "resets_at",
+    "fetched_at",
+    "full_until",
+    "pinned_until",
+    "window",
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +64,28 @@ class Figure:
     resets_at: int
     fetched_at: int
     full_until: int | None
+    started_at: int | None = None
+
+
+@dataclass(frozen=True)
+class Sample:
+    weekly: Figure | None = None
+    monthly: Figure | None = None
+
+
+@dataclass(frozen=True)
+class WindowStanding:
+    window: str
+    level: str
+    known: bool
+    used: float | None
+    room: float | None
+    resets_at: int | None
+    fetched_at: int | None
+    full_until: int | None
+    start: int | None = None
+    tomorrow_room: float | None = None
+    assumed: bool = False
 
 
 @dataclass(frozen=True)
@@ -50,6 +95,7 @@ class Entry:
     level: str = "ok"
     unknown_since: int | None = None
     pending: str | None = None
+    monthly_figures: tuple[Figure, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -77,6 +123,15 @@ def percent(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < math.inf:
         raise ValueError("invalid percentage")
     return float(min(value, PERCENT))
+
+
+def shift_month(epoch: int, months: int) -> int:
+    at = datetime.fromtimestamp(epoch, UTC)
+    total = at.year * 12 + (at.month - 1) + months
+    year, month = divmod(total, 12)
+    month += 1
+    last_day = calendar.monthrange(year, month)[1]
+    return int(at.replace(year=year, month=month, day=min(at.day, last_day)).timestamp())
 
 
 def windows(rows: list[object], key: str) -> list[dict[str, object]]:
@@ -109,7 +164,37 @@ def short_until(rows: list[object], sub: Subscription) -> int | None:
     return None
 
 
-def figure(results: list[object], sub: Subscription, now: float) -> Figure | None:
+def window_figure(
+    rows: list[object],
+    key: str,
+    fetched: int,
+    full: int | None,
+    *,
+    monthly: bool,
+) -> Figure | None:
+    if monthly:
+        matches = [
+            w
+            for w in windows(rows, key)
+            if (duration := w.get("duration_minutes")) is None
+            or (type(duration) is int and MIN_MONTH_MINUTES <= duration <= MAX_MONTH_MINUTES)
+        ]
+    else:
+        matches = [w for w in windows(rows, key) if w.get("duration_minutes") == WEEK_MINUTES]
+    if len(matches) != 1:
+        return None
+    try:
+        used = percent(matches[0].get("used_percent"))
+        raw_reset = matches[0].get("resets_at")
+        if raw_reset is None and used == 0:
+            reset = shift_month(fetched, 1) if monthly else fetched + WEEK
+            return Figure(used, reset, fetched, full, started_at=fetched if monthly else None)
+        return Figure(used, timestamp(raw_reset), fetched, full)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def figure(results: list[object], sub: Subscription, now: float) -> Sample:
     matches = [
         row
         for row in results
@@ -119,7 +204,7 @@ def figure(results: list[object], sub: Subscription, now: float) -> Figure | Non
         and account.get("id") == sub.account
     ]
     if len(matches) != 1:
-        return None
+        return Sample()
     row = matches[0]
     data = row.get("data")
     if (
@@ -127,20 +212,25 @@ def figure(results: list[object], sub: Subscription, now: float) -> Figure | Non
         or not isinstance(data, dict)
         or not isinstance(rows := data.get("windows"), list)
     ):
-        return None
-    weeks = [w for w in windows(rows, sub.weekly) if w.get("duration_minutes") == WEEK_MINUTES]
-    if len(weeks) != 1:
-        return None
+        return Sample()
     try:
         fetched = timestamp(row.get("fetched_at"))
-        if fetched > now:
-            return None
-        used = percent(weeks[0].get("used_percent"))
-        raw_reset = weeks[0].get("resets_at")
-        reset = fetched + WEEK if raw_reset is None and used == 0 else timestamp(raw_reset)
-        return Figure(used, reset, fetched, short_until(rows, sub))
     except (ValueError, OverflowError, OSError):
-        return None
+        return Sample()
+    if fetched > now:
+        return Sample()
+    full = short_until(rows, sub)
+    weekly = (
+        window_figure(rows, sub.weekly, fetched, full, monthly=False)
+        if sub.weekly is not None
+        else None
+    )
+    monthly = (
+        window_figure(rows, sub.monthly, fetched, full, monthly=True)
+        if sub.monthly is not None
+        else None
+    )
+    return Sample(weekly, monthly)
 
 
 def results(settings: Settings, env: Mapping[str, str]) -> list[object]:
@@ -161,19 +251,56 @@ def results(settings: Settings, env: Mapping[str, str]) -> list[object]:
     return []
 
 
-def day(settings: Settings, now: float, resets_at: int) -> int:
-    def date(at: float) -> int:
-        local = datetime.fromtimestamp(at, settings.zone)
-        return local.date().toordinal() - int(local.time() < settings.day_start)
+def pacing_date(settings: Settings, at: float) -> int:
+    local = datetime.fromtimestamp(at, settings.zone)
+    return local.date().toordinal() - int(local.time() < settings.day_start)
 
-    return min(7, max(1, date(now) - date(resets_at - WEEK) + 1))
+
+def day(settings: Settings, now: float, resets_at: int) -> int:
+    return min(7, max(1, pacing_date(settings, now) - pacing_date(settings, resets_at - WEEK) + 1))
+
+
+def month_day(
+    settings: Settings, now: float, resets_at: int, *, start: int | None = None
+) -> tuple[int, int]:
+    begin = shift_month(resets_at, -1) if start is None else start
+    total = (
+        datetime.fromtimestamp(resets_at, UTC).date() - datetime.fromtimestamp(begin, UTC).date()
+    ).days
+    current = min(total, max(1, pacing_date(settings, now) - pacing_date(settings, begin) + 1))
+    return current, total
+
+
+def window_share(
+    kind: str, settings: Settings, now: float, resets_at: int, *, start: int | None = None
+) -> float:
+    if kind == "monthly":
+        current, total = month_day(settings, now, resets_at, start=start)
+        return current * PERCENT / total
+    return day(settings, now, resets_at) * PERCENT / 7
+
+
+def next_day_share(
+    kind: str,
+    settings: Settings,
+    now: float,
+    resets_at: int,
+    *,
+    start: int | None = None,
+) -> float:
+    if kind == "monthly":
+        current, total = month_day(settings, now, resets_at, start=start)
+        return min(total, current + 1) * PERCENT / total
+    return min(7, day(settings, now, resets_at) + 1) * PERCENT / 7
 
 
 def room_after_next_day(standing: Standing, settings: Settings, now: float) -> float | None:
+    if standing.tomorrow_room is not _UNSET:
+        return standing.tomorrow_room if isinstance(standing.tomorrow_room, float) else None
     if not standing.known or standing.used is None or standing.resets_at is None:
         return None
-    tomorrow = min(7, day(settings, now, standing.resets_at) + 1)
-    return tomorrow * PERCENT / 7 - standing.used
+    kind = "monthly" if standing.window == "monthly" else "weekly"
+    return next_day_share(kind, settings, now, standing.resets_at) - standing.used
 
 
 def level(share: float, used: float, sub: Subscription) -> str:
@@ -182,29 +309,69 @@ def level(share: float, used: float, sub: Subscription) -> str:
     return "slow" if used >= share - sub.slow else "ok"
 
 
-def standing(name: str, entry: Entry, settings: Settings, now: float) -> Standing:
-    if not entry.figures:
-        return Standing(name, entry.level, False, None, None, None, None, None, None)
-    sample = entry.figures[-1]
+def window_standing(
+    kind: str,
+    name: str,
+    entry: Entry,
+    settings: Settings,
+    now: float,
+) -> WindowStanding:
+    figures = entry.monthly_figures if kind == "monthly" else entry.figures
+    if not figures:
+        return WindowStanding(kind, entry.level, False, None, None, None, None, None)
+    sample = figures[-1]
     reset = sample.resets_at
     full = sample.full_until if sample.full_until is not None and now < sample.full_until else None
-    if reset <= now < reset + WEEK:
-        reset += WEEK
-        used = 0.0
-        room = day(settings, now, reset) * PERCENT / 7
-        return Standing(name, "ok", True, used, room, reset, sample.fetched_at, full, None)
+    if kind == "monthly":
+        next_reset = shift_month(reset, 1)
+        bridge_end = min(next_reset - 1, reset + settings.max_age_minutes * 60)
+        if reset <= now <= bridge_end:
+            room = window_share(kind, settings, now, next_reset, start=reset)
+            tomorrow = next_day_share(kind, settings, now, next_reset, start=reset)
+            return WindowStanding(
+                kind,
+                "ok",
+                True,
+                0.0,
+                room,
+                next_reset,
+                sample.fetched_at,
+                full,
+                start=reset,
+                tomorrow_room=tomorrow,
+                assumed=True,
+            )
+        if now >= reset:
+            return WindowStanding(
+                kind, entry.level, False, sample.used, None, reset, sample.fetched_at, full
+            )
+    elif reset <= now < reset + WEEK:
+        next_reset = reset + WEEK
+        room = window_share(kind, settings, now, next_reset)
+        tomorrow = next_day_share(kind, settings, now, next_reset)
+        return WindowStanding(
+            kind,
+            "ok",
+            True,
+            0.0,
+            room,
+            next_reset,
+            sample.fetched_at,
+            full,
+            tomorrow_room=tomorrow,
+        )
     if not 0 <= now - sample.fetched_at <= settings.max_age_minutes * 60:
-        return Standing(
-            name, entry.level, False, sample.used, None, reset, sample.fetched_at, full, None
+        return WindowStanding(
+            kind, entry.level, False, sample.used, None, reset, sample.fetched_at, full
         )
     used = max(
-        figure.used
-        for figure in entry.figures
-        if 0 <= now - figure.fetched_at <= settings.max_age_minutes * 60
+        item.used for item in figures if 0 <= now - item.fetched_at <= settings.max_age_minutes * 60
     )
-    share = day(settings, now, reset) * PERCENT / 7
-    return Standing(
-        name,
+    start = sample.started_at if kind == "monthly" else None
+    share = window_share(kind, settings, now, reset, start=start)
+    tomorrow = next_day_share(kind, settings, now, reset, start=start) - used
+    return WindowStanding(
+        kind,
         level(share, used, settings.subscriptions[name]),
         True,
         used,
@@ -212,13 +379,177 @@ def standing(name: str, entry: Entry, settings: Settings, now: float) -> Standin
         reset,
         sample.fetched_at,
         full,
-        None,
+        start=start,
+        tomorrow_room=tomorrow,
     )
 
 
+def single_standing(name: str, one: WindowStanding) -> Standing:
+    return Standing(
+        name,
+        one.level,
+        one.known,
+        one.used,
+        one.room,
+        one.resets_at,
+        one.fetched_at,
+        one.full_until,
+        None,
+        one.window if one.fetched_at is not None else None,
+        complete=one.known,
+        tomorrow_room=one.tomorrow_room,
+    )
+
+
+def combine_standings(
+    name: str, entry: Entry, weekly: WindowStanding, monthly: WindowStanding
+) -> Standing:
+    full = max((f for f in (weekly.full_until, monthly.full_until) if f is not None), default=None)
+    if not weekly.known or not monthly.known:
+        known = weekly if weekly.known else (monthly if monthly.known else None)
+        if known is not None and (
+            known.level != "ok" or (known.used is not None and known.used >= PERCENT)
+        ):
+            return Standing(
+                name,
+                known.level,
+                True,
+                known.used,
+                known.room,
+                known.resets_at,
+                known.fetched_at,
+                full,
+                None,
+                known.window,
+                complete=False,
+                tomorrow_room=None,
+            )
+        unknowns = [item for item in (weekly, monthly) if not item.known]
+        if any(item.fetched_at is None for item in unknowns):
+            return Standing(
+                name,
+                entry.level,
+                False,
+                None,
+                None,
+                None,
+                None,
+                full,
+                None,
+                None,
+                complete=False,
+                tomorrow_room=None,
+            )
+        stale = min(unknowns, key=lambda item: item.fetched_at or 0)
+        return Standing(
+            name,
+            entry.level,
+            False,
+            stale.used,
+            None,
+            stale.resets_at,
+            stale.fetched_at,
+            full,
+            None,
+            stale.window,
+            complete=False,
+            tomorrow_room=None,
+        )
+    if (
+        weekly.used is None
+        or monthly.used is None
+        or weekly.room is None
+        or monthly.room is None
+        or weekly.resets_at is None
+        or monthly.resets_at is None
+    ):
+        return Standing(
+            name,
+            entry.level,
+            False,
+            None,
+            None,
+            None,
+            None,
+            full,
+            None,
+            None,
+            complete=False,
+            tomorrow_room=None,
+        )
+    weekly_full = weekly.used >= PERCENT
+    monthly_full = monthly.used >= PERCENT
+    if weekly_full and monthly_full:
+        chosen = monthly if monthly.resets_at >= weekly.resets_at else weekly
+    elif monthly_full:
+        chosen = monthly
+    elif weekly_full:
+        chosen = weekly
+    else:
+        chosen = monthly if monthly.room < weekly.room else weekly
+    strictest = max(weekly.level, monthly.level, key=LEVELS.index)
+    tomorrow = (
+        min(weekly.tomorrow_room, monthly.tomorrow_room)
+        if weekly.tomorrow_room is not None and monthly.tomorrow_room is not None
+        else None
+    )
+    return Standing(
+        name,
+        strictest,
+        True,
+        chosen.used,
+        chosen.room,
+        chosen.resets_at,
+        chosen.fetched_at,
+        full,
+        None,
+        chosen.window,
+        complete=True,
+        tomorrow_room=tomorrow,
+    )
+
+
+def window_standings(
+    name: str, entry: Entry, settings: Settings, now: float
+) -> tuple[WindowStanding | None, WindowStanding | None]:
+    sub = settings.subscriptions[name]
+    weekly = (
+        window_standing("weekly", name, entry, settings, now) if sub.weekly is not None else None
+    )
+    monthly = (
+        window_standing("monthly", name, entry, settings, now) if sub.monthly is not None else None
+    )
+    return weekly, monthly
+
+
+def standing(name: str, entry: Entry, settings: Settings, now: float) -> Standing:
+    weekly, monthly = window_standings(name, entry, settings, now)
+    if weekly is None:
+        if monthly is None:
+            return Standing(
+                name,
+                entry.level,
+                False,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                complete=False,
+                tomorrow_room=None,
+            )
+        return single_standing(name, monthly)
+    if monthly is None:
+        return single_standing(name, weekly)
+    return combine_standings(name, entry, weekly, monthly)
+
+
 def source(sub: Subscription) -> str:
-    identity = json.dumps([sub.provider, sub.account, sub.weekly, sub.short, sub.short_limit])
-    return hashlib.sha256(identity.encode()).hexdigest()
+    parts: list[object] = [sub.provider, sub.account, sub.weekly, sub.short, sub.short_limit]
+    if sub.monthly is not None:
+        parts.append(sub.monthly)
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def entry_for(state: State, name: str, sub: Subscription) -> Entry | None:
@@ -239,27 +570,79 @@ def recent(
         sample = replace(sample, used=max(sample.used, previous[-1].used))
     # A newer reading at least as high outlasts the older one.
     higher = tuple(
-        figure for figure in previous if figure.fetched_at >= cutoff and figure.used > sample.used
+        item for item in previous if item.fetched_at >= cutoff and item.used > sample.used
     )
     return (*higher, sample)
 
 
 def update(
-    name: str, previous: Entry | None, sample: Figure | None, settings: Settings, now: float
+    name: str, previous: Entry | None, sample: Sample, settings: Settings, now: float
 ) -> Entry:
     old = previous or Entry(source(settings.subscriptions[name]))
-    entry = replace(old, figures=recent(old.figures, sample, now - settings.max_age_minutes * 60))
+    cutoff = now - settings.max_age_minutes * 60
+    entry = replace(
+        old,
+        figures=recent(old.figures, sample.weekly, cutoff),
+        monthly_figures=recent(old.monthly_figures, sample.monthly, cutoff),
+    )
     current = standing(name, entry, settings, now)
-    if current.known:
-        return replace(entry, level=current.level, unknown_since=None, pending=None)
-    since = current.fetched_at if current.fetched_at is not None else old.unknown_since
+    level_ = current.level if current.known else entry.level
+    unverified = [
+        item
+        for item in window_standings(name, entry, settings, now)
+        if item is not None and (not item.known or item.assumed)
+    ]
+    if not unverified:
+        return replace(entry, level=level_, unknown_since=None, pending=None)
+    fetched = (
+        None
+        if any(item.fetched_at is None for item in unverified)
+        else min(item.fetched_at for item in unverified if item.fetched_at is not None)
+    )
+    since = fetched if fetched is not None else old.unknown_since
     pending = uuid4().hex if old.unknown_since is None else old.pending
-    return replace(entry, unknown_since=int(now) if since is None else since, pending=pending)
+    return replace(
+        entry,
+        level=level_,
+        unknown_since=int(now) if since is None else since,
+        pending=pending,
+    )
+
+
+def validate_figures(figures: tuple[Figure, ...]) -> None:
+    for item in figures:
+        percent(item.used)
+        if (
+            type(item.fetched_at) is not int
+            or type(item.resets_at) is not int
+            or (item.full_until is not None and type(item.full_until) is not int)
+            or (item.started_at is not None and type(item.started_at) is not int)
+        ):
+            raise ValueError("invalid pace timestamps")
+        reset_at = datetime.fromtimestamp(item.resets_at, UTC)
+        if item.started_at is not None:
+            start_at = datetime.fromtimestamp(item.started_at, UTC)
+            if start_at.date() >= reset_at.date():
+                raise ValueError("invalid pace start")
+
+
+def encode_figure(item: Figure) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "used": item.used,
+        "resets_at": item.resets_at,
+        "fetched_at": item.fetched_at,
+        "full_until": item.full_until,
+    }
+    if item.started_at is not None:
+        row["started_at"] = item.started_at
+    return row
 
 
 def decode_entry(data: dict[str, Any]) -> Entry:
     figures = tuple(Figure(**row) for row in data["figures"])
-    entry = Entry(**{**data, "figures": figures})
+    monthly_raw = data.get("monthly_figures", ())
+    monthly_figures = tuple(Figure(**row) for row in monthly_raw)
+    entry = Entry(**{**data, "figures": figures, "monthly_figures": monthly_figures})
     if (
         not isinstance(entry.source, str)
         or entry.level not in LEVELS
@@ -268,16 +651,22 @@ def decode_entry(data: dict[str, Any]) -> Entry:
         raise ValueError("invalid pace entry")
     if entry.pending is not None and not isinstance(entry.pending, str):
         raise ValueError("invalid pace alert")
-    for sample in figures:
-        percent(sample.used)
-        if (
-            type(sample.fetched_at) is not int
-            or type(sample.resets_at) is not int
-            or (sample.full_until is not None and type(sample.full_until) is not int)
-        ):
-            raise ValueError("invalid pace timestamps")
-        datetime.fromtimestamp(sample.resets_at, UTC)
+    validate_figures(figures)
+    validate_figures(monthly_figures)
     return entry
+
+
+def encode_entry(entry: Entry) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "source": entry.source,
+        "figures": [encode_figure(item) for item in entry.figures],
+        "level": entry.level,
+        "unknown_since": entry.unknown_since,
+        "pending": entry.pending,
+    }
+    if entry.monthly_figures:
+        row["monthly_figures"] = [encode_figure(item) for item in entry.monthly_figures]
+    return row
 
 
 def decode_pin(data: dict[str, Any]) -> Pin:
@@ -305,7 +694,12 @@ def load(directory: Path) -> State:
 
 
 def save(directory: Path, state: State) -> None:
-    replace_file(directory / NAME, json.dumps({"version": 1, **asdict(state)}) + "\n")
+    payload = {
+        "version": 1,
+        "entries": {name: encode_entry(entry) for name, entry in state.entries.items()},
+        "pins": {name: asdict(pin) for name, pin in state.pins.items()},
+    }
+    replace_file(directory / NAME, json.dumps(payload) + "\n")
 
 
 def standings(directory: Path, settings: Settings, now: float) -> dict[str, Standing]:
@@ -328,7 +722,10 @@ def subscriptions(
 ) -> list[dict[str, object]] | None:
     if settings is None:
         return None
-    return [asdict(item) for item in standings(directory, settings, now).values()]
+    return [
+        {field_name: getattr(item, field_name) for field_name in PUBLIC_FIELDS}
+        for item in standings(directory, settings, now).values()
+    ]
 
 
 def refresh(
@@ -384,7 +781,10 @@ def pending(config: Path, directory: Path, now: float) -> list[Alert]:
         and entry.pending is not None
         and entry.unknown_since is not None
         and now - entry.unknown_since >= settings.alert_after_minutes * 60
-        and not standing(name, entry, settings, now).known
+        and any(
+            item is not None and (not item.known or item.assumed)
+            for item in window_standings(name, entry, settings, now)
+        )
     ]
 
 

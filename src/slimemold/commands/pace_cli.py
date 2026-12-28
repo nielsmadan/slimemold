@@ -13,7 +13,7 @@ from slimemold.runtime.events import printable
 def add_parsers(
     commands: "argparse._SubParsersAction[argparse.ArgumentParser]", config_home: Path
 ) -> None:
-    parser = commands.add_parser("pace", help="show weekly usage and levels by subscription")
+    parser = commands.add_parser("pace", help="show subscription usage and levels")
     parser.add_argument("--json", action="store_true", help="print one JSON document")
     actions = parser.add_subparsers(dest="pace_action")
     pin = actions.add_parser("pin", help="hold a subscription at a level until a local time")
@@ -43,7 +43,7 @@ def until(text: str, zone: ZoneInfo, now: float) -> int:
     return epoch
 
 
-def line(item: pace.Standing, zone: ZoneInfo, now: float) -> str:
+def line(item: pace.Standing, zone: ZoneInfo, now: float, *, show_window: bool = False) -> str:
     def local(at: int) -> str:
         return datetime.fromtimestamp(at, zone).strftime(UNTIL)
 
@@ -54,6 +54,8 @@ def line(item: pace.Standing, zone: ZoneInfo, now: float) -> str:
         parts[1] = f"pinned {item.level} until {local(item.pinned_until)}"
         if not item.known:
             parts.append("unknown")
+    if show_window and item.window is not None:
+        parts.append(item.window)
     if item.used is not None:
         parts.append(f"{item.used:g}% used")
     if item.room is not None:
@@ -114,7 +116,8 @@ def run(args: argparse.Namespace, directory: Path, now: float) -> int:
             return 0
         if settings is None:
             hint = (
-                f"Configure subscriptions in {args.config} with provider, account (ID) and weekly."
+                f"Configure subscriptions in {args.config} with provider, account (ID) "
+                "and weekly or monthly."
             )
             if args.pace_action:
                 raise ValueError(hint)
@@ -132,8 +135,17 @@ def run(args: argparse.Namespace, directory: Path, now: float) -> int:
         print(f"slimemold pace: {printable(exc)}", file=sys.stderr)
         return 1
     if args.pace_action:
-        print(line(items[args.subscription], settings.zone, now))
+        sub = settings.subscriptions[args.subscription]
+        print(
+            line(
+                items[args.subscription],
+                settings.zone,
+                now,
+                show_window=sub.monthly is not None,
+            )
+        )
     else:
-        for item in items.values():
-            print(line(item, settings.zone, now))
+        for name, item in items.items():
+            sub = settings.subscriptions[name]
+            print(line(item, settings.zone, now, show_window=sub.monthly is not None))
     return 0

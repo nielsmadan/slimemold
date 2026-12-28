@@ -11,7 +11,7 @@ import pytest
 
 from slimemold import cli
 from slimemold.commands import clock as cli_clock
-from slimemold.providers import pace, pace_notices, provider_started
+from slimemold.providers import pace, pace_config, pace_notices, provider_started
 from slimemold.providers.pace import Standing
 from slimemold.providers.pace_notice_config import parse_notices
 from slimemold.providers.pace_notices import Configuration, Day, Pacing
@@ -407,3 +407,25 @@ def test_configuration_errors_are_reported_on_change(clock: Clock) -> None:
 def test_bad_notice_settings_are_rejected(value: object) -> None:
     with pytest.raises(ValueError, match=r"pace\.toml"):
         parse_notices(value)
+
+
+def test_notice_words_name_monthly_share_when_monthly_window_decided() -> None:
+    standing = Standing("gold", "slow", True, 20.0, -3.5, None, None, None, None, "monthly")
+    text = pace_notices.words(standing, "tomorrow", "Slow down.")
+    assert "3.5 percentage points over its monthly share" in text
+
+
+def test_next_change_reports_reset_on_last_day_of_monthly_window() -> None:
+    settings = pace_config.parse_settings(
+        'zone = "UTC"\n[subscriptions.gold]\nprovider = "opencode-go"\n'
+        'account = "a"\nmonthly = "monthly"\n'
+    )
+    now = datetime(2027, 1, 31, 12, 0, tzinfo=UTC).timestamp()
+    reset = int(datetime(2027, 2, 1, 10, 0, tzinfo=UTC).timestamp())
+    standing = Standing("gold", "slow", True, 100.0, 0.0, reset, int(now), None, None, "monthly")
+    next_room = pace.room_after_next_day(standing, settings, now)
+    assert next_room == standing.room
+    change = pace_notices.Day(settings.zone, settings.day_start).next_change(
+        standing, next_room, now
+    )
+    assert change == "at the reset on 2027-02-01 at 10:00 UTC"

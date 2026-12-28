@@ -928,7 +928,7 @@ Older builds ignore `usage.toml`, `usage-report.json`, `usage-report.unreadable.
 
 ## Subscription pacing
 
-`slimemold pace` shows how much of each subscription's week is used and how much room it has today. Put `pace.toml` beside the sync config, by hand or by [installing it from the definitions repository](#installing-clock-rules).
+`slimemold pace` shows how much of each subscription's week or month is used and how much room it has today. Put `pace.toml` beside the sync config, by hand or by [installing it from the definitions repository](#installing-clock-rules).
 
 ```toml
 command = ["rl", "usage", "limits", "--json"]
@@ -951,18 +951,25 @@ account = "account-4"
 weekly = "gemini-weekly"
 short = "gemini-5h"
 short_limit = 90
+
+[subscriptions.gold]
+provider = "opencode-go"
+account = "account-5"
+weekly = "weekly"
+monthly = "monthly"
+short = "rolling"
 ```
 
-Name each subscription as its provider in `strengths.toml`. From the matching result of `rl usage limits --json`, take `provider`, the ID in `account.id` and the window keys in `data.windows`. Here the provider in Ringleader is `codex` and the subscription is `blue`. Only `provider`, `account` and `weekly` are required. The short window is optional. The example shows the defaults for `command`, `day_start`, `max_age_minutes`, `slow`, `stop` and `short_limit`. The default zone is `UTC`. Use an IANA zone name and a local `HH:MM` for the start of the day.
+Name each subscription as its provider in `strengths.toml`. From the matching result of `rl usage limits --json`, take `provider`, the ID in `account.id` and the window keys in `data.windows`. Here the provider in Ringleader is `codex` and the subscription is `blue`, and `gold` tracks an OpenCode Go account with both a weekly and a monthly allowance. `provider`, `account` and at least one of `weekly` or `monthly` are required; a subscription may name `monthly` beside `weekly` or instead of it. The short window is optional. The example shows the defaults for `command`, `day_start`, `max_age_minutes`, `slow`, `stop` and `short_limit`. The default zone is `UTC`. Use an IANA zone name and a local `HH:MM` for the start of the day.
 
-Use a window's exact key or end a prefix with `*`. The same prefix can match both windows when the service can swap their slots. `weekly` takes the one match with `duration_minutes` 10080. `short` takes the one shorter than a day, or a window with no duration when named by its exact key.
+Use a window's exact key or end a prefix with `*`. The same prefix can match more than one window when the service can swap their slots. `weekly` takes the one match with `duration_minutes` 10080. `monthly` takes the one match with `duration_minutes` `null` or from 28 to 31 days. `short` takes the one shorter than a day, or a window with no duration when named by its exact key.
 
 Each applied service tick runs the command once, with five seconds and 1 MiB of output allowed. The default reads Ringleader's saved figures. The clock saves the readings and pins privately in `pace.json` under `pace.lock` in the clock state directory. A failed command, a broken document or a missing figure leaves the last reading in place. The clock reports a damaged state file and starts it afresh, losing any pins in it.
 
-- **Room.** Count days from the start of the subscription's week, seven days before `resets_at`. Each day starts at `day_start` in `zone`. On day 1 through 7 the share is the day number times 100 divided by 7. Subtract the week's percentage used to get room in points. At or below `stop` the level is `stop`, then at or below `slow` it is `slow`, otherwise `ok`.
-- **Age.** Use `fetched_at` even if Ringleader's refresh failed. For one reset time the clock uses the highest percentage seen within `max_age_minutes`, so a redraw with a lower figure takes effect once the higher one ages out. Percentages above 100 count as 100. A change of reset time starts a new count.
-- **Unknown.** With no usable figure, or one older than the limit, room is unknown and the last level stays on display. The clock sends one [alert](#alerts) to the room when the figure reaches `alert_after_minutes`, then only after a known figure in between. This delay defaults to `max_age_minutes` and must be at least that long. For a subscription with no reading yet it runs from the first missed reading. When the saved reset time passes, the new week starts at zero used and `ok` until a new figure arrives. The next reset is seven days after the last. A week at zero with no reset starts at the time of the reading.
-- **Short window.** A short window at or above `short_limit` percent shows as full until its reset. A missing, ambiguous or unreadable short window leaves the weekly figure usable and the short window clear.
+- **Room.** For a weekly window, count days from the start of the week, seven days before `resets_at`. For a monthly window, count days from one calendar month before `resets_at` in UTC (clamping a reset on the 29th, 30th or 31st to the last day of a shorter month, so a month spans 28 to 31 days). Each day starts at `day_start` in `zone`. On day 1 through the last day, the share is the day number times 100 divided by the number of days in the window. Subtract the window's percentage used to get room in points. At or below `stop` the level is `stop`, then at or below `slow` it is `slow`, otherwise `ok`. `slow` and `stop` apply to both windows. When both `weekly` and `monthly` are set, the tighter window decides `used`, `room` and `resets_at` (a window at 100% takes precedence, and the later reset wins if both are full), and the stricter level counts.
+- **Age.** Use `fetched_at` even if Ringleader's refresh failed. For one reset time the clock uses the highest percentage seen within `max_age_minutes`, so a redraw with a lower figure takes effect once the higher one ages out. Percentages above 100 count as 100. A change of reset time starts a new count, independently for weekly and monthly windows.
+- **Unknown.** With no usable figure for a window, or one older than the limit, room is unknown and the last level stays on display. When both `weekly` and `monthly` are set and one is unknown, a known window at `slow`, `stop` or 100% still counts; if the known window is `ok`, the subscription is unknown so an unreadable window never counts as free room. The clock sends one [alert](#alerts) to the room when the figure reaches `alert_after_minutes`, then only after a known figure in between. This delay defaults to `max_age_minutes` and must be at least that long. For a subscription with no reading yet it runs from the first missed reading. When a saved reset time passes, a new week starts at zero used and `ok` until a new figure arrives; for a month this assumed zero bridges at most `max_age_minutes` past the reset and does not clear an open unknown-figure alert. The next reset is seven days (or one calendar month) after the last. A window at zero with no reset starts at the time of the reading.
+- **Short window.** A short window at or above `short_limit` percent shows as full until its reset. A missing, ambiguous or unreadable short window leaves the weekly or monthly figure usable and the short window clear.
 
 ```sh
 slimemold pace
@@ -971,11 +978,11 @@ slimemold pace pin blue slow --until "2027-01-02 12:00"
 slimemold pace unpin blue
 ```
 
-A pin sets the level to `ok`, `slow` or `stop` until the given time in `zone`. It leaves the figures and their age visible. These commands and `pace move` take `--config` for the pace file and `--state-dir` for the clock state directory. Without the file, `pace` says what to configure.
+A pin sets the level to `ok`, `slow` or `stop` until the given time in `zone`. It leaves the figures and their age visible. For a subscription with `monthly` configured, `slimemold pace` also names the deciding window (`weekly` or `monthly`) on its line; subscriptions without `monthly` keep the shorter line. These commands and `pace move` take `--config` for the pace file and `--state-dir` for the clock state directory. Without the file, `pace` says what to configure.
 
-`pace --json` prints `schema_version` 1, `generated_at` in Unix seconds and `subscriptions`, one object per configured subscription in file order. The same list appears in [`work --json`](#open-work). Without the file both give `subscriptions` as `null`. Each object has `subscription`, `level`, `known`, `used`, `room`, `resets_at`, `fetched_at`, `full_until` and `pinned_until`. Times are Unix seconds. A missing value is `null`. When `known` is false, `room` is `null` and the last level alone never counts as a stop. A pin takes precedence until `pinned_until`.
+`pace --json` prints `schema_version` 1, `generated_at` in Unix seconds and `subscriptions`, one object per configured subscription in file order. The same list appears in [`work --json`](#open-work). Without the file both give `subscriptions` as `null`. Each object has `subscription`, `level`, `known`, `used`, `room`, `resets_at`, `fetched_at`, `full_until`, `pinned_until` and `window` (`"weekly"`, `"monthly"`, or `null`). Times are Unix seconds. A missing value is `null`. When `known` is false, `room` is `null` and the last level alone never counts as a stop. A pin takes precedence until `pinned_until`.
 
-Older builds ignore `pace.toml`, `pace.json` and `pace.lock`. Their rules installer refuses a commit holding `rules/pace.toml` or a manifest listing it. To keep rules installable, remove the file from the definitions repository and the installed link beside the sync config, then run `slimemold sync --rules-commit FULL_COMMIT_ID` on this build until it reports `pace.toml: forgotten` before rolling back.
+Installations without a `monthly` window write the same `pace.json` format and source hashes as the build before, so rolling back to that build loses neither figures nor pins. When a `monthly` window is configured, remove `monthly` (and any monthly-only subscription) from `pace.toml` and let one applied tick run on this build before rolling back, so `pace.json` drops the `monthly_figures` field while keeping pins; an older build rejects unknown fields in `pace.json` and starts afresh. Older builds that predate pacing ignore `pace.toml`, `pace.json` and `pace.lock`. Their rules installer refuses a commit holding `rules/pace.toml` or a manifest listing it. To keep rules installable, remove the file from the definitions repository and the installed link beside the sync config, then run `slimemold sync --rules-commit FULL_COMMIT_ID` on this build until it reports `pace.toml: forgotten` before rolling back.
 
 ### Notices and scheduled launches
 
@@ -994,7 +1001,7 @@ skip_at_stop = ["monitor-example"]
 ```
 
 All keys are optional. The three text settings follow the subscription, its level, the difference
-from its weekly share in percentage points, and the next share increase or reset in the configured
+from its weekly or monthly share in percentage points, and the next share increase or reset in the configured
 time zone. A pinned level gives the time the pin expires. A stale or missing figure leaves notices
 and scheduled launches alone unless a pin is active.
 
@@ -1021,7 +1028,7 @@ Remove the table from the installed rule before switching builds. The earlier bu
 
 Add a `[move]` table to `pace.toml` to let the clock move permanent agents with a row in
 [`strengths.toml`](#when-a-provider-runs-out). The table also enables automatic outages for a full
-week. Both are off without it. These are the defaults apart from the names in `stay`.
+week or month. Both are off without it. These are the defaults apart from the names in `stay`.
 
 ```toml
 [move]
@@ -1038,9 +1045,9 @@ cross midnight. If the clock misses the window, it skips that night. It uses the
 and looks again on each tick in the window while any are unknown. Once all are known, the decision
 stands for the night.
 
-The clock adds the coming day's share to each subscription's room, with the week's share capped at
-100. On the last day the figure is 100 minus the percentage used. A pin and the short window leave
-this figure alone.
+The clock adds the coming day's share to each subscription's room, with each window's share capped at
+100 (and takes the tighter window when both weekly and monthly are configured). On the last day the
+figure is 100 minus the percentage used. A pin and the short window leave this figure alone.
 
 - At `leave` points or less, an agent can go elsewhere. It comes home at `back` points or more.
   Set `back` above both zero and `leave`.
@@ -1073,11 +1080,11 @@ unfinished. In `work` it is under `providers`. It gives the last `night`, `decid
 and `places` by agent. Each place has `home`, `provider`, the date `since` it left home, the
 `room_after_next_day` then and the return threshold `back`.
 
-**A full week.** At 100% used, the service tick takes the provider out until its reset, even by
+**A full week or month.** At 100% used, the service tick takes the provider out until that window's reset, even by
 day. It records `slimemold-clock` as the caller and uses the ordinary `provider out` notices without
 `--force`. It asks one group per tick and checks for exits on later ticks while the schedule runs.
 An outage already in effect keeps its time and caller. `provider back NAME --yes` ends an automatic
-outage early. The clock waits for a change in the weekly percentage or reset before taking it out
+outage early. The clock waits for a change in the percentage or reset before taking it out
 again. A fresh reading of the same figure leaves the hold in place.
 
 The private `pace-move.json` beside the sync config keeps the decision and the record of automatic

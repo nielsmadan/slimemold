@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sys
@@ -5,12 +6,18 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from slimemold.cli import main
-from slimemold.providers import pace, pace_config
+from slimemold.commands import common as cli_common
+from slimemold.commands import providers
+from slimemold.commands import restart as cli_restart
+from slimemold.providers import pace, pace_config, pace_move, provider_out, provider_record
+from slimemold.runtime.events import STDOUT
+from slimemold.scheduler.clock_io import CLOCK
+from slimemold.spores import spore_levels
 
 REPORT = Path(__file__).parents[1] / "fixtures" / "usage_limits.json"
 CONFIG = """zone = "Europe/Berlin"
@@ -416,3 +423,857 @@ def test_bad_commands_keep_the_last_figure_until_it_ages_out(tmp_path: Path) -> 
         assert "private detail" not in (tmp_path / pace.NAME).read_text()
     expired = pace.standings(tmp_path, settings, NOW + 3600)["blue"]
     assert expired == replace(first, known=False, room=None)
+
+
+def opencode_go_doc(  # noqa: PLR0913
+    fetched: str,
+    *,
+    weekly_used: float | None = 10.0,
+    weekly_reset: str | None = "2027-01-08T00:00:00Z",
+    monthly_used: float | None = 5.0,
+    monthly_reset: str | None = "2027-02-01T00:00:00Z",
+    rolling_used: float | None = 20.0,
+    rolling_reset: str | None = "2027-01-01T15:00:00Z",
+    include_monthly: bool = True,
+    monthly_duration: int | None = None,
+) -> dict[str, Any]:
+    windows: list[dict[str, object]] = []
+    if rolling_used is not None:
+        windows.append(
+            {
+                "key": "rolling",
+                "label": "5-hour",
+                "used_percent": rolling_used,
+                "duration_minutes": 300,
+                "resets_at": rolling_reset,
+            }
+        )
+    if weekly_used is not None:
+        windows.append(
+            {
+                "key": "weekly",
+                "label": "Weekly",
+                "used_percent": weekly_used,
+                "duration_minutes": 10080,
+                "resets_at": weekly_reset,
+            }
+        )
+    if include_monthly:
+        windows.append(
+            {
+                "key": "monthly",
+                "label": "Monthly",
+                "used_percent": monthly_used,
+                "duration_minutes": monthly_duration,
+                "resets_at": monthly_reset,
+            }
+        )
+    return {
+        "version": 1,
+        "kind": "usage_limits",
+        "diagnostic": None,
+        "results": [
+            {
+                "provider": "opencode-go",
+                "scope": "subscription",
+                "identity": None,
+                "status": "ok",
+                "fetched_at": fetched,
+                "cached": True,
+                "stale": False,
+                "data": {"plan": "Go", "account_label": None, "windows": windows},
+                "diagnostic": None,
+                "account": {
+                    "id": "account-go",
+                    "label": "Go",
+                    "provider": "opencode-go",
+                    "origin": "added",
+                },
+            }
+        ],
+    }
+
+
+MONTHLY_ONLY = """zone = "UTC"
+[subscriptions.plum]
+provider = "opencode-go"
+account = "account-go"
+monthly = "monthly"
+short = "rolling"
+"""
+
+WEEKLY_AND_MONTHLY = """zone = "UTC"
+[subscriptions.gold]
+provider = "opencode-go"
+account = "account-go"
+weekly = "weekly"
+monthly = "monthly"
+short = "rolling"
+"""
+
+
+def test_monthly_only_subscription_counts_days_and_supports_short_window_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY)
+    now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-10T11:59:00Z",
+        weekly_used=None,
+        monthly_used=25.0,
+        monthly_reset="2027-02-01T00:00:00Z",
+        rolling_used=95.0,
+        rolling_reset="2027-01-10T16:00:00Z",
+    )
+    item = read(tmp_path, settings, now, doc)["plum"]
+    assert item.known and item.window == "monthly" and item.level == "ok"
+    assert item.used == 25.0
+    # Start is 2027-01-01 00:00Z (before day_start 05:00 -> pacing day 2026-12-31),
+    # 2027-01-10 12:00Z is day 11 of 31.
+    assert item.room == pytest.approx(11 * 100 / 31 - 25.0)
+    assert item.resets_at == int(datetime(2027, 2, 1, 0, 0, tzinfo=UTC).timestamp())
+    assert item.full_until == int(datetime(2027, 1, 10, 16, 0, tzinfo=UTC).timestamp())
+    assert pace.room_after_next_day(item, settings, now) == pytest.approx(12 * 100 / 31 - 25.0)
+
+    config = tmp_path / "pace.toml"
+    config.write_text(MONTHLY_ONLY)
+    monkeypatch.setattr(time, "time", lambda: now)
+    args = ["--config", str(config), "--state-dir", str(tmp_path)]
+    assert main(["pace", *args]) == 0
+    out = capsys.readouterr().out.strip()
+    assert "plum  ok  monthly  25% used" in out
+    assert main(["pace", *args, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["subscriptions"][0]["window"] == "monthly"
+    assert payload["subscriptions"][0]["used"] == 25.0
+
+
+def test_unused_monthly_window_without_reset_starts_at_fetch_time(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY)
+    now = datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-15T12:00:00Z",
+        weekly_used=None,
+        monthly_used=0.0,
+        monthly_reset=None,
+        rolling_used=None,
+    )
+    item = read(tmp_path, settings, now, doc)["plum"]
+    assert item.known and item.window == "monthly" and item.used == 0.0
+    assert item.resets_at == int(datetime(2027, 2, 15, 12, 0, tzinfo=UTC).timestamp())
+    assert item.room == pytest.approx(100 / 31)
+
+
+def test_weekly_and_monthly_each_win_when_tighter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    config = tmp_path / "pace.toml"
+    config.write_text(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()
+
+    # Day 2 of week (share 28.57%), day 2 of 31-day month (share 6.45%).
+    # Monthly is tighter: 10% used (room -3.55, slow) vs weekly 20% used (room +8.57, ok).
+    monthly_tighter = opencode_go_doc(
+        "2027-01-02T11:59:00Z",
+        weekly_used=20.0,
+        weekly_reset="2027-01-08T05:00:00Z",
+        monthly_used=10.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    first = read(tmp_path, settings, now, monthly_tighter)["gold"]
+    assert first.known and first.window == "monthly" and first.level == "slow"
+    assert first.used == 10.0
+    assert first.room == pytest.approx(2 * 100 / 31 - 10.0)
+    assert first.resets_at == int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert main(["pace", "--config", str(config), "--state-dir", str(tmp_path)]) == 0
+    assert "gold  slow  monthly  10% used" in capsys.readouterr().out
+
+    # Now weekly is tighter: 45% used on day 2/7 (room -16.43, stop) vs monthly 10% (room -3.55).
+    weekly_tighter = opencode_go_doc(
+        "2027-01-02T12:00:00Z",
+        weekly_used=45.0,
+        weekly_reset="2027-01-08T05:00:00Z",
+        monthly_used=10.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    second = read(tmp_path, settings, now, weekly_tighter)["gold"]
+    assert second.known and second.window == "weekly" and second.level == "stop"
+    assert second.used == 45.0
+    assert second.room == pytest.approx(2 * 100 / 7 - 45.0)
+    assert second.resets_at == int(datetime(2027, 1, 8, 5, 0, tzinfo=UTC).timestamp())
+
+    assert main(["pace", "--config", str(config), "--state-dir", str(tmp_path)]) == 0
+    assert "gold  stop  weekly  45% used" in capsys.readouterr().out
+    assert main(["pace", "--config", str(config), "--state-dir", str(tmp_path), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["subscriptions"][0]["window"] == "weekly"
+
+
+def test_a_full_month_wins_even_when_weekly_room_is_more_negative(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    # Last day of 31-day month (day 31/31 -> share 100%, used 100% -> room 0.0),
+    # while day 1 of week (share 14.29%, used 30% -> room -15.71, stop).
+    now = datetime(2027, 1, 31, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-31T11:59:00Z",
+        weekly_used=30.0,
+        weekly_reset="2027-02-07T05:00:00Z",
+        monthly_used=100.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    item = read(tmp_path, settings, now, doc)["gold"]
+    assert item.known and item.window == "monthly"
+    assert item.used == 100.0
+    assert item.level == "stop"
+    assert item.resets_at == int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+
+
+@pytest.mark.parametrize(
+    ("now_iso", "reset_iso", "expected_day", "expected_total"),
+    [
+        ("2027-02-14T12:00:00Z", "2027-03-01T05:00:00Z", 14, 28),
+        ("2028-02-14T12:00:00Z", "2028-03-01T05:00:00Z", 14, 29),
+        ("2027-04-15T12:00:00Z", "2027-05-01T05:00:00Z", 15, 30),
+        ("2027-03-15T12:00:00Z", "2027-04-01T05:00:00Z", 15, 31),
+        ("2027-03-01T12:00:00Z", "2027-03-31T05:00:00Z", 2, 31),
+        ("2028-03-01T12:00:00Z", "2028-03-31T05:00:00Z", 2, 31),
+        ("2027-01-15T12:00:00Z", "2027-01-31T05:00:00Z", 16, 31),
+    ],
+)
+def test_month_lengths_and_resets_on_the_31st(
+    tmp_path: Path, now_iso: str, reset_iso: str, expected_day: int, expected_total: int
+) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY)
+    now = datetime.fromisoformat(now_iso).timestamp()
+    doc = opencode_go_doc(
+        now_iso, weekly_used=None, monthly_used=10.0, monthly_reset=reset_iso, rolling_used=None
+    )
+    item = read(tmp_path, settings, now, doc)["plum"]
+    assert item.known and item.window == "monthly"
+    assert item.room == pytest.approx(expected_day * 100 / expected_total - 10.0)
+
+
+def test_turn_of_the_month_resets_to_zero_before_a_new_figure_arrives(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY)
+    # Reset on Jan 31 -> next reset clamps to Feb 28 (28-day month).
+    before = datetime(2027, 1, 30, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-30T12:00:00Z",
+        weekly_used=None,
+        monthly_used=95.0,
+        monthly_reset="2027-01-31T05:00:00Z",
+        rolling_used=None,
+    )
+    first = read(tmp_path, settings, before, doc)["plum"]
+    assert first.known and first.used == 95.0
+
+    turn = datetime(2027, 1, 31, 5, 0, tzinfo=UTC).timestamp()
+    rolled = pace.standings(tmp_path, settings, turn)["plum"]
+    assert rolled.known and rolled.window == "monthly"
+    assert rolled.level == "ok" and rolled.used == 0.0
+    assert rolled.resets_at == int(datetime(2027, 2, 28, 5, 0, tzinfo=UTC).timestamp())
+    assert rolled.room == pytest.approx(100 / 28)
+
+    # New figure arrives for February (start follows from 2027-02-28 reset -> 2027-01-28, 31 days;
+    # Jan 31 is day 4 of that 31-day span).
+    fresh = opencode_go_doc(
+        "2027-01-31T05:10:00Z",
+        weekly_used=None,
+        monthly_used=3.0,
+        monthly_reset="2027-02-28T05:00:00Z",
+        rolling_used=None,
+    )
+    updated = read(tmp_path, settings, turn + 600, fresh)["plum"]
+    assert updated.known and updated.used == 3.0
+    assert updated.room == pytest.approx(4 * 100 / 31 - 3.0)
+
+
+@pytest.mark.parametrize(
+    "doc_kwargs",
+    [
+        {"include_monthly": False},
+        {"monthly_used": None},
+        {"monthly_reset": None},
+        {"monthly_reset": "not-a-time"},
+        {"monthly_duration": 300},
+    ],
+)
+def test_a_missing_or_unreadable_month_never_looks_like_free_room(
+    tmp_path: Path, doc_kwargs: dict[str, Any]
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-02T11:59:00Z",
+        weekly_used=5.0,
+        weekly_reset="2027-01-08T05:00:00Z",
+        **doc_kwargs,
+    )
+    item = read(tmp_path, settings, now, doc)["gold"]
+    assert not item.known and item.room is None
+    assert pace.room_after_next_day(item, settings, now) is None
+
+
+def test_source_hash_is_unchanged_without_monthly_and_changes_with_monthly() -> None:
+    weekly_only = pace_config.Subscription("codex", "account-3", "codex:*", short="codex:*")
+    legacy = hashlib.sha256(
+        json.dumps(["codex", "account-3", "codex:*", "codex:*", 90]).encode()
+    ).hexdigest()
+    assert pace.source(weekly_only) == legacy
+
+    with_monthly = pace_config.Subscription(
+        "codex", "account-3", "codex:*", short="codex:*", monthly="monthly"
+    )
+    assert pace.source(with_monthly) != legacy
+
+
+def test_pace_json_without_monthly_is_readable_by_the_previous_build(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(CONFIG)
+    read(tmp_path, settings, NOW, report())
+    pace.set_pin(tmp_path, "blue", pace.Pin("slow", int(NOW) + 3600))
+    raw = json.loads((tmp_path / pace.NAME).read_text())
+    assert raw["version"] == 1
+    old_entry_keys = {"source", "figures", "level", "unknown_since", "pending"}
+    old_figure_keys = {"used", "resets_at", "fetched_at", "full_until"}
+    for entry in raw["entries"].values():
+        assert set(entry) == old_entry_keys
+        for fig in entry["figures"]:
+            assert set(fig) == old_figure_keys
+    assert set(raw["pins"]) == {"blue"}
+
+
+def test_monthly_config_validation() -> None:
+    with pytest.raises(ValueError, match="expected weekly or monthly"):
+        pace_config.parse_settings(
+            '[subscriptions.test]\nprovider = "opencode-go"\naccount = "a"\n'
+        )
+    with pytest.raises(ValueError, match="distinct window keys"):
+        pace_config.parse_settings(
+            '[subscriptions.test]\nprovider = "opencode-go"\naccount = "a"\n'
+            'weekly = "same"\nmonthly = "same"\n'
+        )
+    shared = pace_config.parse_settings(
+        '[subscriptions.test]\nprovider = "droid"\naccount = "a"\n'
+        'weekly = "standard:*"\nmonthly = "standard:*"\nshort = "standard:*"\n'
+    )
+    assert shared.subscriptions["test"].monthly == "standard:*"
+
+
+def test_both_weekly_and_monthly_full_picks_later_reset(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-10T11:59:00Z",
+        weekly_used=100.0,
+        weekly_reset="2027-01-15T05:00:00Z",
+        monthly_used=100.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    item = read(tmp_path, settings, now, doc)["gold"]
+    assert item.known and item.window == "monthly" and item.used == 100.0
+    assert item.resets_at == int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+
+
+def test_stale_monthly_with_fresh_weekly_is_unknown_and_triggers_alert(tmp_path: Path) -> None:
+    config_path = tmp_path / "pace.toml"
+    config_path.write_text("max_age_minutes = 60\nalert_after_minutes = 60\n" + WEEKLY_AND_MONTHLY)
+    settings = pace_config.load_settings(config_path)
+    assert settings is not None
+    t0 = datetime(2027, 1, 10, 12, 0, tzinfo=UTC).timestamp()
+    both = opencode_go_doc(
+        "2027-01-10T12:00:00Z",
+        weekly_used=10.0,
+        weekly_reset="2027-01-15T05:00:00Z",
+        monthly_used=10.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    assert read(tmp_path, settings, t0, both)["gold"].known
+
+    # Two hours later: weekly refreshes, monthly is missing -> monthly is stale.
+    t1 = t0 + 7200
+    weekly_only_doc = opencode_go_doc(
+        "2027-01-10T14:00:00Z",
+        weekly_used=12.0,
+        weekly_reset="2027-01-15T05:00:00Z",
+        include_monthly=False,
+    )
+    stale = read(tmp_path, settings, t1, weekly_only_doc)["gold"]
+    assert not stale.known and stale.room is None and stale.window == "monthly"
+    assert stale.fetched_at == int(t0)
+    alerts = pace.pending(config_path, tmp_path, t1)
+    assert len(alerts) == 1 and "gold" in alerts[0].text
+
+
+@pytest.mark.parametrize(
+    ("zone", "now_iso", "reset_iso", "expected_day", "expected_total"),
+    [
+        ("Europe/Berlin", "2027-03-31T12:00:00+02:00", "2027-04-01T03:30:00Z", 31, 31),
+        ("Europe/Berlin", "2026-11-01T12:00:00+01:00", "2026-11-01T23:00:00Z", 31, 31),
+        ("UTC", "2027-01-01T12:00:00Z", "2027-01-15T05:00:00Z", 18, 31),
+    ],
+)
+def test_monthly_day_handles_dst_and_year_boundaries(
+    zone: str, now_iso: str, reset_iso: str, expected_day: int, expected_total: int
+) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY.replace('zone = "UTC"', f'zone = "{zone}"'))
+    now = datetime.fromisoformat(now_iso).timestamp()
+    reset = int(datetime.fromisoformat(reset_iso).timestamp())
+    assert pace.month_day(settings, now, reset) == (expected_day, expected_total)
+
+
+def test_removing_monthly_and_refreshing_drops_monthly_figures_while_keeping_pins(
+    tmp_path: Path,
+) -> None:
+    dual = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-10T11:59:00Z",
+        weekly_used=10.0,
+        weekly_reset="2027-01-15T05:00:00Z",
+        monthly_used=10.0,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    read(tmp_path, dual, now, doc)
+    pace.set_pin(tmp_path, "gold", pace.Pin("slow", int(now) + 3600))
+    assert "monthly_figures" in json.loads((tmp_path / pace.NAME).read_text())["entries"]["gold"]
+
+    weekly_only = pace_config.parse_settings(
+        WEEKLY_AND_MONTHLY.replace('monthly = "monthly"\n', "")
+    )
+    read(tmp_path, weekly_only, now, doc)
+    raw = json.loads((tmp_path / pace.NAME).read_text())
+    assert "monthly_figures" not in raw["entries"]["gold"]
+    assert set(raw["pins"]) == {"gold"}
+
+
+@pytest.mark.parametrize(("used", "expected"), [(30.0, "slow"), (50.0, "stop")])
+def test_known_week_at_slow_or_stop_keeps_counting_while_month_is_unknown(
+    tmp_path: Path, used: float, expected: str
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-02T11:59:00Z",
+        weekly_used=used,
+        weekly_reset="2027-01-08T05:00:00Z",
+        include_monthly=False,
+    )
+    item = read(tmp_path, settings, now, doc)["gold"]
+    assert item.known and item.window == "weekly" and item.level == expected
+    assert item.used == used
+    assert not spore_levels.usable(item)
+
+
+@pytest.mark.parametrize(("used", "expected"), [(10.0, "slow"), (25.0, "stop")])
+def test_known_month_at_slow_or_stop_keeps_counting_while_week_is_unknown(
+    tmp_path: Path, used: float, expected: str
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-02T11:59:00Z",
+        weekly_used=None,
+        monthly_used=used,
+        monthly_reset="2027-02-01T05:00:00Z",
+    )
+    item = read(tmp_path, settings, now, doc)["gold"]
+    assert item.known and item.window == "monthly" and item.level == expected
+    assert item.used == used
+    assert not spore_levels.usable(item)
+
+
+@pytest.mark.parametrize(
+    ("doc_kwargs", "expected_window", "expected_reset"),
+    [
+        (
+            {"weekly_used": 100.0, "include_monthly": False, "monthly_used": None},
+            "weekly",
+            "2027-01-08T05:00:00Z",
+        ),
+        (
+            {"weekly_used": None, "include_monthly": True, "monthly_used": 100.0},
+            "monthly",
+            "2027-02-01T05:00:00Z",
+        ),
+    ],
+)
+def test_full_window_puts_subscription_out_while_other_window_is_unknown(
+    tmp_path: Path,
+    doc_kwargs: dict[str, Any],
+    expected_window: str,
+    expected_reset: str,
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY)
+    now = datetime(2027, 1, 2, 12, 0, tzinfo=UTC).timestamp()
+    doc = opencode_go_doc(
+        "2027-01-02T11:59:00Z",
+        weekly_reset="2027-01-08T05:00:00Z",
+        monthly_reset="2027-02-01T05:00:00Z",
+        **doc_kwargs,
+    )
+    items = read(tmp_path, settings, now, doc)
+    item = items["gold"]
+    expected_ts = int(datetime.fromisoformat(expected_reset).timestamp())
+    assert item.known and item.window == expected_window and item.used == 100.0
+    assert pace_move.full(items, now) == {"gold": expected_ts}
+
+
+def test_unknown_alert_and_nightly_room_hold_while_one_window_is_unreadable(tmp_path: Path) -> None:
+    config_path = tmp_path / "pace.toml"
+    config_path.write_text(
+        "max_age_minutes = 60\nalert_after_minutes = 60\n" + WEEKLY_AND_MONTHLY + "[move]\n"
+    )
+    settings = pace_config.load_settings(config_path)
+    assert settings is not None
+    t0 = datetime(2027, 1, 2, 4, 0, tzinfo=UTC).timestamp()
+    weekly_stop_only = opencode_go_doc(
+        "2027-01-02T03:59:00Z",
+        weekly_used=50.0,
+        weekly_reset="2027-01-08T05:00:00Z",
+        include_monthly=False,
+    )
+    first = read(tmp_path, settings, t0, weekly_stop_only)["gold"]
+    assert first.known and first.level == "stop" and first.window == "weekly"
+    tonight = pace_move.tonight(settings, tmp_path, t0, preview=True)
+    assert tonight is not None and tonight.room["gold"] is None
+    assert pace.pending(config_path, tmp_path, t0 + 3599) == []
+
+    t1 = t0 + 3600
+    later_stop_only = opencode_go_doc(
+        "2027-01-02T04:59:00Z",
+        weekly_used=50.0,
+        weekly_reset="2027-01-08T05:00:00Z",
+        include_monthly=False,
+    )
+    second = read(tmp_path, settings, t1, later_stop_only)["gold"]
+    assert second.known and second.level == "stop"
+    alerts = pace.pending(config_path, tmp_path, t1)
+    assert len(alerts) == 1 and "gold" in alerts[0].text
+
+
+def test_manual_override_and_hold_survive_a_missing_monthly_window(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir()
+    state_dir.mkdir()
+    config = config_dir / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+
+    month_reset = "2027-02-01T05:00:00Z"
+    week_reset = "2027-01-21T05:00:00Z"
+    reset_ts = int(datetime.fromisoformat(month_reset).timestamp())
+
+    t0 = datetime(2027, 1, 15, 10, 0, tzinfo=UTC).timestamp()
+    doc0 = opencode_go_doc(
+        "2027-01-15T10:00:00Z",
+        weekly_used=80.0,
+        weekly_reset=week_reset,
+        monthly_used=100.0,
+        monthly_reset=month_reset,
+    )
+    items0 = read(state_dir, settings, t0, doc0)
+    assert pace_move.full(items0, t0) == {"gold": reset_ts}
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(reset_ts, int(t0), CLOCK)}),
+    )
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t0) == reset_ts
+    pace_move.save(config_dir, pace_move.State(held={"gold": reset_ts}))
+
+    # Monthly disappears while week at 80% keeps the subscription at stop.
+    t1 = datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp()
+    doc1 = opencode_go_doc(
+        "2027-01-15T12:00:00Z",
+        weekly_used=80.0,
+        weekly_reset=week_reset,
+        include_monthly=False,
+    )
+    items1 = read(state_dir, settings, t1, doc1)
+    assert items1["gold"].known and not items1["gold"].complete
+    assert items1["gold"].window == "weekly" and items1["gold"].level == "stop"
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == reset_ts
+    pace_move.clear_changed(
+        config_dir,
+        {name for name, item in items1.items() if item.known and item.complete},
+        pace_move.full(items1, t1),
+    )
+    assert pace_move.load(config_dir).held == {"gold": reset_ts}
+
+
+def test_monthly_rollover_bridge_expires_after_max_age_and_keeps_alert(tmp_path: Path) -> None:
+    config = tmp_path / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+
+    t0 = datetime(2027, 1, 31, 2, 45, tzinfo=UTC).timestamp()
+    read(
+        tmp_path,
+        settings,
+        t0,
+        opencode_go_doc(
+            "2027-01-31T02:45:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            monthly_used=80.0,
+            monthly_reset="2027-01-31T05:00:00Z",
+        ),
+    )
+    before = datetime(2027, 1, 31, 4, 50, tzinfo=UTC).timestamp()
+    first = read(
+        tmp_path,
+        settings,
+        before,
+        opencode_go_doc(
+            "2027-01-31T04:50:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert not first.known and len(pace.pending(config, tmp_path, before)) == 1
+
+    # Within max_age_minutes of the reset: assumed zero bridge, alert stays pending.
+    bridge_t = datetime(2027, 1, 31, 5, 30, tzinfo=UTC).timestamp()
+    bridged = read(
+        tmp_path,
+        settings,
+        bridge_t,
+        opencode_go_doc(
+            "2027-01-31T05:30:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-03T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert bridged.known and bridged.used == 0.0
+    assert len(pace.pending(config, tmp_path, bridge_t)) == 1
+
+    # Two weeks later with no monthly reading: unknown, no room, alert still pending.
+    later = datetime(2027, 2, 13, 4, 0, tzinfo=UTC).timestamp()
+    stale = read(
+        tmp_path,
+        settings,
+        later,
+        opencode_go_doc(
+            "2027-02-13T04:00:00Z",
+            weekly_used=10.0,
+            weekly_reset="2027-02-15T05:00:00Z",
+            include_monthly=False,
+        ),
+    )["gold"]
+    assert not stale.known and stale.room is None and stale.used == 80.0
+    assert len(pace.pending(config, tmp_path, later)) == 1
+    move = pace_move.tonight(settings, tmp_path, later)
+    assert move is not None and move.room["gold"] is None
+
+
+def test_nightly_move_reads_pace_state_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = pace_config.parse_settings(WEEKLY_AND_MONTHLY + "[move]\n")
+    now = datetime(2027, 1, 2, 3, 59, tzinfo=UTC).timestamp()
+    read(
+        tmp_path,
+        settings,
+        now,
+        opencode_go_doc(
+            "2027-01-02T03:59:00Z",
+            weekly_used=16.0,
+            weekly_reset="2027-01-08T05:00:00Z",
+            include_monthly=False,
+        ),
+    )
+    original = pace.load
+    reads = 0
+
+    def load_once(directory: Path) -> pace.State:
+        nonlocal reads
+        reads += 1
+        snap = original(directory)
+        if reads == 1:
+            (directory / pace.NAME).write_text("unreadable after first load\n")
+        return snap
+
+    monkeypatch.setattr(pace, "load", load_once)
+    tonight = pace_move.tonight(settings, tmp_path, now)
+    assert tonight is not None
+    assert reads == 1 and tonight.room["gold"] is None
+    decision, _ = tonight.decide([], pace_move.State(), [])
+    assert not decision.decided
+
+
+def test_clamped_jan31_zero_fetch_and_rollover_carry_start_into_projection(tmp_path: Path) -> None:
+    settings = pace_config.parse_settings(MONTHLY_ONLY + "[move]\n")
+    when = "2027-01-31T05:00:00Z"
+    now = datetime.fromisoformat(when).timestamp()
+    zero_dir = tmp_path / "zero"
+    started = read(
+        zero_dir,
+        settings,
+        now,
+        opencode_go_doc(when, weekly_used=None, monthly_used=0.0, monthly_reset=None),
+    )["plum"]
+    assert started.known and started.room == pytest.approx(100 / 28)
+    zero_tomorrow = pace_move.tonight(settings, zero_dir, now, preview=True)
+    assert zero_tomorrow is not None and zero_tomorrow.room["plum"] == pytest.approx(200 / 28)
+
+    roll_dir = tmp_path / "roll"
+    read(
+        roll_dir,
+        settings,
+        datetime(2027, 1, 31, 4, 50, tzinfo=UTC).timestamp(),
+        opencode_go_doc(
+            "2027-01-31T04:50:00Z", weekly_used=None, monthly_used=94.0, monthly_reset=when
+        ),
+    )
+    rolled = pace.standings(roll_dir, settings, now)["plum"]
+    assert rolled.known and rolled.room == pytest.approx(100 / 28)
+    roll_tomorrow = pace_move.tonight(settings, roll_dir, now, preview=True)
+    assert roll_tomorrow is not None and roll_tomorrow.room["plum"] == pytest.approx(200 / 28)
+
+
+def test_full_window_covered_by_later_recorded_reset_keeps_hold_and_skips_new_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_home = tmp_path / "config"
+    config_dir = config_home / "slimemold"
+    state_dir = tmp_path / "state"
+    config_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    config = config_dir / pace_config.CONFIG
+    config.write_text(WEEKLY_AND_MONTHLY + "[move]\n")
+    settings = pace_config.load_settings(config)
+    assert settings is not None
+    sub = settings.subscriptions["gold"]
+
+    t0 = int(datetime(2027, 1, 15, 10, 0, tzinfo=UTC).timestamp())
+    t1 = t0 + 7200
+    week = int(datetime(2027, 1, 21, 5, 0, tzinfo=UTC).timestamp())
+    month = int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+    later = int(datetime(2027, 2, 10, 5, 0, tzinfo=UTC).timestamp())
+
+    # Both windows 100% full at t0 -> recorded outage/override uses Feb 1.
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, week, t0, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(month, t0, CLOCK)}),
+    )
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t0) == month
+
+    # At t1 monthly is stale; weekly is still 100% until Jan 21 (<= Feb 1).
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, week, t1, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    items = pace.standings(state_dir, settings, t1)
+    assert items["gold"].known and not items["gold"].complete
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == month
+
+    # After manual back with held={'gold': month}, automatic_outages checks uncovered inside due().
+    provider_record.save(config_dir, provider_record.Record())
+    pace_move.save(config_dir, pace_move.State(held={"gold": month}))
+    full = pace_move.full(items, t1)
+    assert full == {"gold": week}
+    called = False
+
+    def fail_if_called(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("should not request an outage turn")
+
+    monkeypatch.setattr(time, "time", lambda: t1)
+    monkeypatch.setattr(cli_restart, "restart_turn", fail_if_called)
+    paths = cast("cli_common.ClockPaths", type("Paths", (), {"config_home": config_home})())
+    assert providers.automatic_outages(paths, full, STDOUT, items=items) == 0
+    assert not called
+
+    # A full window with a reset AFTER the recorded Feb 1 IS new and counts for both hold and outage.
+    pace.save(
+        state_dir,
+        pace.State(
+            {
+                "gold": pace.Entry(
+                    pace.source(sub),
+                    (pace.Figure(100.0, later, t1, None),),
+                    monthly_figures=(pace.Figure(100.0, month, t0, None),),
+                )
+            },
+            {},
+        ),
+    )
+    provider_record.save(
+        config_dir,
+        provider_record.Record(out={"gold": provider_record.Outage(month, t0, CLOCK)}),
+    )
+    items_later = pace.standings(state_dir, settings, t1)
+    assert pace_move.hold_until(config_dir, state_dir, "gold", t1) == later
+    assert pace_move.uncovered(
+        pace_move.full(items_later, t1), items_later, pace_move.load(config_dir).held
+    ) == {"gold": later}
+
+
+def test_automatic_outages_rechecks_uncovered_hold_under_restart_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_home = tmp_path / "config"
+    config_dir = config_home / "slimemold"
+    config_dir.mkdir(parents=True)
+    t1 = int(datetime(2027, 1, 15, 12, 0, tzinfo=UTC).timestamp())
+    week = int(datetime(2027, 1, 21, 5, 0, tzinfo=UTC).timestamp())
+    month = int(datetime(2027, 2, 1, 5, 0, tzinfo=UTC).timestamp())
+    items = {
+        "gold": pace.Standing(
+            "gold", "stop", True, 100.0, -85.7, week, t1, None, None, "weekly", complete=False
+        )
+    }
+    full = pace_move.full(items, t1)
+    paths = cast("cli_common.ClockPaths", type("Paths", (), {"config_home": config_home})())
+
+    class RacingTurn:
+        def __enter__(self) -> None:
+            pace_move.save(config_dir, pace_move.State(held={"gold": month}))
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    fake_view = type("View", (), {"fleet": type("Fleet", (), {"providers": {"gold"}})()})()
+    took_out = False
+
+    def fail_take_out(*_args: object, **_kwargs: object) -> object:
+        nonlocal took_out
+        took_out = True
+        raise AssertionError("should not take out after racing manual back")
+
+    monkeypatch.setattr(time, "time", lambda: t1)
+    monkeypatch.setattr(cli_restart, "restart_turn", lambda _paths: RacingTurn())
+    monkeypatch.setattr(providers, "provider_view", lambda *_args, **_kwargs: fake_view)
+    monkeypatch.setattr(provider_out, "take_out_all", fail_take_out)
+    assert providers.automatic_outages(paths, full, STDOUT, items=items) == 0
+    assert not took_out

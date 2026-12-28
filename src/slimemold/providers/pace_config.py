@@ -23,11 +23,12 @@ PERCENT = 100
 class Subscription:
     provider: str
     account: str
-    weekly: str
+    weekly: str | None = None
     slow: float = 0
     stop: float = -14
     short: str | None = None
     short_limit: float = 90
+    monthly: str | None = None
 
 
 @dataclass(frozen=True)
@@ -53,16 +54,25 @@ def subscription(name: str, data: object) -> Subscription:
     if (
         not valid_provider(name)
         or not isinstance(data, dict)
-        or data.keys() - {"provider", "account", "weekly", "slow", "stop", "short", "short_limit"}
+        or data.keys()
+        - {"provider", "account", "weekly", "monthly", "slow", "stop", "short", "short_limit"}
     ):
         raise ValueError("invalid subscription settings")
-    weekly = required_string(data, "weekly")
+    weekly = required_string(data, "weekly") if "weekly" in data else None
+    monthly = required_string(data, "monthly") if "monthly" in data else None
+    if weekly is None and monthly is None:
+        raise ValueError(f"{name}: expected weekly or monthly")
     short = required_string(data, "short") if "short" in data else None
     slow, stop = number(data, "slow", 0), number(data, "stop", -14)
     limit = number(data, "short_limit", 90)
     if stop > slow:
         raise ValueError(f"{name}: stop must be at or below slow")
-    if short == weekly and not weekly.endswith("*"):
+    keys = [key for key in (weekly, monthly, short) if key is not None]
+    if any(
+        left == right and not left.endswith("*")
+        for index, left in enumerate(keys)
+        for right in keys[index + 1 :]
+    ):
         raise ValueError(f"{name}: use distinct window keys or a shared prefix ending in *")
     if ("short_limit" in data and short is None) or not 0 <= limit <= PERCENT:
         raise ValueError(f"{name}: expected a short window and a limit from 0 to 100")
@@ -74,6 +84,7 @@ def subscription(name: str, data: object) -> Subscription:
         stop,
         short,
         limit,
+        monthly,
     )
 
 
