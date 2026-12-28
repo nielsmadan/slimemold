@@ -258,6 +258,38 @@ def orphan_after_load(studio: Studio) -> str:
     return ident
 
 
+def antigravity_owner(studio: Studio) -> None:
+    record = json.loads(studio.member.read_text())
+    studio.member.unlink()
+    record.update(harness="antigravity", member="antigravity")
+    path = studio.launches / f"{AGENT}.{LAUNCH}.antigravity.{NONCE}.json"
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
+    with closing(sqlite3.connect(studio.bindings)) as db, db:
+        db.execute("UPDATE bindings SET harness='antigravity'")
+
+
+def pinned_target(studio: Studio) -> resource_cases_store.Pin | None:
+    with closing(sqlite3.connect(resource_cases_store.store_path(studio.path))) as db:
+        return resource_cases_store.pinned(db, (BOOT, PID, TARGET_START))
+
+
+def test_workload_of_an_antigravity_session_is_pinned_to_it(studio: Studio) -> None:
+    antigravity_owner(studio)
+    studio.passes(1)
+    pin = pinned_target(studio)
+    assert pin is not None
+    assert (pin.owner, pin.exclusion) == (ORIGINAL, None)
+
+
+def test_workload_below_a_nested_antigravity_harness_is_protected(studio: Studio) -> None:
+    studio.subtree, studio.subtree_executable = True, "agy"
+    studio.passes(1)
+    pin = pinned_target(studio)
+    assert pin is not None
+    assert (pin.exclusion, pin.exclusion_executable) == ("protected_ancestor", "agy")
+
+
 def test_silent_live_owner_is_contacted_and_preserved(studio: Studio) -> None:
     studio.passes(23)
     ident = studio.finding()
