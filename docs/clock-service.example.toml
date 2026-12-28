@@ -32,9 +32,11 @@ replaces = ["org.example.resources"]
 
 # Inline command that injects secrets only for jobs that list required_secrets or
 # optional_secrets. Leave this table out when jobs need no injected secrets.
-# The injector must preserve inherited file descriptors for the command it runs (as shell `exec`
-# and Go tools like `sops exec-env` do); in Python, use `os.execvpe`/`os.execve` or pass
-# `close_fds=False` / `pass_fds` to `subprocess.run()`.
+# The injector must pass on every inherited file descriptor — including the lane lock, not only
+# the two pipes — as shell `exec` and Go tools like `sops exec-env` do (dropping the lane lock
+# would let a job run twice after a supervisor crash). In Python, use `os.execvpe`/`os.execve`
+# or `subprocess.run(..., close_fds=False)`. An injector that replaces its command's exit code
+# shows up as `job-injector-failed` without a reason.
 [injector]
 command = ["/bin/sh", "/opt/example/bin/with-secrets"]
 
