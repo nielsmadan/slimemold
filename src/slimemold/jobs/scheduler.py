@@ -1040,6 +1040,8 @@ def _advance_trigger_at_once(  # noqa: PLR0913, PLR0917, PLR0912
     blocked_counts: dict[str, int] = {}
     taken = 0
     for item, item_project in candidates:
+        if taken >= room:
+            break
         project = item_project or job.project
         if project not in blocked_projects:
             blocked_projects[project] = ctx.availability(

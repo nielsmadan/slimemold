@@ -1563,6 +1563,37 @@ def test_manual_run_is_busy_for_an_item_newer_than_its_snapshot(
     assert len(w1_runs) == 1
 
 
+def test_availability_stops_being_asked_once_the_room_is_filled(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=1)
+    asked: list[str] = []
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        asked.append(job.project)
+        return None
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [{"id": "W-1"}, {"id": "W-2", "project": "gadgets"}],
+    )
+    assert asked == ["widgets"]
+    assert [run.item_key for run in _active_runs(state_dir, "queue")] == ["W-1"]
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.handed_over_items(db, "queue", ["W-2"]) == set()
+
+
 def _resume_config(
     table: dict[int, Process],
     clock_now: list[float],
