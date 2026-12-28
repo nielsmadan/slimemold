@@ -60,6 +60,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_job_runs_active
     ON job_runs(job)
     WHERE state IN ('starting', 'running', 'finishing')
 """
+LEGACY_ERROR_ALERTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS job_error_alerts (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('definition', 'trigger')),
+    job TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at INTEGER NOT NULL CHECK (created_at > 0),
+    emitted INTEGER NOT NULL DEFAULT 0 CHECK (emitted IN (0, 1))
+) STRICT
+"""
+
 LEGACY_RUN_INSERT = (
     "INSERT INTO job_runs(run_id, job, source, slot_minute, state, finish_outcome, end_kind, "
     "reason, limit_minutes, created_at, started_at, ended_at, watcher_pid, watcher_started_at, "
@@ -1107,6 +1118,70 @@ def test_manual_run_with_item_uses_the_items_project(
             (run.run_id,),
         ).fetchone()
     assert row is not None and row[0] == "gadgets"
+
+
+def test_drained_at_once_file_is_inert_under_the_old_rules(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    with store.job_transaction(state_dir, initialize=True) as db:
+        done = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW,
+            item_key="W-1",
+            input_ids=["W-1"],
+        )
+        db.execute(
+            "UPDATE job_runs SET state='succeeded', ended_at=?, result_path=? WHERE run_id=?",
+            (NOW + 1, "/synthetic/queue-1.md", done.run_id),
+        )
+        store.record_handed_over_items(db, "queue", done.run_id, ["W-1"], NOW + 1)
+        failed_once = store.create_run(
+            db,
+            job="queue",
+            source="trigger",
+            limit_minutes=5,
+            created_at=NOW + 2,
+            item_key="W-2",
+            input_ids=["W-2"],
+        )
+        store.claim_watcher(db, failed_once.run_id, 222, NOW + 2)
+        store.fail_unspawned_run(
+            db,
+            failed_once.run_id,
+            ended_at=NOW + 3,
+            reason="spawn failed",
+            expected_watcher=(222, NOW + 2),
+        )
+
+    with contextlib.closing(sqlite3.connect(state_dir / dispatch.NAME)) as raw:
+        raw.execute(LEGACY_JOB_RUNS_SCHEMA)
+        raw.execute(LEGACY_JOB_RUNS_ACTIVE_INDEX)
+        raw.execute(LEGACY_ERROR_ALERTS_SCHEMA)
+        raw.commit()
+        active = raw.execute(
+            "SELECT COUNT(*) FROM job_runs WHERE job='queue' "
+            "AND state IN ('starting','running','finishing')"
+        ).fetchone()[0]
+        assert active == 0
+        assert raw.execute("PRAGMA user_version").fetchone() == (1,)
+        raw.execute(
+            "INSERT INTO job_error_alerts(key, kind, job, text, created_at, emitted) "
+            "VALUES ('old-build-key', 'trigger', 'queue', 'old build alert', 1, 0)"
+        )
+        raw.commit()
+
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        assert store.active_run(db, "queue") is None
+        assert store.handed_over_items(db, "queue", ["W-1"]) == {"W-1"}
+        failures = db.execute(
+            "SELECT item_id, failures FROM job_trigger_item_failures WHERE job='queue'"
+        ).fetchall()
+        assert failures == [("W-2", 1)]
+        assert db.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0] == 2
+        pending = [err.key for err in store.pending_error_alerts(db)]
+        assert pending == ["old-build-key"]
 
 
 def test_manual_run_same_item_twice_is_busy(tmp_path: Path) -> None:
