@@ -2299,21 +2299,39 @@ slimemold waiting collect
 
 `slimemold waiting collect` takes the same flags, needs the same GitHub tokens in its environment as `slimemold poll`, and prints one JSON object (`event: "waiting-collect"`). It runs one collector at a time (sharing `waiting-collect.lock`), clears `waiting-requests` before starting, reads the review-request search, the task command and each watched repository that currently has a pull request on the list (in parallel, a few at a time), leaves `pulls.json`, `poll.json` and every other poll state untouched, sends nothing to anyone, and ends snoozes by the poll's rules. Where a watched repository was just read directly, that reading overrides a lagging search index and an older row in `pulls.json` (and an overlapping poll that read the repository earlier will not bring the removed row back). Someone with tokens in their shell can run `waiting collect` directly.
 
-For callers without GitHub tokens (such as a web view calling `waiting refresh`), keep a small loop running under your service manager (for example a launchd agent or a systemd user service) that watches `waiting-requests`, loads the tokens and runs `waiting collect`:
+For callers without GitHub tokens, such as a web view, run `slimemold waiting serve -- <command> [args...]` under a service manager. It takes the same flags as `waiting refresh` and checks the same request folder about once a second. Only a fresh request starts the command. Use a wrapper that loads the tokens and runs `slimemold waiting collect` for the same config and state. Pass the collector flags to the wrapper after `--`.
 
-```sh
-#!/bin/sh
-REQ="${XDG_STATE_HOME:-$HOME/.local/state}/slimemold/clock/waiting-requests"
-mkdir -p -m 700 "$REQ"
-while :; do
-  if [ -n "$(find "$REQ" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
-    your-token-wrapper slimemold waiting collect --as-clock >/dev/null || true
-  fi
-  sleep 1
-done
+With `--as-clock`, the wrapper receives only `HOME`, `LANG` and the system's default `PATH`. Without that flag it receives a small set of ordinary environment variables, and in both modes the wrapper supplies the GitHub tokens. Use absolute paths in the wrapper, have it set any variables it needs, and write diagnostics to its own log when needed.
+
+Each run has closed stdin and a 40-second limit. The service discards the command's output and prints one JSON record with the result and duration. If the command fails and a fresh request remains, the service tries again after about five seconds. Start the service through the stable path to the installed `slimemold`. When that path points to a new installation, the service finishes any active run and exits successfully so the service manager can start the new build.
+
+In a launchd agent plist:
+
+```xml
+<key>Label</key><string>org.example.waiting-serve</string>
+<key>KeepAlive</key><true/>
+<key>ProgramArguments</key>
+<array>
+  <string>/usr/local/bin/slimemold</string>
+  <string>waiting</string><string>serve</string><string>--as-clock</string>
+  <string>--</string><string>/usr/local/bin/with-github-tokens</string>
+  <string>/usr/local/bin/slimemold</string>
+  <string>waiting</string><string>collect</string><string>--as-clock</string>
+</array>
 ```
 
-`slimemold poll --apply` also creates `waiting-requests` (mode `0700`) so a service can watch it before the first request. A folder trigger (such as launchd `WatchPaths`) works too, though a request can be answered `not-picked-up` because such a trigger may start later than the 12 seconds.
+In a systemd user unit:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/slimemold waiting serve --as-clock -- /usr/local/bin/with-github-tokens /usr/local/bin/slimemold waiting collect --as-clock
+Restart=always
+RestartSec=1s
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+```
 
 `complete` is `false`, with the reason in `problems`, when the list may lack something: the search failed, was answered in part or found more than its 100 oldest; the task list, the names, the pull request list or the snoozed list could not be read; a repository of `poll.toml` is missing from the pull request list, or was not read in full within 20 minutes; the last successful read is more than 20 minutes old; nothing has been collected yet; or the poll is off. A failed read keeps what the last one found; where one of several tokens fails, the list holds what the others returned. An empty list with `complete` `false` does not mean that nothing waits.
 
