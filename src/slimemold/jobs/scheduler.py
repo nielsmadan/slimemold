@@ -747,7 +747,12 @@ def _record_availability_error(
         if project is None:
             store.clear_availability_error_alerts(db, job, keep_key=key)
         else:
-            store.clear_project_availability_error_alerts(db, job, project, keep_key=key)
+            store.clear_project_availability_error_alerts(
+                db,
+                job,
+                key_prefix=alerts.availability_project_prefix(job, project),
+                keep_key=key,
+            )
         inserted = store.record_error_alert(
             db, key=key, kind="definition", job=job, text=text, created_at=now_int
         )
@@ -790,7 +795,7 @@ def _clear_project_availability_error(ctx: _TickContext, job: str, project: str)
         return
     with store.job_transaction(ctx.base_dir, initialize=False) as db:
         store.clear_project_availability_error_alerts(
-            db, job, alerts.availability_project_prefix(job, project)
+            db, job, key_prefix=alerts.availability_project_prefix(job, project)
         )
 
 

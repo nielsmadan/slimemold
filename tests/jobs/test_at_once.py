@@ -1771,6 +1771,62 @@ def test_availability_alert_keys_of_hyphenated_pairs_stay_apart(tmp_path: Path) 
     assert all("for project red-blue" not in text for text in pending.values())
 
 
+def test_changed_availability_error_replaces_only_its_projects_alert(tmp_path: Path) -> None:
+    config_path, state_dir, agents_dir, _cfg = _setup_fleet(tmp_path)
+    _write_at_once_job(agents_dir, "queue", at_once=2)
+    errors: dict[str, str | None] = {"client": "missing repository", "internal": "no profile"}
+
+    def availability(
+        _config_dir: Path,
+        _state_dir: Path,
+        job: JobDefinition,
+        _now: float,
+        _env: Mapping[str, str],
+        _account_home: Path | None,
+    ) -> tuple[str, str] | None:
+        error = errors.get(job.project)
+        return None if error is None else ("error", error)
+
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [
+            {"id": "W-1", "project": "client"},
+            {"id": "W-2", "project": "internal"},
+        ],
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        pending = {err.key: err.text for err in store.pending_error_alerts(db)}
+    assert len(pending) == 2
+    assert any("missing repository" in text for text in pending.values())
+
+    # The client project's error text changes; its old alert is replaced, the
+    # internal project's stays.
+    errors["client"] = "subscription withdrawn"
+    _tick(
+        config_path,
+        state_dir,
+        env={},
+        account_home=tmp_path,
+        now=NOW + 61,
+        availability=availability,
+        trigger_runner=lambda *_a, **_k: [
+            {"id": "W-1", "project": "client"},
+            {"id": "W-2", "project": "internal"},
+        ],
+    )
+    with store.job_transaction(state_dir, initialize=False, read_only=True) as db:
+        texts = sorted(err.text for err in store.pending_error_alerts(db))
+    assert texts == [
+        "job queue availability error for project client: subscription withdrawn",
+        "job queue availability error for project internal: no profile",
+    ]
+
+
 def _resume_config(
     table: dict[int, Process],
     clock_now: list[float],

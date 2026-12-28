@@ -1138,10 +1138,10 @@ def clear_availability_error_alerts(
 
 
 def clear_project_availability_error_alerts(
-    db: sqlite3.Connection, job: str, prefix: str, *, keep_key: str | None = None
+    db: sqlite3.Connection, job: str, *, key_prefix: str, keep_key: str | None = None
 ) -> None:
     """Clears the availability alerts under one project's key prefix."""
-    _clear_prefixed_definition_alerts(db, job, f"{prefix}%", keep_key=keep_key)
+    _clear_prefixed_definition_alerts(db, job, f"{key_prefix}%", keep_key=keep_key)
 
 
 def clear_schedule_error_alerts(
