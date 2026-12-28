@@ -1,7 +1,9 @@
+import http
 import http.client
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -921,3 +923,199 @@ def review_requests(reviewer: str, token: str, send: Post = post) -> Requests:
     except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
         reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
         raise ValueError(f"unexpected answer from GitHub: {reason}") from None
+
+
+REST_URL = "https://api.github.com"
+WORKFLOW_RUNS_PAGE = 100
+WORKFLOW_EVENTS = ("schedule", "workflow_dispatch", "dynamic")
+GetRest = Callable[[str, str], bytes]
+
+
+class ActionsWithheld(ValueError):
+    pass
+
+
+class RateLimited(Unreachable):
+    pass
+
+
+@dataclass(frozen=True)
+class WorkflowRuns:
+    runs: tuple["WorkflowRun", ...]
+    failed_events: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WorkflowRun:
+    id: int
+    workflow_id: int
+    name: str
+    path: str
+    event: str
+    status: str
+    conclusion: str | None
+    head_branch: str | None
+    head_sha: str
+    html_url: str
+    created_at: str
+
+
+def get_rest(url: str, token: str, *, timeout: float = TIMEOUT) -> bytes:
+    if not url.startswith(f"{REST_URL}/"):
+        raise ValueError("unexpected GitHub URL")
+    headers = {
+        "Authorization": f"bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "slimemold",
+    }
+    try:
+        request = urllib.request.Request(url, headers=headers)  # noqa: S310
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+            reply = bytes(response.read(MAX_REPLY_BYTES + 1))
+            if len(reply) > MAX_REPLY_BYTES:
+                raise Unreachable("GitHub reply exceeds 16 MiB")
+            if getattr(response, "length", None):
+                raise http.client.IncompleteRead(reply)
+            return reply
+    except urllib.error.HTTPError as exc:
+        reply_headers = exc.headers
+        with suppress(Exception):
+            exc.close()
+        remaining = (
+            reply_headers.get("X-RateLimit-Remaining") if reply_headers is not None else None
+        )
+        retry_after = reply_headers.get("Retry-After") if reply_headers is not None else None
+        if exc.code == http.HTTPStatus.TOO_MANY_REQUESTS or (
+            exc.code == http.HTTPStatus.FORBIDDEN and (remaining == "0" or retry_after is not None)
+        ):
+            raise RateLimited(f"GitHub rate limited workflow runs with HTTP {exc.code}") from None
+        if exc.code in (401, 403, 404):
+            raise ActionsWithheld(f"GitHub refused workflow runs with HTTP {exc.code}") from None
+        raise Answered(f"GitHub answered HTTP {exc.code}") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise Unreachable(f"GitHub is unreachable: {type(exc).__name__}") from None
+    except ValueError:
+        raise ValueError("the request to GitHub could not be built") from None
+
+
+WORKFLOW_NAME_MAX = 200
+_CONTROL_WS = re.compile(r"[\x00-\x1f\x7f\s]+")
+
+
+def _positive_int(value: object, label: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise Unexpected(f"invalid {label}")
+    return value
+
+
+def _clean_workflow_name(value: object) -> str:
+    if not isinstance(value, str):
+        raise Unexpected("invalid workflow name")
+    cleaned = _CONTROL_WS.sub(" ", value).strip()[:WORKFLOW_NAME_MAX]
+    if not cleaned:
+        raise Unexpected("invalid workflow name")
+    return cleaned
+
+
+def _valid_run_url(url: object, slug: str, run_id: int) -> str:
+    if not isinstance(url, str) or not re.fullmatch(
+        rf"https://github\.com/{re.escape(slug)}/actions/runs/{run_id}(?:/attempts/\d+)?",
+        url,
+        re.IGNORECASE,
+    ):
+        raise Unexpected("invalid workflow run url")
+    return url
+
+
+def _workflow_run(node: object, slug: str) -> WorkflowRun:
+    if not isinstance(node, Mapping):
+        raise Unexpected("invalid workflow run")
+    run_id = _positive_int(node.get("id"), "run id")
+    workflow_id = _positive_int(node.get("workflow_id"), "workflow id")
+    name = _clean_workflow_name(node.get("name"))
+    path = node.get("path", "")
+    event = node.get("event")
+    status = node.get("status")
+    conclusion = node.get("conclusion")
+    head_branch = node.get("head_branch")
+    head_sha = node.get("head_sha")
+    html_url = _valid_run_url(node.get("html_url"), slug, run_id)
+    if (
+        (path is not None and not isinstance(path, str))
+        or not isinstance(event, str)
+        or not event
+        or not isinstance(status, str)
+        or not status
+        or (conclusion is not None and not isinstance(conclusion, str))
+        or (head_branch is not None and not isinstance(head_branch, str))
+        or not isinstance(head_sha, str)
+    ):
+        raise Unexpected("invalid workflow run")
+    return WorkflowRun(
+        id=run_id,
+        workflow_id=workflow_id,
+        name=name,
+        path=path or "",
+        event=event,
+        status=status,
+        conclusion=conclusion,
+        head_branch=head_branch,
+        head_sha=head_sha,
+        html_url=html_url,
+        created_at=moment(node.get("created_at")),
+    )
+
+
+def fetch_workflow_runs(  # noqa: PLR0913
+    slug: str,
+    branch: str,
+    token: str,
+    get: GetRest = get_rest,
+    *,
+    per_page: int = WORKFLOW_RUNS_PAGE,
+    events: Sequence[str] = WORKFLOW_EVENTS,
+) -> WorkflowRuns:
+    valid_branch = branch_name(branch)
+    if valid_branch is None:
+        raise ValueError("invalid branch name")
+    owner, _, name = slug.partition("/")
+    found: list[WorkflowRun] = []
+    failed_events: list[str] = []
+    errors: list[str] = []
+    all_unreachable = True
+    for event in events:
+        query = urllib.parse.urlencode(
+            {"branch": valid_branch, "event": event, "per_page": per_page}
+        )
+        url = f"{REST_URL}/repos/{owner}/{name}/actions/runs?{query}"
+        try:
+            raw = get(url, token)
+            try:
+                reply = json.loads(raw)
+            except json.JSONDecodeError:
+                raise Unreachable("GitHub's answer is not JSON") from None
+            try:
+                runs = reply["workflow_runs"]
+                if not isinstance(runs, list):
+                    raise Unexpected("workflow_runs is not a list")
+                parsed = [_workflow_run(node, slug) for node in runs]
+                found.extend(parsed)
+            except (KeyError, TypeError, IndexError, ValueError, AttributeError) as exc:
+                reason = str(exc) if isinstance(exc, Unexpected) else type(exc).__name__
+                raise ValueError(f"unexpected answer from GitHub: {reason}") from None
+        except (RateLimited, ActionsWithheld):
+            raise
+        except Unreachable as exc:
+            failed_events.append(event)
+            errors.append(str(exc))
+        except ValueError as exc:
+            all_unreachable = False
+            failed_events.append(event)
+            errors.append(str(exc))
+    if events and len(failed_events) == len(events):
+        summary = "; ".join(dict.fromkeys(errors))
+        if all_unreachable:
+            raise Unreachable(summary)
+        raise ValueError(summary)
+    return WorkflowRuns(tuple(found), tuple(failed_events), tuple(errors))

@@ -74,6 +74,9 @@ def clear_launch_metadata(no_real_tools: None, monkeypatch: pytest.MonkeyPatch) 
 @pytest.fixture(autouse=True)
 def no_review_search(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_cmd_poll, "review_requests", lambda reviewer, token: github.Requests(()))
+    monkeypatch.setattr(
+        _cmd_poll, "fetch_workflow_runs", lambda slug, branch, token: github.WorkflowRuns(())
+    )
 
 
 @pytest.fixture(autouse=True)

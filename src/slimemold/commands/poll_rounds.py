@@ -32,6 +32,7 @@ from slimemold.reviews import (
     poll_updates,
     poll_worker,
     poll_worker_send,
+    poll_workflows,
     pull_list,
     stale_pulls,
     stalled_probe,
@@ -584,8 +585,47 @@ class StaleQueue:
         poll_stale.save(self.path, self.ledger)
 
 
+@dataclass
+class WorkflowQueue:
+    path: Path
+    ledger: poll_workflows.Ledger
+    sink: Sink
+
+    def keep(self, current: poll_workflows.Ledger) -> None:
+        if current == self.ledger:
+            return
+        triggers = {n.trigger_id for n in current.pending}
+        gone = [n for n in self.ledger.pending if n.trigger_id not in triggers]
+        poll_workflows.save(self.path, current)
+        self.ledger = current
+        for n in gone:
+            self.sink.write(stamp(poll_memory.withdrawn(n), time.time()))
+
+    def persist(self, pending: tuple[Notice, ...], finished: Sequence[Notice]) -> None:
+        self.ledger = poll_workflows.settled(self.ledger, pending, finished)
+        poll_workflows.save(self.path, self.ledger)
+
+
+def deliver_workflows(
+    queue: WorkflowQueue,
+    ready: Sequence[Notice],
+    delivery: _common.PollDelivery,
+    deadline: float,
+) -> bool:
+    def send(posting: Posting) -> None:
+        agents = dict.fromkeys(n.to for n in ready if n.to is not None)
+        for agent in posting.available(agents, lambda name: name):
+            due = [n for n in ready if n in posting.pending and n.to == agent]
+            if not due:
+                continue
+            mine, waiting = notice_batch(due, agent)
+            posting.post(Letter(agent, mine, poll_workflows.body(queue.ledger, mine, waiting)))
+
+    return deliver_queue(queue, send, delivery, deadline, "workflows-send-error")
+
+
 def deliver_queue(
-    queue: "IdleQueue | StaleQueue | OwnerQueue",
+    queue: "IdleQueue | StaleQueue | OwnerQueue | WorkflowQueue",
     send: Callable[[Posting], None],
     delivery: _common.PollDelivery,
     deadline: float,

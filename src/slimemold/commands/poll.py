@@ -31,6 +31,7 @@ from slimemold.reviews import (
     poll_memory,
     poll_updates,
     poll_worker,
+    poll_workflows,
     pull_list,
     reviewed_merges,
     stale_pulls,
@@ -42,10 +43,14 @@ from slimemold.reviews import (
 from slimemold.reviews import poll as _poll_model
 from slimemold.reviews.github import TIMEOUT as GITHUB_TIMEOUT
 from slimemold.reviews.github import (
+    ActionsWithheld,
+    RateLimited,
     Requests,
     Unreachable,
+    WorkflowRuns,
     fetch,
     fetch_with_updates,
+    fetch_workflow_runs,
     review_requests,
     token_for,
 )
@@ -326,9 +331,16 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             if (item := poll_updates.finding(repo.slug, pull, now))
             if (event := poll_updates.event_for(item, repo, assigned))
         )
+    try:
+        workflow_lines, workflows_failed = preview_workflows(
+            settings, read, state, deadline, int(now)
+        )
+    except (OSError, ValueError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("poll", exc)))
+        return 1
     if finding_targets is None:
         STDOUT.write(stamp({"event": "poll", "status": "dispatch-unread"}, now))
-    for line in (*diagnostics, *lines, *waiting):
+    for line in (*diagnostics, *lines, *waiting, *workflow_lines):
         STDOUT.write(stamp(line, now))
     idle_failed = _poll_rounds.preview_idle(config, paths, recipients, deadline)
     _poll_rounds.task_preview(
@@ -338,7 +350,7 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
     owners_failed = _poll_rounds.preview_owners(
         config, paths, recipients, deadline + _poll_rounds.POLL_SEND_SECONDS
     )
-    return int(failed or idle_failed or stale_failed or owners_failed)
+    return int(failed or workflows_failed or idle_failed or stale_failed or owners_failed)
 
 
 def run_poll_job(
@@ -473,6 +485,253 @@ def bounded_send(deadline: float) -> Callable[[bytes, str], bytes]:
         return github.post(body, token, timeout=min(GITHUB_TIMEOUT, max(0.5, remaining)))
 
     return send
+
+
+def bounded_get(deadline: float) -> github.GetRest:
+    def get(url: str, token: str) -> bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unreachable("out of time")
+        return github.get_rest(url, token, timeout=min(GITHUB_TIMEOUT, max(0.5, remaining)))
+
+    return get
+
+
+def _read_workflow_runs(repo: PollRepo, branch: str, deadline: float) -> WorkflowRuns:
+    token = token_for(repo.slug, os.environ)
+    if fetch_workflow_runs is github.fetch_workflow_runs:
+        return fetch_workflow_runs(repo.slug, branch, token, get=bounded_get(deadline))
+    return fetch_workflow_runs(repo.slug, branch, token)
+
+
+def preview_workflows(
+    settings: PollSettings,
+    snapshots: Mapping[str, Snapshot],
+    state: Path,
+    deadline: float,
+    now: int,
+) -> tuple[list[dict[str, object]], bool]:
+    previous = poll_workflows.load(state / poll_workflows.NAME)
+    assigned = poll_workflows.pending_assignments(previous.pending)
+    lines: list[dict[str, object]] = []
+    failed = False
+    for repo in settings.repos:
+        snap = snapshots.get(repo.slug)
+        branch = _poll_model.branch_name(snap.branch) if snap else None
+        if not branch:
+            continue
+        if time.monotonic() >= deadline:
+            lines.append({"event": "poll", "status": "workflows-skipped", "repo": repo.slug})
+            continue
+        try:
+            result = _read_workflow_runs(repo, branch, deadline)
+        except ActionsWithheld:
+            failed = True
+            lines.append(poll_workflows.withheld_line(repo.slug))
+            continue
+        except RateLimited as exc:
+            lines.append(
+                {
+                    "event": "poll",
+                    "status": "workflows-unread",
+                    "repo": repo.slug,
+                    "error": str(exc),
+                }
+            )
+            break
+        except Unreachable as exc:
+            lines.append(
+                {
+                    "event": "poll",
+                    "status": "workflows-unread",
+                    "repo": repo.slug,
+                    "error": str(exc),
+                }
+            )
+            continue
+        except ValueError as exc:
+            failed = True
+            lines.append(
+                {
+                    "event": "poll",
+                    "status": "workflows-error",
+                    "repo": repo.slug,
+                    "error": str(exc),
+                }
+            )
+            continue
+        if result.failed_events:
+            lines.append(
+                {
+                    "event": "poll",
+                    "status": "workflows-unread",
+                    "repo": repo.slug,
+                    "events": list(result.failed_events),
+                    "error": "; ".join(dict.fromkeys(result.errors)),
+                }
+            )
+        evaluated = poll_workflows.evaluate_repo(
+            repo,
+            branch,
+            result.runs,
+            previous.repos.get(repo.slug),
+            now,
+            assigned=assigned,
+            failed_events=result.failed_events,
+        )
+        written = {(n.repo, n.mark) for n in previous.pending if n.message is not None}
+        lines.extend(
+            poll_workflows.describe(repo.slug, wf)
+            for wf in evaluated.failing.values()
+            if not wf.told and (repo.slug, wf.mark) not in written
+        )
+    return lines, failed
+
+
+def _refresh_workflow_repos(
+    ledger: poll_workflows.Ledger,
+    due: Sequence[tuple[PollRepo, str]],
+    sink: Sink,
+    read_deadline: float,
+    now: int,
+) -> tuple[dict[str, poll_workflows.RepoState], dict[str, frozenset[str]], bool]:
+    repos = dict(ledger.repos)
+    unread_events: dict[str, frozenset[str]] = {}
+    assigned = poll_workflows.pending_assignments(ledger.pending)
+    failed = False
+    for index, (repo, branch) in enumerate(due):
+        if time.monotonic() >= read_deadline:
+            unread_events[repo.slug] = poll_workflows.WATCHED_EVENTS
+            sink.write(
+                stamp({"event": "poll", "status": "workflows-skipped", "repo": repo.slug}, now)
+            )
+            continue
+        try:
+            result = _read_workflow_runs(repo, branch, read_deadline)
+        except ActionsWithheld:
+            unread_events[repo.slug] = poll_workflows.WATCHED_EVENTS
+            updated, newly_withheld = poll_workflows.mark_withheld(
+                repos.get(repo.slug), branch, now
+            )
+            repos[repo.slug] = updated
+            sink.write(stamp(poll_workflows.withheld_line(repo.slug), now))
+            failed = failed or newly_withheld
+            continue
+        except RateLimited as exc:
+            for skipped_repo, _ in due[index:]:
+                unread_events[skipped_repo.slug] = poll_workflows.WATCHED_EVENTS
+            sink.write(
+                stamp(
+                    {
+                        "event": "poll",
+                        "status": "workflows-unread",
+                        "repo": repo.slug,
+                        "error": str(exc),
+                    },
+                    now,
+                )
+            )
+            break
+        except Unreachable as exc:
+            unread_events[repo.slug] = poll_workflows.WATCHED_EVENTS
+            repos[repo.slug] = poll_workflows.mark_checked(repos.get(repo.slug), branch, now)
+            sink.write(
+                stamp(
+                    {
+                        "event": "poll",
+                        "status": "workflows-unread",
+                        "repo": repo.slug,
+                        "error": str(exc),
+                    },
+                    now,
+                )
+            )
+            continue
+        except ValueError as exc:
+            unread_events[repo.slug] = poll_workflows.WATCHED_EVENTS
+            repos[repo.slug] = poll_workflows.mark_checked(repos.get(repo.slug), branch, now)
+            sink.write(
+                stamp(
+                    {
+                        "event": "poll",
+                        "status": "workflows-error",
+                        "repo": repo.slug,
+                        "error": str(exc),
+                    },
+                    now,
+                )
+            )
+            failed = True
+            continue
+        if result.failed_events:
+            unread_events[repo.slug] = frozenset(result.failed_events)
+            sink.write(
+                stamp(
+                    {
+                        "event": "poll",
+                        "status": "workflows-unread",
+                        "repo": repo.slug,
+                        "events": list(result.failed_events),
+                        "error": "; ".join(dict.fromkeys(result.errors)),
+                    },
+                    now,
+                )
+            )
+        repos[repo.slug] = poll_workflows.evaluate_repo(
+            repo,
+            branch,
+            result.runs,
+            repos.get(repo.slug),
+            now,
+            assigned=assigned,
+            failed_events=result.failed_events,
+        )
+    return repos, unread_events, failed
+
+
+def workflows_round(
+    delivery: _common.PollDelivery,
+    snapshots: Mapping[str, Snapshot],
+    sink: Sink,
+    deadline: float,
+) -> bool:
+    state = delivery.paths.state_dir
+    path = state / poll_workflows.NAME
+    send_until = deadline + _poll_rounds.POLL_SEND_SECONDS - poll_workflows.DEADLINE_RESERVE
+    try:
+        with alerts_lock(state / poll_workflows.LOCK):
+            try:
+                ledger = poll_workflows.load(path)
+            except (OSError, ValueError) as exc:
+                _poll_rounds.update_error(sink, "workflows-unread", exc)
+                return True
+            now = int(time.time())
+            branches = {slug: snap.branch for slug, snap in snapshots.items() if snap.branch}
+            due = poll_workflows.due_repos(ledger, delivery.settings.repos, branches, now)[
+                : poll_workflows.MAX_REPOS_PER_ROUND
+            ]
+            repos, unread_events, failed = _refresh_workflow_repos(
+                ledger, due, sink, deadline - poll_workflows.DEADLINE_RESERVE, now
+            )
+            refreshed = replace(ledger, repos=repos)
+            current, ready = poll_workflows.advance(
+                refreshed,
+                delivery.settings.repos,
+                now,
+                branches=branches,
+                unread_events=unread_events,
+            )
+            queue = _poll_rounds.WorkflowQueue(path, ledger, sink)
+            queue.keep(current)
+            if not ready and not queue.ledger.pending:
+                return failed
+            delivery_failed = _poll_rounds.deliver_workflows(queue, ready, delivery, send_until)
+            return failed or delivery_failed
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError) as exc:
+        _poll_rounds.update_error(sink, "workflows-error", exc)
+        return True
 
 
 def fetch_search(
@@ -797,6 +1056,7 @@ def ordinary_round(
     config: Path, delivery: _common.PollDelivery, sink: Sink, deadline: float
 ) -> tuple[int, bool] | None:
     paths = delivery.paths
+    failed = False
     with contextlib.ExitStack() as locks:
         try:
             with alerts_lock(paths.state_dir / "poll.lock"):
@@ -814,24 +1074,26 @@ def ordinary_round(
                     memory_file = locks.enter_context(memory_path.open("rb"))
                     saved = os.fstat(memory_file.fileno())
                 except BlockingIOError:
-                    return code, listed
+                    saved = None
                 except OSError as exc:
                     _poll_rounds.update_error(sink, "updates-unread", exc)
-                    return code, listed
+                    saved = None
         except BlockingIOError:
             sink.write(stamp({"event": "poll", "status": "busy-lock"}, time.time()))
             return None
-        try:
-            updates_delivery = replace(
-                delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
-            )
-            failed = update_round(
-                config, updates_delivery, snapshots, sink, deadline, cancelled=before_cancelled
-            )
-        except (OSError, ValueError) as exc:
-            _poll_rounds.update_error(sink, "update-notices-error", exc)
-            failed = True
-    return int(bool(code) or failed), listed
+        if saved is not None:
+            try:
+                updates_delivery = replace(
+                    delivery, round_is_current=lambda: os.path.samestat(saved, memory_path.stat())
+                )
+                failed = update_round(
+                    config, updates_delivery, snapshots, sink, deadline, cancelled=before_cancelled
+                )
+            except (OSError, ValueError) as exc:
+                _poll_rounds.update_error(sink, "update-notices-error", exc)
+                failed = True
+    workflows_failed = workflows_round(delivery, snapshots, sink, deadline)
+    return int(bool(code) or failed or workflows_failed), listed
 
 
 def refresh_updates(  # noqa: PLR0913

@@ -914,6 +914,7 @@ REPO_FIELDS = {
     "review": "review mode",
     "requested": "review mode",
     "ignored_status": "commit status",
+    "ignored_workflows": "workflow names",
 }
 
 

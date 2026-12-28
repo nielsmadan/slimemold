@@ -18,7 +18,15 @@ STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
 TOP = {"dev", "review", "maintainer", "alerts_room", "reviewers", "repo"}
-REPO = {"lead", "owners", "review", "requested", "merged", "ignored_status"}
+REPO = {
+    "lead",
+    "owners",
+    "review",
+    "requested",
+    "merged",
+    "ignored_status",
+    "ignored_workflows",
+}
 
 
 @dataclass(frozen=True)
@@ -66,6 +74,7 @@ class Repo:
     merged: tuple[str, ...]
     requested: str = AFTER
     ignored_status: CommitStatus | None = None
+    ignored_workflows: tuple[str, ...] = ()
 
     def owned_by(self, agent: str | None) -> bool:
         return agent is not None and (agent == self.lead or agent in self.owners)
@@ -122,11 +131,25 @@ def commit_status(value: object, key: str) -> CommitStatus:
     return CommitStatus(value["context"], value["description"])
 
 
+def workflow_names(value: object, key: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not all(
+            isinstance(name, str) and name.strip() and not re.search(r"[\x00-\x1f\x7f]", name)
+            for name in value
+        )
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError(f"{key}: expected a list of distinct non-empty workflow names")
+    return tuple(value)
+
+
 def parse_repo(name: str, value: object) -> Repo:
     key = f"repo.{slug(name)!r}"
     if not isinstance(value, dict) or value.keys() - REPO:
         raise ValueError(
-            f"{key}: expected lead or owners, review, requested, merged, ignored_status"
+            f"{key}: expected lead or owners, review, requested, merged, "
+            "ignored_status, ignored_workflows"
         )
     lead, review = value.get("lead"), value.get("review", STEWARD)
     requested = value.get("requested", AFTER)
@@ -145,7 +168,10 @@ def parse_repo(name: str, value: object) -> Repo:
     ignored = value.get("ignored_status")
     if ignored is not None:
         ignored = commit_status(ignored, f"{key}.ignored_status")
-    return Repo(name, lead, owners, review, merged, requested, ignored)
+    ignored_workflows = workflow_names(
+        value.get("ignored_workflows", []), f"{key}.ignored_workflows"
+    )
+    return Repo(name, lead, owners, review, merged, requested, ignored, ignored_workflows)
 
 
 def parse_settings(data: Mapping[str, object]) -> Settings:
