@@ -1207,6 +1207,12 @@ def collect_waiting(
             gone,
             before.search_started_at if keep_search or search_failed else search_started_at,
             before.tasks_started_at if keep_tasks or task_read.failed else tasks_started_at,
+            waiting.learned_bots(
+                before.bots,
+                answers,
+                (*search.items, *listed.items),
+                whole=not keep_search and not search.problems and not listed.problems,
+            ),
         )
         waiting.save(path, stored)
         if not keep_tasks and not task_read.failed:

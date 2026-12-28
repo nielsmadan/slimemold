@@ -352,6 +352,44 @@ def test_lagging_search_and_team_requests_decided_by_direct_read(
     ]
 
 
+def test_a_bot_stays_named_when_its_pull_request_moves_to_the_listed_place(
+    waits: Waits, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keeper = pull_list.Waiting("maintainer", "keeper")
+    # Both places hold #30 in the first round; #31 and #14 are a person's.
+    waits.fleet.pulls(
+        pull(30, "Bump urllib3", waiting_for=keeper),
+        pull(14, "Waits for the keeper", waiting_for=keeper),
+    )
+    waits.answer = Requests((requested(30, ago=HOUR, bot="dependabot"), requested(31, ago=HOUR)))
+    waits.poll()
+    assert {item["key"]: item.get("bot") for item in waits.shown(capsys)["items"]} == {
+        "o/project#30": "dependabot",
+        "o/project#31": None,
+        "o/project#14": None,
+    }
+
+    # The review request is gone, so only the listed place holds #30; the field stays.
+    waits.answer = Requests((requested(31, ago=HOUR),))
+    waits.poll(at=NOW + 60)
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert [item.key for item in stored.search.items] == ["o/project#31"]
+    assert sorted(item.key for item in stored.listed.items) == ["o/project#14", "o/project#30"]
+    assert {item["key"]: item.get("bot") for item in waits.shown(capsys, at=NOW + 60)["items"]} == {
+        "o/project#30": "dependabot",
+        "o/project#31": None,
+        "o/project#14": None,
+    }
+
+    # Once the pull request leaves the list, its entry leaves the stored map.
+    waits.fleet.pulls(pull(14, "Waits for the keeper", waiting_for=keeper))
+    waits.poll(at=NOW + 120)
+    stored = waiting.load(waits.fleet.state / waiting.NAME)
+    assert stored is not None
+    assert stored.bots == {}
+
+
 def test_task_done_leaves_and_new_task_appears(
     waits: Waits, capsys: pytest.CaptureFixture[str]
 ) -> None:

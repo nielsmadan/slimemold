@@ -330,16 +330,48 @@ def snoozed_line(snoozed: Sequence[Mapping[str, Any]]) -> str | None:
     return cut(f"{len(snoozed)} snoozed: {keys}", LINE)
 
 
+def bots_line(bots: Sequence[Mapping[str, Any]]) -> str | None:
+    if not bots:
+        return None
+    counts: dict[str, int] = {}
+    for item in bots:
+        counts[item["bot"]] = counts.get(item["bot"], 0) + 1
+    if len(counts) == 1:
+        ((login, _),) = counts.items()
+        text = f"{counted(len(bots), 'update')} by {login}"
+    else:
+        named = ", ".join(
+            f"{count} by {login}"
+            for login, count in sorted(counts.items(), key=lambda row: (-row[1], row[0]))
+        )
+        text = f"{counted(len(bots), 'update')}: {named}"
+    links: list[str] = []
+    used = len(text) + 2
+    for item in bots:
+        link = item.get("url")
+        if not (isinstance(link, str) and link and len(link) <= LINKED):
+            continue
+        gap = 0 if not links else 1
+        if used + gap + len(link) > LINE:
+            continue
+        links.append(link)
+        used += gap + len(link)
+    return cut(f"{text}: {' '.join(links)}" if links else text, LINE)
+
+
 def waiting_part(listing: Mapping[str, Any], now: datetime, room: int) -> list[str]:
     items, problems = listing["items"], listing["problems"]
+    by_bots = [item for item in items if item.get("bot")]
+    plain = [item for item in items if not item.get("bot")]
     note = snoozed_line(listing.get("snoozed", ()))
+    summary = bots_line(by_bots)
     if listing["complete"] and not items:
         return [NOTHING_WAITING, note] if note else [NOTHING_WAITING]
     head = [WAITING_HEADING, *(cut(f"This may not be the whole list: {p}", LINE) for p in problems)]
-    lines = [waiting_line(item, now) for item in items]
-    budget = room - (len(note) + 1 if note else 0)
+    lines = [waiting_line(item, now) for item in plain]
+    budget = room - (len(note) + 1 if note else 0) - (len(summary) + 1 if summary else 0)
     shown = part("\n".join(head), lines, budget, "and {count} more waiting")[0]
-    return [*shown, note] if note else shown
+    return [*shown, *([summary] if summary else []), *([note] if note else [])]
 
 
 def unlisted_updates(

@@ -1114,7 +1114,7 @@ sample = "~/team/notes/sample.md"
 
 At the first `nudge` the clock service runs at or after `at` each day, it sends one message in plain sentences. A clock that was down at `at` sends at its first run afterwards. The message has up to nine parts:
 
-- **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem. Snoozed items are left out of those lines and named in one line (`2 snoozed: owner/project#12, P-12`), also when nothing else waits. A digest that was already saved is sent as it is.
+- **What waits for you.** While `poll.toml` exists, the message opens with [what waits for the maintainer](#what-waits-for-the-maintainer), one line per item, oldest first: its age, its key, its title and its link, as in `- 3 days: owner/project#12 Add the list https://github.com/owner/project/pull/12`. Pull requests a bot opened get no line of their own: they are summed up in one line at the end of the part, `2 updates by dependabot`, with their links when they fit the line; updates by several bots share the line, as in `3 updates: 2 by dependabot, 1 by renovate`. When the list is cut, that line stays, because it stands for several items. A link over 150 characters is left out. A list that is empty and whole is the one line `Nothing is waiting for you.`; a list that may be incomplete says why, one line per problem. Snoozed items are left out of those lines and named in one line (`2 snoozed: owner/project#12, P-12`), also when nothing else waits. A digest that was already saved is sent as it is.
 - **Which tasks were closed.** The part counts closed tasks only and says so; merged changes are a part of their own. Read from task lists via `[tasks]` or `digest-tasks.toml`.
 - **The plan.** Open items from the same task lists, sorted by the configured order field.
 - **What comes next.** For each agent named in `next`, the text under `## Next` in that agent's notes file, up to 400 characters. An agent with no such section is listed as having written nothing yet, and one whose file cannot be read is listed as such.
@@ -2450,7 +2450,10 @@ Each task has the strings `uid`, `key` and `title`, with a non-empty `uid`. `sta
    "url": "https://github.com/owner/project/pull/12", "owner": "lead-a",
    "since": "2026-12-20T08:30:00Z", "reason": null, "needs": null},
   {"kind": "wait", "key": "P-12", "title": "Document retries", "url": null, "owner": "lead-b",
-   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose", "needs": "decision"}],
+   "since": "2026-12-21T10:05:00Z", "reason": "waits for Ada to choose", "needs": "decision"},
+  {"kind": "pull", "key": "owner/project#13", "title": "Bump urllib3 from 2.2 to 2.3",
+   "url": "https://github.com/owner/project/pull/13", "owner": "lead-a",
+   "since": "2026-12-23T07:15:00Z", "reason": null, "needs": null, "bot": "dependabot"}],
  "snoozed": [
   {"kind": "pull", "key": "owner/project#15", "title": "Defer cleanup",
    "url": "https://github.com/owner/project/pull/15", "owner": "lead-a",
@@ -2469,6 +2472,8 @@ Items are ordered oldest first, and one without a time comes last. `key` is uniq
 `owner` is the agent that has the pull request or the task, or `null`. `url` is the pull request's address, or the task's `link` when that starts with `http://` or `https://`. `reason` is the task's hold reason, `"checks fail; nobody is assigned"` for a pull request in an unwatched repository with failing checks, and `null` for any other pull request. `needs` is present on every item, including in `snoozed`: always `null` for pull requests, and `null` everywhere when none of `decision_tag`, `parked_tag` and `confirm_tag` is configured in `work.toml`. When at least one of those keys is configured, `task` and `wait` items carry `"parked"` if the task has `parked_tag`, else `"decision"` if it has `decision_tag`, else `"confirm"` if it has `confirm_tag`, else `"action"`. A changed tag appears after the next poll or `waiting collect`. A task whose link is a pull request already in the list is left out.
 
 Every item of kind `task`, in `items` and in `snoozed`, also has `pull_state`: the state in the [pull request list](#pull-request-list) of the pull request its `url` names, or `null` when it has no url or the list holds no row for it, as for a task's `link` under [owners](#owners).
+
+Every pull request item, in `items` and in `snoozed`, that a bot opened also has `bot` with the bot's login, for example `"bot": "dependabot"`; the field is left out when a person opened the pull request or GitHub names no author (a deleted account). A bot is what GitHub calls one: the author's GraphQL type is `Bot`, whatever its name. A bot's pull request that somebody else pushed to is still the bot's. The poll learns the login from the search for review requests and keeps it in `waiting.json`, under a top-level `bots` key an older build reads and ignores, from round to round — also while only the pull request list holds the item — so the field does not appear and disappear. A round that may not have read the whole list leaves what it learned, and the entry leaves with the item.
 
 The names are optional. Put them in `waiting.toml` beside `poll.toml`, a file written by hand that [rules installation](#installing-clock-rules) refuses. Without it there are no `wait` items. A name matches as a whole word, in any case:
 
