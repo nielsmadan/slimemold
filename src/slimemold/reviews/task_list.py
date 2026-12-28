@@ -118,7 +118,8 @@ def output(command: tuple[str, ...], env: Mapping[str, str]) -> bytes:
         raise ReadError("list timeout") from None
     finally:
         if child.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
+            # Darwin returns EPERM when signaling a zombie-only process group.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(child.pid, signal.SIGKILL)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 child.wait(timeout=REAP_SECONDS)
