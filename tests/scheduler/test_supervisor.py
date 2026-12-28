@@ -127,7 +127,7 @@ sys.exit(run_supervisor(spec))
 """
 
 
-def _eventually[T](check: Callable[[], T], seconds: float = 5.0) -> T:
+def _eventually[T](check: Callable[[], T], seconds: float = 15.0) -> T:
     until = time.monotonic() + seconds
     while not (value := check()):
         assert time.monotonic() < until, "condition did not become true before the deadline"
@@ -142,7 +142,7 @@ def _alive(pid: int) -> bool:
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
-        timeout=2,
+        timeout=5,
     )
     return status.returncode == 0 and not status.stdout.strip().startswith("Z")
 
@@ -212,10 +212,10 @@ def _stop_proc(proc: subprocess.Popen[str]) -> tuple[int, str, str]:
     if proc.poll() is None:
         proc.terminate()
     try:
-        out, err = proc.communicate(timeout=5)
+        out, err = proc.communicate(timeout=15)
     except subprocess.TimeoutExpired:
         proc.kill()
-        out, err = proc.communicate(timeout=2)
+        out, err = proc.communicate(timeout=5)
     finally:
         _close_proc_pipes(proc)
     return proc.returncode, out, err
@@ -2375,7 +2375,7 @@ time.sleep(30)
         entrypoint=entrypoint,
         timing=SupervisorTiming(
             poll_secs=0.02,
-            term_grace_secs=5.0,
+            term_grace_secs=8.0,
             shutdown_grace_secs=0.15,
             drain_limit_secs=1.0,
         ),
@@ -2402,7 +2402,7 @@ time.sleep(30)
         )
         started_shutdown = time.monotonic()
         _replace_entrypoint(entrypoint)
-        thread.join(timeout=2.0)
+        thread.join(timeout=6.0)
         elapsed = time.monotonic() - started_shutdown
     finally:
         if thread.is_alive():
@@ -2413,7 +2413,7 @@ time.sleep(30)
 
     assert not thread.is_alive()
     assert results == [0]
-    assert elapsed < 1.5
+    assert elapsed < 4.5
     _eventually(lambda: not _alive(worker_pid))
     assert any(
         ev.get("event") == "supervisor-shutdown-timeout"

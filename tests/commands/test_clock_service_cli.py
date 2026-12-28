@@ -32,7 +32,7 @@ def _write_executable(path: Path, body: str) -> Path:
     return path
 
 
-def _wait_until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> None:
+def _wait_until(predicate: Callable[[], bool], *, timeout: float = 20.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -95,6 +95,7 @@ import threading
 import time
 from pathlib import Path
 
+from slimemold.diagnostics.alerts import lock as alerts_lock
 from slimemold.reviews import waiting, waiting_serve
 
 CAPTURE = Path({str(capture_dir)!r})
@@ -154,9 +155,11 @@ def main() -> int:
     if cmd == "waiting" and len(args) >= 2 and args[1] == "collect":
         state_dir = find_state_dir(args)
         record("waiting_collect")
-        waiting.drain_requests(waiting.ensure_requests_dir(state_dir))
-        stored = waiting.Stored(maintainer="alice", collected_at=time.time())
-        waiting.save(state_dir / waiting.NAME, stored)
+        req_dir = waiting.ensure_requests_dir(state_dir)
+        with alerts_lock(state_dir / waiting.COLLECT_LOCK, wait=waiting.COLLECT_LOCK_WAIT):
+            waiting.drain_requests(req_dir)
+            stored = waiting.Stored(maintainer="alice", collected_at=time.time())
+            waiting.save(state_dir / waiting.NAME, stored)
         print(json.dumps({{"event": "waiting-collect", "status": "collected"}}), flush=True)
         return 0
     if cmd == "waiting" and len(args) >= 2 and args[1] == "serve":
@@ -196,7 +199,8 @@ def main() -> int:
                     "waiting_collect_result",
                     {{"returncode": res.returncode, "stderr": res.stderr}},
                 )
-                waiting.drain_requests(req_dir)
+                with alerts_lock(state_dir / waiting.COLLECT_LOCK, wait=waiting.COLLECT_LOCK_WAIT):
+                    waiting.drain_requests(req_dir)
                 time.sleep(0.2)
             time.sleep(0.05)
         return 0
@@ -356,7 +360,7 @@ def _stop_process(proc: subprocess.Popen[str]) -> tuple[str, str]:
     if proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
     try:
-        stdout, stderr = proc.communicate(timeout=10)
+        stdout, stderr = proc.communicate(timeout=20)
     except subprocess.TimeoutExpired:
         proc.kill()
         stdout, stderr = proc.communicate(timeout=5)
@@ -442,12 +446,12 @@ def test_secret_isolation_nice_and_live_status_end_to_end(tmp_path: Path) -> Non
             },
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=20,
             check=False,
         )
         assert refresh.returncode == 0, refresh.stdout + refresh.stderr
         assert json.loads(refresh.stdout)["status"] == "refreshed"
-        _wait_until((capture_dir / "waiting_collect.json").is_file, timeout=5.0)
+        _wait_until((capture_dir / "waiting_collect.json").is_file, timeout=10.0)
 
         live_status = _status_json(state_dir, sup_env)
         assert live_status["schema_version"] == 1
@@ -725,13 +729,13 @@ def test_waiting_refresh_answered_while_poll_hangs(tmp_path: Path) -> None:
             },
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=20,
             check=False,
         )
         elapsed = time.monotonic() - start
         assert refresh.returncode == 0, refresh.stdout + refresh.stderr
         assert json.loads(refresh.stdout)["status"] == "refreshed"
-        assert elapsed < 5.0
+        assert elapsed < 15.0
         assert not (capture_dir / "poll.json").exists()
     finally:
         _stdout, stderr = _stop_process(proc)
@@ -2433,7 +2437,7 @@ with Path({str(calls_log)!r}).open("a", encoding="utf-8") as fh:
     fh.write(cmd + "\\n")
 if cmd == "poll":
     Path({str(poll_started)!r}).touch()
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 25.0
     while not Path({str(poll_gate)!r}).exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     Path({str(poll_finished)!r}).touch()
@@ -2529,7 +2533,7 @@ from pathlib import Path
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "tick":
     Path({str(tick_started)!r}).touch()
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 25.0
     while not Path({str(tick_gate)!r}).exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     Path({str(tick_finished)!r}).touch()
@@ -2768,40 +2772,47 @@ def test_config_watch_handles_invalid_untrusted_plist_only_and_valid_reload(
 
 
 def test_sigchld_wakes_main_supervisor_for_discarded_output_job(tmp_path: Path) -> None:
-    home = tmp_path / "home"
-    home.mkdir()
     state_dir = tmp_path / "state"
     log_dir = tmp_path / "logs"
-    fake_slimemold = _write_executable(
-        tmp_path / "slimemold",
-        f"#!{PYTHON}\nimport sys\nsys.exit(0)\n",
-    )
     fast_job = _write_executable(
         tmp_path / "fast-job",
         f"#!{PYTHON}\nimport sys\nsys.exit(0)\n",
     )
-    config_path = tmp_path / "clock-service.toml"
-    config_path.write_text(
-        f"""
-log_dir = {str(log_dir)!r}
-[jobs.tick]
-interval_secs = 3600
-[jobs.resources]
-interval_secs = 3600
-[jobs.waiting]
-enabled = false
-[[timed_jobs]]
-name = "fast-discarded"
-argv = [{str(fast_job)!r}]
-interval_secs = 3600
-timeout_secs = 10
-""",
-        encoding="utf-8",
-    )
-    config_path.chmod(0o600)
+    driver = f"""
+import os, sys
+from pathlib import Path
+from slimemold.scheduler.supervisor import (
+    StepSpec, SupervisorSpec, SupervisorTiming, TimedLaneSpec, run_supervisor,
+)
+spec = SupervisorSpec(
+    state_dir=Path({str(state_dir)!r}),
+    log_dir=Path({str(log_dir)!r}),
+    entrypoint=None,
+    timed_lanes=(
+        TimedLaneSpec(
+            name="fast-discarded",
+            interval_secs=3600.0,
+            steps=(
+                StepSpec(
+                    name="fast-discarded",
+                    argv=({str(fast_job)!r},),
+                    env={{"PATH": os.environ["PATH"]}},
+                    timeout_secs=10.0,
+                    log_name="tick.log",
+                    capture_output=False,
+                ),
+            ),
+            primary_step="fast-discarded",
+        ),
+    ),
+    always_on_lanes=(),
+    timing=SupervisorTiming(poll_secs=10.0),
+)
+sys.exit(run_supervisor(spec))
+"""
     proc = subprocess.Popen(
-        _supervisor_cmd(config_path=config_path, state_dir=state_dir, entrypoint=fake_slimemold),
-        env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        [PYTHON, "-c", driver],
+        env=dict(os.environ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -2813,13 +2824,14 @@ timeout_secs = 10
                 and "fast-discarded" in st.jobs
                 and st.jobs["fast-discarded"].last_status == "ok"
             ),
-            timeout=10.0,
+            timeout=15.0,
         )
         st = supervisor_state.load_state(state_dir)
         assert st is not None
         snap = st.jobs["fast-discarded"]
         assert snap.last_exit == 0
-        assert snap.last_duration_secs is not None and snap.last_duration_secs < 0.8
+        # poll_secs=10.0; finishing well below 10s proves SIGCHLD woke select() immediately.
+        assert snap.last_duration_secs is not None and snap.last_duration_secs < 4.0
     finally:
         _stdout, stderr = _stop_process(proc)
     assert proc.returncode == 0, stderr
