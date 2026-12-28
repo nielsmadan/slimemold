@@ -114,8 +114,8 @@ def opening(handle: str) -> str:
         f"Your assigned Callboard handle is {handle}.\n"
         "First, join Callboard under it if you have not joined yet, then end this turn and do "
         "nothing else. A startup check comes as the next message and can only reach you between "
-        "turns. Answer it, end your turn again, and begin the work below once you are told that "
-        "the check is done.\n"
+        "turns. Answer it as instructed. If the answer command reports ready, begin the work "
+        "below. Otherwise end your turn again and wait until you are told the check is done.\n"
     )
 
 
