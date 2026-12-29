@@ -158,6 +158,21 @@ def _pulls(db: sqlite3.Connection, tables: set[str]) -> dict[str, list[JSON]]:
     return held
 
 
+def _sessions(
+    db: sqlite3.Connection,
+    tables: set[str],
+    origin_starts: dict[str, tuple[str | None, int | None, bool, str | None]],
+) -> dict[str, str]:
+    sessions = {k: sid for k, (_, _, _, sid) in origin_starts.items() if sid is not None}
+    if "attempt_readiness" in tables:
+        for attempt_id, sid in db.execute(
+            "SELECT attempt_id, session FROM attempt_readiness WHERE session IS NOT NULL"
+        ):
+            if text := _optional_text(sid):
+                sessions[attempt_id] = text
+    return sessions
+
+
 def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
     if db.execute("PRAGMA user_version").fetchone() != (1,):
         raise ValueError("unsupported dispatch schema")
@@ -183,15 +198,23 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
     )
     origin_starts = (
         {
-            attempt_id: (_optional_text(harness), _optional_int(started_at), failure is not None)
-            for attempt_id, harness, started_at, failure in db.execute(
-                "SELECT attempt_id, harness, started_at, failure FROM attempt_origin_starts"
+            attempt_id: (
+                _optional_text(harness),
+                _optional_int(started_at),
+                failure is not None,
+                _optional_text(sid),
+            )
+            for attempt_id, harness, started_at, failure, sid in db.execute(
+                "SELECT attempt_id, harness, started_at, failure, native_session_id "
+                "FROM attempt_origin_starts"
             )
         }
         if "attempt_origin_starts" in tables
         else {}
     )
-    harnesses = _worker_harnesses(db, tables, origin_starts)
+    origin_meta = {k: (h, s, f) for k, (h, s, f, _) in origin_starts.items()}
+    harnesses = _worker_harnesses(db, tables, origin_meta)
+    sessions = _sessions(db, tables, origin_starts)
     engines = (
         {
             attempt_id: (_optional_text(model), _optional_text(effort))
@@ -202,14 +225,14 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
         if "attempt_start_engines" in tables
         else {}
     )
-    started_times = _started_times(db, tables, origin_starts)
+    started_times = _started_times(db, tables, origin_meta)
     acceptances = _acceptances(db, tables)
     drops = (
         {r[0] for r in db.execute("SELECT attempt_id FROM attempt_drops")}
         if "attempt_drops" in tables
         else set()
     )
-    failed, ready = _readiness(db, tables, origin_starts)
+    failed, ready = _readiness(db, tables, origin_meta)
     retired, exits = _retirements_and_exits(db, tables)
     pulls = _pulls(db, tables)
     job_map = job_links.links_by_receipt(db)
@@ -262,6 +285,7 @@ def read_dispatches(db: sqlite3.Connection) -> list[JSON]:
                 "task": task,
                 "receipt": receipt,
                 "attempt": attempt,
+                "session": sessions.get(attempt) if attempt is not None else None,
                 "caller": {
                     "agent": lead,
                     "harness": caller_harness,

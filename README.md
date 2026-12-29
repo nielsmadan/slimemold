@@ -1260,6 +1260,7 @@ Pull request findings cover changes opened by `dev` and, when enabled, [dependen
 | `update-stuck` | a configured bot's open, non-draft update has passed checks, has auto-merge enabled and opened at least 24 hours ago, and `notify` is on | head commit | the lead or one owner, chosen as for `red-main` |
 | `task-pickup` | the configured command lists a waiting task | task UID and recipient, until the UID leaves the list | the agent for its area, or the triage recipient |
 | `worker-idle` | a verified worker with an open task, no claimed PR and intact launch processes has been idle for the configured interval | idle period | the agent that made the task request |
+| `worker-silent` | a verified live worker (including one with a claimed PR) has stayed silent while working, or idle with a `rate_limit` or `error` problem, for `silent_minutes`, and stayed silent after one wake message (or the wake could not be delivered) | silent period | one Bellhop wake to the worker's session, then the agent that made the task request |
 | `stale` | a pull request had no update for `quiet_days`, is not parked and does not wait for the maintainer; only with [`stale-pulls.toml`](#stale-pull-requests) | last update and agent, and again after each further `quiet_days` | the pull request's agent, all of its own in one message |
 | `no-reviewer` | a review is wanted and `[reviewers]` has no entry for the pull request's agent | | nobody; printed at every run until the config names a reviewer |
 | `unclaimed` | a pull request in a repository with `owners` has no known agent | | nobody; its `review`, `changes`, `red` and `conflict` findings are held unless a [retired claim](#retiring-an-unfinished-spore) supplies a recipient for PR findings |
@@ -1530,7 +1531,7 @@ With `--apply`, each finding is sent once:
 - **Standalone messages:** Each `red-main`, `update-red` and `update-stuck` gets its own DM with the repository, kind, link, full commit, checks link and task key. The task key uses the lowercase repository name and is omitted if it exceeds 64 characters or fails dispatch’s name check. The target branch is included when its name passes a conservative ASCII ref check. The recipient can pass the whole message on unchanged.
 - **Waiting tasks:** one DM per recipient lists up to 15 task keys with their permitted tags. See [Waiting tasks](#waiting-tasks).
 - **Ready tasks:** one DM per absent owner lists up to 15 task keys. See [Ready tasks](#ready-tasks).
-- **Idle workers:** each `worker-idle` gets its own DM with the dispatch task, attempt ID and idle minutes.
+- **Idle and silent workers:** each `worker-idle` and `worker-silent` gets its own DM to the dispatching agent; `worker-silent` first sends one keyed Bellhop wake message (`--session-only --urgency idle`) to the worker's session.
 - **Stale pull requests:** one DM per agent and run lists up to 15 of its own. See [Asking the agent](#asking-the-agent).
 - **Red reminders:** one DM per recipient and run lists up to 15 due items that are still red. See [Red reminders](#red-reminders).
 - **Other findings to an agent:** one Callboard DM from the clock per agent and run, listing up to 15 findings with their links; the rest follow with the next run. A DM starts an agent that is not running.
@@ -1593,21 +1594,30 @@ The counts, keys and Bellhop IDs are kept in `poll-workers.json` beside `poll.js
 
 ### Idle workers
 
-To enable `worker-idle`, create `worker-idle.toml` beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)). An empty file uses the default. To change the interval, set a positive whole number of minutes:
+To enable `worker-idle` and `worker-silent`, create `worker-idle.toml` beside `poll.toml` (write it by hand or [install it from the definitions repository](#installing-clock-rules)). An empty file uses both defaults (`idle_minutes = 15`, `silent_minutes = 60`). To change either interval, set a positive whole number of minutes:
 
 ```toml
 idle_minutes = 15
+silent_minutes = 60
 ```
 
-The preview shows the project/task key, attempt ID, idle minutes, recipient and trigger. With `--apply`, the clock sends one standalone Callboard DM to the agent that made the task request. That agent must be on the [recipient list](#the-recipient-list). For example:
+**Idle workers (`worker-idle`):** the preview shows the project/task key, attempt ID, idle minutes, recipient and trigger (plus `problem` if reported). With `--apply`, the clock sends one standalone Callboard DM to the agent that made the task request. That agent must be on the [recipient list](#the-recipient-list). For example:
 
 ```text
 widgets/fix-layout (attempt 0123456789abcdef0123456789abcdef) has been idle for 18 minutes.
 ```
 
-The poll checks that the worker verified startup, still has the same pinned processes and has neither claimed a PR nor reported a finish, drop or retirement. HooklineSinker must list its native session as running and idle with zero subagents. The interval starts at its `observedAt` timestamp. After a notice the poll must see the session working before another idle period can send one. Missing or uncertain evidence sends nothing. An unsent DM is withdrawn if the worker resumes work, disappears, ends, claims a PR or loses its configured recipient. Removing the idle config withdraws unsent notices. Already stored receipts still settle, including while worker observations are unavailable. Restart windows and a paused clock hold delivery. Each idle period gets one successfully settled notice, but a send whose outcome stays unknown can repeat up to the shared attempt limit.
+When HooklineSinker reports `activity.problem`, the DM names it (for example `Reported problem: rate_limit.`). The idle check covers verified live workers that have not claimed a PR or reported a finish, drop or retirement: ordinary workers whose pinned processes are intact, and origin-handoff workers whose live native session is reported. After the first install, every Antigravity worker that is already idle without a claimed PR gives one notice. HooklineSinker must list the native session as running and idle with zero subagents. The interval starts at its `observedAt` timestamp. After a notice the poll must see the session working before another idle period can send one. Missing or uncertain evidence sends nothing. An unsent DM is withdrawn if the worker resumes work, disappears, ends, claims a PR or loses its configured recipient. Removing the config withdraws unsent notices. Already stored receipts still settle, including while worker observations are unavailable. Restart windows and a paused clock hold delivery. Each idle period gets one successfully settled notice, but a send whose outcome stays unknown can repeat up to the shared attempt limit. Its queue and record of reported attempts live in `poll-worker-idle.json` in the clock state directory.
 
-The check runs after the ordinary round, with its own lock, using time left in the poll budget. Five-second activity probes and the usual 12-second Callboard timeout must fit in the remaining budget. Configuration and ledger failures are reported after the ordinary round. Its queue and record of reported attempts live in `poll-worker-idle.json` in the clock state directory.
+#### Silent workers
+
+`worker-silent` covers verified live workers (including workers with a claimed PR) whose HooklineSinker session reports `subagents: 0` and either `working`, or `idle` with `activity.problem` equal to `rate_limit` or `error` (not `interrupted`, not plain `idle`). Silence starts at the later of `observedAt` and the `lstat` modification time of `session.transcriptPath` when reported (file contents are never read).
+
+After `silent_minutes` (default 60 in `worker-idle.toml`), the clock records the wake in `poll-worker-silent.json` and sends one keyed Bellhop message (`--session-only --urgency idle`) to the exact session, skipping subscriptions whose pacing `full_until` is in the future or whose known weekly/monthly window is at 100% before reset, and waking at most one worker per subscription per round. If no activity occurs past two minutes after the wake, the dispatching agent receives one Callboard DM 15 minutes later naming the worker, when it went silent, the wake time, and `activity.problem` if present. Existing recipient, pause, restart and provider-hold rules apply. `slimemold poll` without `--apply` previews both wakes (`worker-silent-wake`) and lead notices (`worker-silent`). An unreadable `poll-worker-silent.json` is logged and cleared so the next round starts afresh; keeping it separate from `poll-worker-idle.json` lets an earlier build read a default `worker-idle.toml` (without `silent_minutes`) and `poll-worker-idle.json` unchanged (remove an explicit `silent_minutes` line before rolling back).
+
+**What it cannot see:** harnesses that do not track active subagents report `subagents: 0`, and a long quiet command or subagent can look silent for `silent_minutes`, which is why the first step is a harmless message asking an active worker to keep waiting. Unreadable dispatch or HooklineSinker evidence, or missing/unreadable/future transcript paths, sends nothing.
+
+Both checks run after the ordinary round, each with its own lock, using time left in the poll budget. Five-second activity probes and the usual 12-second Callboard timeout must fit in the remaining budget. Configuration and ledger failures are reported after the ordinary round.
 
 ### Waiting tasks
 
@@ -2179,6 +2189,7 @@ Each entry carries:
 
 - `project`, `task`, `receipt` — the request identity.
 - `attempt` — the attempt ID, or `null` if the dispatch was never started.
+- `session` — the native session ID once bound, or `null`.
 - `caller` — `{"agent", "harness", "model", "effort"}` for the session that ran `slimemold dispatch`.
 - `profile` — the profile named by the lead or chosen at dispatch.
 - `level`, `subscription`, `priority`, `reason` — the original choice from `request_choices`, present for dispatches by level.

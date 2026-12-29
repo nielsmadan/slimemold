@@ -1,0 +1,578 @@
+import json
+import os
+import sqlite3
+import time
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+from fixtures.poll_worker_fixture import ATTEMPT, MEMBER, START, Field, ok
+from fixtures.provider_fixture import record, waits
+from reviews.test_poll_idle import SYNC
+from reviews.test_poll_send import World
+from slimemold import cli
+from slimemold.commands import common as _cmd_common
+from slimemold.config import service_policy
+from slimemold.providers import pace, pace_config
+from slimemold.reviews import poll_idle, poll_silent
+from slimemold.runtime.launch_records import Kind
+from slimemold.runtime.self_exit import Process
+from slimemold.scheduler.clock_io import ServiceError, Services
+from slimemold.scheduler.schedule import Cron, Job
+from slimemold.spores import (
+    attempt_members,
+    attempt_origin,
+    attempt_origin_acceptance,
+    attempt_readiness,
+    attempt_receipt,
+    dispatch,
+    retirement_record,
+)
+
+NOW = 1_800_000_000
+ATTEMPT_2 = "bc" * 16
+ATTEMPT_3 = "cd" * 16
+SID_2 = str(UUID(ATTEMPT_2))
+PACE_TOML = """
+zone = "UTC"
+max_age_minutes = 60
+
+[subscriptions.sub-a]
+provider = "prov-a"
+account = "acct-a"
+weekly = "week"
+short = "short"
+
+[subscriptions.sub-b]
+provider = "prov-b"
+account = "acct-b"
+weekly = "week"
+short = "short"
+"""
+
+
+def _init_dispatch(directory: Path) -> sqlite3.Connection:
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    path = directory / dispatch.NAME
+    if not path.exists():
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA foreign_keys = ON")
+    if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        for ddl in (
+            dispatch.SCHEMA,
+            dispatch.ATTEMPTS_SCHEMA,
+            dispatch.CHOICES_SCHEMA,
+            attempt_members.LAUNCHES,
+            attempt_members.PROCESSES,
+            attempt_readiness.SCHEMA,
+            attempt_origin.SCHEMA,
+            attempt_receipt.SCHEMA,
+            (
+                "CREATE TABLE attempt_pulls ("
+                "attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id), "
+                "repo TEXT NOT NULL, number INTEGER NOT NULL, "
+                "PRIMARY KEY (attempt_id, repo, number)) STRICT"
+            ),
+        ):
+            db.execute(ddl)
+        db.execute("PRAGMA user_version = 1")
+    return db
+
+
+def add_attempt(  # noqa: PLR0913
+    directory: Path,
+    *,
+    attempt_id: str = ATTEMPT,
+    task: str = "task",
+    lead: str = "lead",
+    harness: str = "pi",
+    pid: int = 100,
+    origin: bool = False,
+    subscription: str | None = "sub-a",
+    pulls: tuple[tuple[str, int], ...] = (),
+    accepted: bool = False,
+    retired: bool = False,
+) -> str:
+    sid, stamp, receipt = str(UUID(attempt_id)), int(START.timestamp()), attempt_id[::-1]
+    with closing(_init_dispatch(directory)) as db, db:
+        db.execute(
+            "INSERT INTO requests VALUES ('project',?,?,?, 'brief',?)",
+            (task, lead, "worker-mid", receipt),
+        )
+        db.execute("INSERT INTO attempts VALUES (?,?)", (receipt, attempt_id))
+        if subscription is not None:
+            db.execute(
+                "INSERT INTO request_choices VALUES (?,'mid',?,'normal','room')",
+                (receipt, subscription),
+            )
+        if origin:
+            db.execute(
+                "INSERT INTO attempt_origin_starts VALUES (?,?,?,?,?,?,?,?,NULL)",
+                (
+                    attempt_id,
+                    f"spore-{attempt_id}",
+                    harness,
+                    attempt_id,
+                    stamp + 300,
+                    pid,
+                    stamp,
+                    sid,
+                ),
+            )
+            db.execute(
+                "INSERT INTO attempt_receipt_exchanges VALUES (?,?,?,'present',1,1,NULL)",
+                (attempt_id, f"ch-{attempt_id}", f"bh_{attempt_id[:12]}"),
+            )
+            if accepted:
+                t = attempt_origin_acceptance.TABLES["merged"]
+                db.execute(attempt_origin_acceptance.SCHEMA.format(table=t))
+                db.execute(
+                    "INSERT INTO attempt_origin_merges VALUES (?,?,?,?)",
+                    (attempt_id, lead, "{}", stamp + 50),
+                )
+            if retired:
+                db.execute(
+                    retirement_record.ORIGIN_SCHEMA.format(table=retirement_record.ORIGIN_TABLE)
+                )
+                db.execute(
+                    f"INSERT INTO {retirement_record.ORIGIN_TABLE}(attempt_id,receipt,session,requested_at) "  # noqa: S608
+                    "VALUES (?,?,?,?)",
+                    (attempt_id, "ee" * 16, sid, stamp + 20),
+                )
+        else:
+            db.execute(
+                "INSERT INTO attempt_launches VALUES (?,?,?,?)",
+                (attempt_id, f"spore-{attempt_id}", harness, attempt_id),
+            )
+            db.execute(
+                "INSERT INTO attempt_processes VALUES (?,?,?,?,?,?)",
+                (attempt_id, Kind.PI.value, "owner", MEMBER, pid, stamp),
+            )
+            db.execute(
+                "INSERT INTO attempt_readiness VALUES (?,?,?,?,1,1,NULL)",
+                (attempt_id, stamp + 300, f"ch-{attempt_id}", sid),
+            )
+        for repo, number in pulls:
+            db.execute("INSERT INTO attempt_pulls VALUES (?,?,?)", (attempt_id, repo, number))
+    return sid
+
+
+def write_pace(config_dir: Path, state_dir: Path, figures: dict[str, pace.Figure]) -> None:
+    (config_dir / pace_config.CONFIG).write_text(PACE_TOML)
+    settings = pace_config.load_settings(config_dir / pace_config.CONFIG)
+    assert settings is not None
+    entries = {
+        name: pace.Entry(pace.source(settings.subscriptions[name]), (fig,), "ok")
+        for name, fig in figures.items()
+    }
+    pace.save(state_dir, pace.State(entries, {}))
+
+
+class SilentClock(World):
+    def __init__(self, path: Path, patch: pytest.MonkeyPatch) -> None:
+        super().__init__(path, patch)
+        self.now = NOW
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.switch = path / poll_idle.CONFIG
+        self.switch.touch()
+        self.sync = path / "config/slimemold/config.toml"
+        self.sync.parent.mkdir(parents=True)
+        self.sync.write_text(SYNC)
+        self.transcripts = path / "transcripts"
+        self.transcripts.mkdir()
+        self.field = Field()
+        self.field.native = []
+        self.field.table = {}
+        self.bellhop_sends: list[tuple[str, ...]] = []
+        self.bellhop_send_fn: Any = None
+        patch.setattr(time, "time", lambda: self.now)
+        patch.setattr(poll_silent, "probe", lambda env: self.field.call)
+        patch.setattr(poll_idle, "probe", lambda env: self.field.call)
+        patch.setattr(poll_idle, "processes", self.field.processes)
+        patch.setattr(Services, "call", staticmethod(self._call))
+
+    def _call(self, *args: str, timeout: float = 12) -> dict[str, Any]:
+        assert args[:2] == ("bellhop", "send")
+        self.bellhop_sends.append(args)
+        if callable(self.bellhop_send_fn):
+            result: dict[str, Any] = self.bellhop_send_fn(args)
+            return result
+        sid = args[args.index("--urgency") + 2]
+        key = args[args.index("--key") + 1]
+        return ok(
+            message={
+                "id": f"bh_{len(self.bellhop_sends):012x}",
+                "key": key,
+                "state": "sent",
+                "detail": None,
+                "target": {"kind": "session", "session_id": sid},
+            }
+        )
+
+    def add_worker(  # noqa: PLR0913
+        self,
+        *,
+        attempt_id: str = ATTEMPT,
+        task: str = "task",
+        pid: int = 100,
+        harness: str = "pi",
+        origin: bool = False,
+        subscription: str | None = "sub-a",
+        pulls: tuple[tuple[str, int], ...] = (),
+        phase: str = "working",
+        obs_ago: int = 3600,
+        mtime_ago: int | None = 3600,
+        problem: str | None = None,
+    ) -> tuple[str, Path | None]:
+        sid = add_attempt(
+            self.state,
+            attempt_id=attempt_id,
+            task=task,
+            harness=harness,
+            pid=pid,
+            origin=origin,
+            subscription=subscription,
+            pulls=pulls,
+        )
+        self.field.table[pid] = Process(1, START, harness)
+        tpath: Path | None = None
+        if mtime_ago is not None:
+            tpath = self.transcripts / f"{sid}.jsonl"
+            tpath.write_text("")
+            os.utime(tpath, (self.now - mtime_ago, self.now - mtime_ago))
+        act: dict[str, object] = {"subagents": 0, **({"problem": problem} if problem else {})}
+        self.field.native.append(
+            {
+                "agent": harness,
+                "running": True,
+                "remoteHost": None,
+                "protocol": 1,
+                "phase": phase,
+                "observedAt": datetime.fromtimestamp(self.now - obs_ago, UTC).isoformat(),
+                "activity": act,
+                "process": {"pid": pid, "startedAt": START.isoformat()},
+                "session": {"id": sid, "transcriptPath": str(tpath) if tpath else None},
+            }
+        )
+        return sid, tpath
+
+    def update(self, sid: str, *, phase: str | None = None, at: float | None = None) -> None:
+        row = next(r for r in self.field.native if r["session"]["id"] == sid)
+        if phase is not None:
+            row["phase"] = phase
+        if at is not None:
+            row["observedAt"] = datetime.fromtimestamp(at, UTC).isoformat()
+            if row["session"]["transcriptPath"]:
+                os.utime(row["session"]["transcriptPath"], (at, at))
+
+    def preview(self) -> None:
+        assert cli.main(["poll", "--config", str(self.config), "--state-dir", str(self.state)]) == 0
+
+    def service(self, patch: pytest.MonkeyPatch) -> None:
+        paths = _cmd_common.ClockPaths(
+            self.sync.parent.parent.parent, self.sync.parent.parent, self.state, {}
+        )
+        self.config.rename(self.sync.with_name("poll.toml"))
+        self.switch.rename(self.sync.with_name(poll_idle.CONFIG))
+        patch.setattr(_cmd_common, "clock_paths", lambda args: paths)
+        patch.setattr(_cmd_common, "service_paths", lambda p: p)
+        patch.setattr(
+            service_policy,
+            "installed_policy",
+            lambda: service_policy.ClockPolicy(frozenset({"lead"})),
+        )
+
+
+@pytest.fixture
+def sclock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SilentClock:
+    return SilentClock(tmp_path, monkeypatch)
+
+
+def test_woken_once_then_told_once_with_preview_and_claimed_pr(
+    sclock: SilentClock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid, _ = sclock.add_worker(
+        pulls=(("o/r", 7),), obs_ago=3599, mtime_ago=3599, problem="rate_limit"
+    )
+    sclock.preview()
+    assert capsys.readouterr().out == ""
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    sclock.now += 1
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["kind"] for e in shown] == [poll_silent.WAKE_KIND]
+
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    assert len(sclock.bellhop_sends) == 1
+    args = sclock.bellhop_sends[0]
+    assert "--session-only" in args and args[args.index("--urgency") + 1] == "idle"
+    assert args[args.index("--key") + 1] == poll_silent.wake_key(ATTEMPT, NOW - 3599)
+    text = args[args.index(sid) + 1]
+    assert all(
+        p in text for p in (poll_silent.iso_utc(NOW - 3599), "limit or an error", "keep waiting")
+    )
+    assert sclock.dms == []
+
+    sclock.now += 15 * 60
+    capsys.readouterr()
+    sclock.preview()
+    shown = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["kind"] for e in shown] == [poll_silent.KIND]
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    assert len(sclock.bellhop_sends) == 1 and len(sclock.dms) == 1
+    assert f"project/task (attempt {ATTEMPT})" in sclock.dms[0][1]
+    assert "Slime Mold tried to wake it at " in sclock.dms[0][1]
+    assert ", without effect." in sclock.dms[0][1]
+    assert "Reported problem: rate_limit." in sclock.dms[0][1]
+
+
+def test_not_woken_while_subscription_full_and_unreadable_pace_still_wakes(
+    sclock: SilentClock,
+) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=3600, mtime_ago=3600
+    )
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=102, subscription="sub-b", obs_ago=3600, mtime_ago=3600
+    )
+    write_pace(
+        sclock.config.parent,
+        sclock.state,
+        {
+            "sub-a": pace.Figure(
+                40.0, sclock.now + 86400, sclock.now - 60, full_until=sclock.now + 1800
+            ),
+            "sub-b": pace.Figure(100.0, sclock.now + 1800, sclock.now - 60, full_until=None),
+        },
+    )
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    sclock.now += 1800
+    (sclock.config.parent / pace_config.CONFIG).write_text("broken = [\n")
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 2
+
+
+def test_one_wake_per_subscription_per_round(sclock: SilentClock) -> None:
+    sid1, _ = sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=4200, mtime_ago=4200
+    )
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="t2",
+        pid=102,
+        origin=True,
+        harness="origin-h",
+        subscription="sub-a",
+        obs_ago=3900,
+        mtime_ago=3900,
+    )
+    sid3, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_3, task="t3", pid=103, subscription="sub-b", obs_ago=3600, mtime_ago=3600
+    )
+
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends] == [sid1, sid3]
+    assert sclock.run() == 0
+    assert [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[2:]] == [sid2]
+
+
+def test_wake_echo_ignored_and_activity_in_between_ends_period(sclock: SilentClock) -> None:
+    sid, _ = sclock.add_worker(obs_ago=3600, mtime_ago=3600)
+    assert sclock.run() == 0
+    woke_at = sclock.now
+
+    # Bump within 2-minute echo window does not end the period.
+    sclock.now = woke_at + 60
+    sclock.update(sid, at=woke_at + 10)
+    assert sclock.run() == 0 and sclock.dms == []
+
+    # 15 minutes later -> lead notified once; still silent -> stays closed.
+    sclock.now = woke_at + 15 * 60
+    assert [sclock.run(), sclock.run()] == [0, 0]
+    assert len(sclock.dms) == 1
+
+    # Activity past wake+2m ends period; another 60m silence wakes again.
+    active_at = sclock.now + 60
+    sclock.now = active_at
+    sclock.update(sid, at=active_at)
+    assert sclock.run() == 0
+    sclock.now = active_at + 3600
+    assert sclock.run() == 0
+    assert len(sclock.bellhop_sends) == 2
+
+
+def test_wake_send_error_still_notifies_lead_after_15_minutes(sclock: SilentClock) -> None:
+    sclock.add_worker(obs_ago=3600, mtime_ago=3600)
+
+    def fail(args: tuple[str, ...]) -> dict[str, Any]:
+        raise ServiceError("refused")
+
+    sclock.bellhop_send_fn = fail
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1 and sclock.dms == []
+    sclock.now += 15 * 60
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1 and len(sclock.dms) == 1
+
+
+def test_transcript_mtime_and_unreadable_evidence(sclock: SilentClock) -> None:
+    # Recent transcript mtime keeps worker active even if observedAt is old.
+    sid, tpath = sclock.add_worker(obs_ago=4000, mtime_ago=60)
+    assert tpath is not None
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    # Future transcript mtime, symlink, and missing path all fail closed.
+    os.utime(tpath, (sclock.now + 60, sclock.now + 60))
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+    tpath.unlink()
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+    real_file = sclock.transcripts / "real.jsonl"
+    real_file.write_text("")
+    tpath.symlink_to(real_file)
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+    tpath.unlink()
+
+    # Corrupt state file is logged and cleared even when no worker is due.
+    silent_file = sclock.state / poll_silent.NAME
+    silent_file.write_text("broken")
+    assert sclock.run() == 0 and not silent_file.exists()
+
+    # Unreadable HooklineSinker report leaves an existing entry intact; subagents > 0 clears it.
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=109, obs_ago=3600, mtime_ago=None
+    )
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+    sclock.field.broken = OSError("probe failed")
+    assert sclock.run() == 0 and poll_silent.load(silent_file)[0].entries.keys() == {ATTEMPT_2}
+    sclock.field.broken = None
+    next(r for r in sclock.field.native if r["session"]["id"] == sid2)["activity"]["subagents"] = 1
+    assert sclock.run() == 0 and not silent_file.exists()
+    assert sid != sid2
+
+
+def test_installed_and_new_hooklinesinker_problem_rules(sclock: SilentClock) -> None:
+    # Installed HLS: working without activity.problem wakes and notifies without Reported problem.
+    sclock.add_worker(
+        attempt_id=ATTEMPT,
+        task="legacy",
+        pid=201,
+        origin=True,
+        harness="origin-h",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem=None,
+    )
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+    sclock.now += 15 * 60
+    assert (
+        sclock.run() == 0 and len(sclock.dms) == 1 and "Reported problem:" not in sclock.dms[0][1]
+    )
+
+    # New HLS: idle with rate_limit or error wakes; idle with interrupted or None does not wake.
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="rl",
+        pid=202,
+        origin=True,
+        harness="origin-h",
+        pulls=(("o/r", 2),),
+        phase="idle",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem="rate_limit",
+    )
+    sclock.add_worker(
+        attempt_id=ATTEMPT_3,
+        task="err",
+        pid=203,
+        origin=True,
+        harness="origin-h",
+        subscription="sub-b",
+        pulls=(("o/r", 3),),
+        phase="idle",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem="error",
+    )
+    sid_stop, _ = sclock.add_worker(
+        attempt_id="44" * 16,
+        task="stopped",
+        pid=204,
+        origin=True,
+        harness="origin-h",
+        subscription="sub-c",
+        phase="idle",
+        obs_ago=3600,
+        mtime_ago=3600,
+        problem="interrupted",
+    )
+    assert sclock.run() == 0
+    woken = [a[a.index("--urgency") + 2] for a in sclock.bellhop_sends[1:]]
+    assert woken == [SID_2, str(UUID(ATTEMPT_3))] and sid_stop not in woken
+    assert any(
+        "project/stopped" in body and "Reported problem: interrupted." in body
+        for _, body in sclock.dms
+    )
+
+
+def test_origin_worker_idle_and_excluded_finished_or_retired(sclock: SilentClock) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="idle-orig",
+        pid=210,
+        origin=True,
+        harness="origin-h",
+        phase="idle",
+        obs_ago=900,
+        mtime_ago=900,
+    )
+    add_attempt(
+        sclock.state,
+        attempt_id=ATTEMPT_3,
+        task="done-orig",
+        pid=211,
+        origin=True,
+        harness="origin-h",
+        accepted=True,
+    )
+    assert sclock.run() == 0
+    assert len(sclock.dms) == 1
+    assert (
+        f"project/idle-orig (attempt {ATTEMPT_2}) has been idle for 15 minutes." == sclock.dms[0][1]
+    )
+
+
+def test_silent_minutes_config_and_pause_restart_rules(
+    sclock: SilentClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sclock.switch.write_text("silent_minutes = 5\n")
+    sclock.add_worker(obs_ago=300, mtime_ago=300)
+    sclock.service(monkeypatch)
+    decision = service_policy.StartDecision("allowed", "")
+    monkeypatch.setattr(service_policy, "installed_start_decision", lambda: decision)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0 and len(sclock.bellhop_sends) == 1
+
+    sclock.now += 15 * 60
+    waits(sclock.sync.parent, "lead")
+    jobs = [Job("lead", "restart", Cron.parse("* * * * *"))]
+    monkeypatch.setattr(_cmd_common, "scheduled", lambda schedule: jobs)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0 and sclock.dms == []
+
+    jobs.clear()
+    record(sclock.sync.parent)
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0 and len(sclock.dms) == 1
+
+    # Removing worker-idle.toml drops an unsent wake/notice entry.
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=110, subscription="sub-b", obs_ago=300, mtime_ago=300
+    )
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0 and len(sclock.bellhop_sends) == 2
+    sclock.sync.with_name(poll_idle.CONFIG).unlink()
+    assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
