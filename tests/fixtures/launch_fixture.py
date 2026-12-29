@@ -1,3 +1,4 @@
+import compileall
 import json
 import os
 import shutil
@@ -68,6 +69,7 @@ def build_runtime(target: Path) -> Path:
     host = package / "codex_host.py"
     recorder = "\n".join(f"    {line}" for line in RECORD.strip().splitlines())
     host.write_text(f'if __name__ == "__main__":\n{recorder}\n{host.read_text()}')
+    assert compileall.compile_dir(package, quiet=1)
     return target
 
 
