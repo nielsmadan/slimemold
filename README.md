@@ -1771,8 +1771,10 @@ The JSON receipt identifies a waiting request. For a dispatch by level it also g
 `profile`, `subscription`, `priority` and a short `reason` such as `last choice within 5 points`.
 Repeat the command with the same project, task, bound agent, level (or profile) and brief text to
 recover the same receipt, even after the figures change. A different request for that project
-and task key fails and preserves the original brief. The brief can contain up to 16 KiB (16,384
-bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state
+and task key fails and preserves the original brief. A receipt starts one worker at most. To try a
+task again after a failed, dropped or retired attempt, make sure its worker has exited, then
+dispatch under a new task key such as `fix-title-2`. The first attempt stays on record. The brief
+can contain up to 16 KiB (16,384 bytes) of UTF-8 text. The command copies its text into `dispatch.sqlite3` in the clock state
 directory. Each new dispatch also records its timestamp and the calling session's harness, model
 and reasoning effort from Bellhop and `hooklinesinker sessions --json` (under a short timeout) in
 the optional `request_callers` table. If HooklineSinker is missing, slow or does not report the

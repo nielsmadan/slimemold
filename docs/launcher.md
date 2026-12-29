@@ -190,7 +190,7 @@ Bellhop runtime directory before injecting anything. Pass it as an absolute `Pat
 check directory containment. Supply the directory if the wrapper relies on that check.
 
 The core runs the pinned runtime's `slimemold policy start-check --json` first, with closed stdin,
-a minimal environment and a five-second deadline. It only proceeds on a matching allowed reply.
+a minimal environment and a 15-second deadline. It only proceeds on a matching allowed reply.
 `StartHeld` carries `decision`, `reason`, and `exit_code` (`75` paused, `69` unavailable). Report
 the hold and return that status without injecting credentials or launching a harness. Do not retry
 via an older launcher after a hold. Invalid launch arguments raise `ValueError`; failures reading

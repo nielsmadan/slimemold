@@ -18,7 +18,7 @@ from slimemold.runtime.self_exit import SIDE_SESSION
 
 Role = Literal["claude", "codex", "codex-server", "codex-ui", "pi"]
 Hold = Literal["paused", "unavailable"]
-_CHECK_SECONDS = 5
+_CHECK_SECONDS = 15
 _CHECK_EXITS: dict[int, Literal["allowed", "paused", "unavailable"]] = {
     0: "allowed",
     75: "paused",

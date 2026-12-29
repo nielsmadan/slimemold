@@ -932,17 +932,32 @@ def test_due_schedule_and_manual_run_skip_while_active(job_fleet: JobFleet) -> N
     assert jf.alerts() == []
 
 
+def _hourly_slot_cron(jf: JobFleet, epoch_minute: int) -> str:
+    script = (
+        "from datetime import datetime; import sys; "
+        "print(datetime.fromtimestamp(int(sys.argv[1]) * 60).minute)"
+    )
+    minute = subprocess.check_output(
+        [jf.fleet.python, "-I", "-c", script, str(epoch_minute)],
+        env=jf.fleet.env,
+        text=True,
+        timeout=5,
+    ).strip()
+    return f"{minute} * * * *"
+
+
 def test_missed_slot_is_reported_once_and_latest_slot_runs(job_fleet: JobFleet) -> None:
     jf = job_fleet
+    now_minute = int(time.time()) // 60
+    cron = _hourly_slot_cron(jf, now_minute - 1)
     jf.write_job(
         "catchup",
-        'level = "small"\nproject = "widgets"\nlimit = 5\ncron = "* * * * *"\n',
+        f'level = "small"\nproject = "widgets"\nlimit = 5\ncron = "{cron}"\n',
         "Run the latest due slot.\n",
     )
-    now_minute = int(time.time()) // 60
     with job_store.job_transaction(jf.fleet.state, initialize=True) as db:
         job_store.save_schedule_state(
-            db, job_store.ScheduleState("catchup", now_minute - 3, None, None)
+            db, job_store.ScheduleState("catchup", now_minute - 181, None, None)
         )
     jf.tick("--apply")
     wait_until(
@@ -969,17 +984,26 @@ def test_missed_slot_is_reported_once_and_latest_slot_runs(job_fleet: JobFleet) 
 
     jf.tick("--apply")
     assert len(jf.alerts()) == 1
-    assert len([item for item in jf.runs_for("catchup") if item["state"] == "missed"]) == 1
+    runs_after = jf.runs_for("catchup")
+    assert sorted(item["state"] for item in runs_after) == ["missed", "succeeded"]
+    assert not list(jf.fleet.runtime.glob("*.tmux"))
+    assert not _live_watchers(jf.fleet.state)
 
 
 def test_bad_definition_is_isolated_and_reported_beside_good_job(job_fleet: JobFleet) -> None:
     jf = job_fleet
+    now_minute = int(time.time()) // 60
+    cron = _hourly_slot_cron(jf, now_minute - 1)
     jf.write_job("broken", "level = [\n", brief="")
     jf.write_job(
         "good",
-        'level = "small"\nproject = "widgets"\nlimit = 5\ncron = "* * * * *"\n',
+        f'level = "small"\nproject = "widgets"\nlimit = 5\ncron = "{cron}"\n',
         "Still runs beside a broken job.\n",
     )
+    with job_store.job_transaction(jf.fleet.state, initialize=True) as db:
+        job_store.save_schedule_state(
+            db, job_store.ScheduleState("good", now_minute - 2, None, None)
+        )
     jf.tick("--apply")
     wait_until(lambda: jf.latest_run("good") is not None, seconds=10)
     run = jf.latest_run("good")
@@ -1007,6 +1031,9 @@ def test_bad_definition_is_isolated_and_reported_beside_good_job(job_fleet: JobF
 
     jf.tick("--apply")
     assert len(jf.alerts()) == 1
+    assert [item["state"] for item in jf.runs_for("good")] == ["succeeded"]
+    assert not list(jf.fleet.runtime.glob("*.tmux"))
+    assert not _live_watchers(jf.fleet.state)
 
 
 def test_rollback_invariants_and_absent_jobs_dir(job_fleet: JobFleet, tmp_path: Path) -> None:
