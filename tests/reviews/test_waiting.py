@@ -590,7 +590,22 @@ SMALL_SINCE = json.dumps(
 )
 
 
-@pytest.mark.parametrize("text", ["{", '{"version": 2}', "[" * 100_000, BAD_SINCE, SMALL_SINCE])
+BAD_LISTED_READ_AT = json.dumps(
+    {
+        "version": 1,
+        "maintainer": "keeper",
+        **{
+            name: {"items": [], "read_at": None, "problems": []}
+            for name in ("search", "listed", "tasks")
+        },
+        "listed_read_at": {"o/project": True},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "text", ["{", '{"version": 2}', "[" * 100_000, BAD_SINCE, SMALL_SINCE, BAD_LISTED_READ_AT]
+)
 def test_a_damaged_store_is_said_and_then_replaced(
     waits: Waits, capsys: pytest.CaptureFixture[str], text: str
 ) -> None:
