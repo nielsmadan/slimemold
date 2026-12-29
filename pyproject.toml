@@ -70,3 +70,6 @@ strict = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/slimemold"]
+
+[tool.uv]
+python-preference = "only-managed"
