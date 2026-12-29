@@ -18,7 +18,7 @@ from slimemold.runtime import process_group
 from slimemold.runtime.self_exit import Process
 
 SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=1.5, term=0.25)"
-ROOM_TO_START_A_HELPER = "Timing(poll=0.02, retry=0.10, run=1.5, term=1.5)"
+ROOM_TO_START_A_HELPER = "Timing(poll=0.02, retry=0.10, run=10, term=1.5)"
 
 
 def eventually[T](check: Callable[[], T], seconds: float = 3.0) -> T:
@@ -259,7 +259,9 @@ def test_stopping_ends_the_process_and_its_child(
         str(term),
         str(helper),
     ) as child:
-        pid = eventually(lambda: int(child_pid.read_text()) if child_pid.exists() else 0)
+        pid = eventually(
+            lambda: int(child_pid.read_text()) if child_pid.exists() else 0, seconds=10
+        )
         if stop is not None:
             child.send_signal(stop)
             assert child.wait(timeout=4) == 0

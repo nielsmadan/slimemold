@@ -1927,20 +1927,15 @@ sys.exit(1)
     proc = _launch_supervisor(tmp_path, cfg)
     try:
         _eventually((log_dir / "noisy.log.3").exists)
-        assert (log_dir / "noisy.log").exists()
-        assert (log_dir / "noisy.log.1").exists()
-        assert (log_dir / "noisy.log.2").exists()
-        assert not (log_dir / "noisy.log.4").exists()
-        for suffix in ("", ".1", ".2", ".3"):
-            content = (log_dir / f"noisy.log{suffix}").read_text(encoding="utf-8")
-            assert "line-" in content
-
         _eventually(
             lambda: (st := load_state(state_dir)) is not None and st.jobs["flaky"].restarts >= 3
         )
     finally:
         rc, _, _ = _stop_proc(proc)
     assert rc == 0
+    assert not (log_dir / "noisy.log.4").exists()
+    for suffix in ("", ".1", ".2", ".3"):
+        assert "line-" in (log_dir / f"noisy.log{suffix}").read_text(encoding="utf-8")
 
 
 def test_validate_spec_rejects_invalid_inputs(tmp_path: Path) -> None:
