@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -1378,6 +1379,202 @@ def test_report_emits_groups_and_costs_end_to_end(
         ("beta-keeper", None): None,
         (None, None): None,
     }
+
+
+def _group_row(
+    agent: str | None, project: str | None, model: str, tokens: int
+) -> dict[str, object]:
+    return {
+        "day": "2026-03-29",
+        "agent": agent,
+        "project": project,
+        "harness": "claude",
+        "model": model,
+        "input": tokens,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "cost": None,
+        "cost_partial": False,
+    }
+
+
+def _write_saved_group_report(state: Path) -> Path:
+    doc = {
+        "schema_version": 1,
+        "status": "ok",
+        "generated_at": 1774846800,
+        "zone": "Europe/Berlin",
+        "days": ["2026-03-29"],
+        "warnings": [],
+        "rows": [
+            _group_row("gamma-lead", None, "model-main", 40),
+            _group_row("gamma-lead", None, "model-child", 10),
+            _group_row("delta-keeper", None, "model-main", 30),
+            _group_row("epsilon-lead", None, "model-main", 12),
+            _group_row("epsilon-lead", "proj-y", "model-main", 15),
+            _group_row("eta-keeper", None, "model-main", 20),
+            _group_row(None, None, "model-main", 12),
+        ],
+        "coverage": [
+            {
+                "day": "2026-03-29",
+                "harness": "claude",
+                "complete": True,
+                "reason": None,
+                "excluded_sessions": 0,
+            }
+        ],
+    }
+    path = state / REPORT_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+def _write_group_config(
+    path: Path, rl_path: Path, *, extra: str = "", paused: bool = False
+) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        f'at = "06:00"\n'
+        'zone = "Europe/Berlin"\n'
+        f"paused = {'true' if paused else 'false'}\n"
+        "timeout_seconds = 30\n"
+        f'ringleader = "{rl_path}"\n'
+        "\n[roots]\n"
+        'claude = "/synthetic/CANARY_CLAUDE_ROOT"\n'
+        f"{extra}",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_report_configured_agent_groups_override_folders_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    now = datetime(2026, 3, 30, 8, 0, tzinfo=BERLIN)
+    monkeypatch.setattr(
+        usage_cli,
+        "run",
+        lambda args, *, now=lambda: now: (
+            usage_cli._run_refresh(args, now)
+            if args.usage_command == "refresh"
+            else usage_cli._run_report(args, now)
+        ),
+    )
+    manifest = 'harness = "claude"\nmodel = "claude-sonnet"\neffort = "medium"\n'
+    agents = tmp_path / "agents"
+    for rel in (
+        "gamma-lead/agent.toml",
+        "delta-keeper/agent.toml",
+        "leads/epsilon-lead/agent.toml",
+        "vaults/eta-keeper/agent.toml",
+    ):
+        p = agents / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(manifest, encoding="utf-8")
+
+    cfg_dir = tmp_path / "cfg"
+    _write_sync_config(cfg_dir / "config.toml", agents)
+    state = tmp_path / "state"
+    _write_saved_group_report(state)
+    saved_bytes = (state / REPORT_NAME).read_bytes()
+    marker = tmp_path / "rl-ran"
+    rl = _write_fake_rl(
+        tmp_path / "rl-bomb",
+        f"from pathlib import Path; Path({str(marker)!r}).write_text('ran')",
+    )
+    cfg = cfg_dir / "usage.toml"
+
+    def report() -> Any:
+        assert (
+            main(["usage", "report", "--config", str(cfg), "--state-dir", str(state), "--json"])
+            == 0
+        )
+        return json.loads(capsys.readouterr().out)
+
+    def groups(rep: Any) -> dict[tuple[Any, ...], Any]:
+        assert rep["status"] == "ok"
+        return {(r["agent"], r["project"], r["model"]): r["group"] for r in rep["rows"]}
+
+    # Baseline without [agent_groups]: root-level agents carry no group
+    _write_group_config(cfg, rl)
+    baseline = report()
+    assert groups(baseline) == {
+        ("gamma-lead", None, "model-main"): None,
+        ("gamma-lead", None, "model-child"): None,
+        ("delta-keeper", None, "model-main"): None,
+        ("epsilon-lead", None, "model-main"): "leads",
+        ("epsilon-lead", "proj-y", "model-main"): "spore",
+        ("eta-keeper", None, "model-main"): "vaults",
+        (None, None, "model-main"): None,
+    }
+
+    # Two root-level agents get different configured groups without moving them;
+    # a configured alias overrides the folder; spore, unowned and unmatched stay as they are
+    _write_group_config(
+        cfg,
+        rl,
+        extra=(
+            "[agent_groups]\n"
+            'gamma-lead = "alpha group"\n'
+            'delta-keeper = "beta group"\n'
+            'epsilon-lead = "ops desk"\n'
+            'phantom-agent = "ghosts"\n'
+        ),
+    )
+    grouped = report()
+    assert groups(grouped) == {
+        ("gamma-lead", None, "model-main"): "alpha group",
+        ("gamma-lead", None, "model-child"): "alpha group",
+        ("delta-keeper", None, "model-main"): "beta group",
+        ("epsilon-lead", None, "model-main"): "ops desk",
+        ("epsilon-lead", "proj-y", "model-main"): "spore",
+        ("eta-keeper", None, "model-main"): "vaults",
+        (None, None, "model-main"): None,
+    }
+    # A derived token of the configured agent joins its group; the unknown row stays unknown
+    alpha_inputs = sorted(r["input"] for r in grouped["rows"] if r["group"] == "alpha group")
+    assert alpha_inputs == [10, 40]
+    assert [r["input"] for r in grouped["rows"] if r["group"] is None] == [12]
+
+    # Grouping is the only difference from the baseline projection
+    def strip(doc: Any) -> str:
+        return json.dumps({**doc, "rows": [{**r, "group": None} for r in doc["rows"]]})
+
+    assert strip(grouped) == strip(baseline)
+
+    # An empty or removed table restores the folder results exactly
+    _write_group_config(cfg, rl, extra="[agent_groups]\n")
+    assert report() == baseline
+    _write_group_config(cfg, rl)
+    assert report() == baseline
+
+    # A configured alias still applies when the agents dir cannot be read
+    (cfg_dir / "config.toml").write_text("not = [valid", encoding="utf-8")
+    _write_group_config(cfg, rl, extra='[agent_groups]\ngamma-lead = "alpha group"\n')
+    degraded = groups(report())
+    assert degraded[("gamma-lead", None, "model-main")] == "alpha group"
+    assert degraded[("epsilon-lead", None, "model-main")] is None
+    assert degraded[("eta-keeper", None, "model-main")] is None
+    assert degraded[("epsilon-lead", "proj-y", "model-main")] == "spore"
+
+    # A paused config with a table still projects the paused state
+    _write_sync_config(cfg_dir / "config.toml", agents)
+    _write_group_config(cfg, rl, paused=True, extra='[agent_groups]\ngamma-lead = "alpha group"\n')
+    paused_rep = report()
+    assert paused_rep["status"] == "paused"
+    assert paused_rep["rows"] == []
+
+    # A malformed table makes the config unreadable, exactly like any other bad key
+    _write_group_config(cfg, rl, extra='[agent_groups]\nbad name = "ops"\n')
+    assert report()["status"] == "unreadable"
+
+    # The report read invoked no Ringleader and rewrote no saved bytes
+    assert not marker.exists()
+    assert (state / REPORT_NAME).read_bytes() == saved_bytes
 
 
 def _clean_export(day: str, claude_tokens: int, ag_tokens: int = 50) -> dict[str, object]:
