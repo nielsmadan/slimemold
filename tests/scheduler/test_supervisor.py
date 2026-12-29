@@ -790,6 +790,29 @@ while not release.exists():
     assert rc == 0
 
 
+def test_a_job_creates_files_for_its_own_account_only(tmp_path: Path) -> None:
+    made = tmp_path / "made"
+    step = _py_step("job", "import sys; open(sys.argv[1], 'w').close()", args=(str(made),))
+    cfg: dict[str, object] = {
+        "state_dir": str(tmp_path / "state"),
+        "log_dir": str(tmp_path / "logs"),
+        "entrypoint": None,
+        "timed_lanes": [{"name": "job", "interval_secs": 60.0, "steps": [step]}],
+        "always_on_lanes": [],
+        "timing": _timing_dict(),
+    }
+    before = os.umask(0o022)
+    try:
+        proc = _launch_supervisor(tmp_path, cfg)
+    finally:
+        os.umask(before)
+    try:
+        _eventually(made.exists)
+        assert stat.S_IMODE(made.stat().st_mode) == 0o600
+    finally:
+        _cleanup_supervisor_proc(proc, expect_zero=True)
+
+
 def test_when_exists_skips_until_marker_created(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     log_dir = tmp_path / "logs"

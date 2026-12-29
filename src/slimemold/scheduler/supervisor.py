@@ -710,6 +710,7 @@ class _Supervisor:
                 stdout=stdout_target,
                 stderr=stderr_target,
                 start_new_session=True,
+                umask=0o077,
                 close_fds=True,
                 pass_fds=pass_fds,
             )
