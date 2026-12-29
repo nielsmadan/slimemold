@@ -110,20 +110,11 @@ def monitor_name(path: Path) -> str | None:
 
 
 @dataclass(frozen=True)
-class MemoryProcess:
-    pid: int
-    name: str
-    footprint_bytes: int
-    compressed_bytes: int | None = None
-
-
-@dataclass(frozen=True)
 class Finding:
     episode: str
     kind: str
     critical: bool
     recovering: bool
-    memory_processes: tuple[MemoryProcess, ...] = ()
     memory_processes_unavailable: bool = False
 
 
@@ -187,32 +178,6 @@ def observe(path: Path, now: int) -> Observation:
     return Observation(findings, tracked, coverage, resolved)
 
 
-def _parse_memory_processes(value: object) -> tuple[MemoryProcess, ...]:
-    if not isinstance(value, list):
-        return ()
-    parsed: list[MemoryProcess] = []
-    for item in value[:10]:
-        if not isinstance(item, dict):
-            continue
-        pid = item.get("pid")
-        name = item.get("name")
-        footprint = item.get("footprint_bytes")
-        compressed = item.get("compressed_bytes")
-        if (
-            type(pid) is not int
-            or pid < 0
-            or not isinstance(name, str)
-            or not name.strip()
-            or type(footprint) is not int
-            or footprint < 0
-            or (compressed is not None and (type(compressed) is not int or compressed < 0))
-        ):
-            continue
-        clean_name = "".join(ch if ch.isprintable() else "?" for ch in name.strip())
-        parsed.append(MemoryProcess(pid, clean_name, footprint, compressed))
-    return tuple(parsed)
-
-
 def parse_finding(value: object) -> Finding | None:
     if not isinstance(value, dict):
         return None
@@ -224,9 +189,6 @@ def parse_finding(value: object) -> Finding | None:
         or kind not in KINDS
     ):
         return None
-    memory_processes = (
-        _parse_memory_processes(value.get("memory_processes")) if kind == "memory_pressure" else ()
-    )
     memory_unavailable = (
         kind == "memory_pressure" and value.get("memory_processes_unavailable") is True
     )
@@ -235,7 +197,6 @@ def parse_finding(value: object) -> Finding | None:
         kind,
         kind == "memory_pressure" and value.get("pressure") == "critical",
         value.get("recovering") is True,
-        memory_processes,
         memory_unavailable,
     )
 
@@ -353,32 +314,8 @@ def coverage_signals(
     return signals
 
 
-def _format_bytes(value: int) -> str:
-    units = (("TiB", 1024**4), ("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024))
-    for suffix, scale in units:
-        if value >= scale:
-            if value % scale == 0:
-                return f"{value // scale} {suffix}"
-            return f"{value / scale:.1f} {suffix}"
-    return f"{value} B"
-
-
 def _memory_summary(finding: Finding) -> str:
-    if finding.kind != "memory_pressure":
-        return ""
-    if finding.memory_processes:
-        entries = []
-        for process in finding.memory_processes:
-            size = _format_bytes(process.footprint_bytes)
-            if process.compressed_bytes:
-                entries.append(
-                    f"{process.name} (pid {process.pid}, {size}, "
-                    f"{_format_bytes(process.compressed_bytes)} compressed)"
-                )
-            else:
-                entries.append(f"{process.name} (pid {process.pid}, {size})")
-        return " Top memory: " + ", ".join(entries) + "."
-    if finding.memory_processes_unavailable:
+    if finding.kind == "memory_pressure" and finding.memory_processes_unavailable:
         return " Machine-wide top memory processes were unavailable."
     return ""
 

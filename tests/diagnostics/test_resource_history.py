@@ -419,7 +419,7 @@ def test_memory_processes_recorded_under_pressure_absent_at_normal_and_schema_co
     assert active["kind"] == "memory_pressure"
     assert active["memory_processes"] == current["memory_processes"]
     (delivered,) = rows(resource_history.delivery_report(path), "findings")
-    assert delivered["memory_processes"] == current["memory_processes"]
+    assert "memory_processes" not in delivered
 
     with closing(sqlite3.connect(path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
@@ -441,3 +441,27 @@ def test_memory_processes_recorded_under_pressure_absent_at_normal_and_schema_co
     assert failed_finding["memory_processes_unavailable"] is True
     (failed_delivery,) = rows(resource_history.delivery_report(path), "findings")
     assert failed_delivery["memory_processes_unavailable"] is True
+
+
+def test_delivery_report_ignores_malformed_optional_details(path: Path) -> None:
+    for seconds in range(0, 601, 60):
+        pressure = "critical" if seconds >= 540 else "normal"
+        assert record(path, frame(seconds, worker(seconds), pressure=pressure), {}, ())
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            """UPDATE windows
+               SET body = json_set(
+                   body,
+                   '$.details.memory_processes', 'not-a-list',
+                   '$.details.memory_processes_unavailable', 'not-a-bool'
+               )
+               WHERE kind = 'memory_pressure'"""
+        )
+
+    delivered = {
+        row["kind"]: row for row in rows(resource_history.delivery_report(path), "findings")
+    }
+    assert set(delivered) == {"memory_pressure", "process_cpu"}
+    assert "memory_processes" not in delivered["memory_pressure"]
+    assert "memory_processes_unavailable" not in delivered["memory_pressure"]
