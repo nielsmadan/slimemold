@@ -310,16 +310,16 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     ending.add_argument(
         "--force",
         action="store_true",
-        help="after the wait, close the tmux pane of each asked session that still runs and has "
-        f"had its notice for at least {FORCE_AFTER} seconds; cannot be undone; needs --wait of "
-        f"at least {LEAST_WAIT} seconds",
+        help="after the wait, close the tmux pane of each asked recipient-list session that still "
+        f"runs and has had its notice for at least {FORCE_AFTER} seconds; cannot be undone; needs "
+        f"--wait of at least {LEAST_WAIT} seconds",
     )
     ending.add_argument(
         "--force-unseen",
         action="store_true",
-        help="as --force, but end every asked session that still runs, however briefly it had "
-        "its notice and also when the notice was never found in its transcript; for a shutdown "
-        "nobody watches",
+        help="as --force, but end every asked recipient-list session that still runs, however "
+        "briefly it had its notice and also when the notice was never found in its transcript; "
+        "for a shutdown nobody watches",
     )
     start = steps.add_parser(
         "start",
