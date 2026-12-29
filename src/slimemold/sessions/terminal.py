@@ -34,7 +34,13 @@ from slimemold.runtime.leftover_sessions import (
     store_version,
 )
 from slimemold.runtime.self_exit import Process, ancestors, processes
-from slimemold.sessions import attach_picker, attach_routing, recorded_sessions, side_records
+from slimemold.sessions import (
+    attach_picker,
+    attach_routing,
+    fork_start,
+    recorded_sessions,
+    side_records,
+)
 from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
 
 PROTOCOL = 1
@@ -117,6 +123,7 @@ class Row:
     managed: bool = True
     task: str | None = None
     side_of: str | None = None
+    fork_of: str | None = None
 
     @property
     def kind(self) -> str:
@@ -124,6 +131,8 @@ class Row:
             return "spore"
         if self.side_of is not None:
             return "side"
+        if self.fork_of is not None:
+            return "fork"
         return "managed" if self.managed else "unmanaged"
 
 
@@ -880,14 +889,69 @@ def merge_side_sessions(
                 harness=meta.harness,
                 attachable=True,
                 tmux=place,
-                title=meta.topic,
+                title=f"{meta.name}: {meta.topic}" if meta.topic is not None else meta.name,
                 managed=False,
                 task=None,
                 side_of=meta.agent,
+                fork_of=None,
             )
         )
     remaining = [entry for i, entry in enumerate(outside) if i not in matched]
     return [*managed, *sorted([*remaining, *side_rows], key=row_order)], all_problems
+
+
+def merge_fork_sessions(
+    agents: Sequence[Agent],
+    managed: Sequence[Row],
+    outside: Sequence[Row],
+    env: Mapping[str, str],
+    problems: Sequence[str],
+) -> tuple[list[Row], list[str]]:
+    agent_names = {agent.name for agent in agents}
+    live, fork_problems = fork_start.live_forks(env)
+    live = [item for item in live if item.name not in agent_names]
+    all_problems = [*problems, *fork_problems]
+    if not live:
+        return [*managed, *outside], all_problems
+    matched: set[int] = set()
+    fork_rows: list[Row] = []
+    for item in live:
+        pane = item.pane
+        place = Target(item.record.socket, pane.session, pane.pane)
+        idx = next(
+            (
+                i
+                for i, entry in enumerate(outside)
+                if i not in matched
+                and entry.side_of is None
+                and same_pane(entry.tmux, item.record.socket, pane.pane)
+            ),
+            None,
+        )
+        base = (
+            outside[idx]
+            if idx is not None
+            else Row(item.name, item.harness, UNKNOWN, True, managed=False)
+        )
+        if idx is not None:
+            matched.add(idx)
+        fork_of = item.agent if item.agent in agent_names else None
+        fork_rows.append(
+            replace(
+                base,
+                name=item.name,
+                harness=item.harness,
+                attachable=True,
+                tmux=place,
+                title=item.name,
+                managed=False,
+                task=None,
+                side_of=None,
+                fork_of=fork_of,
+            )
+        )
+    remaining = [entry for i, entry in enumerate(outside) if i not in matched]
+    return [*managed, *sorted([*remaining, *fork_rows], key=row_order)], all_problems
 
 
 def _base_listing(
@@ -929,7 +993,10 @@ def session_listing(
     agents: Sequence[Agent], env: Mapping[str, str], run: Run
 ) -> tuple[list[Row], list[str]]:
     managed, outside, problems = _base_listing(agents, env, run)
-    return merge_side_sessions(agents, managed, outside, env, problems)
+    merged, problems = merge_side_sessions(agents, managed, outside, env, problems)
+    return merge_fork_sessions(
+        agents, merged[: len(managed)], merged[len(managed) :], env, problems
+    )
 
 
 def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -1075,7 +1142,11 @@ def picked(open_now: Sequence[Row], startable: Sequence[Row], now: float) -> Row
 def picked_live(
     open_now: Sequence[Row], startable: Sequence[Row], now: float
 ) -> Row | ToStart | None:
-    offered = [item for item in (*open_now, *startable) if item.managed or item.side_of is not None]
+    offered = [
+        item
+        for item in (*open_now, *startable)
+        if item.managed or item.side_of is not None or item.fork_of is not None
+    ]
     if not offered:
         print(
             "slimemold attach: no session to pick from; name one to attach to it", file=sys.stderr
@@ -1096,7 +1167,13 @@ def picked_live(
 
 
 def can_start(item: Row) -> bool:
-    return item.managed and item.task is None and item.side_of is None and item.state == NOT_RUNNING
+    return (
+        item.managed
+        and item.task is None
+        and item.side_of is None
+        and item.fork_of is None
+        and item.state == NOT_RUNNING
+    )
 
 
 def choice(listed: Sequence[Row], name: str | None) -> Row | ToStart | None:
@@ -1443,6 +1520,26 @@ def _side_target(name: str, env: Mapping[str, str]) -> SidePlace | None:
     return SidePlace((live_side.record.socket, f"={live_side.pane.session}"))
 
 
+def _fork_target(name: str, env: Mapping[str, str]) -> SidePlace | None:
+    live_fork = fork_start.find_live_fork(name, env)
+    if live_fork is None:
+        return None
+    return SidePlace((live_fork.record.socket, f"={live_fork.pane.session}"))
+
+
+def _auxiliary_place(
+    chosen: Row, live: side_records.LiveSide | fork_start.LiveFork | None
+) -> SidePlace | None:
+    if (
+        live is not None
+        and chosen.tmux is not None
+        and (live.record.socket, live.pane.pane) == (chosen.tmux.socket, chosen.tmux.pane)
+    ):
+        return SidePlace((live.record.socket, f"={live.pane.session}"))
+    print(f"slimemold attach: {chosen.name} {CHANGED}; run it again", file=sys.stderr)
+    return None
+
+
 def _resolve_chosen(
     chosen: Row | ToStart,
     name: str | None,
@@ -1453,18 +1550,12 @@ def _resolve_chosen(
     if isinstance(chosen, ToStart):
         return chosen
     if chosen.side_of is not None:
-        live = side_records.find_live_side(chosen.name, env)
-        if (
-            live is not None
-            and chosen.tmux is not None
-            and (live.record.socket, live.pane.pane) == (chosen.tmux.socket, chosen.tmux.pane)
-        ):
-            return SidePlace((live.record.socket, f"={live.pane.session}"))
-        print(f"slimemold attach: {chosen.name} {CHANGED}; run it again", file=sys.stderr)
-        return None
+        return _auxiliary_place(chosen, side_records.find_live_side(chosen.name, env))
     outside = next((item for item in view.unmanaged if item.row is chosen), None)
     if outside is not None:
         return menu_target(outside, env, run)
+    if chosen.fork_of is not None or not chosen.managed:
+        return _auxiliary_place(chosen, fork_start.find_live_fork(chosen.name, env))
     found = place(chosen.name, view.seen, view.seen if name is not None else looked(env, run)[0])
     if isinstance(found, str):
         print(f"slimemold attach: {chosen.name} {found}; run it again", file=sys.stderr)
@@ -1487,8 +1578,15 @@ def attachment(
         listed, all_problems = view.rows(), view.problems
     else:
         view = observed(agents, env, run)
-        listed, all_problems = merge_side_sessions(
+        merged, all_problems = merge_side_sessions(
             agents, view.managed, [item.row for item in view.unmanaged], env, view.problems
+        )
+        listed, all_problems = merge_fork_sessions(
+            agents,
+            merged[: len(view.managed)],
+            merged[len(view.managed) :],
+            env,
+            all_problems,
         )
         print_problems(all_problems)
     chosen = choice(listed, name)
@@ -1574,7 +1672,7 @@ def _special_attach(args: argparse.Namespace, fork: ForkAgent, side: SideAgent) 
 
 
 def _named_lookup(name: str, env: Mapping[str, str]) -> tuple[Place | SidePlace | None, str, bool]:
-    found = _side_target(name, env)
+    found = _side_target(name, env) or _fork_target(name, env)
     if found is not None:
         return found, "", False
     try:

@@ -80,17 +80,17 @@ Rules for working unattended do not apply here.
 - Workers, reminders and messages of {original} are not yours. Leave them to {original}.
 """
 MESSAGE = (
-    'You are a fork of "{original}", not {original} itself, opened by the person at this '
-    "terminal. {age} Never join, answer or send as {original}'s handle. {original} does not hear "
-    "what is said here, so write down what is decided where it will find it. Reply with one short "
-    "line and wait for the next message."
+    'You are fork "{name}" of "{original}", not {original} itself, opened by the person at this '
+    'terminal. Your name towards other agents is "{name}"; never join, answer or send as '
+    "{original}'s handle. {age} {original} does not hear what is said here, so write down what is "
+    "decided where it will find it. Reply with one short line and wait for the next message."
 )
 EARLIER_MESSAGE = (
-    'You are a fork of "{original}", not {original} itself, opened by the person at this '
-    "terminal from {which_session} (a newer session of {original} may exist). {age} Never join, "
-    "answer or send as {original}'s handle. {original} does not hear what is said here, so write "
-    "down what is decided where it will find it. Reply with one short line and wait for the next "
-    "message."
+    'You are fork "{name}" of "{original}", not {original} itself, opened by the person at this '
+    "terminal from {which_session} (a newer session of {original} may exist). Your name towards "
+    'other agents is "{name}"; never join, answer or send as {original}\'s handle. {age} '
+    "{original} does not hear what is said here, so write down what is decided where it will find "
+    "it. Reply with one short line and wait for the next message."
 )
 SUPPORTED_HARNESSES = "only agents on Claude Code, Codex and Pi can be forked"
 EXCLUDED_MESSAGE = "this session is on Ringleader's exclusion list and cannot be forked"
@@ -260,6 +260,7 @@ class Original:
     provider: str = "anthropic"
     codex_sqlite_home: str = ""
     engines: tuple[Engine, ...] = ()
+    reserved: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -744,7 +745,9 @@ class Ringleader:
     operations: Path
     env: Mapping[str, str]
 
-    def ask(self, action: str, operation: str, *args: str, timeout: float) -> dict[str, object]:
+    def ask_status(
+        self, action: str, operation: str, *args: str, timeout: float
+    ) -> tuple[int, dict[str, object]]:
         named = ("--operations", str(self.operations), "--operation-id", operation)
         done = subprocess.run(
             (self.program, "session", action, *named, *args),
@@ -756,9 +759,12 @@ class Ringleader:
         )
         match json.loads(done.stdout, object_pairs_hook=unique_fields):
             case dict(answer):
-                return answer
+                return done.returncode, answer
             case _:
                 raise ValueError("not a Ringleader answer")
+
+    def ask(self, action: str, operation: str, *args: str, timeout: float) -> dict[str, object]:
+        return self.ask_status(action, operation, *args, timeout=timeout)[1]
 
     def settle(self, operation: str) -> dict[str, object]:
         try:
@@ -1074,27 +1080,40 @@ def verify_harness(ringleader: Ringleader, harness: AttachHarness) -> str | None
     return verify_warning(done)
 
 
-def _ask_fork(
-    operation: str, source: Capture, original: Original, home: Path, ringleader: Ringleader
-) -> dict[str, object]:
+def _ask_fork(  # noqa: PLR0913
+    operation: str,
+    source: Capture,
+    original: Original,
+    home: Path,
+    ringleader: Ringleader,
+    *,
+    title: str | None = None,
+) -> tuple[dict[str, object], str | None]:
     harness = HARNESSES[original.harness]
+    base_args = (
+        *(
+            "--source-agent",
+            harness.spec.launcher_harness,
+            "--source-home",
+            str(source.path.parent),
+        ),
+        *("--source-file", source.path.name, "--source-id", source.session_id),
+        *("--source-sha256", source.sha256, "--destination-home", str(home)),
+        *("--destination-cwd", str(original.cwd.resolve())),
+        *("--destination-provider", original.provider, "--destination-model", original.model),
+        *("--verified", str(ringleader.verified)),
+    )
+    title_args = (f"--title={title}",) if title is not None else ()
     try:
-        return ringleader.ask(
-            "fork-checkpoint",
-            operation,
-            *(
-                "--source-agent",
-                harness.spec.launcher_harness,
-                "--source-home",
-                str(source.path.parent),
-            ),
-            *("--source-file", source.path.name, "--source-id", source.session_id),
-            *("--source-sha256", source.sha256, "--destination-home", str(home)),
-            *("--destination-cwd", str(original.cwd.resolve())),
-            *("--destination-provider", original.provider, "--destination-model", original.model),
-            *("--verified", str(ringleader.verified)),
-            timeout=RINGLEADER_SECONDS,
+        code, answer = ringleader.ask_status(
+            "fork-checkpoint", operation, *base_args, *title_args, timeout=RINGLEADER_SECONDS
         )
+        if title is not None and code == USAGE_ERROR and error_of(answer)[0] == "invalid_request":
+            _, answer = ringleader.ask_status(
+                "fork-checkpoint", operation, *base_args, timeout=RINGLEADER_SECONDS
+            )
+            return answer, None
+        return answer, title
     except Interrupted:
         ringleader.settle(operation)
         raise
@@ -1102,19 +1121,26 @@ def _ask_fork(
         answer = ringleader.settle(operation)
         if answer.get("status") != "already_created":
             raise Stop(FAILED, "Ringleader gave no usable answer; try again") from None
-        return answer
+        return answer, title
 
 
 def request_fork(
-    source: Capture, original: Original, home: Path, ringleader: Ringleader
-) -> tuple[str, dict[str, object]]:
+    source: Capture,
+    original: Original,
+    home: Path,
+    ringleader: Ringleader,
+    *,
+    title: str | None = None,
+) -> tuple[str, dict[str, object], str | None]:
     operation = uuid4().hex
-    answer = _ask_fork(operation, source, original, home, ringleader)
+    answer, used_title = _ask_fork(operation, source, original, home, ringleader, title=title)
     if answer.get("status") not in {"created", "already_created"}:
         code, _ = error_of(answer)
         if code == "registry_busy":
-            answer = _ask_fork(operation, source, original, home, ringleader)
-    return operation, answer
+            answer, used_title = _ask_fork(
+                operation, source, original, home, ringleader, title=used_title
+            )
+    return operation, answer, used_title
 
 
 def _fork_refusal(answer: Mapping[str, object], warning: str | None = None) -> Stop:
@@ -1129,17 +1155,19 @@ def _fork_refusal(answer: Mapping[str, object], warning: str | None = None) -> S
     return Stop(REFUSED, reason)
 
 
-def forked(
+def forked(  # noqa: PLR0913
     source: Capture,
     original: Original,
     home: Path,
     ringleader: Ringleader,
     say: Callable[[str], None],
+    *,
+    title: str | None = None,
 ) -> dict[str, object]:
     harness = HARNESSES[original.harness]
     resolved = replace(original, provider=harness.provider_for(original, source))
     ringleader.operations.mkdir(mode=0o700, exist_ok=True)
-    operation, answer = request_fork(source, resolved, home, ringleader)
+    operation, answer, used_title = request_fork(source, resolved, home, ringleader, title=title)
     if answer.get("status") in {"created", "already_created"}:
         return answer
     ringleader.settle(operation)
@@ -1148,22 +1176,20 @@ def forked(
         raise _fork_refusal(answer)
     say(f"slimemold attach: verifying {harness.display} with Ringleader")
     warning = verify_harness(ringleader, harness)
-    operation, answer = request_fork(source, resolved, home, ringleader)
+    operation, answer, _ = request_fork(source, resolved, home, ringleader, title=used_title)
     if answer.get("status") in {"created", "already_created"}:
         return answer
     ringleader.settle(operation)
     raise _fork_refusal(answer, warning)
 
 
-def notice_text(original: Original) -> str:
+def _standing_role(original: Original) -> str:
     try:
-        role = fork_start.standing_text(original.prompt)
+        return fork_start.standing_text(original.prompt).rstrip()
     except Refused:
         raise Stop(
             REFUSED, f"its prompt file {original.prompt} cannot be read; run slimemold sync"
         ) from None
-    parts = (fork_start.NOTICE, NOTICE)
-    return f"{role.rstrip()}\n\n{''.join(parts).format(original=original.agent)}"
 
 
 def _all_binding_sockets(store: Path) -> dict[str, tuple[str, Path | None]]:
@@ -1285,6 +1311,7 @@ class _ForkContext:
     socket: Path
     edges: Edges
     ringleaders: dict[str, tuple[Ringleader, Edges]]
+    reserve_name: Callable[[], str]
 
 
 def _ringleader_for(target: Original, ctx: _ForkContext) -> tuple[Ringleader, Edges]:
@@ -1419,7 +1446,7 @@ def _try_earlier(
     candidate: EarlierSession,
     skipped: Skipped,
     ctx: _ForkContext,
-) -> tuple[Original, dict[str, object], Capture, str] | None:
+) -> tuple[Original, dict[str, object], Capture, str, str] | None:
     if candidate.session_id is None:
         return None
     target, ringleader, fork_edges = prepared.target, prepared.ringleader, prepared.edges
@@ -1457,8 +1484,11 @@ def _try_earlier(
             return None
         which, status_line = _earlier_status_line(fallback, candidate, skipped)
         ctx.edges.say(status_line)
+        reserved_name = ctx.reserve_name()
         try:
-            document = forked(source, target, dest_home, ringleader, ctx.edges.say)
+            document = forked(
+                source, target, dest_home, ringleader, ctx.edges.say, title=reserved_name
+            )
         except Stop as stop:
             if str(stop) == EXCLUDED_MESSAGE:
                 skipped.excluded += 1
@@ -1466,12 +1496,12 @@ def _try_earlier(
             raise
     finally:
         session_capture.discard(source)
-    return target, document, source, which
+    return target, document, source, which, reserved_name
 
 
 def _fork_earlier(
     original: Original, fallback: _LiveFallback, ctx: _ForkContext
-) -> tuple[Original, dict[str, object], Capture, str]:
+) -> tuple[Original, dict[str, object], Capture, str, str]:
     candidates = earlier_sessions.find_earlier(
         original.agent, ctx.edges.account, ctx.edges.env, HARNESSES
     )
@@ -1505,18 +1535,39 @@ def _select_live_target(original: Original, ctx: _ForkContext) -> Original | _Li
     return original
 
 
-def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -> Opened:
+def _fork_texts(
+    role: str, agent: str, name: str, old: str, which_session: str | None
+) -> tuple[str, str]:
+    notice = f"{role}\n\n{(fork_start.NOTICE + NOTICE).format(original=agent, name=name)}"
+    if which_session is None:
+        return notice, MESSAGE.format(original=agent, name=name, age=old)
+    return notice, EARLIER_MESSAGE.format(
+        original=agent, name=name, which_session=which_session, age=old
+    )
+
+
+def make_fork(
+    original: Original,
+    tools: Tools,
+    directory: Path,
+    edges: Edges,
+) -> Opened:
     agent = original.agent
     file = fork_start.launcher_file(tools.launcher, edges.account)
     if original.harness in HARNESSES and original.harness not in file.harnesses:
         raise Stop(REFUSED, f"the launcher file {tools.launcher} has no [{original.harness}] table")
     socket = original_socket(agent, edges.env)
-    ctx = _ForkContext(file, tools, directory, socket, edges, {})
+    reserve_name = partial(
+        fork_start.reserve_fork_name, directory, socket, agent, edges.env, original.reserved
+    )
+    ctx = _ForkContext(file, tools, directory, socket, edges, {}, reserve_name)
     live_choice = _select_live_target(original, ctx)
-    notice = notice_text(original)
+    role = _standing_role(original)
     which_session: str | None = None
     if isinstance(live_choice, _LiveFallback):
-        target, document, source, which_session = _fork_earlier(original, live_choice, ctx)
+        target, document, source, which_session, reserved_name = _fork_earlier(
+            original, live_choice, ctx
+        )
     else:
         ringleader, fork_edges = _ringleader_for(live_choice, ctx)
         try:
@@ -1524,7 +1575,7 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
         except session_capture.Refused as refusal:
             if _is_fatal_capture(refusal):
                 raise _capture_stop(refusal, agent) from None
-            target, document, source, which_session = _fork_earlier(
+            target, document, source, which_session, reserved_name = _fork_earlier(
                 original, _fallback_from_refusal(agent, refusal), ctx
             )
         else:
@@ -1532,7 +1583,10 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
             home = file.harnesses[live_choice.harness].home.resolve()
             edges.say(f"slimemold attach: copying the conversation of {agent}")
             try:
-                document = forked(source, live_choice, home, ringleader, edges.say)
+                reserved_name = reserve_name()
+                document = forked(
+                    source, live_choice, home, ringleader, edges.say, title=reserved_name
+                )
             finally:
                 session_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))
@@ -1543,13 +1597,18 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
         json.dumps({"schema_version": 1, "agent": agent, "made": now}),
         durable=True,
     )
-    if which_session is None:
-        message = MESSAGE.format(original=agent, age=old)
-        opened_line = f"Fork of {agent}. {old}"
-    else:
-        message = EARLIER_MESSAGE.format(original=agent, which_session=which_session, age=old)
-        opened_line = f"Fork of {agent}, from {which_session}. {old}"
-    options = Options(agent, target.effort, notice, tools.launcher, socket, message)
+
+    notice, message = _fork_texts(role, agent, reserved_name, old, which_session)
+    options = Options(
+        agent,
+        target.effort,
+        notice,
+        tools.launcher,
+        socket,
+        message,
+        reserved=original.reserved,
+        name=reserved_name,
+    )
     try:
         result = fork_start.start(receipt, options, edges.env)
     except Refused as refusal:
@@ -1558,7 +1617,13 @@ def make_fork(original: Original, tools: Tools, directory: Path, edges: Edges) -
         if refusal.code == "start_failed" and pane and pane.dead:
             raise did_not_start(agent, str(socket), pane) from None
         raise
-    place = str(socket), f"={result['tmux_session']}"
+    fork_name = str(result["tmux_session"])
+    opened_line = (
+        f"Fork {fork_name} of {agent}. {old}"
+        if which_session is None
+        else f"Fork {fork_name} of {agent}, from {which_session}. {old}"
+    )
+    place = str(socket), f"={fork_name}"
     return Opened(place, opened_line, binary("tmux", edges.env))
 
 
@@ -1574,13 +1639,19 @@ def open_again(agent: str, directory: Path, edges: Edges) -> Opened | None:
         return None
     source, socket, pane = found
     line = (
-        f"Back in the fork of {agent} made at {clock_time(source.made)}. --new makes another one."
+        f"Back in fork {pane.session} of {agent} made at {clock_time(source.made)}. "
+        "--new makes another one."
     )
     return Opened((str(socket), f"={pane.session}"), line, binary("tmux", edges.env))
 
 
 def open_fork(
-    agent: str, tools: Tools, edges: Edges, look: Callable[[], Original], *, new: bool
+    agent: str,
+    tools: Tools,
+    edges: Edges,
+    look: Callable[[], Original],
+    *,
+    new: bool,
 ) -> Opened:
     try:
         edges = replace(edges, env=fork_start.with_tmux(edges.env, tools.launcher))

@@ -28,6 +28,14 @@ _DISPATCH_HANDLE = re.compile(r"spore-[0-9a-f]{32}")
 _CODEX_SOCKET = re.compile(r"codex-([a-z0-9_-]+)-([0-9a-f]{6,64})\.sock")
 # A fallbackModel in Claude's settings would send the fork's conversation to another model.
 _NO_FALLBACK = ("--fallback-model", "")
+_TITLE_CHARS = 200
+
+
+def _valid_title(value: str) -> bool:
+    if not value.isprintable() or len(value) > _TITLE_CHARS:
+        return False
+    head, sep, tail = value.partition(": ")
+    return valid_name(head) and (not sep or bool(tail.strip()))
 
 
 class StartHeld(Exception):
@@ -164,11 +172,18 @@ def _claude(model: str, effort: str, prompt: Path, tail: tuple[str, ...]) -> _In
     return _Invocation("claude", (*options, *tail), native)
 
 
-def fork_arguments(
-    session: str, model: str, effort: str, notice: Path, message: str
+def fork_arguments(  # noqa: PLR0913
+    session: str,
+    model: str,
+    effort: str,
+    notice: Path,
+    message: str,
+    *,
+    name: str | None = None,
 ) -> tuple[str, ...]:
+    named = ("--name", name) if name is not None else ()
     return (
-        *("--resume", session, "--model", model, "--effort", effort),
+        *("--resume", session, *named, "--model", model, "--effort", effort),
         *("--append-system-prompt-file", str(notice), "--system-prompt-snapshot", "off"),
         *("--", message),
     )
@@ -194,6 +209,25 @@ def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
             argv_args: Sequence[str] = args
             identity: Mapping[str, str] = MappingProxyType({})
         case (
+            "--resume",
+            session,
+            "--name",
+            name,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--append-system-prompt-file",
+            notice,
+            "--system-prompt-snapshot",
+            "off",
+            "--",
+            message,
+        ) if _valid_title(name) and message.strip():
+            native = _native_uuid(session)
+            argv_args = args
+            identity = MappingProxyType({})
+        case (
             "--side",
             "--name",
             name,
@@ -205,7 +239,7 @@ def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
             notice,
             "--",
             message,
-        ) if valid_name(name) and message.strip():
+        ) if _valid_title(name) and message.strip():
             native = None
             argv_args = args[1:]
             identity = MappingProxyType({SIDE_SESSION: "1"})
@@ -216,8 +250,9 @@ def _claude_pane(args: Sequence[str], runtime_dir: Path | None) -> LaunchPlan:
                     "and a message for a side session, in this order"
                 )
             raise ValueError(
-                "expected --resume, --model, --effort, --append-system-prompt-file, "
-                "--system-prompt-snapshot off and a message for a fork, in this order"
+                "expected --resume, optional --name, --model, --effort, "
+                "--append-system-prompt-file, --system-prompt-snapshot off and a message "
+                "for a fork, in this order"
             )
     _require_model_and_effort(model, effort)
     prompt = _prompt_path(notice)
@@ -236,12 +271,19 @@ def claude_side_arguments(
     )
 
 
-def pi_fork_arguments(
-    session: Path, target: tuple[str, str], effort: str, notice: Path, message: str
+def pi_fork_arguments(  # noqa: PLR0913
+    session: Path,
+    target: tuple[str, str],
+    effort: str,
+    notice: Path,
+    message: str,
+    *,
+    name: str | None = None,
 ) -> tuple[str, ...]:
     provider, model = target
+    named = ("--name", name) if name is not None else ()
     return (
-        *("--session", str(session), "--provider", provider, "--model", model),
+        *("--session", str(session), *named, "--provider", provider, "--model", model),
         *("--thinking", effort, "--append-system-prompt", str(notice)),
         *("--", message),
     )
@@ -288,6 +330,32 @@ def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
             argv_args: Sequence[str] = args
             identity: Mapping[str, str] = MappingProxyType({})
         case (
+            "--session",
+            session,
+            "--name",
+            name,
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--thinking",
+            effort,
+            "--append-system-prompt",
+            notice,
+            "--",
+            message,
+        ) if _valid_title(name) and message.strip() and not message.startswith("@"):
+            session_path = Path(session)
+            if (
+                not session.isprintable()
+                or not session_path.is_absolute()
+                or ".." in session_path.parts
+                or session_path.suffix != ".jsonl"
+            ):
+                raise ValueError("expected an absolute Pi session path for a fork")
+            argv_args = args
+            identity = MappingProxyType({})
+        case (
             "--side",
             "--name",
             name,
@@ -301,7 +369,7 @@ def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
             notice,
             "--",
             message,
-        ) if valid_name(name) and message.strip() and not message.startswith("@"):
+        ) if _valid_title(name) and message.strip() and not message.startswith("@"):
             argv_args = args[1:]
             identity = MappingProxyType({SIDE_SESSION: "1"})
         case _:
@@ -311,8 +379,8 @@ def _pi_pane(python: Path, args: Sequence[str], runtime_dir: Path | None) -> Lau
                     "--append-system-prompt and a message for a side session, in this order"
                 )
             raise ValueError(
-                "expected --session, --provider, --model, --thinking, --append-system-prompt "
-                "and a message for a fork, in this order"
+                "expected --session, optional --name, --provider, --model, --thinking, "
+                "--append-system-prompt and a message for a fork, in this order"
             )
     _require_model_and_effort(provider, effort)
     _require_model_and_effort(model, effort)
