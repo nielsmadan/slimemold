@@ -6,6 +6,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 import tomllib
 from collections import Counter
@@ -30,6 +31,7 @@ from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import HOME_KEYS, Engine
 from slimemold.runtime.leftover_sessions import readable_store, store_version
+from slimemold.runtime.process_group import other_group_members_alive, signal_unreaped_group
 from slimemold.runtime.self_exit import processes
 from slimemold.scheduler.clock_io import child_environment
 from slimemold.sessions import earlier_sessions, fork_start, launch, session_capture, terminal
@@ -66,6 +68,8 @@ USAGE_ERROR = 2
 LONG_MINUTES = 120
 ENDINGS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
 STOP_WAITS = ((signal.SIGINT, 2.0), (signal.SIGTERM, 1.0))
+STOP_POLL_SECONDS = 0.05
+KILL_WAIT_SECONDS = 1.0
 READ_ERRORS = (OSError, ValueError, RecursionError)
 ANSWER_ERRORS = (*READ_ERRORS, subprocess.SubprocessError)
 
@@ -591,23 +595,71 @@ def captured(
     )
 
 
+def _direct_child_exited(pid: int) -> bool | None:
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    except ChildProcessError:
+        return None
+
+
+def _other_members_alive(pid: int) -> bool | None:
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        if sys.platform == "darwin":
+            return False
+        return other_group_members_alive(pid)
+    if sys.platform == "darwin":
+        return True
+    return other_group_members_alive(pid)
+
+
+def _wait_group_exit(pid: int, wait: float) -> tuple[bool, bool]:
+    deadline = time.monotonic() + max(0.0, wait)
+    while True:
+        exited = _direct_child_exited(pid)
+        if exited is None:
+            return False, False
+        if exited and _other_members_alive(pid) is False:
+            return True, True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False, True
+        time.sleep(min(STOP_POLL_SECONDS, left))
+
+
 def stop_process_group(process: subprocess.Popen[bytes]) -> None:
+    if process.returncode is not None:
+        return
+    owned = True
+    stopped = False
     try:
         for signum, wait in STOP_WAITS:
-            if process.poll() is not None:
+            exited = _direct_child_exited(process.pid)
+            if exited is None:
+                owned = False
                 return
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signum)
-            try:
-                process.wait(timeout=wait)
+            if exited and _other_members_alive(process.pid) is False:
+                stopped = True
                 return
-            except subprocess.TimeoutExpired:
-                pass
+            if not signal_unreaped_group(process.pid, signum):
+                owned = False
+                return
+            stopped, owned = _wait_group_exit(process.pid, wait)
+            if stopped or not owned:
+                return
     finally:
-        if process.poll() is None:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+        if owned:
+            if not stopped:
+                if signal_unreaped_group(process.pid, signal.SIGKILL):
+                    _, owned = _wait_group_exit(process.pid, KILL_WAIT_SECONDS)
+                else:
+                    owned = False
+            if owned and process.returncode is None:
+                with suppress(ChildProcessError):
+                    process.wait()
 
 
 @dataclass(frozen=True)
