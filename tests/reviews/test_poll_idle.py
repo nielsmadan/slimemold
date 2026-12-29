@@ -651,3 +651,23 @@ def test_without_an_admin_list_a_list_removed_during_a_round_messages_nobody(
     assert cli.main(["poll", "--as-clock", "--apply"]) == 1
     assert "recipients.toml: missing" in capsys.readouterr().out
     assert clock.dms == []
+
+
+def test_worker_idle_settings_follows_config_link_while_ledger_refuses_symlink(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / ".slimemold-rules" / "current"
+    store.mkdir(parents=True)
+    target = store / poll_idle.CONFIG
+    target.write_text("idle_minutes = 25\n")
+    link = tmp_path / poll_idle.CONFIG
+    link.symlink_to(Path(".slimemold-rules", "current", poll_idle.CONFIG))
+    assert poll_idle.settings(link) == 25
+    target.write_text("")
+    assert poll_idle.settings(link) == 15
+    ledger_target = tmp_path / "ledger-target.json"
+    ledger_target.write_text('{"version": 1, "pending": [], "closed": []}\n')
+    ledger_link = tmp_path / poll_idle.NAME
+    ledger_link.symlink_to("ledger-target.json")
+    with pytest.raises(OSError):
+        poll_idle.load(ledger_link)

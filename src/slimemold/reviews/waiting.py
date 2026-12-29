@@ -104,7 +104,7 @@ class Snooze:
 
 
 def names(path: Path) -> tuple[str, ...]:
-    raw = read_file(path, 48 * 1024)
+    raw = read_file(path, 48 * 1024, follow=True)
     if raw is None:
         return ()
     data = tomllib.loads(raw.decode())

@@ -31,7 +31,7 @@ REASONS = {
 
 
 def enabled(path: Path) -> bool:
-    raw = read_file(path, 1024)
+    raw = read_file(path, 1024, follow=True)
     if raw is None:
         return False
     data = tomllib.loads(raw.decode("utf-8"))

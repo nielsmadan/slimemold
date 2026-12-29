@@ -1498,3 +1498,18 @@ def test_overlapping_older_poll_does_not_bring_old_needs_mark_back(
     shown = waits.shown(capsys, at=NOW + 25)
     assert shown["complete"] is True
     assert [(item["key"], item["needs"]) for item in shown["items"]] == [("P-1", "parked")]
+
+
+def test_waiting_names_follows_config_link_while_state_refuses_symlink(tmp_path: Path) -> None:
+    store = tmp_path / ".slimemold-rules" / "current"
+    store.mkdir(parents=True)
+    (store / waiting.CONFIG).write_text('maintainer_names = ["Ada", "the maintainer"]\n')
+    link = tmp_path / waiting.CONFIG
+    link.symlink_to(Path(".slimemold-rules", "current", waiting.CONFIG))
+    assert waiting.names(link) == ("Ada", "the maintainer")
+    state_target = tmp_path / "waiting-target.json"
+    state_target.write_text("{}\n")
+    state_link = tmp_path / waiting.NAME
+    state_link.symlink_to("waiting-target.json")
+    with pytest.raises(OSError):
+        waiting.load(state_link)
