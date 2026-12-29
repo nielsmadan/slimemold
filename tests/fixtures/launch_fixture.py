@@ -24,7 +24,7 @@ SECRETS = {
 RECORD = """
 import json, os, sys
 env = {k: v for k, v in os.environ.items() if k != "__CF_USER_TEXT_ENCODING"}
-print(json.dumps({"argv": sys.orig_argv, "env": env}))
+print(json.dumps({"argv": [sys.executable, *sys.orig_argv[1:]], "env": env}))
 sys.exit(0)
 """
 POLICY = """

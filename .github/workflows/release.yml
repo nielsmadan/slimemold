@@ -72,6 +72,8 @@ jobs:
       - name: Validate project version
         id: project
         run: python ../scripts/release.py project-metadata "$RELEASE_TAG" pyproject.toml >> "$GITHUB_OUTPUT"
+      - name: Install tmux
+        run: brew install tmux
       - name: Install locked dependencies
         run: uv sync --locked --all-groups
       - name: Static analysis

@@ -180,6 +180,7 @@ def missing_root_outcome(f: Fixture, attempt: str, payload: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="Codex adapter requires macOS")
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="private tmux fixture needs tmux")
 @pytest.mark.parametrize("scenario", ["normal", "recover-after-deadline", "missing-root"])
 def test_refused_version_reaches_dispatch_readiness(
     fixture: Fixture, monkeypatch: pytest.MonkeyPatch, scenario: str
