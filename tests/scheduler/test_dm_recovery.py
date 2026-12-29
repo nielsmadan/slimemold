@@ -348,6 +348,35 @@ def test_binding_must_establish_stopped(
     assert clock.wake_keys() == ([key()] if expected == "wake accepted" else [])
 
 
+@pytest.mark.parametrize("harness", ["antigravity", "claude", "pi"])
+def test_an_exited_agent_is_woken_on_every_harness(clock: Clock, harness: str) -> None:
+    listed = agent(binding=binding("failed", "process exited"), harness=harness)
+    clock.replies["agents"] = [{"agents": [listed]}]
+    assert clock.run() == 0
+    assert clock.wake_keys() == [key()]
+
+
+@pytest.mark.parametrize("fault", ["unknown-harness", "no-binding", "listed-twice"])
+def test_an_agent_with_an_unrecognized_record_does_not_hold_up_the_next_one(
+    clock: Clock, fault: str
+) -> None:
+    clock.configure('["alder", "cedar"]')
+    records = {
+        "unknown-harness": [agent(harness="synthetic")],
+        "no-binding": [{k: v for k, v in agent().items() if k != "binding"}],
+        "listed-twice": [agent(), agent()],
+    }[fault]
+    clock.replies["candidates:first"] = [page(row(age=10), row(SECOND, recipient="cedar"))]
+    clock.replies["who"] = [roster(participant(), {**participant("cedar"), "handle": "cedar"})]
+    clock.replies["agents"] = [{"agents": [*records, agent("cedar")]}]
+    assert clock.run() == 0
+    assert [(e["target"], e["status"]) for e in clock.events()] == [
+        ("alder", "held"),
+        ("cedar", "wake accepted"),
+    ]
+    assert clock.wake_keys() == [key(SECOND)]
+
+
 @pytest.mark.parametrize("gone", [False, True])
 def test_a_codex_exit_requires_positive_proof_the_server_and_pane_are_gone(
     clock: Clock, monkeypatch: pytest.MonkeyPatch, gone: bool

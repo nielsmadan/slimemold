@@ -12,7 +12,7 @@ from slimemold.adapters.codex.codex_exit import CODEX_EXITS
 from slimemold.diagnostics.alerts import lock
 from slimemold.runtime.events import Sink, stamp
 from slimemold.runtime.files import replace_file
-from slimemold.runtime.layout import valid_name
+from slimemold.runtime.layout import HOME_KEYS, valid_name
 from slimemold.runtime.store import STORE_ERRORS, named_since
 from slimemold.scheduler.clock_io import (
     CLOCK,
@@ -309,10 +309,11 @@ class Recovery:
             if (
                 len(matches) != 1
                 or matches[0].get("configured") is not True
-                or matches[0].get("harness") not in ("pi", "claude", "codex")
+                or matches[0].get("harness") not in HOME_KEYS
                 or "binding" not in matches[0]
             ):
-                raise ValueError("invalid agent inventory")
+                self.note("held", target=agent, reason="unrecognized Bellhop agent record")
+                return False
             for row in rows(sessions, "sessions"):
                 identifier(row.get("session_id"))
                 if "agent" not in row:
