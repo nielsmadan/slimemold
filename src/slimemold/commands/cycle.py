@@ -36,6 +36,7 @@ from slimemold.runtime.store import (
 )
 from slimemold.scheduler.clock_io import (
     ServiceError,
+    Services,
 )
 from slimemold.sessions import terminal
 
@@ -88,6 +89,14 @@ def unarmed(directory: Path, cycle_id: str) -> str | None:
     return None
 
 
+def shutdown_services(clock: _common.CycleClock) -> tuple[Services, frozenset[str]]:
+    recipients = clock.services.clock_recipients
+    if recipients is None:
+        raise _common.Refused("no configured clock_recipients are allowed by the installed policy")
+    configured = frozenset(agent.name for agent in load_agents(clock.agents_dir))
+    return replace(clock.services, clock_recipients=recipients | configured), recipients
+
+
 def run_cycle_shutdown(args: argparse.Namespace) -> int:
     ending = args.force or args.force_unseen
     if ending and args.wait < cycle_force.LEAST_WAIT:
@@ -97,16 +106,18 @@ def run_cycle_shutdown(args: argparse.Namespace) -> int:
             "the notice takes time to arrive"
         )
     clock = _common.cycle_clock(needs_pause=True)
+    services, recipients = shutdown_services(clock)
     directory = clock.paths.state_dir
     console = _common.cycle_console(args.wait)
-    options = shutdown_options(
-        clock, console, uuid4().hex, force=args.force, unseen=args.force_unseen
+    options = replace(
+        shutdown_options(clock, console, uuid4().hex, force=args.force, unseen=args.force_unseen),
+        may_force=recipients,
     )
     with _common.cycle_lock(clock.paths):
         if ending:
             cycle_force.load(directory / cycle_force.NAME)
         outcome = cycle_shutdown.shut_down(
-            clock.services, directory, _common.fleet_look(clock), console, options
+            services, directory, _common.fleet_look(clock), console, options
         )
     return 0 if outcome.done else cycle_shutdown.EXIT_UNFINISHED
 

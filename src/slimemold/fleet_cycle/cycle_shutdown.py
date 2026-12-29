@@ -99,6 +99,7 @@ class Options:
     new_id: str
     survivors: Survivors
     force: Force | None = None
+    may_force: frozenset[str] | None = None
 
 
 NO_NOTICES = Notices({}, None)
@@ -338,16 +339,31 @@ def kept(directory: Path, cycle: Cycle, changed: Asked) -> None:
     save(directory / NAME, updated(cycle, changed))
 
 
+def forceable(item: Asked, may_force: frozenset[str] | None) -> bool:
+    return may_force is None or item.agent in may_force
+
+
 def confirmed_sessions(
-    services: Clock, rings: Mapping[str, str], items: Sequence[Asked]
+    services: Clock,
+    rings: Mapping[str, str],
+    items: Sequence[Asked],
+    may_force: frozenset[str] | None = None,
 ) -> frozenset[str]:
-    session_of = {rings[i.session_id]: i.session_id for i in items if i.session_id in rings}
+    session_of = {
+        rings[i.session_id]: i.session_id
+        for i in items
+        if i.session_id in rings and forceable(i, may_force)
+    }
     return frozenset(session_of[ring] for ring in services.confirmed_rings(session_of))
 
 
 def staying(
-    cycle: Cycle, final: Mapping[str, Seen], rings: Mapping[str, str], notices: Notices
-) -> tuple[list[Staying], list[Asked]]:
+    cycle: Cycle,
+    final: Mapping[str, Seen],
+    rings: Mapping[str, str],
+    notices: Notices,
+    may_force: frozenset[str] | None = None,
+) -> tuple[list[Staying], list[Asked], list[Asked]]:
     running = [
         item
         for item in cycle.sessions
@@ -357,9 +373,10 @@ def staying(
         [
             Staying(item, notices.since.get(item.session_id))
             for item in running
-            if item.session_id in rings
+            if item.session_id in rings and forceable(item, may_force)
         ],
-        [item for item in running if item.session_id not in rings],
+        [item for item in running if item.session_id not in rings and forceable(item, may_force)],
+        [item for item in running if not forceable(item, may_force)],
     )
 
 
@@ -405,10 +422,23 @@ def shut_down(
         cycle = updated(cycle, after)
         save(directory / NAME, cycle)
         console.say(line(after, states[item.session_id]))
-    confirmed = None if force is None else partial(confirmed_sessions, services, rings)
+    may_force = options.may_force
+    will_force = force is not None and any(
+        forceable(item, may_force) and item.session_id in rings
+        for item in cycle.sessions
+        if item.state == "rung" and states[item.session_id] != "ended"
+    )
+    confirmed = (
+        partial(confirmed_sessions, services, rings, may_force=may_force) if will_force else None
+    )
     final, notices = waited(cycle, look, console, states, confirmed)
-    rung_now, unrung = staying(cycle, final, rings, notices)
+    rung_now, unrung, unforced = staying(cycle, final, rings, notices, may_force)
     if force is not None:
+        for item in unforced:
+            console.say(
+                f"{label(item)}: not ended by force: {item.agent} is not in clock_recipients; "
+                "close it yourself"
+            )
         for item in unrung:
             console.say(
                 f"{label(item)}: not ended by force: no ring for it was accepted in this run; "

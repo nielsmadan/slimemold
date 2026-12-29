@@ -55,11 +55,22 @@ class Installed:
     def config(self, recipients: str) -> None:
         path = self.home / ".config/slimemold/config.toml"
         path.parent.mkdir(parents=True, exist_ok=True)
+        (path.parent / "agents").mkdir(exist_ok=True)
         path.write_text(
             'agents_dir = "agents"\nprompt_dir = "prompts"\nwrapper_dir = "wrap"\n'
             'bellhop_config = "../bellhop/config.toml"\ndefault_cwd = "work"\n'
             f"clock_recipients = {recipients}\n[homes]\n"
         )
+
+    def configure(self, *names: str) -> None:
+        root = self.home / ".config/slimemold/agents"
+        root.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            folder = root / name
+            folder.mkdir(exist_ok=True)
+            (folder / "agent.toml").write_text(
+                'harness = "claude"\nmodel = "sonnet"\neffort = "medium"\n'
+            )
 
 
 @pytest.fixture
@@ -312,8 +323,8 @@ def staying(installed: Installed, monkeypatch: pytest.MonkeyPatch) -> Panes:
     )
     installed.wire.before = lambda argv: None
     installed.wire.seen = {"0a0a0a0a-aaaa", "0b0b0b0b-bbbb"}
-    (installed.home / ".config/slimemold/agents").mkdir()
-    (installed.home / ".config/slimemold/work").mkdir()
+    (installed.home / ".config/slimemold/agents").mkdir(exist_ok=True)
+    (installed.home / ".config/slimemold/work").mkdir(exist_ok=True)
     panes = Panes(installed)
     monkeypatch.setattr(terminal, "command", panes)
     passed = [0.0]
@@ -463,13 +474,37 @@ def test_the_command_does_not_close_the_pane_it_runs_in(
 
 
 def test_with_force_nobody_is_ended_when_the_fleets_working_places_cannot_be_read(
-    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+    installed: Installed,
+    staying: Panes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    (installed.home / ".config/slimemold/agents").rmdir()
+    passed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        passed[0] += seconds
+        agents_dir = installed.home / ".config/slimemold/agents"
+        if agents_dir.exists():
+            agents_dir.rmdir()
+
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(print, lambda: 1000, lambda: passed[0], sleep, wait),
+    )
     assert main(["cycle", "shutdown", "--wait", "90", "--force"]) == 3
     unread = capsys.readouterr().out.splitlines()[-2]
     assert unread.startswith("Nobody is ended by force: ") and "agents" in unread
     assert staying.closed() == []
+
+
+def test_a_shutdown_fails_before_asking_anyone_when_agents_dir_cannot_be_read(
+    installed: Installed, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (installed.home / ".config/slimemold/agents").rmdir()
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 1
+    assert "agents" in capsys.readouterr().err
+    assert installed.wire.calls == []
 
 
 def test_with_force_an_unreadable_record_of_forced_ends_stops_the_run_before_anyone_is_asked(
@@ -1709,3 +1744,129 @@ def test_without_an_admin_list_a_served_request_asks_only_who_the_installed_list
     ask(installed)
     ticked(capsys)
     assert [call[4] for call in stored(installed)] == ["birch"]
+
+
+def unlisted_alder(installed: Installed, tmp_path: Path, *, with_admin: bool = True) -> None:
+    installed.configure("alder", "birch")
+    if with_admin:
+        policy = installed.home.parent / "etc/slimemold/clock.toml"
+        policy.write_text(
+            f'clock_recipients = ["birch"]\npause_marker = {json.dumps(str(installed.marker))}\n'
+        )
+        installed.config('["birch"]')
+    else:
+        without_admin_list(installed)
+        install_list(installed.home / ".config/slimemold", tmp_path, "birch")
+
+
+@pytest.mark.parametrize("with_admin", [True, False])
+def test_a_person_shutdown_asks_a_configured_agent_outside_the_recipient_list(
+    installed: Installed,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    with_admin: bool,
+) -> None:
+    unlisted_alder(installed, tmp_path, with_admin=with_admin)
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 0
+    printed = capsys.readouterr()
+    assert printed.err == ""
+    assert printed.out.splitlines()[:5] == [
+        "alder (0a0a0a0a): asked, still running",
+        "birch (0b0b0b0b): asked, still running",
+        "Waiting up to 0 seconds for 2 sessions to end.",
+        "alder (0a0a0a0a): ended",
+        "birch (0b0b0b0b): ended",
+    ]
+    assert printed.out.splitlines()[-1].endswith(": all 2 sessions have ended.")
+    assert [call[4] for call in stored(installed)] == ["alder", "birch"]
+    record = load(installed.state / NAME)
+    assert record is not None and [(s.agent, s.state) for s in record.sessions] == [
+        ("alder", "rung"),
+        ("birch", "rung"),
+    ]
+
+
+def test_a_shutdown_on_request_does_not_ask_a_configured_agent_outside_the_recipient_list(
+    installed: Installed,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unlisted_alder(installed, tmp_path)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    ask(installed)
+    events, err = ticked(capsys)
+    assert err == ""
+    assert events[1]["status"] == "unfinished"
+    assert events[1]["not_ended"] == [
+        {**ALDER_LEFT, "asked": "refused"},
+    ]
+    assert [call[4] for call in stored(installed)] == ["birch"]
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 0
+    assert [call[4] for call in stored(installed)] == ["birch", "alder"]
+
+
+@pytest.mark.parametrize("option", ["--force", "--force-unseen"])
+def test_a_person_shutdown_with_force_leaves_an_unlisted_configured_agent_alone(
+    installed: Installed,
+    staying: Panes,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+) -> None:
+    unlisted_alder(installed, tmp_path)
+    assert main(["cycle", "shutdown", "--wait", "90", option]) == 3
+    printed = capsys.readouterr().out.splitlines()
+    assert [call[4] for call in stored(installed)] == ["alder", "birch"]
+    assert (
+        "alder (0a0a0a0a): not ended by force: alder is not in clock_recipients; close it yourself"
+        in printed
+    )
+    assert staying.closed() == ["%2"]
+    assert 100 in installed.table and 200 not in installed.table
+    assert forced_entries(installed) == [("birch", "ended")]
+
+
+def test_an_unconfigured_unlisted_bound_session_is_never_asked_or_ended(
+    installed: Installed, staying: Panes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    installed.configure("birch")
+    installed.config('["birch"]')
+    assert main(["cycle", "shutdown", "--wait", "90", "--force-unseen"]) == 3
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == "alder (0a0a0a0a): not asked: alder is not in clock_recipients"
+    assert [call[4] for call in stored(installed)] == ["birch"]
+    assert staying.closed() == ["%2"]
+    assert 100 in installed.table and 200 not in installed.table
+
+
+def test_cycle_start_leaves_out_an_unlisted_configured_agent_asked_by_shutdown(
+    installed: Installed,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unlisted_alder(installed, tmp_path)
+    assert main(["cycle", "shutdown", "--wait", "0"]) == 0
+    capsys.readouterr()
+    installed.marker.unlink()
+    installed.wire.before = lambda argv: None
+    installed.wire.stopped("alder", "0a0a0a0a-aaaa")
+    installed.wire.stopped("birch", "0b0b0b0b-bbbb")
+    passed = [0.0]
+    monkeypatch.setattr(
+        _cmd_common,
+        "cycle_console",
+        lambda wait: Console(
+            print,
+            lambda: 0,
+            lambda: passed[0],
+            lambda s: passed.__setitem__(0, passed[0] + s),
+            wait,
+        ),
+    )
+    assert main(["cycle", "start", "--wait", "5"]) == 3
+    out = capsys.readouterr().out
+    assert installed.wire.launched() == ["birch"]
+    assert "Left out, not in clock_recipients: alder." in out
