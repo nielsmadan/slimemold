@@ -46,6 +46,7 @@ import sys
 import traceback
 from pathlib import Path
 
+from slimemold.runtime.files import replace_file
 from slimemold.runtime.self_exit import ancestors, processes
 
 program = Path(sys.argv[0]).name
@@ -114,8 +115,9 @@ try:
                                         "claude": "claude-relay"}[harness]}]}
         case "bellhop", ["send", "--key", key, target, body, "--session-only", "--json"] if target == sid:
             if key.startswith("startup-"):
-                Path("delivery.json").write_text(
-                    json.dumps({"key": key, "body": body, "session": target})
+                replace_file(
+                    Path("delivery.json"),
+                    json.dumps({"key": key, "body": body, "session": target}),
                 )
             if Path("start-unavailable").exists():
                 raise SystemExit(1)
@@ -187,9 +189,26 @@ class Fleet:
         staged.write_text(json.dumps(args))
         staged.replace(command)
         wait_until(reply.exists)
-        status, stdout, stderr = json.loads(reply.read_text())
+        payload = json.loads(reply.read_text())
         reply.unlink()
-        assert status == (0 if ok else 1), stderr
+        assert isinstance(payload, list) and len(payload) in (3, 4)
+        status, stdout, stderr = payload[:3]
+        if len(payload) == 4:
+            meta = payload[3]
+            assert isinstance(meta, dict) and set(meta) == {"signal", "error"}
+            sig, err = meta["signal"], meta["error"]
+        else:
+            sig = err = None
+        expected = 0 if ok else 1
+        if status != expected or sig is not None or err is not None:
+            parts = [f"status={status!r}"]
+            if sig is not None:
+                parts.append(f"signal={sig!r}")
+            if err is not None:
+                parts.append(f"error={err!r}")
+            detail = ", ".join(parts)
+            raise AssertionError(f"{detail}: {stderr}" if stderr else detail)
+        assert isinstance(stdout, str) and isinstance(stderr, str)
         return document(stdout) if ok else {"error": stderr}
 
     def json(self, file: str) -> dict[str, Any]:
