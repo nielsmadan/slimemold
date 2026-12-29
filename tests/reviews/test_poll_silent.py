@@ -193,6 +193,7 @@ class SilentClock(World):
         self.bellhop_send_fn: Any = None
         patch.setattr(time, "time", lambda: self.now)
         patch.setattr(poll_silent, "probe", lambda env: self.field.call)
+        patch.setattr(poll_silent, "processes", self.field.processes)
         patch.setattr(poll_idle, "probe", lambda env: self.field.call)
         patch.setattr(poll_idle, "processes", self.field.processes)
         patch.setattr(Services, "call", staticmethod(self._call))
@@ -369,7 +370,7 @@ def test_one_wake_per_subscription_per_round(sclock: SilentClock) -> None:
         task="t2",
         pid=102,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         subscription="sub-a",
         obs_ago=3900,
         mtime_ago=3900,
@@ -463,7 +464,7 @@ def test_installed_and_new_hooklinesinker_problem_rules(sclock: SilentClock) -> 
         task="legacy",
         pid=201,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         obs_ago=3600,
         mtime_ago=3600,
         problem=None,
@@ -480,7 +481,7 @@ def test_installed_and_new_hooklinesinker_problem_rules(sclock: SilentClock) -> 
         task="rl",
         pid=202,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         pulls=(("o/r", 2),),
         phase="idle",
         obs_ago=3600,
@@ -492,7 +493,7 @@ def test_installed_and_new_hooklinesinker_problem_rules(sclock: SilentClock) -> 
         task="err",
         pid=203,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         subscription="sub-b",
         pulls=(("o/r", 3),),
         phase="idle",
@@ -505,7 +506,7 @@ def test_installed_and_new_hooklinesinker_problem_rules(sclock: SilentClock) -> 
         task="stopped",
         pid=204,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         subscription="sub-c",
         phase="idle",
         obs_ago=3600,
@@ -527,7 +528,7 @@ def test_origin_worker_idle_and_excluded_finished_or_retired(sclock: SilentClock
         task="idle-orig",
         pid=210,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         phase="idle",
         obs_ago=900,
         mtime_ago=900,
@@ -538,7 +539,7 @@ def test_origin_worker_idle_and_excluded_finished_or_retired(sclock: SilentClock
         task="done-orig",
         pid=211,
         origin=True,
-        harness="origin-h",
+        harness="antigravity",
         accepted=True,
     )
     assert sclock.run() == 0
@@ -575,4 +576,142 @@ def test_silent_minutes_config_and_pause_restart_rules(
     assert cli.main(["poll", "--as-clock", "--apply"]) == 0 and len(sclock.bellhop_sends) == 2
     sclock.sync.with_name(poll_idle.CONFIG).unlink()
     assert cli.main(["poll", "--as-clock", "--apply"]) == 0
+    assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+def _default_reply(args: tuple[str, ...]) -> dict[str, Any]:
+    sid = args[args.index("--urgency") + 2]
+    key = args[args.index("--key") + 1]
+    return ok(
+        message={
+            "id": "bh_000000000001",
+            "key": key,
+            "state": "sent",
+            "detail": None,
+            "target": {"kind": "session", "session_id": sid},
+        }
+    )
+
+
+def test_process_gone_with_reused_session_id_not_woken_or_idle(sclock: SilentClock) -> None:
+    sid1, _ = sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, obs_ago=3600, mtime_ago=3600
+    )
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="t2",
+        pid=102,
+        origin=True,
+        harness="antigravity",
+        subscription="sub-b",
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+    later = datetime.fromtimestamp(START.timestamp() + 100, UTC)
+    sclock.field.table = {201: Process(1, later, "pi"), 202: Process(1, later, "antigravity")}
+    for row, new_pid in zip(sclock.field.native, (201, 202), strict=True):
+        row["process"] = {"pid": new_pid, "startedAt": later.isoformat()}
+    assert sclock.run() == 0 and sclock.bellhop_sends == []
+
+    # Same reused session on an idle origin worker must not trigger worker-idle either.
+    sclock.update(sid2, phase="idle")
+    sclock.update(sid1, phase="idle")
+    assert sclock.run() == 0 and sclock.dms == []
+
+    # Even if original PID exists with a different start time, mismatch skips wake and idle.
+    sclock.field.table = {102: Process(1, later, "antigravity")}
+    sclock.field.native[1]["process"] = {"pid": 102, "startedAt": later.isoformat()}
+    sclock.update(sid2, phase="working")
+    assert sclock.run() == 0 and sclock.bellhop_sends == [] and sclock.dms == []
+
+
+def test_recheck_before_wake_skips_retired_worker(sclock: SilentClock) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=4000, mtime_ago=4000
+    )
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2,
+        task="t2",
+        pid=102,
+        origin=True,
+        harness="antigravity",
+        subscription="sub-b",
+        obs_ago=3600,
+        mtime_ago=3600,
+    )
+
+    def retire_second(args: tuple[str, ...]) -> dict[str, Any]:
+        with closing(_init_dispatch(sclock.state)) as db, db:
+            db.execute(retirement_record.ORIGIN_SCHEMA.format(table=retirement_record.ORIGIN_TABLE))
+            db.execute(
+                f"INSERT OR IGNORE INTO {retirement_record.ORIGIN_TABLE}(attempt_id,receipt,session,requested_at) "  # noqa: S608
+                "VALUES (?,?,?,?)",
+                (ATTEMPT_2, "ee" * 16, sid2, int(sclock.now)),
+            )
+        return _default_reply(args)
+
+    sclock.bellhop_send_fn = retire_second
+    assert sclock.run() == 0
+    assert len(sclock.bellhop_sends) == 1
+    assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+def test_recheck_before_wake_stops_when_rule_file_removed(sclock: SilentClock) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=4000, mtime_ago=4000
+    )
+    sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=102, subscription="sub-b", obs_ago=3600, mtime_ago=3600
+    )
+
+    def remove_rule(args: tuple[str, ...]) -> dict[str, Any]:
+        sclock.switch.unlink(missing_ok=True)
+        return _default_reply(args)
+
+    sclock.bellhop_send_fn = remove_rule
+    assert sclock.run() == 0
+    assert len(sclock.bellhop_sends) == 1
+    assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+def test_recheck_before_wake_skips_worker_that_became_active(sclock: SilentClock) -> None:
+    sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=4000, mtime_ago=4000
+    )
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=102, subscription="sub-b", obs_ago=3600, mtime_ago=3600
+    )
+
+    def activate_second(args: tuple[str, ...]) -> dict[str, Any]:
+        sclock.update(sid2, at=sclock.now)
+        return _default_reply(args)
+
+    sclock.bellhop_send_fn = activate_second
+    assert sclock.run() == 0
+    assert len(sclock.bellhop_sends) == 1
+    assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries
+
+
+def test_recheck_before_lead_dm_skips_worker_that_resumed_after_wake(sclock: SilentClock) -> None:
+    sid2, _ = sclock.add_worker(
+        attempt_id=ATTEMPT_2, task="t2", pid=102, subscription="sub-b", obs_ago=3600, mtime_ago=3600
+    )
+    assert sclock.run() == 0 and len(sclock.bellhop_sends) == 1
+    woke_at = sclock.now
+
+    # 15 minutes later: w1 is due for a wake while w2 is due for its lead DM.
+    # While Bellhop is busy waking w1, w2 resumes at woke_at + 905s.
+    sclock.now = woke_at + 900
+    sclock.add_worker(
+        attempt_id=ATTEMPT, task="t1", pid=101, subscription="sub-a", obs_ago=3600, mtime_ago=3600
+    )
+
+    def resume_second_during_wake(args: tuple[str, ...]) -> dict[str, Any]:
+        sclock.now = woke_at + 905
+        sclock.update(sid2, at=woke_at + 905)
+        return _default_reply(args)
+
+    sclock.bellhop_send_fn = resume_second_during_wake
+    assert sclock.run() == 0
+    assert sclock.dms == []
     assert ATTEMPT_2 not in poll_silent.load(sclock.state / poll_silent.NAME)[0].entries

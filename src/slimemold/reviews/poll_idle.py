@@ -130,8 +130,8 @@ class Watch:
         snapshot = read_snapshot(directory)
         if snapshot is None or snapshot["version"]["incarnation"] == "absent":
             return None
-        ready = poll_silent.ready_workers(directory)
-        if ready is None:
+        ready = poll_silent.ready_workers(directory, snapshot=snapshot)
+        if ready is None or snapshot["version"] != read_version(directory):
             return None
         ordinary = {r["attempt"] for r in snapshot["attempts"] if r["launch_key"] is not None}
         attempts = {r["attempt"]: r for r in snapshot["attempts"] if eligible(r)}
@@ -163,8 +163,7 @@ class Watch:
         candidates = [r for k, r in attempts.items() if k not in samples]
         origin_candidates = [w for k, w in origins.items() if k not in samples]
         if candidates or origin_candidates:
-            live = self.live() if candidates else None
-            report = live[0] if live else (None if candidates else self.report())
+            live = self.live()
             now = time.time()
             for row in candidates:
                 try:
@@ -176,33 +175,28 @@ class Watch:
                 samples[row["attempt"]] = result
             for w in origin_candidates:
                 try:
-                    native = (
-                        poll_silent.matching_row(report, w.harness, w.session) if report else None
-                    )
+                    native = poll_silent.matched_row(w, live[0], live[1]) if live else None
                     row_data: JSON = {"task": w.task, "lead": w.lead, "attempt": w.attempt}
                     result = (
                         Sample("unknown")
-                        if not report
+                        if not live
                         else Sample("absent")
                         if native is None
                         else activity(row_data, native, threshold, now)
                     )
+                except Gone:
+                    result = Sample("absent")
                 except ERRORS:
                     result = Sample("unknown")
                 samples[w.attempt] = result
         return samples if self.current() else None
 
-    def report(self) -> JSON | None:
-        try:
-            data = probe(self.env)(("hooklinesinker", "sessions", "--json"))
-            return None if self.deadline - time.monotonic() < PROBE_SECONDS else data
-        except ERRORS:
-            return None
-
     def live(self) -> tuple[JSON, Mapping[int, Process]] | None:
         try:
-            data = self.report()
-            return None if data is None else (data, processes())
+            report = probe(self.env)(("hooklinesinker", "sessions", "--json"))
+            if self.deadline - time.monotonic() < PROBE_SECONDS:
+                return None
+            return report, processes()
         except ERRORS:
             return None
 

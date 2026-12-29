@@ -9,16 +9,27 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from slimemold.providers import pace, pace_config
+from slimemold.reviews import poll_worker
 from slimemold.reviews.poll_delivery import TRIES
 from slimemold.reviews.poll_memory import Notice, pending_notice
+from slimemold.reviews.poll_worker_live import Gone, running
 from slimemold.reviews.poll_worker_send import PROBE_SECONDS, probe
 from slimemold.runtime.events import printable
 from slimemold.runtime.files import read_file, replace_file
 from slimemold.runtime.layout import valid_name
-from slimemold.scheduler.clock_io import JSON
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import Process, processes
+from slimemold.scheduler.clock_io import JSON, rows
 from slimemold.scheduler.journal import message_id
 from slimemold.spores import spore_list
-from slimemold.spores.attempt_readiness import local_rows, report_problems, require_clean
+from slimemold.spores.attempt_readiness import (
+    generation_row,
+    harness_process,
+    report_problems,
+    require_clean,
+)
+from slimemold.spores.attempt_receipt import generation_matches
+from slimemold.spores.attempt_snapshot import Snapshot, read_snapshot, read_version
 from slimemold.spores.dispatch import checked_id
 
 NAME, LOCK = "poll-worker-silent.json", "worker-silent.lock"
@@ -39,6 +50,8 @@ class Worker:
     session: str
     subscription: str | None
     has_pulls: bool
+    row: JSON | None = None
+    origin: Generation | None = None
 
 
 @dataclass(frozen=True)
@@ -97,13 +110,21 @@ def clean_problem(raw: object) -> str | None:
     return " ".join(printable(raw).split())[:PROBLEM_CHARS] or None
 
 
-def ready_workers(directory: Path) -> dict[str, Worker] | None:
+def ready_workers(directory: Path, snapshot: Snapshot | None = None) -> dict[str, Worker] | None:
+    snap = read_snapshot(directory) if snapshot is None else snapshot
+    if snap is None:
+        return None
+    if snap["version"]["incarnation"] == "absent":
+        return {}
     try:
-        rows = spore_list.list_dispatches(directory)["dispatches"]
+        dispatches = spore_list.list_dispatches(directory)["dispatches"]
     except (OSError, sqlite3.Error, ValueError, TypeError):
         return None
+    if snapshot is None and snap["version"] != read_version(directory):
+        return None
+    by_attempt = {r["attempt"]: r for r in snap["attempts"]}
     workers: dict[str, Worker] = {}
-    for r in rows:
+    for r in dispatches:
         if r.get("kind") == "job" or r.get("outcome") != "ready":
             continue
         aid, sid, project, key = r.get("attempt"), r.get("session"), r.get("project"), r.get("task")
@@ -115,6 +136,21 @@ def ready_workers(directory: Path) -> dict[str, Worker] | None:
                 checked_id(aid, "attempt")
             except ValueError:
                 continue
+            srow = by_attempt.get(aid)
+            row = srow if srow is not None and srow.get("launch_key") is not None else None
+            orig = srow.get("origin") if srow is not None and row is None else None
+            proc = (
+                orig.get("process")
+                if isinstance(orig, dict) and orig.get("session") == sid
+                else None
+            )
+            origin = (
+                Generation(proc["pid"], proc["started_at"])
+                if isinstance(proc, dict)
+                and type(proc.get("pid")) is int
+                and type(proc.get("started_at")) is int
+                else None
+            )
             sub = r.get("subscription")
             workers[aid] = Worker(
                 aid,
@@ -124,30 +160,70 @@ def ready_workers(directory: Path) -> dict[str, Worker] | None:
                 sid,
                 sub if isinstance(sub, str) and sub else None,
                 bool(r.get("pulls")),
+                row,
+                origin,
             )
     return workers
 
 
-def matching_row(report: JSON, harness: str, sid: str) -> JSON | None:
+def origin_row(report: JSON, harness: str, sid: str, process: Generation) -> JSON | None:
     require_clean("hooklinesinker sessions", "problems", report_problems(report))
-    matches = [
-        r
-        for r in local_rows(report, harness)
-        if isinstance(s := r.get("session"), dict) and s.get("id") == sid
-    ]
+    matches = []
+    for row in rows(report, "sessions"):
+        session, observed = row.get("session"), row.get("process")
+        same_pid = (
+            row.get("running") is True
+            and isinstance(observed, dict)
+            and observed.get("pid") == process.pid
+        )
+        if not isinstance(session, dict):
+            if same_pid:
+                raise ValueError("ambiguous native session")
+            continue
+        if session.get("id") == sid or (same_pid and row.get("agent") == harness):
+            matches.append(row)
     if not matches:
         return None
-    if (
-        len(matches) != 1
-        or type(matches[0].get("protocol")) is not int
-        or matches[0]["protocol"] != 1
-    ):
-        raise ValueError("ambiguous or unsupported native session")
-    return matches[0]
+    if len(matches) != 1:
+        raise ValueError("ambiguous native session")
+    row = matches[0]
+    observed = row.get("process")
+    matched = (
+        row.get("agent") == harness
+        and row.get("running") is True
+        and "remoteHost" in row
+        and row["remoteHost"] is None
+        and type(row.get("protocol")) is int
+        and row["protocol"] == 1
+        and row["session"].get("id") == sid
+        and isinstance(observed, dict)
+        and generation_matches(
+            {"pid": observed.get("pid"), "started_at": observed.get("startedAt")}, process
+        )
+        is True
+    )
+    if not matched:
+        raise ValueError("native session does not match origin process")
+    return row
 
 
-def sample(worker: Worker, report: JSON, now: float) -> Sample:
-    native = matching_row(report, worker.harness, worker.session)
+def matched_row(worker: Worker, report: JSON, table: Mapping[int, Process]) -> JSON | None:
+    if worker.row is not None:
+        holder = poll_worker.holder(worker.row)
+        if running(holder, table):
+            raise ValueError("pinned process mismatch")
+        return generation_row(
+            report, holder.launch.key[1], holder.session, harness_process(holder.launch)
+        )
+    if worker.origin is None:
+        raise ValueError("missing process pin")
+    if not worker.origin.live(table):
+        raise Gone("origin process has exited")
+    return origin_row(report, worker.harness, worker.session, worker.origin)
+
+
+def sample(worker: Worker, report: JSON, table: Mapping[int, Process], now: float) -> Sample:
+    native = matched_row(worker, report, table)
     if native is None:
         return Sample("absent")
     act, session, phase = native.get("activity"), native.get("session"), native.get("phase")
@@ -191,14 +267,17 @@ def observe(
         return samples
     try:
         report = probe(env)(("hooklinesinker", "sessions", "--json"))
+        if deadline - time.monotonic() < PROBE_SECONDS:
+            return None
+        table = processes()
     except ERRORS:
-        return None
-    if deadline - time.monotonic() < PROBE_SECONDS:
         return None
     now = time.time()
     for w in candidates:
         try:
-            samples[w.attempt] = sample(w, report, now)
+            samples[w.attempt] = sample(w, report, table, now)
+        except Gone:
+            samples[w.attempt] = Sample("absent")
         except ERRORS:
             samples[w.attempt] = Sample("unknown")
     return samples

@@ -896,43 +896,146 @@ def send_idle(switch: Path, queue: IdleQueue[poll_idle.Ledger], posting: Posting
         )
 
 
-def _wake_due(
+def _send_wake(
     queue: IdleQueue[poll_silent.Ledger],
     posting: Posting,
-    due: Sequence[tuple[poll_silent.Worker, int]],
+    w: poll_silent.Worker,
+    since: int,
     now: float,
 ) -> None:
     services = posting.delivery.services
-    for w, since in due:
+    entry = poll_silent.Entry(since, int(now))
+    queue.advance(replace(queue.ledger, entries={**queue.ledger.entries, w.attempt: entry}))
+    key = poll_silent.wake_key(w.attempt, since)
+    fields = {"kind": poll_silent.WAKE_KIND, "task": w.task, "attempt": w.attempt, "key": key}
+    try:
+        reply = services.call(
+            "bellhop",
+            "send",
+            "--session-only",
+            "--urgency",
+            "idle",
+            w.session,
+            poll_silent.wake_body(since),
+            *services.sender,
+            "--key",
+            key,
+            timeout=poll_worker_send.PROBE_SECONDS,
+        )
+        msg = reply.get("message")
+        posting.note(
+            "worker-wake", **fields, state=msg.get("state") if isinstance(msg, dict) else None
+        )
+    except (ServiceError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        posting.note("worker-wake-failed", **fields, reason=str(exc))
+
+
+def _wake_due(
+    config: Path,
+    found: tuple[int, int],
+    queue: IdleQueue[poll_silent.Ledger],
+    posting: Posting,
+    due: Sequence[tuple[poll_silent.Worker, int]],
+) -> bool:
+    delivery, paths = posting.delivery, posting.delivery.paths
+    switch = config.with_name(poll_idle.CONFIG)
+    woken_subs: set[str] = set()
+    for w, _ in due:
         if posting.out_of_time():
-            break
-        if _common.held(posting.delivery, None) == "paused":
+            return True
+        if (now_found := poll_idle.thresholds(switch)) != found:
+            if now_found is None:
+                queue.advance(poll_silent.disabled(queue.ledger))
+                posting.pending = queue.ledger.pending
+            return True
+        if _common.held(delivery, None) == "paused":
             posting.note("paused", waiting=len(posting.pending))
+            return True
+        fresh_workers = poll_silent.ready_workers(paths.state_dir)
+        if fresh_workers is None:
+            return True
+        fresh_w = fresh_workers.get(w.attempt)
+        allowed = idle_recipients(paths, delivery.services.clock_recipients)
+        if delivery.as_clock:
+            allowed &= recipient_list.ceiling(
+                paths.config_home / "slimemold/config.toml", service_policy.installed_policy()
+            )
+        if fresh_w is None or fresh_w.lead not in allowed:
+            continue
+        fresh_samples = poll_silent.observe(
+            {w.attempt: fresh_w}, paths.env, allowed, posting.deadline
+        )
+        if fresh_samples is None:
+            return True
+        now = time.time()
+        full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now) | woken_subs
+        still = poll_silent.wakes_due(
+            queue.ledger, {w.attempt: fresh_w}, fresh_samples, now - found[1] * 60, full
+        )
+        if not still or posting.out_of_time():
+            continue
+        fresh_w, since = still[0]
+        if fresh_w.subscription is not None:
+            woken_subs.add(fresh_w.subscription)
+        _send_wake(queue, posting, fresh_w, since, now)
+    return False
+
+
+def _post_silent_leads(
+    switch: Path,
+    found: tuple[int, int],
+    queue: IdleQueue[poll_silent.Ledger],
+    posting: Posting,
+    state: tuple[Mapping[str, poll_silent.Worker], dict[str, poll_silent.Sample]],
+) -> None:
+    delivery, paths = posting.delivery, posting.delivery.paths
+    workers, samples = state
+    current, ready = poll_silent.leads_due(queue.ledger, workers, samples, time.time())
+    queue.advance(current)
+    posting.pending = queue.ledger.pending
+    for notice in posting.available(ready, lambda n: n.to):
+        key = poll_silent.attempt(notice)
+        if (now_found := poll_idle.thresholds(switch)) != found:
+            if now_found is None:
+                queue.advance(poll_silent.disabled(queue.ledger))
+                posting.pending = queue.ledger.pending
             break
-        entry = poll_silent.Entry(since, int(now))
-        queue.advance(replace(queue.ledger, entries={**queue.ledger.entries, w.attempt: entry}))
-        key = poll_silent.wake_key(w.attempt, since)
-        fields = {"kind": poll_silent.WAKE_KIND, "task": w.task, "attempt": w.attempt, "key": key}
-        try:
-            reply = services.call(
-                "bellhop",
-                "send",
-                "--session-only",
-                "--urgency",
-                "idle",
-                w.session,
-                poll_silent.wake_body(since),
-                *services.sender,
-                "--key",
-                key,
-                timeout=poll_worker_send.PROBE_SECONDS,
-            )
-            msg = reply.get("message")
-            posting.note(
-                "worker-wake", **fields, state=msg.get("state") if isinstance(msg, dict) else None
-            )
-        except (ServiceError, OSError, ValueError, subprocess.SubprocessError) as exc:
-            posting.note("worker-wake-failed", **fields, reason=str(exc))
+        allowed = idle_recipients(paths, delivery.services.clock_recipients)
+        hold = poll_send_gate(delivery, notice.to, allowed)
+        if hold == "paused":
+            posting.note(hold, target=notice.to)
+            break
+        if hold == "recipient-removed":
+            samples[key] = poll_silent.Sample("excluded")
+            queue.advance(poll_silent.reconcile(queue.ledger, samples))
+            posting.pending = queue.ledger.pending
+            continue
+        fresh_workers = poll_silent.ready_workers(paths.state_dir)
+        if fresh_workers is None:
+            break
+        fresh_w = fresh_workers.get(key)
+        if fresh_w is None:
+            samples.pop(key, None)
+            queue.advance(poll_silent.reconcile(queue.ledger, samples))
+            posting.pending = queue.ledger.pending
+            continue
+        fresh = poll_silent.observe({key: fresh_w}, paths.env, allowed, posting.deadline)
+        if fresh is None:
+            break
+        samples[key] = fresh[key]
+        reconciled = poll_silent.reconcile(queue.ledger, samples)
+        current, still_due = poll_silent.leads_due(reconciled, fresh_workers, samples, time.time())
+        queue.advance(current)
+        posting.pending = queue.ledger.pending
+        if notice not in still_due or posting.out_of_time():
+            continue
+        if hold is not None:
+            posting.note(hold, target=notice.to)
+            continue
+        text = poll_silent.lead_body(
+            notice.repo, key, queue.ledger.entries[key], samples[key].problem
+        )
+        posting.post(Letter(notice.to, (notice,), text))
 
 
 def send_silent(
@@ -957,41 +1060,10 @@ def send_silent(
     queue.advance(poll_silent.reconcile(queue.ledger, samples))
     posting.pending = queue.ledger.pending
     full = poll_silent.full_subscriptions(config.parent, paths.state_dir, now)
-    _wake_due(
-        queue,
-        posting,
-        poll_silent.wakes_due(queue.ledger, workers, samples, now - found[1] * 60, full),
-        now,
-    )
-    current, ready = poll_silent.leads_due(queue.ledger, workers, samples, time.time())
-    queue.advance(current)
-    posting.pending = queue.ledger.pending
-    for notice in posting.available(ready, lambda n: n.to):
-        key = poll_silent.attempt(notice)
-        if (now_found := poll_idle.thresholds(switch)) != found:
-            if now_found is None:
-                queue.advance(poll_silent.disabled(queue.ledger))
-                posting.pending = queue.ledger.pending
-            break
-        hold = poll_send_gate(
-            delivery, notice.to, idle_recipients(paths, delivery.services.clock_recipients)
-        )
-        if hold == "paused":
-            posting.note(hold, target=notice.to)
-            break
-        if hold == "recipient-removed":
-            samples[key] = poll_silent.Sample("excluded")
-            queue.advance(poll_silent.reconcile(queue.ledger, samples))
-            posting.pending = queue.ledger.pending
-            continue
-        if hold is not None:
-            posting.note(hold, target=notice.to)
-            continue
-        if not posting.out_of_time():
-            text = poll_silent.lead_body(
-                notice.repo, key, queue.ledger.entries[key], samples[key].problem
-            )
-            posting.post(Letter(notice.to, (notice,), text))
+    due = poll_silent.wakes_due(queue.ledger, workers, samples, now - found[1] * 60, full)
+    if _wake_due(config, found, queue, posting, due):
+        return
+    _post_silent_leads(switch, found, queue, posting, (workers, samples))
 
 
 @dataclass(frozen=True)
