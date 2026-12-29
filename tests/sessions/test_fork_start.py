@@ -5,13 +5,14 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2137,3 +2138,87 @@ def test_reserve_fork_name_advances_counter_and_start_uses_reserved_name(
     assert (status, pane.session) == ("started", "enki-fork-2")
     assert fork_start.read_counters(forks.records, "fork")["enki"] == 2
     assert (forks.records / f"{OPERATION}.notice.md").read_text() == "notice enki-fork-2"
+
+
+def _write_callboard_handles(
+    home: Path, *rows: tuple[str, str, str | None, str | None, str | None]
+) -> Path:
+    path = home / ".local/share/callboard/callboard.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS participants (handle TEXT PRIMARY KEY, kind TEXT, "
+            "route TEXT, pruned_at TEXT, peer TEXT)"
+        )
+        db.execute("DELETE FROM participants")
+        db.executemany("INSERT INTO participants VALUES (?, ?, ?, ?, ?)", rows)
+    path.chmod(0o600)
+    return path
+
+
+def test_fork_lost_counter_respects_callboard_and_unreadable_store(forks: Forks) -> None:
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    forks.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    first = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert first == "enki-fork-1"
+
+    # Lose counter, but Callboard still holds enki-fork-1 (unrouted) and enki-fork-4 (pruned)
+    (forks.records / fork_start.COUNTERS_FILE).unlink()
+    cb_path = _write_callboard_handles(
+        forks.site.home,
+        ("enki-fork-1", "agent", None, None, None),
+        ("enki-fork-4", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+    second = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert second == "enki-fork-5"
+
+    # Even with an intact counter, Callboard handles and existing fork records are skipped
+    _write_callboard_handles(
+        forks.site.home,
+        ("enki-fork-6", "agent", None, "2026-12-29T00:00:00Z", None),
+    )
+    existing_rec = ForkRecord(
+        "d" * 64,
+        str(forks.socket),
+        (1, 2),
+        "1 2",
+        "e" * 32,
+        PaneStart(str(forks.claude_home), str(forks.cwd), ("claude", "--name", "enki-fork-7"), ()),
+    )
+    fork_start.write_json_record(forks.records, f"{'9' * 32}.{FORK}.json", existing_rec.fields())
+    skipped = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert skipped == "enki-fork-8"
+
+    # Unreadable Callboard store: intact counter goes on, missing counter refuses clearly
+    cb_path.write_bytes(b"corrupt sqlite")
+    cb_path.chmod(0o600)
+    third = fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert third == "enki-fork-9"
+
+    (forks.records / fork_start.COUNTERS_FILE).unlink()
+    with pytest.raises(Refused) as info:
+        fork_start.reserve_fork_name(forks.records, forks.socket, "enki", env)
+    assert info.value.code == "state_unusable"
+    assert "Callboard's store could not be read" in str(info.value)
+
+
+def test_fork_long_agents_sharing_prefix_share_counter_alternately_and_concurrently(
+    forks: Forks,
+) -> None:
+    env = {"HOME": str(forks.site.home), "PATH": os.environ["PATH"]}
+    forks.records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    agent_a = "b" * 36 + "1"
+    agent_b = "b" * 36 + "2"
+    assert len(agent_a) == 37 and len(agent_b) == 37
+    prefix = "b" * 24
+
+    n1 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_a, env)
+    n2 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_b, env)
+    n3 = fork_start.reserve_fork_name(forks.records, forks.socket, agent_a, env)
+    assert [n1, n2, n3] == [f"{prefix}-fork-1", f"{prefix}-fork-2", f"{prefix}-fork-3"]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(fork_start.reserve_fork_name, forks.records, forks.socket, agent_a, env)
+        f2 = pool.submit(fork_start.reserve_fork_name, forks.records, forks.socket, agent_b, env)
+        concurrent_names = sorted(f.result() for f in (f1, f2))
+    assert concurrent_names == [f"{prefix}-fork-4", f"{prefix}-fork-5"]

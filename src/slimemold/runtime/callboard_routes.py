@@ -41,7 +41,7 @@ class Roster:
             return False
 
 
-def snapshot(env: Mapping[str, str]) -> Roster | None:
+def _store_path(env: Mapping[str, str]) -> Path | None:
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
     data = Path(env.get("XDG_DATA_HOME") or home / ".local/share")
     if not data.is_absolute():
@@ -51,7 +51,44 @@ def snapshot(env: Mapping[str, str]) -> Roster | None:
         path.lstat()
     except FileNotFoundError:
         return None
-    return read_roster(path)
+    return path
+
+
+def snapshot(env: Mapping[str, str]) -> Roster | None:
+    path = _store_path(env)
+    return None if path is None else read_roster(path)
+
+
+def known_handles(env: Mapping[str, str]) -> frozenset[str] | None:
+    path = _store_path(env)
+    return None if path is None else read_known_handles(path)
+
+
+def read_known_handles(path: Path) -> frozenset[str]:
+    try:
+        found = retried(lambda: _all_local_handles(path))
+    except SnapshotTooLarge:
+        raise
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise ValueError("Callboard handles unavailable") from exc
+    handles: set[str] = set()
+    for (handle,) in found:
+        if not isinstance(handle, str) or not handle:
+            raise ValueError("unexpected Callboard participant")
+        handles.add(handle)
+    return frozenset(handles)
+
+
+def _all_local_handles(path: Path) -> list[tuple[object]]:
+    with readable_store(path, probe=roster_version) as (version, readable, immutable):
+        uri = readable.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+        with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+            db.execute("PRAGMA query_only = ON")
+            db.execute("PRAGMA trusted_schema = OFF")
+            found = db.execute("SELECT handle FROM participants WHERE peer IS NULL").fetchall()
+    if roster_version(path) != version:
+        raise ValueError("store changed during read")
+    return found
 
 
 def read_roster(path: Path) -> Roster:

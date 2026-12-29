@@ -26,6 +26,7 @@ from slimemold.config.launcher_file import (
 )
 from slimemold.config.service_policy import service_home
 from slimemold.config.sync import load_settings
+from slimemold.runtime import callboard_routes
 from slimemold.runtime.files import acquire_lock, read_file, replace_file
 from slimemold.runtime.launch_records import check_directory, clock_directory, state_home
 from slimemold.runtime.self_exit import ancestors, processes
@@ -66,7 +67,7 @@ NOTICE_BYTES = 256 * 1024
 READY_BYTES = 32
 READY_PID = re.compile(rb"[1-9][0-9]{0,9}\n")
 ORIGINAL_CHARS = 100
-NAME_CHARS = 40
+AGENT_CAP = 24
 LOCK_SECONDS = 30.0
 TMUX_SECONDS = 15.0
 START_SECONDS = 30.0
@@ -778,7 +779,23 @@ def slug(value: str) -> str:
 
 
 def agent_counter_key(agent: str) -> str:
-    return slug(agent) or "session"
+    return slug(agent)[:AGENT_CAP].rstrip("-") or "session"
+
+
+def callboard_names(env: Mapping[str, str] | None, *, require: bool) -> frozenset[str]:
+    if env is None:
+        return frozenset()
+    try:
+        handles = callboard_routes.known_handles(env)
+    except (OSError, ValueError) as exc:
+        if require:
+            raise Refused(
+                "state_unusable",
+                "cannot choose a new name without a counter because Callboard's store could not "
+                f"be read: {exc}",
+            ) from None
+        return frozenset()
+    return handles or frozenset()
 
 
 def read_counters(directory: Path, kind: str) -> dict[str, int]:
@@ -827,21 +844,15 @@ def write_counters(directory: Path, counters: Mapping[str, int], kind: str) -> N
 def session_name(original: str, number: int) -> str:
     if number < 1:
         raise ValueError("fork number must be positive")
-    agent_slug = agent_counter_key(original)
-    suffix = f"-fork-{number}"
-    room = NAME_CHARS - len(suffix)
-    if room <= 0:
-        return f"fork-{number}"
-    prefix = agent_slug[:room].rstrip("-")
-    return f"{prefix}{suffix}" if prefix else f"fork-{number}"
+    return f"{agent_counter_key(original)}-fork-{number}"
 
 
 def _visible_fork_number(original: str, name: str) -> int | None:
-    matched = re.fullmatch(r"(?:[a-z0-9-]+-)?fork-([1-9][0-9]*)", name)
-    if matched is None:
+    prefix = f"{agent_counter_key(original)}-fork-"
+    if not name.startswith(prefix):
         return None
-    number = int(matched.group(1))
-    return number if session_name(original, number) == name else None
+    rest = name.removeprefix(prefix)
+    return int(rest) if re.fullmatch(r"[1-9][0-9]*", rest) else None
 
 
 def _fork_name_from_record(record: ForkRecord) -> str | None:
@@ -876,20 +887,20 @@ def choose_fork_name(
     server: Server,
     original: str,
     reserved: Collection[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> str:
     counters = read_counters(directory, "fork")
     tmux_names = set(server.ask("list-sessions", "-F", "#{session_name}").splitlines())
     key = agent_counter_key(original)
+    cb_names = callboard_names(env, require=key not in counters)
+    blocked = tmux_names | _recorded_fork_names(directory) | set(reserved) | cb_names
     if key in counters:
         current = counters[key]
     else:
         visible = [
-            num
-            for seen in tmux_names | _recorded_fork_names(directory)
-            if (num := _visible_fork_number(original, seen)) is not None
+            num for seen in blocked if (num := _visible_fork_number(original, seen)) is not None
         ]
         current = max(visible, default=0)
-    blocked = tmux_names | set(reserved)
     number = current + 1
     for _ in range(1024):
         candidate = session_name(original, number)
@@ -1032,7 +1043,7 @@ def reserve_fork_name(
             server = running_server(socket, env)
             if server is None:
                 raise no_server(socket)
-            return choose_fork_name(directory, server, original, reserved)
+            return choose_fork_name(directory, server, original, reserved, env)
     except BlockingIOError:
         raise Refused("busy", "another fork is being started; try again") from None
     except (*RECORD_ERRORS, subprocess.SubprocessError):
@@ -1054,7 +1065,7 @@ def placed(
     name = (
         options.name
         if options.name is not None
-        else choose_fork_name(directory, server, options.original, options.reserved)
+        else choose_fork_name(directory, server, options.original, options.reserved, env)
     )
     record = write_record(directory, receipt, options, server, name)
     open_pane(server, name, record.mark, path)

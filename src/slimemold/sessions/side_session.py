@@ -26,7 +26,7 @@ from slimemold.sessions.launcher import (
 from slimemold.sessions.private_terminal import binary
 from slimemold.sessions.terminal import Opened
 
-TOPIC_CHARS, NAME_CHARS, AGENT_CAP = 120, 40, 24
+TOPIC_CHARS, NAME_CHARS = 120, 40
 KIND = "side session"
 NOTICE = """\
 You are a fresh side session of "{original}", not {original} itself. Where this notice and any \
@@ -67,31 +67,18 @@ def clean_topic(raw: str | None) -> str | None:
     return topic
 
 
-def _agent_part_with_topic(agent_slug: str, num_str: str) -> str:
-    fixed = len(f"-go-{num_str}-")
-    cap = min(AGENT_CAP, NAME_CHARS - fixed - 1)
-    limit = cap if len(agent_slug) + fixed + 1 > NAME_CHARS else len(agent_slug)
-    return agent_slug[: max(0, limit)].rstrip("-")
-
-
 def session_name(agent: str, number: int, topic: str | None = None) -> str:
     if number < 1:
         raise ValueError("side session number must be positive")
-    agent_slug = fork_start.agent_counter_key(agent)
+    agent_part = fork_start.agent_counter_key(agent)
+    prefix = f"{agent_part}-go-{number}"
     topic_slug = fork_start.slug(topic) if topic else ""
-    num_str = str(number)
     if topic_slug:
-        agent_part = _agent_part_with_topic(agent_slug, num_str)
-        prefix = f"{agent_part}-go-{num_str}" if agent_part else f"go-{num_str}"
         room = NAME_CHARS - len(prefix) - 1
         if room > 0 and (topic_part := topic_slug[:room].rstrip("-")):
+            topic_part = re.sub(r"(^|-)(go|fork)-(?=[0-9]+(?:-|$))", r"\1\2", topic_part)
             return f"{prefix}-{topic_part}"
-    suffix = f"-go-{num_str}"
-    room = NAME_CHARS - len(suffix)
-    if room <= 0:
-        return f"go-{num_str}"
-    agent_part = agent_slug[:room].rstrip("-")
-    return f"{agent_part}{suffix}" if agent_part else f"go-{num_str}"
+    return prefix
 
 
 def session_title(name: str, topic: str | None) -> str:
@@ -99,16 +86,12 @@ def session_title(name: str, topic: str | None) -> str:
 
 
 def _visible_side_number(agent: str, name: str) -> int | None:
-    agent_slug = fork_start.agent_counter_key(agent)
-    for matched in re.finditer(r"(?:^|-)go-([1-9][0-9]*)(?=-|$)", name):
-        number = int(matched.group(1))
-        if name == session_name(agent, number, None):
-            return number
-        agent_part = _agent_part_with_topic(agent_slug, str(number))
-        prefix = f"{agent_part}-go-{number}-" if agent_part else f"go-{number}-"
-        if name.startswith(prefix):
-            return number
-    return None
+    prefix = f"{fork_start.agent_counter_key(agent)}-go-"
+    if not name.startswith(prefix):
+        return None
+    rest = name.removeprefix(prefix)
+    matched = re.match(r"([1-9][0-9]*)(?:-|$)", rest)
+    return int(matched.group(1)) if matched else None
 
 
 def notice_text(original: fork_attach.Original, name: str) -> str:
@@ -177,29 +160,30 @@ class _Placed:
     notice: Path
 
 
-def _choose_name(
+def _choose_name(  # noqa: PLR0913
     directory: Path,
     server: fork_start.Server,
     agent: str,
     topic: str | None,
+    *,
     reserved: Collection[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> str:
     counters = fork_start.read_counters(directory, KIND)
     tmux_names = set(server.ask("list-sessions", "-F", "#{session_name}").splitlines())
     key = fork_start.agent_counter_key(agent)
+    cb_names = fork_start.callboard_names(env, require=key not in counters)
+    record_names = {p.stem for p in directory.glob(f"*{side_records.SIDE_META}")} | {
+        p.stem for p in directory.glob("*.json") if p.name != fork_start.COUNTERS_FILE
+    }
+    blocked = tmux_names | record_names | set(reserved) | cb_names
     if key in counters:
         current = counters[key]
     else:
-        record_names = {p.stem for p in directory.glob(f"*{side_records.SIDE_META}")} | {
-            p.stem for p in directory.glob("*.json") if p.name != fork_start.COUNTERS_FILE
-        }
         visible = [
-            num
-            for seen in tmux_names | record_names
-            if (num := _visible_side_number(agent, seen)) is not None
+            num for seen in blocked if (num := _visible_side_number(agent, seen)) is not None
         ]
         current = max(visible, default=0)
-    blocked = tmux_names | set(reserved)
     number = current + 1
     for _ in range(1024):
         candidate = session_name(agent, number, topic)
@@ -265,7 +249,9 @@ def _place_side(
     home = file.harnesses[resolved.harness].home.resolve()
     checked = fork_start.ready(launcher, server, home, spec.launcher_harness, kind=KIND)
     with fork_start.start_lock(directory):
-        name = _choose_name(directory, server, resolved.agent, topic, target.reserved)
+        name = _choose_name(
+            directory, server, resolved.agent, topic, reserved=target.reserved, env=edges.env
+        )
         side_records.prune_stale_sides(directory, edges.env)
         record_path, meta_path, notice, _ = side_records.side_file_paths(directory, name)
         message = first_message(resolved.agent, name, topic)
