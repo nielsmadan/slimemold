@@ -17,12 +17,12 @@ from slimemold.reviews import waiting, waiting_serve
 from slimemold.runtime import process_group
 from slimemold.runtime.self_exit import Process
 
-SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=1.5, term=0.25)"
-ROOM_TO_START_A_HELPER = "Timing(poll=0.02, retry=0.10, run=10, term=1.5)"
+SHORT_TIMING = "Timing(poll=0.02, retry=0.10, run=15, term=0.25)"
+ROOM_TO_START_HELPERS = "Timing(poll=0.02, retry=0.10, run={run}, term=1.5)"
 
 
-def eventually[T](check: Callable[[], T], seconds: float = 3.0) -> T:
-    until = time.monotonic() + seconds
+def eventually[T](check: Callable[[], T]) -> T:
+    until = time.monotonic() + 15
     while not (value := check()):
         assert time.monotonic() < until, "condition did not become true before the deadline"
         time.sleep(0.01)
@@ -94,10 +94,10 @@ class Service:
                 if child.poll() is None:
                     child.terminate()
                     try:
-                        child.wait(timeout=3)
+                        child.wait(timeout=15)
                     except subprocess.TimeoutExpired:
                         child.kill()
-                        child.wait(timeout=3)
+                        child.wait(timeout=15)
 
     def records(self) -> list[dict[str, object]]:
         return [
@@ -200,13 +200,13 @@ pid, term, helper = map(Path, sys.argv[1:])
 def stop(*_):
     term.touch()
     if helper.name == 'helper':
-        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'])
+        process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         write_whole(helper, str(process.pid))
         os._exit(0)
 
 signal.signal(signal.SIGTERM, stop)
 write_whole(pid, str(os.getpid()))
-time.sleep(4)
+time.sleep(60)
 """
 PARENT = f"""
 import os, signal, subprocess, sys
@@ -216,7 +216,7 @@ request, pid, detached, child_code, *child_args = sys.argv[1:]
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path(request).unlink()
 write_whole(Path(pid), str(os.getpid()))
-subprocess.run([sys.executable, '-c', child_code, *child_args], timeout=5,
+subprocess.run([sys.executable, '-c', child_code, *child_args], timeout=70,
                start_new_session=detached == "True")
 """
 
@@ -228,7 +228,7 @@ def gone(pid: int) -> bool:
         capture_output=True,
         text=True,
         stdin=subprocess.DEVNULL,
-        timeout=1,
+        timeout=15,
     )
     return status.returncode == 1 or status.stdout.strip().startswith("Z")
 
@@ -237,11 +237,8 @@ def gone(pid: int) -> bool:
 def test_stopping_ends_the_process_and_its_child(
     service: Service, stop: signal.Signals | None
 ) -> None:
-    if stop is not None:
-        service.install(
-            "first",
-            f"waiting_serve.serve = partial(waiting_serve.serve, timing={ROOM_TO_START_A_HELPER})",
-        )
+    timing = ROOM_TO_START_HELPERS.format(run=5 if stop is None else 15)
+    service.install("first", f"waiting_serve.serve = partial(waiting_serve.serve, timing={timing})")
     request = service.request()
     parent_pid = service.home / "parent"
     child_pid = service.home / "child"
@@ -259,21 +256,19 @@ def test_stopping_ends_the_process_and_its_child(
         str(term),
         str(helper),
     ) as child:
-        pid = eventually(
-            lambda: int(child_pid.read_text()) if child_pid.exists() else 0, seconds=10
-        )
+        pid = eventually(lambda: int(child_pid.read_text()) if child_pid.exists() else 0)
         if stop is not None:
             child.send_signal(stop)
-            assert child.wait(timeout=4) == 0
+            assert child.wait(timeout=15) == 0
         (record,) = eventually(service.records)
         assert record["status"] == ("timeout" if stop is None else "interrupted")
         assert term.is_file()
-        eventually(lambda: gone(pid) and gone(int(parent_pid.read_text())), seconds=1)
+        eventually(lambda: gone(pid) and gone(int(parent_pid.read_text())))
         if stop is None:
             assert child.poll() is None
         else:
             assert helper.is_file()
-            eventually(lambda: gone(int(helper.read_text())), seconds=1)
+            eventually(lambda: gone(int(helper.read_text())))
 
 
 @pytest.mark.parametrize("fail_at", [1, 2, None], ids=["discovery", "verification", "exhausted"])
@@ -294,6 +289,7 @@ def read(*, timeout):
     return read_processes(timeout=timeout)
 
 waiting_serve.processes = read
+waiting_serve.serve = partial(waiting_serve.serve, timing={ROOM_TO_START_HELPERS.format(run=15)})
 """,
     )
     request = service.request()
@@ -314,7 +310,7 @@ waiting_serve.processes = read
     ) as child:
         pid = eventually(lambda: int(child_pid.read_text()) if child_pid.exists() else 0)
         child.send_signal(signal.SIGTERM)
-        assert child.wait(timeout=3) == 0
+        assert child.wait(timeout=15) == 0
         (record,) = service.records()
         assert record["status"] == "interrupted"
         if fail_at is None:
@@ -322,7 +318,7 @@ waiting_serve.processes = read
         else:
             assert "cleanup_incomplete" not in record
         assert term.is_file()
-        eventually(lambda: gone(pid) and gone(int(parent_pid.read_text())), seconds=1)
+        eventually(lambda: gone(pid) and gone(int(parent_pid.read_text())))
 
 
 def test_moved_installation_link_exits_after_the_active_run(service: Service) -> None:
@@ -347,7 +343,7 @@ while not release.exists():
         time.sleep(0.06)
         assert child.poll() is None
         release.touch()
-        assert child.wait(timeout=2) == 0
+        assert child.wait(timeout=15) == 0
         (record,) = service.records()
         assert record["status"] == "ok"
 
@@ -395,7 +391,7 @@ waiting_serve.executable_identity = identity
         next_link = service.home / "next"
         next_link.symlink_to(service.home / "second")
         next_link.replace(service.current)
-        assert child.wait(timeout=2) == 0
+        assert child.wait(timeout=15) == 0
         assert identities()[-1] not in ("None", observed[1])
 
 

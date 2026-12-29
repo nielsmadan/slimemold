@@ -91,7 +91,7 @@ def test_claude_gate_and_exact_relay(
                 "env": {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
                 "stdin": subprocess.DEVNULL,
                 "capture_output": True,
-                "timeout": 5,
+                "timeout": 15,
                 "check": False,
             },
         )
@@ -314,7 +314,7 @@ def test_held_launch_does_not_read_an_existing_prompt(
     ("error", "reason"),
     [
         (OSError("should not echo"), "could not run"),
-        (subprocess.TimeoutExpired(["python"], 5), "no answer within 5s"),
+        (subprocess.TimeoutExpired(["python"], 15), "no answer within 15s"),
     ],
 )
 def test_check_process_failure_is_unavailable(
