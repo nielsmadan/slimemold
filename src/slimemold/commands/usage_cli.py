@@ -10,8 +10,9 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -54,6 +55,9 @@ MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_SCHEDULE_BYTES = 4096
 RETRY_SECONDS = 3600
 MAX_ATTEMPTS_PER_DAY = 3
+SLOT_INITIAL = "initial"
+SLOT_RECHECK = "recheck"
+SLOTS = frozenset({SLOT_INITIAL, SLOT_RECHECK})
 BUILD = build_of(__version__, ARCHIVED)
 
 type Now = Callable[[], datetime]
@@ -68,6 +72,10 @@ MESSAGES = {
     "ringleader_totals_unsupported": "installed ringleader does not support usage daily --totals",
     "config_unreadable": "usage configuration is unreadable or invalid",
     "report_write_failed": "could not save the usage report",
+    "schedule_state_write_failed": (
+        "saved the usage report, but could not record refresh schedule state"
+    ),
+    "schedule_state_unreadable": "usage refresh schedule state is unreadable",
     "invalid_day": "day must be a closed calendar date within the last 30 days",
     "policy_unavailable": "service policy is unavailable",
     "install_unavailable": "clock LaunchAgent configuration is unavailable",
@@ -94,6 +102,7 @@ def add_parsers(commands: "argparse._SubParsersAction[argparse.ArgumentParser]")
     refresh.add_argument("--config", type=Path, help="usage config (interactive only)")
     refresh.add_argument("--state-dir", type=Path, help="clock state directory (interactive only)")
     refresh.add_argument("--day", metavar="YYYY-MM-DD", help="closed day (default: yesterday)")
+    refresh.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     refresh.add_argument("--json", action="store_true", help="write one JSON status object")
 
     report = actions.add_parser(
@@ -260,31 +269,177 @@ def _record_pause(store: Path, decision: service_policy.StartDecision, now: date
         record_observation(store, int(now.timestamp()), event)
 
 
-def _load_schedule_state(path: Path) -> tuple[str, int, int] | None:
+@dataclass(frozen=True)
+class _ActiveSlot:
+    name: str
+    cutoff_ts: int | None
+
+
+@dataclass(frozen=True)
+class _ScheduleState:
+    day: str | None = None
+    last_attempt_at: int | None = None
+    attempts: int = 0
+    slot: str = SLOT_INITIAL
+    zone: str | None = None
+    clean_started_at: Mapping[str, int] = field(default_factory=dict)
+
+
+def _local_cutoff(local_date: date, local_time: dt_time, tz: ZoneInfo) -> datetime:
+    base = datetime.combine(local_date, local_time, tzinfo=tz)
+    first = base.replace(fold=0).astimezone(UTC)
+    round_trip = first.astimezone(tz)
+    if round_trip.date() == local_date and round_trip.time() == local_time:
+        return first
+    lo = int(base.replace(fold=1).timestamp())
+    hi = int(first.timestamp())
+    lo = min(lo, hi)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        local_mid = datetime.fromtimestamp(mid, UTC).astimezone(tz)
+        if (local_mid.date(), local_mid.time()) < (local_date, local_time):
+            lo = mid + 1
+        else:
+            hi = mid
+    return datetime.fromtimestamp(lo, UTC)
+
+
+def _active_slot(settings: Settings, current: datetime) -> _ActiveSlot | None:
+    tz = ZoneInfo(settings.zone)
+    local_now = current.astimezone(tz)
+    if settings.recheck_at is None:
+        return None if local_now.time() < settings.at else _ActiveSlot(SLOT_INITIAL, None)
+    local_date = local_now.date()
+    if current < _local_cutoff(local_date, settings.at, tz):
+        return None
+    recheck_cutoff = _local_cutoff(local_date, settings.recheck_at, tz)
+    if current < recheck_cutoff:
+        return _ActiveSlot(SLOT_INITIAL, None)
+    return _ActiveSlot(SLOT_RECHECK, int(recheck_cutoff.timestamp()))
+
+
+class _ScheduleStateUnreadable(ValueError):
+    pass
+
+
+def _parse_attempt_fields(
+    data: Mapping[str, object],
+) -> tuple[str | None, int | None, int, str] | None:
+    attempt_keys = ("day", "last_attempt_at", "attempts")
+    present = [k for k in attempt_keys if k in data]
+    if not present:
+        if "slot" in data:
+            return None
+        return None, None, 0, SLOT_INITIAL
+    if len(present) != len(attempt_keys):
+        return None
+    day, last_at, attempts = data["day"], data["last_attempt_at"], data["attempts"]
+    if (
+        not isinstance(day, str)
+        or type(last_at) is not int
+        or type(attempts) is not int
+        or attempts < 0
+    ):
+        return None
+    raw_slot = data.get("slot", SLOT_INITIAL)
+    if not isinstance(raw_slot, str) or raw_slot not in SLOTS:
+        return None
+    return day, last_at, attempts, raw_slot
+
+
+def _parse_clean_fields(
+    data: Mapping[str, object],
+) -> tuple[str | None, dict[str, int]] | None:
+    has_zone = "zone" in data
+    has_clean = "clean_started_at" in data
+    if not has_zone and not has_clean:
+        return None, {}
+    if not (has_zone and has_clean):
+        return None
+    zone, raw_clean = data["zone"], data["clean_started_at"]
+    if not isinstance(zone, str) or not isinstance(raw_clean, dict):
+        return None
+    if not all(isinstance(k, str) and type(v) is int and v >= 0 for k, v in raw_clean.items()):
+        return None
+    return zone, dict(raw_clean)
+
+
+def _load_schedule_state(path: Path) -> tuple[_ScheduleState, bool]:
     try:
         raw = read_file(path, MAX_SCHEDULE_BYTES, private=True)
     except (OSError, ValueError):
-        return None
+        return _ScheduleState(), True
     if raw is None:
-        return None
+        return _ScheduleState(), False
     try:
         data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return None
-    if (
-        isinstance(data, dict)
-        and isinstance(data.get("day"), str)
-        and type(data.get("last_attempt_at")) is int
-        and type(data.get("attempts")) is int
-        and data["attempts"] >= 0
-    ):
-        return data["day"], data["last_attempt_at"], data["attempts"]
-    return None
+        return _ScheduleState(), True
+    if not isinstance(data, dict):
+        return _ScheduleState(), True
+    attempt_fields = _parse_attempt_fields(data)
+    clean_fields = _parse_clean_fields(data)
+    if attempt_fields is None or clean_fields is None:
+        return _ScheduleState(), True
+    day, last_attempt_at, attempts, slot = attempt_fields
+    zone, clean_started_at = clean_fields
+    return (
+        _ScheduleState(
+            day=day,
+            last_attempt_at=last_attempt_at,
+            attempts=attempts,
+            slot=slot,
+            zone=zone,
+            clean_started_at=clean_started_at,
+        ),
+        False,
+    )
 
 
-def _save_schedule_state(path: Path, day: str, at: int, attempts: int) -> None:
-    payload = json.dumps({"day": day, "last_attempt_at": at, "attempts": attempts}) + "\n"
+def _save_schedule_state(path: Path, state: _ScheduleState) -> None:
+    data: dict[str, object] = {}
+    if state.day is not None and state.last_attempt_at is not None:
+        data["day"] = state.day
+        data["last_attempt_at"] = state.last_attempt_at
+        data["attempts"] = state.attempts
+        if state.slot != SLOT_INITIAL:
+            data["slot"] = state.slot
+    if state.zone is not None and state.clean_started_at:
+        data["zone"] = state.zone
+        data["clean_started_at"] = dict(sorted(state.clean_started_at.items()))
+    payload = json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n"
     replace_file(path, payload, durable=True)
+
+
+def _record_clean_refresh(
+    state_dir: Path,
+    settings: Settings,
+    target_day: str,
+    started_at: int,
+    retained_days: Sequence[str],
+) -> None:
+    sched_path = state_dir / SCHEDULE_STATE_NAME
+    prior, unreadable = _load_schedule_state(sched_path)
+    if unreadable:
+        raise _ScheduleStateUnreadable("schedule state is unreadable")
+    retained = frozenset(retained_days)
+    clean = (
+        {d: ts for d, ts in prior.clean_started_at.items() if d in retained}
+        if prior.zone == settings.zone
+        else {}
+    )
+    clean[target_day] = max(clean.get(target_day, 0), started_at)
+    _save_schedule_state(
+        sched_path,
+        _ScheduleState(
+            day=prior.day,
+            last_attempt_at=prior.last_attempt_at,
+            attempts=prior.attempts,
+            slot=prior.slot,
+            zone=settings.zone,
+            clean_started_at=clean,
+        ),
+    )
 
 
 def _default_spawn(argv: Sequence[str], env: Mapping[str, str]) -> subprocess.Popen[bytes]:
@@ -313,36 +468,93 @@ def _already_refreshed(report_path: Path, settings: Settings, day: str) -> bool:
     )
 
 
-def _throttled(state_path: Path, day: str, now_ts: int) -> tuple[bool, int]:
-    prior = _load_schedule_state(state_path)
-    if prior is None or prior[0] != day:
+def _slot_done(
+    report_path: Path,
+    sched_state: _ScheduleState,
+    settings: Settings,
+    target_day: str,
+    slot: _ActiveSlot,
+) -> bool:
+    if not _already_refreshed(report_path, settings, target_day):
+        return False
+    if slot.cutoff_ts is None:
+        return True
+    if sched_state.zone != settings.zone:
+        return False
+    started_at = sched_state.clean_started_at.get(target_day)
+    return started_at is not None and started_at >= slot.cutoff_ts
+
+
+def _throttled(state: _ScheduleState, day: str, slot: str, now_ts: int) -> tuple[bool, int]:
+    if state.day != day or state.last_attempt_at is None:
         return False, 0
-    _, last_at, attempts = prior
-    if attempts >= MAX_ATTEMPTS_PER_DAY or now_ts - last_at < RETRY_SECONDS:
+    attempts = state.attempts if state.slot == slot else 0
+    if now_ts - state.last_attempt_at < RETRY_SECONDS or attempts >= MAX_ATTEMPTS_PER_DAY:
         return True, attempts
     return False, attempts
 
 
-def _claim_schedule_slot(
-    state_dir: Path, settings: Settings, target_day: str, now_ts: int
+def _claim_locked(
+    state_dir: Path,
+    settings: Settings,
+    target_day: str,
+    now_ts: int,
+    slot: _ActiveSlot,
 ) -> str | None:
     report_path = state_dir / REPORT_NAME
-    if _already_refreshed(report_path, settings, target_day):
-        return "done"
     sched_path = state_dir / SCHEDULE_STATE_NAME
+    if settings.recheck_at is None:
+        if _already_refreshed(report_path, settings, target_day):
+            return "done"
+        prior, _ = _load_schedule_state(sched_path)
+    else:
+        prior, unreadable = _load_schedule_state(sched_path)
+        if unreadable:
+            return "schedule_state_unreadable"
+        if _slot_done(report_path, prior, settings, target_day, slot):
+            return "done"
+    wait, attempts = _throttled(prior, target_day, slot.name, now_ts)
+    if wait:
+        return "throttled"
+    _save_schedule_state(
+        sched_path,
+        _ScheduleState(
+            day=target_day,
+            last_attempt_at=now_ts,
+            attempts=attempts + 1,
+            slot=slot.name,
+            zone=prior.zone,
+            clean_started_at=prior.clean_started_at,
+        ),
+    )
+    return None
+
+
+def _claim_schedule_slot(
+    state_dir: Path,
+    settings: Settings,
+    target_day: str,
+    now_ts: int,
+    slot: _ActiveSlot,
+) -> str | None:
+    report_path = state_dir / REPORT_NAME
+    sched_path = state_dir / SCHEDULE_STATE_NAME
+    if settings.recheck_at is None:
+        if _already_refreshed(report_path, settings, target_day):
+            return "done"
+    else:
+        prior, unreadable = _load_schedule_state(sched_path)
+        if unreadable:
+            return "schedule_state_unreadable"
+        if _slot_done(report_path, prior, settings, target_day, slot):
+            return "done"
     try:
         with _usage_lock(state_dir):
-            if _already_refreshed(report_path, settings, target_day):
-                return "done"
-            wait, attempts = _throttled(sched_path, target_day, now_ts)
-            if wait:
-                return "throttled"
-            _save_schedule_state(sched_path, target_day, now_ts, attempts + 1)
+            return _claim_locked(state_dir, settings, target_day, now_ts, slot)
     except BlockingIOError:
         return "busy"
     except (OSError, ValueError):
         return "report_write_failed"
-    return None
 
 
 def _spawn_error(reason: str, current: datetime) -> str:
@@ -383,27 +595,37 @@ def schedule_refresh_with(  # noqa: PLR0913
         return _spawn_error("config_unreadable", current)
     if settings is None or settings.paused:
         return "skipped"
-    if current.astimezone(ZoneInfo(settings.zone)).time() < settings.at:
+    active = _active_slot(settings, current)
+    if active is None:
         return "not-due"
     target_day = closed_day(current, settings.zone)
-    outcome = _claim_schedule_slot(state_dir, settings, target_day, int(current.timestamp()))
+    outcome = _claim_schedule_slot(
+        state_dir,
+        settings,
+        target_day,
+        int(current.timestamp()),
+        active,
+    )
     if outcome is not None:
-        return _spawn_error(outcome, current) if outcome == "report_write_failed" else outcome
-    try:
-        spawner(
-            [
-                sys.executable,
-                "-I",
-                "-m",
-                "slimemold",
-                "usage",
-                "refresh",
-                "--as-clock",
-                "--day",
-                target_day,
-            ],
-            env,
+        return (
+            _spawn_error(outcome, current)
+            if outcome in {"report_write_failed", "schedule_state_unreadable"}
+            else outcome
         )
+    argv = [
+        sys.executable,
+        "-I",
+        "-m",
+        "slimemold",
+        "usage",
+        "refresh",
+        "--as-clock",
+    ]
+    if settings.recheck_at is not None:
+        argv.append("--scheduled")
+    argv.extend(["--day", target_day])
+    try:
+        spawner(argv, env)
     except OSError:
         return _spawn_error("spawn_failed", current)
     return "started"
@@ -461,6 +683,7 @@ def _execute_refresh(
         attribution_incomplete=attribution.incomplete,
         prior_report_archived=needs_archive,
     )
+    has_source_gap = any(c["reason"] in SOURCE_GAP_REASONS for c in projection.coverage)
     try:
         _save_report(report_path, merged, archive_prior=needs_archive)
     except (OSError, ValueError):
@@ -470,6 +693,29 @@ def _execute_refresh(
             "day": target_day,
             "reason": "report_write_failed",
         }, 1
+    if settings.recheck_at is not None and not has_source_gap:
+        merged_days = merged["days"]
+        if isinstance(merged_days, list):
+            try:
+                _record_clean_refresh(
+                    state_dir,
+                    settings,
+                    target_day,
+                    int(current.timestamp()),
+                    [d for d in merged_days if isinstance(d, str)],
+                )
+            except (_ScheduleStateUnreadable, OSError, ValueError) as exc:
+                reason = (
+                    "schedule_state_unreadable"
+                    if isinstance(exc, _ScheduleStateUnreadable)
+                    else "schedule_state_write_failed"
+                )
+                return {
+                    "event": "usage-refresh",
+                    "status": "error",
+                    "day": target_day,
+                    "reason": reason,
+                }, 1
 
     warnings = merged["warnings"]
     partial = isinstance(warnings, list) and "coverage_partial" in warnings
@@ -498,11 +744,40 @@ def _check_service_pause(as_clock: bool, store: Path, current: datetime) -> str 
     return None
 
 
+def _scheduled_skip_outcome(
+    settings: Settings, state_dir: Path, target_day: str, current: datetime
+) -> tuple[dict[str, object], int, bool] | None:
+    if settings.recheck_at is None:
+        return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
+    if target_day != closed_day(current, settings.zone):
+        return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
+    active = _active_slot(settings, current)
+    if active is None:
+        return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
+    prior, unreadable = _load_schedule_state(state_dir / SCHEDULE_STATE_NAME)
+    if unreadable:
+        return (
+            {
+                "event": "usage-refresh",
+                "status": "error",
+                "day": target_day,
+                "reason": "schedule_state_unreadable",
+            },
+            1,
+            True,
+        )
+    if _slot_done(state_dir / REPORT_NAME, prior, settings, target_day, active):
+        return {"event": "usage-refresh", "status": "done", "day": target_day}, 0, False
+    return None
+
+
 def _refresh_with_settings(
     settings: Settings,
     paths: _Paths,
     raw_day: str | None,
     current: datetime,
+    *,
+    scheduled: bool = False,
 ) -> tuple[dict[str, object], int, bool]:
     if settings.paused:
         return {"event": "usage-refresh", "status": "paused"}, 0, False
@@ -516,6 +791,10 @@ def _refresh_with_settings(
         return {"event": "usage-refresh", "status": "error", "reason": "invalid_day"}, 1, False
     try:
         with _usage_lock(paths.state):
+            if scheduled:
+                skipped = _scheduled_skip_outcome(settings, paths.state, target_day, current)
+                if skipped is not None:
+                    return skipped
             payload, code = _execute_refresh(settings, paths.state, target_day, paths.env, current)
             return payload, code, True
     except BlockingIOError:
@@ -547,7 +826,9 @@ def _refresh_outcome(
         return {"event": "usage-refresh", "status": "error", "reason": "config_unreadable"}, 1, True
     if settings is None:
         return {"event": "usage-refresh", "status": "unconfigured"}, 0, False
-    return _refresh_with_settings(settings, paths, args.day, current)
+    return _refresh_with_settings(
+        settings, paths, args.day, current, scheduled=bool(args.scheduled)
+    )
 
 
 def _run_refresh(args: argparse.Namespace, now: Now) -> int:
