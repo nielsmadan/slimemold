@@ -587,3 +587,16 @@ def test_block_ends_at_a_blank_line_or_the_end(end: str) -> None:
     assert reviewed_merges.answers(lines("For", "What", "Checked") + end, "Pat (Jr.)") == (
         ReviewAnswers(maintainer=True, look_closer=None)
     )
+
+
+def test_load_label_reads_both_plain_file_and_relative_link(tmp_path: Path) -> None:
+    raw = 'maintainer_label = "Pat"\n'
+    plain = tmp_path / "plain.toml"
+    plain.write_text(raw, encoding="utf-8")
+    store = tmp_path / ".slimemold-rules" / "current"
+    store.mkdir(parents=True)
+    (store / reviewed_merges.CONFIG).write_text(raw, encoding="utf-8")
+    link = tmp_path / reviewed_merges.CONFIG
+    link.symlink_to(Path(".slimemold-rules", "current", reviewed_merges.CONFIG))
+    assert reviewed_merges.load_label(plain) == "Pat"
+    assert reviewed_merges.load_label(link) == "Pat"

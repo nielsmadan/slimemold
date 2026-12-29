@@ -29,7 +29,7 @@ ERRORS = (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.Su
 
 
 def settings(path: Path) -> int | None:
-    raw = read_file(path, 4096)
+    raw = read_file(path, 4096, follow=True)
     if raw is None:
         return None
     try:

@@ -17,6 +17,8 @@ from slimemold.config.sync import Settings, check_output_collisions
 from slimemold.diagnostics import (
     alert_copies,
     digest,
+    leftover_alerts,
+    leftover_coverage,
     resource_delivery,
     standards_config,
     usage_config,
@@ -25,12 +27,15 @@ from slimemold.diagnostics.alerts import load_room
 from slimemold.providers import pace_config
 from slimemold.reviews import (
     poll,
+    poll_idle,
     poll_ready,
     poll_red_reminders,
     poll_stalled,
+    reviewed_merges,
     stale_pulls,
     task_list,
     updates,
+    waiting,
     work,
 )
 
@@ -71,11 +76,14 @@ KINDS = {
     alert_copies.CONFIG: route_reader(alert_copies.load_agents, frozenset),
     "alerts.toml": route_reader(load_room),
     "digest.toml": route_reader(lambda path: digest.load_settings(path, path.parent)),
+    leftover_alerts.CONFIG: route_reader(leftover_alerts.enabled),
+    leftover_coverage.CONFIG: route_reader(leftover_alerts.enabled),
     pace_config.CONFIG: route_reader(pace_config.load_settings),
     "poll.toml": route_reader(poll.load_settings, poll_agents),
     recipient_list.CONFIG: route_reader(recipient_list.load),
     "resources.toml": route_reader(resource_delivery.monitor_name, monitor_agents),
     poll_red_reminders.CONFIG: route_reader(poll_red_reminders.load_remind_days),
+    reviewed_merges.CONFIG: route_reader(reviewed_merges.load_label),
     stale_pulls.CONFIG: route_reader(stale_pulls.load_quiet_days),
     standards_config.CONFIG: route_reader(standards_config.load_settings),
     poll_ready.CONFIG: route_reader(poll_ready.settings),
@@ -85,7 +93,9 @@ KINDS = {
     usage_config.CONFIG: route_reader(
         lambda path: usage_config.load_settings(path, account_home=path.parent)
     ),
+    waiting.CONFIG: route_reader(waiting.names),
     work.CONFIG: route_reader(work.settings),
+    poll_idle.CONFIG: route_reader(poll_idle.settings),
 }
 
 
@@ -172,7 +182,9 @@ def validate(name: str, data: bytes, scratch: Path) -> frozenset[str]:
     try:
         return KINDS[name](path)
     except (OSError, ValueError) as exc:
-        detail = str(exc).replace(f"{path}: ", "").replace(str(path), name)
+        detail = (
+            str(exc).replace(f"{path}: ", "").replace(str(path), name).removeprefix(f"{name}: ")
+        )
         raise ValueError(f"{name}: {detail}") from exc
 
 

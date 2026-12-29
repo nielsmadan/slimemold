@@ -17,6 +17,8 @@ from slimemold.diagnostics import (
     alert_copies,
     alerts,
     digest,
+    leftover_alerts,
+    leftover_coverage,
     resource_delivery,
     standards_config,
     usage_config,
@@ -24,12 +26,15 @@ from slimemold.diagnostics import (
 from slimemold.providers import pace_config
 from slimemold.reviews import (
     poll,
+    poll_idle,
     poll_ready,
     poll_red_reminders,
     poll_stalled,
+    reviewed_merges,
     stale_pulls,
     task_list,
     updates,
+    waiting,
     work,
 )
 from slimemold.spores import accept_merges
@@ -571,37 +576,47 @@ SET = {
     COPIES: b'agents = ["example"]\n',
     ALERT: FIRST,
     "digest.toml": DIGEST,
+    leftover_alerts.CONFIG: b"enabled = true\n",
+    leftover_coverage.CONFIG: b"enabled = false\n",
     "pace.toml": PACE,
     "poll.toml": POLL,
     "ready-tasks.toml": READY,
     LIST: list_bytes("example", "other"),
     "red-reminders.toml": b"remind_days = 3\n",
     "resources.toml": b'monitor = "other"\n',
+    reviewed_merges.CONFIG: b'maintainer_label = "Pat"\n',
     "stale-pulls.toml": b"quiet_days = 3\n",
     "stalled-tasks.toml": b"quiet_hours = 12\n",
     "standards.toml": STANDARDS,
     "tasks.toml": TASKS,
     "updates.toml": b'bots = ["dependabot"]\n',
     "usage.toml": b'at = "06:00"\nzone = "Europe/Berlin"\n[roots]\nclaude = "~/claude/projects"\n',
+    waiting.CONFIG: b'maintainer_names = ["Ada", "the maintainer"]\n',
     "work.toml": WORK,
+    poll_idle.CONFIG: b"idle_minutes = 20\n",
 }
 NEXT = {
     COPIES: b"agents = []\n",
     ALERT: SECOND,
     "digest.toml": DIGEST.replace(b'"08:00"', b'"09:00"'),
+    leftover_alerts.CONFIG: b"enabled = false\n",
+    leftover_coverage.CONFIG: b"enabled = true\n",
     "pace.toml": PACE + b"slow = 1\n",
     "poll.toml": POLL.replace(b'"dev-account"', b'"next-account"'),
     "ready-tasks.toml": READY.replace(b"5", b"10"),
     LIST: list_bytes("other", "example"),
     "red-reminders.toml": b"remind_days = 5\n",
     "resources.toml": b'monitor = "example"\n',
+    reviewed_merges.CONFIG: b'maintainer_label = "Sam"\n',
     "stale-pulls.toml": b"quiet_days = 5\n",
     "stalled-tasks.toml": b"quiet_hours = 6\n",
     "standards.toml": STANDARDS.replace(b"timeout_seconds = 60", b"timeout_seconds = 90"),
     "tasks.toml": TASKS.replace(b"allowed_tags = []", b'allowed_tags = ["gpu"]'),
     "updates.toml": b'bots = ["renovate"]\nnotify = true\n',
     "usage.toml": b'at = "07:00"\nzone = "UTC"\n[roots]\nclaude = "~/claude/projects"\n',
+    waiting.CONFIG: b'maintainer_names = ["Sam"]\n',
     "work.toml": WORK.replace(b'["unrouted"]', b'["unrouted", "other-owner"]'),
+    poll_idle.CONFIG: b"",
 }
 INVALID = {
     COPIES: (b'agents = "example"\n', "expected only agents, a list of different agent names"),
@@ -609,6 +624,14 @@ INVALID = {
     "digest.toml": (
         DIGEST.replace(b'order_field = "rank"\n', b""),
         f"tasks: {digest.TASKS_EXPECTED}; unexpected [], missing ['order_field']",
+    ),
+    leftover_alerts.CONFIG: (
+        b'enabled = "yes"\n',
+        "expected only enabled = true or false",
+    ),
+    leftover_coverage.CONFIG: (
+        b"extra = true\n",
+        "expected only enabled = true or false",
     ),
     LIST: (
         b"clock_recipients = []\n",
@@ -628,6 +651,10 @@ INVALID = {
         b"monitor = 3\n",
         "resources.toml must contain only monitor, a configured agent name",
     ),
+    reviewed_merges.CONFIG: (
+        b'maintainer_label = " Pat "\n',
+        "expected only maintainer_label (1-64 printable characters)",
+    ),
     "stale-pulls.toml": (
         b"quiet_days = 0\n",
         "expected only quiet_days, a whole number of at least 1",
@@ -643,20 +670,28 @@ INVALID = {
     "tasks.toml": (TASKS.replace(b'area_field = "area"\n', b""), task_list.EXPECTED),
     "updates.toml": (b"bots = []\n", "bots: expected at least one login"),
     "usage.toml": (b'at = "06:00"\n', "usage config requires [roots]"),
+    waiting.CONFIG: (
+        b'maintainer_names = [""]\n',
+        "maintainer_names holds something that is not a name",
+    ),
     "work.toml": (
         b'list_command = ["/opt/example/list-open"]\nextra = true\n',
         "invalid work settings",
     ),
+    poll_idle.CONFIG: (b"idle_minutes = 0\n", "expected a positive integer idle_minutes"),
 }
 READERS = {
     COPIES: alert_copies.load_agents,
     ALERT: alerts.load_room,
     "digest.toml": lambda path: digest.load_settings(path, path.parent),
+    leftover_alerts.CONFIG: leftover_alerts.enabled,
+    leftover_coverage.CONFIG: leftover_alerts.enabled,
     pace_config.CONFIG: pace_config.load_settings,
     "poll.toml": poll.load_settings,
     LIST: recipient_list.installed,
     "resources.toml": resource_delivery.monitor_name,
     poll_red_reminders.CONFIG: poll_red_reminders.load_remind_days,
+    reviewed_merges.CONFIG: reviewed_merges.load_label,
     stale_pulls.CONFIG: stale_pulls.load_quiet_days,
     standards_config.CONFIG: standards_config.load_settings,
     poll_ready.CONFIG: poll_ready.settings,
@@ -664,14 +699,14 @@ READERS = {
     task_list.CONFIG: task_list.settings,
     updates.NAME: updates.load_settings,
     usage_config.CONFIG: lambda path: usage_config.load_settings(path, account_home=path.parent),
+    waiting.CONFIG: waiting.names,
     work.CONFIG: work.settings,
+    poll_idle.CONFIG: poll_idle.settings,
 }
 EXCLUDED = [
     "config.toml",
     "digest-tasks.toml",
-    "worker-idle.toml",
-    "leftover-alerts.toml",
-    "leftover-coverage-alerts.toml",
+    "unrelated.toml",
 ]
 
 
@@ -968,18 +1003,28 @@ def test_a_kept_file_is_checked_against_the_recipient_lists_again(
     allow(full, "example", "other")
     assert full.pin(dropped) == 0
     assert capsys.readouterr().out == lines(
-        {COPIES: "unchanged", ALERT: "unchanged", "digest.toml": "unchanged"}
-        | {"pace.toml": "unchanged", "poll.toml": "kept (absent from commit)"}
-        | {
+        {
+            COPIES: "unchanged",
+            ALERT: "unchanged",
+            "digest.toml": "unchanged",
+            leftover_alerts.CONFIG: "unchanged",
+            leftover_coverage.CONFIG: "unchanged",
+            "pace.toml": "unchanged",
+            "poll.toml": "kept (absent from commit)",
             "ready-tasks.toml": "unchanged",
             "red-reminders.toml": "unchanged",
             "resources.toml": "kept (absent from commit)",
+            reviewed_merges.CONFIG: "unchanged",
             "stale-pulls.toml": "unchanged",
             "stalled-tasks.toml": "unchanged",
             "standards.toml": "unchanged",
             "tasks.toml": "unchanged",
+            "updates.toml": "unchanged",
+            "usage.toml": "unchanged",
+            waiting.CONFIG: "unchanged",
+            "work.toml": "unchanged",
+            poll_idle.CONFIG: "unchanged",
         }
-        | {"updates.toml": "unchanged", "usage.toml": "unchanged", "work.toml": "unchanged"}
     )
 
 
@@ -1372,3 +1417,82 @@ def test_pinned_sync_installs_and_validates_standards_config(
     installed = checkout.config.with_name("standards.toml")
     assert installed.is_symlink()
     assert installed.read_bytes() == STANDARDS
+
+
+FIVE_NEW_NAMES = (
+    leftover_alerts.CONFIG,
+    leftover_coverage.CONFIG,
+    reviewed_merges.CONFIG,
+    waiting.CONFIG,
+    poll_idle.CONFIG,
+)
+
+
+def test_five_clock_rule_configs_adopt_read_update_and_roll_back(
+    full: Checkout, capsys: pytest.CaptureFixture[str]
+) -> None:
+    initial = {name: SET[name] for name in FIVE_NEW_NAMES}
+    updated = {name: NEXT[name] for name in FIVE_NEW_NAMES}
+    config = full.config.parent
+
+    # Unmanaged differing file refuses the batch without modifying any file.
+    for name, data in initial.items():
+        (config / name).write_bytes(data)
+    (config / waiting.CONFIG).write_bytes(b'maintainer_names = ["Local"]\n')
+    first = publish(full, initial)
+    assert full.pin(first) == 1
+    assert f"{waiting.CONFIG}: unmanaged file differs" in capsys.readouterr().err
+    assert not (config / rule_store.STORE).exists()
+    assert (config / waiting.CONFIG).read_bytes() == b'maintainer_names = ["Local"]\n'
+
+    # Byte-identical adoption converts all five into relative links with exact runtime reads.
+    (config / waiting.CONFIG).write_bytes(initial[waiting.CONFIG])
+    assert full.pin(first) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(FIVE_NEW_NAMES, "installed"))
+    for name in FIVE_NEW_NAMES:
+        link = config / name
+        assert link.is_symlink()
+        assert link.readlink() == rule_store.link_target(name)
+        assert link.read_bytes() == initial[name]
+    assert leftover_alerts.enabled(config / leftover_alerts.CONFIG) is True
+    assert leftover_alerts.enabled(config / leftover_coverage.CONFIG) is False
+    assert reviewed_merges.load_label(config / reviewed_merges.CONFIG) == "Pat"
+    assert waiting.names(config / waiting.CONFIG) == ("Ada", "the maintainer")
+    assert poll_idle.settings(config / poll_idle.CONFIG) == 20
+
+    # Re-pinning the same commit is a no-op; updating flips both switches and empty worker-idle.toml.
+    generation = full.current.readlink()
+    assert full.pin(first) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(FIVE_NEW_NAMES, "unchanged"))
+    assert full.current.readlink() == generation
+
+    second = publish(full, updated)
+    assert full.pin(second) == 0
+    assert capsys.readouterr().out == lines(dict.fromkeys(FIVE_NEW_NAMES, "installed"))
+    assert leftover_alerts.enabled(config / leftover_alerts.CONFIG) is False
+    assert leftover_alerts.enabled(config / leftover_coverage.CONFIG) is True
+    assert reviewed_merges.load_label(config / reviewed_merges.CONFIG) == "Sam"
+    assert waiting.names(config / waiting.CONFIG) == ("Sam",)
+    assert poll_idle.settings(config / poll_idle.CONFIG) == 15
+
+    # Rollback to handwritten files: remove from rules/, copy to regular files, unlink, forget, restore.
+    for name in FIVE_NEW_NAMES:
+        (full.repo / "rules" / name).unlink()
+    dropped = full.commit()
+    backups = {name: (config / name).read_bytes() for name in FIVE_NEW_NAMES}
+    for name in FIVE_NEW_NAMES:
+        (config / name).unlink()
+    assert full.pin(dropped) == 0
+    assert capsys.readouterr().out == lines(
+        dict.fromkeys(FIVE_NEW_NAMES, "forgotten (removed by hand, absent from commit)")
+    )
+    manifest = json.loads((full.current / rules.MANIFEST).read_bytes())
+    assert manifest["files"] == {}
+    for name, raw in backups.items():
+        (config / name).write_bytes(raw)
+        assert not (config / name).is_symlink()
+    assert leftover_alerts.enabled(config / leftover_alerts.CONFIG) is False
+    assert leftover_alerts.enabled(config / leftover_coverage.CONFIG) is True
+    assert reviewed_merges.load_label(config / reviewed_merges.CONFIG) == "Sam"
+    assert waiting.names(config / waiting.CONFIG) == ("Sam",)
+    assert poll_idle.settings(config / poll_idle.CONFIG) == 15

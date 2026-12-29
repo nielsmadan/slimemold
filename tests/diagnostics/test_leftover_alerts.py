@@ -72,3 +72,29 @@ def test_finished_finding_alert_omits_receipt_when_absent() -> None:
     assert "project/work" in alerts[0].text
     assert "lead" in alerts[0].text
     assert "slimemold spore close." in alerts[0].text
+
+
+def test_enabled_follows_config_links_while_state_refuses_symlinks(tmp_path: Path) -> None:
+    store = tmp_path / ".slimemold-rules" / "current"
+    store.mkdir(parents=True)
+    for name, value in (
+        (leftover_alerts.CONFIG, True),
+        ("leftover-coverage-alerts.toml", False),
+    ):
+        (store / name).write_text(f"enabled = {'true' if value else 'false'}\n")
+        link = tmp_path / name
+        link.symlink_to(Path(".slimemold-rules", "current", name))
+        assert leftover_alerts.enabled(link) is value
+    (store / "oversized.toml").write_bytes(b"enabled = true\n" + b" " * 1024)
+    big_link = tmp_path / "oversized.toml"
+    big_link.symlink_to(Path(".slimemold-rules", "current", "oversized.toml"))
+    with pytest.raises(ValueError, match="exceeds its size limit"):
+        leftover_alerts.enabled(big_link)
+    target_state = tmp_path / "state-target.json"
+    target_state.write_text('{"handled": []}\n')
+    target_state.chmod(0o600)
+    state_link = tmp_path / leftover_alerts.STATE
+    state_link.symlink_to("state-target.json")
+    with pytest.raises(OSError) as refused:
+        leftover_alerts.load_handled(state_link)
+    assert refused.value.errno == errno.ELOOP
