@@ -955,6 +955,7 @@ POLL_FIELDS = {
     "review": "GitHub login",
     "maintainer": "GitHub login",
     "alerts_room": "room",
+    "commit_emails": "email addresses",
     "reviewers": "agents",
     "repo": "repository tables",
 }
