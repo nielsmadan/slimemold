@@ -24,6 +24,8 @@ jobs:
   verify:
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      UV_MANAGED_PYTHON: "1"
     defaults:
       run:
         working-directory: release-source
@@ -69,6 +71,10 @@ jobs:
       - uses: extractions/setup-just@v4.0.0
         with:
           just-version: "1.58.0"
+      - name: Install test prerequisites
+        run: |
+          command -v tmux >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tmux
+          tmux -V
       - name: Validate project version
         id: project
         run: python ../scripts/release.py project-metadata "$RELEASE_TAG" pyproject.toml >> "$GITHUB_OUTPUT"
