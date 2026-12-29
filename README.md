@@ -1989,7 +1989,8 @@ The Codex and Claude hosts rely on HooklineSinker's session report to close a wo
 request is `requested`, `spore close` and `spore retire` read that report once and print one line
 on stderr if it has no record of the session, has problems or cannot be read (for Codex and
 Claude), or for Claude and Pi what the report shows it is waiting on (an active turn, running
-subagents or an idle wait).
+subagents, pending background tasks or scheduled wakeups with their identifiers when reported for
+Claude, or an idle wait).
 
 For a finished Claude worker whose close has stayed `requested` across clock runs for ten
 minutes (`attempt_close_nudges.first_seen_at`), `clock-nudge` checks that the pinned processes,

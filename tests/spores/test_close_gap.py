@@ -274,3 +274,171 @@ def test_retire_on_finished_attempt_names_receipt_only_for_lead(
 
 def test_close_gap_returns_none_for_unknown_reference(tmp_path: Path) -> None:
     assert attempt_shutdown.close_gap(tmp_path, uuid4().hex, {}) is None
+
+
+CLAUDE_WAIT_CASES: list[tuple[JSON, str]] = [
+    (
+        {"subagents": 0, "backgroundTasks": 1, "backgroundTaskIds": ["bgspfa35n"]},
+        "HooklineSinker reports the worker is idle; its host waits for 1 background task: bgspfa35n",
+    ),
+    (
+        {"subagents": 0, "scheduledWakeups": 1, "scheduledWakeupIds": ["cron-001"]},
+        "HooklineSinker reports the worker is idle; its host waits for 1 scheduled wakeup: cron-001",
+    ),
+    (
+        {
+            "subagents": 0,
+            "backgroundTasks": 2,
+            "scheduledWakeups": 1,
+            "backgroundTaskIds": ["bg1", "bg2"],
+            "scheduledWakeupIds": ["cron-1"],
+        },
+        (
+            "HooklineSinker reports the worker is idle; its host waits for 2 background tasks and "
+            "1 scheduled wakeup: bg1, bg2, cron-1"
+        ),
+    ),
+    (
+        {"subagents": 0, "backgroundTasks": 2, "backgroundTaskIds": ["bg1"]},
+        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks: bg1",
+    ),
+    (
+        {"subagents": 0, "backgroundTasks": 2},
+        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks",
+    ),
+    (
+        {
+            "subagents": 0,
+            "backgroundTasks": 2,
+            "backgroundTaskIds": ["bgspfa35n", "bad id with spaces", "secret\ncmd"],
+        },
+        "HooklineSinker reports the worker is idle; its host waits for 2 background tasks: bgspfa35n",
+    ),
+    (
+        {
+            "subagents": 0,
+            "backgroundTasks": 8,
+            "scheduledWakeups": 5,
+            "backgroundTaskIds": [f"bg{i}" for i in range(8)],
+            "scheduledWakeupIds": [f"cr{i}" for i in range(5)],
+        },
+        (
+            "HooklineSinker reports the worker is idle; its host waits for 8 background tasks and "
+            "5 scheduled wakeups: bg0, bg1, bg2, bg3, bg4, bg5, bg6, bg7, cr0, cr1"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("command", ["close", "retire"])
+@pytest.mark.parametrize("case", CLAUDE_WAIT_CASES)
+def test_claude_close_and_retire_name_reported_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    case: tuple[JSON, str],
+) -> None:
+    activity, expected = case
+    directory = tmp_path / "slimemold/clock"
+    worker = Worker(directory, "claude", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch) if command == "close" else None
+    if command == "retire":
+        ready_worker(worker, monkeypatch)
+    target = receipt if receipt is not None else worker.attempt
+    tools = fake_hooklinesinker(
+        tmp_path,
+        session_report({**worker.report, "phase": "idle", "activity": activity}),
+    )
+    reply = invoke_spore(worker, tmp_path, command, target, tools=tools)
+    assert reply.returncode == 0, reply.stderr
+    assert json.loads(reply.stdout)["state"] == "requested"
+    if command == "close":
+        assert reply.stderr == f"slimemold spore close: {expected}\n"
+    else:
+        lines = [line for line in reply.stderr.splitlines() if "HooklineSinker" in line]
+        assert lines == [f"slimemold spore retire: {expected}"]
+
+
+@pytest.mark.parametrize("command", ["close", "retire"])
+@pytest.mark.parametrize(
+    "activity",
+    [
+        {"subagents": 0},
+        {"subagents": 0, "backgroundTasks": 0, "scheduledWakeups": 0},
+        {"subagents": 0, "backgroundTasks": True},
+        {"subagents": 0, "scheduledWakeups": False},
+        {"subagents": 0, "backgroundTasks": -1},
+        {"subagents": 0, "scheduledWakeups": -2},
+        {"subagents": 0, "backgroundTasks": "1"},
+        {"subagents": 0, "backgroundTasks": 1, "backgroundTaskIds": "bg1"},
+        {"subagents": 0, "backgroundTasks": 1, "backgroundTaskIds": [123]},
+        {"subagents": 0, "scheduledWakeups": 1, "scheduledWakeupIds": {"id": "c1"}},
+        {"subagents": 0, "scheduledWakeups": 1, "scheduledWakeupIds": None},
+    ],
+)
+def test_absent_zero_or_odd_claude_wait_fields_keep_general_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    activity: JSON,
+) -> None:
+    directory = tmp_path / "slimemold/clock"
+    worker = Worker(directory, "claude", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch) if command == "close" else None
+    if command == "retire":
+        ready_worker(worker, monkeypatch)
+    target = receipt if receipt is not None else worker.attempt
+    tools = fake_hooklinesinker(
+        tmp_path,
+        session_report({**worker.report, "phase": "idle", "activity": activity}),
+    )
+    reply = invoke_spore(worker, tmp_path, command, target, tools=tools)
+    assert reply.returncode == 0, reply.stderr
+    assert json.loads(reply.stdout)["state"] == "requested"
+    if command == "close":
+        assert reply.stderr == f"slimemold spore close: {CLAUDE_IDLE}\n"
+    else:
+        lines = [line for line in reply.stderr.splitlines() if "HooklineSinker" in line]
+        assert lines == [f"slimemold spore retire: {CLAUDE_IDLE}"]
+
+
+@pytest.mark.parametrize(
+    ("patch_row", "expected"),
+    [
+        (
+            {
+                "phase": "working",
+                "activity": {
+                    "subagents": 0,
+                    "backgroundTasks": 1,
+                    "backgroundTaskIds": ["bgspfa35n"],
+                },
+            },
+            WORKING,
+        ),
+        (
+            {
+                "phase": "idle",
+                "activity": {
+                    "subagents": 1,
+                    "backgroundTasks": 1,
+                    "backgroundTaskIds": ["bgspfa35n"],
+                },
+            },
+            SUBAGENTS,
+        ),
+    ],
+)
+def test_claude_wait_does_not_mask_working_or_subagents(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_row: JSON,
+    expected: str,
+) -> None:
+    directory = tmp_path / "slimemold/clock"
+    worker = Worker(directory, "claude", monkeypatch)
+    receipt = finish_worker(worker, monkeypatch)
+    tools = fake_hooklinesinker(tmp_path, session_report({**worker.report, **patch_row}))
+    reply = invoke_spore(worker, tmp_path, "close", receipt, tools=tools)
+    assert reply.returncode == 0, reply.stderr
+    assert reply.stderr == f"slimemold spore close: {expected}\n"

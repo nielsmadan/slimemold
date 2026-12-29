@@ -1,3 +1,4 @@
+import re
 import sqlite3
 import subprocess
 import time
@@ -223,6 +224,46 @@ def accept_pinned_shutdown(
 
 
 REPORT_SECONDS = 5.0
+MAX_WAIT_IDS = 10
+WAIT_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+
+
+def _wait_count(activity: Mapping[str, object], key: str) -> int | None:
+    if key not in activity:
+        return 0
+    value = activity[key]
+    return value if type(value) is int and value >= 0 else None
+
+
+def _wait_ids(activity: Mapping[str, object], key: str) -> list[str] | None:
+    if key not in activity:
+        return []
+    raw = activity[key]
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+        return None
+    return [item for item in raw if WAIT_ID_PATTERN.fullmatch(item) is not None]
+
+
+def _claude_wait_detail(activity: Mapping[str, object]) -> str | None:
+    tasks = _wait_count(activity, "backgroundTasks")
+    wakeups = _wait_count(activity, "scheduledWakeups")
+    task_ids = _wait_ids(activity, "backgroundTaskIds")
+    wakeup_ids = _wait_ids(activity, "scheduledWakeupIds")
+    if tasks is None or wakeups is None or task_ids is None or wakeup_ids is None:
+        return None
+    if tasks == 0 and wakeups == 0:
+        return None
+    parts = []
+    names: list[str] = []
+    if tasks > 0:
+        parts.append(f"{tasks} background {'task' if tasks == 1 else 'tasks'}")
+        names.extend(task_ids[:tasks])
+    if wakeups > 0:
+        parts.append(f"{wakeups} scheduled {'wakeup' if wakeups == 1 else 'wakeups'}")
+        names.extend(wakeup_ids[:wakeups])
+    unique_names = list(dict.fromkeys(names))[:MAX_WAIT_IDS]
+    label = " and ".join(parts)
+    return f"waits for {label}: {', '.join(unique_names)}" if unique_names else f"waits for {label}"
 
 
 def session_gap(row: JSON, harness: str) -> str | None:
@@ -232,16 +273,25 @@ def session_gap(row: JSON, harness: str) -> str | None:
     if phase == "working":
         return "HooklineSinker reports the worker's turn is still running"
     activity = row.get("activity")
-    subagents = activity.get("subagents") if isinstance(activity, dict) else None
-    if phase != "idle" or type(subagents) is not int or subagents < 0:
+    if (
+        phase != "idle"
+        or not isinstance(activity, dict)
+        or type(subagents := activity.get("subagents")) is not int
+        or subagents < 0
+    ):
         return None
     if subagents > 0:
         return "HooklineSinker reports the worker has subagents running"
     if harness == "claude":
+        detail = _claude_wait_detail(activity)
         return (
-            "HooklineSinker reports the worker is idle; its host closes it after Claude's idle "
-            "notice, about 60 seconds after the last turn ended, and not while background tasks "
-            "or scheduled wakeups are left"
+            f"HooklineSinker reports the worker is idle; its host {detail}"
+            if detail is not None
+            else (
+                "HooklineSinker reports the worker is idle; its host closes it after Claude's idle "
+                "notice, about 60 seconds after the last turn ended, and not while background tasks "
+                "or scheduled wakeups are left"
+            )
         )
     return (
         "HooklineSinker reports the worker is idle and its adapter has not taken the request yet; "
