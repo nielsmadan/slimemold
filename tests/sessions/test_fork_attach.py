@@ -1599,7 +1599,6 @@ def test_exclusion_check_interrupted_stops_grandchild_after_parent_exits(
     grandchild_ignore: list[int],
     expected_signals: list[signal.Signals],
 ) -> None:
-    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.3), (signal.SIGTERM, 0.3)))
     seen_signals: list[signal.Signals] = []
 
     def record_signal(pid: int, sig: signal.Signals) -> bool:
@@ -1617,7 +1616,6 @@ def test_exclusion_check_interrupted_stops_grandchild_after_parent_exits(
         grandchild_ignore=grandchild_ignore,
         grandchild_ready=str(ready),
         grandchild_done=str(done),
-        grandchild_sleep=2.0,
     )
 
     code, _ = yard.refused()
@@ -1660,7 +1658,6 @@ def test_exclusion_check_timeout_stops_grandchild_after_parent_exits(
     expected_signals: list[signal.Signals],
 ) -> None:
     monkeypatch.setattr(fork_attach, "EXCLUSIONS_SECONDS", 0.3)
-    monkeypatch.setattr(fork_attach, "STOP_WAITS", ((signal.SIGINT, 0.3), (signal.SIGTERM, 0.3)))
     seen_signals: list[signal.Signals] = []
 
     def record_signal(pid: int, sig: signal.Signals) -> bool:
@@ -1701,7 +1698,6 @@ def test_exclusion_check_timeout_stops_grandchild_after_parent_exits(
         grandchild_startup_delay=startup_delay,
         grandchild_ready=str(ready),
         grandchild_done=str(done),
-        grandchild_sleep=5.0,
     )
 
     code, reason = yard.refused()
