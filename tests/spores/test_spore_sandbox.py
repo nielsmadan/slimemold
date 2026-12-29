@@ -123,7 +123,7 @@ terminal = subprocess.run(
 )
 assert terminal.returncode == 0, terminal.stderr.decode(errors="replace")
 deadline = time.monotonic() + 5
-while not done.is_file() and time.monotonic() < deadline:
+while not (done.is_file() and done.read_text().strip()) and time.monotonic() < deadline:
     time.sleep(0.025)
 assert int(done.read_text()) != 0
 assert outside.read_text() == "outside"
