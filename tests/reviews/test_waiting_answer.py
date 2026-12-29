@@ -287,9 +287,17 @@ def test_replacing_a_failed_answer_keeps_other_records(
 def test_concurrent_processes_write_once(waits: Waits) -> None:
     configure(waits, trial())
     command = [sys.executable, "-m", "slimemold", *args(waits, "P-1", "confirm")]
-    first = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    second = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    outputs = [json.loads(child.communicate(timeout=10)[0]) for child in (first, second)]
+    with (
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as first,
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as second,
+    ):
+        try:
+            outputs = [json.loads(child.communicate(timeout=10)[0]) for child in (first, second)]
+        except BaseException:
+            for child in (first, second):
+                if child.returncode is None:
+                    child.kill()
+            raise
     assert {first.returncode, second.returncode} == {0, 1}
     assert {output["status"] for output in outputs} == {"answered", "refused"}
     assert len(calls(waits)) == 1

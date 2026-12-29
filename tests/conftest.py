@@ -1,7 +1,10 @@
 import os
+import re
 import shlex
-from collections.abc import Iterator
+import subprocess
+from collections.abc import Generator, Iterator
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -126,3 +129,37 @@ def worker(
     request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Worker:
     return Worker(tmp_path, request.param, monkeypatch)
+
+
+_UNREAPED_RE = re.compile(r"subprocess (\d+) is still running")
+_POPEN_CREATORS: dict[int, tuple[str, str]] = {}
+_CURRENT_TEST = "<none>"
+_ORIG_POPEN_INIT: Any = subprocess.Popen.__init__
+
+
+def _record_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
+    _ORIG_POPEN_INIT(self, *args, **kwargs)
+    _POPEN_CREATORS[self.pid] = (_CURRENT_TEST, repr(self.args)[:160])
+
+
+subprocess.Popen.__init__ = _record_popen_init  # type: ignore[method-assign]
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    global _CURRENT_TEST  # noqa: PLW0603
+    _CURRENT_TEST = item.nodeid
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(
+    item: pytest.Item, call: pytest.CallInfo[object]
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    report = yield
+    if report.failed and (match := _UNREAPED_RE.search(report.longreprtext)):
+        pid = int(match.group(1))
+        if (creator := _POPEN_CREATORS.get(pid)) is not None:
+            report.sections.append(
+                ("unreaped subprocess", f"pid {pid} was created in {creator[0]}: {creator[1]}")
+            )
+    return report
