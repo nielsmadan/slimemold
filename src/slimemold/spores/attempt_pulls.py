@@ -117,8 +117,16 @@ def start_time(db: sqlite3.Connection, task: Task) -> int:
     return int(row[0])
 
 
+def _claim_holders(current: claims.Claims, slug: str, number: int) -> frozenset[str]:
+    return frozenset(
+        held[number]
+        for name, held in current.items()
+        if name.lower() == slug.lower() and number in held
+    )
+
+
 def _has_claim(current: claims.Claims, slug: str, number: int) -> bool:
-    return any(name.lower() == slug.lower() and number in held for name, held in current.items())
+    return bool(_claim_holders(current, slug, number))
 
 
 def _github_evidence(
@@ -236,7 +244,10 @@ def claim_pulls(  # noqa: PLR0913
         if not set(new) <= set(unheld):
             raise Unavailable("claim changed during verification; try again")
         require_claimable(db, task, refusal)
-        if current is not None and any(_has_claim(current, slug, number) for slug, number in new):
+        # With check_state the lead runs the command, so the lead's own claim is no conflict.
+        if current is not None and any(
+            _claim_holders(current, *pull) - ({task.lead} if check_state else set()) for pull in new
+        ):
             raise ValueError("pull request is already claimed by an agent")
         db.execute(SCHEMA)
         db.executemany(
