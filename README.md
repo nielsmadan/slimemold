@@ -2001,6 +2001,25 @@ the same key (`close-<finish_receipt>`) when the send outcome is unknown, rotate
 a definite rejection up to three attempts before giving up, and leaves existing dispatch tables
 unchanged so older builds still read the store.
 
+For a finished, accepted sandboxed worker whose close was requested through a finish receipt
+(and whose `spore close` returned `requested`, `accepted`, or `pending` before the worker
+ended), each applied clock tick (`slimemold tick --apply`) checks whether all pinned worker
+processes are gone and then runs the same checkout verification and removal automatically, so
+the checkout folder is removed without calling `spore close` a second time. Dropped workers,
+failed starts, workers still running, and workers whose exit cannot be verified keep their
+folders. If a local safety check refuses (for example unpushed commits, uncommitted changes, or a
+changed directory identity), the folder is left in place and reported once in the clock's log
+(`spore-checkout-cleanup` with `status: "retained"`), recorded in the additive
+`attempt_checkout_cleanups` table so later ticks do not repeat the check or log entry while
+older builds still read the store; a later manual `spore close` can still remove it once fixed.
+Transient origin-clone failures are retried across up to three ticks before being reported once
+as `retained`. Because verification clones the origin and a clock tick usually has no Git
+credentials unless its service settings name them, a private origin fails the clone, is reported
+once as `retained` after three ticks while leaving the folder in place, and can be removed
+afterwards with `spore close` from a session with access. Cleanup runs after the rest of the
+tick within a bounded per-tick time budget (30 seconds), so a refusal or a large folder does not
+hold up the rest of the tick.
+
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
 pinned process and native session before requesting its own graceful shutdown. A dispatched
 Pi spore stays in its original native session. Pi declines in-process switches and forks for

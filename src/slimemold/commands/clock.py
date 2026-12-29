@@ -48,8 +48,32 @@ from slimemold.scheduler.nudge import (
 )
 from slimemold.scheduler.tick import Dispatch, tick
 from slimemold.sessions import terminal
+from slimemold.spores import attempt_checkout_cleanup
 from slimemold.watches import scheduler as watches_scheduler
 from slimemold.watches import store as watches_store
+
+_SERVICE_CLEANUP_STRIP_PREFIXES = (
+    "GIT_",
+    "XDG_",
+    "SSH_",
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "SLIMEMOLD_",
+)
+_SERVICE_CLEANUP_STRIP_NAMES = frozenset({"TMPDIR"})
+
+
+def _checkout_cleanup_env(paths: _common.ClockPaths, *, as_clock: bool) -> dict[str, str]:
+    if not as_clock:
+        return {**os.environ, **paths.env}
+    inherited = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _SERVICE_CLEANUP_STRIP_NAMES
+        and not key.startswith(_SERVICE_CLEANUP_STRIP_PREFIXES)
+    }
+    return {**inherited, **paths.env}
 
 
 def run_tick(
@@ -142,6 +166,18 @@ def run_tick(
             )
         except Exception as exc:  # noqa: BLE001
             _common.to_stderr(json.dumps(_common.error_event("watches", exc)))
+    if args.apply:
+        try:
+            attempt_checkout_cleanup.cleanup_closed_checkouts(
+                paths.state_dir,
+                _checkout_cleanup_env(paths, as_clock=policy is not None),
+                sink=sink,
+                error_log=lambda exc: _common.to_stderr(
+                    json.dumps(_common.error_event(attempt_checkout_cleanup.EVENT, exc))
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            _common.to_stderr(json.dumps(_common.error_event(attempt_checkout_cleanup.EVENT, exc)))
     return code
 
 
