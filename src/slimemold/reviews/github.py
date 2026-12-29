@@ -20,8 +20,10 @@ from slimemold.reviews.poll import (
     UNFINISHED,
     UNREAD,
     WITHHELD,
+    Actor,
     Checks,
     Closed,
+    Commit,
     CommitStatus,
     Listed,
     Merge,
@@ -83,6 +85,27 @@ UPDATES_QUERY = QUERY.replace(
     "        author { login }\n", f"        author {{ login }}{UPDATE_FIELDS}\n", 1
 )
 NOTIFY_QUERY = UPDATES_QUERY.replace("        title", "        createdAt baseRefName title")
+RECENT_COMMITS_LIMIT = 100
+RECENT_COMMITS = f"""        recentCommits: commits(last: {RECENT_COMMITS_LIMIT}) {{
+          pageInfo {{ hasPreviousPage }}
+          nodes {{ commit {{
+            oid committedViaWeb
+            author {{ name email user {{ login }} }}
+            committer {{ name email user {{ login }} }}
+          }} }}
+        }}
+"""
+HEAD_COMMIT_END = (
+    "        commits(last: 1) { nodes { commit {\n"
+    "          oid statusCheckRollup { state } checkSuites(first: 20) { nodes { ...Suite } }\n"
+    "        } } }\n"
+)
+
+
+def with_commits(query: str) -> str:
+    return query.replace(HEAD_COMMIT_END, HEAD_COMMIT_END + RECENT_COMMITS, 1)
+
+
 EARLIER = """
 query($owner: String!, $name: String!, $after: String!) {
   repository(owner: $owner, name: $name) {
@@ -463,17 +486,62 @@ def closing(node: Mapping[str, object]) -> Closed:
     )
 
 
+def actor(node: object) -> Actor:
+    if node is None:
+        return Actor("", "")
+    if not isinstance(node, dict):
+        raise Unexpected("invalid commit actor")
+    name, email = node.get("name"), node.get("email")
+    if (name is not None and not isinstance(name, str)) or (
+        email is not None and not isinstance(email, str)
+    ):
+        raise Unexpected("invalid commit actor")
+    user_node = node.get("user")
+    if user_node is None:
+        user = None
+    elif isinstance(user_node, dict) and isinstance(user_node.get("login"), str):
+        user = user_node["login"] or None
+    else:
+        raise Unexpected("invalid commit actor user")
+    return Actor(name or "", email or "", user)
+
+
+def recent_commits(node: Mapping[str, object]) -> tuple[tuple[Commit, ...], bool]:
+    connection: Mapping[str, object] = node["recentCommits"]  # type: ignore[assignment]
+    more = connection["pageInfo"]["hasPreviousPage"]  # type: ignore[index]
+    if type(more) is not bool:
+        raise TypeError("unknown page state")
+    nodes: list[Mapping[str, object]] = connection["nodes"]  # type: ignore[assignment]
+    found: list[Commit] = []
+    for item in nodes:
+        commit: Mapping[str, object] = item["commit"]  # type: ignore[assignment]
+        via_web = commit["committedViaWeb"]
+        if type(via_web) is not bool:
+            raise Unexpected("invalid web commit flag")
+        found.append(
+            Commit(
+                oid=str(commit["oid"]),
+                author=actor(commit.get("author")),
+                committer=actor(commit.get("committer")),
+                via_web=via_web,
+            )
+        )
+    return tuple(found), more
+
+
 def pull(
     node: Mapping[str, object],
     updates: bool = False,
     notify: bool = False,
     *,
     listing: bool = False,
+    commits: bool = False,
 ) -> Pull:
     head = node["commits"]["nodes"][0]["commit"]  # type: ignore[index]
     requests, reviews = node["reviewRequests"], node["latestReviews"]
     if head["oid"] != node["headRefOid"]:
         raise Unexpected("checks are for another commit")
+    commit_list, commits_cut = recent_commits(node) if commits else ((), False)
     return Pull(
         number=int(node["number"]),  # type: ignore[call-overload]
         author=login(node),
@@ -493,6 +561,8 @@ def pull(
         complete=whole(requests) and whole(reviews),  # type: ignore[arg-type]
         requested_cut=not whole(requests),  # type: ignore[arg-type]
         listed=listed(node) if listing else None,
+        commits=commit_list,
+        commits_cut=commits_cut,
         **(update_fields(node, notify) if updates else {}),  # type: ignore[arg-type]
     )
 
@@ -605,6 +675,8 @@ def first_page(
     updates: bool = False,
     notify: bool = False,
     level: Level = PLAIN,
+    *,
+    commits: bool = False,
 ) -> tuple[Snapshot, str, str | None]:
     head = found["defaultBranchRef"]["target"]  # type: ignore[index]
     produced = head["associatedPullRequests"]["nodes"]
@@ -616,7 +688,7 @@ def first_page(
         main_checks=rollup(head),
         main_pull=int(produced[0]["number"]) if produced else None,
         pulls=tuple(
-            pull(node, updates, notify, listing=level.listing)
+            pull(node, updates, notify, listing=level.listing, commits=commits)
             for node in found["open"]["nodes"]  # type: ignore[index]
         ),
         merges=merges,
@@ -683,6 +755,7 @@ def fetch(  # noqa: PLR0913
     label: str | None = None,
     listing: bool = False,
     ignored: CommitStatus | None = None,
+    commits: bool = False,
 ) -> Snapshot:
     ask = asking(slug, token, send)
     levels = (
@@ -718,9 +791,9 @@ def fetch(  # noqa: PLR0913
         return repository(ask(query, variables), partial(parse, levels[at]))
 
     (found, oldest, cursor), red = page(
-        QUERY,
+        with_commits(QUERY) if commits else QUERY,
         {},
-        lambda level, data: (first_page(data, level=level), red_commits(data)),
+        lambda level, data: (first_page(data, level=level, commits=commits), red_commits(data)),
     )
     found = leave_out(found, ignored, red, ask, expired)
     merges = found.merges
@@ -746,19 +819,21 @@ def fetch(  # noqa: PLR0913
     )
 
 
-def fetch_with_updates(
+def fetch_with_updates(  # noqa: PLR0913
     slug: str,
     token: str,
     send: Post = post,
     *,
     notify: bool = False,
     ignored: CommitStatus | None = None,
+    commits: bool = False,
 ) -> Snapshot:
     ask = asking(slug, token, send)
+    query = NOTIFY_QUERY if notify else UPDATES_QUERY
     found, red = repository(
-        ask(NOTIFY_QUERY if notify else UPDATES_QUERY, {}),
+        ask(with_commits(query) if commits else query, {}),
         lambda data: (
-            first_page(data, updates=True, notify=notify)[0],
+            first_page(data, updates=True, notify=notify, commits=commits)[0],
             red_commits(data),
         ),
     )

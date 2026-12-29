@@ -4,7 +4,7 @@ import subprocess
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from uuid import uuid4
@@ -173,6 +173,7 @@ class Posting:
     deadline: float
     failed: bool = False
     late: bool = False
+    details: Mapping[str, str] = field(default_factory=dict)
 
     def out_of_time(self) -> bool:
         if time.monotonic() < self.deadline:
@@ -316,7 +317,9 @@ class Posting:
                 back.extend(mine[index:])
                 break
             before = ledger.get(poll_worker.slot(notice), poll_worker.Entry())
-            step, ledger = poll_worker_send.advance(reach, snapshot, ledger, notice)
+            step, ledger = poll_worker_send.advance(
+                reach, snapshot, ledger, notice, detail=self.details.get(notice.trigger_id)
+            )
             if step.to == poll_worker.WORKER:
                 pending, _ = settled(self.pending, (notice,), DONE)
                 self.pending = pending
@@ -374,7 +377,9 @@ class Posting:
             yield item
 
     def send_due(self, due: Sequence[Notice], branches: Mapping[str, str | None] | None) -> None:
-        for letter in self.available(letters(due, branches), lambda letter: letter.to):
+        for letter in self.available(
+            letters(due, branches, self.details), lambda letter: letter.to
+        ):
             self.post(letter)
 
     def send_findings(
@@ -414,12 +419,14 @@ class Posting:
                 self.send_findings(found.ready)
 
 
-def deliver_poll(
+def deliver_poll(  # noqa: PLR0913
     delivery: _common.PollDelivery,
     memory: Memory,
     ready: Sequence[Notice],
     sink: Sink,
     branches: Mapping[str, str | None] | None = None,
+    *,
+    details: Mapping[str, str] | None = None,
 ) -> tuple[Memory, bool]:
     odd = unknown(memory.pending)
     kept = replace(memory, pending=tuple(n for n in memory.pending if n not in odd))
@@ -433,7 +440,14 @@ def deliver_poll(
         poll_memory.save(delivery.paths.state_dir / poll_memory.NAME, kept)
 
     posting = Posting(
-        delivery, sink, kept.pending, persist, time.time(), deadline, failed=bool(odd)
+        delivery,
+        sink,
+        kept.pending,
+        persist,
+        time.time(),
+        deadline,
+        failed=bool(odd),
+        details=details or {},
     )
     for notice in odd:
         posting.note("dropped", error=f"no message is known for {notice.trigger_id}; dropped")

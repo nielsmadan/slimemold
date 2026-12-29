@@ -19,7 +19,11 @@ DECIDED = (APPROVED, CHANGES)
 STEWARD, MAINTAINER, AUTHOR = "steward", "maintainer", "author"
 AFTER, ALONE = "after", "alone"
 UNCLAIMED_RUNS = 3
-TOP = {"dev", "review", "maintainer", "alerts_room", "reviewers", "repo"}
+TOP = {"dev", "review", "maintainer", "alerts_room", "commit_emails", "reviewers", "repo"}
+BOT_EMAIL = re.compile(r"^(?:\d+\+)?[^@\s]+\[bot\]@users\.noreply\.github\.com$", re.IGNORECASE)
+BOT_EMAILS = frozenset({"bot@renovateapp.com"})
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+ACTOR_TEXT_LIMIT = 80
 REPO = {
     "lead",
     "owners",
@@ -90,6 +94,7 @@ class Settings:
     alerts_room: str
     reviewers: Mapping[str, tuple[str, ...]]
     repos: tuple[Repo, ...]
+    commit_emails: tuple[str, ...] = ()
 
 
 def watched(settings: Settings, slug: str) -> Repo:
@@ -144,6 +149,22 @@ def workflow_names(value: object, key: str) -> tuple[str, ...]:
     ):
         raise ValueError(f"{key}: expected a list of distinct non-empty workflow names")
     return tuple(value)
+
+
+def valid_email(value: object) -> bool:
+    if not isinstance(value, str) or not value or re.search(r"[\s\x00-\x1f\x7f]", value):
+        return False
+    local, sep, domain = value.partition("@")
+    return bool(sep and local and domain and "@" not in domain)
+
+
+def email_addresses(value: object, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value or not all(valid_email(item) for item in value):
+        raise ValueError(f"{key}: expected a non-empty list of distinct e-mail addresses")
+    lowered = tuple(item.lower() for item in value)
+    if len(set(lowered)) != len(lowered):
+        raise ValueError(f"{key}: expected a non-empty list of distinct e-mail addresses")
+    return lowered
 
 
 def parse_repo(name: str, value: object) -> Repo:
@@ -201,6 +222,9 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
             f"{stewarded[missing[0]]} has review = {STEWARD!r} (the default); "
             f"or set review = {AUTHOR!r} there"
         )
+    commit_emails = (
+        email_addresses(data["commit_emails"], "commit_emails") if "commit_emails" in data else ()
+    )
     return Settings(
         login(data, "dev"),
         login(data, "review") if authors or "review" in data else None,
@@ -208,6 +232,7 @@ def parse_settings(data: Mapping[str, object]) -> Settings:
         room,
         allowed,
         listed,
+        commit_emails,
     )
 
 
@@ -262,6 +287,21 @@ class Closed:
 
 
 @dataclass(frozen=True)
+class Actor:
+    name: str
+    email: str
+    user: str | None = None
+
+
+@dataclass(frozen=True)
+class Commit:
+    oid: str
+    author: Actor
+    committer: Actor
+    via_web: bool = False
+
+
+@dataclass(frozen=True)
 class Pull:
     number: int
     author: str
@@ -280,6 +320,8 @@ class Pull:
     created: float | None = None
     base: str | None = None
     listed: Listed | None = None
+    commits: tuple[Commit, ...] = ()
+    commits_cut: bool = False
 
 
 class ReadDeadline(Exception):
@@ -365,6 +407,7 @@ class Seen:
     maintainer_asked: bool = False
     maintainer_renewed: bool = False
     unclaimed: int = 0
+    identity_commits: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -395,6 +438,7 @@ class Event:
     mark: str
     to: tuple[str, ...] = ()
     alert: str | None = None
+    detail: str | None = None
 
     @property
     def trigger_id(self) -> str:
@@ -486,6 +530,112 @@ def maintainer_due(settings: Settings, repo: Repo, pull: Pull, seen: Seen) -> bo
     return asked and waits_for_maintainer(settings, repo, pull, seen)
 
 
+def is_bot_actor(actor: Actor) -> bool:
+    email = actor.email.lower()
+    return bool(BOT_EMAIL.fullmatch(email)) or email in BOT_EMAILS
+
+
+def actor_ok(actor: Actor, maintainer: str, allowed: frozenset[str]) -> bool:
+    if actor.email.lower() in allowed:
+        return True
+    if actor.user is not None and actor.user.lower() == maintainer.lower():
+        return True
+    return is_bot_actor(actor)
+
+
+def foreign_commits(settings: Settings, pull: Pull) -> tuple[tuple[Commit, tuple[str, ...]], ...]:
+    if not settings.commit_emails:
+        return ()
+    allowed = frozenset(email.lower() for email in settings.commit_emails)
+    found: list[tuple[Commit, tuple[str, ...]]] = []
+    for commit in pull.commits:
+        if commit.via_web:
+            continue
+        roles = tuple(
+            role
+            for role, actor in (("author", commit.author), ("committer", commit.committer))
+            if not actor_ok(actor, settings.maintainer, allowed)
+        )
+        if roles:
+            found.append((commit, roles))
+    return tuple(found)
+
+
+def _clean_actor_text(value: str) -> str:
+    cleaned = CONTROL_CHARS.sub(" ", value).strip()
+    return cleaned[:ACTOR_TEXT_LIMIT]
+
+
+def format_actor(actor: Actor) -> str:
+    name = _clean_actor_text(actor.name)
+    email = _clean_actor_text(actor.email)
+    if name and email:
+        return f"{name} <{email}>"
+    if email:
+        return f"<{email}>"
+    if name:
+        return f"{name} <>"
+    return "unknown"
+
+
+def format_foreign(items: Sequence[tuple[Commit, tuple[str, ...]]]) -> str:
+    commit, roles = items[0]
+    short = commit.oid[:12]
+    if roles == ("author", "committer") and (
+        commit.author.name,
+        commit.author.email,
+    ) == (commit.committer.name, commit.committer.email):
+        who = f"author and committer: {format_actor(commit.author)}"
+    else:
+        who = ", ".join(
+            f"{role}: {format_actor(commit.author if role == 'author' else commit.committer)}"
+            for role in roles
+        )
+    extra = f" and {len(items) - 1} more" if len(items) > 1 else ""
+    return f"{short} ({who}){extra}"
+
+
+def identity_detail(settings: Settings, snapshot: Snapshot, number: int, mark: str) -> str | None:
+    pull = next((p for p in snapshot.pulls if p.number == number), None)
+    if pull is None:
+        return None
+    foreign = foreign_commits(settings, pull)
+    if not foreign:
+        return None
+    ordered = [
+        *(item for item in foreign if item[0].oid == mark),
+        *(item for item in foreign if item[0].oid != mark),
+    ]
+    return format_foreign(ordered)
+
+
+def _observe_identity(
+    settings: Settings,
+    repo: Repo,
+    pull: Pull,
+    seen: Seen,
+    finding_agent: str | None,
+) -> tuple[Event | None, Seen]:
+    if not settings.commit_emails:
+        return None, replace(seen, identity_commits=())
+    if finding_agent is None:
+        return None, seen
+    foreign = foreign_commits(settings, pull)
+    foreign_oids = tuple(commit.oid for commit, _ in foreign)
+    fresh = [item for item in foreign if item[0].oid not in seen.identity_commits]
+    if fresh:
+        notice = Event(
+            "commit-identity",
+            repo.slug,
+            pull.number,
+            fresh[0][0].oid,
+            (finding_agent,),
+            detail=format_foreign(fresh),
+        )
+        return notice, replace(seen, identity_commits=foreign_oids)
+    return None, replace(seen, identity_commits=foreign_oids)
+
+
 def observe_pull(
     settings: Settings,
     repo: Repo,
@@ -501,8 +651,14 @@ def observe_pull(
     involved = involves_maintainer(settings, repo, pull, seen)
     seen = replace(seen, maintainer_involved=involved and repo.review != MAINTAINER)
 
-    def event(kind: str, mark: str, to: Sequence[str] = (), alert: str | None = None) -> None:
-        events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert))
+    def event(
+        kind: str,
+        mark: str,
+        to: Sequence[str] = (),
+        alert: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        events.append(Event(kind, repo.slug, pull.number, mark, tuple(to), alert, detail))
 
     if agent is not None:
         allowed = settings.reviewers.get(agent, ())
@@ -533,6 +689,9 @@ def observe_pull(
         if pull.mergeable == "CONFLICTING" and not seen.conflicted:
             event("conflict", pull.head, [finding_agent])
             seen = replace(seen, conflicted=True)
+    identity_event, seen = _observe_identity(settings, repo, pull, seen, finding_agent)
+    if identity_event is not None:
+        events.append(identity_event)
     if agent is None and seen.unclaimed < UNCLAIMED_RUNS:
         runs = seen.unclaimed + 1
         event("unclaimed", pull.head, repo.owners if runs == UNCLAIMED_RUNS else ())
@@ -639,9 +798,11 @@ def pull_stands(settings: Settings, repo: Repo, pull: Pull, state: PullState, ev
         "changes": changes_on_head(settings, pull),
         "red": pull.checks in FAILED,
         "conflict": pull.mergeable == "CONFLICTING",
+        "commit-identity": bool(settings.commit_emails)
+        and any(commit.oid == event.mark for commit, _ in foreign_commits(settings, pull)),
     }
     author = event.kind == "review" or event.to == ((finding_agent,) if finding_agent else ())
-    current = event.kind == "conflict" or pull.head == event.mark
+    current = event.kind in ("conflict", "commit-identity") or pull.head == event.mark
     return current and author and held.get(event.kind, False)
 
 
@@ -664,6 +825,10 @@ def forgotten(memory: RepoMemory, event: Event) -> RepoMemory:
         "maintainer": replace(seen, maintainer_head=None)
         if str(seen.maintainer_rounds) == event.mark
         else seen,
+        "commit-identity": replace(
+            seen,
+            identity_commits=tuple(c for c in seen.identity_commits if c != event.mark),
+        ),
     }
     return replace(memory, pulls={**memory.pulls, event.number: undone.get(event.kind, seen)})
 
@@ -726,6 +891,24 @@ def status_unread_line(repo: Repo, snapshot: Snapshot) -> dict[str, object] | No
     }
 
 
+def commits_cut_lines(
+    repo: Repo, settings: Settings, snapshot: Snapshot
+) -> list[dict[str, object]]:
+    if not settings.commit_emails:
+        return []
+    return [
+        {
+            "event": "poll",
+            "status": "commits-cut",
+            "repo": repo.slug,
+            "number": pull.number,
+            "read": len(pull.commits),
+        }
+        for pull in snapshot.pulls
+        if pull.author == settings.dev and pull.commits_cut
+    ]
+
+
 def describe(event: Event) -> dict[str, object]:
     return {
         "event": "poll",
@@ -736,6 +919,7 @@ def describe(event: Event) -> dict[str, object]:
         "to": list(event.to),
         "alert": event.alert,
         "trigger": event.trigger_id,
+        **({"detail": event.detail} if event.detail is not None else {}),
     }
 
 
@@ -797,6 +981,7 @@ def survey(
             lines.append(withheld)
         if (unread := status_unread_line(repo, snapshot)) is not None:
             lines.append(unread)
+        lines.extend(commits_cut_lines(repo, settings, snapshot))
         if outcome.unread or snapshot.truncated:
             lines.append(
                 {

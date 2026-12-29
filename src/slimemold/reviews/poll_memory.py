@@ -15,6 +15,7 @@ from slimemold.reviews.poll import (
     Seen,
     Settings,
     Snapshot,
+    commits_cut_lines,
     forgotten,
     in_turn,
     main_recipients,
@@ -48,6 +49,7 @@ SEEN = {
     "maintainer_asked": FLAG,
     "maintainer_renewed": FLAG,
     "unclaimed": COUNT,
+    "identity_commits": (list,),
 }
 NOTICE = {
     "to": MAYBE_TEXT,
@@ -162,7 +164,7 @@ def verdict(
         and repo.lead is None
         and claimant is None
         and before.finding_targets is None
-        and notice.kind in {"red", "conflict", "changes"}
+        and notice.kind in {"red", "conflict", "changes", "commit-identity"}
         and notice.number is not None
         and notice.to is not None
         and repo.owned_by(notice.to)
@@ -320,6 +322,7 @@ def surveyed(
             done.lines.append(withheld)
         if (unread := status_unread_line(repo, snapshot)) is not None:
             done.lines.append(unread)
+        done.lines.extend(commits_cut_lines(repo, settings, snapshot))
         if snapshot.merges_cut or snapshot.out_of_time:
             done.resume = done.resume or repo.slug
         if before is None:
@@ -399,6 +402,13 @@ def withdrawn(notice: Notice) -> Line:
     }
 
 
+def _encode_seen(item: Seen) -> dict[str, object]:
+    raw = asdict(item)
+    if not raw["identity_commits"]:
+        raw.pop("identity_commits")
+    return raw
+
+
 def encode(memory: Memory) -> Line:
     return {
         "version": VERSION,
@@ -406,7 +416,7 @@ def encode(memory: Memory) -> Line:
             slug: {
                 "red_main": repo.red_main,
                 "merged_at": repo.merged_at,
-                "pulls": {str(n): asdict(repo.pulls[n]) for n in sorted(repo.pulls)},
+                "pulls": {str(n): _encode_seen(repo.pulls[n]) for n in sorted(repo.pulls)},
                 "red_main_told": list(repo.red_main_told),
             }
             for slug, repo in memory.repos.items()
@@ -438,7 +448,13 @@ def texts(values: object) -> tuple[str, ...]:
 
 def seen(data: object) -> Seen:
     fields = shaped(data, SEEN)
-    return Seen(**{**fields, "answered": texts(fields.get("answered", []))})  # type: ignore[arg-type]
+    return Seen(
+        **{  # type: ignore[arg-type]
+            **fields,
+            "answered": texts(fields.get("answered", [])),
+            "identity_commits": texts(fields.get("identity_commits", [])),
+        }
+    )
 
 
 def pending_notice(data: object) -> Notice:

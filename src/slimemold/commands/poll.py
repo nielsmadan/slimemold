@@ -239,9 +239,15 @@ def run_pr(args: argparse.Namespace) -> int:
     return commands[args.pr_command](args)
 
 
-def judging(repo: PollRepo, read: Callable[..., Snapshot]) -> Callable[..., Snapshot]:
-    ignored = repo.ignored_status
-    return partial(read, ignored=ignored) if ignored else read
+def judging(
+    repo: PollRepo, read: Callable[..., Snapshot], *, commits: bool = False
+) -> Callable[..., Snapshot]:
+    extra: dict[str, object] = {}
+    if repo.ignored_status:
+        extra["ignored"] = repo.ignored_status
+    if commits:
+        extra["commits"] = True
+    return partial(read, **extra) if extra else read
 
 
 def read_updates(
@@ -249,8 +255,10 @@ def read_updates(
     token: str,
     bots: updates.Settings,
     remembered: frozenset[str] = frozenset(),
+    *,
+    commits: bool = False,
 ) -> Snapshot:
-    read = judging(repo, fetch_with_updates)
+    read = judging(repo, fetch_with_updates, commits=commits)
     snapshot = read(repo.slug, token, notify=True) if bots.notify else read(repo.slug, token)
     return resolve_cancelled(snapshot, remembered)[0]
 
@@ -300,9 +308,9 @@ def run_poll(config: Path, paths: _common.ClockPaths, recipients: frozenset[str]
             else frozenset()
         )
         read[repo.slug] = (
-            read_updates(repo, token, bots, remembered)
+            read_updates(repo, token, bots, remembered, commits=bool(settings.commit_emails))
             if bots
-            else judging(repo, fetch)(repo.slug, token)
+            else judging(repo, fetch, commits=bool(settings.commit_emails))(repo.slug, token)
         )
         return read[repo.slug]
 
@@ -1642,7 +1650,7 @@ def poll_once(
     def read(repo: PollRepo, since: str | None) -> Snapshot:
         token = token_for(repo.slug, os.environ)
         started = int(time.time())
-        found = judging(repo, fetch)(
+        found = judging(repo, fetch, commits=bool(delivery.settings.commit_emails))(
             repo.slug, token, since=since, expired=expired, label=label, listing=True
         )
         read_at[repo.slug] = started
@@ -1660,8 +1668,26 @@ def poll_once(
     branches = {
         n.trigger_id: found.snapshots[n.repo].branch for n in found.ready if n.kind == "red-main"
     }
+    details = {
+        n.trigger_id: detail
+        for n in found.ready
+        if n.kind == "commit-identity"
+        and n.number is not None
+        and n.repo in found.snapshots
+        and (
+            detail := _poll_model.identity_detail(
+                delivery.settings, found.snapshots[n.repo], n.number, n.mark
+            )
+        )
+        is not None
+    }
     memory, delivery_failed = _poll_rounds.deliver_poll(
-        replace(delivery, recovered=recovered), found.memory, found.ready, sink, branches
+        replace(delivery, recovered=recovered),
+        found.memory,
+        found.ready,
+        sink,
+        branches,
+        details=details,
     )
     if red_main_active is not None:
         red_main_active.update(

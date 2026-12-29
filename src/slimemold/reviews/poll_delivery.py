@@ -12,6 +12,10 @@ TO_AGENT = {
     "changes": "{ref} has a review asking for changes: {url}",
     "red": "{ref} has failed checks: {url}",
     "conflict": "{ref} conflicts with its base branch: {url}",
+    "commit-identity": (
+        "{ref} has a commit with an unexpected Git identity ({detail}); "
+        "rewrite the commit with the right identity and check the clone's Git configuration: {url}"
+    ),
     "merged": "{ref} was merged: {url}",
     "unclaimed": "{ref} has no agent. If you opened it, run: slimemold pr claim {url}",
 }
@@ -45,10 +49,12 @@ def batch(ready: Sequence[Notice], agent: str) -> tuple[tuple[Notice, ...], int]
     return mine[:LINES], len(mine[LINES:])
 
 
-def line(notice: Notice, texts: dict[str, str]) -> str:
+def line(notice: Notice, texts: dict[str, str], detail: str | None = None) -> str:
     ref = f"{notice.repo}#{notice.number}"
     url = f"https://github.com/{notice.repo}/pull/{notice.number}"
-    return texts[notice.kind].format(ref=ref, url=url, repo=notice.repo)
+    return texts[notice.kind].format(
+        ref=ref, url=url, repo=notice.repo, detail=detail or notice.mark[:12]
+    )
 
 
 def known(notice: Notice) -> bool:
@@ -58,10 +64,17 @@ def known(notice: Notice) -> bool:
     return notice.kind in texts and (notice.to is not None or notice.key is not None)
 
 
-def letter(agent: str, mine: Sequence[Notice]) -> Letter:
+def letter(agent: str, mine: Sequence[Notice], details: Mapping[str, str] | None = None) -> Letter:
     taken = tuple(mine[:LINES])
     rest = [MORE.format(count=len(mine) - LINES)] if len(mine) > LINES else []
-    text = "\n".join([HEAD, *(f"- {line(notice, TO_AGENT)}" for notice in taken), *rest])
+    by_id = details or {}
+    text = "\n".join(
+        [
+            HEAD,
+            *(f"- {line(notice, TO_AGENT, by_id.get(notice.trigger_id))}" for notice in taken),
+            *rest,
+        ]
+    )
     return Letter(agent, taken, text)
 
 
@@ -87,14 +100,16 @@ def summary(n: Notice, branch: str | None) -> Letter:
 
 
 def letters(
-    pending: Sequence[Notice], branches: Mapping[str, str | None] | None = None
+    pending: Sequence[Notice],
+    branches: Mapping[str, str | None] | None = None,
+    details: Mapping[str, str] | None = None,
 ) -> list[Letter]:
     due = [notice for notice in pending if known(notice) and notice.message is None]
     grouped = [n for n in due if n.kind not in SUMMARY]
     agents = dict.fromkeys(n.to for n in grouped if n.to is not None)
     return [
         *(Letter(None, (n,), line(n, TO_ROOM), n.key) for n in due if n.to is None),
-        *(letter(agent, [n for n in grouped if n.to == agent]) for agent in agents),
+        *(letter(agent, [n for n in grouped if n.to == agent], details) for agent in agents),
         *(summary(n, (branches or {}).get(n.trigger_id)) for n in due if n.kind in SUMMARY),
     ]
 
