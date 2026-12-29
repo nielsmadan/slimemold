@@ -151,7 +151,7 @@ def test_runner_happy_path_materializes_result_and_passes_last_result(
     cleanups: list[tuple[str, bool]] = []
     captured_attempt: list[str] = []
     finish_receipt_box: list[str] = []
-    monkeypatch.setattr(attempt_exit, "processes", lambda: table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: table)
     monkeypatch.setattr(os, "getpid", lambda: OWN_PID)
 
     def advance(
@@ -1184,7 +1184,7 @@ def test_runner_enforce_limit_finish_race_windows(
         1: Process(0, STAMP, "/sbin/launchd"),
         OWN_PID: Process(1, STAMP, "/usr/bin/python3"),
     }
-    monkeypatch.setattr(attempt_exit, "processes", lambda: table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: table)
     monkeypatch.setattr(os, "getpid", lambda: OWN_PID)
 
     job_name = f"race-{finish_outcome}-{outcome_status.replace('_', '-')}"

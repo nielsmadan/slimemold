@@ -63,7 +63,7 @@ def test_each_original_generation_keeps_the_attempt_pending(
     assert verified == ExitCheck(receipt, ())
     assert verified.exited
 
-    def unavailable() -> dict[int, Process]:
+    def unavailable(*, timeout: float = 3.0) -> dict[int, Process]:
         raise OSError("process table unavailable")
 
     monkeypatch.setattr(attempt_exit, "processes", unavailable)
@@ -74,7 +74,7 @@ def test_each_original_generation_keeps_the_attempt_pending(
 def test_failed_observation_can_be_retried(
     worker: Worker, receipt: str, monkeypatch: pytest.MonkeyPatch, error: bool
 ) -> None:
-    def unavailable() -> dict[int, Process]:
+    def unavailable(*, timeout: float = 3.0) -> dict[int, Process]:
         if error:
             raise OSError("process table unavailable")
         return {1: worker.table[1]}
@@ -82,7 +82,7 @@ def test_failed_observation_can_be_retried(
     monkeypatch.setattr(attempt_exit, "processes", unavailable)
     with pytest.raises((ValueError, OSError), match=r"incomplete process|table unavailable"):
         verify_exit(worker.directory, receipt)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     assert not verify_exit(worker.directory, receipt).exited
 
 
@@ -92,8 +92,8 @@ def test_an_overlapping_observation_recovers_the_committed_exit(
 ) -> None:
     gone = {os.getpid(): worker.table[os.getpid()]}
 
-    def overlap() -> dict[int, Process]:
-        monkeypatch.setattr(attempt_exit, "processes", lambda: gone)
+    def overlap(*, timeout: float = 3.0) -> dict[int, Process]:
+        monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: gone)
         assert verify_exit(worker.directory, receipt).exited
         return worker.table if stale_live else gone
 

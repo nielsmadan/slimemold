@@ -121,7 +121,9 @@ def test_lifecycle_and_exact_member_evidence(
     assert finish["attempts"] == [
         live["attempts"][0] | {"state": "finish_requested", "finish_receipt": receipt}
     ]
-    monkeypatch.setattr(attempt_exit, "processes", lambda: {os.getpid(): worker.table[os.getpid()]})
+    monkeypatch.setattr(
+        attempt_exit, "processes", lambda *, timeout=3: {os.getpid(): worker.table[os.getpid()]}
+    )
     assert verify_exit(directory, receipt).exited
     exited = snapshot(directory)
     assert exited["attempts"] == [

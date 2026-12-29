@@ -1,11 +1,17 @@
+import fcntl
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
+from slimemold.runtime.bounded_run import BudgetExpired, Deadline
 from slimemold.runtime.events import Sink, stamp
 from slimemold.runtime.store import contended
 from slimemold.spores import (
@@ -22,9 +28,12 @@ from slimemold.spores.dispatch import NAME, checked_id, table_exists, transactio
 
 TABLE = "attempt_checkout_cleanups"
 EVENT = "spore-checkout-cleanup"
+SWEEP_LOCK = "checkout-cleanup.lock"
 STEP_TIMEOUT = 30.0
+POST_DEADLINE_TIMEOUT = 1.0
 MAX_TRANSIENT_ATTEMPTS = 3
 TRANSIENT_CLONE_PREFIX = "Git could not clone the configured worker repository."
+TIMEOUT_REASON = "checking the worker checkout exceeded the clock tick time limit"
 ACCEPTED_OUTCOMES = frozenset({"merged", "diagnosed"})
 STANDARD_HARNESSES = ("codex", "pi", "claude")
 
@@ -40,7 +49,17 @@ CREATE TABLE IF NOT EXISTS attempt_checkout_cleanups (
 
 CLEANUP_ERRORS = (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 
-type CleanupFn = Callable[..., dict[str, str] | None]
+
+class CleanupFn(Protocol):
+    def __call__(
+        self,
+        directory: Path,
+        attempt: str,
+        env: Mapping[str, str],
+        *,
+        accepted: bool = False,
+        deadline: Deadline | None = None,
+    ) -> dict[str, str] | None: ...
 
 
 @dataclass(frozen=True)
@@ -58,8 +77,35 @@ class _CleanupContext:
     env: Mapping[str, str]
     sink: Sink | None
     now: Callable[[], float]
+    deadline: Deadline
     cleanup: CleanupFn
     error_log: Callable[[Exception], None] | None
+
+
+@contextmanager
+def _sweep_lock(directory: Path) -> Iterator[bool]:
+    fd = os.open(
+        directory / SWEEP_LOCK,
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError("checkout cleanup lock is not private")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
 
 
 def _report_outcome(raw: object) -> str | None:
@@ -236,8 +282,8 @@ def _is_transient_clone_failure(detail: str) -> bool:
     return detail.startswith(TRANSIENT_CLONE_PREFIX)
 
 
-def _verify_origin_exit(directory: Path, item: PendingCleanup) -> bool:
-    with transaction(directory, initialize=False, read_only=True) as db:
+def _verify_origin_exit(directory: Path, item: PendingCleanup, deadline: Deadline) -> bool:
+    with transaction(directory, initialize=False, read_only=True, timeout=deadline.left(5.0)) as db:
         row = db.execute(
             "SELECT exited_at FROM attempt_origin_shutdowns "
             "WHERE attempt_id=? AND receipt=? AND kind='close'",
@@ -250,9 +296,10 @@ def _verify_origin_exit(directory: Path, item: PendingCleanup) -> bool:
         witness = attempt_origin.saved_terminal(db, item.attempt_id)
     if witness is None:
         return False
+    deadline.left(1.0)
     if not attempt_origin_shutdown.observe(witness).exited:
         return False
-    with transaction(directory, initialize=False) as db:
+    with transaction(directory, initialize=False, timeout=deadline.left(5.0)) as db:
         still = db.execute(
             "SELECT 1 FROM attempt_origin_shutdowns "
             "WHERE attempt_id=? AND receipt=? AND kind='close'",
@@ -264,17 +311,18 @@ def _verify_origin_exit(directory: Path, item: PendingCleanup) -> bool:
     return True
 
 
-def _verify_exit(directory: Path, item: PendingCleanup) -> bool:
+def _verify_exit(directory: Path, item: PendingCleanup, deadline: Deadline) -> bool:
+    deadline.left(1.0)
     if item.already_exited:
         return True
     if item.origin:
-        return _verify_origin_exit(directory, item)
-    return attempt_exit.verify_exit(directory, item.finish_receipt).exited
+        return _verify_origin_exit(directory, item, deadline)
+    return attempt_exit.verify_exit(directory, item.finish_receipt, deadline=deadline).exited
 
 
 def _clear_tracking(directory: Path, attempt_id: str) -> None:
     try:
-        with transaction(directory, initialize=False) as db:
+        with transaction(directory, initialize=False, timeout=1.0) as db:
             if table_exists(db, TABLE):
                 db.execute(
                     f"DELETE FROM {TABLE} WHERE attempt_id=?",  # noqa: S608
@@ -285,9 +333,14 @@ def _clear_tracking(directory: Path, attempt_id: str) -> None:
 
 
 def _record_refusal(
-    directory: Path, attempt_id: str, detail: str, now_int: int, *, transient: bool
+    ctx: _CleanupContext,
+    attempt_id: str,
+    detail: str,
+    now_int: int,
+    *,
+    transient: bool,
 ) -> bool:
-    with transaction(directory, initialize=False) as db:
+    with transaction(ctx.directory, initialize=False, timeout=ctx.deadline.left(5.0)) as db:
         db.execute(SCHEMA)
         existing = db.execute(
             f"SELECT reported_at, attempts FROM {TABLE} WHERE attempt_id=?",  # noqa: S608
@@ -298,27 +351,30 @@ def _record_refusal(
         next_attempts = (int(existing[1]) + 1) if existing is not None else 1
         terminal = (not transient) or next_attempts >= MAX_TRANSIENT_ATTEMPTS
         reported_at = now_int if terminal else None
+        last_tried_at = max(1, now_int)
         if existing is None:
             db.execute(
                 f"INSERT INTO {TABLE} (attempt_id, detail, reported_at, attempts, last_tried_at) "  # noqa: S608
                 "VALUES (?, ?, ?, ?, ?)",
-                (attempt_id, detail, reported_at, next_attempts, now_int),
+                (attempt_id, detail, reported_at, next_attempts, last_tried_at),
             )
         else:
             db.execute(
                 f"UPDATE {TABLE} SET detail=?, reported_at=?, attempts=?, last_tried_at=? "  # noqa: S608
                 "WHERE attempt_id=?",
-                (detail, reported_at, next_attempts, now_int, attempt_id),
+                (detail, reported_at, next_attempts, last_tried_at, attempt_id),
             )
         return terminal
 
 
-def _checkout_path(directory: Path, attempt_id: str) -> str | None:
+def _checkout_path(directory: Path, attempt_id: str, deadline: Deadline) -> str | None:
     try:
-        with transaction(directory, initialize=False, read_only=True) as db:
+        with transaction(
+            directory, initialize=False, read_only=True, timeout=deadline.left(5.0)
+        ) as db:
             checkout = spore_checkout.recorded(db, attempt_id)
             return str(checkout.path) if checkout is not None else None
-    except CLEANUP_ERRORS:
+    except (BudgetExpired, *CLEANUP_ERRORS):
         return None
 
 
@@ -331,6 +387,10 @@ def _emit(
     return stamped
 
 
+def _post_deadline(deadline: Deadline) -> Deadline:
+    return Deadline(deadline.monotonic() + POST_DEADLINE_TIMEOUT, deadline.monotonic)
+
+
 def _report_refusal(
     ctx: _CleanupContext,
     attempt_id: str,
@@ -340,16 +400,34 @@ def _report_refusal(
     transient: bool = False,
 ) -> dict[str, object] | None:
     timestamp = ctx.now()
+    write_ctx = (
+        ctx
+        if (ctx.deadline.at - ctx.deadline.monotonic()) >= POST_DEADLINE_TIMEOUT
+        else replace(ctx, deadline=_post_deadline(ctx.deadline))
+    )
     try:
         should_report = _record_refusal(
-            ctx.directory, attempt_id, detail, int(timestamp), transient=transient
+            write_ctx,
+            attempt_id,
+            detail,
+            int(timestamp),
+            transient=transient,
         )
+    except BudgetExpired:
+        return None
     except CLEANUP_ERRORS as exc:
-        if not _is_contention(exc) and ctx.error_log is not None:
+        if (
+            not write_ctx.deadline.expired()
+            and not _is_contention(exc)
+            and ctx.error_log is not None
+        ):
             ctx.error_log(exc)
         return None
     if not should_report:
         return None
+    resolved_path = (
+        path if path is not None else _checkout_path(ctx.directory, attempt_id, write_ctx.deadline)
+    )
     event: dict[str, object] = {
         "event": EVENT,
         "target": attempt_id,
@@ -357,9 +435,14 @@ def _report_refusal(
         "status": "retained",
         "reason": detail,
     }
-    if path is not None:
-        event["path"] = path
+    if resolved_path is not None:
+        event["path"] = resolved_path
     return _emit(ctx.sink, event, lambda: timestamp)
+
+
+def _report_timeout(ctx: _CleanupContext, attempt_id: str) -> dict[str, object] | None:
+    write_ctx = replace(ctx, deadline=_post_deadline(ctx.deadline), error_log=None)
+    return _report_refusal(write_ctx, attempt_id, None, TIMEOUT_REASON, transient=True)
 
 
 def _handle_result(
@@ -383,24 +466,64 @@ def _handle_result(
     )
 
 
-def _cleanup_one(ctx: _CleanupContext, item: PendingCleanup) -> dict[str, object] | None:
+def _cleanup_verified(ctx: _CleanupContext, item: PendingCleanup) -> dict[str, object] | None:
     try:
-        if not _verify_exit(ctx.directory, item):
-            return None
-    except CLEANUP_ERRORS:
-        return None
-    try:
-        result = ctx.cleanup(ctx.directory, item.attempt_id, ctx.env, accepted=True)
+        result = ctx.cleanup(
+            ctx.directory,
+            item.attempt_id,
+            ctx.env,
+            accepted=True,
+            deadline=ctx.deadline,
+        )
+    except BudgetExpired:
+        raise
     except CLEANUP_ERRORS as exc:
+        if ctx.deadline.expired():
+            raise BudgetExpired("checkout cleanup time budget expired") from None
         if _is_contention(exc):
             return None
         return _report_refusal(
             ctx,
             item.attempt_id,
-            _checkout_path(ctx.directory, item.attempt_id),
+            None,
             f"checkout cleanup could not be verified ({exc})",
         )
     return _handle_result(ctx, item.attempt_id, result) if result is not None else None
+
+
+def _check_exited(ctx: _CleanupContext, item: PendingCleanup) -> bool:
+    try:
+        return _verify_exit(ctx.directory, item, ctx.deadline)
+    except BudgetExpired:
+        raise
+    except CLEANUP_ERRORS:
+        if ctx.deadline.expired():
+            raise BudgetExpired("checkout cleanup time budget expired") from None
+        return False
+
+
+def _run_sweep(
+    ctx: _CleanupContext, candidates: list[PendingCleanup], timeout: float
+) -> list[dict[str, object]]:
+    events: list[dict[str, object]] = []
+    prior_cleanup = False
+    for item in candidates:
+        if ctx.deadline.expired():
+            break
+        started = ctx.deadline.monotonic()
+        had_full_budget = not prior_cleanup and (ctx.deadline.at - started) >= timeout / 2
+        try:
+            if not _check_exited(ctx, item):
+                continue
+            prior_cleanup = True
+            event = _cleanup_verified(ctx, item)
+        except BudgetExpired:
+            if had_full_budget and (timeout_event := _report_timeout(ctx, item.attempt_id)):
+                events.append(timeout_event)
+            break
+        if event is not None:
+            events.append(event)
+    return events
 
 
 def cleanup_closed_checkouts(  # noqa: PLR0913
@@ -416,22 +539,30 @@ def cleanup_closed_checkouts(  # noqa: PLR0913
 ) -> list[dict[str, object]]:
     if timeout <= 0 or not (directory / NAME).exists(follow_symlinks=False):
         return []
-    deadline = monotonic() + timeout
+    limit = Deadline(monotonic() + timeout, monotonic)
     try:
-        with transaction(directory, initialize=False, read_only=True) as db:
-            candidates = _pending_candidates(db)
-    except FileNotFoundError:
+        with _sweep_lock(directory) as acquired:
+            if not acquired:
+                return []
+            with transaction(
+                directory, initialize=False, read_only=True, timeout=limit.left(5.0)
+            ) as db:
+                candidates = _pending_candidates(db)
+            ctx = _CleanupContext(
+                directory,
+                env,
+                sink,
+                now,
+                limit,
+                cleanup or spore_checkout.cleanup,
+                error_log,
+            )
+            return _run_sweep(ctx, candidates, timeout)
+    except (FileNotFoundError, BudgetExpired):
         return []
     except CLEANUP_ERRORS as exc:
+        if limit.expired():
+            return []
         if not _is_contention(exc) and error_log is not None:
             error_log(exc)
         return []
-    ctx = _CleanupContext(directory, env, sink, now, cleanup or spore_checkout.cleanup, error_log)
-    events: list[dict[str, object]] = []
-    for item in candidates:
-        if monotonic() >= deadline:
-            break
-        event = _cleanup_one(ctx, item)
-        if event is not None:
-            events.append(event)
-    return events

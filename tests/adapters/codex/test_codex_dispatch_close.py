@@ -67,7 +67,7 @@ table = {pid: Process(ppid, datetime.fromisoformat(start), exe)
          for pid, ppid, start, exe in json.load(sys.stdin)}
 table[os.getpid()] = Process(parent, table[parent].start, 'slimemold')
 common.processes = lambda: table
-attempt_exit.processes = lambda: table if sys.argv[2] != 'partial' else {1: table[1]}
+attempt_exit.processes = lambda *, timeout=3: table if sys.argv[2] != 'partial' else {1: table[1]}
 raise SystemExit(cli.main(sys.argv[3:]))
 """
 

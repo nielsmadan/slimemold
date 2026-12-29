@@ -2013,12 +2013,15 @@ changed directory identity), the folder is left in place and reported once in th
 `attempt_checkout_cleanups` table so later ticks do not repeat the check or log entry while
 older builds still read the store; a later manual `spore close` can still remove it once fixed.
 Transient origin-clone failures are retried across up to three ticks before being reported once
-as `retained`. Because verification clones the origin and a clock tick usually has no Git
-credentials unless its service settings name them, a private origin fails the clone, is reported
-once as `retained` after three ticks while leaving the folder in place, and can be removed
-afterwards with `spore close` from a session with access. Cleanup runs after the rest of the
-tick within a bounded per-tick time budget (30 seconds), so a refusal or a large folder does not
-hold up the rest of the tick.
+as `retained`. Because verification clones the origin in the clock's child environment (without
+extra credentials), a private origin that the account's Git configuration cannot read fails the
+clone, is reported once as `retained` after three ticks while leaving the folder in place, and
+can be removed afterwards with `spore close` from a session with access. Cleanup runs after the
+rest of the tick under a single-sweep lock and one per-tick time budget (30 seconds) covering
+candidate selection, exit checks, and Git verification; if the budget expires before removal
+begins, nothing is deleted and the next tick retries (a candidate that uses up the full
+budget rotates behind other candidates and is reported once as `retained` after three tries,
+while remaining removable by `spore close`), and a removal already under way finishes cleanly.
 
 The Pi adapter checks for a receipt while the dispatched session is idle. It checks the
 pinned process and native session before requesting its own graceful shutdown. A dispatched

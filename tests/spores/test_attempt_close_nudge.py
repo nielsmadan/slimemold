@@ -320,7 +320,7 @@ def test_nudge_skips_retire_request(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     ready_worker(worker, monkeypatch)
     worker.report["phase"] = "idle"
     worker.report["activity"] = {"subagents": 0}
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     attempt_retire.retire(tmp_path, worker.attempt, lambda: "lead")
     sent: list[tuple[str, ...]] = []
 
@@ -346,7 +346,7 @@ def test_older_build_still_reads_store_after_nudge(
     )
 
     monkeypatch.setattr(_cmd_common, "calling_agent", lambda: "lead")
-    monkeypatch.setattr(attempt_exit, "processes", lambda: worker.table)
+    monkeypatch.setattr(attempt_exit, "processes", lambda *, timeout=3: worker.table)
     assert attempt_shutdown.close_spore(tmp_path, receipt, lambda: "lead") == "requested"
     launch = recover_launch(tmp_path, worker.attempt)
     assert launch is not None

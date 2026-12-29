@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from slimemold.runtime.bounded_run import Deadline, remaining
 from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.self_exit import Process, processes
 from slimemold.spores.attempt_members import PinnedLaunch, ProcessPin, stored
@@ -25,8 +26,8 @@ class ExitCheck:
         return not self.remaining
 
 
-def remaining_processes(launch: PinnedLaunch) -> tuple[ProcessPin, ...]:
-    return live_pins(launch, processes(), os.getpid())
+def remaining_processes(launch: PinnedLaunch, *, timeout: float = 3.0) -> tuple[ProcessPin, ...]:
+    return live_pins(launch, processes(timeout=timeout), os.getpid())
 
 
 def live_pins(
@@ -37,11 +38,16 @@ def live_pins(
     return tuple(pin for pin in launch.processes if Generation(pin.pid, pin.started_at).live(table))
 
 
-def verify_exit(directory: Path, finish_receipt: str) -> ExitCheck:
+def verify_exit(
+    directory: Path,
+    finish_receipt: str,
+    *,
+    deadline: Deadline | None = None,
+) -> ExitCheck:
     checked_id(finish_receipt, "finish receipt")
     completed = ExitCheck(finish_receipt, ())
     lookup = "SELECT 1 FROM attempt_exits WHERE finish_receipt=?"
-    with transaction(directory, initialize=False) as db:
+    with transaction(directory, initialize=False, timeout=remaining(deadline, 5.0)) as db:
         if not db.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempt_finishes'"
         ).fetchone():
@@ -58,12 +64,12 @@ def verify_exit(directory: Path, finish_receipt: str) -> ExitCheck:
         if launch is None:
             raise ValueError("finished attempt has no pinned launch")
 
-    remaining = remaining_processes(launch)
-    with transaction(directory, initialize=False) as db:
-        if remaining:
+    remaining_pins = remaining_processes(launch, timeout=remaining(deadline, 3.0))
+    with transaction(directory, initialize=False, timeout=remaining(deadline, 5.0)) as db:
+        if remaining_pins:
             if db.execute(lookup, (finish_receipt,)).fetchone():
                 return completed
-            return ExitCheck(finish_receipt, remaining)
+            return ExitCheck(finish_receipt, remaining_pins)
         db.execute(
             "INSERT INTO attempt_exits VALUES (?) ON CONFLICT(finish_receipt) DO NOTHING",
             (finish_receipt,),

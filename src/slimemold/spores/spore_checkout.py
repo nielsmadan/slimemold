@@ -3,7 +3,6 @@ import re
 import shutil
 import sqlite3
 import stat
-import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -12,6 +11,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from slimemold.runtime.bounded_run import (
+    BoundedOutputLimitError,
+    BoundedRunError,
+    BoundedTimeoutError,
+    BoundedUnavailableError,
+    BudgetExpired,
+    Deadline,
+    remaining,
+    run_bounded,
+)
 from slimemold.runtime.files import acquire_lock
 from slimemold.spores import spore_diagnostics
 from slimemold.spores.attempt_members import require_attempt
@@ -30,6 +39,8 @@ CREATE TABLE IF NOT EXISTS attempt_checkouts (
 """
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 MAX_METADATA = 64 * 1024 * 1024
+MAX_GIT_STDOUT = 256 * 1024 * 1024
+MAX_GIT_STDERR = 1024 * 1024
 REFLOG_FIELDS = 3
 OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 REMOTE_REFS = b"refs/remotes/"
@@ -140,7 +151,14 @@ def verify(checkout: Checkout) -> None:
 
 
 @contextmanager
-def locked(directory: Path, attempt: str) -> Iterator[None]:
+def locked(
+    directory: Path,
+    attempt: str,
+    *,
+    wait: float = 5.0,
+    deadline: Deadline | None = None,
+) -> Iterator[None]:
+    lock_wait = remaining(deadline, wait)
     locks = directory / "attempt-checkout-locks"
     locks.mkdir(mode=0o700, exist_ok=True)
     with opened_directory(locks) as parent:
@@ -152,7 +170,13 @@ def locked(directory: Path, attempt: str) -> Iterator[None]:
             info = os.fstat(lock)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                 raise ValueError("worker checkout lock is not private")
-            acquire_lock(lock, 5)
+            try:
+                acquire_lock(lock, lock_wait)
+            except BlockingIOError:
+                if deadline is not None and (deadline.expired() or lock_wait < wait):
+                    raise BudgetExpired("checkout cleanup time budget expired") from None
+                raise
+            remaining(deadline, 1.0)
             yield
         finally:
             os.close(lock)
@@ -181,28 +205,44 @@ def git_environment(env: Mapping[str, str], *, remote: bool) -> dict[str, str]:
     return result
 
 
-def git(cwd: Path, env: Mapping[str, str], *args: str, remote: bool = False) -> bytes:
+def git(
+    cwd: Path,
+    env: Mapping[str, str],
+    *args: str,
+    remote: bool = False,
+    deadline: Deadline | None = None,
+) -> bytes:
     effective = git_environment(env, remote=remote)
     effective["GIT_CEILING_DIRECTORIES"] = str(cwd.parent)
+    default_timeout = 60.0 if remote else 15.0
+    limit = remaining(deadline, default_timeout)
     try:
-        return subprocess.run(
+        result = run_bounded(
             ["git", "--no-pager", "-c", f"core.hooksPath={os.devnull}", *args],
             cwd=cwd,
             env=effective,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=60 if remote else 15,
-            check=True,
-        ).stdout
-    except subprocess.TimeoutExpired as exc:
-        detail = spore_diagnostics.last_line(exc.stderr or b"", effective)
-        reason = "Git timed out while checking the worker checkout or its configured origin"
-    except subprocess.CalledProcessError as exc:
-        detail = spore_diagnostics.last_line(exc.stderr or b"", effective)
+            timeout_seconds=limit,
+            max_stdout_bytes=MAX_GIT_STDOUT,
+            max_stderr_bytes=MAX_GIT_STDERR,
+        )
+        if result.returncode == 0:
+            return result.stdout
+        detail = spore_diagnostics.last_line(result.stderr, effective)
         reason = "Git could not verify the worker checkout or its configured origin"
-    except OSError:
+    except BoundedTimeoutError as exc:
+        if deadline is not None and (deadline.expired() or limit < default_timeout):
+            raise BudgetExpired("checkout cleanup time budget expired") from None
+        detail = spore_diagnostics.last_line(exc.stderr, effective)
+        reason = "Git timed out while checking the worker checkout or its configured origin"
+    except BoundedOutputLimitError:
+        detail = None
+        reason = "Git output exceeded its size limit while checking the worker checkout"
+    except BoundedUnavailableError:
         detail = None
         reason = "Git could not start"
+    except BoundedRunError:
+        detail = None
+        reason = "Git could not verify the worker checkout or its configured origin"
     raise ValueError(f"{reason} ({detail})" if detail else reason) from None
 
 
@@ -214,6 +254,7 @@ def clone(  # noqa: PLR0913
     *,
     mirror: bool = False,
     reference: Path | None = None,
+    deadline: Deadline | None = None,
 ) -> None:
     try:
         git(
@@ -229,6 +270,7 @@ def clone(  # noqa: PLR0913
             repository,
             str(destination),
             remote=True,
+            deadline=deadline,
         )
     except ValueError as exc:
         raise ValueError(f"Git could not clone the configured worker repository. {exc}") from None
@@ -507,18 +549,40 @@ def refs(metadata: int, *, strict: bool = False) -> tuple[bytes, dict[bytes, set
     return head, required
 
 
-def check_work(checkout: Checkout, fd: int, env: Mapping[str, str], *, accepted: bool) -> None:
+def check_work(
+    checkout: Checkout,
+    fd: int,
+    env: Mapping[str, str],
+    *,
+    accepted: bool,
+    deadline: Deadline | None = None,
+) -> None:
+    remaining(deadline, 1.0)
     with opened_directory(".git", parent=fd) as metadata:
         head, required = refs(metadata, strict=not accepted)
         index = read_metadata(metadata, "index")
     with tempfile.TemporaryDirectory(prefix="slimemold-git-") as temporary:
         base = Path(temporary)
         mirror = base / "origin.git"
-        clone(base, env, checkout.repository, mirror, mirror=True)
+        clone(
+            base,
+            env,
+            checkout.repository,
+            mirror,
+            mirror=True,
+            deadline=deadline,
+        )
         args = ("--git-dir", str(mirror), "--work-tree", str(checkout.path))
         reachable = set(
             git(
-                base, env, *args, "rev-list", "--all", "--objects", "--no-object-names"
+                base,
+                env,
+                *args,
+                "rev-list",
+                "--all",
+                "--objects",
+                "--no-object-names",
+                deadline=deadline,
             ).splitlines()
         )
         if missing := sorted(name for name, values in required.items() if values - reachable):
@@ -526,7 +590,16 @@ def check_work(checkout: Checkout, fd: int, env: Mapping[str, str], *, accepted:
             raise ValueError(
                 f"checkout has Git history whose reachability on its origin is unproved for {names}"
             )
-        git(base, env, *args, "update-ref", "--no-deref", "HEAD", head.decode("ascii"))
+        git(
+            base,
+            env,
+            *args,
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            head.decode("ascii"),
+            deadline=deadline,
+        )
         (mirror / "index").write_bytes(index)
         if git(
             base,
@@ -538,12 +611,13 @@ def check_work(checkout: Checkout, fd: int, env: Mapping[str, str], *, accepted:
             "--ignore-submodules=none",
             "HEAD",
             "--",
+            deadline=deadline,
         ):
             raise ValueError("checkout has staged changes")
         (mirror / "index").unlink()
         # A fresh index forces Git to inspect files instead of trusting the worker's stat cache.
-        git(base, env, *args, "read-tree", "HEAD")
-        entries = git(base, env, *args, "ls-files", "--stage", "-z")
+        git(base, env, *args, "read-tree", "HEAD", deadline=deadline)
+        entries = git(base, env, *args, "ls-files", "--stage", "-z", deadline=deadline)
         if any(entry.startswith(b"160000 ") for entry in entries.split(b"\0")):
             raise ValueError("checkout contains Git submodules")
         status = git(
@@ -553,9 +627,11 @@ def check_work(checkout: Checkout, fd: int, env: Mapping[str, str], *, accepted:
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
+            deadline=deadline,
         )
         if status:
             raise ValueError("checkout has uncommitted changes")
+    remaining(deadline, 1.0)
     with opened_directory(".git", parent=fd) as metadata:
         if (
             refs(metadata, strict=not accepted) != (head, required)
@@ -588,32 +664,47 @@ def remove(checkout: Checkout, parent: int) -> None:
             os.rmdir(holding, dir_fd=parent)
 
 
-def cleanup(
+def cleanup(  # noqa: PLR0913
     directory: Path,
     attempt: str,
     env: Mapping[str, str],
     *,
     accepted: bool = False,
     exited: Callable[[Path], bool] | None = None,
+    deadline: Deadline | None = None,
 ) -> dict[str, str] | None:
     checked_id(attempt, "attempt ID")
-    with transaction(directory, initialize=False, read_only=True) as db:
-        if recorded(db, attempt) is None:
-            return None
-    with locked(directory, attempt):
-        with transaction(directory, initialize=False, read_only=True) as db:
-            checkout = recorded(db, attempt)
+    try:
+        tx_timeout = remaining(deadline, 5.0)
+        with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
+            if recorded(db, attempt) is None:
+                return None
+    except sqlite3.Error:
+        if deadline is not None and deadline.expired():
+            raise BudgetExpired("checkout cleanup time budget expired") from None
+        raise
+    with locked(directory, attempt, deadline=deadline):
+        try:
+            tx_timeout = remaining(deadline, 5.0)
+            with transaction(directory, initialize=False, read_only=True, timeout=tx_timeout) as db:
+                checkout = recorded(db, attempt)
+        except sqlite3.Error:
+            if deadline is not None and deadline.expired():
+                raise BudgetExpired("checkout cleanup time budget expired") from None
+            raise
         if checkout is None:
             return None
         result = {"path": str(checkout.path), "state": "removed"}
         if checkout.state == "removed":
             return result
         try:
+            remaining(deadline, 1.0)
             if exited is not None and not exited(checkout.path):
                 raise ValueError("checkout is retained until all startup processes exit")
             with owned(checkout) as (parent, fd):
-                check_work(checkout, fd, env, accepted=accepted)
+                check_work(checkout, fd, env, accepted=accepted, deadline=deadline)
                 verify(checkout)
+                remaining(deadline, 1.0)
                 remove(checkout, parent)
         except ValueError as exc:
             return {**result, "state": "retained", "detail": str(exc)}

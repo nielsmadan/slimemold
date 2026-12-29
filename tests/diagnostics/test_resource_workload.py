@@ -95,7 +95,9 @@ def test_dispatch_receipts_resolve_to_the_same_exited_attempt_and_exact_owner(
     pin, snapshot, launches = workload(worker, bindings)
     assert not resource_workload.validate(f"dispatch:{finish}", pin, snapshot, launches)
 
-    monkeypatch.setattr(attempt_exit, "processes", lambda: {os.getpid(): worker.table[os.getpid()]})
+    monkeypatch.setattr(
+        attempt_exit, "processes", lambda *, timeout=3: {os.getpid(): worker.table[os.getpid()]}
+    )
     assert attempt_exit.verify_exit(worker.directory, finish).exited
     pin, snapshot, launches = workload(worker, bindings)
 
@@ -120,7 +122,9 @@ def test_dispatch_database_change_invalidates_the_previously_matched_reference(
 ) -> None:
     worker = Worker(tmp_path / "clock", "pi", monkeypatch)
     finish = finish_worker(worker, monkeypatch)
-    monkeypatch.setattr(attempt_exit, "processes", lambda: {os.getpid(): worker.table[os.getpid()]})
+    monkeypatch.setattr(
+        attempt_exit, "processes", lambda *, timeout=3: {os.getpid(): worker.table[os.getpid()]}
+    )
     assert attempt_exit.verify_exit(worker.directory, finish).exited
     pin, snapshot, launches = workload(worker, bindings)
     assert resource_workload.validate(f"dispatch:{finish}", pin, snapshot, launches)
