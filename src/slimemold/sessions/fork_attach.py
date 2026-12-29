@@ -1590,6 +1590,12 @@ def make_fork(
             finally:
                 session_capture.discard(source)
     receipt = fork_start.read_receipt(io.BytesIO(json.dumps(document).encode()))
+    if receipt.session == source.session_id:
+        raise Stop(
+            REFUSED,
+            "Ringleader returned the original session ID instead of a new fork session ID; "
+            "nothing was opened",
+        )
     now = edges.now()
     old = age(source.through, now)
     replace_file(

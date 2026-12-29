@@ -77,6 +77,7 @@ from slimemold.runtime import child_runs
 from slimemold.runtime.bindings import binding_store
 from slimemold.runtime.events import CYCLE_FORCED, Sink, render, stamp
 from slimemold.runtime.files import replace_file
+from slimemold.runtime.leftover_sessions import Generation
 from slimemold.runtime.store import (
     NAME,
     STORE_ERRORS,
@@ -94,7 +95,13 @@ from slimemold.scheduler.clock_io import (
     Services,
 )
 from slimemold.scheduler.journal import Journal
-from slimemold.sessions import launch_retention
+from slimemold.sessions import (
+    attached_records,
+    launch_retention,
+    recorded_sessions,
+    side_records,
+    terminal,
+)
 from slimemold.spores import (
     attempt_close_nudge,
     attempt_readiness,
@@ -739,3 +746,39 @@ def prune_child_runs(state_dir: Path, before: int) -> None:
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         _common.to_stderr(json.dumps(_common.error_event("prune-child-runs", exc)))
+
+
+def reconcile_attached_sessions(paths: _common.ClockPaths, now: int) -> None:
+    def codex_pins() -> set[Generation]:
+        members, _ = recorded_sessions.launched(paths.state_dir / "launches")
+        attempts, _ = recorded_sessions.dispatched(paths.state_dir)
+        return {pin for item in members if item.key[1] == "codex" for pin in item.generations} | {
+            pin for item in attempts if item.harness == "codex" for pin in item.pins
+        }
+
+    try:
+        reporter = partial(terminal.reporter_answer, partial(terminal.command, env=paths.env))
+        errors = side_records.reconcile_attached(
+            paths.state_dir, paths.env, now, reporter, recorded_codex=codex_pins
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("attached-sessions", exc)))
+    else:
+        for problem in errors:
+            _common.to_stderr(
+                json.dumps(_common.error_event("attached-sessions", ValueError(problem)))
+            )
+
+
+def prune_attached_sessions(directory: Path, before: int) -> None:
+    try:
+        attached_records.prune(directory, before)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _common.to_stderr(json.dumps(_common.error_event("prune-attached-sessions", exc)))
+
+
+def prune_records(state_dir: Path, store: Path, before: int) -> None:
+    prune_history(store, before)
+    prune_launches(state_dir / "launches", before)
+    prune_child_runs(state_dir, before)
+    prune_attached_sessions(state_dir / attached_records.DIRECTORY, before)

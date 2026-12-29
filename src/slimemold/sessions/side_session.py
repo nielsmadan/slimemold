@@ -6,14 +6,19 @@ import shlex
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NoReturn
+from uuid import uuid4
 
 from slimemold.runtime.files import replace_file
 from slimemold.runtime.launch_records import state_home
-from slimemold.sessions import fork_attach, fork_start, side_records
+from slimemold.runtime.leftover_sessions import Generation
+from slimemold.runtime.self_exit import processes
+from slimemold.sessions import attached_records, fork_attach, fork_start, side_records, terminal
 from slimemold.sessions.attach_start import FAILED, INTERRUPTED, REFUSED, Stop
+from slimemold.sessions.attached_records import AttachedRecord, PaneProof
 from slimemold.sessions.fork_pane import ForkRecord, PaneStart
 from slimemold.sessions.fork_start import ForkPane, Refused, RunningCheck
 from slimemold.sessions.launcher import (
@@ -27,6 +32,8 @@ from slimemold.sessions.private_terminal import binary
 from slimemold.sessions.terminal import Opened
 
 TOPIC_CHARS, NAME_CHARS = 120, 40
+CODEX_ID_SECONDS = 3.0
+CODEX_ID_POLL = 0.25
 KIND = "side session"
 NOTICE = """\
 You are a fresh side session of "{original}", not {original} itself. Where this notice and any \
@@ -114,15 +121,19 @@ def opened_line(original: str, name: str, topic: str | None) -> str:
     return f"Side session {name} of {original}.{f' Topic: {topic}' if topic is not None else ''}"
 
 
-def _side_args(
+def _side_args(  # noqa: PLR0913
     original: fork_attach.Original,
     title: str,
     home: Path,
     notice: Path,
     message: str,
+    *,
+    session_id: str | None,
 ) -> tuple[str, ...]:
     if original.harness == "claude":
-        return claude_side_arguments(title, original.model, original.effort, notice, message)
+        return claude_side_arguments(
+            title, original.model, original.effort, notice, message, session_id=session_id
+        )
     if original.harness == "codex":
         return codex_side_arguments(
             CodexSide(
@@ -135,7 +146,12 @@ def _side_args(
             )
         )
     return pi_side_arguments(
-        title, (original.provider, original.model), original.effort, notice, message
+        title,
+        (original.provider, original.model),
+        original.effort,
+        notice,
+        message,
+        session_id=session_id,
     )
 
 
@@ -158,6 +174,9 @@ class _Placed:
     record: ForkRecord
     pane: ForkPane
     notice: Path
+    attached_path: Path
+    proof: PaneProof
+    session_id: str | None
 
 
 def _choose_name(  # noqa: PLR0913
@@ -198,7 +217,12 @@ def _choose_name(  # noqa: PLR0913
 
 
 def _cleanup_if_gone(
-    directory: Path, name: str, record: ForkRecord, env: Mapping[str, str]
+    directory: Path,
+    name: str,
+    record: ForkRecord,
+    env: Mapping[str, str],
+    *,
+    remove_attached: bool = False,
 ) -> ForkPane | None:
     try:
         current = fork_start.pane_of(record, env, release=False)
@@ -206,17 +230,24 @@ def _cleanup_if_gone(
         return None
     if current is None:
         side_records.remove_side_files(directory, name)
+        if remove_attached:
+            with suppress(*fork_start.RECORD_ERRORS):
+                attached_records.remove_if_open(
+                    attached_records.record_path(directory.parent, record.mark)
+                )
     return current
 
 
-def _start_failure(
+def _start_failure(  # noqa: PLR0913
     directory: Path,
     name: str,
     record: ForkRecord,
     env: Mapping[str, str],
     exc: Exception,
+    *,
+    remove_attached: bool = False,
 ) -> NoReturn:
-    current = _cleanup_if_gone(directory, name, record, env)
+    current = _cleanup_if_gone(directory, name, record, env, remove_attached=remove_attached)
     if current is not None and current.dead:
         look_cmd = shlex.join(("tmux", "-S", record.socket, "attach", "-t", current.session))
         raise Stop(
@@ -255,6 +286,10 @@ def _place_side(
         side_records.prune_stale_sides(directory, edges.env)
         record_path, meta_path, notice, _ = side_records.side_file_paths(directory, name)
         message = first_message(resolved.agent, name, topic)
+        session_id = str(uuid4()) if resolved.harness in ("claude", "pi") else None
+        mark = secrets.token_hex(16)
+        proof = PaneProof(str(server.socket), server.file, server.identity, mark)
+        attached_path = attached_records.record_path(directory.parent, mark)
         command = (
             str(checked.python),
             "-I",
@@ -263,7 +298,14 @@ def _place_side(
             "--config",
             str(launcher),
             spec.launcher_harness,
-            *_side_args(resolved, session_title(name, topic), home, notice, message),
+            *_side_args(
+                resolved,
+                session_title(name, topic),
+                home,
+                notice,
+                message,
+                session_id=session_id,
+            ),
         )
         pane_start = PaneStart(
             str(home), str(resolved.cwd), command, checked.names, spec.home_variable
@@ -273,33 +315,77 @@ def _place_side(
             str(server.socket),
             server.file,
             server.identity,
-            secrets.token_hex(16),
+            mark,
             pane_start,
         )
+        started_now = edges.now()
         meta = {
             "schema_version": 1,
             "agent": resolved.agent,
             "name": name,
             "harness": resolved.harness,
             "topic": topic,
-            "started_at": edges.now(),
+            "started_at": started_now,
         }
+        attached = AttachedRecord(
+            record_id=mark,
+            kind="side",
+            agent=resolved.agent,
+            name=name,
+            harness=resolved.harness,
+            session_id=session_id,
+            home=str(home),
+            started_at=max(1, int(started_now)),
+            pane=proof,
+            process=None,
+            ended_at=None,
+        )
         try:
             replace_file(notice, notice_text(resolved, name), durable=True)
-            replace_file(meta_path, json.dumps(meta), durable=True)
+            attached_records.write_record(directory.parent, attached)
             fork_start.write_json_record(directory, record_path.name, record.fields())
+            replace_file(meta_path, json.dumps(meta), durable=True)
         except (OSError, ValueError):
             side_records.remove_side_files(directory, name)
+            attached_records.remove_record(attached_path)
             raise Refused("state_unusable", "could not write the side session's record") from None
         try:
             fork_start.open_pane(server, name, record.mark, record_path)
             pane = fork_start.only_pane(server, record, fork_start.failed_start(KIND))
         except (Refused, *fork_start.RECORD_ERRORS, subprocess.SubprocessError) as exc:
-            _start_failure(directory, name, record, edges.env, exc)
+            _start_failure(directory, name, record, edges.env, exc, remove_attached=True)
         except BaseException:
-            _cleanup_if_gone(directory, name, record, edges.env)
+            _cleanup_if_gone(directory, name, record, edges.env, remove_attached=True)
             raise
-    return _Placed(name, server, record, pane, notice)
+    return _Placed(name, server, record, pane, notice, attached_path, proof, session_id)
+
+
+def _capture_codex_session(
+    placed: _Placed,
+    edges: fork_attach.Edges,
+    pinned: Generation | None,
+) -> None:
+    deadline = time.monotonic() + CODEX_ID_SECONDS
+    while True:
+        reported, problems, usable = terminal.reporter_answer(edges.run)
+        if not usable or problems:
+            return
+        try:
+            table = processes()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return
+        sid, gen = side_records.prove_session_id(
+            "codex", placed.proof, placed.pane, reported, table, pinned=pinned
+        )
+        if sid is not None:
+            with suppress(*fork_start.RECORD_ERRORS):
+                attached_records.update_record(
+                    placed.attached_path, session_id=sid, process=gen or pinned
+                )
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(min(CODEX_ID_POLL, max(0.0, deadline - time.monotonic())))
 
 
 def open_side(
@@ -325,7 +411,7 @@ def open_side(
             spec = fork_start.LAUNCHER_HARNESSES[target.original.harness]
             ready_file = fork_ready_path(placed.notice) if spec.needs_ready else None
             try:
-                fork_start.await_harness(
+                pinned = fork_start.await_harness(
                     placed.server,
                     placed.record,
                     placed.pane,
@@ -335,6 +421,11 @@ def open_side(
                 fork_start.keep_no_longer(placed.server, placed.pane)
             except (Refused, *fork_start.RECORD_ERRORS, subprocess.SubprocessError) as exc:
                 _start_failure(directory, placed.name, placed.record, edges.env, exc)
+            if pinned is not None:
+                with suppress(*fork_start.RECORD_ERRORS):
+                    attached_records.update_record(placed.attached_path, process=pinned)
+            if placed.session_id is None and target.original.harness == "codex":
+                _capture_codex_session(placed, edges, pinned)
             return Opened(
                 (str(placed.server.socket), f"={placed.pane.session}"),
                 opened_line(agent, placed.name, cleaned),

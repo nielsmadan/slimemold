@@ -171,6 +171,7 @@ def test_ended_by_exit_records_observed_end_removes_root_file_and_feeds_readers(
             "home": str(app_home),
             "agent": "lead-a",
             "spore": None,
+            "kind": "agent",
             "running": False,
             "ended_at": iso_utc(OBSERVED),
             "resume": False,
