@@ -843,6 +843,81 @@ def test_post_send_error_still_prints_json(
     assert "quit was sent" in result["detail"]
 
 
+@pytest.mark.parametrize("kind", ["close", "retire"])
+def test_post_send_commit_failure_prints_json_and_exits_nonzero(
+    tmp_path: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    site = Site(tmp_path.resolve(), runtime, monkeypatch)
+    attempt = site.start_ready(capsys)
+    ((_, _, witness),) = site.launches
+    site.activity = {
+        "event": "Stop",
+        "phase": "idle",
+        "observedAt": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    command = (
+        ["spore", "close", save_finish(site.directory, attempt)]
+        if kind == "close"
+        else ["spore", "retire", attempt]
+    )
+    births = {
+        witness.server: witness.server_birth_us,
+        witness.pane.process.pid: witness.pane.process.birth_us,
+        witness.native.pid: witness.native.birth_us,
+    }
+    sends: list[str] = []
+    advance = attempt_origin_shutdown.Request.advance
+
+    def process(pid: int) -> SimpleNamespace:
+        if pid not in births:
+            raise ProcessLookupError(pid)
+        return SimpleNamespace(started_us=births[pid])
+
+    def send(
+        target: TerminalWitness,
+        _env: Mapping[str, str],
+        _deadline: float,
+        busy: Callable[[], str | None],
+        claim: Callable[[], str | None],
+    ) -> None:
+        assert target == witness
+        assert busy() is None and claim() is None
+        sends.append("quit")
+
+    def fail_submitted(
+        request: attempt_origin_shutdown.Request,
+        before: attempt_origin_shutdown.Submission,
+        after: attempt_origin_shutdown.Submission,
+        timeout: float,
+    ) -> bool:
+        if after == "submitted":
+            raise sqlite3.OperationalError("database is locked")
+        return advance(request, before, after, timeout)
+
+    monkeypatch.setattr(attempt_origin_shutdown, "read_process", process)
+    monkeypatch.setattr(attempt_origin_shutdown, "request_quit", send)
+    monkeypatch.setattr(attempt_origin_shutdown.Request, "advance", fail_submitted)
+    monkeypatch.setattr(attempt_origin_shutdown, "EXIT_SECONDS", 0)
+    assert cli.main(command) == 1
+    captured = capsys.readouterr()
+    assert "database is locked" in captured.err
+    result = json.loads(captured.out)
+    assert (result["attempt"], result["state"], result["queued"], result["submission"]) == (
+        attempt,
+        "pending",
+        False,
+        "submitting",
+    )
+    assert "may already have been sent" in result["detail"]
+    assert cli.main(command) == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert retry["submission"] == "submitting" and sends == ["quit"]
+
+
 def test_origin_wait_exits_unreadable_after_grace_and_recovers_on_retry(
     tmp_path: Path,
     runtime: Path,

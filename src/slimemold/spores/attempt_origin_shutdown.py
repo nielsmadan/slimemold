@@ -103,7 +103,7 @@ def process_state(pid: int, birth_us: int) -> ProcessState:
         return "gone"
     uid = getattr(process, "uid", -1)
     if isinstance(uid, int) and uid >= 0 and uid != os.getuid():
-        return "gone"
+        return "unverified"
     return "live"
 
 
@@ -248,7 +248,7 @@ def send(
     environment: Mapping[str, str],
     same_lead: Callable[[], bool],
     busy: Callable[[], str | None],
-) -> tuple[Submission, str | None]:
+) -> tuple[Submission, str | None, Exception | None]:
     witness, claimed = request.witness, False
     submission: Submission = "pending"
 
@@ -273,26 +273,32 @@ def send(
             refused = request_quit(witness, environment, deadline, busy=ready, claim=claim)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         if claimed:
-            return "submitting", None
+            return "submitting", None, None
         return (
             "pending",
             (
                 f"the quit could not be prepared ({exc}); no input sent; retry, "
                 "and if it stays this way, type /quit in its terminal"
             ),
+            None,
         )
+    commit_error: Exception | None = None
     if claimed:
         target: Submission = "submitted" if refused is None else "pending"
         try:
             if request.advance("submitting", target, RELEASE_SECONDS):
                 submission = target
+            elif refused is None:
+                commit_error = ValueError("submission state changed before recording send")
         except (OSError, ValueError, sqlite3.Error) as exc:
             if refused is not None:
                 return (
                     "submitting",
                     f"{refused}. No input was sent, but that could not be saved ({exc}); {BY_HAND}",
+                    None,
                 )
-    return submission, refused
+            commit_error = exc
+    return submission, refused, commit_error
 
 
 def describe(states: Processes, submission: Submission, refused: str | None) -> str:
@@ -343,15 +349,20 @@ def shutdown(directory: Path, action: Action, caller: Callable[[], str], native:
     if witness is None:
         return Result(attempt, receipt, submission, Processes(), False, NO_TERMINAL)
     request = Request(authority, start, witness, receipt)
-    states, refused = observe(witness), None
+    states, refused, commit_error = observe(witness), None, None
     exiting = states.native == "gone"
     if submission == "pending" and not exiting:
-        submission, refused = send(
+        submission, refused, commit_error = send(
             request, native.environment, lambda: caller() == lead, lambda: native.busy(start)
         )
         exiting = refused is None
     if not states.exited:
         states = wait_for_exit(witness, EXIT_SECONDS if exiting else 0)
+    if commit_error is not None:
+        detail = post_send_detail(states, submission, refused, commit_error)
+        raise PostSendError(
+            Result(attempt, receipt, submission, states, False, detail), commit_error
+        ) from commit_error
     try:
         if states.exited and caller() != lead:
             raise ValueError("the calling lead changed before recording exit")

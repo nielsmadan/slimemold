@@ -33,11 +33,16 @@ sys.stdout.write('\\x1b[2;3H')
 sys.stdout.flush()
 Path('ready').touch()
 hidden = False
+dialog = False
 while not select.select([sys.stdin], [], [], 0.01)[0]:
     if not hidden and Path('hide-cursor').is_file():
         sys.stdout.write('\\x1b[?25l')
         sys.stdout.flush()
         hidden = True
+    if not dialog and Path('open-dialog').is_file():
+        sys.stdout.write('\\x1b[1;1H──── Select an option ' + '─' * 18 + '\\x1b[2;3H')
+        sys.stdout.flush()
+        dialog = True
 Path('received').write_text(sys.stdin.readline())
 while not Path('exit-stub').is_file():
     time.sleep(0.01)
@@ -263,8 +268,9 @@ def test_replaced_target_gets_no_input(part: str) -> None:
     ("change", "reason"),
     [
         ("mode", "copy mode"),
-        ("cursor", "input line changed"),
-        ("cursor_hidden", "input line changed"),
+        ("cursor", "holds a draft"),
+        ("cursor_hidden", "holds a draft"),
+        ("dialog", "dialog is open"),
         ("client", "client is attached"),
     ],
 )
@@ -281,6 +287,14 @@ def test_owned_control_connection_rechecks_pane_at_action(change: str, reason: s
             elif change == "cursor_hidden":
                 (terminal.home / "hide-cursor").touch()
                 wait_for(lambda: terminal.fmt("#{cursor_flag}") == b"0")
+            elif change == "dialog":
+                (terminal.home / "open-dialog").touch()
+                wait_for(
+                    lambda: (
+                        b"Select an option" in terminal.command("capture-pane", "-p", "-t", pane)
+                        and terminal.fmt("#{cursor_x}|#{cursor_y}|#{cursor_flag}") == b"2|1|1"
+                    )
+                )
             else:
                 cleanup.enter_context(terminal.attached(b"2"))
 

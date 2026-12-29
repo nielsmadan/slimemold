@@ -34,6 +34,11 @@ OWNERSHIP_REASONS: Mapping[Ownership, str] = {
         "type /quit in the worker's own terminal"
     ),
 }
+PROMPT_REFUSED = (
+    "the worker's input line holds a draft, a dialog is open, or the prompt is not "
+    "recognized; clear the draft or close the dialog and retry, or type /quit in its "
+    "terminal"
+)
 
 
 class Refused(Exception):
@@ -237,6 +242,23 @@ def require_owned(witness: TerminalWitness, control: Control, deadline: float) -
         raise Refused(OWNERSHIP_REASONS.get(state, OWNERSHIP_REASONS["unverified"]))
 
 
+def require_prompt(witness: TerminalWitness, control: Control, pane: str, deadline: float) -> int:
+    try:
+        screen = control.query(witness.socket, ("capture-pane", "-p", "-e", "-t", pane), deadline)
+        cursor = control.query(
+            witness.socket,
+            ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}|#{cursor_flag}"),
+            deadline,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refused(OWNERSHIP_REASONS["unverified"]) from exc
+    if screen.returncode or cursor.returncode:
+        raise Refused(OWNERSHIP_REASONS["unverified"])
+    if (row := prompt_row(screen.stdout, cursor.stdout)) is None:
+        raise Refused(PROMPT_REFUSED)
+    return row
+
+
 def send_quit(
     witness: TerminalWitness,
     control: Control,
@@ -247,24 +269,12 @@ def send_quit(
 ) -> None:
     pane = witness.pane.pane.decode("ascii")
     require_owned(witness, control, deadline)
-    screen = control.query(witness.socket, ("capture-pane", "-p", "-e", "-t", pane), deadline)
-    cursor = control.query(
-        witness.socket,
-        ("display-message", "-p", "-t", pane, "#{cursor_x}|#{cursor_y}|#{cursor_flag}"),
-        deadline,
-    )
-    if screen.returncode or cursor.returncode:
-        raise Refused(OWNERSHIP_REASONS["unverified"])
-    if (row := prompt_row(screen.stdout, cursor.stdout)) is None:
-        raise Refused(
-            "the worker's input line holds a draft, a dialog is open, or the prompt is not "
-            "recognized; clear the draft or close the dialog and retry, or type /quit in its "
-            "terminal"
-        )
+    require_prompt(witness, control, pane, deadline)
     for check in (busy, claim):
         if (reason := check()) is not None:
             raise Refused(reason)
     require_owned(witness, control, deadline)
+    row = require_prompt(witness, control, pane, deadline)
     control.send(
         f"if-shell -F -t {pane} '{guard(witness, attached=1, row=row)}' "
         "{ set-hook -gu session-closed ; set-option -s exit-empty on ; "

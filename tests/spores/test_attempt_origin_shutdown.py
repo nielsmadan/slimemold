@@ -268,9 +268,24 @@ def test_pid_reused_by_another_account_is_verified_gone(
     monkeypatch.setattr(
         close,
         "read_process",
-        lambda pid: ProcessReading(pid, 1, witness.server_birth_us, 0, 0, "other", uid=other_uid),
+        lambda pid: ProcessReading(
+            pid, 1, witness.server_birth_us + 1, 0, 0, "other", uid=other_uid
+        ),
     )
     assert close.process_state(witness.server, witness.server_birth_us) == "gone"
+
+    own_pid = os.getpid()
+    own_birth = (
+        resource_sample.read_process(own_pid).started_us
+        if sys.platform == "darwin"
+        else witness.server_birth_us
+    )
+    monkeypatch.setattr(
+        close,
+        "read_process",
+        lambda pid: ProcessReading(pid, 1, own_birth, 0, 0, "other", uid=other_uid),
+    )
+    assert close.process_state(own_pid, own_birth) == "unverified"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin sysctl fallback")
