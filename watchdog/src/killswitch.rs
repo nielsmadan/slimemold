@@ -1,3 +1,5 @@
+use std::env;
+
 use serde::Serialize;
 
 use crate::config::Config;
@@ -29,6 +31,14 @@ pub struct Outcomes {
     pub lines: Vec<String>,
     pub failed: bool,
     pub took_effect: bool,
+}
+
+#[must_use]
+pub fn who() -> String {
+    ["SUDO_USER", "USER"]
+        .iter()
+        .find_map(|key| env::var(key).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 pub fn pause(

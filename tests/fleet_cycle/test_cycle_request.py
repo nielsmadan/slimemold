@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -6,6 +7,7 @@ from slimemold.fleet_cycle.cycle_request import LIMIT, Request, parsed, refusal
 
 ID = "ab" * 16
 NOW = 1_800_000_000
+WRITTEN = Path(__file__).parents[2] / "watchdog/tests/fixtures/shutdown_marker.json"
 
 
 def marker(**changes: object) -> bytes:
@@ -16,6 +18,11 @@ def marker(**changes: object) -> bytes:
 def test_a_marker_that_asks_for_a_shutdown_is_a_request_whatever_else_it_holds() -> None:
     assert parsed(marker(), True) == Request(ID, NOW - 60)
     assert parsed(marker(until="boot", later="field"), True) == Request(ID, NOW - 60)
+
+
+def test_the_marker_slimemold_fleet_writes_is_a_request() -> None:
+    raw = WRITTEN.read_bytes()
+    assert parsed(raw, len(raw) <= LIMIT) == Request("5f0c1d2e3a4b5c6d7e8f9a0b1c2d3e4f", NOW)
 
 
 @pytest.mark.parametrize(

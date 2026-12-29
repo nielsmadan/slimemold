@@ -60,13 +60,6 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, Command), String> {
     Ok((config, command))
 }
 
-fn who() -> String {
-    ["SUDO_USER", "USER"]
-        .iter()
-        .find_map(|key| env::var(key).ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "unknown".into())
-}
-
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(args.as_slice(), [flag] if flag == "-h" || flag == "--help") {
@@ -98,7 +91,7 @@ fn main() -> ExitCode {
             );
             0
         }),
-        Command::Pause { reason } => killswitch::pause(&config, &who(), reason, now)
+        Command::Pause { reason } => killswitch::pause(&config, &killswitch::who(), reason, now)
             .map(|outcomes| print_outcomes(&outcomes)),
         Command::Resume => killswitch::resume(&config).map(|outcomes| print_outcomes(&outcomes)),
         Command::Status { json } => killswitch::status(&config, now).map(|status| {
